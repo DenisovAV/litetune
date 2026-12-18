@@ -18,11 +18,8 @@ import 'landing/sections/quick_start.dart';
 import 'landing/sections/tasks.dart';
 import 'landing/sections/what_it_does.dart';
 import 'landing/sections/where_to_run.dart';
-import 'models/embedding_models.dart';
-import 'models/llm_models.dart';
-import 'models/measured_cards.dart';
+import 'models/model_page.dart';
 import 'models/models_page.dart';
-import 'models/robot_models.dart';
 import 'seo.dart';
 
 const String kLlmsTxtPath = '/llms.txt';
@@ -39,7 +36,9 @@ String llmsTxt({
   required String version,
   required Map<String, String> docsTitles,
 }) {
-  String run(MeasuredRun model) => '- ${model.name} (`${model.hubId}`)';
+  String run(ModelPageEntry entry) =>
+      '- [${entry.run.name}]($kSiteOrigin${entry.path}) '
+      '(`${entry.run.hubId}`)';
 
   return [
     '# litetune',
@@ -72,11 +71,10 @@ String llmsTxt({
         'fixed recipe; a SmolVLA or GR00T N1.7 policy trains through LeRobot, '
         '`--method full` (the default) or `--method lora`, merged.',
     '',
-    'Converted and compared with their float references end to end:',
+    'Converted and compared with their float references end to end, each '
+        'with a page of its own and the section that measured it:',
     '',
-    for (final model in LlmModels.measured) run(model),
-    for (final model in EmbeddingModels.measured) run(model),
-    for (final model in RobotModels.measured) run(model),
+    for (final entry in kModelPages) run(entry),
     '',
     '## Where to run it',
     '',
@@ -105,6 +103,8 @@ String llmsTxt({
     '- [README]($kReadmeUrl): what litetune is, install, a four-command '
         'classifier example, the language-model matrix and the list of docs',
     '- [Docs]($kSiteOrigin/docs): $kDocsOverviewDescription',
+    '- [${Quickstart.label}]($kSiteOrigin${Quickstart.path}): '
+        '$kQuickstartDescription',
     for (final entry in kDocs)
       '- [${docsTitles[entry.name] ?? entry.name}]'
           '($kSiteOrigin${entry.path}): ${kDocsDescriptions[entry.name]}',

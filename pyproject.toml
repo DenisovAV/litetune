@@ -107,7 +107,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://litetune.dev"
-Documentation = "https://github.com/DenisovAV/litetune#readme"
+Documentation = "https://litetune.dev/docs"
 Changelog = "https://litetune.dev/changelog"
 Repository = "https://github.com/DenisovAV/litetune"
 Issues = "https://github.com/DenisovAV/litetune/issues"

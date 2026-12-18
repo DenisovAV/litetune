@@ -498,7 +498,7 @@ the runtime's tool path the runtime renders the declarations from JSON in the
 order it is handed, and litetune hands it the file sorted the way the template's
 `dictsort` sorts — the `dictsort` column below. There the rendering check found
 the training prompt and the runtime's identical by token ids on all 640 prompts
-of the run [below](#the-same-model-through-the-runtimes-tool-path).
+of the run in [The same model through the runtime's tool path](#the-same-model-through-the-runtimes-tool-path).
 
 Which order the weights prefer was argued rather than measured until it was
 measured. Same greedy decode, same parser, one variable:
@@ -659,7 +659,7 @@ line. One SoC, base weights, 20 rows: a status, not a figure.
 
 ## A second family, and the second scorer
 
-Everything above is one model and one scorer. This section is the first run of
+The FunctionGemma runs under [The headline numbers](#the-headline-numbers) are one model and one scorer. This section is the first run of
 anything else: `google/gemma-3-270m-it` @ `ac82b4e8`, LoRA r16/α32, lr 2e-4,
 one epoch over 2,400 rows of `mteb/banking77` — 77-way intent classification,
 target is `label_text` — scored on 600 held-out rows (split
@@ -700,7 +700,7 @@ directions. What resolves a paired difference is neither the row count nor the
 number of disagreements but the imbalance between the two directions of
 disagreement, set against the square root of how many there are: more
 disagreement widens the interval as well as feeding the estimate. The
-FunctionGemma conversion cost above clears its own interval at n=640 on 16
+FunctionGemma conversion cost under [The headline numbers](#the-headline-numbers) clears its own interval at n=640 on 16
 discordant pairs, and by a hair — +0.0125 against ±0.0123. Here there are 34
 and 16, and neither imbalance is large enough for the interval it has to buy.
 
@@ -719,7 +719,7 @@ generation it returns ends in a terminator. Under `exact-text` — whitespace
 forgiven, nothing else — that scored the fine-tuned float reference at
 **0.0000** on all 600 rows while the runtime side scored 0.6767, and `verify`
 reported a *resolved* "conversion cost" of −0.6767 across 406 discordant
-pairs — the imbalance the section above describes, at its limit. It did flag
+pairs — the imbalance [A second family, and the second scorer](#a-second-family-and-the-second-scorer) describes, at its limit. It did flag
 the reference-at-zero as not being evidence; the number was still wrong, and
 `tool-call` had hidden the asymmetry on every earlier run because its parser
 ignores trailing markers. Fixed in 0.1.5, though not the way the first attempt
@@ -959,7 +959,7 @@ section below.
 
 Arm A is `google/gemma-4-E2B-it` at `3e22461f65e89153144f8adb70e3b8c2cc9845a7`
 -- the commit read back from the cache after the run rather than pinned by it,
-as the section above records. Its tuned weights through `convert` and `verify`:
+as [What the projection set is worth, on this family](#what-the-projection-set-is-worth-on-this-family) records. Its tuned weights through `convert` and `verify`:
 two eight-bit recipes, the same 600 held-out rows of split `0c7505b2b6f69ab1`, `--scorer exact-text`,
 prompt mode `runtime_rendered`, greedy. Candidate on litert-lm's CPU backend in
 the same container as the tuning run, 12 vCPU; reference on the A100 through
@@ -1369,7 +1369,8 @@ one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16
 
 ## A fourth family, and the first that is not Gemma
 
-Every section above measures a Gemma: FunctionGemma and Gemma 3 fine-tuned
+[The headline numbers](#the-headline-numbers) and the [second](#a-second-family-and-the-second-scorer) and
+[third](#a-third-family-and-the-marker-the-vocabulary-did-not-know) families measure a Gemma: FunctionGemma and Gemma 3 fine-tuned
 here, Gemma 4 converted from its base weights and fine-tuned here. This one is `Qwen/Qwen3-0.6B`
 @ `c1899de2`, the first model measured here that litetune had no per-model
 rule for — `convert` said "no per-model rules for this checkpoint" on the
@@ -1483,7 +1484,8 @@ absent there because that cost resolves on 0.16.1.
 - Decoding was passed to transformers (`max_tokens` 256, greedy) but not to
   litert-lm, which uses the pinned runtime's defaults; both are greedy, and the
   token limit is unverified on the runtime side. 600 of 600 runtime generations
-  end without a terminator, which the subsection above accounts for.
+  end without a terminator, which [What this run established that the table does not show](#what-this-run-established-that-the-table-does-not-show-1)
+  accounts for.
 - On `dynamic_wi8_afp32` only: the sample does not resolve that difference.
   `weight_only_wi8_afp32` carries no such line, and its table entry above says
   why — +0.0167 ±0.0113, resolved on 12 discordant.
@@ -1635,7 +1637,7 @@ decodes the reference greedily without it. On 2026-10-12, on litert-lm 0.18.0,
 the `dynamic_wi8_afp32` bundle verified against the same tuned checkpoint with
 the reference of 0.4.1 and with that of 0.4.2 gave the same figures both
 times: candidate 0.7700, reference 0.7700, cost 0.0000 on 8 discordant rows,
-which are the 0.18.0 figures published above. The candidate never decoded with a
+which are the 0.18.0 figures published in [The 0.17.1 re-measurements again on litert-lm 0.18.0](#the-0171-re-measurements-again-on-litert-lm-0180). The candidate never decoded with a
 penalty: LiteRT-LM applies none unless asked, and litetune does not ask.
 
 | | float | `dynamic_wi8_afp32` | `weight_only_wi8_afp32` |
@@ -1770,7 +1772,7 @@ start-token check below. Both report 0.5.1. From 1d6dee8 to the branch's head
 only the decision path changed, and `rendering.py`'s runtime-ids script moved
 into a shared function with the same body.
 
-The task, the rows, the recipe and the environments are the previous section's:
+The task, the rows, the recipe and the environments are those of [The two Qwen families, one size up](#the-two-qwen-families-one-size-up):
 the same 2,400 training and 600 held-out rows of split `0c7505b2b6f69ab1`,
 `--scorer exact-text`, prompt mode `runtime_rendered`. On all eight verifies the
 runtime and the reference rendered identical token ids on all 600 prompts.
@@ -1907,7 +1909,7 @@ tokens for that prompt. The exporter has no `lfm2` case and types the bundles
 
 **One Engine for every prompt answers as an Engine per prompt does.** LFM2's
 short convolutions carry state from token to token, as Qwen 3.5's
-linear-attention layers do (above). The int8 file through `verify`'s driver on one
+linear-attention layers do ([Three more families](#three-more-families-granite-41-minicpm5-and-qwen-35)). The int8 file through `verify`'s driver on one
 Engine for all 600 held-out prompts, and again with an Engine per prompt (a
 private copy of the rule with `engine_per_prompt_reason` set), gave the same
 text on all 600, on litert-lm 0.20.0, which carries LiteRT-LM's fix for #3165
@@ -1983,7 +1985,7 @@ It was not tuned or verified.
 
 ## More LiquidAI checkpoints: LFM2.5-230M, LFM2-700M and LFM2.5-2.6B
 
-Three more LFM checkpoints through the banking77 run of the section above, one from
+Three more LFM checkpoints through the banking77 run of [LiquidAI LFM2.5](#liquidai-lfm25), one from
 each rule: `LiquidAI/LFM2.5-230M` @ `40cb2ad3` (`lfm2.5`), `LiquidAI/LFM2-700M` @
 `86f49fc9` (`lfm2`) and `LiquidAI/LFM2.5-2.6B` @ `7141b56c` (`lfm2.5-2.6b`), each
 pinned with `--revision` and `--tokenizer-revision`, run on 2026-12-13: the 230M and
@@ -2180,8 +2182,8 @@ an Engine created under the same hint; LFM2.5-1.2B-Instruct was not run on a GPU
 ## NVIDIA Nemotron 3.5 Bolt E2B and E4B
 
 NVIDIA's post-trains of Gemma 4, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` @ `a72c56a6` and
-`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` @ `45cdd367`, through the banking77 run of the sections
-above, each beside the Gemma 4 checkpoint it was post-trained from, `google/gemma-4-E2B-it` @
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` @ `45cdd367`, through the banking77 run [the second family](#a-second-family-and-the-second-scorer)
+sets out, each beside the Gemma 4 checkpoint it was post-trained from, `google/gemma-4-E2B-it` @
 `4adf1574` and `google/gemma-4-E4B-it` @ `4ecc2ba6`, tuned and converted on 2026-12-14 by two builds of litetune with the same rules
 for these checkpoints, one on the GPU machine and one on the CPU machines. Every tune
 pinned with `--revision` and `--tokenizer-revision`; the same 2,400
@@ -2246,7 +2248,7 @@ the file moved the probe by 21.6 nats.
 
 Not measured: int4 by GPTQ on E4B, merged fp16 and int8 `.litertlm` files, a GPU candidate and a
 phone, a LoRA file on E4B (no base with slots is exported for it), and more than one seed. Tool
-calls through the runtime are measured [below](#nemotron-35-bolt-e2b-through-the-runtimes-tool-path).
+calls through the runtime are measured in [Nemotron 3.5 Bolt E2B through the runtime's tool path](#nemotron-35-bolt-e2b-through-the-runtimes-tool-path).
 
 ## What four bits cost
 
@@ -3860,8 +3862,8 @@ above, embedded again, at k=10 examples from the training rows, five draws.
 `fromLabelled` was fitted on the run's calibration split (rows never trained
 on, all in scope: the app accepts only labels that are options) with a 0.05
 budget. On CLINC150, out-of-scope requests are its 1,000 test `oos` rows.
-This embedding run's numbers for the default `crossFit` differ from the
-section above by up to 0.002.
+This embedding run's numbers for the default `crossFit` differ from
+[Abstention, as the app calibrates it](#abstention-as-the-app-calibrates-it) by up to 0.002.
 
 | banking77 | calibration | answered | right when answered | answered and right |
 |---|---|---|---|---|

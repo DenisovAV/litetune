@@ -18,8 +18,19 @@ import '../theme/brand.dart';
 /// checkpoint, and the panel's heading, "Where it has run", claims no more than that.
 /// The panel lists them in [RunTarget] order whatever order they are written
 /// in.
+///
+/// `slug` is the last segment of the run's own page, under its tab's path
+/// ([MeasuredCards.pagePath]): `qwen3-0-6b` is `/models/qwen3-0-6b`. Written
+/// out rather than derived from `name`, so renaming a card does not move a
+/// page, and with no `.`: jaspr refuses a route whose last segment has a
+/// suffix it was not told of, and writes one it was told of to a file of that
+/// name rather than to `index.html` (jaspr 0.23.4 `server_handler.dart:83-92`,
+/// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
+/// page's title says litetune converts the checkpoint to ([ModelFormat]).
 typedef MeasuredRun = ({
   String name,
+  String slug,
+  List<ModelFormat> formats,
   String what,
   String how,
   String hubId,
@@ -27,6 +38,24 @@ typedef MeasuredRun = ({
   String anchor,
   List<RanOn> runtimes,
 });
+
+/// What litetune converts a checkpoint to, as its page's title names it.
+///
+/// What the code takes, not what a run measured: a language model is
+/// [litertLm] by `convert litertlm` and [onnx] by `convert onnx` where
+/// `onnx_convert.SIZES` names it (`measured_cards_test.dart` reads that
+/// table); EmbeddingGemma 2 is a .litertlm; a robot policy is [litert] by
+/// `convert litertlm` and [onnx] by `convert onnx`.
+enum ModelFormat {
+  litertLm('LiteRT-LM'),
+  litert('LiteRT'),
+  onnx('ONNX');
+
+  const ModelFormat(this.label);
+
+  /// The name a title gives it.
+  final String label;
+}
 
 /// One runtime a checkpoint has run on, and the section that says so.
 typedef RanOn = ({RunTarget target, String anchor});
@@ -48,13 +77,19 @@ enum RunTarget {
   final String label;
 }
 
-/// The cards of measured runs, each opening a panel about its model.
+/// The cards of measured runs, each a link to its model's own page.
 ///
-/// One component for both halves of `/models`, so that a language model and
-/// an embedding model are presented the same way and a fix to the panel
-/// reaches both.
+/// One component for every tab of `/models`, so that a language model, an
+/// embedding model and a robot policy are presented the same way.
 ///
-/// Each card opens a panel. It says what the model is and what it is for,
+/// A card links to its page (`model_page.dart`), which says what the panel
+/// below says and shows the section of `MEASUREMENTS.md` that measured the
+/// run. The card itself still carries no score. Until the pages existed a card
+/// opened a panel, at `<page>#measured-<id>`, and those addresses were shared;
+/// the panels are kept, reachable by that fragment alone, so an old link
+/// opens what it opened before, with a link to the page added.
+///
+/// A panel says what the model is and what it is for,
 /// names the checkpoint the run actually used -- the Hub id and, where
 /// `MEASUREMENTS.md` pins one, the revision -- lists where that checkpoint has
 /// run, each runtime a link to the section that ran it, and links to the
@@ -65,7 +100,7 @@ enum RunTarget {
 /// its interval, its sample size and its refusals next to it.
 ///
 /// The panel opens over the page rather than under the card, and it does it
-/// with `:target` -- the card is a link to the panel's own id, and CSS shows
+/// with `:target` -- an old link names the panel's own id, and CSS shows
 /// that panel while the URL names it. No `@client` component, no island, no
 /// script: the site builds in `static` mode and this page is not the one that
 /// ends that. `<dialog>` would have been the semantically right element and
@@ -142,19 +177,23 @@ class MeasuredCards extends StatelessComponent {
       'measured-${model.hubId.split('/').last.toLowerCase()}';
 
   Component _card(MeasuredRun model) =>
-      a(classes: 'measured-card', href: '$page#${slugFor(model)}', [
+      a(classes: 'measured-card', href: pagePath(page, model), [
         span(classes: 'measured-card-model', [Component.text(model.name)]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
         // one row of the panel rather than the reason to open it.
         span(classes: 'measured-card-more', [
-          Component.text('what it is, and what it is for'),
+          Component.text('what it is, and what was measured'),
         ]),
       ]);
 
+  /// Where [run]'s own page is, for a card on the page at [page]:
+  /// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`.
+  static String pagePath(String page, MeasuredRun run) => '$page/${run.slug}';
+
   /// [runs] in [RunTarget] order, so every panel lists CPUs, then GPUs, then
   /// NPUs, however a card wrote them.
-  static List<RanOn> _inOrder(List<RanOn> runs) =>
+  static List<RanOn> inOrder(List<RanOn> runs) =>
       [...runs]..sort((x, y) => x.target.index.compareTo(y.target.index));
 
   Component _modal(MeasuredRun model) => div(
@@ -204,7 +243,7 @@ class MeasuredCards extends StatelessComponent {
               Component.text('Where it has run'),
             ]),
             span(classes: 'measured-card-runs', [
-              for (final (i, run) in _inOrder(model.runtimes).indexed) ...[
+              for (final (i, run) in inOrder(model.runtimes).indexed) ...[
                 if (i > 0) Component.text(' · '),
                 a(href: '/measurements#${run.anchor}', [
                   Component.text(run.target.label),
@@ -213,6 +252,7 @@ class MeasuredCards extends StatelessComponent {
             ]),
           ]),
         div(classes: 'measured-card-links', [
+          a(href: pagePath(page, model), [Component.text('Its page')]),
           a(
             href: 'https://huggingface.co/${model.hubId}',
             attributes: _newTab,

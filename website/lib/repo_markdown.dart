@@ -16,7 +16,7 @@ import 'package:markdown/markdown.dart' as md;
 
 import 'changelog/changelog_page.dart';
 import 'docs/docs_index.dart';
-import 'seo.dart' show kRepositoryUrl;
+import 'seo.dart' show kRepositoryUrl, kSiteOrigin;
 import 'theme/brand.dart';
 
 /// GitHub's anchor for a heading: lower case, punctuation other than `-` and
@@ -52,11 +52,15 @@ String _unescaped(String text) => text
 /// - a file in `docs/` that has a page is that page, `MEASUREMENTS.md` is
 ///   `/measurements` and `CHANGELOG.md` is `/changelog`, fragment kept;
 /// - `README.md` is the repository's front page on GitHub, which renders it
-///   and gives its headings the same anchors;
+///   and gives its headings the same anchors -- but for its quickstart
+///   section's own heading, which is a page here ([Quickstart]); a link to a
+///   heading inside that section still goes to GitHub, which has it too;
 /// - anything else in the repository is that path on GitHub's `main`;
 /// - a URL to a file of this repository on GitHub's `main`
 ///   (`https://github.com/DenisovAV/litetune/blob/main/docs/data.md`) is read
-///   as that file's path, so it lands on its page here as a relative link does.
+///   as that file's path, so it lands on its page here as a relative link does;
+/// - a URL on this site (`https://litetune.dev/docs/data#your-data`), which
+///   README.md writes for its docs pages, is that page's path.
 ///
 /// A `?query` on a repository path is dropped: GitHub ignores one on a file
 /// link (`?plain=1` aside, which shows the same file), and no page here reads
@@ -73,6 +77,11 @@ String repoHref(String href, {required String source, required String page}) {
       source: source,
       page: page,
     );
+  }
+  // This site's own pages, written as URLs for the same reason: the path,
+  // so a link between two pages here stays one and the link checks see it.
+  if (href.startsWith('$kSiteOrigin/')) {
+    return href.substring(kSiteOrigin.length);
   }
   if (_hasScheme(href)) return href;
   final hash = href.indexOf('#');
@@ -109,6 +118,8 @@ String repoHref(String href, {required String source, required String page}) {
       return '/measurements$fragment';
     case 'CHANGELOG.md':
       return '/changelog$fragment';
+    case 'README.md' when fragment == '#${Quickstart.anchor}':
+      return Quickstart.path;
     case 'README.md':
     case '':
       return '$kRepositoryUrl$fragment';
@@ -150,6 +161,101 @@ class RepoMarkdown {
     required String source,
     required String page,
   }) {
+    final (nodes, ids) = _parsed(markdown, source: source, page: page);
+    return RepoMarkdown._fromNodes(nodes, ids, source);
+  }
+
+  /// One section of [markdown], the file at [source]: the heading whose id is
+  /// [anchor] and everything after it up to the next heading of its level or
+  /// higher, so a `##` section carries its `###` subsections.
+  ///
+  /// The file is parsed whole and then cut, not cut and then parsed: every
+  /// heading keeps the id it has on the file's own page -- a repeated heading
+  /// is suffixed by its place in the file, which the section alone cannot
+  /// know -- and a reference link resolves against a definition anywhere in
+  /// the file. Links go through [repoHref] as they do for the whole file at
+  /// [page], so a bare `#x` names the file's own page.
+  ///
+  /// Headings are shifted so the section's own becomes an `h[level]`: at 1 it
+  /// is the [title], as a file's `# ` heading is, and at 2 it opens the
+  /// [body] under a page's own `<h1>`. A heading the shift would take past
+  /// `h6` stays an `h6`. Refused when no heading has the id.
+  ///
+  /// [elsewhere], when given, is where the file's own page is, for a section
+  /// shown at [page] without the rest of its file: a bare `#x` naming a
+  /// heading outside the section goes to `[elsewhere]#x` rather than to
+  /// `[page]#x`, which would name nothing.
+  factory RepoMarkdown.section(
+    String markdown, {
+    required String source,
+    required String page,
+    required String anchor,
+    required int level,
+    String? elsewhere,
+  }) {
+    final (nodes, _) = _parsed(markdown, source: source, page: page);
+    final start = nodes.indexWhere(
+      (node) => _level(node) != null && _id(node) == anchor,
+    );
+    if (start < 0) {
+      throw StateError('$source has no heading with the id "$anchor"');
+    }
+    final own = _level(nodes[start])!;
+    var end = start + 1;
+    while (end < nodes.length && (_level(nodes[end]) ?? 7) > own) {
+      end++;
+    }
+    final shift = level - own;
+    final section = [
+      for (final node in nodes.sublist(start, end))
+        if (_level(node) case final at? when node is md.Element)
+          md.Element('h${(at + shift).clamp(1, 6)}', node.children)
+            ..attributes.addAll(node.attributes)
+        else
+          node,
+    ];
+    final ids = <String>[];
+    void collect(md.Node node) {
+      if (node is! md.Element) return;
+      if (_level(node) != null) ids.add(_id(node)!);
+      (node.children ?? const <md.Node>[]).forEach(collect);
+    }
+
+    section.forEach(collect);
+    if (elsewhere != null) {
+      void redirect(md.Node node) {
+        if (node is! md.Element) return;
+        final href = node.attributes['href'];
+        if (node.tag == 'a' && href != null && href.startsWith('$page#')) {
+          final fragment = href.substring(page.length + 1);
+          if (!ids.contains(fragment)) {
+            node.attributes['href'] = '$elsewhere#$fragment';
+          }
+        }
+        (node.children ?? const <md.Node>[]).forEach(redirect);
+      }
+
+      section.forEach(redirect);
+    }
+    return RepoMarkdown._fromNodes(section, ids, source);
+  }
+
+  /// A heading's level, 1 to 6, or null for anything else.
+  static int? _level(md.Node node) =>
+      node is md.Element && RegExp(r'^h[1-6]$').hasMatch(node.tag)
+      ? int.parse(node.tag.substring(1))
+      : null;
+
+  static String? _id(md.Node node) =>
+      node is md.Element ? node.attributes['id'] : null;
+
+  /// [markdown] parsed, every heading given its GitHub id and every link
+  /// rewritten for [page]; with the ids, in file order.
+  static (List<md.Node>, List<String>) _parsed(
+    String markdown, {
+    required String source,
+    required String page,
+  }) {
     final nodes = md.Document(
       extensionSet: md.ExtensionSet.gitHubFlavored,
     ).parse(markdown);
@@ -184,7 +290,17 @@ class RepoMarkdown {
     }
 
     nodes.forEach(visit);
+    return (nodes, ids);
+  }
 
+  /// [nodes] as a page: a leading `h1` is the title, the rest the body, held
+  /// to the allowlist; [ids] are the ids of the headings among them.
+  factory RepoMarkdown._fromNodes(
+    List<md.Node> nodes,
+    List<String> ids,
+    String source,
+  ) {
+    nodes = [...nodes];
     var title = '';
     var titleId = '';
     var rawTitle = '';

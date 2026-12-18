@@ -15,6 +15,7 @@ import 'dart:io';
 
 import 'docs/docs_index.dart';
 import 'docs/docs_overview.dart';
+import 'models/model_page.dart';
 import 'repo_markdown.dart';
 
 /// The repository root, found from the working directory `jaspr build` runs in.
@@ -154,6 +155,15 @@ final Map<String, List<String>> pageSources = {
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/robots': ['website/lib/models', 'website/lib/seo.dart'],
+  // A model's page renders a section of MEASUREMENTS.md: the whole file dates
+  // it, since which part of the file is that section is the file's to say.
+  for (final entry in kModelPages)
+    entry.path: [
+      'MEASUREMENTS.md',
+      'website/lib/models',
+      'website/lib/repo_markdown.dart',
+      'website/lib/seo.dart',
+    ],
   '/changelog': [
     'CHANGELOG.md',
     'website/lib/changelog',
@@ -171,6 +181,14 @@ final Map<String, List<String>> pageSources = {
   DocsOverview.path: [
     'README.md',
     for (final entry in kDocs) entry.source,
+    'website/lib/docs',
+    'website/lib/repo_markdown.dart',
+    'website/lib/seo.dart',
+  ],
+  // README.md's quickstart section: the README dates it, as a docs file
+  // dates its page.
+  Quickstart.path: [
+    Quickstart.source,
     'website/lib/docs',
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',

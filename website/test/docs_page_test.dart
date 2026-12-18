@@ -114,6 +114,13 @@ void main() {
             titles: docsTitles,
           ),
         ),
+      Quickstart.path: await _render(
+        DocsPage.quickstart(
+          version: packageVersion,
+          readme: readme,
+          titles: docsTitles,
+        ),
+      ),
       '/measurements': await _render(
         MeasurementsPage(version: packageVersion, markdown: measurements),
       ),
@@ -366,8 +373,121 @@ void main() {
         '/measurements',
       );
       expect(
+        from('README.md', '$kSiteOrigin/docs/models#language-models'),
+        '/docs/models#language-models',
+      );
+      expect(
         from('README.md', '$kRepositoryUrl/blob/main/CONTRIBUTING.md'),
         '$kRepositoryUrl/blob/main/CONTRIBUTING.md',
+      );
+    });
+  });
+
+  group('a section of a file', () {
+    const file =
+        '# T\n\n## A\n\n### Notes\n\nx [r][ref]\n\n## B\n\n'
+        '### Notes\n\ny [here](#a)\n\n#### Deep\n\n## C\n\nz\n\n'
+        '[ref]: docs/data.md\n';
+
+    RepoMarkdown cut(String anchor, int level) => RepoMarkdown.section(
+      file,
+      source: 'MEASUREMENTS.md',
+      page: '/measurements',
+      anchor: anchor,
+      level: level,
+    );
+
+    test('runs to the next heading of its level, subsections included', () {
+      final b = cut('b', 2);
+      expect(b.ids, ['b', 'notes-1', 'deep']);
+      expect(b.body, contains('y '));
+      expect(b.body, isNot(contains('z')));
+      expect(b.body, isNot(contains('x ')));
+    });
+
+    test("keeps the whole file's ids, links and reference definitions", () {
+      // `Notes` under B is the file's second, so its id is suffixed.
+      expect(cut('b', 2).body, contains('<h3 id="notes-1">'));
+      expect(cut('b', 2).body, contains('href="/measurements#a"'));
+      expect(cut('a', 2).body, contains('href="/docs/data"'));
+    });
+
+    test('shifts its headings so its own is the level asked for', () {
+      final one = cut('b', 1);
+      expect(one.title, 'B');
+      expect(one.titleId, 'b');
+      expect(one.body, contains('<h2 id="notes-1">'));
+      expect(one.body, contains('<h3 id="deep">'));
+      final three = cut('notes-1', 3);
+      expect(three.body, startsWith('<h3 id="notes-1">'));
+      expect(three.body, contains('<h4 id="deep">'));
+    });
+
+    test('sends a fragment outside it to the whole file, when told where', () {
+      final b = RepoMarkdown.section(
+        file,
+        source: 'README.md',
+        page: '/docs/x',
+        anchor: 'b',
+        level: 1,
+        elsewhere: kRepositoryUrl,
+      );
+      expect(b.body, contains('href="$kRepositoryUrl#a"'));
+      expect(cut('b', 1).body, contains('href="/measurements#a"'));
+    });
+
+    test('is refused for an id no heading has', () {
+      expect(() => cut('nope', 2), throwsStateError);
+    });
+  });
+
+  group('the quickstart at /docs/quickstart', () {
+    final rendered = DocsPage.renderQuickstart(readme);
+
+    test("is the README's section, its heading the h1 with GitHub's id", () {
+      final html = pages[Quickstart.path]!;
+      expect(RegExp('<h1[\\s>]').allMatches(html), hasLength(1));
+      expect(rendered.title, 'From your data to a shippable bundle');
+      expect(rendered.titleId, Quickstart.anchor);
+      expect(html, contains('<h1 id="${Quickstart.anchor}"'));
+      // Every id the README gives a heading of the section, and no other.
+      final readmeIds = _pythonSlugs(readme);
+      expect(rendered.ids.first, Quickstart.anchor);
+      expect(readmeIds, containsAll(rendered.ids));
+      expect(rendered.ids, contains('a-classifier-text-in-one-label-out'));
+      // Its subsections are a level up, under the page's h1.
+      expect(html, contains('<h2 id="a-classifier-text-in-one-label-out"'));
+    });
+
+    test('opens with how to install it, and only the quickstart does', () {
+      final html = pages[Quickstart.path]!;
+      expect(html, contains('<code>pip install litetune</code>'));
+      expect(html, contains('href="${DocsPage.installDetails}"'));
+      for (final entry in kDocs) {
+        expect(pages[entry.path], isNot(contains('class="docs-install"')));
+      }
+    });
+
+    test('points at nothing the page does not show', () {
+      final text = rendered.body.replaceAll(RegExp(r'<[^>]*>'), '');
+      expect(text, isNot(matches(RegExp(r'\b(above|previous)\b'))));
+      expect(text, isNot(contains('recording')));
+    });
+
+    test('stops where the next section of the README starts', () {
+      expect(rendered.body, contains('litetune convert onnx'));
+      expect(rendered.body, isNot(contains('id="language-models"')));
+      expect(rendered.body, isNot(contains('id="install"')));
+    });
+
+    test('a docs link to the section lands on the page', () {
+      expect(
+        repoHref(
+          '../README.md#${Quickstart.anchor}',
+          source: 'docs/tasks.md',
+          page: '/docs/tasks',
+        ),
+        Quickstart.path,
       );
     });
   });
@@ -392,14 +512,18 @@ void main() {
     });
 
     test(
-      'points to the README quickstart and the first page, nothing else',
+      'points to the quickstart, here then in the README, and the first page',
       () {
         final html = pages[DocsOverview.path]!;
         final start = RegExp(
           r'<p class="docs-start">(.*?)</p>',
           dotAll: true,
         ).firstMatch(html)!.group(1)!;
-        expect(_hrefs(start), [QuickStart.readmeUrl, kDocs.first.path]);
+        expect(_hrefs(start), [
+          Quickstart.path,
+          QuickStart.readmeUrl,
+          kDocs.first.path,
+        ]);
       },
     );
 
@@ -433,6 +557,15 @@ void main() {
           '${defs.join('\n')}\n';
       final summaries = DocsOverview.summariesIn(fake);
       expect(summaries.keys, names);
+      // README.md links the site's pages, by absolute URL.
+      final onSite = fake.replaceAllMapped(
+        RegExp(
+          r'https://github\.com/DenisovAV/litetune/blob/main/docs/(\w+)\.md',
+        ),
+        (m) => '$kSiteOrigin/docs/${m.group(1)}',
+      );
+      expect(onSite, isNot(fake));
+      expect(DocsOverview.summariesIn(onSite).keys, names);
       expect(DocsOverview.renderSummary(summaries[names[0]]!), 'line 0');
       expect(
         DocsOverview.renderSummary(summaries[names[1]]!),
@@ -441,13 +574,13 @@ void main() {
       );
     });
 
-    test('is not in the pager, which starts at the first page', () {
-      final first = pages[kDocs.first.path]!;
+    test('is not in the pager, which starts at the quickstart', () {
+      final first = pages[Quickstart.path]!;
       final pager = RegExp(
         r'<nav class="docs-pager"[^>]*>(.*?)</nav>',
         dotAll: true,
       ).firstMatch(first)!.group(1)!;
-      expect(_hrefs(pager), [kDocs[1].path]);
+      expect(_hrefs(pager), [kDocs.first.path]);
     });
 
     test('is what the site nav and footer link as Docs', () async {
@@ -482,22 +615,23 @@ void main() {
       },
     );
 
-    for (final entry in kDocs) {
-      test('${entry.path} lists every page, in order, itself current', () {
-        final html = pages[entry.path]!;
+    for (final path in [Quickstart.path, for (final e in kDocs) e.path]) {
+      test('$path lists every page, in order, itself current', () {
+        final html = pages[path]!;
         final nav = RegExp(
           r'<nav class="docs-nav"[^>]*>(.*?)</nav>',
           dotAll: true,
         ).firstMatch(html)!.group(1)!;
         expect(_hrefs(nav), [
           DocsOverview.path,
+          Quickstart.path,
           for (final other in kDocs) other.path,
         ]);
         final current = [
           for (final tag in _anchors(nav))
             if (tag.contains('aria-current="page"')) _hrefs(tag).single,
         ];
-        expect(current, [entry.path]);
+        expect(current, [path]);
         for (final other in kDocs) {
           expect(nav, contains(docsTitles[other.name]));
         }
@@ -505,14 +639,17 @@ void main() {
     }
 
     test('the pager steps to the page before and the page after', () {
-      final first = pages[kDocs.first.path]!;
+      final first = pages[Quickstart.path]!;
+      final second = pages[kDocs.first.path]!;
       final last = pages[kDocs.last.path]!;
       List<String> linked(String html, String cls) => [
         for (final tag in _anchors(html))
           if (tag.contains('class="$cls"')) _hrefs(tag).single,
       ];
       expect(linked(first, 'docs-prev'), isEmpty);
-      expect(linked(first, 'docs-next'), [kDocs[1].path]);
+      expect(linked(first, 'docs-next'), [kDocs.first.path]);
+      expect(linked(second, 'docs-prev'), [Quickstart.path]);
+      expect(linked(second, 'docs-next'), [kDocs[1].path]);
       expect(linked(last, 'docs-next'), isEmpty);
       expect(linked(last, 'docs-prev'), [kDocs[kDocs.length - 2].path]);
     });

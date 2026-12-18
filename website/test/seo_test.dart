@@ -17,6 +17,7 @@ import 'package:litetune_website/llms_txt.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/not_found/not_found_page.dart';
 import 'package:litetune_website/project.dart';
@@ -46,9 +47,11 @@ final _routes = {
   ModelsTab.llm.path,
   ModelsTab.embeddings.path,
   ModelsTab.robots.path,
+  for (final entry in kModelPages) entry.path,
   '/changelog',
   '/measurements',
   '/docs',
+  Quickstart.path,
   for (final entry in kDocs) entry.path,
   kLlmsTxtPath,
   kLlmsFullTxtPath,
@@ -63,8 +66,13 @@ final _sitemapRoutes = _routes.difference({
   '/404.html',
 });
 
+/// The model pages, which `test/model_pages_test.dart` checks in full.
+final _modelPaths = {for (final entry in kModelPages) entry.path};
+
 /// Every page's (title, description), as `main.server.dart` pairs them.
 final _pages = {
+  for (final entry in kModelPages)
+    entry.path: (modelPageTitle(entry), modelPageDescription(entry)),
   '/': (kLandingTitle, kLandingDescription),
   ModelsTab.llm.path: (kModelsTitle, kModelsDescription),
   ModelsTab.embeddings.path: (kEmbeddingsTitle, kEmbeddingsDescription),
@@ -72,6 +80,7 @@ final _pages = {
   '/changelog': (kChangelogTitle, kChangelogDescription),
   '/measurements': (kMeasurementsTitle, kMeasurementsDescription),
   '/docs': (kDocsOverviewTitle, kDocsOverviewDescription),
+  Quickstart.path: (kQuickstartTitle, kQuickstartDescription),
   for (final entry in kDocs)
     entry.path: (kDocsTitles[entry.name]!, kDocsDescriptions[entry.name]!),
 };
@@ -131,16 +140,15 @@ void main() {
       }
       // The keyword first: nobody searches the name yet.
       expect(kLandingTitle, startsWith('Fine-tune'));
+      // What it does to which models, and every runtime `convert` writes for.
       for (final word in [
-        'Open-source',
-        'full or',
-        'LoRA',
-        'Gemma',
-        'Qwen',
-        'on-device',
+        'Fine-tune',
+        'small language models',
+        'robot policies',
         'LiteRT-LM',
         'ONNX Runtime GenAI',
-        'float model',
+        'LiteRT,',
+        'against the original',
       ]) {
         expect(kLandingDescription, contains(word));
       }
@@ -148,10 +156,28 @@ void main() {
       expect(kLandingDescription, isNot(contains('with LoRA')));
     });
 
+    // `Document.meta` writes the description; these two are the previews'.
+    test('a page states its description in both preview tags', () async {
+      final html = await _render(
+        Component.fragment(
+          seoHead(title: kLandingTitle, description: kLandingDescription),
+        ),
+      );
+      for (final tag in [
+        'property="og:description"',
+        'name="twitter:description"',
+      ]) {
+        expect(html, contains('$tag content="$kLandingDescription"'));
+      }
+    });
+
     // What a results page shows before it cuts: about 60 characters of a
-    // title and about 155 of a description. Over that, the end is lost.
+    // title and about 155 of a description. Over that, the end is lost. A
+    // model page's title takes the owner's longer shape (`modelPageTitle`),
+    // its description the same limit (`model_pages_test.dart`).
     for (final MapEntry(key: path, value: (title, description))
         in _pages.entries) {
+      if (_modelPaths.contains(path)) continue;
       test('$path fits a results page', () {
         expect(title.length, lessThanOrEqualTo(60), reason: title);
         expect(description.length, lessThanOrEqualTo(155), reason: description);
@@ -228,6 +254,18 @@ void main() {
             entry: entry,
             markdown: docsMarkdown[entry.name]!,
             titles: docsTitles,
+          ),
+        DocsPage.quickstart(
+          version: '0.0.0',
+          readme: readme,
+          titles: docsTitles,
+        ),
+        for (final entry in kModelPages)
+          ModelPage(
+            version: '0.0.0',
+            entry: entry,
+            heading: modelPageHeading(entry),
+            measurements: measurements,
           ),
         const NotFoundPage(version: '0.0.0'),
       ];
@@ -316,6 +354,11 @@ void main() {
       expect(json['downloadUrl'], 'https://pypi.org/project/litetune/');
       expect(json['sameAs'], [kRepositoryUrl, kPypiUrl]);
       expect(json['programmingLanguage'], 'Python');
+      expect(json['name'], 'litetune');
+      expect(json['applicationCategory'], 'DeveloperApplication');
+      expect(json['operatingSystem'], 'Linux, macOS, Windows');
+      // schema.org's `license` is a URL or a CreativeWork, not a bare SPDX id.
+      expect(json['license'], 'https://spdx.org/licenses/Apache-2.0.html');
       expect(json['keywords'], allOf(contains('LoRA'), contains('LiteRT-LM')));
       expect(
         applicationJsonLd(description: 'd').containsKey('softwareVersion'),
@@ -474,11 +517,13 @@ void main() {
   });
 
   group('the not-found page', () {
+    // But the model pages: each tab it links links its cards' pages.
     test('links every page the sitemap lists, and only those', () {
       final page = NotFoundPage(version: '0.0.0', docsTitles: docsTitles);
       final paths = [for (final (path, _) in page.allLinks) path];
-      expect(paths.toSet(), _sitemapRoutes);
-      expect(paths, hasLength(_sitemapRoutes.length));
+      final listed = _sitemapRoutes.difference(_modelPaths);
+      expect(paths.toSet(), listed);
+      expect(paths, hasLength(listed.length));
     });
 
     test('has one h1 and the site around it', () async {
@@ -508,6 +553,11 @@ void main() {
       for (final entry in kDocs) {
         expect(pageSources[entry.path], contains(entry.source));
         expect(pageSources[entry.path], contains('website/lib/docs'));
+      }
+      expect(pageSources[Quickstart.path], contains('README.md'));
+      for (final path in _modelPaths) {
+        expect(pageSources[path], contains('MEASUREMENTS.md'));
+        expect(pageSources[path], contains('website/lib/models'));
       }
       // The landing teaser counts the cards.
       expect(pageSources['/'], contains('website/lib/models'));

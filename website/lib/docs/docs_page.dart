@@ -1,36 +1,67 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
+import '../landing/sections/hero.dart';
 import '../landing/sections/nav_bar.dart';
 import '../landing/sections/site_footer.dart';
 import '../repo_markdown.dart';
+import '../seo.dart' show kRepositoryUrl;
 import '../theme/brand.dart';
 import 'docs_index.dart';
 
-/// `/docs/<name>`: `docs/<name>.md`, rendered once at build time.
+/// `/docs/<name>`: `docs/<name>.md`, rendered once at build time; and
+/// `/docs/quickstart`, the README's quickstart section ([Quickstart]).
 ///
 /// The file is the page, as `MEASUREMENTS.md` is `/measurements`: its `# `
 /// heading is the `<h1>`, every heading carries the id GitHub gives it, and a
 /// link between two docs files is a link between two pages here
-/// ([RepoMarkdown], [repoHref]). Beside it, every docs page in reading order,
-/// and at its foot the one before and the one after.
+/// ([RepoMarkdown], [repoHref]). Beside it, every docs page in reading order
+/// -- the quickstart first, then [kDocs] -- and at its foot the one before
+/// and the one after.
 class DocsPage extends StatelessComponent {
-  const DocsPage({
+  /// The page for [entry], rendered from [markdown], its file.
+  DocsPage({
     required this.version,
-    required this.entry,
-    required this.markdown,
+    required DocsEntry entry,
+    required String markdown,
     required this.titles,
     super.key,
-  });
+  }) : path = entry.path,
+       source = entry.source,
+       rendered = render(entry, markdown),
+       installs = false;
+
+  /// The quickstart, rendered from [readme], README.md as written.
+  DocsPage.quickstart({
+    required this.version,
+    required String readme,
+    required this.titles,
+    super.key,
+  }) : path = Quickstart.path,
+       source = Quickstart.source,
+       rendered = renderQuickstart(readme),
+       installs = true;
 
   /// The package version, shown in the nav bar.
   final String version;
 
-  /// Which page this is.
-  final DocsEntry entry;
+  /// Where this page is.
+  final String path;
 
-  /// The contents of `docs/<name>.md`.
-  final String markdown;
+  /// The file it renders, for a refusal to name.
+  final String source;
+
+  /// The page's text.
+  final RepoMarkdown rendered;
+
+  /// Whether a line on installing litetune leads the text: the quickstart
+  /// does, because README.md puts its `## Install` section before it and the
+  /// page shows the one section. The commands are the hero's
+  /// ([Hero.installCommands]); the details are on the reference page.
+  final bool installs;
+
+  /// The anchor of *Install in detail* in docs/reference.md.
+  static const installDetails = '/docs/reference#install-in-detail';
 
   /// Every docs page's title by name: each file's `# ` heading
   /// (`project.dart`'s `docsTitles`).
@@ -40,17 +71,32 @@ class DocsPage extends StatelessComponent {
   static RepoMarkdown render(DocsEntry entry, String markdown) =>
       RepoMarkdown.render(markdown, source: entry.source, page: entry.path);
 
-  String _title(DocsEntry other) => titles[other.name] ?? other.name;
+  /// README.md's quickstart section, its heading as the title.
+  static RepoMarkdown renderQuickstart(String readme) => RepoMarkdown.section(
+    readme,
+    source: Quickstart.source,
+    page: Quickstart.path,
+    anchor: Quickstart.anchor,
+    level: 1,
+    elsewhere: kRepositoryUrl,
+  );
+
+  /// Every page the nav lists and the pager steps through, as (path, label):
+  /// the quickstart, then each file in [kDocs] by its title.
+  static List<(String, String)> readingOrder(Map<String, String> titles) => [
+    (Quickstart.path, Quickstart.label),
+    for (final entry in kDocs) (entry.path, titles[entry.name] ?? entry.name),
+  ];
 
   @override
   Component build(BuildContext context) {
-    final rendered = render(entry, markdown);
     if (rendered.title.isEmpty) {
-      throw StateError('${entry.source} does not open with a `# ` title');
+      throw StateError('$source does not open with a `# ` title');
     }
-    final at = kDocs.indexWhere((other) => other.name == entry.name);
-    final previous = at > 0 ? kDocs[at - 1] : null;
-    final next = at + 1 < kDocs.length ? kDocs[at + 1] : null;
+    final order = readingOrder(titles);
+    final at = order.indexWhere((page) => page.$1 == path);
+    final previous = at > 0 ? order[at - 1] : null;
+    final next = at + 1 < order.length ? order[at + 1] : null;
     return div(classes: 'page', [
       NavBar(version: version),
       main_(classes: 'content', [
@@ -63,14 +109,14 @@ class DocsPage extends StatelessComponent {
                 a(href: '/docs', [Component.text('Docs')]),
               ]),
               ol([
-                for (final other in kDocs)
+                for (final (otherPath, label) in order)
                   li([
                     a(
-                      href: other.path,
-                      attributes: other.name == entry.name
+                      href: otherPath,
+                      attributes: otherPath == path
                           ? const {'aria-current': 'page'}
                           : null,
-                      [Component.text(_title(other))],
+                      [Component.text(label)],
                     ),
                   ]),
               ]),
@@ -84,6 +130,17 @@ class DocsPage extends StatelessComponent {
             // a newline is how jaspr recognises parsed HTML and stops
             // indenting it, which otherwise rewrites every newline inside a
             // `<pre>`.
+            if (installs)
+              p(classes: 'docs-install', [
+                Component.text('First install it: '),
+                for (final (i, command) in Hero.installCommands.indexed) ...[
+                  if (i > 0) Component.text(' or '),
+                  code([Component.text(command)]),
+                ],
+                Component.text('. Which Python each stage needs: '),
+                a(href: installDetails, [Component.text('Install in detail')]),
+                Component.text('.'),
+              ]),
             div(classes: 'docs-body', [
               Component.text('\n'),
               RawText(rendered.body),
@@ -92,17 +149,17 @@ class DocsPage extends StatelessComponent {
               classes: 'docs-pager',
               attributes: const {'aria-label': 'Previous and next'},
               [
-                if (previous != null)
-                  a(href: previous.path, classes: 'docs-prev', [
+                if (previous case (final previousPath, final label))
+                  a(href: previousPath, classes: 'docs-prev', [
                     span(
                       attributes: const {'aria-hidden': 'true'},
                       [Component.text('← ')],
                     ),
-                    Component.text(_title(previous)),
+                    Component.text(label),
                   ]),
-                if (next != null)
-                  a(href: next.path, classes: 'docs-next', [
-                    Component.text(_title(next)),
+                if (next case (final nextPath, final label))
+                  a(href: nextPath, classes: 'docs-next', [
+                    Component.text(label),
                     span(
                       attributes: const {'aria-hidden': 'true'},
                       [Component.text(' →')],
@@ -169,6 +226,22 @@ class DocsPage extends StatelessComponent {
     ),
     css('.docs-title code').styles(fontFamily: Brand.fontMono),
     ...repoMarkdownStyles('.docs-body'),
+    css('.docs-install').styles(
+      color: Brand.body,
+      lineHeight: 1.65.em,
+      margin: Margin.zero,
+      raw: const {'max-width': '80ch'},
+    ),
+    css('.docs-install code').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.85.em,
+      color: Brand.ink,
+      backgroundColor: Brand.surface,
+      padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
+    ),
+    css(
+      '.docs-install a',
+    ).styles(color: Brand.ink, raw: const {'text-underline-offset': '3px'}),
     css('.docs-pager').styles(
       display: Display.flex,
       justifyContent: JustifyContent.spaceBetween,

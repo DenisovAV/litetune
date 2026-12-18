@@ -6,6 +6,8 @@ import 'package:jaspr/jaspr.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
+import 'models/model_page.dart';
+import 'models/models_page.dart';
 
 /// Canonical production origin. Every SEO tag points here rather than at a
 /// hosting-provider URL, so indexing settles on the custom domain.
@@ -13,7 +15,12 @@ const String kSiteOrigin = 'https://litetune.dev';
 
 /// Platforms on which at least one litetune stage is supported. The landing
 /// page separately names where the complete five-stage pipeline runs.
-const String kOperatingSystems = 'macOS, Linux, Windows';
+const String kOperatingSystems = 'Linux, macOS, Windows';
+
+/// The licence, as SPDX publishes it. schema.org's `license` takes a URL or a
+/// CreativeWork, not a bare identifier, so the JSON-LD gives the URL of
+/// `Apache-2.0` on spdx.org.
+const String kLicenseUrl = 'https://spdx.org/licenses/Apache-2.0.html';
 
 /// Where the source lives and where the package is published. The JSON-LD
 /// names both, and `/llms.txt` links them.
@@ -75,20 +82,22 @@ const String kSummary =
 /// stay within ~155. `test/seo_test.dart` holds both limits. None carries a
 /// score: numbers live on `/measurements` alone.
 ///
-/// The landing description names the method both ways because `tune` takes
-/// both for a language model: `--method full`, the default, and `--method
-/// lora` (`tune.METHODS`). It says "LLMs" because EmbeddingGemma 2
-/// takes neither: its tune is a full fine-tune with a fixed recipe
-/// (`cli._LLM_ONLY_TUNE_FLAGS`). It names both runtimes because `convert`
-/// has one subcommand for each, as [kSummary] does; at 155 characters it is
-/// at the limit, hence "vs".
+/// The landing description is the owner's sentence (2026-12-18). It names
+/// the three runtimes `convert` writes for: LiteRT-LM and ONNX Runtime GenAI
+/// for a language model (`convert litertlm`, `convert onnx`), LiteRT for a
+/// robot policy (`convert litertlm` of SmolVLA or GR00T N1.7). It is the
+/// page's `og:description` and `twitter:description` too ([seoHead] passes
+/// one string to all three), so a link preview and a results page say the
+/// same thing. It is not [kSummary]: that sentence describes the application
+/// in the JSON-LD and opens `/llms.txt`, and has room for what this one leaves
+/// out -- a whole model or a LoRA file, the NPU, the simulator.
 const String kLandingTitle =
     'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
-    'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert for on-device LiteRT-LM or ONNX Runtime GenAI, check '
-    'vs float model.';
+    'Fine-tune small language models and robot policies, convert them to '
+    'LiteRT-LM, ONNX Runtime GenAI or LiteRT, and check the result against '
+    'the original.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 
@@ -155,6 +164,61 @@ const String kRobotsDescription =
     'SmolVLA and GR00T N1.7 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
 
+/// A model page's `<h1>`, and its title before the site's name: the model,
+/// what litetune does to it, the formats it converts it to ([ModelFormat],
+/// none it does not) and what the page measures.
+///
+/// The shape is the owner's (2026-12-18): "Qwen3 0.6B fine-tuned for
+/// LiteRT-LM and ONNX: conversion cost". Every language-model and embedding
+/// run behind a card is a fine-tune, so the word is the run's; a robot
+/// policy's card is a checkpoint its publisher fine-tuned and litetune
+/// converted, so its page says "converted", and it measures task success in
+/// LIBERO's simulator rather than a cost on held-out rows.
+String modelPageHeading(ModelPageEntry entry) {
+  final run = entry.run;
+  final formats = _list([for (final format in run.formats) format.label]);
+  return entry.tab == ModelsTab.robots
+      ? '${run.name} converted for $formats: task success'
+      : '${run.name} fine-tuned for $formats: conversion cost';
+}
+
+/// A model page's `<title>`. Longer than the 60 characters the other titles
+/// keep to, by the shape above: a results page cuts the site's name first.
+String modelPageTitle(ModelPageEntry entry) =>
+    '${modelPageHeading(entry)} — litetune';
+
+/// A model page's description: the task its run measured, the formats
+/// litetune converts it to, the held-out count, and no score.
+///
+/// The task is read off the card's scorer: every exact-text card is a
+/// banking77 fine-tune and FunctionGemma's tool-call card a tool-call one
+/// (`model_pages_test.dart` holds each page's section to the word); the
+/// count is the card's own (`how`).
+String modelPageDescription(ModelPageEntry entry) {
+  final run = entry.run;
+  final formats = _list([for (final format in run.formats) format.label]);
+  final rows = RegExp(r'([\d,]+) held-out rows').firstMatch(run.how)?.group(1);
+  final measured = rows == null ? '' : ' on $rows held-out rows';
+  return switch (entry.tab) {
+    ModelsTab.llm =>
+      '${run.name} fine-tuned ${modelTask(run)}, converted to $formats: '
+          'conversion cost$measured, with intervals.',
+    ModelsTab.embeddings =>
+      '${run.name} fine-tuned as an on-device decider, written into a '
+          '$formats file: what conversion cost$measured, with intervals.',
+    ModelsTab.robots =>
+      '${run.name} converted by litetune to $formats: task success in LIBERO '
+          'against the float policy, with intervals.',
+  };
+}
+
+/// What a language model's measured run was fine-tuned for, from its scorer.
+String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
+    ? 'for tool calls'
+    : run.how.startsWith('exact-text')
+    ? 'as a banking77 intent classifier'
+    : throw StateError('${run.name}: no task for the scorer "${run.how}"');
+
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.
 const String kDocsOverviewTitle =
@@ -163,6 +227,17 @@ const String kDocsOverviewTitle =
 const String kDocsOverviewDescription =
     'The litetune docs in reading order: your data, models and inputs, tasks, '
     'what you ship, loading it in an app, verify, limitations and reference.';
+
+/// `/docs/quickstart`, README.md's *From your data to a shippable bundle*:
+/// the five commands it names, the classifier it walks through and the ONNX
+/// path beside it.
+const String kQuickstartTitle =
+    'litetune quickstart: from your data to a shippable model';
+
+const String kQuickstartDescription =
+    'The five commands from JSONL rows to a model you ship: prepare, tune, '
+    'convert, verify and bundle; a classifier walked through, and the ONNX '
+    'path.';
 
 /// Each docs page's `<title>` and description, by the file's name in
 /// `docs/` (`lib/docs/docs_index.dart`). Each says what question its page
@@ -353,7 +428,7 @@ Map<String, Object> applicationJsonLd({
   'downloadUrl': kPypiUrl,
   'sameAs': [kRepositoryUrl, kPypiUrl],
   'keywords': kKeywords.join(', '),
-  'license': 'https://www.apache.org/licenses/LICENSE-2.0',
+  'license': kLicenseUrl,
   'author': {'@type': 'Person', 'name': 'Sasha Denisov'},
   'offers': {'@type': 'Offer', 'price': '0', 'priceCurrency': 'USD'},
 };
