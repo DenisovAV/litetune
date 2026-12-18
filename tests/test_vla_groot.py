@@ -1172,7 +1172,8 @@ def test_a_smolvla_tune_is_unchanged(tmp_path):
 
 def test_the_train_script_runs_lerobot_train_through_the_groot_loader():
     source = vla_tune._VLA_TRAIN_SCRIPT
-    assert 'argv = [sys.executable, __file__, "--lerobot-train", *spec["train_argv"]]' in source
+    assert 'argv = [sys.executable, __file__, "--lerobot-train", *policy_args]' in source
+    assert 'policy_args = base_argv(spec["train_argv"], sha, how, snapshot)' in source
     assert 'if len(sys.argv) > 1 and sys.argv[1] == "--lerobot-train":' in source
 
 

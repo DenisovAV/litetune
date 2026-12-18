@@ -1553,6 +1553,7 @@ def fake_hub(monkeypatch, tmp_path):
     hub = types.ModuleType("huggingface_hub")
     hub.online = True
     hub.asked = []
+    hub.downloads = []
 
     class HfApi:
         def model_info(self, repo, revision=None):
@@ -1562,6 +1563,7 @@ def fake_hub(monkeypatch, tmp_path):
             return types.SimpleNamespace(sha="f" * 40)
 
     def hf_hub_download(repo, name, revision=None, local_files_only=False):
+        hub.downloads.append((repo, revision, local_files_only))
         if local_files_only:
             if repo != "lerobot/smolvla_base" or revision not in (None, BASE_SHA):
                 raise FileNotFoundError(f"{repo} at {revision} is not in the cache")
@@ -1617,3 +1619,53 @@ def test_the_record_keeps_where_the_base_revision_came_from(toolchain, split, tm
     assert record["base_revision"] == BASE_SHA
     assert record["base_revision_source"] == "cache: HF_HUB_OFFLINE is set"
     assert any("huggingface_hub's cache" in t for t in result.limitations)
+
+
+TRAIN_ARGV = ["--dataset.repo_id=lerobot/libero", "--policy.path=lerobot/smolvla_base", "--steps=3"]
+
+
+def test_a_base_the_hub_resolved_is_trained_at_its_commit(script):
+    assert script["base_argv"](TRAIN_ARGV, BASE_SHA, "hub", None) == [
+        *TRAIN_ARGV,
+        f"--policy.pretrained_revision={BASE_SHA}",
+    ]
+    assert script["base_argv"](TRAIN_ARGV, None, None, None) == TRAIN_ARGV
+
+
+@pytest.mark.parametrize(
+    "how", ["cache: HF_HUB_OFFLINE is set", "cache: asking the Hub failed (HfHubHTTPError: 401)"]
+)
+def test_a_base_read_from_the_cache_is_trained_from_its_snapshot_folder(script, how, tmp_path):
+    snapshot = tmp_path / "models--lerobot--smolvla_base" / "snapshots" / BASE_SHA
+    got = script["base_argv"](TRAIN_ARGV, BASE_SHA, how, snapshot)
+    # The Hub is never asked for the base again; the dataset arguments stay as they are.
+    assert got == [TRAIN_ARGV[0], f"--policy.path={snapshot}", TRAIN_ARGV[2]]
+    assert not any(a.startswith("--policy.pretrained_revision") for a in got)
+
+
+def test_the_cached_snapshot_is_the_folder_model_config_read(script, fake_hub, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    _, sha, _, _ = script["model_config"](_hub_spec())
+    folder = script["cached_snapshot"](_hub_spec(), sha)
+    assert folder.name == BASE_SHA and (folder / "config.json").is_file()
+    assert fake_hub.downloads[-1] == ("lerobot/smolvla_base", BASE_SHA, True)
+
+
+def test_the_training_child_keeps_this_environment():
+    # Offline for the whole child would stop a dataset that is not cached yet from downloading.
+    assert "proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)\n" in (
+        _VLA_TRAIN_SCRIPT
+    )
+    assert 'base_argv(spec["train_argv"], sha, how, snapshot)' in _VLA_TRAIN_SCRIPT
+
+
+def test_a_relative_local_base_is_recorded_absolute(toolchain, split, tmp_path, monkeypatch):
+    base = tmp_path / "work" / "groot-base"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(json.dumps({"type": "groot"}), encoding="utf-8")
+    toolchain.saved_config = {"type": "groot", "use_peft": False, "device": "cuda"}
+    monkeypatch.chdir(tmp_path / "work")
+    result = run_vla_tune(_request(split, tmp_path, model="groot-base"))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert record["base_model"] == str(base.resolve())

@@ -669,7 +669,9 @@ def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core
     spec = {"calibration": {"min_frames": 1, "seed": 0}}
     grid, record = s["int4_weights"](spec, None, np, policy, None)
     assert record["method"] == "round_to_nearest"
-    assert record["reason"] == f"the GPTQ step failed: ValueError: {DATASET_PROBLEM}"[:900]
+    assert record["reason"].startswith(f"the GPTQ step failed: ValueError: {DATASET_PROBLEM}")
+    # The frame that raised it, which the script's stderr would not keep on exit 0.
+    assert "in broken" in record["reason"]
     q, scales, k = grid["m.a.weight"]
     rq, rs, _ = s["on_grid"](np, gptq_core, w, None)
     assert k == 64 and (q == rq).all() and (scales == rs).all()
@@ -697,9 +699,13 @@ def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(c
     spec = {"calibration": {"min_frames": 1, "seed": 0}}
     grid, record = s["int4_weights"](spec, None, np, policy, None)
     assert record["method"] == "round_to_nearest"
-    assert record["reason"] == (
-        "the GPTQ step failed: LinAlgError: Matrix is not positive definite"
+    assert record["reason"].startswith(
+        "the GPTQ step failed: LinAlgError: Matrix is not positive definite\n…"
     )
+    assert "in on_grid" in record["reason"]
+    # The calibration describes an attempt whose weights were not used.
+    assert "frames" not in record and "episodes" not in record and "rows" not in record
+    assert record["failed_attempt"] == {"episodes": 1, "frames": 10, "rows": {"min": 10, "max": 10}}
     assert set(grid) == {"m.a.weight"}
 
 

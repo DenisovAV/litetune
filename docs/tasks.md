@@ -689,7 +689,9 @@ Before you start:
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
   episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The
   dataset must list an `action` feature and at least one camera (a feature of dtype `image` or
-  `video`), or `prepare` fails (exit 1) and writes no split; `tune` fails (exit 1) before
+  `video`), or `prepare` fails (exit 1) and writes no split (a `split.json` an earlier
+  `prepare` wrote into that folder is left in place and named in `prepare.json` under
+  `files_from_an_earlier_run`); `tune` fails (exit 1) before
   training on a state or action wider than the base policy's `max_state_dim` or
   `max_action_dim` in its `config.json`. The policy must list at least
   one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.
@@ -701,9 +703,10 @@ Before you start:
   ([A SmolVLA tuned by litetune](../MEASUREMENTS.md#a-smolvla-tuned-by-litetune-from-lerobotsmolvla_base)). It passes LeRobot no camera rename
   map and lets LeRobot take the input features, cameras included, from your dataset, as
   LeRobot's PEFT example does. With `HF_HUB_OFFLINE=1` set, or when the
-  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds,
-  and `litetune.json` records that snapshot's commit as `base_revision` and where it came from
-  as `base_revision_source`.
+  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds
+  and LeRobot trains from that snapshot's folder; `litetune.json` records the Hub id as
+  `base_model`, the snapshot's commit as `base_revision` and where it came from as
+  `base_revision_source`. The dataset is fetched as on any run.
 - **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
   instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.

@@ -3573,3 +3573,24 @@ def test_the_candidate_is_named_by_format_and_recipe() -> None:
     assert label({"format": "litert", "recipe": "int4"}) == "LiteRT int4"
     assert label({"format": "onnx", "recipe": "fp32"}) == "ONNX fp32"
     assert label({}) == "the converted policy of unknown recipe"
+
+
+def test_a_closed_loop_that_cannot_run_here_is_not_run_whatever_its_cameras_are_named(
+    tmp_path: Path,
+) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    tree = make_tree(tmp_path, camera_keys=["observation.images.top", "observation.images.wrist"])
+    result = run_vla_verify(request(tree, ok_offline(), sim, platform="darwin"))
+    assert result.status is Status.UNMEASURED
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert vla_verify.CAMERA_CHECK not in outcomes(result.manifest)
+
+
+def test_unmatched_cameras_carry_the_limitations_every_missing_closed_loop_carries(
+    tmp_path: Path,
+) -> None:
+    sim = FakeEnv("vla-sim", sim_handler(*_closed_loop(0)))
+    tree = make_tree(tmp_path, camera_keys=["observation.images.top", "observation.images.wrist"])
+    result = run_vla_verify(request(tree, ok_offline(), sim))
+    for text in vla_verify.LIMITATIONS[2:]:
+        assert text in result.manifest["limitations"]
