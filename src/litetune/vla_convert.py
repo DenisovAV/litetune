@@ -100,6 +100,7 @@ from litetune.onnx_convert import (
     shareable_name,
 )
 from litetune.onnx_convert import recipe_problem as onnx_recipe_problem
+from litetune.owned import output_root
 from litetune.vla_dataset import (
     CONVERT_RECORD_NAME,
     DIRECTION,
@@ -240,7 +241,7 @@ class VlaOnnxExportRequest:
         if self.timeout_s <= 0:
             raise VlaConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
     def stage_env(self) -> envs.StageEnv:

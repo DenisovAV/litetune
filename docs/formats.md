@@ -24,8 +24,8 @@ recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. The exporter writes into a staging folder; its files are moved into
 `<output-dir>/<recipe>/` only where nothing is, or where `.litetune-convert-run` records the
 file there as convert's own with those bytes, so re-running convert in place works and a file of
-yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256 and the checkpoint it was
-converted from, which `verify` reads before it calls a difference a conversion cost
+yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256, the checkpoint it was
+converted from and the `--base-model` it was given, which `verify` reads before it calls a difference a conversion cost
 ([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
 local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
 would change the checkpoint it records. A `source.json` already there that is not convert's record
@@ -364,7 +364,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
-  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
+  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
+  that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
   Building needs no GPU.

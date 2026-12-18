@@ -723,7 +723,9 @@ EXTRA_IMAGE_COLUMN_SHA256 = {
 
 
 @pytest.mark.parametrize("case", ["decision", "sft"])
-def test_text_rows_with_an_image_column_split_as_on_main_for_an_llm(tmp_path, case):
+def test_text_rows_with_an_image_column_split_as_on_main_for_an_llm(
+    tmp_path, case, certify_on_few_rows
+):
     if case == "decision":
         rows = [
             {"prompt": f"photo {i} of a {o}", "label": o, "image": f"pics/{o}-{i}.png"}

@@ -1500,6 +1500,12 @@ def decision_rows(n_per_option: int = 4, options: Sequence[str] = EMOTIONS) -> l
     ]
 
 
+@pytest.fixture(autouse=True)
+def _few_calibration_rows(certify_on_few_rows):
+    """These tests split a few dozen decision rows; the certification minimum is tested
+    on its own (`test_a_choice_split_too_small_to_certify_a_threshold_fails`)."""
+
+
 @pytest.fixture
 def questions(tmp_path):
     def _write(obj: dict[str, Any] | None = None) -> Path:
@@ -2034,6 +2040,146 @@ def test_a_key_split_of_three_groups_fills_every_split_and_names_what_it_moved(s
             assert part == expected
 
 
+def _real_certification_minimum(monkeypatch):
+    import litetune.prepare
+    from litetune.calibration import min_certifiable_rows
+
+    monkeypatch.setattr(litetune.prepare, "min_certifiable_rows", min_certifiable_rows)
+
+
+def _calibration_rows_check(result):
+    from litetune.prepare import CALIBRATION_ROWS_CHECK
+
+    return next((c for c in result.checks.checks if c.name == CALIBRATION_ROWS_CHECK), None)
+
+
+def test_two_groups_leave_no_calibration_row_and_the_split_fails(
+    write_jsonl, request_for, questions
+):
+    # The audit's two_groups2.jsonl: two supplied groups, each with both labels.
+    records = [
+        {"prompt": f"state {i}", "label": "ab"[i % 2], "group": f"g{i // 10}"} for i in range(20)
+    ]
+    result = prepare(request_for(write_jsonl(records)))
+
+    assert result.outcome is Outcome.FAILED
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    assert check.detail.startswith("no row is left for the calibration split")
+    assert result.train is None and result.calibration is None and result.heldout is None
+    assert not (result.request.output_dir / "calibration.jsonl").exists()
+    assert not (result.request.output_dir / "train.jsonl").exists()
+
+
+def test_three_groups_always_give_calibration_a_group():
+    from litetune.prepare import split_grouped
+
+    # Two small groups and a large one: a held-out split that asks for nearly every
+    # row takes whole groups, and must stop short of the one calibration needs.
+    for seed in range(24):
+        rows = [Row(i + 1, f"p{i}", "c", None, group="ab"[i] if i < 2 else "c") for i in range(12)]
+        groups = row_split_groups(rows, pictures=False)
+        split = split_grouped(rows, groups, "sha256:x", seed, 10, 1)
+        assert split is not None
+        train, calibration, held = split
+        assert train and calibration and held, seed
+        sides = [{row.group for row in part} for part in (train, calibration, held)]
+        assert [len(side) for side in sides] == [1, 1, 1]
+
+
+def test_a_choice_split_too_small_to_certify_a_threshold_fails(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    from litetune.calibration import certification_split, min_certifiable_rows
+
+    _real_certification_minimum(monkeypatch)
+    result = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=60)), questions=questions())
+    )
+
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    in_scope = check.observed["in_scope"]
+    assert check.observed["certifying"] == len(certification_split(in_scope)[1])
+    assert check.observed["needed"] == min_certifiable_rows()
+    assert "--calibration-size" in check.detail
+    assert result.outcome is Outcome.FAILED and result.calibration is None
+    # The size it names is the smallest that can certify.
+    enough = int(check.detail.split("at least ")[1].split(" ")[0])
+    assert len(certification_split(enough)[1]) == min_certifiable_rows()
+    assert len(certification_split(enough - 1)[1]) < min_certifiable_rows()
+
+
+def test_a_choice_split_too_small_for_any_calibration_size_says_add_rows(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    result = prepare(
+        request_for(write_jsonl(decision_rows(n_per_option=10)), questions=questions())
+    )
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.FAILED
+    assert "add rows" in check.detail and "--calibration-size" not in check.detail
+
+
+def test_a_choice_split_large_enough_to_certify_passes(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    from litetune.calibration import certification_split, min_certifiable_rows
+
+    _real_certification_minimum(monkeypatch)
+    n = next(n for n in range(1, 500) if len(certification_split(n)[1]) >= min_certifiable_rows())
+    data = write_jsonl(decision_rows(n_per_option=60))
+    short = prepare(request_for(data, questions=questions(), calibration_size=n - 1))
+    assert short.outcome is Outcome.FAILED
+
+    exact = prepare(request_for(data, questions=questions(), calibration_size=n))
+    check = _calibration_rows_check(exact)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert exact.calibration is not None and exact.calibration.n == n
+
+
+def test_out_of_scope_calibration_rows_need_no_certification_minimum(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    data = decision_rows(n_per_option=20) + [
+        {"prompt": f"weather {i}", "label": None} for i in range(40)
+    ]
+    result = prepare(request_for(write_jsonl(data), questions=_none_option_questions(questions)))
+
+    assert result.decision.calibration["other"] > 0
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert result.calibration is not None
+
+
+def test_calibration_rows_all_out_of_scope_fail(write_jsonl, request_for, questions):
+    from litetune.prepare import DecisionProfile, _calibration_rows_check
+
+    decision = _none_option_decision(questions)
+    profile = DecisionProfile(
+        decision, None, None, {}, calibration={**{e: 0 for e in EMOTIONS}, "other": 3}
+    )
+    check = _calibration_rows_check(profile)
+    assert check.outcome is Outcome.FAILED
+    assert "every calibration row is labelled 'other'" in check.detail
+
+
+def test_a_noul_split_needs_no_certification_minimum(
+    write_jsonl, request_for, questions, monkeypatch
+):
+    _real_certification_minimum(monkeypatch)
+    data = [{"prompt": f"text {i}", "label": NOUL_IDS[i % 2]} for i in range(60)]
+    result = prepare(
+        request_for(write_jsonl(data), questions=questions({"type": "noul", "question": "Yes?"}))
+    )
+
+    check = _calibration_rows_check(result)
+    assert check is not None and check.outcome is Outcome.PASSED
+    assert result.calibration is not None and result.calibration.n > 0
+
+
 @pytest.mark.parametrize("with_decision", [False, True])
 def test_a_group_placed_to_fill_a_split_is_a_limitation(
     write_jsonl, request_for, questions, with_decision
@@ -2099,6 +2245,12 @@ def test_a_none_option_with_no_calibration_row_says_the_threshold_falls_back(
 
     assert result.decision.calibration["other"] == 0
     assert any("falls back to the error budget" in text for text in result.limitations)
+
+
+def _none_option_decision(questions):
+    from litetune.decisions import read_questions
+
+    return read_questions(_none_option_questions(questions))[0]
 
 
 def _none_option_questions(questions):
@@ -2475,33 +2627,109 @@ def test_identical_rows_under_different_groups_do_not_straddle():
         ), seed
 
 
-def test_one_prompt_with_two_answers_fails_with_counts_and_writes_no_split(
+def _conflicting_records() -> list[dict]:
+    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
+    records += [
+        {"prompt": "q0 ", "target": "b0"},
+        {"prompt": "q1", "target": "b1"},
+        {"prompt": "q1", "target": "b1"},
+    ]
+    return records
+
+
+def test_one_prompt_with_two_answers_passes_with_a_limitation_and_keeps_the_rows(
     write_jsonl, request_for
 ):
-    """Decided: a failed check, not a refusal. Every conflicting prompt is
-    counted and named in one run, and the other checks still report."""
-    records = [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
-    records += [{"prompt": "q0 ", "target": "b0"}, {"prompt": "q1", "target": "b1"}]
+    """Owner, 2026-12-17: label noise a real dataset carries (dair-ai/emotion has 51 such
+    prompts) is a limitation, not a failure. The rows are kept, each prompt's on one side."""
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
 
-    result = prepare(request_for(write_jsonl(records)))
-
-    assert result.outcome is Outcome.FAILED
+    assert result.outcome is Outcome.PASSED
     check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
-    assert check.outcome is Outcome.FAILED
-    assert "2 prompt(s)" in check.detail and "lines 1, 31" in check.detail
-    assert result.train is None and result.heldout is None
-    report = json.loads(result.report_path.read_text(encoding="utf-8"))
-    assert report["duplicates"]["contradicting_groups"] == 2
+    assert check.outcome is Outcome.PASSED
+    assert "2 of them with different answers" in check.detail and "lines 1, 31" in check.detail
+    assert result.train is not None and result.heldout is not None
+    assert result.train.n + result.heldout.n == 33
+    train, held = _split_prompts(result)
+    assert not set(train) & set(held)
+    note = next(t for t in result.limitations if "given two or more different answers" in t)
+    assert note.startswith("2 prompt(s)")
+    assert "caps every model's score on it" in note
+    held_lines = {r["source_line"] for r in split_records(result.heldout)}
+    conflicting = {1, 31, 2, 32, 33}
+    affected = len(held_lines & conflicting)
+    if affected:
+        assert f"as {affected} of its {result.heldout.n} rows" in note
+    else:
+        assert note.endswith("None of them is in the held-out split")
 
 
-def test_contradicting_decision_labels_fail(write_jsonl, request_for, questions):
+def test_the_report_lists_each_conflicting_prompt_by_line_with_its_answers(
+    write_jsonl, request_for
+):
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
+
+    report = json.loads(result.report_path.read_text(encoding="utf-8"))["duplicates"]
+    assert report["contradicting_groups"] == 2
+    assert report["conflicts"] == [
+        {"lines": [1, 31], "answers": [{"answer": "a0", "rows": 1}, {"answer": "b0", "rows": 1}]},
+        {
+            "lines": [2, 32, 33],
+            "answers": [{"answer": "b1", "rows": 2}, {"answer": "a1", "rows": 1}],
+        },
+    ]
+
+
+def test_a_held_out_conflict_is_counted_in_held_out_rows(write_jsonl, request_for):
+    from litetune.prepare import DuplicateProfile, Row, _conflicting_answers_note
+
+    profile = DuplicateProfile(3, 2, ((1, 31), (2, 32, 33)), ((("a", 1), ("b", 1)),) * 2)
+    held = [Row(n, f"p{n}", "c", None) for n in (2, 32, 33, 7)]
+    note = _conflicting_answers_note(profile, held)
+    assert note.endswith("1 of them are in the held-out split, as 3 of its 4 rows")
+    assert "None of them" in _conflicting_answers_note(profile, [Row(7, "p", "c", None)])
+    assert not _conflicting_answers_note(profile, None).endswith("split")
+
+
+def test_the_summary_counts_the_conflicting_prompts(write_jsonl, request_for):
+    from litetune.cli import summarise_prepare
+
+    result = prepare(request_for(write_jsonl(_conflicting_records())))
+
+    assert (
+        "  prompts given different answers: 2 (kept; listed in the report under "
+        "duplicates.conflicts)" in summarise_prepare(result)
+    )
+
+
+def test_a_split_with_conflicting_answers_is_the_same_twice(write_jsonl, request_for, tmp_path):
+    data = write_jsonl(_conflicting_records() * 2)
+
+    first = prepare(request_for(data, output_dir=tmp_path / "one"))
+    second = prepare(request_for(data, output_dir=tmp_path / "two"))
+
+    assert first.outcome is Outcome.PASSED
+    assert first.heldout.content_sha256 == second.heldout.content_sha256
+    assert first.train.content_sha256 == second.train.content_sha256
+    assert first.duplicates.as_dict() == second.duplicates.as_dict()
+    assert first.limitations == second.limitations
+
+
+def test_contradicting_decision_labels_pass_with_the_limitation(
+    write_jsonl, request_for, questions
+):
     records = decision_rows(n_per_option=10)
     records.append({"prompt": "text 0 about joy", "label": "anger"})
 
     result = prepare(request_for(write_jsonl(records), questions=questions()))
 
-    assert result.outcome is Outcome.FAILED
-    assert result.train is None
+    assert result.outcome is Outcome.PASSED
+    assert result.train is not None
+    assert result.duplicates.as_dict()["conflicts"][0]["answers"] == [
+        {"answer": "anger", "rows": 1},
+        {"answer": "joy", "rows": 1},
+    ]
+    assert any("given two or more different answers" in t for t in result.limitations)
 
 
 def test_a_file_with_duplicates_splits_the_same_way_twice(write_jsonl, request_for, tmp_path):
@@ -3099,11 +3327,8 @@ def test_a_failed_run_in_its_own_folder_says_the_earlier_split_is_not_its_own(
     """Decided: an earlier run's files stay, and prepare.json says they are not this run's."""
     good = write_jsonl([{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)], "good.jsonl")
     assert prepare(request_for(good)).train is not None
-    bad = write_jsonl(
-        [{"prompt": f"q{i}", "target": f"a{i}"} for i in range(30)]
-        + [{"prompt": "q0", "target": "b"}],
-        "bad.jsonl",
-    )
+    # One prompt, given 30 times: one group, which no split can divide.
+    bad = write_jsonl([{"prompt": "q0", "target": "a0"} for _ in range(30)], "bad.jsonl")
 
     second = prepare(request_for(bad))
 
@@ -3377,7 +3602,9 @@ def test_the_split_is_recorded_before_the_report_is_written(write_jsonl, request
         ({"target": "yes"}, {"completion": "no"}),
     ],
 )
-def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_for, first, second):
+def test_one_prompt_trained_toward_two_completions_is_a_conflict(
+    write_jsonl, request_for, first, second
+):
     """Codex pass 4: completion-only answers were not compared, and both trained."""
     records = [{"prompt": f"q{i}", "completion": f"a{i}"} for i in range(30)]
     records += [{"prompt": "same", **first}, {"prompt": "same ", **second}]
@@ -3385,8 +3612,8 @@ def test_one_prompt_trained_toward_two_completions_fails(write_jsonl, request_fo
     result = prepare(request_for(write_jsonl(records)))
 
     check = next(c for c in result.checks.checks if c.name == "one answer per prompt")
-    assert check.outcome is Outcome.FAILED
-    assert result.train is None
+    assert "1 of them with different answers" in check.detail
+    assert result.duplicates.as_dict()["conflicts"][0]["lines"] == [31, 32]
 
 
 def test_one_prompt_trained_toward_one_completion_passes(write_jsonl, request_for):
@@ -3425,3 +3652,26 @@ def test_a_record_that_fails_after_the_report_ends_with_a_report_that_says_so(
     report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
     assert report["outcome"] == "error"
     assert prepare(request_for(other)).train is not None
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(
+    write_jsonl, request_for, tmp_path
+):
+    """Owner, 2026-12-17: --output-dir may be a link; resolved once, links below refused."""
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "prepared").symlink_to(disk, target_is_directory=True)
+    result = prepare(request_for(write_jsonl(rows(30))))
+    assert result.outcome is Outcome.PASSED
+    assert result.request.output_dir == disk.resolve()
+    assert (disk / "train.jsonl").is_file() and (disk / "heldout.jsonl").is_file()
+
+
+def test_a_link_below_the_output_root_is_still_refused(write_jsonl, request_for, tmp_path):
+    out = tmp_path / "prepared"
+    out.mkdir()
+    elsewhere = tmp_path / "elsewhere.jsonl"
+    (out / "train.jsonl").symlink_to(elsewhere)
+    with pytest.raises(PrepareError, match="train.jsonl"):
+        prepare(request_for(write_jsonl(rows(30))))
+    assert not elsewhere.exists()

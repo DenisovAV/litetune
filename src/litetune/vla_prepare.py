@@ -30,10 +30,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prepare import DEFAULT_HELDOUT_FRACTION, MIN_HELDOUT_EXAMPLES
 from litetune.vla_dataset import (
     DIGEST_SOURCE,
@@ -98,7 +99,7 @@ class VlaPrepareRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", str(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if not isinstance(self.seed, int) or isinstance(self.seed, bool):
             raise VlaPrepareError(f"--seed must be a whole number, not {self.seed!r}")
         if not 0.0 < self.heldout_fraction < 1.0:
@@ -418,12 +419,34 @@ def _stop(result: VlaPrepareResult, events: EventStream, check: Check) -> VlaPre
     return result
 
 
+def _output_refusal(request: VlaPrepareRequest) -> str | None:
+    """Why `prepare.json` or `split.json` in --output-dir cannot be written, or None: a link,
+    a folder, or a file at either name that is not an earlier one of this stage's (by its
+    schema). Nothing there is touched."""
+    for path, schema in (
+        (request.output_dir / REPORT_NAME, VLA_PREPARE_SCHEMA),
+        (request.split_path, SPLIT_SCHEMA),
+    ):
+        # Both sit directly in the output folder: a link at either name is refused here.
+        try:
+            owned.check_destination(path, owned.has_schema(schema))
+        except owned.NotOurs as exc:
+            return f"{exc}; move it away or pass another --output-dir"
+    return None
+
+
 def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     """`prepare.json`, whatever the outcome, when the output folder can be made."""
     path = result.request.output_dir / REPORT_NAME
     try:
         result.request.output_dir.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result.as_dict(), indent=2), encoding="utf-8")
+        # Never through a link, and over an earlier report of this stage only.
+        owned.write_owned_file(
+            path, json.dumps(result.as_dict(), indent=2), owned.has_schema(VLA_PREPARE_SCHEMA)
+        )
+    except owned.NotOurs as exc:
+        events.note(f"{REPORT_NAME} was not written: {exc}")
+        return
     except OSError:
         logger.exception("could not write %s", path)
         return
@@ -455,6 +478,13 @@ def run_vla_prepare(
     result = VlaPrepareResult(request=request)
     env = request.env
 
+    refused_output = _output_refusal(request)
+    if refused_output is not None:
+        # Before anything is written, its report included: the folder is not this stage's to
+        # write into, as `prepare` refuses one (`claim_output_dir`).
+        _add(result, events, Check.unchecked(OUTPUT_CHECK, refused_output))
+        events.stage_finished(result.outcome.value, heldout=0)
+        return result
     if not looks_like_lerobot_dataset(request.data):
         return _stop(
             result,
@@ -595,6 +625,8 @@ def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[
     text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Over an earlier split of this stage only, and never a link at its name.
+        owned.check_destination(path, owned.has_schema(SPLIT_SCHEMA))
         fd, staged = tempfile.mkstemp(prefix=".split-", suffix=".json", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -603,6 +635,9 @@ def _write_split(result: VlaPrepareResult, events: EventStream, record: Mapping[
         except BaseException:
             Path(staged).unlink(missing_ok=True)
             raise
+    except owned.NotOurs as exc:
+        _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{exc}; move it away"))
+        return
     except OSError as exc:
         logger.exception("could not write %s", path)
         _add(result, events, Check.unchecked(OUTPUT_CHECK, f"{path} could not be written: {exc}"))

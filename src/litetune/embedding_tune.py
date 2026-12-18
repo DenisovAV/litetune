@@ -81,7 +81,7 @@ from litetune.decisions import Decision, DecisionError, decision_from, read_ques
 from litetune.embedding_convert import BASE_MODEL, BASE_REVISION
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.owned import OWNED
+from litetune.owned import OWNED, output_root
 from litetune.prepare import (
     PrepareError,
     Row,
@@ -1792,7 +1792,7 @@ class EmbeddingTuneRequest:
             object.__setattr__(self, "decision", Path(self.decision))
         if self.tasks is not None:
             object.__setattr__(self, "tasks", Path(self.tasks))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
     def pinned_revision(self) -> str:

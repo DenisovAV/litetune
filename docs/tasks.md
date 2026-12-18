@@ -399,7 +399,11 @@ What each stage does differently for a decision:
   text, the question, one option per line, "Answer with the id of one option."
   — with the option id as the completion. It sets a tenth of the rows aside as
   `calibration.jsonl` and writes `decision.json`. It refuses a label outside the
-  options and refuses to write a split in which some option has no training row.
+  options and refuses to write a split in which some option has no training row,
+  or whose calibration rows verify cannot fit on: none at all (two supplied
+  groups leave none), none in scope, or, for `choice` without out-of-scope
+  calibration rows, too few in scope to certify a threshold (the message names
+  the `--calibration-size` that can).
   The prompt is pinned by golden strings that litetune's renderer tests against
   and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`).

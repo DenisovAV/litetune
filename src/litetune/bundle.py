@@ -65,6 +65,7 @@ from litetune.events import EventStream
 from litetune.manifest import RunManifest, RunStatus
 from litetune.metrics import Unavailable
 from litetune.models import wire_format_for
+from litetune.owned import output_root
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.storage import hash_bytes, hash_file
 
@@ -392,7 +393,7 @@ class BundleRequest:
     verified_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         object.__setattr__(self, "model", Path(self.model))
         # `getattr`: a test double may stand in for the contract here.
         structured_output = getattr(self.contract, "structured_output", None) is not None

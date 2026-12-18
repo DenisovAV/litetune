@@ -106,7 +106,7 @@ from litetune.models import (
     wire_format_for,
 )
 from litetune.owned import OWNED as _OWNED
-from litetune.owned import OWNED_PATHS_SOURCE
+from litetune.owned import OWNED_PATHS_SOURCE, output_root
 from litetune.prepare import (
     PrepareError,
     Row,
@@ -3484,7 +3484,7 @@ class TuneRequest:
         if self.max_seq_length < 1:
             raise TuneError(f"max_seq_length must be at least 1, got {self.max_seq_length}")
         object.__setattr__(self, "data", Path(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         object.__setattr__(self, "lora_targets", tuple(self.lora_targets))
 
     @property

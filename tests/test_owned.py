@@ -266,13 +266,24 @@ def _owned(root: Path, files: dict[str, bytes]) -> OwnedFolder:
     return OwnedFolder.claim(root, MARKER, files=FILES, folders=("pics",))
 
 
-def test_a_symlinked_folder_is_refused(tmp_path):
+def test_a_symlinked_folder_is_claimed_as_the_folder_it_points_at(tmp_path):
+    """Owner, 2026-12-17: the output root may be a link; it is resolved once."""
     real = tmp_path / "real"
     real.mkdir()
     (tmp_path / "link").symlink_to(real)
 
-    with pytest.raises(RecordRefused, match="is not a folder"):
-        OwnedFolder.claim(tmp_path / "link", MARKER)
+    assert OwnedFolder.claim(tmp_path / "link", MARKER).root == real.resolve()
+
+
+def test_output_root_resolves_only_a_link(tmp_path):
+    from litetune.owned import output_root
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    assert output_root(tmp_path / "link") == real.resolve()
+    assert output_root(real) == real
+    assert output_root(tmp_path / "absent") == tmp_path / "absent"
 
 
 def test_a_folder_holding_anything_and_no_record_is_refused(tmp_path):
@@ -815,3 +826,25 @@ def test_a_write_is_flushed_to_disk_before_it_is_renamed_into_place(tmp_path, mo
     assert calls[0][1] is True, "the temporary file is the one flushed"
     assert calls[1][1].startswith(".litetune-"), "the temporary file, not the destination"
     assert (tmp_path / "f.txt").read_bytes() == b"bytes"
+
+
+def test_has_schema_owns_only_a_json_object_naming_that_schema(tmp_path):
+    from litetune.owned import has_schema
+
+    ours = has_schema("litetune.thing/1")
+    cases = {
+        "mine.json": ('{"schema": "litetune.thing/1", "x": 1}', True),
+        "other.json": ('{"schema": "someone.else/1"}', False),
+        "list.json": ('["litetune.thing/1"]', False),
+        "notes.txt": ("notes", False),
+    }
+    for name, (text, expected) in cases.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        assert ours(tmp_path / name) is expected, name
+    assert ours(tmp_path / "absent.json") is False
+
+
+def test_the_lora_bundle_marker_is_bundles():
+    from litetune import bundle, lora_export
+
+    assert lora_export.BUNDLE_MARKER == bundle.OWNED_MARKER

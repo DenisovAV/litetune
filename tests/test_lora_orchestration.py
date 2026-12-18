@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -146,7 +147,9 @@ def test_an_adapter_for_its_base_is_written_under_its_content_name(tmp_path, tas
     sidecar = final.with_suffix(".json")
     assert json.loads(sidecar.read_text(encoding="utf-8")) == result.record
     # No staging file, no partial write, no work directory.
-    assert sorted(p.name for p in out.iterdir()) == sorted([final.name, sidecar.name])
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        [final.name, sidecar.name, ".litetune-convert-run"]
+    )
     written = lora.read_adapter(final)
     assert lora.check_adapter_file(written, make_base()) == []
     assert written.metadata is not None
@@ -633,3 +636,52 @@ def test_a_tuned_checkpoint_exports_as_the_merged_twin_at_rank_zero(tmp_path):
     assert env.specs["base.py"]["checkpoint"] == str(checkpoint)
     assert result.payload is None
     assert env.calls == ["base.py", "repack.py"]
+
+
+def _plant(path: Path, kind: str, victim: Path) -> None:
+    if kind == "file":
+        path.write_bytes(b"theirs")
+    elif kind == "folder":
+        path.mkdir()
+    else:
+        path.symlink_to(victim)
+
+
+@pytest.mark.parametrize("which", ["adapter", "json"])
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_what_is_at_an_adapter_name_and_not_recorded_is_kept(tmp_path, which, kind):
+    """Audit 2: the adapter and its .json were written over whatever was at their names."""
+    adapter_dir = tuned(tmp_path)
+    first, out, _ = convert(tmp_path, adapter_dir)
+    assert first.artifact is not None
+    final = first.artifact
+    target = final if which == "adapter" else final.with_suffix(".json")
+    for path in (final, final.with_suffix(".json"), out / ".litetune-convert-run"):
+        path.unlink()
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"theirs")
+    _plant(target, kind, victim)
+    (tmp_path / "base.litertlm").unlink()
+
+    again, _, _ = convert(tmp_path, adapter_dir)
+
+    assert again.artifact is None
+    assert os.path.lexists(target) and victim.read_bytes() == b"theirs"
+    assert not any(p.name.startswith(".litetune-adapter-") for p in out.iterdir())
+
+
+def test_its_own_earlier_adapter_is_replaced(tmp_path):
+    adapter_dir = tuned(tmp_path)
+    first, out, _ = convert(tmp_path, adapter_dir)
+    (tmp_path / "base.litertlm").unlink()
+    again, _, _ = convert(tmp_path, adapter_dir)
+    assert again.artifact == first.artifact and again.checks.outcome is Outcome.PASSED
+
+
+def test_a_linked_output_root_takes_the_adapter(tmp_path):
+    adapter_dir = tuned(tmp_path)
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "adapters").symlink_to(tmp_path / "disk")
+    result, _, _ = convert(tmp_path, adapter_dir)
+    assert result.artifact is not None
+    assert result.artifact.parent == (tmp_path / "disk").resolve()

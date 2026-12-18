@@ -3,6 +3,17 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `prepare` keeps a prompt given two different answers, each prompt's rows on one side, and lists the conflicts in the report and the summary with a limitation, where it used to fail the stage (#TBD).
+- Every stage takes an `--output-dir` that is a link by resolving it once and working under the folder it points at, and refuses a link below it, where `prepare` refused a linked root and `convert onnx` followed links unchecked (#TBD).
+- `prepare` of a LeRobot dataset refuses, before writing anything, an `--output-dir` whose `prepare.json` or `split.json` is not an earlier one of its own or is a link, and `convert` of an EmbeddingGemma 2 checkpoint does the same for its `convert.json` (#TBD).
+- `convert litertlm --lora-slots`, `convert --for-base` and `bundle --lora-file` replace a base, an adapter or its `.json` only where the output folder's record lists it as theirs, and keep anything else at those names; GPTQ's work and reports go to a new folder of each run's own under `_litetune-int4-gptq` (#TBD).
+- `convert litertlm` refuses a `--base-model` whose family a checkpoint's own `config.json` cannot be (a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at its size; a local base is compared by its own `config.json` or record, never its folder's name), and `verify` takes convert's recorded identity only on the same terms (#TBD).
+- `verify` says in a limitation why the identity convert was given could not identify a `gemma3_text` reference (#TBD).
+- `verify` no longer renames or removes a file at a reference-cache entry's name that is not one of the cache's own entries, and the robot-policy reference cache no longer writes over a link there; the run is not cached and says why (#TBD).
+- `verify` identifies a local `gemma3_text` reference by the identity `convert` was given (an ONNX folder's `convert.json`, the `--base-model` now recorded in `source.json`), where it refused a checkpoint `convert onnx --base-model` accepted (#TBD).
+- `prepare` fails a decision split whose calibration rows `verify` cannot fit on, and a grouped split gives calibration a group whenever there are three (#TBD).
+
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).
 - Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#204).

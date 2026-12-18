@@ -763,6 +763,59 @@ def test_a_folder_built_from_another_family_than_the_reference_is_not_compared(t
     assert "qwen-2.5" in _detail(result, "comparable measurement")
 
 
+def _unrecorded_reference(tmp_path: Path, hidden_size: int = 640, layers: int = 18) -> Path:
+    """A local Gemma 3 checkpoint with no litetune.json: its config.json says `gemma3_text`,
+    which FunctionGemma shares, so `models.identify` calls it gemma3-text-unidentified."""
+    ref = tmp_path / "bare-ref"
+    ref.mkdir()
+    config = {"model_type": "gemma3_text", "hidden_size": hidden_size, "num_hidden_layers": layers}
+    (ref / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (ref / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
+    )
+    return ref
+
+
+def test_a_reference_convert_identified_by_base_model_is_measured(runs, tmp_path):
+    """Audit 2: convert onnx --base-model accepted a local gemma3_text checkpoint, and verify
+    refused that same checkpoint as another family."""
+    from litetune import models
+
+    folder, reference = _folder(tmp_path), _unrecorded_reference(tmp_path)
+    assert models.identify(str(reference)).family == "gemma3-text-unidentified"
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    request = _request(tmp_path, model=folder, reference=reference)
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert result.manifest["model_rules"]["family"] == "gemma-3-text"
+
+
+def test_a_reference_convert_did_not_identify_says_so_in_a_limitation(runs, tmp_path):
+    folder, reference = _folder(tmp_path, report=False), _unrecorded_reference(tmp_path)
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    request = _request(tmp_path, model=folder, reference=reference)
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    assert result.manifest["model_rules"]["family"] == "gemma3-text-unidentified"
+    note = next(t for t in result.manifest["limitations"] if "says only `gemma3_text`" in t)
+    assert "the folder's convert.json cannot be used" in note
+
+
+def test_an_identified_reference_carries_no_such_limitation(runs, tmp_path):
+    folder, reference = _folder(tmp_path), _unrecorded_reference(tmp_path)
+    pair = _pair(folder, reference, ["t10.<end_of_turn>"] * 3)
+    request = _request(tmp_path, model=folder, reference=reference)
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    assert not any("says only `gemma3_text`" in t for t in result.manifest["limitations"])
+
+
+def test_a_reference_not_the_size_convert_was_given_is_still_refused(tmp_path):
+    reference = _unrecorded_reference(tmp_path, hidden_size=1152, layers=26)
+    result = run_verify(_request(tmp_path, reference=reference), EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    detail = _detail(result, "comparable measurement")
+    assert "is not that model" in detail and "hidden_size 1152" in detail
+
+
 def test_a_hub_id_reference_says_its_eos_ids_were_not_compared(tmp_path, monkeypatch):
     request = _request(tmp_path, reference="google/gemma-3-270m-it", backend="cpu")
     monkeypatch.setattr(

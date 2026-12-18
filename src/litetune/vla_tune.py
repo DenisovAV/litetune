@@ -76,7 +76,7 @@ from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
-from litetune.owned import OWNED
+from litetune.owned import OWNED, output_root
 from litetune.tune import (
     _GPU_FAILURE_RE,
     DEVICE_CHECK,
@@ -261,7 +261,7 @@ class VlaTuneRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", Path(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.method not in METHODS:
             raise VlaTuneError(
                 f"--method {self.method}: a SmolVLA run is one of {', '.join(METHODS)}"

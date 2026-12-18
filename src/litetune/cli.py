@@ -2132,6 +2132,11 @@ def summarise_prepare(result: PrepareResult) -> list[str]:
         lines.append(f"  {result.heldout.path}")
     else:
         lines.append(f"  {result.n_rows} rows read; no split was written")
+    if result.duplicates.contradicting:
+        lines.append(
+            f"  prompts given different answers: {len(result.duplicates.contradicting)} "
+            "(kept; listed in the report under duplicates.conflicts)"
+        )
     if result.decision is not None:
         asked = result.decision.decision
         lines.append(

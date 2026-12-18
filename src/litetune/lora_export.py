@@ -62,18 +62,30 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from litetune import decision_section, envs, export, int4_gptq, llm_images, lora, models, structured
+from litetune import (
+    decision_section,
+    envs,
+    export,
+    int4_gptq,
+    llm_images,
+    lora,
+    models,
+    owned,
+    structured,
+)
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.recipes import readback_recipe
 from litetune.storage import hash_file
 
@@ -965,7 +977,7 @@ class LoraBaseRequest:
                 f"counterpart for ({sorted(LEGACY_RECIPES)}) nor one `export_hf` takes "
                 f"({sorted(export_hf_recipes())})"
             )
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
 
 def _exporter_of(model: str) -> str | None:
@@ -1217,7 +1229,7 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     if exported.int4 is not None:
         result.record["int4"] = exported.int4
     result.record["limitations"] = list(result.limitations)
-    artifact.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    _record_artifact(request.output_dir, artifact, result.record)
     events.artifact(str(artifact), name=artifact.name, verified=False)
     return result
 
@@ -1264,10 +1276,12 @@ def _through_builder(
     Weights rounded to nearest instead are said in `limitations`, as `convert` says them.
     """
     out_dir = request.output_dir / request.recipe
-    out_dir.mkdir(parents=True, exist_ok=True)
     stem = _stem(base_model, request, ".merged-legacy")
     artifact = out_dir / f"{stem}.litertlm"
-    _clear_previous(artifact)
+    claimed = _claim_artifact(request.output_dir, artifact)
+    if claimed is not None:
+        checks.add(Check.unchecked(EXPORT_CHECK, claimed))
+        return None
     if request.auto_provision:
         request.env.provision(events=events)
     rules_file = readback_recipe(request.recipe)
@@ -1275,7 +1289,11 @@ def _through_builder(
         return _run_base_script(request, rules, base_model, revision, local, artifact, checks)
     # One directory per recipe and base: a slotted base and its merged twin exported into one
     # output directory keep reports of their own.
-    work = request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / stem
+    # A folder of this run's own (`owned.fresh_dir`): what it removes or replaces there --
+    # a checkpoint, a report -- is its own, and an earlier run's reports are kept.
+    work = owned.fresh_dir(
+        request.output_dir, f"{int4_gptq.WORK_DIR_NAME}/{request.recipe}", f"{stem}."
+    )
     weights, revision = _builder_gptq(request, base_model, revision, local, work, events)
     if weights.unfinished:
         # No base rounded to nearest in place of the GPTQ one that did not finish.
@@ -1563,9 +1581,11 @@ def _through_export_hf(
     audio = bool(vision and rules.lora_base_audio)
     env = request.vision_env if vision else request.env
     out_dir = request.output_dir / request.recipe
-    out_dir.mkdir(parents=True, exist_ok=True)
     artifact = out_dir / f"{_stem(base_model, request, '.merged')}.litertlm"
-    _clear_previous(artifact)
+    claimed = _claim_artifact(request.output_dir, artifact)
+    if claimed is not None:
+        checks.add(Check.unchecked(EXPORT_CHECK, claimed))
+        return None
     if request.auto_provision:
         request.env.provision(events=events)
         if vision:
@@ -1659,7 +1679,11 @@ def _through_export_hf(
         int4 = _keep_int4_reports(
             one.int4,
             work / "export" / int4_gptq.WORK_DIR_NAME,
-            request.output_dir / int4_gptq.WORK_DIR_NAME / request.recipe / artifact.stem,
+            lambda: owned.fresh_dir(
+                request.output_dir,
+                f"{int4_gptq.WORK_DIR_NAME}/{request.recipe}",
+                f"{artifact.stem}.",
+            ),
         )
         if vision:
             # What a checkpoint trained on pictures is held to (`export._vision_carried`):
@@ -1775,19 +1799,19 @@ def _through_export_hf(
 
 
 def _keep_int4_reports(
-    int4: dict[str, Any] | None, made_in: Path, kept_in: Path
+    int4: dict[str, Any] | None, made_in: Path, keep_in: Callable[[], Path]
 ) -> dict[str, Any] | None:
     """`int4` with the GPTQ step's reports moved out of the export's working directory.
 
     `run_export` ran in a temporary directory, removed once the base is in place: its GPTQ
-    report, comparison report and rows the model wrote are kept beside the base, and the
-    record names them there. The float checkpoint is not kept; `run_export` removed it.
+    report, comparison report and rows the model wrote are kept beside the base, in a new
+    folder of this run's own (`keep_in`, `owned.fresh_dir`), and the record names them there;
+    an earlier run's are left where they are. The float checkpoint is not kept; `run_export`
+    removed it.
     """
     if int4 is None or not made_in.is_dir():
         return int4
-    if kept_in.exists():
-        shutil.rmtree(kept_in)
-    kept_in.mkdir(parents=True)
+    kept_in = keep_in()
     moved: dict[str, str] = {}
     for item in made_in.iterdir():
         if item.is_file() and item.suffix in (".json", ".jsonl"):
@@ -1807,10 +1831,54 @@ def _keep_int4_reports(
     return renamed(int4)
 
 
-def _clear_previous(artifact: Path) -> None:
-    """Remove an earlier run's base and record, so a failure here cannot leave one in place."""
-    artifact.unlink(missing_ok=True)
-    artifact.with_suffix(".json").unlink(missing_ok=True)
+def _claim_artifact(
+    output_dir: Path, artifact: Path, marker: str = export.CONVERT_MARKER
+) -> str | None:
+    """Why `artifact` and its `.json` cannot be written under `output_dir`, or None, having
+    removed an earlier run's -- so a failure here cannot leave one in place.
+
+    Both are this stage's only where the convert record (`export.CONVERT_MARKER`, one per
+    output folder) lists them with the bytes there: a file of anyone else's, a folder or a
+    link at either name, or a link on the way to them, refuses the base and is kept."""
+    try:
+        ledger = owned.OwnedRecord.read(output_dir, marker)
+    except owned.RecordRefused as exc:
+        return str(exc)
+    paths = (artifact, artifact.with_suffix(".json"))
+    for path in paths:
+        below = owned.link_below(output_dir, path)
+        if below is not None:
+            return (
+                f"{below} is a link, or a file where a folder goes, and convert writes nothing "
+                "through one; move it away or pass another --output-dir"
+            )
+        if os.path.lexists(path) and not ledger.owns(path.relative_to(output_dir).as_posix()):
+            return (
+                f"{path} is already there and {marker} does not record it as this stage's "
+                "own; it is left as it is. Move it away or pass another --output-dir"
+            )
+    owned.make_owned_dir(output_dir, artifact.parent)
+    for path in paths:
+        owned.unlink_owned(output_dir, path)
+    return None
+
+
+def _record_artifact(
+    output_dir: Path,
+    artifact: Path,
+    record: dict[str, Any],
+    marker: str = export.CONVERT_MARKER,
+) -> None:
+    """Write `artifact`'s `.json` (`owned.write_owned`) and record both in the convert record
+    as this stage's, so a later run may replace them."""
+    text = json.dumps(record, indent=2).encode("utf-8")
+    path = artifact.with_suffix(".json")
+    owned.write_owned(output_dir, path, text)
+    ledger = owned.OwnedRecord.read(output_dir, marker)
+    ledger.settle(
+        {p.relative_to(output_dir).as_posix(): owned.sha256_of(p) for p in (artifact, path)},
+        replace_all=False,
+    )
 
 
 def _keep_refused(export_dir: Path, artifact: Path) -> Path | None:
@@ -1818,8 +1886,10 @@ def _keep_refused(export_dir: Path, artifact: Path) -> Path | None:
     refused = sorted(export_dir.rglob("*.refused"))
     if not refused:
         return None
-    kept = artifact.with_name(artifact.name + ".refused")
-    shutil.move(str(refused[0]), kept)
+    # A name nothing holds: a refused bundle never replaces anything (`export._new_aside`).
+    kept = export._new_aside(artifact)
+    owned.check_owned(artifact.parent, kept)
+    os.replace(refused[0], kept)
     return kept
 
 
@@ -2092,10 +2162,28 @@ def adapter_identity_problems(
     return problems
 
 
-def _unlink_staging(staging: Path) -> None:
-    """Remove a staged file and the adapter script's own partial write, if either is there."""
-    for path in (staging, Path(f"{staging}.partial")):
-        path.unlink(missing_ok=True)
+# `bundle.OWNED_MARKER`: the record of a bundle's output folder, which `bundle --lora-file`
+# writes into as `bundle` does. Named here, as bundle imports what this module needs.
+BUNDLE_MARKER = ".litetune-bundle-run"
+
+
+def _staging_dir(output_dir: Path) -> Path:
+    """A new folder of this run's own in `output_dir` (made if absent, never through a link):
+    the adapter is written there, its partial write too, and the folder goes when the run
+    ends -- so no name an earlier run or anyone else left is written or removed."""
+    owned.make_owned_dir(output_dir, output_dir)
+    return Path(tempfile.mkdtemp(prefix=".litetune-adapter-", dir=output_dir))
+
+
+def _install_adapter(output_dir: Path, staged: Path, final: Path, marker: str) -> str | None:
+    """Move `staged` to `final`, or say why not: `final` and its `.json` are written only where
+    nothing is, or where `marker`'s record lists them as this stage's (`_claim_artifact`)."""
+    claimed = _claim_artifact(output_dir, final, marker)
+    if claimed is not None:
+        return claimed
+    owned.check_owned(output_dir, final)
+    os.replace(staged, final)
+    return None
 
 
 def convert_adapter(
@@ -2121,7 +2209,7 @@ def convert_adapter(
     events = events or EventStream()
     checks = CheckSet(name=f"lora-adapter:{adapter_dir}")
     result = AdapterResult(checks=checks)
-    adapter_dir, output_dir = Path(adapter_dir), Path(output_dir)
+    adapter_dir, output_dir = Path(adapter_dir), output_root(output_dir)
     try:
         if auto_provision:
             env.provision(events=events)
@@ -2165,8 +2253,12 @@ def convert_adapter(
         return result
     name = file_stem(task or adapter_dir.parent.name)
     metadata = lora.adapter_metadata(base, peft, task=name, source_sha256=source_sha256)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    staging = output_dir / f".{name}.staging.lora.tflite"
+    try:
+        stage = _staging_dir(output_dir)
+    except OSError as exc:
+        checks.add(Check.unchecked(ADAPTER_CHECK, f"{output_dir}: {exc}"))
+        return result
+    staging = stage / f"{name}.lora.tflite"
     try:
         spec = lora_adapter.adapter_spec(
             safetensors=weights,
@@ -2185,13 +2277,16 @@ def convert_adapter(
             checks.add(Check.failed(ADAPTER_CHECK, "; ".join(problems[:5])))
             return result
         final = output_dir / f"{name}.{written.report['sha256'][:8]}.lora.tflite"
-        staging.replace(final)
+        refused = _install_adapter(output_dir, staging, final, export.CONVERT_MARKER)
+        if refused is not None:
+            checks.add(Check.unchecked(ADAPTER_CHECK, refused))
+            return result
     except lora.LoraError as exc:
         checks.add(Check.failed(ADAPTER_CHECK, str(exc)))
         return result
     finally:
-        # Whatever did not become the deliverable is not left beside it.
-        _unlink_staging(staging)
+        # Whatever did not become the deliverable is not left beside it: the run's own folder.
+        shutil.rmtree(stage, ignore_errors=True)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "adapter_dir": str(adapter_dir),
@@ -2205,7 +2300,7 @@ def convert_adapter(
         "scale": peft.scale,
         "metadata": metadata,
     }
-    final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    _record_artifact(output_dir, final, result.record, export.CONVERT_MARKER)
     checks.add(
         Check.passed(
             ADAPTER_CHECK,
@@ -2405,9 +2500,13 @@ def bundle_adapter(
             )
         )
         return result, status
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    staging = output_dir / f".{Path(lora_file).name}.staging"
+    output_dir = output_root(output_dir)
+    try:
+        stage = _staging_dir(output_dir)
+    except OSError as exc:
+        checks.add(Check.unchecked(BUNDLE_CHECK, f"{output_dir}: {exc}"))
+        return result, status
+    staging = stage / f"{Path(lora_file).name}.staging"
     ordered = sorted(adapter.tensors.values(), key=lambda t: t.offset)
     spec = {
         "from_lora": str(Path(lora_file).absolute()),
@@ -2438,13 +2537,16 @@ def bundle_adapter(
         # From the file's own metadata, which is data: never a path.
         task = file_stem(source.get("task"))
         final = output_dir / f"{task}.{written.report['sha256'][:8]}.lora.tflite"
-        staging.replace(final)
+        refused = _install_adapter(output_dir, staging, final, BUNDLE_MARKER)
+        if refused is not None:
+            checks.add(Check.unchecked(BUNDLE_CHECK, refused))
+            return result, status
     except lora.LoraError as exc:
         checks.add(Check.failed(BUNDLE_CHECK, str(exc)))
         return result, status
     finally:
         # A copy that failed its own read-back is not left beside the deliverables.
-        _unlink_staging(staging)
+        shutil.rmtree(stage, ignore_errors=True)
     result.artifact, result.metadata = final, metadata
     result.record = {
         "artifact": str(final),
@@ -2457,7 +2559,7 @@ def bundle_adapter(
         "generation_written": generation is not None,
         "metadata": metadata,
     }
-    final.with_suffix(".json").write_text(json.dumps(result.record, indent=2), encoding="utf-8")
+    _record_artifact(output_dir, final, result.record, BUNDLE_MARKER)
     checks.add(
         Check.passed(
             BUNDLE_CHECK,

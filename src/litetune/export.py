@@ -54,6 +54,7 @@ from litetune import (
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prompt_mode import PromptMode
 from litetune.recipes import (
     DEFINED_RECIPES,
@@ -552,7 +553,7 @@ class ExportRequest:
             )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "_merged_recipes", tuple(merged))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
         requested = list(self.extra_flags)
         # A checkpoint that records a decision gets the exporter's 128-token
@@ -699,6 +700,12 @@ class ExportRequest:
                 "line. litetune will not pick one"
             )
         )
+        if conflict is None and self.base_model and Path(self.model).is_dir():
+            # A checkpoint that records nothing: the flag is taken only where config.json
+            # allows it (audit 1 #8, audit 2): a gemma3_text checkpoint given another family.
+            mismatch = models.config_conflict(self.model, self.base_model)
+            if mismatch is not None:
+                conflict = f"--base-model {self.base_model!r}: {mismatch}"
         object.__setattr__(self, "_identity_conflict", conflict)
         plan = models.plan_export(identity, requested, self.recipes, litetune_flags=media_flags)
         flags = list(plan.flags)
@@ -870,7 +877,9 @@ class ExportRequest:
             self.env,
             self.exporter_model,
             source,
-            self.output_dir / int4_gptq.WORK_DIR_NAME,
+            # A folder of this run's own (`owned.fresh_dir`): the GPTQ step removes and
+            # replaces its checkpoint and reports there, and an earlier run's stay as they are.
+            owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "run."),
             rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
             untie_head=self.unties_head,
             timeout=self.gptq_timeout_s,
@@ -3541,6 +3550,9 @@ def _record_sources(result: ExportResult, request: ExportRequest, events: EventS
     if not exported:
         return
     source = litertlm_source.describe(request.model)
+    # The identity convert was given: what `verify` identifies a checkpoint by whose
+    # config.json alone cannot say its family (`litertlm_source.recorded_base_model`).
+    source["base_model"] = request.base_model
     if source.get("problem"):
         result.limitations.append(
             f"{request.model}: {source['problem']}. The {litertlm_source.NAME} written beside "
@@ -4162,7 +4174,8 @@ def _export_recipe_staged(
             request.env,
             artifact,
             weights,
-            request.output_dir / int4_gptq.WORK_DIR_NAME,
+            # The GPTQ step's own folder (`ExportRequest.int4`), where its checkpoint is.
+            weights.checkpoint.parent if weights.checkpoint is not None else Path(),
             timeout=request.gptq_timeout_s,
             environ=_cpu_only_environ(),
             # What the export used, not what GPTQ wrote: the two agree only where the recipe

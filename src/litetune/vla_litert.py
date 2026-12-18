@@ -103,6 +103,7 @@ from litetune.onnx_convert import (
     rename_no_replace,
     shareable_name,
 )
+from litetune.owned import output_root
 from litetune.vla_convert import (
     PARITY_INPUTS,
     PARITY_SEED,
@@ -547,7 +548,7 @@ class VlaLitertExportRequest:
         if self.timeout_s <= 0:
             raise VlaLitertConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.calibration_data is not None:
             object.__setattr__(self, "calibration_data", Path(self.calibration_data))
 

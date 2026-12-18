@@ -1389,6 +1389,24 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
+        if rules is not None and rules.config_only:
+            # The reference's config.json says only what FunctionGemma and Gemma 3 share
+            # (`gemma3-text-unidentified`): no family to compare. Convert took the identity
+            # it was given, which convert.json records, once config.json was that size's;
+            # the same check here, and only a reference that is not that size is refused.
+            identity = folder.report.identity if folder.report is not None else None
+            size = onnx_convert.size_of(identity) if identity else None
+            refusal = (
+                onnx_convert.config_refusal(Path(request.reference), size)
+                if size is not None
+                else None
+            )
+            if refusal is not None:
+                return (
+                    f"the folder's convert.json says it was built from {identity}, and the "
+                    f"reference {request.reference} is not that model: {refusal}"
+                )
+            return None
         if rules is not None and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
@@ -1681,9 +1699,76 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
     """
     for candidate in (request.reference, str(request.model)):
         rules = models.identify(candidate)
+        if rules is not None and candidate == request.reference and rules.config_only:
+            # A local checkpoint whose config.json cannot say its family: identified, as
+            # convert identified it, by the name convert was given for this artifact.
+            given, _ = _conversion_identity(request)
+            named = models.identify(given) if given else None
+            if (
+                given
+                and named is not None
+                and not named.config_only
+                and models.config_conflict(request.reference, given) is None
+            ):
+                return given, named
         if rules is not None:
             return candidate, rules
     return request.reference, None
+
+
+def _conversion_identity(request: VerifyRequest) -> tuple[str | None, str]:
+    """The identity `convert` was given for the candidate, from the record it left: an ONNX
+    folder's convert.json, or `--base-model` in the `source.json` beside a `.litertlm` that
+    names this reference as its checkpoint. None and why when there is none."""
+    path = Path(request.model)
+    if onnx_convert.is_onnx_folder(path):
+        folder = onnx_convert.onnx_folder(path)
+        report = folder.report if folder is not None else None
+        if report is None:
+            why = folder.report_problem if folder is not None else None
+            return None, f"the folder's convert.json cannot be used ({why or 'not read'})"
+        return report.identity, ""
+    if path.is_file():
+        try:
+            seen = path.stat()
+        except OSError as exc:
+            return None, f"{path} could not be read ({exc})"
+        key = (str(path), request.reference, seen.st_mtime_ns, seen.st_size)
+        if key not in _RECORDED_BASE_MODELS:
+            found = litertlm_source.recorded_base_model(path, request.reference)
+            if found[0] is None:
+                return found  # not kept: a file that could not be read may be read later
+            _RECORDED_BASE_MODELS[key] = found
+        return _RECORDED_BASE_MODELS[key]
+    return None, f"{path} is not a file or folder convert wrote"
+
+
+# `litertlm_source.recorded_base_model` found, once per file as it is: it digests the file
+# and the checkpoint, and `_model_rules` is asked several times in one run.
+_RECORDED_BASE_MODELS: dict[tuple[str, str, int, int], tuple[str | None, str]] = {}
+
+
+def _unidentified_reference(request: VerifyRequest) -> str | None:
+    """The limitation of a reference whose config.json cannot say its family and for which
+    convert's identity could not be used (`_model_rules`); None otherwise."""
+    rules = models.identify(request.reference)
+    if rules is None or not rules.config_only:
+        return None
+    given, why = _conversion_identity(request)
+    named = models.identify(given) if given else None
+    conflict = models.config_conflict(request.reference, given) if given else None
+    if named is not None and not named.config_only and conflict is None:
+        return None
+    if conflict is not None:
+        why = f"the identity convert was given cannot be this checkpoint: {conflict}"
+    elif given:
+        why = f"the identity convert was given, {given!r}, names no family litetune has a rule for"
+    return (
+        f"the reference {request.reference} says only `gemma3_text` in its config.json, which "
+        f"FunctionGemma and Gemma 3 share, and the identity convert was given could not be "
+        f"used: {why}. No family's rules were applied to this run (`model_rules` is "
+        f"{rules.family}); a litetune.json beside the reference naming its base settles it"
+    )
 
 
 @dataclass
@@ -2024,6 +2109,10 @@ def _verify_decision(
     for key in ("harness", "measurements", "quality"):
         manifest.pop(key, None)
     manifest.update(fields)
+    if (unidentified := _unidentified_reference(request)) is not None and isinstance(
+        manifest.get("limitations"), list
+    ):
+        manifest["limitations"].append(unidentified)
     _keep_scorer_choice(manifest, request)
     if request.dump_rows is not None and rows_for is not None:
         _dump_rows(run, request.dump_rows, rows_for)
@@ -2630,6 +2719,8 @@ def run_verify(
     # -- what does litetune know about this model family? ------------------
     rules_for, rules = _model_rules(request)
     run.manifest["model_rules"] = models.report(rules_for)
+    if (unidentified := _unidentified_reference(request)) is not None:
+        run.limitation(unidentified)
     for text in rules.limitations if rules is not None else ():
         run.limitation(text)
 
