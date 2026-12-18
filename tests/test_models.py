@@ -2255,3 +2255,105 @@ def test_a_family_with_no_reason_of_its_own_keeps_the_general_refusal():
     wire = models.wire_format_for("Qwen/Qwen3.5-0.8B")
     if wire.name is None:
         assert "Gemma 3" not in wire.reason
+
+
+@pytest.mark.parametrize(
+    ("config", "identity", "conflicts"),
+    [
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/gemma-3-270m-it",
+            False,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/functiongemma-270m-it",
+            False,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "Qwen/Qwen3.5-0.8B",
+            True,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18},
+            "google/gemma-3-1b-it",
+            True,
+        ),
+        (
+            {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26},
+            "google/gemma-3-1b-it",
+            False,
+        ),
+        ({"model_type": "qwen3", "hidden_size": 1024}, "google/gemma-3-270m-it", True),
+        ({"model_type": "qwen3"}, "Qwen/Qwen3-0.6B", False),
+        ({}, "google/functiongemma-270m-it", False),
+        ({"model_type": "gemma3_text"}, "google/gemma-3-270m-it", False),
+        # A Hub id litetune has no rule for is not called another model.
+        ({"model_type": "gemma3_text", "hidden_size": 640}, "someone/my-gemma-tune", False),
+    ],
+)
+def test_config_json_settles_only_what_it_can(tmp_path, config, identity, conflicts):
+    """Audit 2 (Codex): a gemma3_text checkpoint is Gemma 3 or FunctionGemma at its size."""
+    from litetune.models import config_conflict
+
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert (config_conflict(str(tmp_path), identity) is not None) is conflicts
+
+
+G270 = {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18}
+G1B = {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26}
+
+
+def _folder(path: Path, config: dict | None = None, base: str | None = None) -> Path:
+    path.mkdir(parents=True)
+    if config is not None:
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    if base is not None:
+        (path / "litetune.json").write_text(json.dumps({"base_model": base}), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("where", "config", "base", "conflicts"),
+    [
+        # Codex round 2, #1: the size came from the path string, the family from the record.
+        ("models/base", G1B, "google/gemma-3-1b-it", True),
+        ("gemma-3-1b/base", G270, "google/gemma-3-270m-it", False),
+        # A local base with no config.json: its record's name gives family and size.
+        ("models/base", None, "google/gemma-3-1b-it", True),
+        ("models/base", None, "google/gemma-3-270m-it", False),
+        # Codex round 2, #2: an original checkpoint with no record is compared by its config.
+        ("gemma-3-270m-it", G270, None, False),
+        ("functiongemma-270m-it", G270, None, False),
+        ("some/original", G1B, None, True),
+        ("some/qwen", {"model_type": "qwen3", "hidden_size": 1024}, None, True),
+        # Nothing to read: not compared, whatever the folder is called.
+        ("gemma-3-1b/empty", None, None, False),
+        # Its own config.json settles it; a record beside it is not consulted.
+        ("models/odd", G270, "google/gemma-3-1b-it", False),
+        # A field its config.json does not give is not compared.
+        ("models/partial", {"model_type": "gemma3_text"}, None, False),
+    ],
+)
+def test_a_local_base_is_compared_by_its_own_config_or_record_never_its_path(
+    tmp_path, where, config, base, conflicts
+):
+    from litetune.models import config_conflict
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(G270), encoding="utf-8")
+    identity = _folder(tmp_path / where, config, base)
+    assert (config_conflict(str(checkpoint), str(identity)) is not None) is conflicts
+
+
+def test_a_record_naming_an_unidentified_local_checkpoint_is_not_compared(tmp_path):
+    """A base whose record names a local gemma3_text folder with no record of its own cannot
+    say which of Gemma 3 and FunctionGemma it is: not called another model."""
+    from litetune.models import config_conflict
+
+    checkpoint = _folder(tmp_path / "checkpoint", G270)
+    original = _folder(tmp_path / "original", G270)
+    base = _folder(tmp_path / "base", None, str(original))
+    assert config_conflict(str(checkpoint), str(base)) is None

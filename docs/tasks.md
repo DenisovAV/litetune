@@ -65,17 +65,23 @@ for any text task: litetune does not put the schema into it.
   the `.litertlm` candidate a second time that way, in `runtime_rendered`, and
   records it under `structured_output.constrained` with its own paired
   comparison against the same reference and against the unconstrained run.
-  Each reply is sent the way the unconstrained run sends it, with no
-  output-token cap, and the run has to show the constraint held. Any reply
-  that is not a JSON value the schema accepts (empty, not JSON, unfinished, or
-  a value the schema rejects) is the harness's, and so is a run that does not
-  complete, including one that exits non-zero or is killed after writing every
-  reply: `failed_harness`, exit 4, with the reason. LiteRT-LM 0.20 reports
-  no finish reason, so a reply cut short cannot be told apart from one the
-  constraint did not hold, and `verify` does not try. Replies that all conform but fail a liveness check (a
-  leaked special token, a degenerate repetition) are the model's:
-  `failed_smoke`, exit 1, as on the unconstrained run. Otherwise it is never
-  gated: the gate stays on what the model writes when nothing holds it. It is LiteRT-LM's only: an ONNX folder, an
+  Each reply is sent the way the unconstrained run sends it, but for a cap on
+  output tokens: held to a schema, a reply can run on inside a value until the
+  runtime's own limit. The cap is taken from the data so that no valid reply
+  meets it: four times the longest target answer or reference reply in UTF-8
+  bytes (no token of such text is shorter than a byte), plus 16, and at least
+  the reference's decode limit; the manifest records it. A reply that is not a JSON value the schema accepts (empty,
+  not JSON, unterminated or cut at the cap, or a value the schema rejects) is recorded as
+  observed: scored as wrong, counted in `schema_valid` and `not_accepted`, and
+  the first one quoted. LiteRT-LM 0.20 reports no finish reason, so a reply cut
+  short cannot be told apart from one the constraint did not hold, and `verify`
+  does not try. Such replies, and conforming replies that fail a liveness check
+  (a leaked special token, a degenerate repetition), fail the check
+  `constrained run held the schema`; a run that does not complete, including
+  one that exits non-zero or is killed after writing every reply, leaves it
+  `could_not_check`, with the reason. Neither decides the status: the
+  constrained run is never gated, and the unconstrained measurement, its
+  attribution and its gate stand. It is LiteRT-LM's only: an ONNX folder, an
   NPU file and a `prerendered` split are scored `json-schema` unconstrained,
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
@@ -399,7 +405,11 @@ What each stage does differently for a decision:
   text, the question, one option per line, "Answer with the id of one option."
   — with the option id as the completion. It sets a tenth of the rows aside as
   `calibration.jsonl` and writes `decision.json`. It refuses a label outside the
-  options and refuses to write a split in which some option has no training row.
+  options and refuses to write a split in which some option has no training row,
+  or whose calibration rows verify cannot fit on: none at all (two supplied
+  groups leave none), none in scope, or, for `choice` without out-of-scope
+  calibration rows, too few in scope to certify a threshold (the message names
+  the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
   and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`).
@@ -423,20 +433,36 @@ What each stage does differently for a decision:
   split, through the runtime and compares. It refuses a runtime that scored
   another prompt than the reference, a runtime whose answers agree with the
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
-  differ by more than 1e-3 nats, and a threshold that answers no in-scope row.
+  differ by more than 1e-3 nats, a threshold that answers no in-scope row, and
+  calibration rows the checkpoint was trained on (the training file its
+  `tune.json` names, compared row by row, prompts with their whitespace
+  collapsed as `prepare` keys a split). Held-out rows it was trained on are
+  counted among the limitations, not refused. When the training file cannot be
+  read, or no longer has the digest `tune` recorded in `train_config.json`
+  (`prepare` wrote it again since), neither is checked, and the limitations
+  say so.
   Without out-of-scope calibration rows, the threshold must keep the error on
   answered rows within 5 % with 95 % confidence: the temperature is fitted on
   30 % of the in-scope calibration rows, and the threshold is certified on the
   rest by a fixed-sequence test (Learn then Test, arXiv 2110.01052) that starts
   at the threshold answering half of those that can answer (top option not the
   `none_option`) and moves down while the exact binomial bound stays within
-  5 %. A share in which every target wins with room to spare gives no
-  temperature (its NLL falls to the bottom of the grid) and takes temperature
-  1, the scores' own scale. Where nothing can be
+  5 %. When it passes the least confident of them, every row answers unless
+  its top option is the `none_option`: the threshold is 0, whose test on those
+  rows is the one just passed. Rows in which every target wins with room to
+  spare give no temperature (their NLL falls to the bottom of the grid, and
+  keeps falling below it); rows whose NLL is lowest there because a target
+  ties or loses narrowly give none the grid can show either. In both cases,
+  under either rule and for `noul` and `score`, the temperature is then 1, the
+  scores' own scale, and the limitations say which case it was.
+  Where nothing can be
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
   more calibration rows (`prepare --calibration-size`) narrow the bound. The
-  held-out rows then check that they do not clearly contradict it. The rule it
+  held-out rows then check that they do not clearly contradict it. An option
+  the reference never answers rightly on the held-out rows (as the decider
+  would: its top option, not abstaining), or that no held-out row has as its
+  target, is named among the limitations. The rule it
   replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
   on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
@@ -445,12 +471,14 @@ What each stage does differently for a decision:
   and selects the compatibility mode `once`.
 - **bundle** writes the decision and its calibration into the `.litertlm` as a
   `litetune.decision` section when verify passed or was inconclusive. With any
-  other status it bundles the file without the section, taking out one an
-  earlier bundle left, and carries that status: a failed gate exits 1, a verify
-  that could not check exits 4. A manifest whose error-budget threshold was not
-  certified, or was verified before thresholds were certified, it refuses
-  whatever its status, bundling nothing (exit 4). With the section, it prints
-  the call:
+  other status, when verify reached the calibration, it bundles the file
+  without the section, taking out one an earlier bundle left, and carries that
+  status: a failed gate exits 1, a verify that could not check exits 4. A
+  manifest from a verify that stopped before the calibration carries no
+  section, and one whose error-budget threshold was not certified, or was
+  verified before thresholds were certified, has none it may ship: bundle
+  refuses both whatever their status, bundling nothing (exit 4). With the
+  section, it prints the call:
 
   ```dart
   final decider = await model.createDecider(
@@ -641,7 +669,7 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 
 # 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4; SmolVLA's int4
 #    by GPTQ on frames of the training episodes), or with `convert onnx` one ONNX
-#    graph per recipe (fp32, int8).
+#    graph per recipe (fp32, fp16, int8, int4).
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 
@@ -659,12 +687,26 @@ Before you start:
   `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
 - **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.0 reads;
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
-  episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The policy must list at least
+  episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The
+  dataset must list an `action` feature and at least one camera (a feature of dtype `image` or
+  `video`), or `prepare` fails (exit 1) and writes no split (a `split.json` an earlier
+  `prepare` wrote into that folder is left in place and named in `prepare.json` under
+  `files_from_an_earlier_run`); `tune` fails (exit 1) before
+  training on a state or action wider than the base policy's `max_state_dim` or
+  `max_action_dim` in its `config.json`. The policy must list at least
   one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.
-- **Where to start.** `tune` has run from `lerobot/smolvla_libero` only; it has not been run
-  from `lerobot/smolvla_base`. It passes LeRobot no camera rename map and lets LeRobot take the
-  input features, cameras included, from your dataset, as LeRobot's PEFT example does; that is
-  read from LeRobot's code, not established by a run.
+- **The split folder.** `prepare` writes only into a new or empty `--output-dir`, or one it
+  recorded in `.litetune-prepare-run`, never through a link below it. A folder an earlier
+  litetune prepared is refused: name a new one.
+- **Where to start.** `tune` has run from `lerobot/smolvla_libero` and from
+  `lerobot/smolvla_base`, each on LeRobot's LIBERO dataset
+  ([A SmolVLA tuned by litetune](../MEASUREMENTS.md#a-smolvla-tuned-by-litetune-from-lerobotsmolvla_base)). It passes LeRobot no camera rename
+  map and lets LeRobot take the input features, cameras included, from your dataset, as
+  LeRobot's PEFT example does. With `HF_HUB_OFFLINE=1` set, or when the
+  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds
+  and LeRobot trains from that snapshot's folder; `litetune.json` records the Hub id as
+  `base_model`, the snapshot's commit as `base_revision` and where it came from as
+  `base_revision_source`. The dataset is fetched as on any run.
 - **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
   instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
@@ -672,9 +714,10 @@ Before you start:
   `model.safetensors` and the pre- and post-processor files), loaded back with
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
   and `tuned/tune.json` is the report. `convert` and `verify` take `tuned` itself.
-- **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory of plain
-  files: a Hub id is not taken, and a file that is a symbolic link, as in a Hugging Face cache
-  snapshot, is refused; download a Hub policy into a directory of its own first
+- **What `convert` takes.** A directory `tune` wrote, or a LeRobot policy directory: a Hub id is
+  not taken, and a policy file that is a symbolic link is refused, except in a snapshot in this
+  machine's Hugging Face cache (`<cache>/models--<org>--<name>/snapshots/<commit>`), whose files
+  link into that repo's blobs, which `convert` takes as `tune` does
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 
 `verify` scores a policy's export by `action`, which it chooses itself for a policy, and measures two things. Offline, the held-out episodes' frames go through
@@ -685,6 +728,9 @@ LeRobot's LIBERO protocol — four suites × 10 tasks × 10 episodes per side (f
 that is not LeRobot's own, such as a local conversion of IPEC-COMMUNITY's, the suites its tasks
 come from), from the same initial
 states and seeds, with the cameras rendered at the size the policy's `config.json` declares and
+fed to the policy's cameras by name (LIBERO's agent view to `image` or `camera1`, its wrist to
+`image2`, `wrist_image` or `camera2`; a policy whose camera names say neither is could not check,
+exit 4, and never fed in the order it lists them), and
 each episode's noise drawn from a generator seeded by its suite, task and seed, the same on both
 sides — and pairs the episodes. The task-success difference is the conversion cost
 `--max-conversion-cost` gates, and a resolved cost is printed under the status
@@ -703,7 +749,7 @@ Its conditions — what int4 costs this policy, and what runs where — are unde
 A GR00T N1.7 policy goes the same way with three differences. `convert litertlm` writes four
 graphs per recipe (`embed`, `vision`, `llm`, `head`) and `verify` chains them in place of
 GR00T's action call, both sides loading the policy from its own weights in float32; `convert
-onnx` refuses it; and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
+onnx` writes five (`embed`, `vision`, `llm`, `head_prefix`, `head_step`); and `tune` uses GR00T's own defaults (batch 32, 10,000 steps unless
 `--epochs` says otherwise), with LoRA on the action head's attention. Its runs need Linux
 x86-64 for the closed loop as SmolVLA's do, and the policy's tokenizer,
 `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub, in the closed loop at one commit both sides

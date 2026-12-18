@@ -65,6 +65,7 @@ from litetune.evaluate import (
     adapters_of,
     bundle_activation_error_of,
     bundle_activation_of,
+    cpu_cache_dir,
     cpu_of,
     gpu_evidence,
     gpu_observed,
@@ -574,8 +575,8 @@ def main():
     rows = []
 
     def make():
-        # A GPU run's own cache directory (MEASUREMENTS.md#a-gpu-cache-built-on-a-software-
-        # adapter); on the CPU no cache_dir at all, as this path has always asked.
+        # The run's own cache directory, which the parent creates on either backend
+        # (`ToolPathBackend.generate`); none named leaves the runtime its default.
         cache = {"cache_dir": spec["cache_dir"]} if spec.get("cache_dir") is not None else {}
         return litert_lm.Engine(spec["model"], **cache, **engine_kwargs(spec))
 
@@ -837,7 +838,9 @@ class ToolPathProbe:
             self.env.provision(events=events)
         with tempfile.TemporaryDirectory(prefix="litetune-toolpath-") as tmp:
             work = Path(tmp)
-            cache_dir: str | None = None
+            # As `LiteRtLmBackend.generate`: the verify run's cache folder on the CPU, whose
+            # default writes one beside --model, and a cache of this run's own on the GPU.
+            cache_dir: str | None = cpu_cache_dir()
             if self.backend_flag == "gpu":
                 cache = work / "cache-toolpath"
                 cache.mkdir()

@@ -177,7 +177,16 @@ stand in: FunctionGemma and Gemma 3 270M/1B all declare `model_type:
 gemma3_text` and need different values. A checkpoint from elsewhere says so with
 `--base-model` or `--train-metrics`; one that says nothing is refused rather than
 guessed at, because guessing wrong ships a bundle with no tool-call channel that
-passes every check.
+passes every check. `verify` given such a checkpoint as `--reference` takes the identity
+convert was given: the `--base-model` in `source.json` beside a `.litertlm` that names this
+checkpoint as its source, or the identity in an ONNX folder's `convert.json`, whose size the
+checkpoint's `config.json` must match as it did for convert. Either is taken only where
+`config.json` allows it: a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma, at the size its
+shape is, and `convert litertlm` refuses any other `--base-model` for it. A `--base-model` that is
+a local folder is compared by its own `config.json` (model type, hidden size and layer count,
+where both give them), or, without one, by the name its `litetune.json` records; a folder's own
+name is never read, and one with neither is not compared. Where `verify` cannot use the
+identity convert recorded, the manifest says why in a limitation.
 
 **The prompt template has to be one the device can execute.** FunctionGemma's
 own template uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja,
@@ -308,11 +317,15 @@ un-merged, so the rank-16 delta is the only form you can re-apply to a different
 base, inspect, or ship on its own.
 
 **What `tune` writes for a language model.** The merged Hugging Face checkpoint goes to
-`<output-dir>/model`: safetensors, the tokenizer, and a `litetune.json` naming the base model
-and the prompt mode. With the default merged delivery it is saved in the dtype it trained in
+`<output-dir>/model`: safetensors, the tokenizer, and a `litetune.json` naming the base model,
+the revision it loaded (the commit a Hub id resolved to, or the one a Hugging Face cache snapshot
+directory names) and the prompt mode. With the default merged delivery it is saved in the dtype it trained in
 (bfloat16 unless `--dtype float32`, or on MPS, where the default is float32), and its
 `config.json` carries `use_cache: false`, set for training and not reset. A LoRA run also keeps
 the PEFT adapter in `<output-dir>/adapter`, and the run's record is `<output-dir>/metrics.json`.
+With `--delivery adapter` the adapter also carries `litetune-adapter.json`, the record
+`convert litertlm --for-base` reads, and a base given as a directory that names no revision is
+refused.
 
 **`tokenizer.model` is carried back.** `transformers` 5.x stopped writing it and
 the tokenizer classes stopped exposing `vocab_file`, so the exporter's

@@ -89,12 +89,21 @@ derived from the file's content hash, so re-running `prepare` puts the same rows
 on the same side. Rows that repeat a prompt, whitespace collapsed as the exact-text
 scorer compares text, stay on one side, under any `group` they name; the report
 counts them under `duplicates`. A prompt trained toward two different answers, as
-completions or targets, fails the stage, with the lines named, and no split is written.
+completions or targets, is kept, its rows on one side like any repeated prompt; the report
+lists each such prompt under `duplicates.conflicts`, by line, with every answer and how many
+rows give it, and the summary counts them. Training teaches the model toward every answer,
+and a held-out prompt given different answers caps every model's score on it; the limitation
+says how many held-out rows that is. EmbeddingGemma 2's image rows are the exception: one
+picture under two labels is refused, naming both lines.
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
 split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
 the dataset's commit and the digests of its metadata recorded so that `tune` and `verify` can
 refuse a dataset that changed. The dataset must be LeRobot format v3.0, the one LeRobot 0.7.0
-reads; convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. The JSONL flags (`--tokenizer`, `--context-length` and the rest)
+reads; convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. A dataset with no
+`action` feature or no camera fails `prepare`, as no policy `tune` trains can learn from it.
+`prepare` writes into a new or empty `--output-dir`, or one an earlier `prepare` marked with
+`.litetune-prepare-run`, and replaces there only the files that list records, never through a
+link. The JSONL flags (`--tokenizer`, `--context-length` and the rest)
 are refused on that path ([Robot actions](tasks.md#robot-actions-a-vla-policy)).

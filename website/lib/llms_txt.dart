@@ -53,7 +53,8 @@ String llmsTxt({
         '${Formats.loraFile}. For a SmolVLA robot policy, `convert litertlm` '
         "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
         'an ONNX graph, one per recipe; for a GR00T N1.7 policy, `convert '
-        'litertlm` writes four LiteRT graphs per recipe.',
+        'litertlm` writes four LiteRT graphs per recipe and `convert onnx` '
+        'five ONNX graphs per recipe.',
     '',
     '## Pipeline',
     '',

@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from litetune import envs, jsonfile, structured
+from litetune.calibration import certification_split, min_certifiable_rows
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import (
     TYPE_MEASURED,
@@ -130,6 +131,7 @@ from litetune.metrics import (
     read_row_target,
     readable_name,
     reproduces_target,
+    rows_to_resolve,
     runtime_calls,
 )
 from litetune.models import (
@@ -139,7 +141,7 @@ from litetune.models import (
     renders_declarations_for,
     wire_format_for,
 )
-from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
+from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused, output_root
 from litetune.prompt_mode import PromptMode, prompt_evidence
 from litetune.spec import DEFAULT_MIN_HELDOUT_EXAMPLES
 from litetune.storage import hash_file
@@ -237,6 +239,14 @@ DECLARATIONS_NOT_COUNTED = (
 
 
 OPTIONS_CHECK = "every option has a training row"
+CONFLICTING_ANSWERS = (
+    "{n} prompt(s) are given two or more different answers (prepare.json lists them under "
+    "duplicates.conflicts, by line, with each answer and its count). Their rows are kept, each "
+    "prompt's on one side: in training the model is taught toward every answer, and a held-out "
+    "prompt given different answers caps every model's score on it, since one answer cannot "
+    "match them all."
+)
+CALIBRATION_ROWS_CHECK = "the calibration rows can fit the threshold"
 
 # The one family whose decisions have been trained and scored by option
 # scoring on several tasks: google/gemma-3-270m-it, on 2026-10-15, as four models
@@ -380,6 +390,16 @@ EMBEDDING_THIN_OPTIONS = (
     "{count} option(s) have fewer than {k} training rows: {named}. `tune` trains on them, and "
     "`verify`'s {k}-shot gate draws {k} rows per option, so it will refuse this split. Add "
     "training rows for them or leave them out of the decision"
+)
+# `verify`'s default conversion-cost gate on the embedding path, read on the
+# held-out rows (`embedding_verify.gate`): its interval is never narrower than
+# the rule of three, 3/n (`metrics.paired_difference`).
+EMBEDDING_GATE_ROWS = (
+    "the held-out split has {n} rows, and `verify`'s default conversion-cost gate, {gate}, "
+    "needs at least {need} to pass a bundle that costs nothing: with no row on which the two "
+    "sides disagree, the interval on the cost is still 3/n wide (the rule of three), so on {n} "
+    "rows a bundle as good as the fine-tune, and no better, ends inconclusive. Give prepare "
+    "more rows or a larger --heldout-fraction or --heldout-size"
 )
 EMBEDDING_CALIBRATION_UNUSED = (
     "the calibration split is written as for every decision, and the embedding path does not "
@@ -1331,7 +1351,7 @@ def refuse_undeclared_tools(
     return digest
 
 
-def _completion_for(
+def completion_for(
     target: ToolCall | str | StructuredTarget | None, wire_format: WireFormat | None
 ) -> Any:
     """The text to supervise for this target, or a refusal naming why there is none.
@@ -1624,7 +1644,7 @@ def _rows_from(
             # A string target is already the text to supervise; a call has to be
             # rendered into the wire format the model is trained to emit.
             try:
-                completion = _completion_for(target, wire_format)
+                completion = completion_for(target, wire_format)
             except ValueError as exc:
                 raise PrepareError(f"{path}:{lineno}: {exc}") from exc
         if not isinstance(completion, str) or not completion.strip():
@@ -2558,7 +2578,9 @@ def split_grouped(
     are permuted as `split_rows` permutes rows; the held-out split takes whole
     groups from the front until it holds at least `heldout` rows, calibration
     the next ones until it holds `calibration`, and at least one group is left
-    for training. When every group is one row this is the split `split_rows`
+    for training; past its first group, the held-out split stops short of the
+    group calibration would need, so calibration gets one whenever there are
+    three groups. When every group is one row this is the split `split_rows`
     and `split_calibration` give. `None` when there are fewer than two groups.
     """
     order_of: dict[str, int] = {}
@@ -2572,9 +2594,11 @@ def split_grouped(
     order = _permutation(len(members), split_seed(content_sha256, seed))
     taken: list[set[int]] = []
     place = 0
-    for wanted in (heldout, calibration):
+    for wanted, spare in ((heldout, 1 if calibration else 0), (calibration, 0)):
         part: set[int] = set()
-        while len(part) < wanted and place < len(order) - 1:
+        # Training keeps a group; past its first, the held-out split also leaves
+        # one for calibration when calibration rows are asked for.
+        while len(part) < wanted and place < len(order) - 1 - (spare if part else 0):
             part.update(members[order[place]])
             place += 1
         taken.append(part)
@@ -2704,15 +2728,27 @@ class DuplicateProfile:
     rows: int
     groups: int
     contradicting: tuple[tuple[int, ...], ...] = ()
+    # Per contradicting prompt, in the same order: each answer trained, whitespace
+    # collapsed, with how many of its rows give it -- most given first, then by text.
+    answers: tuple[tuple[tuple[str, int], ...], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "rows": self.rows,
             "groups": self.groups,
             "contradicting_groups": len(self.contradicting),
-            "contradicting_lines": [list(lines) for lines in self.contradicting[:20]],
+            "contradicting_lines": [list(lines) for lines in self.contradicting],
+            "conflicts": [
+                {"lines": list(lines), "answers": [{"answer": a, "rows": n} for a, n in given]}
+                for lines, given in zip(self.contradicting, self.answers, strict=True)
+            ],
             "key": "the prompt with whitespace collapsed, and the picture or clip a row gives",
         }
+
+    @property
+    def contradicting_lines(self) -> frozenset[int]:
+        """The lines of every row whose prompt is given more than one answer."""
+        return frozenset(n for lines in self.contradicting for n in lines)
 
 
 def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
@@ -2721,15 +2757,20 @@ def duplicate_profile(rows: Sequence[Row]) -> DuplicateProfile:
     for row in rows:
         by_key.setdefault(content_key(row), []).append(row)
     repeated = [members for members in by_key.values() if len(members) > 1]
-    contradicting = tuple(
-        tuple(row.lineno for row in members)
-        for members in repeated
-        if len({_trained_answer(row) for row in members}) > 1
-    )
+    conflicting = [
+        members for members in repeated if len({_trained_answer(row) for row in members}) > 1
+    ]
+    answers = []
+    for members in conflicting:
+        counts: dict[str, int] = {}
+        for row in members:
+            counts[_trained_answer(row)] = counts.get(_trained_answer(row), 0) + 1
+        answers.append(tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0]))))
     return DuplicateProfile(
         rows=sum(len(members) - 1 for members in repeated),
         groups=len(repeated),
-        contradicting=contradicting,
+        contradicting=tuple(tuple(row.lineno for row in members) for members in conflicting),
+        answers=tuple(answers),
     )
 
 
@@ -3573,7 +3614,7 @@ class PrepareRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", Path(self.data))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.context_length is not None and self.context_length < 1:
             raise PrepareError(f"context_length must be at least 1, got {self.context_length}")
         if not 0.0 < self.heldout_fraction < 1.0:
@@ -3832,6 +3873,66 @@ def _options_check(profile: DecisionProfile) -> Check:
     return Check.passed(
         OPTIONS_CHECK,
         f"all {len(profile.rows)} options have training rows; the fewest is {fewest}",
+        observed=observed,
+    )
+
+
+def _calibration_rows_check(profile: DecisionProfile, available: int | None = None) -> Check:
+    """Whether the calibration split holds what `verify`'s fit needs (`calibration.fit`).
+
+    `verify` refuses a calibration file with no rows, and a fit with no in-scope
+    row. A Choice decision whose calibration split has no out-of-scope row is held
+    to the error budget, whose threshold is certified on the in-scope rows
+    `certification_split` leaves after the temperature's share; with fewer there
+    than `min_certifiable_rows`, no threshold can be certified whatever the model
+    does, and `verify` fails. `available` is the most calibration rows the split can hold.
+    """
+    counts = profile.calibration or {}
+    total = sum(counts.values())
+    none_option = profile.decision.none_option
+    out_of_scope = counts.get(none_option, 0) if none_option is not None else 0
+    in_scope = total - out_of_scope
+    observed: dict[str, Any] = {"rows": total, "in_scope": in_scope, "out_of_scope": out_of_scope}
+    if total == 0:
+        return Check.failed(
+            CALIBRATION_ROWS_CHECK,
+            "no row is left for the calibration split: the rows, or their groups, all went to "
+            "training and the held-out split, and `verify` refuses a decision checkpoint "
+            "without calibration rows. Add rows, or groups",
+            observed=observed,
+        )
+    if in_scope == 0:
+        return Check.failed(
+            CALIBRATION_ROWS_CHECK,
+            f"every calibration row is labelled {none_option!r}, and `verify` fits the "
+            "temperature on in-scope rows. Add rows, or a larger --calibration-size",
+            observed=observed,
+        )
+    if profile.decision.type == "choice" and out_of_scope == 0:
+        need = min_certifiable_rows()
+        certifying = len(certification_split(in_scope)[1])
+        if certifying < need:
+            enough = in_scope
+            while len(certification_split(enough)[1]) < need:
+                enough += 1
+            more = (
+                f"Give the calibration split at least {enough} in-scope rows "
+                "(--calibration-size), or out-of-scope rows"
+                if available is None or enough <= available
+                else f"It needs at least {enough} in-scope rows, and the held-out split leaves "
+                f"at most {available} for it: add rows, or out-of-scope rows"
+            )
+            return Check.failed(
+                CALIBRATION_ROWS_CHECK,
+                f"the calibration split holds {in_scope} in-scope row(s) and no out-of-scope "
+                "row, so `verify` certifies the abstain threshold under the error budget on "
+                f"the {certifying} of them the temperature is not fitted on, and no threshold "
+                f"can be certified on fewer than {need}. {more}",
+                observed={**observed, "certifying": certifying, "needed": need},
+            )
+    return Check.passed(
+        CALIBRATION_ROWS_CHECK,
+        f"{in_scope} in-scope and {out_of_scope} out-of-scope calibration row(s)",
         observed=observed,
     )
 
@@ -4125,19 +4226,22 @@ def _note_moved_groups(result: PrepareResult, moved: Sequence[str]) -> None:
 
 
 def _answers_check(profile: DuplicateProfile) -> Check:
-    """Whether every prompt given more than once is given one answer."""
+    """Every prompt given more than once, and how many of them are given different answers.
+
+    A prompt given two answers is label noise a real dataset carries, not a fault of
+    the split: it passes, its rows stay on one side, and the limitation
+    (`CONFLICTING_ANSWERS`) says what it costs."""
     observed = profile.as_dict()
     if profile.contradicting:
         named = "; ".join(
             "lines " + ", ".join(str(n) for n in lines[:5]) for lines in profile.contradicting[:5]
         )
         more = len(profile.contradicting) - 5
-        return Check.failed(
+        return Check.passed(
             ANSWERS_CHECK,
-            f"{len(profile.contradicting)} prompt(s) are given two or more different answers "
-            f"({named}{f' and {more} more' if more > 0 else ''}). The model is trained toward "
-            "each, and a held-out copy is scored against one of them. Give each prompt one "
-            "answer, or make the prompts say what tells the answers apart",
+            f"{profile.groups} prompt(s) are given more than once; "
+            f"{len(profile.contradicting)} of them with different answers "
+            f"({named}{f' and {more} more' if more > 0 else ''}), kept, each on one side",
             observed=observed,
         )
     return Check.passed(
@@ -4146,6 +4250,21 @@ def _answers_check(profile: DuplicateProfile) -> Check:
         if profile.groups
         else "no prompt is given twice",
         observed=observed,
+    )
+
+
+def _conflicting_answers_note(profile: DuplicateProfile, heldout: Sequence[Row] | None) -> str:
+    """`CONFLICTING_ANSWERS`, with the held-out rows it touches when a split was made."""
+    text = CONFLICTING_ANSWERS.format(n=len(profile.contradicting))
+    if heldout is None:
+        return text
+    held = {row.lineno for row in heldout}
+    affected = len(held & profile.contradicting_lines)
+    prompts = sum(1 for lines in profile.contradicting if lines[0] in held)
+    if not affected:
+        return text + " None of them is in the held-out split"
+    return text + (
+        f" {prompts} of them are in the held-out split, as {affected} of its {len(heldout)} rows"
     )
 
 
@@ -4863,6 +4982,7 @@ def _prepare(
     # are moved into place: media first, then the split, the report last.
     staged_files: list[str] = []
     options_check = None
+    calibration_check = None
     if decision is not None and halves is not None:
         calibration_n = calibration_size_for(
             len(rows),
@@ -4933,6 +5053,12 @@ def _prepare(
         decision.heldout = _count_by_option(decision.decision, halves[1])
         options_check = result.checks.add(_options_check(decision))
         events.check(options_check)
+        if not embedding and options_check.outcome is not Outcome.FAILED:
+            # The embedding path reads no calibration split (EMBEDDING_CALIBRATION_UNUSED).
+            calibration_check = result.checks.add(
+                _calibration_rows_check(decision, max(len(rows) - heldout_n - 1, 0))
+            )
+            events.check(calibration_check)
         if embedding:
             # Lazy: embedding_verify imports this module.
             from litetune.embedding_verify import GATED_K
@@ -4956,6 +5082,15 @@ def _prepare(
                 "does not reject out-of-scope inputs reliably. Add out-of-scope rows, or a larger "
                 "calibration split"
             )
+    if result.duplicates.contradicting:
+        # After the split, so it can say which held-out rows a conflict reaches.
+        written = halves is not None and not any(
+            check is not None and check.outcome is Outcome.FAILED
+            for check in (length_check, options_check, calibration_check)
+        )
+        result.limitation(
+            _conflicting_answers_note(result.duplicates, halves[1] if written and halves else None)
+        )
     if halves is None:
         pictures = f" of {image_stats.files} picture(s)" if image_stats is not None else ""
         if audio_stats is not None:
@@ -4975,16 +5110,6 @@ def _prepare(
         )
         result.checks.add(split_check)
         events.check(split_check)
-    elif answers_check.outcome is Outcome.FAILED:
-        # As for rows that do not fit: a split is the next stage's input, and
-        # one whose prompts carry two answers trains one and scores the other.
-        result.skipped.append(
-            SkippedCheck(
-                SPLIT_CHECK,
-                f"not reached: {ANSWERS_CHECK} did not pass, so no split was written. Give each "
-                "prompt it named one answer and run prepare again",
-            )
-        )
     elif length_check is not None and length_check.outcome is Outcome.FAILED:
         # Deliberate: no split is written when rows do not fit. Writing one
         # anyway would put the over-length rows into a file that the next stage
@@ -5011,6 +5136,16 @@ def _prepare(
                 f"not reached: {OPTIONS_CHECK} did not pass, so no split was written. Add "
                 "training rows for the options it named, or leave them out of the decision, and "
                 "run prepare again",
+            )
+        )
+    elif calibration_check is not None and calibration_check.outcome is Outcome.FAILED:
+        # As for an option with no training row: `verify` cannot fit on this
+        # calibration split, so a split written now would pass here and fail there.
+        result.skipped.append(
+            SkippedCheck(
+                SPLIT_CHECK,
+                f"not reached: {CALIBRATION_ROWS_CHECK} did not pass, so no split was written. "
+                "Do what it says and run prepare again",
             )
         )
     else:
@@ -5115,6 +5250,17 @@ def _prepare(
                 n=result.heldout.n,
                 minimum=request.min_heldout_examples,
             )
+        if embedding and decision is not None:
+            # Lazy: embedding_verify imports this module.
+            from litetune.embedding_verify import DEFAULT_MAX_CONVERSION_COST
+
+            need = rows_to_resolve(DEFAULT_MAX_CONVERSION_COST)
+            if need is not None and result.heldout.n < need:
+                result.limitation(
+                    EMBEDDING_GATE_ROWS.format(
+                        n=result.heldout.n, need=need, gate=DEFAULT_MAX_CONVERSION_COST
+                    )
+                )
 
     # -- the report --------------------------------------------------------
     # Written whatever the outcome: a prepare that failed is exactly the run

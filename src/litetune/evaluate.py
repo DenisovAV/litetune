@@ -41,7 +41,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -869,6 +871,10 @@ class LiteRtLmBackend:
     # LiteRT-LM's llguidance provider (`constrained_conversation` in the
     # script). `None` for every other run, which sends what it always sent.
     response_schema: Mapping[str, Any] | None = None
+    # The constrained pass's output-token cap (`verify.constrained_token_cap`): a reply held
+    # to a schema can run on inside a value until the runtime's own limit. `None` sends none,
+    # as every unconstrained run.
+    max_output_tokens: int | None = None
 
     name = "litert-lm"
     # litetune passes no decoding parameters to the runtime, so `decode` is a
@@ -1061,6 +1067,11 @@ class LiteRtLmBackend:
                 if self.response_schema is not None
                 else {}
             ),
+            **(
+                {"max_output_tokens": self.max_output_tokens}
+                if self.max_output_tokens is not None
+                else {}
+            ),
             # The LoRA file attached to every conversation or session, when one was.
             **(
                 {"lora_file": str(self.lora_file), "lora_rank": self.lora_rank}
@@ -1128,7 +1139,12 @@ class LiteRtLmBackend:
 
         with tempfile.TemporaryDirectory(prefix="litetune-litertlm-") as tmp:
             work = Path(tmp)
-            cache_dir = ""
+            # Never the runtime's default, which on the CPU writes an XNNPACK cache file
+            # beside --model: on the CPU the verify run's own cache folder
+            # (`cpu_engine_cache`), on the GPU a cache of this split's own, removed with it,
+            # because one built elsewhere changes answers
+            # (MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
+            cache_dir = cpu_cache_dir()
             if self.backend_flag == "gpu":
                 cache = work / "cache-candidate"
                 cache.mkdir()
@@ -1153,6 +1169,11 @@ class LiteRtLmBackend:
                         **(
                             {"response_schema": dict(self.response_schema)}
                             if self.response_schema is not None
+                            else {}
+                        ),
+                        **(
+                            {"max_output_tokens": int(self.max_output_tokens)}
+                            if self.max_output_tokens is not None
                             else {}
                         ),
                         # Sent in place of a bundle's own sampler when that one
@@ -1460,6 +1481,54 @@ def audio_spec(clips: Sequence[Mapping[str, str]] | None) -> dict[str, Any]:
         "audio": [{"path": str(c["path"]), "sha256": str(c["sha256"])} for c in clips],
         "audio_backend": AUDIO_BACKEND,
     }
+
+
+# No file cache at all: what a CPU engine is given outside a verify run's own cache folder
+# (`cpu_engine_cache`), never the runtime's default, which writes an XNNPACK cache file beside
+# the model -- a file litetune cannot prove it may leave there.
+NO_FILE_CACHE = ":nocache"
+# Under `envs.litetune_cache_root()`: one folder per verify run, removed when the run ends.
+ENGINE_CACHE_DIR_NAME = "engine-cache"
+_CPU_ENGINE_CACHE: ContextVar[str | None] = ContextVar("litetune_cpu_engine_cache", default=None)
+
+
+@contextmanager
+def cpu_engine_cache() -> Iterator[Path]:
+    """One cache folder for every CPU LiteRT-LM engine a verify run opens, removed at its end.
+
+    A cache, because an engine with none repacks its weights on every load, measured 2 to 4
+    times slower than with a cold cache, and some families open an engine per prompt. Not
+    beside --model, where the runtime's default writes it; not under the temporary
+    directory, because a cache is about the size of the model. Under litetune's cache folder
+    (`LITETUNE_CACHE_DIR`, the place the user already points at a disk with room), in a
+    folder made for this run alone and removed with everything in it when the run ends,
+    however it ends. The GPU keeps a cache private to each run of its own
+    (MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
+    """
+    root = envs.litetune_cache_root() / ENGINE_CACHE_DIR_NAME
+    # The folders this makes on the way, removed again if the run leaves them empty: nothing
+    # that was there before is touched.
+    made = [p for p in (root, *root.parents) if not p.exists()]
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="verify-", dir=root) as folder:
+            token = _CPU_ENGINE_CACHE.set(folder)
+            try:
+                yield Path(folder)
+            finally:
+                _CPU_ENGINE_CACHE.reset(token)
+    finally:
+        for path in made:
+            try:
+                path.rmdir()
+            except OSError:
+                # Not empty (another run's folder is in it), or gone: left as it is.
+                break
+
+
+def cpu_cache_dir() -> str:
+    """What a CPU engine is given as its cache: this verify run's folder, else no file cache."""
+    return _CPU_ENGINE_CACHE.get() or NO_FILE_CACHE
 
 
 def runtime_engine_spec(backend: str, thread_count: int | None = None) -> dict[str, Any]:
@@ -3034,8 +3103,8 @@ def text_from_conversation(conversation, prompt, response_format=None):
     # (`constrained_conversation`); every other send is the call it always was.
     # A chunk is a `Message` the runtime buffered and transformed
     # (`runtime/conversation/internal_callback_util.cc` at v0.20.0), not a
-    # decoder token, so nothing here counts them. No output-token cap is sent,
-    # constrained or not: the unconstrained send never had one.
+    # decoder token, so nothing here counts them. An output-token cap is the
+    # conversation's (`score_one`), set for the constrained pass alone.
     sent = {"response_format": response_format} if response_format is not None else {}
     for chunk in conversation.send_message_async(prompt, **sent):
         content = chunk.get("content", []) or []
@@ -3169,7 +3238,7 @@ def constrained_conversation(schema):
 
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None,
+    schema=None, max_tokens=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
     it has one, with `lora` (`lora_kwargs`) on its conversation or session, and constrained to
@@ -3197,8 +3266,12 @@ def score_one(
                 message = audio_message(prompt, clip)
             if schema is not None:
                 opened, checked, response_format = constrained_conversation(schema)
+                # The constrained pass's cap, when the parent sent one (`max_output_tokens`):
+                # a reply held to a schema can run on inside a value to the runtime's limit.
+                capped = {"max_output_tokens": int(max_tokens)} if max_tokens else {}
                 with engine.create_conversation(
-                    sampler_config=sampler_for(sampler), constrained_decoding_config=opened, **lora
+                    sampler_config=sampler_for(sampler), constrained_decoding_config=opened,
+                    **capped, **lora
                 ) as runner:
                     runner.constrained_decoding_config = checked
                     text = text_from_conversation(runner, message, response_format)
@@ -3314,18 +3387,13 @@ def main(spec_path):
         write_report(None)
 
     with Path(spec["out"]).open("w", encoding="utf-8") as out:
-        # `cache_dir=""` is what the CLI passes on its default `--cache`, and
-        # remains what the parent sends for a CPU run:
-        # `cache_dir_value_from_cache_mode` (common.py) maps both `None` and
-        # "disk" to the empty string, and `Engine.__init__` reaches
-        # `litert_lm_engine_settings_set_cache_dir` only when `cache_dir is not
-        # None` (engine.py:149-151 at v0.17.1 and v0.18.0). Leaving it out would not be the
-        # CLI's behaviour but a fourth state beside disk, memory and none.
-        # Which of the three that fourth state resolves to is decided in the
-        # C++ the binding calls, not in anything readable from here.
-        # A GPU run differs: MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter
-        # records a default cache written on llvmpipe being read on NVIDIA and
-        # changing the answer, so its parent creates a cache private to this run.
+        # The parent sends the verify run's cache folder (or `:nocache`) for a CPU run and a
+        # cache directory private to the run for a GPU one (`LiteRtLmBackend.generate`), never
+        # the CLI's default
+        # `cache_dir=""`, which on the CPU left an XNNPACK cache file beside the model.
+        # A GPU cache is private for another reason:
+        # MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter records a default cache
+        # written on llvmpipe being read on NVIDIA and changing the answer.
         if spec.get("engine_per_prompt"):
             # An Engine per prompt, each closed before the next opens: for a
             # model whose state a session on a shared Engine does not reset
@@ -3352,7 +3420,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora, schema,
+                        clips[index], lora, schema, spec.get("max_output_tokens"),
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3372,7 +3440,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora, schema,
+                    clips[index], lora, schema, spec.get("max_output_tokens"),
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing

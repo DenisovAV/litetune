@@ -15,9 +15,18 @@ grid point's neighbours. That is the fit the option-scoring measurements of
 2026-10-15 and 2026-10-16 used: on the 2026-10-16 run's CLINC151 reference
 scores it gave that run's temperature, 1.278985, and threshold, 0.783395
 (checked once on 2026-10-16; those scores are not in this repository). A best
-temperature at either end of the grid is refused: there the scores either
-leave every row certain or carry nothing about the targets, and a probability
-from either is not a calibrated one.
+temperature at the top of the grid is refused: there the scores carry nothing
+about the targets. One at the bottom is not a fault of the model or of the
+harness. When every row's target wins by a margin, each `-log p[target]` falls
+towards 0 as the temperature does, so the mean NLL has no minimum at any
+positive temperature, and more rows from the same model do not give it one.
+The fit then takes temperature 1 (`FALLBACK_TEMPERATURE`), the scale the
+scores already have, for every kind of question and under both rules, and
+says so; when some target does not score above every other option, the note
+says that instead, and temperature 1 is taken all the same, a value that reads
+no label. The floor temperature itself, or the bottom of a longer grid, would
+not do: there the top probabilities saturate at 1.0 in floating point, and
+neither rule can order rows that all read 1.0.
 
 **Abstention, Choice only.** A row abstains when its top option is the
 `none_option`, or when its top probability is below the threshold. The
@@ -61,6 +70,22 @@ bottom of the temperature grid, no target there losing or winning narrowly,
 takes temperature 1 instead (`FALLBACK_TEMPERATURE`), and the threshold is
 certified with it.
 
+**When the sequence reaches the bottom.** The lowest observed top probability
+is the last candidate the rows give, and it answers every certification row
+that can answer. One more candidate follows it, fixed before any label is
+read: `ANSWER_EVERY_ROW`, 0.0, which answers every row whose top option is not
+the none_option. On the certification rows it answers exactly the rows the
+lowest observed value answers, so its test is that same test, on the same
+count of rows and errors, and it is rejected exactly when that one is; as the
+next member of the fixed sequence it is covered by the same Learn then Test
+argument. What it certifies is the error of answering every such row, which is
+the quantity that test bounds. Stopping at the lowest observed value certifies
+nothing more, and on new rows it refuses every correct answer a little less
+confident than the least confident certification row: with an error-free
+model at temperature 1 that row's top probability is just under 1, and a
+runtime that keeps every top option but is a little less sure abstains where
+the reference answers.
+
 Noul and Score never abstain: Jev has no abstention for them.
 """
 
@@ -90,10 +115,19 @@ CERTIFY_DELTA = 0.05
 TEMPERATURE_SHARE = 0.3
 # The fixed shuffle that splits them. Any constant does; it never sees a label.
 SPLIT_SEED = 0
-# Under the error budget, a temperature that cannot be fitted on its share is
-# replaced by 1, the scale the scores already have (summed log-probabilities):
-# a value chosen without reading any certification row's label.
+# A temperature whose NLL is lowest at the bottom of the grid is replaced by 1,
+# the scale the scores already have (summed log-probabilities), under any rule.
+# Under the error budget it is a value chosen without reading any certification
+# row's label, and under the rejection target without reading any out-of-scope
+# row, so neither rule's threshold depends on the rows it is read off through
+# it. Under the error budget a temperature its share cannot give for another
+# reason is replaced by it too, and nothing is then certified.
 FALLBACK_TEMPERATURE = 1.0
+# The candidate after the lowest observed top probability: answer every row
+# whose top option is not the none_option (module docstring, "When the sequence
+# reaches the bottom"). 0.0 is also what the rejection target writes for "every
+# row may answer".
+ANSWER_EVERY_ROW = 0.0
 
 C2 = "reject_target"
 C1 = "error_budget"
@@ -112,7 +146,7 @@ class CalibrationError(ValueError):
 
 class TemperatureAtFloor(CalibrationError):
     """The NLL is lowest at the bottom of the temperature grid: no row's target loses or wins
-    narrowly enough to hold the temperature up."""
+    narrowly enough to hold the temperature up. `fit` takes `FALLBACK_TEMPERATURE` on it."""
 
 
 class NoCertifiedThreshold(CalibrationError):
@@ -166,6 +200,11 @@ def mean_nll(rows: Sequence[Sequence[float]], targets: Sequence[int], temperatur
     return math.fsum(losses) / len(losses)
 
 
+def _separates(row: Sequence[float], target: int) -> bool:
+    """Whether the target scores above every other option of the row."""
+    return all(x < row[target] for i, x in enumerate(row) if i != target)
+
+
 def fit_temperature(rows: Sequence[Sequence[float]], targets: Sequence[int]) -> float:
     """The temperature with the lowest mean NLL: a log grid, then a ternary refinement.
 
@@ -185,10 +224,9 @@ def fit_temperature(rows: Sequence[Sequence[float]], targets: Sequence[int]) -> 
     if best == 0:
         raise TemperatureAtFloor(
             f"the best of the grid's {T_POINTS} temperatures is its bottom, {T_LOW}: the NLL of "
-            f"the {len(rows)} in-scope calibration rows is lowest at the edge, where the best "
-            "temperature may lie at or below it, so the fit is refused rather than reported "
-            "there. Rows whose target loses, or wins narrowly, are what hold the temperature up; "
-            "more calibration rows usually have them"
+            f"these {len(rows)} in-scope calibration rows is lowest at or below it. Where every "
+            "target scores above every other option, it keeps falling as the temperature does, "
+            "and there is no best temperature to fit"
         )
     if best == T_POINTS - 1:
         raise CalibrationError(
@@ -282,6 +320,9 @@ class Certification:
     # The candidate certified: how many rows it answers and how many of them err.
     answered: int
     errors: int
+    # Whether the certified threshold is `ANSWER_EVERY_ROW`: the sequence went
+    # past the lowest observed top probability.
+    every_row: bool = False
 
 
 def threshold_certified(
@@ -300,7 +341,9 @@ def threshold_certified(
     once passed a 5 % budget and then answered both). The sequence starts at
     the first candidate answering at least half of these rows and at least
     `min_certifiable_rows`, and goes down while `P(Binomial(answered,
-    target_error) <= errors) <= delta`.
+    target_error) <= errors) <= delta`. When the lowest observed value is
+    certified, the threshold is `ANSWER_EVERY_ROW` (the module docstring, "When
+    the sequence reaches the bottom").
     """
     rows = [(p, ok) for p, ok, f in zip(top, correct, forced, strict=True) if not f]
     rows.sort(key=lambda r: -r[0])
@@ -320,14 +363,30 @@ def threshold_certified(
             break
         found, last = value, (size, errors)
     start_rows, start_errors = first if first is not None else (len(rows), errors)
+    # The candidate after the last observed one answers the same certification
+    # rows, so the same test, already passed, is its test.
+    every_row = found is not None and last[0] == len(rows)
     return Certification(
-        threshold=found,
+        threshold=ANSWER_EVERY_ROW if every_row else found,
         rows=len(rows),
         start_rows=start_rows,
         start_errors=start_errors,
         answered=last[0],
         errors=last[1],
+        every_row=every_row,
     )
+
+
+def threshold_text(value: float) -> str:
+    """A threshold with the digits that tell it from its neighbours: four decimals, and as many
+    more as it takes to show how far below 1 it is. 0.99995 printed as "1.0000" read as a
+    threshold no answer can reach."""
+    gap = 1.0 - value
+    decimals = 4
+    if 0.0 < gap < 1e-4:
+        # Two significant digits of the gap to 1.
+        decimals = min(17, 1 - math.floor(math.log10(gap)))
+    return f"{value:.{decimals}f}"
 
 
 def answers(top: float, forced: bool, threshold: float | None) -> bool:
@@ -352,7 +411,8 @@ class Fit:
     temperature_rows: int | None = None
     # The error budget only: what certified the threshold.
     certification: Certification | None = None
-    # The error budget only: why the temperature is not one fitted on its rows.
+    # Why the temperature is not one fitted on its rows, under any rule and for
+    # any kind: the bottom of the grid, or (error budget) a fit refused.
     temperature_note: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -379,6 +439,7 @@ class Fit:
                 "start_errors": c.start_errors,
                 "answered": c.answered,
                 "errors": c.errors,
+                "answers_every_row": c.every_row,
                 "error_upper_bound_95": upper_bound(c.errors, c.answered) if c.answered else None,
             }
         return out
@@ -424,24 +485,43 @@ def fit(
     wanted = [targets[i] for i in for_temperature]
     temperature_note: str | None = None
     refusal: str | None = None
-    if rule != C1:
+    # A temperature the rows cannot give is replaced, never fitted on the rows a
+    # threshold is then read off: the certification rows' order, and the
+    # out-of-scope rows' top probabilities, must not depend on their labels.
+    try:
         temperature = fit_temperature(rows, wanted)
-    else:
-        # Under the error budget a temperature the rows cannot give is replaced,
-        # never fitted on the certification rows: their order must not depend on
-        # their labels.
-        try:
-            temperature = fit_temperature(rows, wanted)
-        except TemperatureAtFloor:
-            temperature = FALLBACK_TEMPERATURE
+    except TemperatureAtFloor:
+        # Under every rule: a model that separates its options on every row is
+        # not a fault (module docstring, "The temperature"). The value is chosen
+        # without any label either way, so it is taken whatever made the floor
+        # the best; the note says which it was.
+        temperature = FALLBACK_TEMPERATURE
+        unseparated = sum(not _separates(row, t) for row, t in zip(rows, wanted, strict=True))
+        why = (
+            "every target scores above every other option, so the NLL keeps falling as the "
+            "temperature does, no temperature fits best, and more rows like them would not give "
+            "one"
+            if not unseparated
+            else f"{unseparated} of them score another option at or above their target, so "
+            "the best temperature, if there is one, lies below the grid"
+        )
+        temperature_note = (
+            f"the NLL of the {len(rows)} in-scope rows the temperature is fitted on is lowest at "
+            f"the bottom of the grid, {T_LOW}: {why}. The scores' own scale, temperature "
+            f"{FALLBACK_TEMPERATURE:g}, is used instead"
+        )
+    except CalibrationError as exc:
+        if rule != C1:
+            raise
+        temperature = FALLBACK_TEMPERATURE
+        refusal = str(exc)
+        if not can_certify:
+            # Nothing would be certified anyway; the temperature the checks then
+            # use is still not one fitted, and is said to be so.
             temperature_note = (
-                f"none of the {len(rows)} rows the temperature is fitted on has a target that "
-                "loses or wins narrowly, so their NLL is lowest at the bottom of the grid; the "
-                f"scores' own scale, temperature {FALLBACK_TEMPERATURE:g}, is used instead"
+                f"the temperature could not be fitted on the {len(rows)} in-scope rows ({exc}); "
+                f"temperature {FALLBACK_TEMPERATURE:g} is used for the checks that follow"
             )
-        except CalibrationError as exc:
-            temperature = FALLBACK_TEMPERATURE
-            refusal = str(exc)
     nll, nll_at_1 = mean_nll(rows, wanted, temperature), mean_nll(rows, wanted, 1.0)
     threshold: float | None = None
     certified: Certification | None = None

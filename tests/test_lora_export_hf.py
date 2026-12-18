@@ -900,6 +900,9 @@ def test_a_failed_run_leaves_no_earlier_base_in_place(tmp_path, monkeypatch, fai
     out.mkdir(parents=True)
     (out / "Qwen3-0.6B.lora4.litertlm").write_bytes(b"an earlier run's base")
     (out / "Qwen3-0.6B.lora4.json").write_text("{}", encoding="utf-8")
+    _record_as_converts(
+        tmp_path / "bases", "none/Qwen3-0.6B.lora4.litertlm", "none/Qwen3-0.6B.lora4.json"
+    )
     fake = FakeRunExport(failed="exited 1" if fails == "export" else None)
     monkeypatch.setattr(export, "run_export", fake)
     section = decoder_section(4)
@@ -912,6 +915,69 @@ def test_a_failed_run_leaves_no_earlier_base_in_place(tmp_path, monkeypatch, fai
     assert result.artifact is None
     assert not (out / "Qwen3-0.6B.lora4.litertlm").exists()
     assert not (out / "Qwen3-0.6B.lora4.json").exists()
+
+
+def _record_as_converts(root: Path, *names: str) -> None:
+    """What an earlier convert run's record says: these files, with their bytes, are its own."""
+    from litetune.owned import OwnedRecord, sha256_of
+
+    OwnedRecord.read(root, export.CONVERT_MARKER).settle(
+        {name: sha256_of(root / name) for name in names}, replace_all=False
+    )
+
+
+@pytest.mark.parametrize("name", ["Qwen3-0.6B.lora4.litertlm", "Qwen3-0.6B.lora4.json"])
+@pytest.mark.parametrize("kind", ["file", "folder", "link"])
+def test_what_convert_did_not_record_at_a_base_name_is_kept_and_refuses(
+    tmp_path, monkeypatch, name, kind
+):
+    """Audit 2: an earlier base and its record were removed whatever they were."""
+    out = tmp_path / "bases" / "none"
+    out.mkdir(parents=True)
+    victim = tmp_path / "victim.bin"
+    victim.write_bytes(b"theirs")
+    if kind == "file":
+        (out / name).write_bytes(b"theirs")
+    elif kind == "folder":
+        (out / name).mkdir()
+    else:
+        (out / name).symlink_to(victim)
+    monkeypatch.setattr(export, "run_export", FakeRunExport())
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.artifact is None
+    detail = result.checks.checks[-1].detail
+    assert ("is a link" if kind == "link" else "does not record it as this stage's own") in detail
+    assert os.path.lexists(out / name) and victim.read_bytes() == b"theirs"
+
+
+def test_a_link_at_the_recipe_folder_is_refused_and_not_written_through(tmp_path, monkeypatch):
+    (tmp_path / "bases").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "bases" / "none").symlink_to(tmp_path / "elsewhere")
+    monkeypatch.setattr(export, "run_export", FakeRunExport())
+    env = HfEnv(snapshot_dir(tmp_path), [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env)
+
+    assert result.artifact is None and "is a link" in result.checks.checks[-1].detail
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_a_base_is_recorded_and_a_second_run_replaces_it(tmp_path, monkeypatch):
+    from litetune.owned import OwnedRecord
+
+    monkeypatch.setattr(export, "run_export", FakeRunExport())
+    snapshot = snapshot_dir(tmp_path)
+    first = export_base(tmp_path, HfEnv(snapshot, [decoder_section(4), embedder_section()]))
+    assert first.artifact is not None
+    record = OwnedRecord.read(tmp_path / "bases", export.CONVERT_MARKER)
+    for name in ("none/Qwen3-0.6B.lora4.litertlm", "none/Qwen3-0.6B.lora4.json"):
+        assert record.owns(name), name
+    again = export_base(tmp_path, HfEnv(snapshot, [decoder_section(4), embedder_section()]))
+    assert again.artifact is not None
 
 
 class SilentEnv(HfEnv):
@@ -1354,3 +1420,19 @@ def test_the_vision_environment_is_provisioned_for_a_gemma4_base_only(
 
     assert env.provisioned == 1
     assert vision.provisioned == (1 if rank else 0)
+
+
+def test_a_cache_snapshot_directory_is_exported_as_its_hub_id_at_its_commit(tmp_path, run_export):
+    """No revision flag on `convert`: the snapshot directory pins one, and nothing is fetched."""
+    snap = snapshot_dir(tmp_path)
+    env = HfEnv(snap, [decoder_section(4), embedder_section()])
+
+    result = export_base(tmp_path, env, model=str(snap))
+
+    assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "resolve.py" not in env.calls
+    (plan,) = run_export.plans
+    assert plan.model == str(snap) and plan.base_model == MODEL
+    assert result.record["base_model"] == MODEL
+    assert result.record["base_model_revision"] == REVISION
+    assert result.payload is not None and result.payload["base_model_revision"] == REVISION

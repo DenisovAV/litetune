@@ -147,7 +147,9 @@ The rows and `questions.json` are the ones in
   on the paired accuracy difference between the fine-tune and the file: it
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
   (0.01), fails when any draw's lower bound is above it, and is inconclusive
-  otherwise. With the `convert.json` that `convert litertlm` wrote beside the file, it
+  otherwise. The bound is never closer than 3/n (the rule of three), so the
+  default gate passes a file that costs nothing only on at least 300 held-out
+  rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
   refuses a file grafted from another checkpoint; without it, it says the
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
@@ -165,10 +167,11 @@ writes a chunk of actions. Its data is a LeRobot dataset rather than rows
 - **tune** runs LeRobot's `lerobot-train`, full (LeRobot's default for the policy) or LoRA,
   merged into a plain LeRobot policy in `<output-dir>/policy/` (it loads with
   `SmolVLAPolicy.from_pretrained`), beside `litetune.json` and `tune.json`; `convert` and
-  `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` only, not yet
-  from `lerobot/smolvla_base`.
+  `verify` take `<output-dir>` itself. It has run from `lerobot/smolvla_libero` and from
+  `lerobot/smolvla_base`
+  ([A SmolVLA tuned by litetune](../MEASUREMENTS.md#a-smolvla-tuned-by-litetune-from-lerobotsmolvla_base)).
 - **convert litertlm** writes a LiteRT file per recipe, fp32, fp16, int8 and int4;
-  **convert onnx** an ONNX graph, fp32 and int8
+  **convert onnx** an ONNX graph per recipe, the same four
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 - **verify** compares the actions offline and, on LIBERO, the tasks completed
   in its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
@@ -202,8 +205,8 @@ its action head was trained on.
 - **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
 
 Measured: `nvidia/gr00t17-lerobot-libero_spatial-640` converted and verified, fp32, fp16, int8 and
-int4 with no resolved cost on 100 LIBERO-Spatial episodes, and all four recipes offline on a Mac's
-CPU and Metal GPU
+int4 with no resolved cost on 100 LIBERO-Spatial episodes, as LiteRT graphs and as ONNX graphs,
+and the four LiteRT recipes offline on a Mac's CPU and Metal GPU
 ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero),
 [GR00T N1.7](limitations.md#gr00t-n17)).
 

@@ -58,10 +58,10 @@ from litetune.vla_groot import (
     groot_graphs,
     interface_block,
     is_groot_policy,
-    libero_rename_map,
     run_groot_litert_export,
 )
 from litetune.vla_litert import VlaLitertExportRequest
+from litetune.vla_verify import CameraNamesError, camera_rename_map
 
 CAMERAS = ["observation.images.wrist_image", "observation.images.image"]
 # The LIBERO checkpoint's config.json, the fields convert reads (nvidia/gr00t17-lerobot-
@@ -1062,19 +1062,21 @@ def test_the_closed_loop_runs_the_groot_script_with_the_wrist_camera_renamed(tmp
     assert all("groot" in s for s in sim.specs)
 
 
-def test_libero_rename_map():
-    assert libero_rename_map(CAMERAS) == {
+def test_the_libero_checkpoint_s_cameras_are_mapped_by_name():
+    assert camera_rename_map(CAMERAS) == {
         "observation.images.image2": "observation.images.wrist_image"
     }
-    assert libero_rename_map(["observation.images.image", "observation.images.image2"]) == {}
-    assert libero_rename_map(["a", "b"]) == {
-        "observation.images.image": "a",
-        "observation.images.image2": "b",
+    assert camera_rename_map(list(reversed(CAMERAS))) == {
+        "observation.images.image2": "observation.images.wrist_image"
     }
+    assert camera_rename_map(["observation.images.image", "observation.images.image2"]) == {}
+    # Names that say nothing about which camera is which are refused, not taken in order.
+    with pytest.raises(CameraNamesError):
+        camera_rename_map(["a", "b"])
     with pytest.raises(ValueError):
-        libero_rename_map(["a", "b", "c"])
+        camera_rename_map(["a", "b", "c"])
     with pytest.raises(ValueError):
-        libero_rename_map([])
+        camera_rename_map([])
 
 
 def test_groot_graphs_reads_the_interface_and_refuses_a_foreign_file(tmp_path):
@@ -1170,7 +1172,8 @@ def test_a_smolvla_tune_is_unchanged(tmp_path):
 
 def test_the_train_script_runs_lerobot_train_through_the_groot_loader():
     source = vla_tune._VLA_TRAIN_SCRIPT
-    assert 'argv = [sys.executable, __file__, "--lerobot-train", *spec["train_argv"]]' in source
+    assert 'argv = [sys.executable, __file__, "--lerobot-train", *policy_args]' in source
+    assert 'policy_args = base_argv(spec["train_argv"], sha, how, snapshot)' in source
     assert 'if len(sys.argv) > 1 and sys.argv[1] == "--lerobot-train":' in source
 
 
@@ -1933,3 +1936,47 @@ def test_a_groot_gpu_candidate_has_a_cuda_reference_and_its_torch_half_on_the_cp
     assert {(s["reference_device"], s["candidate_device"]) for s in rollouts} == {("cuda", "cpu")}
     assert closed["devices"]["reference"]["device"] == "cuda"
     assert closed["devices"]["candidate"]["device"] == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("base", "name", "revision"),
+    [
+        ("/litetune-test-home/models/gr00t17-libero", "gr00t17-libero", None),
+        (
+            "/litetune-test-home/.cache/huggingface/hub/models--nvidia--GR00T-N1.7-3B/snapshots/"
+            + "a" * 40,
+            "nvidia/GR00T-N1.7-3B",
+            "a" * 40,
+        ),
+    ],
+)
+def test_a_tune_output_whose_base_was_a_local_directory_is_published(
+    tmp_path, run, capsys, base, name, revision
+):
+    # Every GR00T tune output: tune trains GR00T from a local directory, and records it as given
+    # (the home folder, a needle, is /litetune-test-home here: `_home_elsewhere`).
+    tuned = tmp_path / "tuned"
+    policy_dir(tuned / "policy")
+    (tuned / "litetune.json").write_text(
+        json.dumps({"direction": "vla", "policy": "groot", "base_model": base}), encoding="utf-8"
+    )
+    code = cli.main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(tuned),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--recipe",
+            "fp32",
+            "--json",
+        ]  # fmt: skip
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0, report
+    text = (tmp_path / "out" / "fp32" / CONVERT_RECORD_NAME).read_text(encoding="utf-8")
+    record = json.loads(text)
+    assert record["source"]["base_model"] == name
+    assert record["source"]["base_revision"] == revision
+    assert "/litetune-test-home" not in text

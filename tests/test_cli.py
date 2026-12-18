@@ -921,7 +921,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     that a GPTQ step it ends exports nothing for the recipe, and --calibration-data's that
     --lora-slots reads it too, and what a base calibrates on without it, and int4 standing for
     dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it, and --externalize-embedder's
-    saying the one-table rows were measured without it and what an int4 recipe does then."""
+    saying the one-table rows were measured without it and what an int4 recipe does then, and
+    --for-base's naming the record the adapter carries, and --lora-slots' taking a Hugging Face
+    cache snapshot directory."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -1722,7 +1724,9 @@ def _decision_dataset(tmp_path: Path) -> tuple[Path, Path]:
     return data, questions
 
 
-def test_prepare_renders_decision_rows_and_says_what_it_asked(tmp_path, capsys):
+def test_prepare_renders_decision_rows_and_says_what_it_asked(
+    tmp_path, capsys, certify_on_few_rows
+):
     data, questions = _decision_dataset(tmp_path)
 
     code = main(
@@ -3522,3 +3526,23 @@ def test_a_tune_report_that_cannot_be_written_still_shows_the_training_outcome(
     assert any("tune.json could not be written" in text for text in report["limitations"])
     assert "No space left on device" in captured.err
     assert code == expected
+
+
+def test_the_decision_summary_prints_a_threshold_just_under_one_as_such():
+    """Audit 2026-12-17: 0.99995 printed as "abstain below 1.0000", which reads as refusing
+    everything."""
+    from litetune.cli import summarise_decision
+
+    manifest = {
+        "status": "passed",
+        "decision": {
+            "decision": {"type": "choice", "options": [{"id": "a"}, {"id": "b"}]},
+            "fit": {
+                "temperature": 1.0,
+                "abstain_below": 0.9999537417177994,
+                "rule": "error_budget",
+            },
+        },
+    }
+    (line,) = [t for t in summarise_decision(manifest) if "abstain below" in t]
+    assert "abstain below 0.999954 (error_budget)" in line

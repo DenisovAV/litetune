@@ -20,7 +20,7 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
 GPUs, LoRA files, ONNX folders and `.litertlm` files with float32 and float16
 weights. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
-converted to LiteRT and measured by the tasks they complete in LIBERO's simulator.
+converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.
@@ -137,7 +137,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.11.0 | `litert-lm==0.20.0`; an ONNX folder runs on `onnxruntime-genai==0.20.0`, `onnxruntime==1.32.0` and `numpy==2.4.6` | unchanged for `convert litertlm`; `convert onnx` builds in an environment of its own with those three plus `torch==2.15.0`, `transformers==5.26.0`, `onnx==1.23.2`, `onnx-ir==1.1.0` and `onnxscript==0.7.2`; a Gemma 4 checkpoint tuned on audio clips exports with the picture pins of 0.8.0 | unchanged; a Gemma 4 checkpoint tuned on audio clips trains in an environment of its own: the training pins with `torch==2.9.1` in place of 2.5.1, plus `torchvision==0.24.1` and `pillow==12.3.0` |
 | 0.11.1 – 0.11.2 | `litert-lm==0.20.0`; a `cpu-*` ONNX folder runs on the 0.11.0 pins, a `webgpu-*` folder on those plus `onnxruntime-ep-webgpu==0.6.0`, and a `cuda-*` folder on `onnxruntime-genai-cuda==0.20.0`, `onnxruntime-gpu==1.32.0`, `numpy==2.4.6` and the CUDA 13 libraries from PyPI at the versions `envs.ONNX_RUNTIME_CUDA` pins | unchanged | unchanged |
 | 0.12.0 – 0.12.2 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1 | unchanged for a language model; a robot policy converts in environments of its own (`envs.VLA_LITERT_EXPORT`, `envs.VLA_GROOT`): `lerobot==0.7.0`, `torch==2.14.1`, `litert-torch==0.10.0`, `ai-edge-litert==2.3.0` | unchanged for a language model; a robot policy trains in `envs.VLA` (`lerobot[smolvla]==0.7.0`, `torch==2.15.0`) or `envs.VLA_GROOT`, and LIBERO runs in `envs.VLA_SIM` / `envs.VLA_GROOT_SIM` |
-| 0.12.3 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
+| 0.12.3 – 0.12.4 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -3587,7 +3587,9 @@ probabilities, chosen without reading their labels, and the rate the table
 gives under "above budget" is measured, not derived. A share with no row whose target loses or wins
 narrowly gives no temperature (its NLL is lowest at the bottom of the grid)
 and takes temperature 1, the scores' own scale. With nothing certified, verify
-fails with "no certifiable threshold".
+fails with "no certifiable threshold". Since 0.12.4, when the least confident
+row that can answer is certified too, the threshold is 0 and no in-scope answer
+abstains on its probability; the table below was simulated before that change.
 
 Both rules, measured by resampling the reference option scores of the
 2026-10-15 option-scoring run (emotion 4,000 rows, ABCD 2,007, CLINC150 7,500,
@@ -5862,6 +5864,21 @@ Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spa
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
   0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
 
+### ONNX int8 at `accuracy_level` 4
+
+`int8` is 8-bit `MatMulNBits` at `accuracy_level` 4, which lets ONNX Runtime quantize each
+operator's float32 input to int8 to compute it; 0.12.3 left the level unset, which computes in
+float32. Measured on a LoRA tune of `lerobot/smolvla_libero` made by litetune, not the policy
+above, converted by 0.12.3's code with only the level changed, in ONNX Runtime 1.32.0 on an x86
+CPU, with the same LIBERO protocol against that policy's float reference, 400 episodes a side:
+the float policy succeeded in 0.7850 ±0.0403 and the level-4 file in 0.7825 ±0.0404, a cost of
++0.0025 ±0.0264 *(unresolved, 29)*.
+
+One `sample_actions` call, median of 20, at 4 threads on that x86 CPU: 2.972 s at level 4, 4.009 s
+with the level unset, 2.563 s for fp32. On an Apple M5 Pro at 4 threads, for
+`lerobot/smolvla_libero` itself with int8 made by the same fold and quantizer, the median of 40
+rounds timed in turn: 1.005 s at level 4, 1.142 s unset, 0.803 s for fp32.
+
 ### The same files on a Mac: CPU and Metal GPU
 
 Offline `verify` of `lerobot/smolvla_libero`'s files on an Apple M5 Pro against the float policy
@@ -5896,6 +5913,43 @@ the Metal GPU").
 `--backend npu` on this Mac was refused with the runtime's own error ("Some ops are not
 accelerated"), on an int8 file of the LLM path's recipe (`dynamic_wi8_afp32`); the VLA recipes'
 files were not tried there. No phone, Jetson or NPU has run a VLA file.
+
+### A SmolVLA tuned by litetune from `lerobot/smolvla_base`
+
+`tune --model lerobot/smolvla_base --method lora` at the base's commit `5e8d12a6`, with
+nothing else set, so litetune's defaults for the policy: 20,000 steps at batch 64, learning rate
+0.001, rank 64 and alpha 64, seed 0; the base's `config.json` trains the action expert only and
+freezes the vision encoder. It trained on CUDA (one A100) in 9,626.7 s. The split is `prepare
+--data lerobot/libero --seed 0 --heldout-fraction 0.1` at the dataset's commit `a1aaacb7`: 40
+tasks, 1,506 training episodes, 187 held out. Unlike the policy above, this one never saw its
+held-out episodes, so the float score is a fine-tune's that litetune ran.
+
+litetune 0.12.3 converted it with `convert onnx`, one command per recipe: `int8` (8-bit
+`MatMulNBits`, `accuracy_level` unset, as 0.12.3 writes it; 641,313,281 bytes), `fp16`
+(818,201,000 bytes) and `int4` by GPTQ on 256 frames of 32 training episodes (345,382,534 bytes).
+`verify --scorer action --backend cpu` measured each against the tuned policy with the protocol
+of *Task success in LIBERO* above, both sides on the CPU of a 128-vCPU x86-64 host, the
+candidate in ONNX Runtime 1.32.0; the float reference ran once, in int8's verify, and was reused
+by the other two. All three verifies passed.
+
+| candidate | task success | cost against the reference | offline, normalised mean / max \|Δ\|, 187 episodes |
+|---|---|---|---|
+| Float reference, torch on the CPU | 0.4850 ±0.0490 | | |
+| int8 | 0.4800 ±0.0490 | +0.0050 ±0.0367 *(unresolved, 56)* | 0.0119 / 1.91 |
+| fp16 | 0.4675 ±0.0489 | +0.0175 ±0.0363 *(unresolved, 55)* | 0.00017 / 0.277 |
+| int4, GPTQ | 0.4225 ±0.0484 | +0.0625 ±0.0507 *(resolved, 107)* | 0.0967 / 2.57 |
+
+Per suite, successes out of 100 (reference / int8 / fp16 / int4): `libero_spatial` 56 / 57 / 58 /
+53, `libero_object` 55 / 53 / 53 / 48, `libero_goal` 56 / 56 / 54 / 47, `libero_10` 27 / 26 /
+22 / 21.
+
+- **int4 by GPTQ costs +0.0625, resolved; int8 and fp16 cost nothing that resolves.**
+- **For scale, litetune 0.12.0's int8**, `quantize_dynamic` with run-time activation
+  quantization, against the same tuned policy: 0.0900, a cost of +0.3950 ±0.0661 *(resolved,
+  182)*. Its float reference gave the same outcome as 0.12.3's in all 400 episodes, so the
+  pairs are the same.
+- The float policy succeeded in 0.4850, against 0.8200 for `lerobot/smolvla_libero` above; it is
+  one LoRA run from the base at litetune's defaults.
 
 ### Earlier runs
 
@@ -6046,7 +6100,7 @@ success has not been measured on the GPU.
 
 The same checkpoint converted by `convert onnx` into five graphs per recipe (embed, vision, llm,
 head_prefix once per observation, head_step once per denoising step, the host running the four
-Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of this change; the whole
+Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of 0.12.3; the whole
 command took 659 s for the four recipes (float export 115 s). Each graph in ONNX Runtime 1.32.0
 on the CPU execution provider (64 threads) against what it replaces on four seeded observations,
 and the five chained against LeRobot's `predict_action_chunk` with the same noise, max / mean |Δ|
@@ -6060,8 +6114,8 @@ LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |act
 | int8 | 3.15 GB | 1.41 / 9.4e-3 | 8.56 / 0.082 | 0.043 / 8.1e-4 | 0.094 / 8.4e-4 | 0.664 / 6.4e-3 | 0.995 |
 | int4 | 1.89 GB | 6.29 / 0.105 | 178 / 0.744 | 0.85 / 0.014 | 0.59 / 0.013 | 1.63 / 0.037 | 0.950 |
 
-`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, activations
-float32), converted again on the same host by a later build. The first build's `int8` was
+`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, `accuracy_level`
+unset, so activations float32), converted again on the same host by a later build. The first build's `int8` was
 `quantize_dynamic`, which quantizes the activations at run time: vision 9.67 / 0.128, llm 189 /
 1.18, chained 1.91 / 0.043, cosine 0.934. Counted in the written graphs, both builds quantized every
 weight-reading MatMul (vision 105, llm 112, head_prefix 58, head_step 166 and its 35 Gemms); the
@@ -6073,6 +6127,14 @@ far as LiteRT's int4 (1.74 / 0.035), its error in the vision tower and the langu
 call on the CPU (median, 64 threads): fp32 vision 0.39 s, llm 0.32 s, head_prefix 0.18 s,
 head_step 0.10 s a step; weight-only int8 vision 0.77 s, llm 0.56 s, head_prefix 1.16 s, head_step
 1.17 s a step, slower than fp32 on this CPU.
+
+litetune now writes `int8` at `accuracy_level` 4, which lets ONNX Runtime quantize each
+`MatMulNBits`' float32 input to int8 to compute it. Converted that way by 0.12.3's code with only
+the level changed, and timed graph by graph on an x86 CPU at 4 threads, one observation (vision,
+llm, head_prefix, four head_step calls) took 3.10 s against fp32's 2.95 s and the unset level's
+10.17 s. In LIBERO, as below, it succeeded in 0.94, as the unset level did; neither cost
+resolves. `int4` at level 4 was neither faster nor closer, so it stays unset. The `int8`
+rows of the tables in this section are the unset level's file, 0.12.3's.
 
 The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
 same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a
@@ -6104,7 +6166,7 @@ the attention projections of the DiT and the VL self-attention (30.4M trainable 
 3.17B), 19.4 GB of GPU memory by LeRobot's count, 6,661 s of training. With the LoRA learning rate
 of that release, 1e-3, the loss rose from 0.013 at step 200 to 1.24 by step 800 and was nan from
 about step 2,200, and every adapter tensor was non-finite; `tune` stopped at its merge check and
-wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which this change makes GR00T's LoRA default) the
+wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which 0.12.3 made GR00T's LoRA default) the
 loss ended at 0.009 and the merge changed 144 of the policy's 1,031 tensors. The checkpoint was
 already trained on every episode of this data, so this measures that the path runs, not what
 tuning adds.

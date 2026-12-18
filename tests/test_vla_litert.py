@@ -1725,3 +1725,31 @@ def test_the_tower_hands_its_embeddings_the_grid_only_for_a_call_without_a_mask(
     assert seen[-1] == (mask, None)
     forward(tower, torch.zeros(1, 3, 48, 48))  # a grid not computed: transformers' own path
     assert seen[-1] == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("base", "name", "revision"),
+    [
+        ("/litetune-test-home/models/smolvla-libero", "smolvla-libero", None),
+        (
+            "/litetune-test-home/.cache/huggingface/hub/models--lerobot--smolvla_base/snapshots/"
+            + "5e8d" * 10,
+            "lerobot/smolvla_base",
+            "5e8d" * 10,
+        ),
+    ],
+)
+def test_a_tune_output_whose_base_was_a_local_directory_is_published(
+    run, tmp_path, base, name, revision
+):
+    # tune records the base as given; the home folder is a needle (`_home_elsewhere`).
+    model = _tune_output(tmp_path)
+    (model / "litetune.json").write_text(
+        json.dumps({"direction": "vla", "policy": "smolvla", "base_model": base}), encoding="utf-8"
+    )
+    result = run_vla_litert_export(_request(model, tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    text = (tmp_path / "out" / "fp32" / CONVERT_RECORD_NAME).read_text(encoding="utf-8")
+    source = json.loads(text)["source"]
+    assert source["base_model"] == name and source["base_revision"] == revision
+    assert "/litetune-test-home" not in text

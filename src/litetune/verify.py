@@ -36,6 +36,7 @@ import re
 import sys
 import traceback
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -65,6 +66,7 @@ from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
     BATCH_KILLED,
+    DEFAULT_MAX_TOKENS,
     GENERATION_SETTINGS_NOT_APPLIED,
     GPU_IDLE_READING,
     GREEDY,
@@ -77,6 +79,7 @@ from litetune.evaluate import (
     MeasurementPoint,
     Split,
     backend_established,
+    cpu_engine_cache,
     device_mismatch,
     evaluate,
     harness_mismatch,
@@ -107,6 +110,7 @@ from litetune.metrics import (
     agreement,
     carries_reasoning,
     paired_difference,
+    read_row_target,
     reasoning_unclosed,
     resolved_cost_limitation,
     runtime_calls,
@@ -1389,6 +1393,24 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
+        if rules is not None and rules.config_only:
+            # The reference's config.json says only what FunctionGemma and Gemma 3 share
+            # (`gemma3-text-unidentified`): no family to compare. Convert took the identity
+            # it was given, which convert.json records, once config.json was that size's;
+            # the same check here, and only a reference that is not that size is refused.
+            identity = folder.report.identity if folder.report is not None else None
+            size = onnx_convert.size_of(identity) if identity else None
+            refusal = (
+                onnx_convert.config_refusal(Path(request.reference), size)
+                if size is not None
+                else None
+            )
+            if refusal is not None:
+                return (
+                    f"the folder's convert.json says it was built from {identity}, and the "
+                    f"reference {request.reference} is not that model: {refusal}"
+                )
+            return None
         if rules is not None and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
@@ -1681,9 +1703,76 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
     """
     for candidate in (request.reference, str(request.model)):
         rules = models.identify(candidate)
+        if rules is not None and candidate == request.reference and rules.config_only:
+            # A local checkpoint whose config.json cannot say its family: identified, as
+            # convert identified it, by the name convert was given for this artifact.
+            given, _ = _conversion_identity(request)
+            named = models.identify(given) if given else None
+            if (
+                given
+                and named is not None
+                and not named.config_only
+                and models.config_conflict(request.reference, given) is None
+            ):
+                return given, named
         if rules is not None:
             return candidate, rules
     return request.reference, None
+
+
+def _conversion_identity(request: VerifyRequest) -> tuple[str | None, str]:
+    """The identity `convert` was given for the candidate, from the record it left: an ONNX
+    folder's convert.json, or `--base-model` in the `source.json` beside a `.litertlm` that
+    names this reference as its checkpoint. None and why when there is none."""
+    path = Path(request.model)
+    if onnx_convert.is_onnx_folder(path):
+        folder = onnx_convert.onnx_folder(path)
+        report = folder.report if folder is not None else None
+        if report is None:
+            why = folder.report_problem if folder is not None else None
+            return None, f"the folder's convert.json cannot be used ({why or 'not read'})"
+        return report.identity, ""
+    if path.is_file():
+        try:
+            seen = path.stat()
+        except OSError as exc:
+            return None, f"{path} could not be read ({exc})"
+        key = (str(path), request.reference, seen.st_mtime_ns, seen.st_size)
+        if key not in _RECORDED_BASE_MODELS:
+            found = litertlm_source.recorded_base_model(path, request.reference)
+            if found[0] is None:
+                return found  # not kept: a file that could not be read may be read later
+            _RECORDED_BASE_MODELS[key] = found
+        return _RECORDED_BASE_MODELS[key]
+    return None, f"{path} is not a file or folder convert wrote"
+
+
+# `litertlm_source.recorded_base_model` found, once per file as it is: it digests the file
+# and the checkpoint, and `_model_rules` is asked several times in one run.
+_RECORDED_BASE_MODELS: dict[tuple[str, str, int, int], tuple[str | None, str]] = {}
+
+
+def _unidentified_reference(request: VerifyRequest) -> str | None:
+    """The limitation of a reference whose config.json cannot say its family and for which
+    convert's identity could not be used (`_model_rules`); None otherwise."""
+    rules = models.identify(request.reference)
+    if rules is None or not rules.config_only:
+        return None
+    given, why = _conversion_identity(request)
+    named = models.identify(given) if given else None
+    conflict = models.config_conflict(request.reference, given) if given else None
+    if named is not None and not named.config_only and conflict is None:
+        return None
+    if conflict is not None:
+        why = f"the identity convert was given cannot be this checkpoint: {conflict}"
+    elif given:
+        why = f"the identity convert was given, {given!r}, names no family litetune has a rule for"
+    return (
+        f"the reference {request.reference} says only `gemma3_text` in its config.json, which "
+        f"FunctionGemma and Gemma 3 share, and the identity convert was given could not be "
+        f"used: {why}. No family's rules were applied to this run (`model_rules` is "
+        f"{rules.family}); a litetune.json beside the reference naming its base settles it"
+    )
 
 
 @dataclass
@@ -2024,6 +2113,10 @@ def _verify_decision(
     for key in ("harness", "measurements", "quality"):
         manifest.pop(key, None)
     manifest.update(fields)
+    if (unidentified := _unidentified_reference(request)) is not None and isinstance(
+        manifest.get("limitations"), list
+    ):
+        manifest["limitations"].append(unidentified)
     _keep_scorer_choice(manifest, request)
     if request.dump_rows is not None and rows_for is not None:
         _dump_rows(run, request.dump_rows, rows_for)
@@ -2033,8 +2126,17 @@ def _verify_decision(
     return VerifyResult(status=Status(status), manifest=manifest)
 
 
-def _lora_probe_rows(data: Path, limit: int | None) -> tuple[list[str], list[str | None]]:
-    """The split's prompts and their completions as written, for the LoRA file's probe."""
+def _lora_probe_rows(
+    data: Path, limit: int | None, wire_format: models.WireFormat | None = None
+) -> tuple[list[str], list[str | None]]:
+    """The split's prompts and their completions, for the LoRA file's probe.
+
+    What the model was trained to write: a row's `completion` as written, else its target as
+    `prepare` writes one into a completion (`prepare.completion_for`) -- text as it is, a call
+    in the family's spelling (`wire_format`), a schema row's value as JSON. A row whose target
+    cannot be written so (no target, or a call where the family's spelling is not known) has
+    none, and the probe leaves it out.
+    """
     prompts: list[str] = []
     targets: list[str | None] = []
     with Path(data).open(encoding="utf-8") as fh:
@@ -2045,15 +2147,32 @@ def _lora_probe_rows(data: Path, limit: int | None) -> tuple[list[str], list[str
             if not isinstance(row, dict) or not isinstance(row.get("prompt"), str):
                 continue
             prompts.append(row["prompt"])
-            # What the model was trained to write (`prepare` keeps it as
-            # `completion`), else the scored target when that is text.
             text = row.get("completion")
             if not isinstance(text, str):
-                text = row.get("target")
-            targets.append(text if isinstance(text, str) else None)
+                text = _rendered_target(row, wire_format)
+            targets.append(text)
             if limit is not None and len(prompts) >= limit:
                 break
     return prompts, targets
+
+
+def _rendered_target(row: Mapping[str, Any], wire_format: models.WireFormat | None) -> str | None:
+    """A row's target as `prepare` writes it into a completion, or `None` where it cannot."""
+    from litetune.prepare import completion_for
+
+    try:
+        target = read_row_target(row)
+        if target is None:
+            return None
+        if isinstance(target, ToolCall) and (wire_format is None or not wire_format.known):
+            # FunctionGemma's spelling is `prepare`'s default only for a split prepared
+            # without a model; this reference names one, whose spelling is not known.
+            return None
+        rendered = completion_for(target, wire_format)
+    except ValueError:
+        logger.debug("a held-out target could not be rendered for the probe", exc_info=True)
+        return None
+    return rendered if isinstance(rendered, str) else None
 
 
 def _check_lora_generation(
@@ -2120,8 +2239,14 @@ def _check_lora_generation(
         lora_file=request.lora_file,
         runtime_env=envs.RUNTIME,
     )
+    base_model = record.get("base_model")
+    wire = (
+        models.wire_format_for(models.canonical_model_id(base_model))
+        if isinstance(base_model, str)
+        else None
+    )
     try:
-        prompts, targets = _lora_probe_rows(request.data, request.limit)
+        prompts, targets = _lora_probe_rows(request.data, request.limit, wire)
     except (OSError, ValueError) as exc:
         run.record(Check.failed(decision_verify.LORA_CHECK, f"the held-out rows: {exc}"))
         return None
@@ -2242,6 +2367,27 @@ def trained_schema_refusal(reference: str, contract: Any) -> str | None:
 
 
 def run_verify(
+    request: VerifyRequest,
+    events: EventStream | None = None,
+    backends: BackendPair | None = None,
+) -> VerifyResult:
+    """Verify one converted artifact (`_run_verify`), every CPU LiteRT-LM engine it opens caching
+    into one folder of this run's own, removed when the run ends (`evaluate.cpu_engine_cache`).
+
+    A cache folder that cannot be made is no reason not to verify: the engines then write no
+    file cache, as before there was one, and only load more slowly.
+    """
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(cpu_engine_cache())
+        except OSError:
+            logger.warning(
+                "no engine cache folder could be made; engines load without one", exc_info=True
+            )
+        return _run_verify(request, events, backends)
+
+
+def _run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
     backends: BackendPair | None = None,
@@ -2630,6 +2776,8 @@ def run_verify(
     # -- what does litetune know about this model family? ------------------
     rules_for, rules = _model_rules(request)
     run.manifest["model_rules"] = models.report(rules_for)
+    if (unidentified := _unidentified_reference(request)) is not None:
+        run.limitation(unidentified)
     for text in rules.limitations if rules is not None else ():
         run.limitation(text)
 
@@ -3522,15 +3670,20 @@ def run_verify(
                 return verify_rows.with_constrained(unconstrained_rows(), *outcome.held)
 
         if outcome.failure is not None:
-            # The run had to apply here, and did not run, did not hold the
-            # schema (the harness's verdict) or ran on past the model's answer
-            # (the model's, `failed_smoke`): either way what was measured
-            # cannot say what an application asking for the schema gets.
-            run.record(Check.failed(CONSTRAINED_CHECK, outcome.failure))
-            if request.dump_rows is not None:
-                _dump_rows(run, request.dump_rows, rows_for)
-            return run.finish(outcome.status)
-        if outcome.record.get("applicable"):
+            # The run applied here, and did not complete (could not check), or
+            # completed and did not hold: a reply the schema rejects -- one cut
+            # short included -- or a reply that failed liveness (failed). Reported
+            # beside the unconstrained measurement, never deciding the status: the
+            # gate is on what the model writes when nothing holds it to the schema
+            # (`CONSTRAINED_NOTE`), and that measurement stands.
+            run.record(
+                Check(name=CONSTRAINED_CHECK, outcome=outcome.outcome, detail=outcome.failure)
+            )
+            run.limitation(
+                f"the constrained run did not hold: {outcome.failure}. It does not decide the "
+                "status, which is the unconstrained measurement's"
+            )
+        elif outcome.record.get("applicable"):
             run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
         if outcome.cost is not None:
             said = resolved_cost_limitation(
@@ -3575,7 +3728,10 @@ CONSTRAINED_NOTE = (
     "provider -- what an application gets that opens its conversation with that provider and "
     "sends the schema with each message -- against the same reference, which litetune does not "
     "constrain. Reported beside the unconstrained measurement and never gated: the gate stays "
-    "on what the model writes when nothing holds it to the schema"
+    "on what the model writes when nothing holds it to the schema. A reply the schema rejects -- "
+    "one cut short as unterminated JSON included, which LiteRT-LM 0.20 does not tell apart, as it "
+    "reports no finish reason -- is an observed reply, scored as wrong and counted in "
+    "schema_valid"
 )
 
 
@@ -3594,16 +3750,17 @@ class _ConstrainedOutcome:
 
     `failure` is set only where the run applies -- a LiteRT-LM candidate in
     `runtime_rendered` -- and it did not run, did not stay live, or returned a
-    reply the schema rejects. `record["applicable"]` says which of the two
-    cases a record without a measurement is.
+    reply the schema rejects. The last two are measurements (`record["available"]`),
+    the replies scored; the first is none. `record["applicable"]` says which of the
+    two cases a record without a measurement is.
     """
 
     record: dict[str, Any]
     held: tuple[list[str], list[str], QualityMetrics] | None = None
     failure: str | None = None
-    # The verdict a failure gives: the harness's, unless the model ran on past
-    # its answer, which is the model's (`failed_smoke`, as unconstrained).
-    status: Status = Status.FAILED_HARNESS
+    # The constrained check's outcome for a failure: could not check where the run did not
+    # complete, failed where it completed and the replies did not hold. Never the status.
+    outcome: Outcome = Outcome.UNCHECKED
     # The constrained candidate's cost against the reference, when it was measured.
     cost: Difference | None = None
 
@@ -3614,18 +3771,44 @@ def _not_applicable(why: str) -> _ConstrainedOutcome:
     )
 
 
-def _constrained_failure(
-    reason: str,
-    held: tuple[list[str], list[str], QualityMetrics] | None = None,
-    status: Status = Status.FAILED_HARNESS,
-    **extra: Any,
-) -> _ConstrainedOutcome:
+def _constrained_failure(reason: str, **extra: Any) -> _ConstrainedOutcome:
+    """A constrained run that applied and did not complete: nothing was measured."""
     return _ConstrainedOutcome(
-        {"available": False, "applicable": True, "reason": reason, **extra},
-        held=held,
-        failure=reason,
-        status=status,
+        {"available": False, "applicable": True, "reason": reason, **extra}, failure=reason
     )
+
+
+# The constrained pass's output-token cap, from the data: every target's answer as training
+# wrote it and every reference reply, in UTF-8 bytes, which no token of such text is shorter
+# than, times a factor that leaves a valid reply room for whitespace and key order the
+# target's spelling lacks; at least the reference's own decode limit.
+CONSTRAINED_CAP_FACTOR = 4
+CONSTRAINED_CAP_SLACK = 16
+CONSTRAINED_CAP_RULE = (
+    f"{CONSTRAINED_CAP_FACTOR} times the longest target answer or reference reply in UTF-8 "
+    "bytes (no token of that text is shorter than a byte), plus "
+    f"{CONSTRAINED_CAP_SLACK}, at least the reference's decode limit; a reply cut at it is "
+    "one the schema rejects"
+)
+
+
+def constrained_token_cap(targets: Sequence[Any], reference_scored: Sequence[str]) -> int:
+    """The output-token cap of the constrained pass (`CONSTRAINED_CAP_RULE`).
+
+    A valid reply is the target's value, spelled with whatever whitespace and key order the
+    constraint leaves: as many tokens as the target's own spelling, give or take whitespace,
+    and that spelling has no more tokens than bytes. So the cap is never below what a valid
+    reply needs, and well below the runtime's own limit, which a reply running on inside a
+    value would otherwise reach.
+    """
+    answers = [
+        structured.render(t.value, t.schema)
+        if isinstance(t, structured.StructuredTarget)
+        else (t if isinstance(t, str) else json.dumps(t, ensure_ascii=False))
+        for t in targets
+    ]
+    longest = max((len(a.encode("utf-8")) for a in [*answers, *reference_scored]), default=0)
+    return max(DEFAULT_MAX_TOKENS, CONSTRAINED_CAP_FACTOR * longest + CONSTRAINED_CAP_SLACK)
 
 
 def _constrained_pass(
@@ -3661,9 +3844,15 @@ def _constrained_pass(
             f"the prompt mode is {candidate.prompt_mode.value}: a reply is constrained through "
             "a conversation, which renders the template, and this split's prompts carry their own"
         )
-    # Sent as the unconstrained run is, with no output-token cap: a cap on
-    # this run alone would fail a long reply the unconstrained run passes.
-    constrained = replace(candidate, response_schema=dict(schema))
+    # Sent as the unconstrained run is, but for a cap on output tokens. Held to a
+    # schema, a reply can run on inside a value -- whitespace between tokens of the
+    # JSON -- until the runtime's own limit: measured on a weakly tuned Gemma 3 270M,
+    # about 3,000 characters and 30 s a row where the unconstrained reply took under
+    # a second. The cap is taken from the data so that no valid reply meets it
+    # (`constrained_token_cap`), and a reply cut there is one the schema rejects,
+    # observed and scored as wrong as any unterminated one.
+    cap = constrained_token_cap(targets, reference_scored)
+    constrained = replace(candidate, response_schema=dict(schema), max_output_tokens=cap)
     try:
         point = evaluate(constrained, split, label="candidate constrained", events=events)
     except Exception as exc:  # noqa: BLE001 - the run's failure, recorded with its traceback
@@ -3707,35 +3896,29 @@ def _constrained_pass(
             f"the constrained replies could not be scored: {type(exc).__name__}: {exc}",
             traceback=traceback.format_exc(),
         )
-    held = (raw, texts, metrics)
     # The runtime reports neither why a reply stopped nor how many tokens it
     # decoded: what the stream yields are messages it buffered and
     # transformed, not decoder tokens (`evaluate.text_from_conversation`). So
     # a reply the schema rejects is not classified by how it stopped -- one
-    # cut short and one the constraint did not hold look the same -- and
-    # every one is the harness's.
+    # cut short as unterminated JSON and one the constraint did not hold look
+    # the same. Either is what the application would have been handed: an
+    # observed reply, scored as wrong (`schema_valid` counts it), reported
+    # with the run, and not the run's failure to measure.
     rejected = [j for j, ok in enumerate(metrics.conforms) if not ok]
+    failures = []
     if rejected:
-        return _constrained_failure(
+        failures.append(
             f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
-            "schema accepts, and LiteRT-LM 0.20 reports no finish reason, so a reply cut short "
-            "cannot be told apart from one the constraint did not hold; the first: "
-            f"{texts[rejected[0]][:200]!r}",
-            held=held,
-            candidate=metrics.as_dict(),
-            liveness=live.as_dict(),
+            "schema accepts (unterminated JSON included: LiteRT-LM 0.20 reports no finish "
+            "reason, so a reply cut short -- at the cap of "
+            f"{cap} output tokens or otherwise -- cannot be told apart from one the constraint "
+            f"did not hold); the first: {texts[rejected[0]][:200]!r}"
         )
     if live.outcome is not Outcome.PASSED:
-        # Every reply conforms and the model still failed a label-free check
-        # (a leaked token, a degenerate repetition): the model's failure, as
-        # it is on the unconstrained run.
+        # A leaked token or a degenerate repetition, as on the unconstrained run.
         stopped = next(c for c in live.checks.checks if c.outcome is not Outcome.PASSED)
-        return _constrained_failure(
-            f"the constrained replies failed liveness: {stopped.name}: {stopped.detail}",
-            held=held,
-            status=Status.FAILED_SMOKE,
-            candidate=metrics.as_dict(),
-            liveness=live.as_dict(),
+        failures.append(
+            f"the constrained replies failed liveness: {stopped.name}: {stopped.detail}"
         )
     cost = paired_difference(reference.correct, metrics.correct)
     effect = paired_difference(metrics.correct, unconstrained.correct)
@@ -3745,10 +3928,16 @@ def _constrained_pass(
         {
             "available": True,
             "applicable": True,
+            # Whether every reply was live and one JSON value the schema accepts; `held`
+            # says what was observed either way.
+            "held_all": not failures,
             "held": (
-                f"all {len(texts)} constrained replies were live and one JSON value the schema "
-                "accepts"
+                "; ".join(failures)
+                if failures
+                else f"all {len(texts)} constrained replies were live and one JSON value the "
+                "schema accepts"
             ),
+            **({"not_accepted": {"count": len(rejected), "of": len(texts)}} if rejected else {}),
             "candidate": metrics.as_dict(),
             "conversion_cost": cost.as_dict(),
             "constraint_effect": effect.as_dict(),
@@ -3759,10 +3948,14 @@ def _constrained_pass(
                 "unconstrained candidate"
             ),
             "engine": constrained.describe(),
+            "max_output_tokens": cap,
+            "max_output_tokens_rule": CONSTRAINED_CAP_RULE,
             "liveness": live.as_dict(),
             "note": CONSTRAINED_NOTE,
         },
         (raw, texts, metrics),
+        failure="; ".join(failures) if failures else None,
+        outcome=Outcome.FAILED,
         cost=cost,
     )
 

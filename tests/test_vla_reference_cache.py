@@ -801,3 +801,16 @@ def test_a_cached_reference_whose_policy_ran_elsewhere_is_not_paired(tmp_path):
     closed = result.manifest["closed_loop"]
     assert closed["side"] == "reference"
     assert "the reference policy ran on 'cuda'" in closed["reason"]
+
+
+def test_a_link_at_the_entry_name_is_left_and_nothing_written_through_it(tmp_path):
+    """Audit 2: a link at the key, dangling or not, is something there; the entry is not
+    written through it and the link is not replaced."""
+    fields = {"key": "linked"}
+    path = reference_cache_path(reference_key(fields), tmp_path)
+    target = tmp_path / "elsewhere.json"
+    path.symlink_to(target)
+    written, why = store_reference(fields, {"episodes": []}, None, {}, root=tmp_path)
+    assert written is None and "already holds" in (why or "")
+    assert path.is_symlink() and not target.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]

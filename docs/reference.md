@@ -127,8 +127,9 @@ The table lists the main ones. The others, none of them measured for size: `trai
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
 LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-litert-export`
 (`convert litertlm` of a policy) and `vla-sim` (`vla`'s pins with LIBERO and MuJoCo, the closed
-loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers and
-ai-edge-litert: `tune`, `convert litertlm` and the offline half of `verify`) and `vla-groot-sim`
+loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers,
+ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and the offline half of
+`verify`) and `vla-groot-sim`
 (`vla-groot`'s pins with LIBERO and MuJoCo).
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
@@ -143,7 +144,10 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). It holds two things. `llm-reference/` holds the float reference's
+  `XDG_CACHE_HOME` when set). It holds two things, and while a `verify` runs a third:
+  `engine-cache/` holds one folder per running `verify`, the cache of every LiteRT-LM engine
+  it opens on the CPU, removed when that `verify` ends (a run killed outright can leave its
+  folder; delete it). `llm-reference/` holds the float reference's
   generations of an LLM `verify`, one JSON file per key: a complete reference run is written
   there, and a later `verify` with the same key (the digest of every file of the reference
   folder and its subfolders, linked files by what they point at and names starting with a dot
@@ -154,7 +158,9 @@ share one.
   of running the reference again. Only a local reference folder is cached, and only on a host
   whose CPU, Mac chip or CUDA GPUs could be read. The reference's `engine.reference_cache` in
   the manifest says whether it ran or was reused, under which key and from which file. To run
-  a cached reference again, delete its file or point `LITETUNE_CACHE_DIR` elsewhere.
+  a cached reference again, delete its file or point `LITETUNE_CACHE_DIR` elsewhere. An entry
+  of its own that cannot be used is replaced by the next complete run; any other file at an
+  entry's name is left as it is, and that run is not cached.
   `vla-reference/` holds the float policy's
   side of a VLA closed-loop `verify` in LIBERO, one JSON file per key. A complete reference side
   is written there before the candidate side starts, and a later `verify` with the same key
@@ -162,8 +168,9 @@ share one.
   noise is drawn by, the simulation environment's pins, a digest of LIBERO's asset files, the
   rendering backend and the GL renderer this host reports, the reference's device and, on a CPU,
   the threads each of its processes gets, the closed-loop code) runs the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
-  ran or was reused, from which file, made when and where. litetune never deletes an entry;
-  remove the folder to measure the reference again.
+  ran or was reused, from which file, made when and where. litetune never deletes an entry,
+  and a link or any other file at an entry's name is left as it is, that run not cached and
+  saying so; remove the folder to measure the reference again.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the
@@ -175,6 +182,20 @@ the key differs and the reference runs again: set `MUJOCO_GL=osmesa` on both, an
 with OSMesa, the software renderer, without trying EGL. A key that matches no file says so
 before the reference side starts ("no cached reference for this key"), so a machine meant to
 reuse a reference can be stopped before it runs one.
+
+### What a stage writes into `--output-dir`
+
+Every stage writes only into the folder its `--output-dir` names. That folder may itself be a
+link, to keep outputs on another disk: the link is resolved once, when the stage starts, and
+the stage works under the folder it points at, which its report names. Anything below that
+folder that is a link, or a file where a folder goes, is refused and left as it is; nothing is
+written, replaced or removed through it. A stage replaces or removes a file there only when its
+record in that folder (`.litetune-prepare-run`, `.litetune-tune-run`, `.litetune-convert-run`,
+`.litetune-bundle-run`) lists the file with the bytes it wrote, or, for a report of its own,
+when the file names the stage's schema; any other file, folder or link at a name the stage
+writes is kept, and the stage says so. A folder a stage works in -- GPTQ's checkpoint and
+reports under `_litetune-int4-gptq`, an adapter being written -- is a new one of the run's own,
+so an earlier run's is never reused or removed.
 
 ## Which runtime each version measures on
 
@@ -425,10 +446,10 @@ why there are five and not two.
 | | `verify` | `prepare` / `tune` / `convert` | `bundle` |
 |---|---|---|---|
 | **0** | passed | passed | passed |
-| **1** | failed: the converted model failed its smoke check (for rows that give a schema, on the constrained run too: replies that all conform to the schema but fail a liveness check), cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
+| **1** | failed: the converted model failed its smoke check, cost more than the threshold you set, or failed a gate (a decision's agreement, abstain rule or certifiable abstain threshold; an embedding file's gate) | failed | failed |
 | **2** | inconclusive: the measurement cannot tell | — | **the default** |
 | **3** | nothing established: no labelled data, a difference that cannot be attributed, or for a robot policy no task-success result (no closed loop on this host or dataset, or a reference at the floor) | — | carried in |
-| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them; a constrained run with a reply that is not a JSON value the schema accepts, since LiteRT-LM 0.20 reports no finish reason and a reply cut short cannot be told apart from one the constraint did not hold), a bad command line, or a refused request | same | same |
+| **4** | could not check — a harness fault (a float twin that disagrees with the reference among them), a bad command line, or a refused request | same | same |
 
 **A failure outranks a check that could not run.** Every stage that reports
 checks (`prepare`, `tune`, `convert`, `bundle --lora-file`) exits 1 when one check

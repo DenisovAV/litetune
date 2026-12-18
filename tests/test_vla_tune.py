@@ -40,8 +40,11 @@ from litetune.vla_tune import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_STEPS,
     DEFAULT_TIMEOUT_S,
+    FEATURES_CHECK,
     LLM_ONLY_FLAGS,
     MODEL_CHECK,
+    NOT_TRAINED,
+    NOT_VERIFIED,
     POLICY_CHECK,
     REFUSED_EXIT,
     VlaTuneError,
@@ -86,6 +89,8 @@ class FakeVlaToolchain:
     # The stage the script reports it reached; "done" writes the policy.
     stage: str = "done"
     refuse_with: str | None = None
+    # The script's refusal of a dataset wider than the base policy takes (`width_problem`).
+    refuse_features_with: str | None = None
     raises: BaseException | None = None
     write_result: bool = True
     saved_config: dict[str, Any] = field(
@@ -138,6 +143,10 @@ class FakeVlaToolchain:
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(args, REFUSED_EXIT, "", self.refuse_with)
+        if self.refuse_features_with is not None:
+            refusal = {"refused": self.refuse_features_with, "refused_check": "features"}
+            out.write_text(json.dumps({"stage": "model", **refusal}), encoding="utf-8")
+            return subprocess.CompletedProcess(args, REFUSED_EXIT, "", self.refuse_features_with)
         data = spec["dataset"]
         loaded = {
             "root": f"/cache/lerobot/{data['repo_id']}",
@@ -1442,3 +1451,221 @@ def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path)
     with pytest.raises(OSError, match="is not this run's"):
         write(result, out / "report.json")
     assert list(out.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# What the record and the report say
+# ---------------------------------------------------------------------------
+
+
+def test_a_groot_run_records_the_decay_floor_it_was_not_given(toolchain, split, tmp_path):
+    base = tmp_path / "groot-base"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"type": "groot"}), encoding="utf-8")
+    toolchain.saved_config = {"type": "groot", "use_peft": False, "device": "cuda"}
+    result = run_vla_tune(_request(split, tmp_path, model=str(base)))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    (spec,) = toolchain.specs
+    assert not any(a.startswith("--policy.scheduler_decay_lr") for a in spec["train_argv"])
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert record["scheduler_decay_lr"] is None
+
+
+def test_a_smolvla_run_records_the_decay_floor_it_was_given(toolchain, split, tmp_path):
+    result = run_vla_tune(_request(split, tmp_path))
+    assert result.outcome is Outcome.PASSED
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert f"--policy.scheduler_decay_lr={record['scheduler_decay_lr']!r}" in record["lerobot_argv"]
+
+
+def test_a_trained_run_says_training_completed(toolchain, split, tmp_path):
+    result = run_vla_tune(_request(split, tmp_path))
+    assert result.outcome is Outcome.PASSED
+    assert result.limitations[0] == NOT_VERIFIED
+    assert result.as_dict()["unverified_reason"] == NOT_VERIFIED
+
+
+@pytest.mark.parametrize("how", ["refused", "failed", "features"])
+def test_a_run_that_did_not_train_does_not_say_training_completed(toolchain, split, tmp_path, how):
+    if how == "refused":
+        toolchain.refuse_with = "lerobot/pi0 is a 'pi0' policy"
+    elif how == "features":
+        toolchain.refuse_features_with = "the dataset's action is 40 wide"
+    else:
+        toolchain.returncode, toolchain.stage = 1, "train"
+        toolchain.stderr = "AttributeError: 'NoneType' object has no attribute 'shape'"
+    result = run_vla_tune(_request(split, tmp_path))
+    assert result.outcome is not Outcome.PASSED
+    assert NOT_VERIFIED not in result.limitations
+    assert result.as_dict()["unverified_reason"] == NOT_TRAINED
+    assert not any("training completed" in line for line in summarise(result))
+
+
+def test_a_dataset_wider_than_the_policy_takes_fails_with_the_reason(toolchain, tmp_path):
+    features = {
+        "observation.state": {"dtype": "float32", "shape": [40]},
+        "action": {"dtype": "float32", "shape": [7]},
+        "observation.images.top": {"dtype": "image", "shape": [64, 64, 3]},
+    }
+    dataset = {**_split_record()["dataset"], "features": features}
+    split = _write_split(tmp_path / "prepared" / "split.json", dataset=dataset)
+    toolchain.refuse_features_with = (
+        "the dataset's observation.state is 40 wide, and the policy takes at most 32 "
+        "(max_state_dim in its config.json)"
+    )
+    result = run_vla_tune(_request(split, tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert _check(result, FEATURES_CHECK).outcome is Outcome.FAILED
+    assert "40 wide" in _check(result, FEATURES_CHECK).detail
+    (spec,) = toolchain.specs
+    assert spec["widths"] == {"observation.state": 40, "action": 7}
+
+
+@pytest.mark.parametrize(
+    ("widths", "said"),
+    [
+        ({"observation.state": 32, "action": 32}, None),
+        ({"observation.state": 33, "action": 7}, "observation.state is 33 wide"),
+        ({"observation.state": 8, "action": 40}, "action is 40 wide"),
+        ({}, None),
+    ],
+)
+def test_the_script_compares_the_widths_with_the_policy_s_own_limits(script, widths, said):
+    config = {"type": "smolvla", "max_state_dim": 32, "max_action_dim": 32}
+    got = script["width_problem"](config, widths)
+    assert (got is None) if said is None else (said in got and "at most 32" in got)
+    # A config that does not say its limit is not given one.
+    assert script["width_problem"]({"type": "smolvla"}, {"action": 400}) is None
+
+
+# ---------------------------------------------------------------------------
+# The base policy's revision with the Hub offline
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_hub(monkeypatch, tmp_path):
+    """A huggingface_hub whose Hub answers per `hub.online`, and whose cache holds one
+    snapshot of lerobot/smolvla_base at BASE_SHA."""
+    snapshot = tmp_path / "hub" / "models--lerobot--smolvla_base" / "snapshots" / BASE_SHA
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps({"type": "smolvla"}), encoding="utf-8")
+    hub = types.ModuleType("huggingface_hub")
+    hub.online = True
+    hub.asked = []
+    hub.downloads = []
+
+    class HfApi:
+        def model_info(self, repo, revision=None):
+            hub.asked.append(repo)
+            if not hub.online:
+                raise ConnectionError("cannot reach huggingface.co")
+            return types.SimpleNamespace(sha="f" * 40)
+
+    def hf_hub_download(repo, name, revision=None, local_files_only=False):
+        hub.downloads.append((repo, revision, local_files_only))
+        if local_files_only:
+            if repo != "lerobot/smolvla_base" or revision not in (None, BASE_SHA):
+                raise FileNotFoundError(f"{repo} at {revision} is not in the cache")
+            return str(snapshot / name)
+        if not hub.online:
+            raise ConnectionError("cannot reach huggingface.co")
+        return str(snapshot / name)
+
+    hub.HfApi = HfApi
+    hub.hf_hub_download = hf_hub_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    return hub
+
+
+def _hub_spec(**over: Any) -> dict[str, Any]:
+    return {"model_is_local": False, "model": "lerobot/smolvla_base", "revision": None, **over}
+
+
+def test_with_the_hub_offline_the_base_is_read_from_the_cached_snapshot(
+    script, fake_hub, monkeypatch
+):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    config, sha, problem, how = script["model_config"](_hub_spec())
+    assert config == {"type": "smolvla"} and problem is None
+    assert sha == BASE_SHA and how == "cache: HF_HUB_OFFLINE is set"
+    assert fake_hub.asked == []
+
+
+def test_when_the_hub_does_not_answer_the_cached_snapshot_is_used(script, fake_hub):
+    fake_hub.online = False
+    config, sha, problem, how = script["model_config"](_hub_spec())
+    assert sha == BASE_SHA and problem is None
+    assert how.startswith("cache: asking the Hub failed (ConnectionError")
+
+
+def test_the_hub_s_answer_is_used_when_it_answers(script, fake_hub):
+    _, sha, _, how = script["model_config"](_hub_spec())
+    assert sha == "f" * 40 and how == "hub"
+
+
+def test_with_no_cached_snapshot_the_hub_s_error_stands(script, fake_hub):
+    fake_hub.online = False
+    with pytest.raises(ConnectionError):
+        script["model_config"](_hub_spec(model="lerobot/other"))
+
+
+def test_the_record_keeps_where_the_base_revision_came_from(toolchain, split, tmp_path):
+    toolchain.result_overrides = {"base_revision_source": "cache: HF_HUB_OFFLINE is set"}
+    result = run_vla_tune(_request(split, tmp_path))
+    assert result.outcome is Outcome.PASSED
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert record["base_revision"] == BASE_SHA
+    assert record["base_revision_source"] == "cache: HF_HUB_OFFLINE is set"
+    assert any("huggingface_hub's cache" in t for t in result.limitations)
+
+
+TRAIN_ARGV = ["--dataset.repo_id=lerobot/libero", "--policy.path=lerobot/smolvla_base", "--steps=3"]
+
+
+def test_a_base_the_hub_resolved_is_trained_at_its_commit(script):
+    assert script["base_argv"](TRAIN_ARGV, BASE_SHA, "hub", None) == [
+        *TRAIN_ARGV,
+        f"--policy.pretrained_revision={BASE_SHA}",
+    ]
+    assert script["base_argv"](TRAIN_ARGV, None, None, None) == TRAIN_ARGV
+
+
+@pytest.mark.parametrize(
+    "how", ["cache: HF_HUB_OFFLINE is set", "cache: asking the Hub failed (HfHubHTTPError: 401)"]
+)
+def test_a_base_read_from_the_cache_is_trained_from_its_snapshot_folder(script, how, tmp_path):
+    snapshot = tmp_path / "models--lerobot--smolvla_base" / "snapshots" / BASE_SHA
+    got = script["base_argv"](TRAIN_ARGV, BASE_SHA, how, snapshot)
+    # The Hub is never asked for the base again; the dataset arguments stay as they are.
+    assert got == [TRAIN_ARGV[0], f"--policy.path={snapshot}", TRAIN_ARGV[2]]
+    assert not any(a.startswith("--policy.pretrained_revision") for a in got)
+
+
+def test_the_cached_snapshot_is_the_folder_model_config_read(script, fake_hub, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    _, sha, _, _ = script["model_config"](_hub_spec())
+    folder = script["cached_snapshot"](_hub_spec(), sha)
+    assert folder.name == BASE_SHA and (folder / "config.json").is_file()
+    assert fake_hub.downloads[-1] == ("lerobot/smolvla_base", BASE_SHA, True)
+
+
+def test_the_training_child_keeps_this_environment():
+    # Offline for the whole child would stop a dataset that is not cached yet from downloading.
+    assert "proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)\n" in (
+        _VLA_TRAIN_SCRIPT
+    )
+    assert 'base_argv(spec["train_argv"], sha, how, snapshot)' in _VLA_TRAIN_SCRIPT
+
+
+def test_a_relative_local_base_is_recorded_absolute(toolchain, split, tmp_path, monkeypatch):
+    base = tmp_path / "work" / "groot-base"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(json.dumps({"type": "groot"}), encoding="utf-8")
+    toolchain.saved_config = {"type": "groot", "use_peft": False, "device": "cuda"}
+    monkeypatch.chdir(tmp_path / "work")
+    result = run_vla_tune(_request(split, tmp_path, model="groot-base"))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert record["base_model"] == str(base.resolve())

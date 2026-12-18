@@ -117,6 +117,12 @@ ADAPTER_METADATA_MAX = 1024 * 1024
 HEADER_READ_MAX = ADAPTER_METADATA_MAX + 16 * ALIGNMENT
 
 
+# The record `tune --delivery adapter` writes into the adapter directory itself, so that the
+# adapter carries what it was trained on wherever it is moved (`lora_export.adapter_record`).
+# Not `litetune.json`, which marks a directory as a tuned checkpoint for every other command.
+ADAPTER_RECORD = "litetune-adapter.json"
+
+
 class LoraError(ValueError):
     """A base, adapter or request that cannot be used, with the reason."""
 

@@ -65,6 +65,7 @@ from litetune.evaluate import (
     adapters_of,
     bundle_activation_error_of,
     bundle_activation_of,
+    cpu_cache_dir,
     gpu_evidence,
     gpu_observed,
     gpu_read_here,
@@ -77,7 +78,7 @@ from litetune.evaluate import (
     with_adapters,
 )
 from litetune.events import EventStream
-from litetune.metrics import paired_difference, resolved_cost_limitation
+from litetune.metrics import collapse_whitespace, paired_difference, resolved_cost_limitation
 from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE
 from litetune.storage import hash_file
 
@@ -554,7 +555,16 @@ def run_script(
         out, report = work / "scores.jsonl", work / "report.json"
         spec_path = work / "spec.json"
         spec_path.write_text(
-            json.dumps({**spec, "out": str(out), "report": str(report)}), encoding="utf-8"
+            json.dumps(
+                {
+                    # The verify run's cache folder for a CPU engine (`cpu_engine_cache`).
+                    "cpu_cache_dir": cpu_cache_dir(),
+                    **spec,
+                    "out": str(out),
+                    "report": str(report),
+                }
+            ),
+            encoding="utf-8",
         )
         proc = None
         timed_out: str | bytes | None = None
@@ -733,6 +743,66 @@ def outcome_metrics(
             rejected, len(outside)
         )
     return out
+
+
+def per_option(
+    side: Answers,
+    targets: Sequence[int],
+    decision: Decision,
+    none_index: int | None,
+    fit: calibration.Fit,
+) -> dict[str, dict[str, int]]:
+    """Per listed option: its held-out rows, and on how many of them `side` answers it.
+
+    Under a threshold, what the decider gives: the top option where the row does
+    not abstain. Without one (`noul` and `score` never abstain; an uncertified
+    error budget has none, and its check has failed) the top option.
+    """
+    thresholded = fit.rule is not None and fit.abstain_below is not None
+
+    def gives(i: int, index: int) -> bool:
+        if side.choice[i] != index:
+            return False
+        return not thresholded or calibration.answers(side.top[i], False, fit.abstain_below)
+
+    out: dict[str, dict[str, int]] = {}
+    for index, option in enumerate(decision.ids):
+        if index == none_index:
+            continue
+        rows = [i for i, t in enumerate(targets) if t == index]
+        out[option] = {"rows": len(rows), "correct": sum(gives(i, index) for i in rows)}
+    return out
+
+
+def unseen_options(counts: Mapping[str, Mapping[str, int]], heldout_rows: int) -> str | None:
+    """A limitation naming the options the reference never answered rightly on held-out rows.
+
+    Accuracy over every row can be high while an option with few rows is never
+    answered rightly, and no gate reads options one by one. No rule says how
+    many rows an option needs, so this is reported, not refused.
+    """
+    absent = [o for o, c in counts.items() if c["rows"] == 0]
+    missed = [f"{o!r} ({c['rows']})" for o, c in counts.items() if c["rows"] and not c["correct"]]
+    if not absent and not missed:
+        return None
+    said = []
+    if missed:
+        said.append(
+            f"options the reference never answered rightly on the held-out rows whose target "
+            f"they are, {', '.join(missed)} (their count in brackets): those rows count in the "
+            "accuracy as errors or abstentions, and nothing shows the model giving that option"
+        )
+    if absent:
+        said.append(
+            f"{', '.join(repr(o) for o in absent)} "
+            f"{'is' if len(absent) == 1 else 'are'} the target of no held-out row, so accuracy, "
+            "agreement and the abstain rule are measured without "
+            f"{'it' if len(absent) == 1 else 'them'}"
+        )
+    return (
+        f"of the {heldout_rows} held-out rows: {'; and '.join(said)}. More rows of such an "
+        "option, in training and in the held-out split, are what would show it"
+    )
 
 
 def section_payload(
@@ -1046,7 +1116,35 @@ def verify_decision(
             f"--calibration and --data are the same rows ({job.calibration}); a threshold fitted "
             "on the rows it is then measured on shows nothing about new ones",
         )
-    shared = len(set(calib.prompts) & set(heldout.prompts))
+    trained = training_rows(job.reference, decision)
+    if isinstance(trained, str):
+        state.limitations.append(
+            "whether the calibration and held-out rows are rows the checkpoint was trained on "
+            f"was not checked: {trained}"
+        )
+    else:
+        seen = {row_key(p) for p in trained.prompts}
+        overlap = sum(row_key(p) in seen for p in calib.prompts)
+        held_trained = sum(row_key(p) in seen for p in heldout.prompts)
+        if held_trained:
+            # Not refused: the held-out rows measure the conversion, both sides
+            # on the same rows; their accuracy is what these rows inflate.
+            state.limitations.append(
+                f"{held_trained} of the {len(heldout.prompts)} held-out rows are rows the "
+                f"checkpoint was trained on ({trained.path}): its accuracy on them is higher "
+                "than on new rows, and the reference's and the runtime's alike"
+            )
+        if overlap:
+            return refuse(
+                CALIBRATION_CHECK,
+                f"{overlap} of the {len(calib.prompts)} --calibration rows ({job.calibration}) "
+                f"are rows the checkpoint was trained on ({trained.path}, which its tune run "
+                "names): a model is surer on rows it was trained on, so a temperature and a "
+                "threshold fitted on them say nothing about new ones. Pass the calibration.jsonl "
+                "`prepare` wrote beside the training split",
+                observed={"overlap": overlap, "training_data": str(trained.path)},
+            )
+    shared = len({row_key(p) for p in calib.prompts} & {row_key(p) for p in heldout.prompts})
     if shared:
         state.limitations.append(
             f"{shared} prompt(s) appear in both the calibration and the held-out rows; a "
@@ -1409,7 +1507,7 @@ def verify_decision(
             CALIBRATION_CHECK,
             f"temperature {fit.temperature:.4f}"
             + (
-                f", abstain below {fit.abstain_below:.4f} ({fit.rule})"
+                f", abstain below {calibration.threshold_text(fit.abstain_below)} ({fit.rule})"
                 if fit.rule is not None and fit.abstain_below is not None
                 else ""
             ),
@@ -1429,15 +1527,27 @@ def verify_decision(
             events,
         )
     elif fit.rule == calibration.C1 and cert is not None and fit.abstain_below is not None:
+        where = (
+            "every one of them answered, so no row abstains on its top probability: the "
+            "threshold is 0, the candidate after the lowest observed top probability, which "
+            "answers the same certification rows"
+            if cert.every_row
+            else f"at or above {calibration.threshold_text(fit.abstain_below)}"
+        )
         state.add(
             Check.passed(
                 CERTIFY_CHECK,
                 f"{cert.errors} errors on the {cert.answered} of the {cert.rows} certification "
-                f"rows that can answer, at or above {fit.abstain_below:.4f}; the "
+                f"rows that can answer, {where}; the "
                 f"{1 - calibration.CERTIFY_DELTA:.0%} upper bound "
                 f"{calibration.upper_bound(cert.errors, cert.answered):.4f} is within the "
                 f"{calibration.ERROR_BUDGET} budget (fixed-sequence test from the median, "
-                f"temperature fitted on {fit.temperature_rows} other rows)",
+                + (
+                    f"temperature {fit.temperature:g} in place of one fitted on the "
+                    if fit.temperature_note
+                    else "temperature fitted on "
+                )
+                + f"{fit.temperature_rows} other rows)",
                 observed=fit.as_dict().get("certification"),
             ),
             events,
@@ -1461,7 +1571,11 @@ def verify_decision(
     )
     ref_answers = answers(held_scores, fit.temperature)
     ref_metrics = outcome_metrics(ref_answers, heldout.targets, fit, none_index, decision.type)
+    ref_metrics["per_option"] = per_option(ref_answers, heldout.targets, decision, none_index, fit)
     fields["measurements"] = {"reference": ref_metrics}
+    unanswered = unseen_options(ref_metrics["per_option"], len(heldout.prompts))
+    if unanswered is not None:
+        state.limitations.append(unanswered)
 
     # -- does the rule hold on held-out rows? (Choice) ----------------------------
     # Without a certified threshold there is no rule to hold: its check has failed.
@@ -1672,6 +1786,77 @@ def verify_decision(
     if state.unchecked:
         return finish("inconclusive")
     return finish("passed")
+
+
+def row_key(prompt: str) -> str:
+    """A decision row as `prepare` keys a split (`prepare.content_key`, which has no picture or
+    clip for a decision): its prompt with the whitespace collapsed."""
+    return collapse_whitespace(prompt)
+
+
+def training_rows(reference: str, decision: Decision) -> DecisionRows | str:
+    """The rows the checkpoint at `reference` was trained on, or why they cannot be read.
+
+    `tune` writes its report, `tune.json`, into its --output-dir, and the
+    checkpoint into `model/` there; the report's `request.data` is the training
+    file, absolute since litetune 0.12 (`TuneRequest.as_dict`). Rows are compared
+    as `prepare` keys a split, by the prompt with its whitespace collapsed, so a
+    copy of the training file under another name is caught too. The file is read
+    as it is now: the report records its path, not its digest.
+    """
+    model = Path(reference)
+    if not model.is_dir():
+        return f"the reference {reference} is not a local folder, so no tune run names its data"
+    report = model.resolve().parent / "tune.json"
+    try:
+        loaded = json.loads(report.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return (
+            f"{report} is missing: `tune` writes it into its --output-dir, beside the `model/` "
+            "folder --reference names, and it names the training data"
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"{report} could not be read: {type(exc).__name__}: {exc}"
+    if not isinstance(loaded, dict):
+        return f"{report} is not a JSON object"
+    request = loaded.get("request")
+    data = request.get("data") if isinstance(request, dict) else None
+    if not isinstance(data, str) or not data:
+        return f"{report} names no training data (request.data)"
+    if not Path(data).is_absolute():
+        # Written by a `tune` before 0.12, relative to wherever it ran.
+        return (
+            f"{report} names its training data by a relative path, {data}, and the directory "
+            "tune ran in is not recorded"
+        )
+    # The digest `tune` took of the file when it trained (`checkpoint_manifest`,
+    # in `train_config.json` beside `tune.json`): a file `prepare` wrote again
+    # since then holds other rows under the same name.
+    config = report.parent / "train_config.json"
+    try:
+        recorded = json.loads(config.read_text(encoding="utf-8"))
+        then = recorded["checkpoint"]["manifest"]["data_sha256"]
+    except FileNotFoundError:
+        return f"{config} is missing, so the training file cannot be shown to be the one trained on"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        return (
+            f"{config} records no digest of the training data ({type(exc).__name__}: {exc}), so "
+            "the training file cannot be shown to be the one trained on"
+        )
+    try:
+        now = hash_file(Path(data))
+    except (OSError, ValueError) as exc:
+        return f"the training data {report} names could not be read: {type(exc).__name__}: {exc}"
+    if now != then:
+        return (
+            f"the training data {data} has changed since tune trained on it (sha256 "
+            f"{str(then).split(':')[-1][:16]} then, {now.split(':')[-1][:16]} now): `prepare` "
+            "wrote it again, or it was edited"
+        )
+    try:
+        return read_decision_rows(Path(data), decision)
+    except (DecisionRowsError, ValueError) as exc:
+        return f"the training data {report} names could not be read as the decision's rows: {exc}"
 
 
 def _recorded_turn(recorded: Any) -> tuple[list[int], str] | str:
@@ -2162,8 +2347,9 @@ def verify_lora_generation(
             [
                 Check.failed(
                     LORA_FUNCTION_CHECK,
-                    "no held-out row carries a prompt and its expected completion as text "
-                    "(`completion`, or a `target` that is text), which the probe scores",
+                    "no held-out row carries a prompt and its expected completion: a "
+                    "`completion`, or a `target` `prepare` writes as one (text, a call in the "
+                    "family's spelling, a schema row's JSON), which the probe scores",
                 )
             ],
             fields,

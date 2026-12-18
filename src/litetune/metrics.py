@@ -36,6 +36,22 @@ Z95 = 1.959963985
 RULE_OF_THREE = 3.0
 
 
+def rows_to_resolve(threshold: float) -> int | None:
+    """The fewest paired rows on which a cost gate at `threshold` can pass a candidate that
+    costs nothing.
+
+    `paired_difference` never gives a half-width below `RULE_OF_THREE / n`, so
+    with a difference of zero, or above it, the interval's upper end is at least
+    `3/n`, and a gate that passes an upper end at or under `threshold` needs
+    `3/n <= threshold`: 300 rows for 0.01. A candidate measurably better than
+    its reference can pass on fewer. `None` for a threshold no interval can be at
+    or under.
+    """
+    if not threshold > 0:
+        return None
+    return math.ceil(RULE_OF_THREE / threshold)
+
+
 # ---------------------------------------------------------------------------
 # The wire format
 # ---------------------------------------------------------------------------
@@ -412,7 +428,10 @@ class ToolCall:
     raw: dict[str, Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "name", self.name.strip())
+        # The name as given: a parser that trims one (the `regex` reader, as
+        # `ParseRegexExpression` does) trims it itself, and a name the runtime
+        # hands back with whitespace matches no declaration, so it must not
+        # score as the declared name.
         original = {str(k): v for k, v in self.args.items()}
         object.__setattr__(self, "args", {k: _stringify(v) for k, v in original.items()})
         object.__setattr__(self, "raw", original)
@@ -451,7 +470,8 @@ class ToolCall:
                 "the target's 'name' must be a string, the tool's name; got "
                 f"{json.dumps(name, default=repr)}"
             )
-        return cls(name=name, args=args)
+        # A label is read as it always was, trimmed; only an emitted name keeps its spaces.
+        return cls(name=name.strip(), args=args)
 
     def as_dict(self) -> dict:
         """The call as a split records it: arguments with their types.

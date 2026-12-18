@@ -65,6 +65,7 @@ from litetune.events import EventStream
 from litetune.manifest import RunManifest, RunStatus
 from litetune.metrics import Unavailable
 from litetune.models import wire_format_for
+from litetune.owned import output_root
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.storage import hash_bytes, hash_file
 
@@ -268,17 +269,48 @@ class Contract:
     def runtime_renders_declarations(self) -> bool:
         return self.prompt_mode is PromptMode.RUNTIME_RENDERED
 
+    def prompt_mode_meaning(self) -> str:
+        """What the prompt mode asks of the serving runtime, for the task this bundle carries.
+
+        A decision or structured-output model declares no tools, and a sentence about
+        rendering tool declarations told its reader about a step that does not exist.
+        """
+        if not self.runtime_renders_declarations:
+            if self.declarations_sha256 is None:
+                return (
+                    "the application renders the whole prompt, control tokens included, and "
+                    "the runtime must not apply a template of its own (litert-lm: --no-template)"
+                )
+            return (
+                "the application renders the declarations into the prompt and the runtime "
+                "must not apply a template of its own (litert-lm: --no-template)"
+            )
+        if self.decision is not None:
+            return (
+                "the serving runtime applies its own chat template to the one user turn the "
+                "decider renders from the decision section (the input, the question and one "
+                "option per line), then scores each option; no tools are declared"
+            )
+        if self.structured_output is not None:
+            return (
+                "the serving runtime applies its own chat template to the conversation; no tools "
+                "are declared, and the answer is a JSON value the schema describes"
+            )
+        if self.declarations_sha256 is None:
+            return (
+                "the serving runtime applies its own chat template to the conversation; this "
+                "bundle declares no tools"
+            )
+        return (
+            "the serving runtime applies its own chat template and renders the tool "
+            "declarations into the prompt"
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "schema": CONTRACT_SCHEMA,
             "prompt_mode": self.prompt_mode.value,
-            "prompt_mode_meaning": (
-                "the serving runtime applies its own chat template and renders the tool "
-                "declarations into the prompt"
-                if self.runtime_renders_declarations
-                else "the application renders the declarations into the prompt and the runtime "
-                "must not apply a template of its own (litert-lm: --no-template)"
-            ),
+            "prompt_mode_meaning": self.prompt_mode_meaning(),
             "established_against": dict(self.established_against),
             "base_model": self.base_model,
             "base_model_revision": self.base_model_revision,
@@ -392,7 +424,7 @@ class BundleRequest:
     verified_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         object.__setattr__(self, "model", Path(self.model))
         # `getattr`: a test double may stand in for the contract here.
         structured_output = getattr(self.contract, "structured_output", None) is not None

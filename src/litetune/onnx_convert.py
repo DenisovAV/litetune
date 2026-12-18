@@ -74,6 +74,7 @@ from litetune import envs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
 if TYPE_CHECKING:
@@ -596,7 +597,7 @@ class OnnxExportRequest:
         if self.timeout_s <= 0:
             raise OnnxConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
     def variants(self) -> tuple[tuple[str, str], ...]:

@@ -559,6 +559,8 @@ class _Config:
     def __init__(self):
         self.audio_config = object()
         self.text_config = object()
+        # The commit transformers resolved the base to, which an adapter's records name.
+        self._commit_hash = "c0ffee"
 
 
 class _Parameter:

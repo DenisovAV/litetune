@@ -241,7 +241,7 @@
   there is WebGPU over Vulkan, that package holds NVIDIA's Vulkan driver, and
   the driver loads `libEGL.so.1` from `libegl1` — on the one host measured,
   without `libegl1` Vulkan offered only llvmpipe and `verify --backend gpu`
-  refuses. litetune's text, picture and tool-path GPU runs now use a cache directory of their own. If you ran
+  refuses. litetune's text, picture and tool-path GPU runs use a cache directory of their own, and its CPU runs one folder per `verify` under `LITETUNE_CACHE_DIR`, removed when the run ends. If you ran
   `verify --backend gpu` on Linux before installing `libegl1`, that refused run
   may have written `…_mldrift_weight_cache.bin` and
   `…_mldrift_program_cache.bin` beside the model; a later app or CLI run that
@@ -559,13 +559,15 @@ on the GPU and its first message failed.
 - **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
   ran on the CPU against the float policy (0.785 of 400 LIBERO episodes):
   - ONNX fp32 succeeded in 0.79;
-  - ONNX int8 succeeded in 0.7875 (a paired difference of -0.0025 ± 0.026, which does not
+  - ONNX int8 succeeded in 0.7825 (a paired difference of +0.0025 ± 0.026, which does not
     resolve);
   - the int8 `quantize_dynamic` wrote in 0.12.2 and earlier succeeded in 0.615. Convert those again.
 
   int8's weights are 0.64 GB against fp32's 1.63 GB. On ONNX Runtime's CPU provider with 4
-  threads, one action chunk takes longer than fp32: 3.70 s against 2.50 s on an Intel Xeon, and
-  2.29 s against 1.31 s on an M5 Pro Mac.
+  threads, one action chunk takes a little longer than fp32: 2.972 s against 2.563 s on an x86 CPU,
+  and, for `lerobot/smolvla_libero` itself, 1.005 s against 0.803 s on an M5 Pro Mac. 0.12.3's int8,
+  with `MatMulNBits`' `accuracy_level` unset, took 4.009 s and 1.142 s; converted again, it is
+  faster.
 
 ## GR00T N1.7
 
@@ -587,7 +589,9 @@ on the GPU and its first message failed.
   are, so it suits an embodiment the policy already has.
 - **GR00T's ONNX folder runs on ONNX Runtime's CPU execution provider only.** Its `int4` moves the
   chained actions as far as LiteRT's int4 does (cosine 0.95 against the float policy on the parity
-  inputs), and its weight-only `int8` ran slower than `fp32` on the one CPU measured. In LIBERO no
+  inputs). Its `int8` ran close to `fp32`'s speed on the one CPU measured (an x86 CPU, 4 threads:
+  3.10 s an observation against 2.95 s); 0.12.3's `int8`, with `accuracy_level` unset, took
+  10.17 s. In LIBERO no
   recipe's cost resolved at 100 episodes a side (MEASUREMENTS.md *GR00T N1.7 as ONNX*). The policy's tokenizer,
   `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
   commit, builds both sides from that commit and keys the cached reference on it; the offline

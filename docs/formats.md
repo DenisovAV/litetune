@@ -14,7 +14,7 @@ In reading order:
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
-  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs per recipe.
+  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
@@ -24,8 +24,8 @@ recipe, under `<output-dir>/<recipe>/`, its path printed in `convert litertlm`'s
 summary. The exporter writes into a staging folder; its files are moved into
 `<output-dir>/<recipe>/` only where nothing is, or where `.litetune-convert-run` records the
 file there as convert's own with those bytes, so re-running convert in place works and a file of
-yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256 and the checkpoint it was
-converted from, which `verify` reads before it calls a difference a conversion cost
+yours, a folder or a link at one of those names refuses that recipe and is kept. Beside the `.litertlm`, `source.json` names the file's sha256, the checkpoint it was
+converted from and the `--base-model` it was given, which `verify` reads before it calls a difference a conversion cost
 ([What verify checks](verify.md)); `bundle` does not ship it. An `--output-dir` inside a
 local checkpoint, or a recipe folder in it that is a link, is refused: what convert writes there
 would change the checkpoint it records. A `source.json` already there that is not convert's record
@@ -364,7 +364,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   builder lays it out: `genai_config.json`, `model.onnx`,
   `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
-  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai.
+  flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
+  that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
   Building needs no GPU.
@@ -380,7 +381,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
-  Qwen2.5-0.5B-Instruct no differently that 600 rows resolve. Two pairs are not built, each with its reason in the report:
+  Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
   decodes. What a recipe costs is verify's to say; none is refused for it.
@@ -502,7 +503,9 @@ larger variants, and Granite 4.1, have not been exported with slots.
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision
 # is the Hub commit it was exported from, `base_model_revision` in
-# bases/dynamic_wi8_afp32/<base>.json.
+# bases/dynamic_wi8_afp32/<base>.json. To export at a revision of your choosing,
+# pass its Hugging Face cache snapshot directory as --model
+# (~/.cache/huggingface/hub/models--google--gemma-3-270m-it/snapshots/<revision>).
 # The --recipe none export is the float twin verify needs for a base with MLP slots.
 litetune convert litertlm --model google/gemma-3-270m-it --lora-slots 16 \
                  --recipe dynamic_wi8_afp32 --recipe none --output-dir bases
@@ -574,9 +577,17 @@ the same form.
   audio clips, and convert each adapter for the new base.
 - **Matching.** The base carries a `litetune.lora_base` section and the adapter
   a `litetune.adapter` entry. `convert litertlm --for-base` refuses an adapter whose
-  base model, revision, rank, targets or layers do not fit the base (the
-  revision is read from the tune run's `model/litetune.json` beside the
-  adapter, and a run that recorded none is refused). `verify`
+  base model, revision, rank, targets or layers do not fit the base, exit 4. The
+  revision, the delivery and the adapter's digest are read from the record
+  `tune` writes into the adapter directory (`litetune-adapter.json`), or for a run
+  of an earlier litetune from its `model/litetune.json` beside the adapter; an
+  adapter with neither, or whose run recorded no revision, is refused. `tune`
+  records the revision it loaded: the commit a Hub id resolved to, or the one a
+  Hugging Face cache snapshot directory names. A directory of your own names
+  none, and `tune --delivery adapter` refuses it. Given the tune run's directory
+  or its `model/`, `--for-base` refuses and names the `adapter/` to pass; a
+  revision that differs from the base's names the snapshot directory to export
+  the base from. `verify`
   and `bundle` refuse a file whose lineage, slots, rank or source run differ
   (the source run: the PEFT adapter the reference merged), or whose
   calibration was measured on another build of the base. The runtime checks
@@ -601,7 +612,9 @@ the same form.
   token is prefilled with the file too; so for any task but a decision `verify`
   also requires `--float-twin`, and compares the float32 base with the file to
   the float32 reference token by token on the first four held-out rows' expected
-  completions, each cut to 240 characters, within 1e-3 nats (2e-3 on
+  completions (a row's `completion`, else its target as `prepare` writes it: a
+  call in the family's spelling, a schema row's JSON), each cut to 240 characters,
+  within 1e-3 nats (2e-3 on
   FunctionGemma's tool path, where the float32 export of a merged checkpoint is
   itself 1.07e-3 from PyTorch). Prompts are sent the way the runtime renders them
   (`runtime_rendered`), and only on the CPU.
@@ -1025,9 +1038,14 @@ runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-
 
 A SmolVLA policy ([Robot actions](tasks.md#robot-actions-a-vla-policy)) converts with the same
 two subcommands; `--model` being a policy directory is what selects this path. That is a
-directory `tune` wrote, or a LeRobot policy directory of plain files: litetune refuses a policy
-file that is a symbolic link, as a Hugging Face cache snapshot is, so download a Hub policy into
-a directory of its own first (`huggingface_hub.snapshot_download(repo, local_dir=...)`).
+directory `tune` wrote, or a LeRobot policy directory: litetune refuses a policy file that is a
+symbolic link, except in a snapshot in this machine's Hugging Face cache (the folder
+huggingface_hub uses, from `HF_HUB_CACHE` or `HF_HOME`:
+`<cache>/models--<org>--<name>/snapshots/<commit>`), whose files are links into that repo's
+`blobs/`, and from there into the cache's shared `blobs/` store; any other link is refused there
+too. `convert.json` names the
+policy and, for a `tune` output, its base by a Hub id, a cache snapshot's repo id and revision,
+or a folder's last name, never by its path.
 
 ```bash
 litetune convert litertlm --model policy --output-dir conv \
@@ -1105,8 +1123,8 @@ by ONNX Runtime's tools from the float32 export:
 |---|---|
 | `fp32` | the float32 export |
 | `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
-| `int8` | weight-only `MatMulNBits`, 8 bits, symmetric in blocks of 32, for every MatMul and Gemm weight; activations stay float32; the embedding table 8-bit |
-| `int4` | the same at 4 bits; the table 8-bit |
+| `int8` | `MatMulNBits` with 8-bit weights, symmetric in blocks of 32, for every MatMul and Gemm weight, at `accuracy_level` 4: ONNX Runtime may quantize each one's float32 input to int8 to compute it; the graphs' inputs, outputs and other operators stay float32; the embedding table 8-bit |
+| `int4` | the same at 4 bits, with `accuracy_level` unset: computed in float32; the table 8-bit |
 
 Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
 weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
@@ -1167,7 +1185,7 @@ made from the fp32 export:
 |---|---|---|
 | `fp32` | the export as it is | standard ONNX operators (opset 18) |
 | `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
-| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in float32, after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8-bit weights, symmetric, blocks of 32, `accuracy_level` 4 (ONNX Runtime may quantize the operator's float32 input to int8 to compute it), after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
 | `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, symmetric (no zero points), blocks of 32 input columns, one float32 scale per row and block, `accuracy_level` unset; SmolVLA's 720-wide action expert padded to whole blocks; each weight packed once for every flow-matching step that reads it. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
 
 The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
@@ -1187,8 +1205,10 @@ For `int8`, the exporter reads most linear weights through a `Transpose`,
 which ONNX Runtime's quantizers skip, so `int8` first folds each `Transpose` of a weight into the
 weight, and publishes nothing unless the folded graph gives the fp32 graph's actions on the
 parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
-reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
-float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
+reads a weight as a com.microsoft `MatMulNBits`: 8-bit weights, symmetric, blocks of 32, at
+`accuracy_level` 4, which lets ONNX Runtime quantize the operator's float32 input to int8 in the
+same blocks to compute it; the graph's inputs, outputs and other operators stay float32. A folder
+where any such `MatMul` is not an 8-bit `MatMulNBits` at that level is not published, and an
 engine that runs the int8 graph needs that operator. The check counts the `MatMul`s of the main
 graph only, so int8 of a graph that holds subgraphs (an `If`, `Loop` or `Scan` body) or local
 functions ends `could_not_check` and is not published; SmolVLA's export holds none. The quantizer
@@ -1197,12 +1217,14 @@ float32, and the report names them by operator: on
 `lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
 a `Gather` reads, and the vision patch embedding's `Conv`.
 
-What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` its weights file is
-0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
-fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
-`MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
-One action chunk took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon. On an M5
-Pro Mac it took 2.29 s against 1.31 s.
+What int8 buys is size; on a CPU it is close to fp32's speed, not faster. On a LoRA tune of
+`lerobot/smolvla_libero` its weights file is 0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU
+it succeeded in 0.7825 of 400 episodes, with the float policy at 0.785, a cost that does not
+resolve. On ONNX Runtime's CPU provider with 4 threads one action chunk took 2.972 s against
+fp32's 2.563 s on an x86 CPU; for `lerobot/smolvla_libero` itself on an M5 Pro Mac, 1.005 s against
+0.803 s. The int8 of 0.12.3 had `accuracy_level` unset, which turns the weights back into float32
+inside every call: 4.009 s on the same x86 CPU, 1.142 s on the Mac. Converting such a file again
+makes it faster.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
 the same `interface` block, does what LeRobot's processors do around it, as `convert.json`'s

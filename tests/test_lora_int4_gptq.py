@@ -39,7 +39,7 @@ from test_lora_export_hf import (
 from test_lora_export_hf import MODEL as QWEN
 from test_lora_orchestration import MODEL, BaseEnv, tune_output
 
-from litetune import export, gptq_core, int4_gptq
+from litetune import export, gptq_core, int4_gptq, owned
 from litetune.checks import Outcome
 from litetune.lora_export import EXPORT_CHECK, LoraBaseRequest, export_lora_base
 from litetune.recipes import readback_recipe
@@ -502,7 +502,11 @@ class GptqBaseEnv(BaseEnv):
         self.gptq_spec: dict = {}
         self.checkpoint_seen_by_base: list[bool] = []
         self.gptq_raises: BaseException | None = None
-        self.readback_stderr = "Traceback\nValueError: readback refused a weight"
+        # The script names a refusal of the readback (`BASE_REFUSED_MARKER`).
+        self.readback_stderr = (
+            "litetune-base-refused: the readback rules refused the model: "
+            "ValueError: readback refused a weight"
+        )
         self.readback_returncode = 1
         # The time limit each GPTQ step and each comparison was given, in order.
         self.limits: dict[str, list] = {"litetune_gptq.py": [], "litetune_int4_compare.py": []}
@@ -1232,11 +1236,25 @@ def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):
         "generated": {"file": str(made / "generated.jsonl")},
         "method": "gptq",
     }
-    kept = tmp_path / "bases" / int4_gptq.WORK_DIR_NAME / "Qwen3-0.6B.lora4"
-    out = _keep_int4_reports(int4, made, kept)
+    root = tmp_path / "bases"
+    earlier = root / int4_gptq.WORK_DIR_NAME / "none" / "Qwen3-0.6B.lora4"
+    earlier.mkdir(parents=True)
+    (earlier / "gptq.json").write_text("an earlier run's", encoding="utf-8")
+    made_dirs: list[Path] = []
+
+    def keep_in() -> Path:
+        made_dirs.append(
+            owned.fresh_dir(root, f"{int4_gptq.WORK_DIR_NAME}/none", "Qwen3-0.6B.lora4.")
+        )
+        return made_dirs[-1]
+
+    out = _keep_int4_reports(int4, made, keep_in)
+    (kept,) = made_dirs
     assert out["report"] == str(kept / "gptq.json")
     assert out["generated"]["file"] == str(kept / "generated.jsonl")
     assert sorted(p.name for p in kept.iterdir()) == ["generated.jsonl", "gptq.json"]
+    # Audit 2: an earlier folder at the name was removed whole; now it is left.
+    assert (earlier / "gptq.json").read_text(encoding="utf-8") == "an earlier run's"
 
 
 def test_a_base_with_encoders_calibrates_on_the_rows_it_was_given(tmp_path, monkeypatch):
@@ -1490,9 +1508,9 @@ def test_two_int4_recipes_of_one_base_keep_reports_of_their_own(tmp_path, monkey
     monkeypatch.setattr(lora_export, "_keep_int4_reports", keep)
     for recipe in (I4, "dynamic_wi4b32_emb8_afp32"):
         hf_export(tmp_path / recipe, monkeypatch, recipe=recipe, int4={"method": "gptq"})
-    first, second = calls
+    first, second = (make() for make in calls)
     assert first.parent.name == I4 and second.parent.name == "dynamic_wi4b32_emb8_afp32"
-    assert first.name == second.name
+    assert first.name.split(".lora")[0] == second.name.split(".lora")[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1560,3 +1578,61 @@ def test_a_table_read_alike_by_both_but_laid_out_otherwise_fails(tmp_path, looku
     assert not int4_gptq.judge(report).passed
     (bad,) = report["not_int4_block32"]
     assert bad["tensor"] == "arith.constant27"
+
+
+@pytest.mark.parametrize(
+    "code, stderr, outcome",
+    [
+        # Killed: the out-of-memory killer says nothing at all.
+        (-9, "", Outcome.UNCHECKED),
+        # Out of memory, in the script's own words.
+        (
+            1,
+            "Traceback\nRuntimeError: DefaultCPUAllocator: can't allocate memory",
+            Outcome.UNCHECKED,
+        ),
+        # A crash the script did not name: not performed, rather than a verdict.
+        (1, "Traceback\nImportError: no module named litert_torch", Outcome.UNCHECKED),
+        # The script's own refusal of this checkpoint.
+        (1, "litetune-base-refused: Gemma 3 with 7 layers", Outcome.FAILED),
+        # Marked, but killed, or out of memory in its own words: the machine's still.
+        (-9, "litetune-base-refused: Gemma 3 with 7 layers", Outcome.UNCHECKED),
+        (
+            1,
+            "litetune-base-refused: the readback rules refused the model: RuntimeError: "
+            "DefaultCPUAllocator: can't allocate memory",
+            Outcome.UNCHECKED,
+        ),
+        # The same, with a shutdown warning printed after the marked line.
+        (
+            1,
+            "litetune-base-refused: the readback rules refused the model: RuntimeError: "
+            "DefaultCPUAllocator: can't allocate memory\n"
+            "resource_tracker: There appear to be 1 leaked semaphore objects\n"
+            "  warnings.warn('resource_tracker: ...')",
+            Outcome.UNCHECKED,
+        ),
+    ],
+)
+def test_a_base_export_that_ends_on_the_machine_is_unchecked_and_a_refusal_failed(
+    tmp_path, code, stderr, outcome
+):
+    env = GptqBaseEnv(tmp_path)
+    env.base_always_fails = True
+    env.readback_returncode, env.readback_stderr = code, stderr
+
+    result = gptq_export(tmp_path, env, recipe="dynamic_wi8_afp32")
+
+    assert result.checks.outcome is outcome, result.checks.as_dict()
+    assert result.artifact is None
+
+
+def test_a_base_never_written_is_not_said_to_be_rounded(tmp_path):
+    """The GPTQ attempt and the rounded one both refused: no base, so no rounded base."""
+    env = GptqBaseEnv(tmp_path)
+    env.base_always_fails = True
+
+    result = gptq_export(tmp_path, env)
+
+    assert result.artifact is None
+    assert not any("rounded to nearest, not computed" in t for t in result.limitations)

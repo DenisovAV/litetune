@@ -927,3 +927,61 @@ def test_the_summary_names_the_440m_file_and_the_vision_tokens(hub, grafter, spl
     lines = "\n".join(embedding_export.summarise(result))
     assert VISION_FILE in lines and "70 vision tokens per image" in lines
     assert str(tmp_path / "out" / "int8" / ARTIFACT_NAME) in lines
+
+
+def test_a_file_of_the_users_at_the_report_name_is_kept(hub, grafter, tmp_path):
+    """Audit 2: convert.json was written over whatever was at its name, and through a link.
+    Both are refused before anything is written."""
+    model = _checkpoint(tmp_path)
+    folder = tmp_path / "out" / DEFAULT_WEIGHTS
+    folder.mkdir(parents=True)
+    (folder / REPORT_NAME).write_text("my notes\n", encoding="utf-8")
+    with pytest.raises(EmbeddingExportError, match="not one litetune wrote"):
+        _run(tmp_path, model=model)
+    assert (folder / REPORT_NAME).read_text(encoding="utf-8") == "my notes\n"
+    (folder / REPORT_NAME).unlink()
+    elsewhere = tmp_path / "elsewhere.json"
+    (folder / REPORT_NAME).symlink_to(elsewhere)
+    with pytest.raises(EmbeddingExportError, match="is a link"):
+        _run(tmp_path, model=model)
+    assert (folder / REPORT_NAME).is_symlink() and not elsewhere.exists()
+    assert grafter.calls == []
+
+
+def test_a_linked_weights_folder_is_refused_before_anything_is_written(hub, grafter, tmp_path):
+    model = _checkpoint(tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "out" / DEFAULT_WEIGHTS).symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(EmbeddingExportError, match="is a link"):
+        _run(tmp_path, model=model)
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_a_report_that_cannot_be_written_is_not_a_pass(hub, grafter, tmp_path, monkeypatch):
+    def refused(*_args, **_kwargs):
+        raise embedding_export.owned.NotOurs("something appeared at convert.json")
+
+    monkeypatch.setattr(embedding_export.owned, "write_owned_file", refused)
+    result = _run(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    assert result.checks.checks[-1].name == embedding_export.REPORT_CHECK
+
+
+def test_its_own_earlier_report_is_replaced(hub, grafter, tmp_path):
+    model = _checkpoint(tmp_path)
+    hub.fail = True
+    _run(tmp_path, model=model)
+    first = (tmp_path / "out" / DEFAULT_WEIGHTS / REPORT_NAME).read_bytes()
+    hub.fail = False
+    result = _run(tmp_path, model=model)
+    assert result.request.report_path.read_bytes() != first
+
+
+def test_a_linked_output_root_is_written_under_the_folder_it_points_at(hub, grafter, tmp_path):
+    disk = tmp_path / "other-disk"
+    disk.mkdir()
+    (tmp_path / "out").symlink_to(disk, target_is_directory=True)
+    result = _run(tmp_path)
+    assert result.ok
+    assert (disk / DEFAULT_WEIGHTS / REPORT_NAME).is_file()

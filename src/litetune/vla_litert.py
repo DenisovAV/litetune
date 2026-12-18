@@ -103,11 +103,13 @@ from litetune.onnx_convert import (
     rename_no_replace,
     shareable_name,
 )
+from litetune.owned import output_root
 from litetune.vla_convert import (
     PARITY_INPUTS,
     PARITY_SEED,
     POLICY_SUBDIR,
     PolicySource,
+    _reason,
     copy_exclusive,
     interface_block,
     raw_interface_problem,
@@ -547,7 +549,7 @@ class VlaLitertExportRequest:
         if self.timeout_s <= 0:
             raise VlaLitertConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
         object.__setattr__(self, "recipes", tuple(cleaned))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.calibration_data is not None:
             object.__setattr__(self, "calibration_data", Path(self.calibration_data))
 
@@ -1149,16 +1151,6 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
         f"{n_quantized} quantized constant(s){in_blocks}; constants: {shown}; {float_share:.1%} of "
         "constant bytes still float32",
     )
-
-
-def _reason(text: Any, tail: int = 900) -> str:
-    """The script's reason, `<error>\\n<traceback>`, cut to its first line and the traceback's
-    end: the error itself leads, and the frame that raised it stays."""
-    text = str(text)
-    head, _, rest = text.partition("\n")
-    if len(text) <= len(head) + tail + 1:
-        return text
-    return f"{head[:600]}\n…{rest[-tail:]}"
 
 
 def _phase_check(name: str, answer: Mapping[str, Any], what: str) -> Check:
@@ -1800,7 +1792,7 @@ def _publish(
 def summarise(result: VlaLitertExportResult) -> list[str]:
     lines = [
         f"outcome: {result.outcome.value}",
-        f"  {result.request.model} ({result.policy or 'not a VLA policy'}): LiteRT of "
+        f"  {result.request.model} ({result.policy or 'policy not read'}): LiteRT of "
         f"sample_actions, {', '.join(result.request.recipes)}",
     ]
     if result.interface is not None:

@@ -2919,6 +2919,96 @@ def lora_audio_base_families() -> tuple[str, ...]:
     return tuple(r.family for r in RULES if r.lora_slots_exporter is not None and r.lora_base_audio)
 
 
+# The families a checkpoint whose config.json says `gemma3_text` can be, and the shape
+# (hidden_size, num_hidden_layers) of each size litetune names, from config.json of
+# google/gemma-3-270m-it and google/functiongemma-270m-it (both 640, 18, read from the Hub
+# cache 2026-12-17) and google/gemma-3-1b-it (1152, 26, `onnx_convert.SIZES`).
+GEMMA3_TEXT_FAMILIES = ("gemma-3-text", "functiongemma")
+GEMMA3_TEXT_SHAPES = (
+    (r"(?:functiongemma|gemma-?3)-270m", 640, 18),
+    (r"gemma-?3-1b", 1152, 26),
+)
+
+
+def _read_config(folder: Path) -> dict[str, Any] | None:
+    """A folder's config.json as an object, or None when there is none to read."""
+    try:
+        config = json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def _shape(config: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    return config.get("model_type"), config.get("hidden_size"), config.get("num_hidden_layers")
+
+
+def config_conflict(model: str, identity: str) -> str | None:
+    """Why the local checkpoint `model` cannot be `identity`, by what its config.json says, or
+    None. Only what can be settled is compared, and every fact about `identity` is taken from
+    one source:
+
+    - `identity` a local checkpoint with a config.json: the two configs, by model_type,
+      hidden_size and num_hidden_layers, where both give them. Its name, its folder's name,
+      and the family its record names settle nothing more than its own config.json does.
+    - `identity` a name (a Hub id, or a local folder with no config.json, by what its record
+      names): its family by the rules; a `gemma3_text` checkpoint is Gemma 3 or FunctionGemma
+      and a Gemma 3 or FunctionGemma identity needs `gemma3_text`, and the size is the one the
+      name carries (`GEMMA3_TEXT_SHAPES`). A name that is a local path is never read for a size.
+
+    An identity litetune has no rule for, or cannot tell apart (`gemma3-text-unidentified`),
+    is not compared by family; nor is a field config.json does not give."""
+    config = _read_config(Path(model))
+    if config is None or config.get("model_type") is None:
+        return None
+    mine = _shape(config)
+    if Path(identity).is_dir():
+        theirs_config = _read_config(Path(identity))
+        if theirs_config is not None:
+            theirs = _shape(theirs_config)
+            for field, left, right in zip(
+                ("model_type", "hidden_size", "num_hidden_layers"), mine, theirs, strict=True
+            ):
+                if left is not None and right is not None and left != right:
+                    return (
+                        f"{identity}'s config.json says {field} {right!r}, and the "
+                        f"checkpoint's says {left!r}: it is not that model"
+                    )
+            return None
+        name = recorded_identity(identity)
+        if not name:
+            return None  # a local path names nothing; its folder's name is no evidence
+    else:
+        name = identity
+    rules = identify(name)
+    family = rules.family if rules is not None and not rules.config_only else None
+    if family is None:
+        return None
+    model_type = mine[0]
+    if model_type != "gemma3_text":
+        if family in GEMMA3_TEXT_FAMILIES:
+            return (
+                f"{name!r} is {family}, whose config.json says model_type 'gemma3_text', "
+                f"and the checkpoint's says {model_type!r}: it is not that model"
+            )
+        return None
+    if family not in GEMMA3_TEXT_FAMILIES:
+        return (
+            f"the checkpoint's config.json says model_type 'gemma3_text', which only "
+            f"{' and '.join(GEMMA3_TEXT_FAMILIES)} declare, and {name!r} is {family}: it is "
+            "not that model"
+        )
+    shape = mine[1:]
+    for pattern, hidden, layers in GEMMA3_TEXT_SHAPES:
+        if re.search(pattern, _normalise(name)) and None not in shape and shape != (hidden, layers):
+            return (
+                f"{name!r} has hidden_size {hidden} and {layers} layers, and the "
+                f"checkpoint's config.json says {shape[0]!r} and {shape[1]!r}: it is not that "
+                "model"
+            )
+    return None
+
+
 def same_family(a: str | None, b: str | None) -> bool:
     """Whether two identities resolve to the same rules. Unknown counts as same.
 
@@ -3054,6 +3144,63 @@ def hint_for(model: str) -> ModelHint:
         provenance_error=provenance_error,
         local=True,
         quantized=quantized,
+    )
+
+
+# A Hugging Face cache snapshot directory: `<cache>/models--<org>--<name>/snapshots/<commit>`,
+# the layout `huggingface_hub` writes, the folder named after the repository with `/` spelled
+# `--` and the snapshot after the full commit it holds.
+_HUB_CACHE_REPO = re.compile(r"models--(?P<repo>.+)")
+_HUB_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def hub_snapshot(model: str | os.PathLike[str]) -> tuple[str, str] | None:
+    """The Hub id and commit a Hugging Face cache snapshot directory holds, or `None`.
+
+    Read from the path alone, as `huggingface_hub` names it: a directory named by a full
+    commit, under `snapshots`, under `models--<org>--<name>`. Any other path -- a directory
+    of one's own, a Hub id -- is `None`: it names no commit.
+    """
+    path = Path(os.path.abspath(os.fspath(model)))
+    if not _HUB_COMMIT.fullmatch(path.name) or path.parent.name != "snapshots":
+        return None
+    repo = _HUB_CACHE_REPO.fullmatch(path.parent.parent.name)
+    if repo is None:
+        return None
+    parts = repo.group("repo").split("--")
+    if not 1 <= len(parts) <= 2 or not all(parts):
+        return None
+    return "/".join(parts), path.name
+
+
+def canonical_model_id(model: str) -> str:
+    """`model`, or the Hub id a cache snapshot directory holds (`hub_snapshot`).
+
+    So that a model trained from `.../models--google--gemma-3-270m/snapshots/<commit>` and one
+    exported from `google/gemma-3-270m` are recognised as the same model.
+    """
+    found = hub_snapshot(model) if model else None
+    return found[0] if found is not None else model
+
+
+def hub_snapshot_path(repo: str, commit: str) -> str:
+    """Where `huggingface_hub` keeps `repo` at `commit` on this machine, as its cache names it.
+
+    `HF_HUB_CACHE` (or its older name `HUGGINGFACE_HUB_CACHE`), else `HF_HOME/hub`, else
+    `huggingface/hub` under `XDG_CACHE_HOME` or `~/.cache` (the variables
+    `huggingface_hub.constants` reads). The path need not exist.
+    """
+    home = os.environ.get("HF_HOME") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "huggingface",
+    )
+    cache = (
+        os.environ.get("HF_HUB_CACHE")
+        or os.environ.get("HUGGINGFACE_HUB_CACHE")
+        or os.path.join(home, "hub")
+    )
+    return os.path.join(
+        os.path.expanduser(cache), "models--" + repo.replace("/", "--"), "snapshots", commit
     )
 
 

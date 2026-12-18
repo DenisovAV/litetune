@@ -546,6 +546,11 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
             "exact_match": (candidate.get("exact_match") or {}).get("value"),
             "schema_valid": (candidate.get("schema_valid") or {}).get("value"),
             "conversion_cost": constrained.get("conversion_cost"),
+            # Whether the constraint held on every reply, and what was observed: a
+            # measured run whose replies the schema rejected or that failed liveness
+            # says so here, not only in the verify manifest.
+            "held": constrained.get("held_all"),
+            "observed": constrained.get("held"),
         }
     else:
         measured = {

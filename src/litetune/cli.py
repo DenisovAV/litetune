@@ -393,8 +393,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
             "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
-            "policy goes the same way, to LiteRT (SmolVLA also to ONNX), compared on its actions "
-            "and in a simulator."
+            "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
+            "simulator."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -462,8 +462,8 @@ def _add_verify(sub) -> None:
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
-            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, or GR00T N1.7's "
-            "LiteRT graphs), scored by action"
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA or GR00T N1.7), "
+            "scored by action"
         ),
     )
     verify.add_argument(
@@ -559,11 +559,13 @@ def _add_verify(sub) -> None:
         "--max-tokens",
         type=_positive,
         help=(
-            "generation limit for the reference side (default 256). litetune passes no "
-            "decoding flags to the device side, so this bounds the reference only; the "
-            "manifest names that asymmetry and counts how many runtime generations end "
-            "without a terminator. The pinned litert-lm does accept --top-k, --top-p, "
-            "--temperature and --seed; wiring them through would close the gap"
+            "generation limit for the reference side (default 256). On the text path "
+            "litetune passes no decoding flags to the device side, so there this bounds the "
+            "reference only (the tool path and the constrained run of rows that give a schema "
+            "do pass the device side an output-token limit); the manifest names that asymmetry "
+            "and counts how many runtime generations end without a terminator. The pinned "
+            "litert-lm does accept --top-k, --top-p, --temperature and --seed; wiring them "
+            "through would close the gap"
         ),
     )
     verify.add_argument(
@@ -744,9 +746,9 @@ def _add_prepare(sub) -> None:
         required=True,
         type=Path,
         help=(
-            "where the splits are written. For JSONL rows: a new or empty folder, or one an "
-            "earlier prepare wrote, whose files it replaces only while they are the ones it "
-            "recorded; any other is refused"
+            "where the splits are written: a new or empty folder, or one an earlier prepare "
+            "wrote, whose files it replaces only while they are the ones it recorded; any other "
+            "is refused. A link given here is followed once; a link below it is refused"
         ),
     )
     prep.add_argument(
@@ -958,7 +960,8 @@ def _add_tune(sub) -> None:
     tune.add_argument(
         "--learning-rate",
         type=float,
-        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
+        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7)",
     )
     tune.add_argument(
         "--epochs",
@@ -1000,8 +1003,10 @@ def _add_tune(sub) -> None:
             "--adapter-targets attention, and on Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and "
             "LFM2.5) and keep the "
             "adapter for LiteRT-LM's session-level "
-            "LoRA (convert litertlm --lora-slots builds the base). Pass --revision: "
-            "convert litertlm --for-base requires the revision the base was exported from"
+            "LoRA (convert litertlm --lora-slots builds the base). The run records the revision "
+            "it loaded, which convert litertlm --for-base matches to the base's: pass --revision "
+            "to pin one, or train from a Hugging Face cache snapshot directory; a directory of "
+            "your own names none and is refused"
         ),
     )
     # `choices`, not just a default: spec.py's `DTYPES` excludes float16
@@ -1127,9 +1132,10 @@ def _add_convert_onnx(formats) -> None:
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
-            "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (ONNX Runtime's "
-            "dynamic quantization) or int4 (MatMulNBits, by GPTQ on the split a tune output "
-            "records) -- into <output-dir>/<recipe>/. "
+            "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (8-bit MatMulNBits "
+            "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
+            "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
+            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1154,9 +1160,9 @@ def _add_convert(sub) -> None:
         "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
-            f"{CONVERT_FORMATS}. A SmolVLA robot policy takes both: a LiteRT file for "
-            "LiteRT's CompiledModel, or an ONNX graph; a GR00T N1.7 policy takes litertlm, four "
-            "LiteRT graphs."
+            f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
+            "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
+            "graphs or five ONNX graphs per recipe."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1364,7 +1370,9 @@ def _add_convert(sub) -> None:
             "export a base for LiteRT-LM's session-level LoRA: --model's weights, with LoRA inputs "
             "of this rank on prefill and decode (one of "
             f"{list(SLOT_RANKS)}; {DEFAULT_SLOT_RANK} matches tune's --lora-rank). --model is "
-            "the Hub id the adapters are trained on; a tuned checkpoint is refused. FunctionGemma "
+            "the Hub id the adapters are trained on, or its Hugging Face cache snapshot directory "
+            "(.../models--<org>--<name>/snapshots/<revision>) to export at that revision; a tuned "
+            "checkpoint is refused. FunctionGemma "
             "and Gemma 3 270M/1B export through litert-torch's Gemma 3 builder; Qwen 3, Qwen 2.5, "
             "MiniCPM5, Qwen 3.5, LFM2, LFM2.5, Gemma 4 E2B and Nemotron 3.5 Bolt E2B through "
             "export_hf, as convert litertlm does, with "
@@ -1394,8 +1402,9 @@ def _add_convert(sub) -> None:
         help=(
             "write the adapter in --model (a tune --delivery adapter run's adapter/ directory) as "
             "the <task>.<8hex>.lora.tflite this base's slots take, checked against its "
-            "litetune.lora_base section: the base model the adapter names, and with the tune "
-            "run's model/litetune.json beside it, its revision, delivery and adapter digest"
+            "litetune.lora_base section: the base model the adapter names, and from the record "
+            "it carries (litetune-adapter.json, or the run's model/litetune.json beside it) its "
+            "revision, delivery and adapter digest; an adapter with neither is refused"
         ),
     )
     convert.add_argument(
@@ -1772,8 +1781,12 @@ def summarise_decision(manifest: dict) -> list[str]:
     line = f"  decision: {asked.get('type', '?')}, {count} options"
     if fit:
         line += f", temperature {_num(fit.get('temperature'))}"
-        if fit.get("abstain_below") is not None:
-            line += f", abstain below {_num(fit.get('abstain_below'))} ({fit.get('rule')})"
+        below = fit.get("abstain_below")
+        if isinstance(below, int | float) and not isinstance(below, bool):
+            # Not `_num`: four decimals printed 0.99995 as 1.0000.
+            line += f", abstain below {calibration.threshold_text(below)} ({fit.get('rule')})"
+        elif below is not None:
+            line += f", abstain below ? ({fit.get('rule')})"
     lines.append(line)
     measurements = _mapping(manifest.get("measurements"))
     for side, label in (("reference", "reference"), ("candidate", "runtime")):
@@ -1909,11 +1922,13 @@ def summarise(manifest: dict) -> list[str]:
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
             f"±{_num(cost.get('ci95'))}"
         )
+        if constrained.get("held_all") is False:
+            lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
     elif constrained.get("applicable") is False:
         reason = str(constrained.get("reason")).removeprefix("not applicable: ")
         lines.append(f"  constrained to the schema: not applicable — {reason}")
     elif constrained.get("applicable") is True:
-        lines.append(f"  constrained to the schema: failed — {constrained.get('reason')}")
+        lines.append(f"  constrained to the schema: could not check — {constrained.get('reason')}")
     elif constrained:
         # A manifest from before the run said whether it applied.
         lines.append(f"  constrained to the schema: not measured — {constrained.get('reason')}")
@@ -2132,6 +2147,11 @@ def summarise_prepare(result: PrepareResult) -> list[str]:
         lines.append(f"  {result.heldout.path}")
     else:
         lines.append(f"  {result.n_rows} rows read; no split was written")
+    if result.duplicates.contradicting:
+        lines.append(
+            f"  prompts given different answers: {len(result.duplicates.contradicting)} "
+            "(kept; listed in the report under duplicates.conflicts)"
+        )
     if result.decision is not None:
         asked = result.decision.decision
         lines.append(
@@ -3365,8 +3385,18 @@ def _bundle_lora(args: argparse.Namespace) -> int:
             "--lora-file needs --verify-manifest: the copy carries what verify measured through "
             "the file"
         )
-    manifest = json.loads(Path(args.verify_manifest).read_text("utf-8"))
-    measured_base = (manifest.get("lora") or {}).get("base") or {}
+    manifest = _load_json(Path(args.verify_manifest), BundleInputError)
+    if not isinstance(manifest, dict):
+        raise BundleInputError(
+            f"{args.verify_manifest} holds {type(manifest).__name__}, not a manifest object"
+        )
+    measured = manifest.get("lora")
+    measured_base = (measured.get("base") if isinstance(measured, dict) else None) or {}
+    if not isinstance(measured_base, dict):
+        raise BundleInputError(
+            f"{args.verify_manifest}: lora.base holds {type(measured_base).__name__}, not the "
+            "record of the base verify measured"
+        )
     named = (args.base_model, args.base_model_revision)
     recorded = (measured_base.get("base_model"), measured_base.get("base_model_revision"))
     if measured_base and named != recorded:
@@ -3384,8 +3414,11 @@ def _bundle_lora(args: argparse.Namespace) -> int:
     )
     lines = [f"  {c.outcome.value}: {c.name} — {c.detail}" for c in result.checks.checks]
     _report({"checks": result.checks.as_dict(), "adapter": result.record}, lambda: lines, args.json)
-    if result.checks.outcome is not Outcome.PASSED:
+    if result.artifact is None:
+        # Nothing was bundled: the exit code is the check's.
         return OUTCOME_EXIT_CODES[result.checks.outcome]
+    # The copy is written and carries verify's status, which the check follows
+    # (`lora_export.bundle_adapter`); the exit code is that status's.
     return EXIT_CODES.get(Status(status), EXIT_CODES[Status.FAILED_HARNESS])
 
 

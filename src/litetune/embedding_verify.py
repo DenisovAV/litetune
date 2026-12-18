@@ -160,6 +160,7 @@ from litetune.metrics import (
     cost_warnings,
     paired_difference,
     resolved_cost_limitation,
+    rows_to_resolve,
     warning_lines,
 )
 from litetune.prepare import (
@@ -1663,10 +1664,19 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
             f"{threshold:.4f} in every draw ({shown})",
             observed=observed,
         )
+    rows = min(d.n_a for d in costs)
+    need = rows_to_resolve(threshold)
+    short = (
+        f": with no row on which the two sides disagree the interval is still 3/n wide (the "
+        f"rule of three), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
+        f"pass a file that costs nothing, and this split has {rows}"
+        if need is not None and rows < need
+        else ""
+    )
     return "inconclusive", Check.unchecked(
         GATE_CHECK,
         f"at least one draw's interval straddles the threshold {threshold:.4f} ({shown}); these "
-        "rows cannot resolve the gate",
+        f"rows cannot resolve the gate{short}",
         observed=observed,
     )
 

@@ -27,6 +27,10 @@ Every write goes into a new file beside its destination, created with
 `os.replace`, never by opening what is there (`OWNED_PATHS_SOURCE`, which the
 training scripts carry too, and `write_owned_file`, `rename_owned`).
 
+The output folder itself may be a link (an output folder kept on another disk): every
+stage resolves it once, when its request is made (`output_root`), and works under the folder
+it points at. Below it, nothing is followed.
+
 What this guards against: a user's mistake -- the wrong `--output-dir`, a
 folder reused for something else, a file or a link put beside a run's outputs
 -- and files no run wrote. It does not guard against a process that writes into
@@ -212,6 +216,26 @@ def remove_own_checkpoints(root, run_id, keep=None):
             left.append(entry)
     return left
 '''
+
+
+def fresh_dir(root: Path, parent: str, prefix: str) -> Path:
+    """A new folder of this run's own in `root / parent`, which is made if absent and never
+    through a link (`make_owned_dir`): created by `tempfile.mkdtemp`, so nothing an earlier
+    run or anyone else left there is reused, replaced or removed. What a run writes and
+    removes inside it is its own by construction, with no record to keep."""
+    where = Path(root) / parent
+    make_owned_dir(Path(root), where)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=where))
+
+
+def output_root(path: Path | str) -> Path:
+    """The folder a stage works under for an `--output-dir` of `path`, decided once, when the
+    request is made: `path` itself, or, when `path` is a link -- an output folder kept on
+    another disk, say -- the folder it points at, resolved. Every write and removal is then
+    checked by `lstat` below that folder (`link_below`, `check_owned`), so a link anywhere
+    under the output folder is refused, never followed; only the root itself may be one."""
+    path = Path(path)
+    return Path(os.path.realpath(path)) if path.is_symlink() else path
 
 
 OWNED: dict[str, Any] = {
@@ -478,6 +502,20 @@ def check_destination(path: Path, owned: Callable[[Path], bool]) -> None:
         raise NotOurs(f"{path} is already there and is not one litetune wrote")
 
 
+def has_schema(schema: object) -> Callable[[Path], bool]:
+    """The `owned` rule of a stage whose file there is a JSON object naming `schema`: a file
+    of that schema is the stage's own to replace, and anything else is not."""
+
+    def ours(path: Path) -> bool:
+        try:
+            found = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return isinstance(found, dict) and found.get("schema") == schema
+
+    return ours
+
+
 def write_owned_file(path: Path, text: str, owned: Callable[[Path], bool]) -> None:
     """Write `text`, as UTF-8 bytes, to `path` through `write_owned`, after
     `check_destination`. Raises `OSError` for a write that fails, which leaves no
@@ -547,6 +585,7 @@ class OwnedFolder:
                 return parts[0] in files
             return len(parts) == 2 and parts[0] in folders
 
+        root = output_root(root)
         if root.is_symlink() or (os.path.lexists(root) and not real_folder(root)):
             raise RecordRefused(f"{root} exists and is not a folder; name a new or empty folder")
         empty = cls(record=OwnedRecord(root, marker, accepts), files=files, folders=folders)

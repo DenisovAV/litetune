@@ -62,7 +62,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, get_args
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.embedding_convert import (
     BASE_MODEL,
@@ -110,6 +110,7 @@ from litetune.npu_intel import DEVICE_RUNS as INTEL_DEVICE_RUNS
 from litetune.npu_intel import IMAGE_DEVICE_RUNS as INTEL_IMAGE_DEVICE_RUNS
 from litetune.npu_intel import INTEL_SOCS, compile_for_intel
 from litetune.npu_intel import host_problem as intel_host_problem
+from litetune.owned import output_root
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,7 @@ ENV_CHECK = "export environment"
 BASE_FILE_CHECK = "Google's file"
 BASE_CHECKPOINT_CHECK = "base checkpoint"
 GRAFT_CHECK = "graft"
+REPORT_CHECK = "convert.json"
 VISION_FILE_CHECK = "Google's text-vision file"
 FROZEN_CHECK = "frozen tensors are the base's"
 SPLICE_CHECK = "splice"
@@ -417,7 +419,7 @@ class EmbeddingExportRequest:
         if problem is not None:
             raise EmbeddingExportError(problem)
         object.__setattr__(self, "model", Path(self.model))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "output_dir", output_root(self.output_dir))
         if self.base_litertlm is not None:
             object.__setattr__(self, "base_litertlm", Path(self.base_litertlm))
         if self.base_litertlm_440m is not None:
@@ -584,6 +586,18 @@ class EmbeddingExportResult:
 
 
 def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) -> None:
+    # Before any write: the weights folder is written through, and its report replaced, only
+    # where no link is on the way and the report there is an earlier one of this stage's.
+    below = owned.link_below(request.output_dir, request.report_path)
+    if below is not None:
+        raise EmbeddingExportError(
+            f"{below} is a link, or a file where a folder goes, and convert writes nothing "
+            "through one; move it away or pass another --output-dir"
+        )
+    try:
+        owned.check_destination(request.report_path, owned.has_schema(EMBEDDING_CONVERT_SCHEMA))
+    except owned.NotOurs as exc:
+        raise EmbeddingExportError(f"{exc}; move it away or pass another --output-dir") from exc
     # An Intel LNL image file compiles both encoders (Google publishes no LNL text-vision
     # file); every other SoC splices into Google's file for it.
     unpinned = [soc for soc in request.npu if soc not in VISION_NPU_FILES and soc not in INTEL_SOCS]
@@ -673,10 +687,20 @@ def run_embedding_export(
         if request.npu:
             _npus_on_disk(request, result, events)
         request.report_path.parent.mkdir(parents=True, exist_ok=True)
-        request.report_path.write_text(
-            json.dumps(result.as_dict(), indent=2, default=str) + "\n", encoding="utf-8"
-        )
-        events.artifact(str(request.report_path), name=REPORT_NAME)
+        try:
+            # Never through a link below the output folder, and over an earlier report of
+            # this stage only.
+            owned.check_owned(request.output_dir, request.report_path)
+            owned.write_owned_file(
+                request.report_path,
+                json.dumps(result.as_dict(), indent=2, default=str) + "\n",
+                owned.has_schema(EMBEDDING_CONVERT_SCHEMA),
+            )
+            events.artifact(str(request.report_path), name=REPORT_NAME)
+        except (owned.NotOurs, owned.OwnedPathError) as exc:
+            # Checked before the run (`_refuse_request`); something put there since. The
+            # run is not passed without the report `verify` reads.
+            _add(result, events, Check.unchecked(REPORT_CHECK, f"not written: {exc}"))
         events.stage_finished(result.outcome.value, direction="embedding")
     return result
 

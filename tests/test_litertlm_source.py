@@ -442,3 +442,120 @@ def test_a_file_naming_this_artifact_without_our_schema_is_kept(tmp_path):
     with pytest.raises(litertlm_source.NotOurs):
         litertlm_source.write(model, sha, litertlm_source.describe("org/base"))
     assert json.loads(existing.read_text(encoding="utf-8")) == theirs
+
+
+def _gemma3_text_checkpoint(path: Path) -> Path:
+    """A local checkpoint with no litetune.json, whose config.json says only `gemma3_text`."""
+    path.mkdir(parents=True)
+    (path / "config.json").write_text('{"model_type": "gemma3_text"}', encoding="utf-8")
+    (path / "model.safetensors").write_bytes(b"gemma weights")
+    return path
+
+
+def _rules_for(model: Path, reference: Path) -> str | None:
+    from litetune.verify import _model_rules
+
+    request = VerifyRequest(model=model, reference=str(reference), data=Path("held.jsonl"))
+    _, rules = _model_rules(request)
+    return rules.family if rules is not None else None
+
+
+@pytest.mark.parametrize(
+    "base_model, family",
+    [
+        ("google/gemma-3-270m-it", "gemma-3-text"),
+        ("google/functiongemma-270m-it", "functiongemma"),
+        (None, "gemma3-text-unidentified"),
+    ],
+)
+def test_a_gemma3_text_reference_is_identified_by_the_base_model_convert_recorded(
+    tmp_path, base_model, family
+):
+    """Audit 2: a local checkpoint convert --base-model accepted is not taken for an
+    unknown family by verify on the .litertlm route."""
+    reference = _gemma3_text_checkpoint(tmp_path / "ref")
+    model, sha = _candidate(tmp_path, str(reference), record=False)
+    litertlm_source.write(
+        model, sha, litertlm_source.describe(str(reference)) | {"base_model": base_model}
+    )
+
+    assert _rules_for(model, reference) == family
+
+
+def test_a_base_model_recorded_for_another_checkpoint_identifies_nothing(tmp_path):
+    reference = _gemma3_text_checkpoint(tmp_path / "ref")
+    other = _checkpoint(tmp_path / "other", b"other weights")
+    model, sha = _candidate(tmp_path, str(other), record=False)
+    litertlm_source.write(
+        model,
+        sha,
+        litertlm_source.describe(str(other)) | {"base_model": "google/gemma-3-270m-it"},
+    )
+
+    found, why = litertlm_source.recorded_base_model(model, str(reference))
+    assert found is None and why
+    assert _rules_for(model, reference) == "gemma3-text-unidentified"
+
+
+def test_why_a_recorded_identity_cannot_be_used_is_said(tmp_path):
+    from litetune.verify import _unidentified_reference
+
+    reference = _gemma3_text_checkpoint(tmp_path / "ref")
+    model, sha = _candidate(tmp_path, str(reference), record=False)
+    litertlm_source.write(model, sha, litertlm_source.describe(str(reference)))
+    request = VerifyRequest(model=model, reference=str(reference), data=Path("held.jsonl"))
+    note = _unidentified_reference(request)
+    assert note is not None and "records no --base-model" in note
+    litertlm_source.write(
+        model,
+        sha,
+        litertlm_source.describe(str(reference)) | {"base_model": "google/gemma-3-270m-it"},
+    )
+    assert _unidentified_reference(request) is None
+
+
+def _bare_gemma(path: Path) -> Path:
+    path.mkdir(parents=True)
+    config = {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18}
+    (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (path / "model.safetensors").write_bytes(b"weights")
+    return path
+
+
+def test_a_recorded_base_model_of_a_family_the_config_cannot_be_identifies_nothing(tmp_path):
+    """Codex on 40871bc: a gemma3_text checkpoint recorded with --base-model Qwen/Qwen3.5-0.8B
+    took Qwen 3.5's rules and its 0.05 float-twin tolerance."""
+    from litetune.verify import _unidentified_reference
+
+    reference = _bare_gemma(tmp_path / "ref")
+    model, sha = _candidate(tmp_path, str(reference), record=False)
+    litertlm_source.write(
+        model, sha, litertlm_source.describe(str(reference)) | {"base_model": "Qwen/Qwen3.5-0.8B"}
+    )
+    assert _rules_for(model, reference) == "gemma3-text-unidentified"
+    request = VerifyRequest(model=model, reference=str(reference), data=Path("held.jsonl"))
+    note = _unidentified_reference(request)
+    assert note is not None and "cannot be this checkpoint" in note
+
+
+def test_convert_refuses_a_base_model_the_checkpoint_config_cannot_be(tmp_path):
+    """Audit 1 #8, open for convert litertlm until now: a bring-your-own checkpoint given
+    another family's --base-model exported with that family's flags."""
+    from litetune.export import ExportRequest
+
+    reference = _bare_gemma(tmp_path / "ref")
+    request = ExportRequest(
+        model=str(reference),
+        output_dir=tmp_path / "out",
+        recipes=("none",),
+        base_model="Qwen/Qwen3.5-0.8B",
+    )
+    assert request.identity_conflict is not None
+    assert "not that model" in request.identity_conflict
+    fine = ExportRequest(
+        model=str(reference),
+        output_dir=tmp_path / "out",
+        recipes=("none",),
+        base_model="google/gemma-3-270m-it",
+    )
+    assert fine.identity_conflict is None
