@@ -168,8 +168,9 @@ share one.
   noise is drawn by, the simulation environment's pins, a digest of LIBERO's asset files, the
   rendering backend and the GL renderer this host reports, the reference's device and, on a CPU,
   the threads each of its processes gets, the closed-loop code) runs the candidate side only. The manifest's `closed_loop.reference_run` says whether the reference
-  ran or was reused, from which file, made when and where. litetune never deletes an entry;
-  remove the folder to measure the reference again.
+  ran or was reused, from which file, made when and where. litetune never deletes an entry,
+  and a link or any other file at an entry's name is left as it is, that run not cached and
+  saying so; remove the folder to measure the reference again.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the

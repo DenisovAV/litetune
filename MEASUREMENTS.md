@@ -3587,7 +3587,9 @@ probabilities, chosen without reading their labels, and the rate the table
 gives under "above budget" is measured, not derived. A share with no row whose target loses or wins
 narrowly gives no temperature (its NLL is lowest at the bottom of the grid)
 and takes temperature 1, the scores' own scale. With nothing certified, verify
-fails with "no certifiable threshold".
+fails with "no certifiable threshold". Since 0.12.4, when the least confident
+row that can answer is certified too, the threshold is 0 and no in-scope answer
+abstains on its probability; the table below was simulated before that change.
 
 Both rules, measured by resampling the reference option scores of the
 2026-10-15 option-scoring run (emotion 4,000 rows, ABCD 2,007, CLINC150 7,500,
@@ -6079,7 +6081,8 @@ litetune now writes `int8` at `accuracy_level` 4, which lets ONNX Runtime quanti
 the level changed, and timed graph by graph on an x86 CPU at 4 threads, one observation (vision,
 llm, head_prefix, four head_step calls) took 3.10 s against fp32's 2.95 s and the unset level's
 10.17 s. In LIBERO, as below, it succeeded in 0.94, as the unset level did; neither cost
-resolves. `int4` at level 4 was neither faster nor closer, so it stays unset.
+resolves. `int4` at level 4 was neither faster nor closer, so it stays unset. The `int8`
+rows of the tables in this section are the unset level's file, 0.12.3's.
 
 The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
 same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a
