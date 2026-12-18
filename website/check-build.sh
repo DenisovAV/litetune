@@ -88,13 +88,21 @@ for md in "$DOCS_DIR"/*.md; do
     fail "$page/index.html links a .md file by a relative path"
   fi
 done
+# The quickstart, README.md's section rendered as the first docs page
+# (lib/docs/docs_index.dart, Quickstart): no file in docs/ names it, so the
+# loop above does not.
+sed -n '/class="docs-body"/,/class="docs-pager"/p' "$BUILD_DIR/docs/quickstart/index.html" 2>/dev/null \
+  | grep -c 'litetune prepare' >/dev/null \
+  || fail "docs/quickstart/index.html is missing or rendered no README section"
 # The overview at /docs (lib/docs/docs_overview.dart): it must list every
 # docs page, since a file in docs/ is a page and the overview is where the
-# nav's "Docs" goes.
+# nav's "Docs" goes, and send a reader to the quickstart first.
 OVERVIEW="$BUILD_DIR/docs/index.html"
 sed -n '/<[Bb][Oo][Dd][Yy]/,$p' "$OVERVIEW" 2>/dev/null \
   | grep -c 'class="docs-overview-list"' >/dev/null \
   || fail "docs/index.html is missing or rendered no overview"
+grep -q 'href="/docs/quickstart"' "$OVERVIEW" \
+  || fail "docs/index.html does not link the quickstart"
 for md in "$DOCS_DIR"/*.md; do
   grep -q "href=\"/docs/$(basename "$md" .md)\"" "$OVERVIEW" \
     || fail "docs/index.html does not list docs/$(basename "$md")"

@@ -118,16 +118,18 @@ class DocsOverview extends StatelessComponent {
       main_(classes: 'content', [
         section(classes: 'docs-overview', [
           h1(classes: 'docs-title', [Component.text(heading)]),
-          // Pointers only: the README's quickstart, then the first page and
-          // on down the list.
+          // Pointers only: the quickstart, here and then in the README, then
+          // the first page and on down the list.
           p(classes: 'docs-start', [
             Component.text('Where to start: '),
+            a(href: Quickstart.path, [Component.text('the quickstart')]),
+            Component.text(' (the same section '),
             a(
               href: QuickStart.readmeUrl,
               attributes: const {'target': '_blank', 'rel': 'noopener'},
-              [Component.text("the README's quickstart")],
+              [Component.text('in the README')],
             ),
-            Component.text(', then '),
+            Component.text('), then '),
             a(href: first.path, [Component.text(titles[first.name]!)]),
             Component.text(' and on down this list.'),
           ]),

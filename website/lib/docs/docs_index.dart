@@ -41,3 +41,24 @@ DocsEntry? docsEntryNamed(String name) {
   }
   return null;
 }
+
+/// `/docs/quickstart`: README.md's section *From your data to a shippable
+/// bundle*, rendered as the first page of the docs.
+///
+/// Not a file in `docs/`: the README is where GitHub and PyPI readers meet
+/// the example, and a second copy is the one that drifts. The page renders
+/// that one section of the README (`RepoMarkdown.section`), its heading as
+/// the page's `<h1>` with the id GitHub gives it.
+abstract final class Quickstart {
+  /// Where the page is.
+  static const path = '/docs/quickstart';
+
+  /// Where the text is, relative to the repository root.
+  static const source = 'README.md';
+
+  /// The README heading's GitHub id: the section the page renders.
+  static const anchor = 'from-your-data-to-a-shippable-bundle';
+
+  /// Its name in the docs nav, the pager, `/docs` and `/llms.txt`.
+  static const label = 'Quickstart';
+}

@@ -105,6 +105,8 @@ String llmsTxt({
     '- [README]($kReadmeUrl): what litetune is, install, a four-command '
         'classifier example, the language-model matrix and the list of docs',
     '- [Docs]($kSiteOrigin/docs): $kDocsOverviewDescription',
+    '- [${Quickstart.label}]($kSiteOrigin${Quickstart.path}): '
+        '$kQuickstartDescription',
     for (final entry in kDocs)
       '- [${docsTitles[entry.name] ?? entry.name}]'
           '($kSiteOrigin${entry.path}): ${kDocsDescriptions[entry.name]}',

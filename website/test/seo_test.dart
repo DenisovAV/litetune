@@ -49,6 +49,7 @@ final _routes = {
   '/changelog',
   '/measurements',
   '/docs',
+  Quickstart.path,
   for (final entry in kDocs) entry.path,
   kLlmsTxtPath,
   kLlmsFullTxtPath,
@@ -72,6 +73,7 @@ final _pages = {
   '/changelog': (kChangelogTitle, kChangelogDescription),
   '/measurements': (kMeasurementsTitle, kMeasurementsDescription),
   '/docs': (kDocsOverviewTitle, kDocsOverviewDescription),
+  Quickstart.path: (kQuickstartTitle, kQuickstartDescription),
   for (final entry in kDocs)
     entry.path: (kDocsTitles[entry.name]!, kDocsDescriptions[entry.name]!),
 };
@@ -243,6 +245,11 @@ void main() {
             markdown: docsMarkdown[entry.name]!,
             titles: docsTitles,
           ),
+        DocsPage.quickstart(
+          version: '0.0.0',
+          readme: readme,
+          titles: docsTitles,
+        ),
         const NotFoundPage(version: '0.0.0'),
       ];
       final h1s = [
@@ -528,6 +535,7 @@ void main() {
         expect(pageSources[entry.path], contains(entry.source));
         expect(pageSources[entry.path], contains('website/lib/docs'));
       }
+      expect(pageSources[Quickstart.path], contains('README.md'));
       // The landing teaser counts the cards.
       expect(pageSources['/'], contains('website/lib/models'));
     });

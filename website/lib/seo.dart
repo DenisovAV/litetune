@@ -171,6 +171,17 @@ const String kDocsOverviewDescription =
     'The litetune docs in reading order: your data, models and inputs, tasks, '
     'what you ship, loading it in an app, verify, limitations and reference.';
 
+/// `/docs/quickstart`, README.md's *From your data to a shippable bundle*:
+/// the five commands it names, the classifier it walks through and the ONNX
+/// path beside it.
+const String kQuickstartTitle =
+    'litetune quickstart: from your data to a shippable model';
+
+const String kQuickstartDescription =
+    'The five commands from JSONL rows to a model you ship: prepare, tune, '
+    'convert, verify and bundle; a classifier walked through, and the ONNX '
+    'path.';
+
 /// Each docs page's `<title>` and description, by the file's name in
 /// `docs/` (`lib/docs/docs_index.dart`). Each says what question its page
 /// answers, in the words of README.md's *Docs* list and the file's own

@@ -4,6 +4,7 @@
 /// `build/jaspr/models/index.html`, `build/jaspr/models/embeddings/index.html`,
 /// `build/jaspr/changelog/index.html` and
 /// `build/jaspr/measurements/index.html`, `build/jaspr/docs/index.html`,
+/// `build/jaspr/docs/quickstart/index.html` (README.md's quickstart),
 /// one `build/jaspr/docs/<name>/index.html` per file in `docs/` -- two text files,
 /// `build/jaspr/llms.txt` and `build/jaspr/llms-full.txt` (`lib/llms_txt.dart`),
 /// and `build/jaspr/404.html`, which Firebase Hosting serves for an address
@@ -225,6 +226,31 @@ void main() {
                 version: packageVersion,
                 titles: docsTitles,
                 summaries: docsSummaries,
+              ),
+            ),
+          ),
+        ),
+        Route(
+          path: Quickstart.path,
+          builder: (context, state) => _Dated(
+            Quickstart.path,
+            Document(
+              title: kQuickstartTitle,
+              lang: 'en',
+              meta: const {'description': kQuickstartDescription},
+              head: [
+                ...fontLinks(),
+                ...seoHead(
+                  title: kQuickstartTitle,
+                  description: kQuickstartDescription,
+                  version: packageVersion,
+                  path: Quickstart.path,
+                ),
+              ],
+              body: DocsPage.quickstart(
+                version: packageVersion,
+                readme: readmeMarkdown,
+                titles: docsTitles,
               ),
             ),
           ),

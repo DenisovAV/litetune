@@ -175,6 +175,14 @@ final Map<String, List<String>> pageSources = {
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
   ],
+  // README.md's quickstart section: the README dates it, as a docs file
+  // dates its page.
+  Quickstart.path: [
+    Quickstart.source,
+    'website/lib/docs',
+    'website/lib/repo_markdown.dart',
+    'website/lib/seo.dart',
+  ],
   for (final entry in kDocs)
     entry.path: [
       entry.source,
