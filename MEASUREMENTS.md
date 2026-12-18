@@ -6048,7 +6048,7 @@ success has not been measured on the GPU.
 
 The same checkpoint converted by `convert onnx` into five graphs per recipe (embed, vision, llm,
 head_prefix once per observation, head_step once per denoising step, the host running the four
-Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of this change; the whole
+Euler steps), on 2026-12-17 on a 64-vCPU x86-64 host with 512 GB, by a development build of 0.12.3; the whole
 command took 659 s for the four recipes (float export 115 s). Each graph in ONNX Runtime 1.32.0
 on the CPU execution provider (64 threads) against what it replaces on four seeded observations,
 and the five chained against LeRobot's `predict_action_chunk` with the same noise, max / mean |Δ|
@@ -6114,7 +6114,7 @@ the attention projections of the DiT and the VL self-attention (30.4M trainable 
 3.17B), 19.4 GB of GPU memory by LeRobot's count, 6,661 s of training. With the LoRA learning rate
 of that release, 1e-3, the loss rose from 0.013 at step 200 to 1.24 by step 800 and was nan from
 about step 2,200, and every adapter tensor was non-finite; `tune` stopped at its merge check and
-wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which this change makes GR00T's LoRA default) the
+wrote no policy. At `--learning-rate 1e-4` (GrootConfig's rate, which 0.12.3 made GR00T's LoRA default) the
 loss ended at 0.009 and the merge changed 144 of the policy's 1,031 tensors. The checkpoint was
 already trained on every episode of this data, so this measures that the path runs, not what
 tuning adds.
