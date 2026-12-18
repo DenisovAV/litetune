@@ -435,8 +435,12 @@ What each stage does differently for a decision:
   reference's on fewer than 95 % of rows, a float twin whose per-token scores
   differ by more than 1e-3 nats, a threshold that answers no in-scope row, and
   calibration rows the checkpoint was trained on (the training file its
-  `tune.json` names, compared by content with whitespace collapsed; when that file cannot be read, it
-  says so among the limitations).
+  `tune.json` names, compared row by row, prompts with their whitespace
+  collapsed as `prepare` keys a split). Held-out rows it was trained on are
+  counted among the limitations, not refused. When the training file cannot be
+  read, or no longer has the digest `tune` recorded in `train_config.json`
+  (`prepare` wrote it again since), neither is checked, and the limitations
+  say so.
   Without out-of-scope calibration rows, the threshold must keep the error on
   answered rows within 5 % with 95 % confidence: the temperature is fitted on
   30 % of the in-scope calibration rows, and the threshold is certified on the
@@ -445,18 +449,20 @@ What each stage does differently for a decision:
   `none_option`) and moves down while the exact binomial bound stays within
   5 %. When it passes the least confident of them, every row answers unless
   its top option is the `none_option`: the threshold is 0, whose test on those
-  rows is the one just passed. When the calibration NLL is lowest at the bottom
-  of the temperature grid, as it is when every target wins with room to spare
-  and the NLL keeps falling below it, the temperature is 1, the scores' own
-  scale, under either rule and for `noul` and `score`, whatever put the minimum
-  there; the limitations say which it was.
+  rows is the one just passed. Rows in which every target wins with room to
+  spare give no temperature (their NLL falls to the bottom of the grid, and
+  keeps falling below it); rows whose NLL is lowest there because a target
+  ties or loses narrowly give none the grid can show either. In both cases,
+  under either rule and for `noul` and `score`, the temperature is then 1, the
+  scores' own scale, and the limitations say which case it was.
   Where nothing can be
   certified, verify fails with "no certifiable threshold", and bundle refuses
   the manifest, as it refuses one verified before thresholds were certified;
   more calibration rows (`prepare --calibration-size`) narrow the bound. The
   held-out rows then check that they do not clearly contradict it. An option
-  the reference never answers rightly on the held-out rows, or that no
-  held-out row has as its target, is named among the limitations. The rule it
+  the reference never answers rightly on the held-out rows (as the decider
+  would: its top option, not abstaining), or that no held-out row has as its
+  target, is named among the limitations. The rule it
   replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
   on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).

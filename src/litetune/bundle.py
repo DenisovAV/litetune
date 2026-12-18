@@ -276,6 +276,11 @@ class Contract:
         rendering tool declarations told its reader about a step that does not exist.
         """
         if not self.runtime_renders_declarations:
+            if self.declarations_sha256 is None:
+                return (
+                    "the application renders the whole prompt, control tokens included, and "
+                    "the runtime must not apply a template of its own (litert-lm: --no-template)"
+                )
             return (
                 "the application renders the declarations into the prompt and the runtime "
                 "must not apply a template of its own (litert-lm: --no-template)"

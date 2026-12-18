@@ -28,11 +28,11 @@ Newest first. Full notes for each release are on
 - Scoring no longer trims a tool call's name: a Qwen or JSON call whose name carries surrounding whitespace is wrong, as it matches no declaration (#206).
 - `bundle --lora-file` names its check by the task, and the check follows the manifest's status rather than passing whenever the copy is written; a manifest that is not a JSON object is refused (exit 4) (#206).
 - `verify` of a decision whose calibration NLL is lowest at the bottom of the temperature grid takes temperature 1 under the rejection target and for `noul` and `score` too, rather than ending could not check (#206).
-- `verify` of a decision refuses calibration rows the checkpoint was trained on, compared by content with the training file its `tune.json` names, and says so when that file cannot be read (#206).
-- `verify` of a decision names any option the reference never answered rightly on the held-out rows (#206).
+- `verify` of a decision refuses calibration rows the checkpoint was trained on, compared by content with the training file its `tune.json` names, counts held-out rows it was trained on among the limitations, and says so when that file cannot be read or has changed since `tune` (#206).
+- `verify` of a decision names any option the reference never answered rightly on the held-out rows, abstentions counted as not answered (#206).
 - `verify` and its summary print a decision's threshold with the digits that tell it from 1 (#206).
 - `prepare` for EmbeddingGemma 2 says when its held-out split is too small for `verify`'s default conversion-cost gate to pass a file that costs nothing, and that gate, inconclusive, names the rows it needs (#206).
-- A decision or structured-output bundle's `contract.json` explains its prompt mode without tool declarations (#206).
+- A bundle without tools, a decision or structured-output one among them, explains its prompt mode in `contract.json` without tool declarations (#206).
 - `convert onnx` and `convert litertlm` publish a robot policy tuned from a local base, every GR00T tune output among them: `convert.json` names the base by its Hub id, cache snapshot repo id and revision, or folder name, never its path (#206).
 - `convert` takes a robot policy in a snapshot of this machine's Hugging Face cache, as `tune` does, and a refused request no longer reads "not a VLA policy" (#206).
 - `convert onnx` int4 of a robot policy is rounded to nearest with the reason, marked `!`, when its GPTQ calibration cannot run or raises, as `convert litertlm` does, and a stopped phase's reason keeps the error itself (#206).

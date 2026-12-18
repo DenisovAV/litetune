@@ -4750,12 +4750,18 @@ def test_an_error_free_reference_answers_every_row_and_agrees_on_answers(split, 
     assert status in ("passed", "inconclusive")
 
 
-def _tune_report(tmp_path: Path, data: Path) -> Path:
-    """A checkpoint folder and the `tune.json` beside it naming `data`, as `tune` writes them."""
+def _tune_report(tmp_path: Path, data: Path, digest: bool = True) -> Path:
+    """A checkpoint folder, the `tune.json` beside it naming `data`, and the `train_config.json`
+    holding `data`'s digest as it was when trained on, as `tune` writes them."""
+    from litetune.storage import hash_file
+
     model = tmp_path / "tuned" / "model"
     model.mkdir(parents=True)
     report = {"request": {"data": str(data.absolute()), "model_dir": str(model)}}
     (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+    if digest:
+        config = {"checkpoint": {"manifest": {"data_sha256": hash_file(data)}}}
+        (model.parent / "train_config.json").write_text(json.dumps(config), encoding="utf-8")
     return model
 
 
@@ -4822,7 +4828,7 @@ def test_an_option_the_reference_never_answers_rightly_is_named(split, tmp_path)
     assert per_option["fear"]["rows"] > 0 and per_option["fear"]["correct"] == 0
     assert per_option["joy"]["correct"] == per_option["joy"]["rows"]
     assert "none_of_these" not in per_option
-    (said,) = [t for t in fields["limitations"] if "never chose" in t]
+    (said,) = [t for t in fields["limitations"] if "never answered rightly" in t]
     assert "'fear'" in said and "'joy'" not in said
 
 
@@ -4869,7 +4875,7 @@ def test_options_no_heldout_row_targets_are_named():
     assert said is not None and "'a', 'b' are the target of no held-out row" in said
     one = unseen_options({"a": {"rows": 0, "correct": 0}, "c": {"rows": 3, "correct": 1}}, 10)
     assert one is not None and "'a' is the target of no held-out row" in one
-    assert "never chose" not in one
+    assert "never answered rightly" not in one
     assert unseen_options({"c": {"rows": 3, "correct": 1}}, 10) is None
 
 
@@ -4884,3 +4890,117 @@ def test_a_single_calibration_row_trained_on_is_refused(split, tmp_path):
 
     assert status == "failed_harness"
     assert failed(fields, CALIBRATION_CHECK)["observed"]["overlap"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Review of 2026-12-18: a stale training file, held-out training rows, answers per option
+# ---------------------------------------------------------------------------
+
+
+def test_a_training_file_changed_since_tune_is_a_limitation_not_a_pass(split, tmp_path):
+    s = split()
+    train = tmp_path / "train_then.jsonl"
+    train.write_bytes((s["calibration"].parent / "train.jsonl").read_bytes())
+    model = _tune_report(tmp_path, train)
+    # `prepare` again into the same folder: the file the run names now holds
+    # other rows, here the calibration rows themselves.
+    train.write_bytes(s["calibration"].read_bytes())
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    assert status != "failed_harness"
+    (said,) = [t for t in fields["limitations"] if "was not checked" in t]
+    assert "changed since tune" in said
+
+
+def test_a_run_that_recorded_no_digest_of_its_data_is_a_limitation(split, tmp_path):
+    s = split()
+    model = _tune_report(tmp_path, s["calibration"].parent / "train.jsonl", digest=False)
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    (said,) = [t for t in fields["limitations"] if "was not checked" in t]
+    assert "train_config.json" in said
+
+
+def test_heldout_rows_the_checkpoint_was_trained_on_are_counted_in_a_limitation(split, tmp_path):
+    s = split()
+    model = _tune_report(tmp_path, s["heldout"])
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    held = len(s["heldout"].read_text(encoding="utf-8").splitlines())
+    assert status != "failed_harness"
+    (said,) = [t for t in fields["limitations"] if "held-out rows are rows the checkpoint" in t]
+    assert said.startswith(f"{held} of the {held} held-out rows")
+
+
+def test_calibration_and_heldout_rows_that_differ_in_whitespace_are_one_row(split, tmp_path):
+    s = split()
+    first = json.loads(s["heldout"].read_text(encoding="utf-8").splitlines()[0])
+    first["prompt"] = first["prompt"].replace(" ", "  ", 1)
+    calib = tmp_path / "calibration_plus.jsonl"
+    calib.write_text(
+        s["calibration"].read_text(encoding="utf-8") + json.dumps(first) + "\n", "utf-8"
+    )
+
+    status, fields = run(job_for(s, tmp_path, calibration=calib), s["record"])
+
+    assert any(t.startswith("1 prompt(s) appear in both") for t in fields["limitations"])
+
+
+def test_an_option_the_decider_never_gives_counts_as_never_answered():
+    from litetune.decision_verify import Answers, per_option
+
+    decision = decision_from(
+        {"question": "Which emotion?", "options": [{"id": o} for o in OPTIONS]}, "test"
+    )
+    # The 'fear' rows rank 'fear' first, but below the threshold: they abstain.
+    side = Answers(
+        choice=(0, 1, 2, 2),
+        top=(0.99, 0.99, 0.5, 0.6),
+        probabilities=((0.99, 0.0, 0.01),) * 4,
+    )
+    fit = calibration.Fit(1.0, calibration.C1, 0.9, 4, 0, 0.1, 0.1)
+    counts = per_option(side, [0, 1, 2, 2], decision, None, fit)
+    assert counts["fear"] == {"rows": 2, "correct": 0}
+    assert counts["joy"] == {"rows": 1, "correct": 1}
+    # Without a threshold (none certified, or a kind that never abstains) the top option.
+    bare = calibration.Fit(1.0, None, None, 4, 0, 0.1, 0.1)
+    assert per_option(side, [0, 1, 2, 2], decision, None, bare)["fear"]["correct"] == 2
+    uncertified = calibration.Fit(1.0, calibration.C1, None, 4, 0, 0.1, 0.1)
+    assert per_option(side, [0, 1, 2, 2], decision, None, uncertified)["fear"]["correct"] == 2
+
+
+def test_a_missed_option_is_not_said_to_be_measured_apart():
+    from litetune.decision_verify import unseen_options
+
+    said = unseen_options({"a": {"rows": 3, "correct": 0}, "b": {"rows": 5, "correct": 5}}, 8)
+    assert said is not None and "answered rightly" in said
+    assert "measured on the other options" not in said
+
+
+def test_the_certify_text_names_temperature_1_where_it_was_not_fitted(split, tmp_path):
+    s = split(with_none=False, per_option=CERTIFIABLE)
+    job = job_for(
+        s,
+        tmp_path,
+        train_env=FakeScoringEnv("train", scores=separated),
+        runtime_env=FakeScoringEnv("runtime", scores=separated),
+    )
+
+    status, fields = run(job, s["record"])
+
+    detail = check(fields, CERTIFY_CHECK)["detail"]
+    assert "temperature 1 in place of one fitted on" in detail and "taken on" not in detail
+
+
+def test_a_train_config_without_the_digest_is_a_limitation(split, tmp_path):
+    s = split()
+    model = _tune_report(tmp_path, s["calibration"].parent / "train.jsonl", digest=False)
+    (model.parent / "train_config.json").write_text('{"checkpoint": {}}', encoding="utf-8")
+
+    status, fields = run(job_for(s, tmp_path, reference=str(model)), s["record"])
+
+    (said,) = [t for t in fields["limitations"] if "was not checked" in t]
+    assert "records no digest" in said
