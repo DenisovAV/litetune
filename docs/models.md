@@ -178,7 +178,7 @@ writes a chunk of actions. Its data is a LeRobot dataset rather than rows
 - **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
 
 Measured: `lerobot/smolvla_libero` converted and verified, fp32, fp16 and int8 with no resolved
-cost in LIBERO, and int4 by GPTQ at a cost of 0.07 that resolves
+cost in LIBERO, and int4 by GPTQ at a cost of +0.0700 ±0.0433 that resolves
 ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-smolvla-in-libero),
 [SmolVLA](limitations.md#smolvla)).
 
