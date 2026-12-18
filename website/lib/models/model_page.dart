@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
@@ -8,6 +10,7 @@ import '../theme/brand.dart';
 import 'embedding_models.dart';
 import 'llm_models.dart';
 import 'measured_cards.dart';
+import 'model_intros.dart';
 import 'models_page.dart';
 import 'robot_models.dart';
 
@@ -24,6 +27,45 @@ class ModelPageEntry {
 
   /// Where the page is ([MeasuredCards.pagePath]).
   String get path => MeasuredCards.pagePath(tab.path, run);
+
+  /// The share image's second line: the formats litetune converts the model
+  /// to, as its title names them.
+  String get ogFormats =>
+      '→ ${[for (final format in run.formats) format.label].join(' / ')}';
+
+  /// What the share image shows, one line each: the name, the formats, the
+  /// headline cost, the family label and the note under the rule.
+  /// `tool/og_models.py` draws exactly this, nothing else.
+  List<String> get ogLines => [
+    run.name,
+    ogFormats,
+    introOf(run).headline,
+    ModelFamily.of(run).label,
+    'conversion cost against the float $_reference',
+  ];
+
+  String get _reference => tab == ModelsTab.robots ? 'policy' : 'model';
+
+  /// The share image, `web/images/og/<slug>-<hash>.png`. The hash is of
+  /// [ogLines], so a changed figure names a new file: `firebase.json` caches
+  /// images for a year, and a redrawn image under the old name would not
+  /// reach anyone who had it. `test/og_images_test.dart` requires the file.
+  String get ogImagePath =>
+      '/images/og/${run.slug}-${_fnv1a(ogLines.join('\n'))}.png';
+
+  /// The image's alt text: what it says, in a sentence.
+  String get ogImageAlt =>
+      '${run.name} ${ogFormats.replaceFirst('→', 'to')}: '
+      '${introOf(run).headline}, against the float $_reference. litetune.';
+
+  /// 32-bit FNV-1a of [text]'s UTF-8 bytes, as eight hex digits.
+  static String _fnv1a(String text) {
+    var hash = 0x811c9dc5;
+    for (final byte in utf8.encode(text)) {
+      hash = ((hash ^ byte) * 0x01000193) & 0xffffffff;
+    }
+    return hash.toRadixString(16).padLeft(8, '0');
+  }
 }
 
 /// Every model page, in the tabs' order and each tab's card order.
@@ -108,7 +150,7 @@ class ModelPage extends StatelessComponent {
           ]),
           ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
-          p(classes: 'model-page-what', [Component.text(run.what)]),
+          p(classes: 'model-page-what', [Component.text(introOf(run).text)]),
           dl(classes: 'model-page-facts', [
             dt([Component.text('Checkpoint')]),
             dd(classes: 'model-page-id', [Component.text(run.hubId)]),

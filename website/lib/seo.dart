@@ -367,6 +367,10 @@ const List<Map<String, String>> kIconLinks = [
 /// [description] describes the page. The JSON-LD block describes the
 /// application instead, with [kSummary] on every page.
 ///
+/// [image] is the page's share image, 1200x630 like the site's own card
+/// ([kOgImageWidth], [kOgImageHeight]), and [imageAlt] what it says; a model
+/// page passes its own (`ModelPageEntry.ogImagePath`).
+///
 /// [version] is the package version the page was built from; the JSON-LD
 /// gives it as `softwareVersion` when it is passed.
 List<Component> seoHead({
@@ -374,9 +378,11 @@ List<Component> seoHead({
   required String description,
   String? version,
   String path = '/',
+  String image = kOgImagePath,
+  String imageAlt = kOgImageAlt,
 }) {
   final url = '$kSiteOrigin$path';
-  final imageUrl = '$kSiteOrigin$kOgImagePath';
+  final imageUrl = '$kSiteOrigin$image';
 
   Component meta(String key, String value, {bool property = false}) {
     return Component.element(
@@ -405,12 +411,12 @@ List<Component> seoHead({
     meta('og:image:type', 'image/png', property: true),
     meta('og:image:width', '$kOgImageWidth', property: true),
     meta('og:image:height', '$kOgImageHeight', property: true),
-    meta('og:image:alt', kOgImageAlt, property: true),
+    meta('og:image:alt', imageAlt, property: true),
     meta('twitter:card', 'summary_large_image'),
     meta('twitter:title', title),
     meta('twitter:description', description),
     meta('twitter:image', imageUrl),
-    meta('twitter:image:alt', kOgImageAlt),
+    meta('twitter:image:alt', imageAlt),
     Component.element(
       tag: 'script',
       attributes: const {'type': 'application/ld+json'},

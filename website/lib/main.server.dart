@@ -98,6 +98,8 @@ Route _modelRoute(ModelPageEntry entry) {
             description: description,
             version: packageVersion,
             path: entry.path,
+            image: entry.ogImagePath,
+            imageAlt: entry.ogImageAlt,
           ),
         ],
         body: ModelPage(
