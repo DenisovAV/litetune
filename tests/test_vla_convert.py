@@ -22,6 +22,7 @@ from test_script_names import _undefined_globals
 from vla_processors import (
     PREPROCESSOR,
     PROCESSOR_FILES,
+    SNAPSHOT_REVISION,
     hub_snapshot,
     shared_blob_snapshot,
     write_processors,
@@ -896,6 +897,7 @@ def test_the_script_measures_parity_over_the_action_columns_and_keeps_the_padded
 # Where the policy came from: a local base, a Hub cache snapshot
 # ---------------------------------------------------------------------------
 
+SHA = "5e8d" * 10
 LOCAL_BASES = [
     ("/litetune-test-home/models/smolvla-libero", "smolvla-libero", None),
     (
@@ -940,16 +942,27 @@ def test_a_hub_base_keeps_its_id_and_the_revision_tune_recorded(run, tmp_path):
     [
         (None, (None, None)),
         ("lerobot/smolvla_base", ("lerobot/smolvla_base", None)),
-        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc", ("IPEC-COMMUNITY/x.y", "abc")),
-        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/abc/", ("IPEC-COMMUNITY/x.y", "abc")),
-        ("/a/b/models--gpt2/snapshots/abc", ("gpt2", "abc")),
+        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/" + SHA, ("IPEC-COMMUNITY/x.y", SHA)),
+        ("/a/b/models--IPEC-COMMUNITY--x.y/snapshots/" + SHA + "/", ("IPEC-COMMUNITY/x.y", SHA)),
+        ("/a/b/models--gpt2/snapshots/" + SHA, ("gpt2", SHA)),
+        # A snapshot folder not named by a commit is a folder like any other.
+        ("/data/models--foo/snapshots/v1", ("v1", None)),
         ("/a/b/snapshots/abc/models--x", ("models--x", None)),
         (r"C:\Users\me\models\gr00t-base", ("gr00t-base", None)),
         (
-            r"C:\Users\me\.cache\huggingface\hub\models--nvidia--GR00T-N1.7-3B\snapshots\abc",
-            ("nvidia/GR00T-N1.7-3B", "abc"),
+            r"C:\Users\me\.cache\huggingface\hub\models--nvidia--GR00T-N1.7-3B\snapshots"
+            + "\\"
+            + SHA,
+            ("nvidia/GR00T-N1.7-3B", SHA),
         ),
         ("C:/Users/me/gr00t-base", ("gr00t-base", None)),
+        (r"\\server\share\gr00t-base", ("gr00t-base", None)),
+        # No folder name of their own: never the path, never a server's name.
+        (r"\\server\share", (vla_convert.LOCAL_DIRECTORY, None)),
+        ("C:\\", (vla_convert.LOCAL_DIRECTORY, None)),
+        ("/", (vla_convert.LOCAL_DIRECTORY, None)),
+        (".", (vla_convert.LOCAL_DIRECTORY, None)),
+        ("..", (vla_convert.LOCAL_DIRECTORY, None)),
         ("/a/b/snapshots/abc", ("abc", None)),
         ("/a/models--org--name/refs/main", ("main", None)),
         ("/a/gr00t-base", ("gr00t-base", None)),
@@ -974,6 +987,7 @@ def test_a_hub_cache_snapshot_is_exported_as_tune_takes_it(run, tmp_path, monkey
         assert not (folder / name).is_symlink() and (folder / name).read_bytes() == data
     source = json.loads((folder / REPORT_NAME).read_text(encoding="utf-8"))["source"]
     assert source["model"] == "lerobot/smolvla_base"
+    assert source["model_revision"] == SNAPSHOT_REVISION
     assert source["kind"] == "LeRobot policy directory"
     assert source["policy_weights_sha256"] == hashlib.sha256(b"weights" * 64).hexdigest()
 

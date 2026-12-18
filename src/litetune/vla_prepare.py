@@ -411,6 +411,9 @@ class VlaPrepareResult:
     limitations: list[str] = field(default_factory=list)
     # --output-dir as this run claimed it; None when it is not this stage's to write into.
     folder: OwnedFolder | None = field(default=None, repr=False, compare=False)
+    # The split an earlier prepare wrote there, kept when this run wrote none, as text prepare
+    # keeps it (`prepare.PrepareResult.files_from_an_earlier_run`): `tune` would still read it.
+    files_from_an_earlier_run: list[str] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
@@ -424,6 +427,10 @@ class VlaPrepareResult:
             "outcome": self.outcome.value,
             "request": self.request.as_dict(),
             "split_path": str(self.split_path) if self.split_path is not None else None,
+            # Whether this run wrote the split beside this report; when it did not, a split
+            # named here is an earlier run's.
+            "split_written": self.split_path is not None,
+            "files_from_an_earlier_run": list(self.files_from_an_earlier_run),
             "dataset": (
                 {k: v for k, v in self.dataset.items() if k != "features"}
                 if self.dataset is not None
@@ -485,6 +492,10 @@ def _write_report(result: VlaPrepareResult, events: EventStream) -> None:
     folder = result.folder
     if folder is None:
         return
+    if result.split_path is None:
+        result.files_from_an_earlier_run = [
+            name for name in (SPLIT_NAME,) if name in folder.previous and folder.owned(name)
+        ]
     path = folder.root / REPORT_NAME
     try:
         _install(folder, REPORT_NAME, json.dumps(result.as_dict(), indent=2))
@@ -819,6 +830,11 @@ def summarise(result: VlaPrepareResult) -> list[str]:
         lines.append(f"  {result.split_path}")
     else:
         lines.append("  no split was written")
+        for name in result.files_from_an_earlier_run:
+            lines.append(
+                f"  {result.request.output_dir / name} is an earlier run's, left in place; "
+                "it is not this run's split"
+            )
     if result.folder is not None and result.report_path is None:
         lines.append(f"  {REPORT_NAME} could not be written into {result.folder.root}")
     for check in result.checks.checks:

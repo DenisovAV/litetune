@@ -96,6 +96,7 @@ from litetune.onnx_convert import (
     OnnxConvertError,
     digest_and_search,
     folder_digests,
+    is_local_path,
     local_paths,
     rename_no_replace,
     shareable_name,
@@ -521,26 +522,32 @@ def resolve_policy(
 # (`huggingface_hub`'s layout: the repo id with each `/` written `--`).
 _HUB_CACHE_DIR = re.compile(r"models--(?P<repo>[A-Za-z0-9][\w.-]*?(?:--[\w.-]+)?)")
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:|\\")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+# A local path with no folder name of its own to publish: `/`, `.`, `..`, `C:\`, `\\server\share`.
+LOCAL_DIRECTORY: Final = "<local directory>"
 
 
 def shareable_base(name: Any) -> tuple[str | None, str | None]:
     """`(name, revision)` of a policy or base as a published report may carry them: a Hub id as
-    it is, with no revision; a Hub cache snapshot folder as its repo id and the snapshot's
-    revision; any other local path by its last component (`shareable_name`), with no revision.
-    A tune output records its base as given (`vla_tune`'s `base_model`), and every GR00T base is
-    a local directory, so a report that copied it would name a path on the tuning machine."""
+    it is, with no revision; a Hub cache snapshot folder (`.../models--<org>--<name>/snapshots/
+    <40-hex commit>`) as its repo id and that commit; any other local path by its last folder
+    name, or `LOCAL_DIRECTORY` where it has none, with no revision. A tune output records its
+    base (`vla_tune`'s `base_model`), and every GR00T base is a local directory, so a report that
+    copied it would name a path on the tuning machine."""
     if not isinstance(name, str) or not name:
         return None, None
     # A base tuned on Windows and converted elsewhere: read as a Windows path wherever this runs.
-    path = PureWindowsPath(name) if _WINDOWS_PATH.search(name) else PurePath(name)
+    windows = _WINDOWS_PATH.search(name) is not None
+    path = PureWindowsPath(name) if windows else PurePath(name)
     parts = path.parts
-    if len(parts) >= 3 and parts[-2] == "snapshots":
+    if len(parts) >= 3 and parts[-2] == "snapshots" and _COMMIT.fullmatch(parts[-1]):
         found = _HUB_CACHE_DIR.fullmatch(parts[-3])
         if found is not None:
             return found["repo"].replace("--", "/"), parts[-1]
-    if isinstance(path, PureWindowsPath):
-        return path.name or name, None
-    return shareable_name(name), None
+    if not windows and not is_local_path(name):
+        return name, None
+    leaf = path.name
+    return (leaf if leaf not in ("", ".", "..") else LOCAL_DIRECTORY), None
 
 
 def _source_block(source: PolicySource) -> dict[str, Any]:
@@ -550,10 +557,12 @@ def _source_block(source: PolicySource) -> dict[str, Any]:
         return digest_and_search(path, ())[0].sha256 if path.is_file() else None
 
     record = source.record or {}
+    model, model_revision = shareable_base(str(source.root.absolute()))
     base, snapshot = shareable_base(record.get("base_model"))
     recorded = record.get("base_revision")
     return {
-        "model": shareable_base(str(source.root.absolute()))[0],
+        "model": model,
+        "model_revision": model_revision,
         "kind": "tune output" if source.record is not None else "LeRobot policy directory",
         "litetune_json_sha256": digest(source.root / RECORD_NAME),
         "policy_config_sha256": digest(source.policy_dir / "config.json"),
@@ -2342,10 +2351,11 @@ def digest(np, *arrays):
 
 
 def gptq_failed(exc):
-    """A GPTQ step's exception as the reason int4 was rounded: its head, as int4_by_gptq has it.
-    The traceback goes to stderr, so the frame that raised it is not lost."""
-    traceback.print_exc(file=sys.stderr)
-    return f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]
+    """A GPTQ step's exception as the reason int4 was rounded: the error first, as int4_by_gptq
+    has it, then the end of its traceback, so a fault in the code shows the frame that raised it
+    (the host keeps no stderr of a script that exits 0). Call inside the `except`."""
+    head = f"the GPTQ step failed: {type(exc).__name__}: {exc}"
+    return f"{head[:600]}\n…{traceback.format_exc()[-900:]}"
 
 
 def place_on_grid(np, core, layers, hessians):
@@ -2419,6 +2429,10 @@ def int4_weights(spec, torch, np, policy, model):
         if not hessians:
             raise
         hessians, reason = {}, gptq_failed(exc)
+        # What the calibration gave describes an attempt whose weights were not used.
+        record["failed_attempt"] = {
+            k: record.pop(k) for k in ("episodes", "frames", "rows") if k in record
+        }
         grid, rounded, errors = place_on_grid(np, core, layers, hessians)
     gptq_count = len(grid) - len(rounded) - len(record["weights_without_layer"])
     if reason is None and not gptq_count:

@@ -4109,28 +4109,33 @@ def _closed_loop(
         "reference": reference_device,
         "candidate": "cpu" if groot else reference_device,
     }
+    unmatched: CameraNamesError | None = None
     try:
         rename_map = camera_rename_map(interface.get("camera_keys"))
     except CameraNamesError as exc:
-        manifest["closed_loop"] = {"status": "could_not_check", "reason": str(exc)}
-        manifest["gates"].append(
-            {
-                "name": "conversion_cost",
-                "outcome": Outcome.UNCHECKED.value,
-                "detail": f"nothing to gate: {exc}",
-            }
-        )
-        state.limitations.append(NO_CLOSED_LOOP.format(why=exc))
-        state.add(Check.unchecked(CAMERA_CHECK, str(exc)))
-        return finish(Status.FAILED_HARNESS)
+        unmatched = exc
     except ValueError as exc:
         return _not_closed(
             state, manifest, finish, "not_applicable", f"{exc}; LIBERO cannot feed this policy"
         )
     if not request.platform.startswith("linux"):
+        # A closed loop that cannot run here stays unmeasured, whatever its cameras are named.
         return _not_closed(
             state, manifest, finish, "not_run", NOT_LINUX.format(platform=request.platform)
         )
+    if unmatched is not None:
+        manifest["closed_loop"] = {"status": "could_not_check", "reason": str(unmatched)}
+        manifest["gates"].append(
+            {
+                "name": "conversion_cost",
+                "outcome": Outcome.UNCHECKED.value,
+                "detail": f"nothing to gate: {unmatched}",
+            }
+        )
+        state.limitations.append(NO_CLOSED_LOOP.format(why=unmatched))
+        state.limitations.extend(LIMITATIONS[2:])
+        state.add(Check.unchecked(CAMERA_CHECK, str(unmatched)))
+        return finish(Status.FAILED_HARNESS)
     sim_env = request.resolved_sim_env(groot)
     script = GROOT_CLOSED_LOOP_SCRIPT if groot else CLOSED_LOOP_SCRIPT
     host_refusal = sim_env.refusal()

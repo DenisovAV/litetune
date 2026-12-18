@@ -941,3 +941,27 @@ def test_a_split_changed_since_prepare_wrote_it_is_not_replaced(run, tmp_path):
     result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
     assert result.outcome is Outcome.UNCHECKED
     assert (out / "split.json").read_text(encoding="utf-8") == "edited by hand"
+
+
+def test_a_failed_rerun_says_the_split_in_the_folder_is_an_earlier_run_s(run, tmp_path):
+    out = tmp_path / "out"
+    run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    earlier = (out / "split.json").read_bytes()
+    run.info = {**_info(episodes=len(run.episodes), frames=sum(e.length for e in run.episodes))}
+    run.info["features"] = NO_ACTION
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=out))
+    assert result.outcome is Outcome.FAILED
+    assert (out / "split.json").read_bytes() == earlier
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    assert report["split_written"] is False
+    assert report["files_from_an_earlier_run"] == ["split.json"]
+    assert any("is an earlier run's" in line for line in summarise(result))
+
+
+def test_a_first_run_that_fails_names_no_earlier_split(run, tmp_path):
+    run.info = {**_info(episodes=len(run.episodes), frames=sum(e.length for e in run.episodes))}
+    run.info["features"] = NO_ACTION
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "o"))
+    report = json.loads((tmp_path / "o" / "prepare.json").read_text(encoding="utf-8"))
+    assert report["files_from_an_earlier_run"] == []
+    assert not any("earlier run's" in line for line in summarise(result))

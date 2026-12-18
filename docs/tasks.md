@@ -661,7 +661,9 @@ Before you start:
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
   episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The
   dataset must list an `action` feature and at least one camera (a feature of dtype `image` or
-  `video`), or `prepare` fails (exit 1) and writes no split; `tune` fails (exit 1) before
+  `video`), or `prepare` fails (exit 1) and writes no split (a `split.json` an earlier
+  `prepare` wrote into that folder is left in place and named in `prepare.json` under
+  `files_from_an_earlier_run`); `tune` fails (exit 1) before
   training on a state or action wider than the base policy's `max_state_dim` or
   `max_action_dim` in its `config.json`. The policy must list at least
   one camera (a `VISUAL` input feature) in its `config.json`, or `convert` refuses it.

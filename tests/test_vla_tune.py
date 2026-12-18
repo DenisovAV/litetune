@@ -1617,3 +1617,38 @@ def test_the_record_keeps_where_the_base_revision_came_from(toolchain, split, tm
     assert record["base_revision"] == BASE_SHA
     assert record["base_revision_source"] == "cache: HF_HUB_OFFLINE is set"
     assert any("huggingface_hub's cache" in t for t in result.limitations)
+
+
+@pytest.mark.parametrize(
+    ("how", "offline"),
+    [
+        (None, False),
+        ("hub", False),
+        ("cache: HF_HUB_OFFLINE is set", True),
+        ("cache: asking the Hub failed (HfHubHTTPError: 401)", True),
+    ],
+)
+def test_training_reads_a_base_taken_from_the_cache_offline(script, monkeypatch, how, offline):
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    env = script["train_env"](how)
+    if offline:
+        assert env is not None and env["HF_HUB_OFFLINE"] == "1"
+        assert env["PATH"] == os.environ["PATH"]
+    else:
+        assert env is None
+
+
+def test_the_training_child_is_given_the_train_env():
+    assert "stderr=subprocess.STDOUT, env=train_env(how))" in _VLA_TRAIN_SCRIPT
+
+
+def test_a_relative_local_base_is_recorded_absolute(toolchain, split, tmp_path, monkeypatch):
+    base = tmp_path / "work" / "groot-base"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(json.dumps({"type": "groot"}), encoding="utf-8")
+    toolchain.saved_config = {"type": "groot", "use_peft": False, "device": "cuda"}
+    monkeypatch.chdir(tmp_path / "work")
+    result = run_vla_tune(_request(split, tmp_path, model="groot-base"))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert record["base_model"] == str(base.resolve())

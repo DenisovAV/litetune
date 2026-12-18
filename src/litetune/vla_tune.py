@@ -688,6 +688,16 @@ def model_config(spec):
     return json.loads(path.read_text(encoding="utf-8")), path.parent.name, None, how
 
 
+def train_env(how):
+    """lerobot-train's environment: this one, with HF_HUB_OFFLINE=1 when the base was read from
+    the cache (`model_config`'s `how`), so the training reads that snapshot rather than asking
+    the Hub again the question it just failed (a 401 on a gated base would end the run as a
+    training failure). None keeps this environment as it is."""
+    if how is None or not how.startswith("cache"):
+        return None
+    return dict(os.environ, HF_HUB_OFFLINE="1")
+
+
 def width_problem(config, widths):
     """Why the dataset's state or action is wider than the policy takes (`max_state_dim`,
     `max_action_dim` in its config.json), or None. SmolVLA pads a narrower vector to those widths
@@ -865,7 +875,7 @@ def main():
     write(out, result)
     started = time.perf_counter()
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, env=train_env(how))
     result["train_seconds"] = time.perf_counter() - started
     text = Path(spec["train_log"]).read_text(encoding="utf-8", errors="replace")
     result["train_loss_last"], result["train_loss_line"] = last_loss(text)
@@ -1777,7 +1787,8 @@ def _run(
         "schema": RECORD_SCHEMA,
         "direction": DIRECTION,
         "policy": request.policy_type,
-        "base_model": request.model,
+        # A local base absolute, as `--policy.path` gave it: a relative one would read as a Hub id.
+        "base_model": request.policy_path,
         "base_revision": script_result.get("base_revision"),
         "base_revision_source": script_result.get("base_revision_source"),
         "method": request.method,
