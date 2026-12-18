@@ -1131,7 +1131,8 @@ def _add_convert_onnx(formats) -> None:
             "webgpu-* folder. A robot policy's directory (SmolVLA) is exported instead as one "
             "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (8-bit MatMulNBits "
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
-            "split a tune output records) -- into <output-dir>/<recipe>/. "
+            "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
+            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
