@@ -239,61 +239,17 @@ How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 Apache 2.0.
 
-## Moved
-
-<details>
-<summary>Where each section of the 0.10.4 README is now</summary>
-
-These sections were in this file up to 0.10.4. GitHub cannot redirect a link to an
-anchor, so here is where each one is now:
-
-| section in 0.10.4 | now in |
-|---|---|
-| Which runtime each version measures on | [docs/reference.md][reference/which-runtime-each-version-measures-on] |
-| Which device each stage uses | [docs/reference.md][reference/which-device-each-stage-uses] |
-| Your data | [docs/data.md][data/your-data] |
-| Which rows were wrong | [docs/verify.md][verify/which-rows-were-wrong] |
-| Recipes | [docs/formats.md][formats/recipes] |
-| Other flags that decide something | [docs/reference.md][reference/other-flags-that-decide-something] |
-| Tool calling through the runtime | [docs/tasks.md][tasks/tool-calling-through-the-runtime] |
-| Decisions: a model that chooses among options | [docs/tasks.md][tasks/decisions-a-model-that-chooses-among-options] |
-| Decisions as LoRA files on one base (experimental) (0.10.4 title) — LoRA files now carry every language-model task | [docs/formats.md][formats/lora-files-on-one-base] |
-| Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options | [docs/tasks.md][tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options] |
-| On a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/on-a-qualcomm-npu-convert-litertlm---npu] |
-| On an Intel NPU: `convert --npu PTL\|LNL` and `verify --backend npu` | [docs/formats.md][formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu] |
-| On a Qualcomm phone: `verify --backend npu` | [docs/formats.md][formats/on-a-qualcomm-phone-verify---backend-npu] |
-| EmbeddingGemma 2 on images | [docs/models.md][models/embeddinggemma-2-on-images] |
-| A generation bundle for a Qualcomm NPU: `convert --npu` | [docs/formats.md][formats/a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu] |
-| Measuring it on the phone: `verify --backend npu` | [docs/formats.md][formats/measuring-it-on-the-phone-verify---backend-npu] |
-| Gemma 4 towers: drop them, or take them from another bundle | [docs/formats.md][formats/gemma-4-towers-drop-them-or-take-them-from-another-bundle] |
-| Gemma 4 E2B tuned on pictures | [docs/models.md][models/gemma-4-e2b-tuned-on-pictures] |
-| What it knows that a shell script does not | [docs/verify.md][verify/what-it-knows-that-a-shell-script-does-not] |
-| Results | [MEASUREMENTS.md][measurements/the-headline-numbers] |
-| Limitations | [docs/limitations.md][limitations/limitations] |
-| Exit codes | [docs/reference.md][reference/exit-codes] |
-
-</details>
-
 [apps]: https://github.com/DenisovAV/litetune/blob/main/docs/apps.md
 [apps/load-it-in-your-app]: https://github.com/DenisovAV/litetune/blob/main/docs/apps.md#load-it-in-your-app
 [contributing]: https://github.com/DenisovAV/litetune/blob/main/CONTRIBUTING.md
 [data]: https://github.com/DenisovAV/litetune/blob/main/docs/data.md
-[data/your-data]: https://github.com/DenisovAV/litetune/blob/main/docs/data.md#your-data
 [formats]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md
-[formats/a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-generation-bundle-for-a-qualcomm-npu-convert-litertlm---npu
 [formats/a-litertlm-bundle-for-litert-lm-convert-litertlm]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm
 [formats/a-tool-calling-model-and-the-bundle-step]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#a-tool-calling-model-and-the-bundle-step
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
 [formats/lora-files-on-one-base]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#lora-files-on-one-base
-[formats/gemma-4-towers-drop-them-or-take-them-from-another-bundle]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#gemma-4-towers-drop-them-or-take-them-from-another-bundle
-[formats/measuring-it-on-the-phone-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#measuring-it-on-the-phone-verify---backend-npu
-[formats/on-a-qualcomm-npu-convert-litertlm---npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-npu-convert-litertlm---npu
-[formats/on-a-qualcomm-phone-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-a-qualcomm-phone-verify---backend-npu
-[formats/on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#on-an-intel-npu-convert-litertlm---npu-ptllnl-and-verify---backend-npu
-[formats/recipes]: https://github.com/DenisovAV/litetune/blob/main/docs/formats.md#recipes
 [limitations]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md
 [limitations/known-to-be-broken]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#known-to-be-broken
-[limitations/limitations]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limitations
 [limitations/limits-on-the-numbers]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#limits-on-the-numbers
 [limitations/not-built-yet]: https://github.com/DenisovAV/litetune/blob/main/docs/limitations.md#not-built-yet
 [measurements]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md
@@ -309,24 +265,16 @@ anchor, so here is where each one is now:
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b
 [models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md
-[models/embeddinggemma-2-on-images]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#embeddinggemma-2-on-images
-[models/gemma-4-e2b-tuned-on-pictures]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#gemma-4-e2b-tuned-on-pictures
 [models/language-models]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#language-models
 [models/robot-policies-smolvla]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#robot-policies-smolvla
 [models/robot-policies-gr00t-n17]: https://github.com/DenisovAV/litetune/blob/main/docs/models.md#robot-policies-gr00t-n17
 [reference]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md
 [reference/exit-codes]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#exit-codes
 [reference/install-in-detail]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#install-in-detail
-[reference/other-flags-that-decide-something]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#other-flags-that-decide-something
 [reference/stage-environments]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#stage-environments
 [reference/training-progress-and---resume]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#training-progress-and---resume
-[reference/which-device-each-stage-uses]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-device-each-stage-uses
-[reference/which-runtime-each-version-measures-on]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#which-runtime-each-version-measures-on
 [reference/windows]: https://github.com/DenisovAV/litetune/blob/main/docs/reference.md#windows
 [tasks]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md
-[tasks/decisions-a-model-that-chooses-among-options]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-a-model-that-chooses-among-options
-[tasks/decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options
 [tasks/tool-calling-through-the-runtime]: https://github.com/DenisovAV/litetune/blob/main/docs/tasks.md#tool-calling-through-the-runtime
 [verify]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md
 [verify/what-it-knows-that-a-shell-script-does-not]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#what-it-knows-that-a-shell-script-does-not
-[verify/which-rows-were-wrong]: https://github.com/DenisovAV/litetune/blob/main/docs/verify.md#which-rows-were-wrong
