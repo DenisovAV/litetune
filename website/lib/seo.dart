@@ -13,7 +13,12 @@ const String kSiteOrigin = 'https://litetune.dev';
 
 /// Platforms on which at least one litetune stage is supported. The landing
 /// page separately names where the complete five-stage pipeline runs.
-const String kOperatingSystems = 'macOS, Linux, Windows';
+const String kOperatingSystems = 'Linux, macOS, Windows';
+
+/// The licence, as SPDX publishes it. schema.org's `license` takes a URL or a
+/// CreativeWork, not a bare identifier, so the JSON-LD gives the URL of
+/// `Apache-2.0` on spdx.org.
+const String kLicenseUrl = 'https://spdx.org/licenses/Apache-2.0.html';
 
 /// Where the source lives and where the package is published. The JSON-LD
 /// names both, and `/llms.txt` links them.
@@ -75,20 +80,22 @@ const String kSummary =
 /// stay within ~155. `test/seo_test.dart` holds both limits. None carries a
 /// score: numbers live on `/measurements` alone.
 ///
-/// The landing description names the method both ways because `tune` takes
-/// both for a language model: `--method full`, the default, and `--method
-/// lora` (`tune.METHODS`). It says "LLMs" because EmbeddingGemma 2
-/// takes neither: its tune is a full fine-tune with a fixed recipe
-/// (`cli._LLM_ONLY_TUNE_FLAGS`). It names both runtimes because `convert`
-/// has one subcommand for each, as [kSummary] does; at 155 characters it is
-/// at the limit, hence "vs".
+/// The landing description is the owner's sentence (2026-12-18). It names
+/// the three runtimes `convert` writes for: LiteRT-LM and ONNX Runtime GenAI
+/// for a language model (`convert litertlm`, `convert onnx`), LiteRT for a
+/// robot policy (`convert litertlm` of SmolVLA or GR00T N1.7). It is the
+/// page's `og:description` and `twitter:description` too ([seoHead] passes
+/// one string to all three), so a link preview and a results page say the
+/// same thing. It is not [kSummary]: that sentence describes the application
+/// in the JSON-LD and opens `/llms.txt`, and has room for what this one leaves
+/// out -- a whole model or a LoRA file, the NPU, the simulator.
 const String kLandingTitle =
     'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
-    'Open-source CLI: fine-tune Gemma, Qwen and other small LLMs (full or '
-    'LoRA), convert for on-device LiteRT-LM or ONNX Runtime GenAI, check '
-    'vs float model.';
+    'Fine-tune small language models and robot policies, convert them to '
+    'LiteRT-LM, ONNX Runtime GenAI or LiteRT, and check the result against '
+    'the original.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 
@@ -353,7 +360,7 @@ Map<String, Object> applicationJsonLd({
   'downloadUrl': kPypiUrl,
   'sameAs': [kRepositoryUrl, kPypiUrl],
   'keywords': kKeywords.join(', '),
-  'license': 'https://www.apache.org/licenses/LICENSE-2.0',
+  'license': kLicenseUrl,
   'author': {'@type': 'Person', 'name': 'Sasha Denisov'},
   'offers': {'@type': 'Offer', 'price': '0', 'priceCurrency': 'USD'},
 };

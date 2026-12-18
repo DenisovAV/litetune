@@ -131,21 +131,35 @@ void main() {
       }
       // The keyword first: nobody searches the name yet.
       expect(kLandingTitle, startsWith('Fine-tune'));
+      // What it does to which models, and every runtime `convert` writes for.
       for (final word in [
-        'Open-source',
-        'full or',
-        'LoRA',
-        'Gemma',
-        'Qwen',
-        'on-device',
+        'Fine-tune',
+        'small language models',
+        'robot policies',
         'LiteRT-LM',
         'ONNX Runtime GenAI',
-        'float model',
+        'LiteRT,',
+        'against the original',
       ]) {
         expect(kLandingDescription, contains(word));
       }
       // `tune` defaults to a full fine-tune; LoRA is never the only method.
       expect(kLandingDescription, isNot(contains('with LoRA')));
+    });
+
+    // `Document.meta` writes the description; these two are the previews'.
+    test('a page states its description in both preview tags', () async {
+      final html = await _render(
+        Component.fragment(
+          seoHead(title: kLandingTitle, description: kLandingDescription),
+        ),
+      );
+      for (final tag in [
+        'property="og:description"',
+        'name="twitter:description"',
+      ]) {
+        expect(html, contains('$tag content="$kLandingDescription"'));
+      }
     });
 
     // What a results page shows before it cuts: about 60 characters of a
@@ -316,6 +330,11 @@ void main() {
       expect(json['downloadUrl'], 'https://pypi.org/project/litetune/');
       expect(json['sameAs'], [kRepositoryUrl, kPypiUrl]);
       expect(json['programmingLanguage'], 'Python');
+      expect(json['name'], 'litetune');
+      expect(json['applicationCategory'], 'DeveloperApplication');
+      expect(json['operatingSystem'], 'Linux, macOS, Windows');
+      // schema.org's `license` is a URL or a CreativeWork, not a bare SPDX id.
+      expect(json['license'], 'https://spdx.org/licenses/Apache-2.0.html');
       expect(json['keywords'], allOf(contains('LoRA'), contains('LiteRT-LM')));
       expect(
         applicationJsonLd(description: 'd').containsKey('softwareVersion'),
