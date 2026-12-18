@@ -1103,3 +1103,33 @@ def test_the_warnings_are_split_from_the_notes_and_marked():
     assert cost_warnings(limitations) == ([f"{COST_RESOLVED}: x"], ["a note", "another"])
     assert cost_warnings(None) == ([], [])
     assert warning_lines(limitations) == [f"  ⚠ {COST_RESOLVED}: x"]
+
+
+@pytest.mark.parametrize(
+    ("threshold", "rows"), [(0.01, 300), (0.05, 60), (0.02, 150), (0.5, 6), (0.007, 429)]
+)
+def test_the_rows_a_cost_gate_needs_are_where_the_rule_of_three_reaches_it(threshold, rows):
+    from litetune.metrics import RULE_OF_THREE, paired_difference, rows_to_resolve
+
+    assert rows_to_resolve(threshold) == rows
+    assert RULE_OF_THREE / rows <= threshold < RULE_OF_THREE / (rows - 1)
+    agreeing = [True] * rows
+    assert paired_difference(agreeing, agreeing).ci95 <= threshold
+    fewer = [True] * (rows - 1)
+    assert paired_difference(fewer, fewer).ci95 > threshold
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan")])
+def test_no_rows_resolve_a_gate_no_interval_can_be_under(threshold):
+    from litetune.metrics import rows_to_resolve
+
+    assert rows_to_resolve(threshold) is None
+
+
+def test_a_candidate_better_than_its_reference_can_pass_on_fewer_rows():
+    from litetune.metrics import paired_difference, rows_to_resolve
+
+    reference = [True] * 95 + [False] * 5
+    candidate = [True] * 100
+    cost = paired_difference(reference, candidate)
+    assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)

@@ -1904,3 +1904,23 @@ def test_a_linked_output_root_is_written_under_the_folder_it_points_at(request_f
     result = build_bundle(request_for())
     assert result.request.output_dir == disk.resolve()
     assert (disk / "model.litertlm").is_file()
+
+
+def test_a_bundle_without_tools_does_not_explain_its_prompt_mode_by_tool_declarations():
+    """Audit 2026-12-17: a decision bundle's contract said the runtime renders the tool
+    declarations, and a decision declares none."""
+    runtime = PromptMode.RUNTIME_RENDERED
+    decision = a_contract(prompt_mode=runtime, decision={"name": "litetune.decision"})
+    assert "decider" in decision.as_dict()["prompt_mode_meaning"]
+    assert "no tools are declared" in decision.as_dict()["prompt_mode_meaning"]
+    bare = a_contract(prompt_mode=runtime)
+    assert "declares no tools" in bare.as_dict()["prompt_mode_meaning"]
+    tools = a_contract(prompt_mode=runtime, declarations_sha256="sha256:" + "0" * 64)
+    assert "renders the tool declarations" in tools.as_dict()["prompt_mode_meaning"]
+
+
+def test_a_structured_output_bundle_explains_its_prompt_mode_by_its_schema():
+    contract = a_contract(prompt_mode=PromptMode.RUNTIME_RENDERED)
+    object.__setattr__(contract, "structured_output", {"schema": {}})
+    meaning = contract.prompt_mode_meaning()
+    assert "JSON value the schema describes" in meaning and "no tools are declared" in meaning

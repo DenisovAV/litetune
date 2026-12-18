@@ -1777,8 +1777,12 @@ def summarise_decision(manifest: dict) -> list[str]:
     line = f"  decision: {asked.get('type', '?')}, {count} options"
     if fit:
         line += f", temperature {_num(fit.get('temperature'))}"
-        if fit.get("abstain_below") is not None:
-            line += f", abstain below {_num(fit.get('abstain_below'))} ({fit.get('rule')})"
+        below = fit.get("abstain_below")
+        if isinstance(below, int | float) and not isinstance(below, bool):
+            # Not `_num`: four decimals printed 0.99995 as 1.0000.
+            line += f", abstain below {calibration.threshold_text(below)} ({fit.get('rule')})"
+        elif below is not None:
+            line += f", abstain below ? ({fit.get('rule')})"
     lines.append(line)
     measurements = _mapping(manifest.get("measurements"))
     for side, label in (("reference", "reference"), ("candidate", "runtime")):

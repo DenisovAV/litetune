@@ -3526,3 +3526,23 @@ def test_a_tune_report_that_cannot_be_written_still_shows_the_training_outcome(
     assert any("tune.json could not be written" in text for text in report["limitations"])
     assert "No space left on device" in captured.err
     assert code == expected
+
+
+def test_the_decision_summary_prints_a_threshold_just_under_one_as_such():
+    """Audit 2026-12-17: 0.99995 printed as "abstain below 1.0000", which reads as refusing
+    everything."""
+    from litetune.cli import summarise_decision
+
+    manifest = {
+        "status": "passed",
+        "decision": {
+            "decision": {"type": "choice", "options": [{"id": "a"}, {"id": "b"}]},
+            "fit": {
+                "temperature": 1.0,
+                "abstain_below": 0.9999537417177994,
+                "rule": "error_budget",
+            },
+        },
+    }
+    (line,) = [t for t in summarise_decision(manifest) if "abstain below" in t]
+    assert "abstain below 0.999954 (error_budget)" in line

@@ -380,3 +380,24 @@ def test_an_option_with_exactly_the_gates_k_training_rows_is_not_named():
 def test_no_such_note_when_every_option_has_enough_training_rows(tmp_path):
     result = prepare(_request(tmp_path, data=_data(tmp_path, _thin_rows(400), "ok.jsonl")))
     assert not any("will refuse this split" in t for t in result.limitations)
+
+
+def test_a_heldout_split_too_small_for_the_default_gate_says_how_many_it_needs(tmp_path):
+    """Audit 2026-12-17: 210 held-out rows can never pass verify's default 0.01 gate."""
+    result = prepare(_request(tmp_path))
+    assert result.heldout is not None and result.heldout.n < 300
+    (said,) = [t for t in result.limitations if "conversion-cost gate" in t]
+    assert "needs at least 300" in said and f"has {result.heldout.n} rows" in said
+
+
+def test_a_heldout_split_large_enough_for_the_default_gate_says_nothing_of_it(tmp_path):
+    rows = [
+        {"prompt": f"message {i} about {option}", "label": option}
+        for option in OPTIONS
+        for i in range(400)
+    ]
+    # Its own name: `_request` writes the default rows to raw.jsonl.
+    data = _data(tmp_path, rows, name="many.jsonl")
+    result = prepare(_request(tmp_path, data=data, heldout_size=300))
+    assert result.heldout is not None and result.heldout.n == 300
+    assert not any("conversion-cost gate" in t for t in result.limitations)
