@@ -6,9 +6,9 @@ import 'package:jaspr/jaspr.dart';
 import 'models/embedding_models.dart';
 import 'models/llm_models.dart';
 import 'models/measured_cards.dart';
-import 'theme/brand.dart';
 import 'models/model_page.dart';
 import 'models/models_page.dart';
+import 'theme/brand.dart';
 
 /// Canonical production origin. Every SEO tag points here rather than at a
 /// hosting-provider URL, so indexing settles on the custom domain.

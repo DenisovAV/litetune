@@ -40,6 +40,8 @@ void main() {
     }
     expect(pngSize(File('web/apple-touch-icon.png')), (180, 180));
     expect(pngSize(File('web/favicon-48x48.png')), (48, 48));
+    expect(pngSize(File('web/icon-192.png')), (192, 192));
+    expect(pngSize(File('web/icon-512.png')), (512, 512));
   });
 
   test('the manifest names the site, its icons and its colours', () {
@@ -47,6 +49,9 @@ void main() {
         jsonDecode(File('web/site.webmanifest').readAsStringSync()) as Map;
     expect(manifest['name'], 'litetune');
     expect(manifest['short_name'], 'litetune');
+    expect([
+      for (final icon in manifest['icons'] as List) (icon as Map)['sizes'],
+    ], containsAll(['192x192', '512x512']));
     for (final icon in manifest['icons'] as List) {
       final src = (icon as Map)['src'] as String;
       expect(File('web$src').existsSync(), isTrue, reason: src);

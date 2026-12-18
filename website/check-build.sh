@@ -93,6 +93,10 @@ for page in models models/embeddings models/robots; do
       | sed 's|.*content="https://litetune.dev||; s/"$//' || true)
     [ -n "$image" ] && [ -s "$BUILD_DIR$image" ] \
       || fail "${href#/}/index.html names no share image of its own, or one the build lacks: ${image:-none}"
+    twitter=$(grep -o 'name="twitter:image" content="https://litetune.dev/[^"]*"' "$html" \
+      | sed 's|.*content="https://litetune.dev||; s/"$//' || true)
+    [ -n "$twitter" ] && [ -s "$BUILD_DIR$twitter" ] \
+      || fail "${href#/}/index.html names a twitter:image the build lacks: ${twitter:-none}"
   done
 done
 
@@ -146,7 +150,7 @@ done
 # Then the social card, which every page's head names, and the two text files
 # for language models (lib/llms_txt.dart): nothing on a page shows any of the
 # three missing.
-for artefact in main.client.dart.js favicon.svg favicon-48x48.png apple-touch-icon.png site.webmanifest images/og-image-2.png llms.txt llms-full.txt; do
+for artefact in main.client.dart.js favicon.svg favicon-48x48.png apple-touch-icon.png icon-192.png icon-512.png site.webmanifest images/og-image-2.png llms.txt llms-full.txt; do
   [ -s "$BUILD_DIR/$artefact" ] || fail "$artefact is missing or empty"
 done
 
