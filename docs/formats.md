@@ -127,8 +127,8 @@ differ in runtime, transport and possibly CPU; see
 
 | recipe | |
 |---|---|
-| `none` | no quantization: float32 weights. Cost 0.0000 ±0.0000 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
-| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, float activations. Cost 0.0017 ±0.0033 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
+| `none` | no quantization: float32 weights. Cost 0.0000 ±0.0050 on the CPU and on the GPU (agreement 1.000) on a gemma-3-270m-it tuned on banking77, 600 held-out rows, litetune 0.11.0 on a Mac M5 Pro; a bundle of 1,750,881,556 bytes |
+| `weight_only_wf16_afp32` | litetune's own: fully connected and embedding weights cast to 16-bit float, float activations. Cost 0.0017 ±0.0050 on the CPU and on the GPU (agreement 0.998) on the same checkpoint and run; a bundle of 879,416,800 bytes. On the GPU the bundle's `prefer_activation_type=fp32` keeps activations in fp32 |
 | `dynamic_wi8_afp32` | the toolchain's default; its own docstring warns quality "may suffer" |
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
