@@ -19,10 +19,14 @@ import '../../theme/brand.dart';
 /// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
-/// The LiteRT row is a robot policy's output (docs/formats.md, *A VLA policy*):
-/// `model.tflite` for LiteRT's CompiledModel, not a .litertlm, and an ONNX
-/// graph that is not an ONNX Runtime GenAI folder, so both are named in that
-/// row rather than in the two rows of the language-model formats.
+/// The LiteRT and ONNX Runtime rows are a robot policy's output
+/// (docs/formats.md, *A VLA policy*): `model.tflite` for LiteRT's
+/// CompiledModel, not a .litertlm, and `model.onnx` for ONNX Runtime, not an
+/// ONNX Runtime GenAI folder, so each has a row of its own rather than a place
+/// in the language-model rows. The graph counts are the code's:
+/// `vla_groot.GRAPHS` is four (embed, vision, llm, head) and
+/// `vla_groot_onnx.GRAPHS` five (the head split into head_prefix and
+/// head_step).
 ///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
@@ -155,9 +159,14 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('model.tflite')]),
           Component.text(
             " — a robot policy for LiteRT's CompiledModel: SmolVLA, one file "
-            'per recipe, or one ONNX graph per recipe for ONNX Runtime; '
-            'GR00T N1.7, four graphs per recipe, or five ONNX graphs per '
-            'recipe',
+            'per recipe; GR00T N1.7, four graphs per recipe',
+          ),
+        ]),
+        _row('ONNX Runtime', [
+          span(classes: 'mono', [Component.text('model.onnx')]),
+          Component.text(
+            ' — a robot policy for ONNX Runtime: SmolVLA, one graph per '
+            'recipe; GR00T N1.7, five graphs per recipe',
           ),
         ]),
         _row('ONNX Runtime GenAI', [
