@@ -43,6 +43,10 @@ String _text(String html) => html
     .replaceAll('&#39;', "'")
     .replaceAll('&amp;', '&');
 
+/// The held-out split of the banking77 runs, as the second family's section
+/// names it beside `mteb/banking77`.
+const _banking77Split = '0c7505b2b6f69ab1';
+
 void main() {
   final root = _root();
   final measurements = File('${root.path}/MEASUREMENTS.md').readAsStringSync();
@@ -225,6 +229,38 @@ void main() {
       );
     });
 
+    test('the banking77 split is the one the second family names', () {
+      final text = _text(
+        ModelPage.section(LlmModels.measured[1], measurements).body,
+      );
+      expect(LlmModels.measured[1].name, 'Gemma 3 270M');
+      expect(text, allOf(contains('banking77'), contains(_banking77Split)));
+    });
+
+    test('a description names the task its section measured', () {
+      for (final entry in kModelPages.where((e) => e.tab == ModelsTab.llm)) {
+        final text = _text(ModelPage.section(entry.run, measurements).body);
+        final description = modelPageDescription(entry);
+        if (modelTask(entry.run).contains('banking77')) {
+          // By name, or by the split the second family's banking77 run made.
+          expect(
+            text,
+            anyOf(contains('banking77'), contains(_banking77Split)),
+            reason: entry.run.name,
+          );
+        } else {
+          expect(text, contains('tool'), reason: entry.run.name);
+        }
+        final rows = RegExp(
+          r'([\d,]+) held-out rows',
+        ).firstMatch(description)!.group(1)!;
+        expect(text, contains(rows), reason: entry.run.name);
+        for (final format in entry.run.formats) {
+          expect(description, contains(format.label));
+        }
+      }
+    });
+
     test('each page has its own, the description within 155', () {
       final titles = [for (final e in kModelPages) modelPageTitle(e)];
       final descriptions = [
@@ -310,6 +346,34 @@ void main() {
         final text = _text(ModelPage.section(entry.run, measurements).body);
         final name = entry.run.hubId.split('/').last.toLowerCase();
         expect(text.toLowerCase(), contains(name), reason: entry.run.name);
+      }
+    });
+
+    test('point at no section the page does not show', () {
+      // A cut section reads on its own: a sentence naming another section
+      // links it by name, not by where it sits in MEASUREMENTS.md.
+      final positional = RegExp(
+        r'(section|sections|subsection) above|previous section|'
+        r'Everything above|Every section above',
+        caseSensitive: false,
+      );
+      for (final entry in kModelPages) {
+        final section = ModelPage.section(entry.run, measurements);
+        final text = _text(section.body);
+        expect(text, isNot(matches(positional)), reason: entry.run.name);
+        for (final m in RegExp(
+          r'<a href="/measurements#([^"]+)">(above|below)</a>',
+        ).allMatches(section.body)) {
+          expect(section.ids, contains(m.group(1)), reason: entry.run.name);
+        }
+      }
+    });
+
+    test('are introduced by what the card says was measured', () {
+      for (final entry in kModelPages) {
+        final how = ModelPage.measuredHow(entry.run);
+        expect(how, isNot(contains('the same')));
+        expect(pages[entry.path], contains('checkpoint ($how)'));
       }
     });
 

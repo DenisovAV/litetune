@@ -80,6 +80,12 @@ class ModelPage extends StatelessComponent {
         level: 2,
       );
 
+  /// The card's scorer and sample, for a page alone: a card's "the same 600
+  /// held-out rows" means the rows the cards share, which a page does not
+  /// show beside another.
+  static String measuredHow(MeasuredRun run) =>
+      run.how.replaceFirst('the same ', '');
+
   static const _newTab = {'target': '_blank', 'rel': 'noopener'};
 
   @override
@@ -140,7 +146,7 @@ class ModelPage extends StatelessComponent {
           p(classes: 'model-page-source', [
             Component.text(
               'Below, the section of the measurements page that measured '
-              'this checkpoint, as it is written there: ',
+              'this checkpoint (${measuredHow(run)}), as it is written there: ',
             ),
             a(href: full, [Component.text('read it in place')]),
             Component.text(', beside every other run.'),

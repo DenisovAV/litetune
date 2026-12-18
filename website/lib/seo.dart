@@ -187,23 +187,37 @@ String modelPageHeading(ModelPageEntry entry) {
 String modelPageTitle(ModelPageEntry entry) =>
     '${modelPageHeading(entry)} — litetune';
 
-/// A model page's description: what the section under it measured, no score.
+/// A model page's description: the task its run measured, the formats
+/// litetune converts it to, the held-out count, and no score.
+///
+/// The task is read off the card's scorer: every exact-text card is a
+/// banking77 fine-tune and FunctionGemma's tool-call card a tool-call one
+/// (`model_pages_test.dart` holds each page's section to the word); the
+/// count is the card's own (`how`).
 String modelPageDescription(ModelPageEntry entry) {
-  final name = entry.run.name;
-  final formats = _list([for (final format in entry.run.formats) format.label]);
+  final run = entry.run;
+  final formats = _list([for (final format in run.formats) format.label]);
+  final rows = RegExp(r'([\d,]+) held-out rows').firstMatch(run.how)?.group(1);
+  final measured = rows == null ? '' : ' on $rows held-out rows';
   return switch (entry.tab) {
     ModelsTab.llm =>
-      '$name fine-tuned and converted for on-device use: what conversion '
-          'cost against the float model on held-out rows, with intervals.',
+      '${run.name} fine-tuned ${modelTask(run)}, converted to $formats: '
+          'conversion cost$measured, with intervals.',
     ModelsTab.embeddings =>
-      '$name fine-tuned as an on-device decider and converted: what '
-          'conversion cost against the float model on held-out rows, with '
-          'intervals.',
+      '${run.name} fine-tuned as an on-device decider, written into a '
+          '$formats file: what conversion cost$measured, with intervals.',
     ModelsTab.robots =>
-      '$name converted by litetune to $formats: task success in LIBERO '
+      '${run.name} converted by litetune to $formats: task success in LIBERO '
           'against the float policy, with intervals.',
   };
 }
+
+/// What a language model's measured run was fine-tuned for, from its scorer.
+String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
+    ? 'for tool calls'
+    : run.how.startsWith('exact-text')
+    ? 'as a banking77 intent classifier'
+    : throw StateError('${run.name}: no task for the scorer "${run.how}"');
 
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.
