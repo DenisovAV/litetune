@@ -6060,8 +6060,8 @@ LeRobot's `get_action`; the chained numbers over the normalised chunk, mean |act
 | int8 | 3.15 GB | 1.41 / 9.4e-3 | 8.56 / 0.082 | 0.043 / 8.1e-4 | 0.094 / 8.4e-4 | 0.664 / 6.4e-3 | 0.995 |
 | int4 | 1.89 GB | 6.29 / 0.105 | 178 / 0.744 | 0.85 / 0.014 | 0.59 / 0.013 | 1.63 / 0.037 | 0.950 |
 
-`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, activations
-float32), converted again on the same host by a later build. The first build's `int8` was
+`int8` and `int4` here are weight-only `MatMulNBits` (8 and 4 bits, blocks of 32, `accuracy_level`
+unset, so activations float32), converted again on the same host by a later build. The first build's `int8` was
 `quantize_dynamic`, which quantizes the activations at run time: vision 9.67 / 0.128, llm 189 /
 1.18, chained 1.91 / 0.043, cosine 0.934. Counted in the written graphs, both builds quantized every
 weight-reading MatMul (vision 105, llm 112, head_prefix 58, head_step 166 and its 35 Gemms); the
@@ -6073,6 +6073,13 @@ far as LiteRT's int4 (1.74 / 0.035), its error in the vision tower and the langu
 call on the CPU (median, 64 threads): fp32 vision 0.39 s, llm 0.32 s, head_prefix 0.18 s,
 head_step 0.10 s a step; weight-only int8 vision 0.77 s, llm 0.56 s, head_prefix 1.16 s, head_step
 1.17 s a step, slower than fp32 on this CPU.
+
+litetune now writes `int8` at `accuracy_level` 4, which lets ONNX Runtime quantize each
+`MatMulNBits`' float32 input to int8 to compute it. Converted that way by 0.12.3's code with only
+the level changed, and timed graph by graph on an x86 CPU at 4 threads, one observation (vision,
+llm, head_prefix, four head_step calls) took 3.10 s against fp32's 2.95 s and the unset level's
+10.17 s. In LIBERO, as below, it succeeded in 0.94, as the unset level did; neither cost
+resolves. `int4` at level 4 was neither faster nor closer, so it stays unset.
 
 The four folders were then measured by `verify --scorer action --limit 2 --backend cpu` on the
 same host, with the protocol of *Task success in LIBERO* above (libero_spatial, 100 episodes a

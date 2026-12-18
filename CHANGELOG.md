@@ -39,6 +39,7 @@ Newest first. Full notes for each release are on
 - `prepare` of a robot dataset writes only into a new or empty `--output-dir` or one it recorded in `.litetune-prepare-run`, never through a link, and `split.json` takes the folder's normal file mode; a folder an earlier version prepared is refused, so name a new one (#TBD).
 - `tune` of a robot policy from a Hub id reads the base from the cached snapshot with `HF_HUB_OFFLINE` set or the Hub unreachable, and records that snapshot's commit (#TBD).
 - `tune` of a robot policy records no `scheduler_decay_lr` for GR00T, which is not given one, and says "training completed" only on a run that trained (#TBD).
+- `convert onnx` int8 of SmolVLA and GR00T N1.7 now writes `MatMulNBits` at `accuracy_level` 4, which lets ONNX Runtime compute it in int8; converting a 0.12.3 int8 file again makes it faster (#TBD).
 
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).

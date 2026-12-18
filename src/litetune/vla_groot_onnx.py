@@ -31,16 +31,17 @@ the five chained against `predict_action_chunk` with the same noise, by max and 
 the cosine NVIDIA reports. Every graph carries its weights as external data (`<graph>.onnx.data`):
 the head is 4.6 GB in float32, over protobuf's 2 GB.
 
-Recipes, each made from the float32 graphs by ONNX Runtime's tools: `fp32`; `fp16`, float16
-weights read through a Cast to float32 (the LiteRT `weight_only_wf16_fc_afp32` meaning); `int8`
-and `int4`, weight-only `MatMulNBits` (8 and 4 bits, symmetric, blocks of 32, activations float32)
-of every MatMul and Gemm weight, after each graph's Transposes of initializers are folded into
-constant weights and its constant Gemms made MatMuls (ONNX Runtime's weight quantizers take a
-MatMul only, and only when its weight is an initializer), the folded graph checked against the
-float graph first; the embedding table 8-bit in both (`quantize_dynamic` of a Gather writes it
-uint8 behind a DequantizeLinear). Each written graph is audited against its recipe: a MatMul or
-Gemm that still reads a constant weight in float, directly or through a Transpose, fails it. The
-export runs in `envs.VLA_GROOT`.
+Recipes, each made from the float32 graphs by ONNX Runtime's tools: `fp32`; `fp16`, float16 weights
+read through a Cast to float32 (the LiteRT `weight_only_wf16_fc_afp32` meaning); `int8` and `int4`,
+`MatMulNBits` (8- and 4-bit weights, symmetric, blocks of 32) of every MatMul and Gemm weight, int8
+at `accuracy_level` 4 (ONNX Runtime may quantize each MatMulNBits' float32 input to int8 to compute
+it), int4 with the level unset (float32 compute), after each graph's Transposes of initializers are
+folded into constant weights and its constant Gemms made MatMuls (ONNX Runtime's weight quantizers
+take a MatMul only, and only when its weight is an initializer), the folded graph checked against
+the float graph first; the embedding table 8-bit in both (`quantize_dynamic` of a Gather writes it
+uint8 behind a DequantizeLinear). Each written graph is audited against its recipe: a MatMul or Gemm
+that still reads a constant weight in float, directly or through a Transpose, fails it. The export
+runs in `envs.VLA_GROOT`.
 """
 
 from __future__ import annotations
@@ -129,8 +130,12 @@ PROCESSOR_MODEL: Final = vg.PROCESSOR_MODEL
 PATH_LEFT_OUT: Final = vl.PATH_LEFT_OUT
 PUBLISH_WHERE: Final = vl.PUBLISH_WHERE
 
-# Each recipe: what it writes, the op it must leave in the graphs whose weights it covers, and
-# the initializer type those weights must be.
+# Each recipe: what it writes, the op it must leave in the graphs whose weights it covers, the
+# initializer type those weights must be, and for int8 and int4 the MatMulNBits bits and
+# accuracy_level. int8 at level 4 (lora_project measurements/2026-12-17-groot-onnx/acc4): LIBERO
+# 0.94 at both levels, unresolved over 100 episodes; one observation on ONNX Runtime's x86 CPU
+# provider at 4 threads took 3.10 s at level 4, 10.17 s unset and 2.95 s in fp32. int4 at level
+# 4 was neither faster nor more accurate there, so int4 leaves it unset.
 RECIPE_RULES: Final[Mapping[str, Mapping[str, Any]]] = {
     "fp32": {"name": "none", "what": "the float32 export, no quantization"},
     "fp16": {
@@ -141,23 +146,26 @@ RECIPE_RULES: Final[Mapping[str, Mapping[str, Any]]] = {
     },
     "int8": {
         "name": f"matmul_nbits_int8_b{INT4_BLOCK}",
-        "what": "onnxruntime MatMulNBitsQuantizer, weight-only: every MatMul and Gemm weight "
-        f"8-bit symmetric in blocks of {INT4_BLOCK}, activations float32, after constant "
-        "Transposes are folded and constant Gemms made MatMuls; the embedding table 8-bit "
-        "(uint8, as quantize_dynamic writes a Gather's table, read through DequantizeLinear)",
+        "what": "onnxruntime MatMulNBitsQuantizer: every MatMul and Gemm weight 8-bit "
+        f"symmetric in blocks of {INT4_BLOCK}, accuracy_level 4 (int8 compute inside each "
+        "MatMulNBits, float32 everywhere else), after constant Transposes are folded and "
+        "constant Gemms made MatMuls; the embedding table 8-bit (uint8, as quantize_dynamic "
+        "writes a Gather's table, read through DequantizeLinear)",
         "weight_dtype": "UINT8",
         "op": "MatMulNBits",
         "bits": 8,
+        "accuracy_level": 4,
     },
     "int4": {
         "name": f"matmul_nbits_int4_b{INT4_BLOCK}",
         "what": "onnxruntime MatMulNBitsQuantizer, weight-only: every MatMul and Gemm weight "
-        f"4-bit symmetric in blocks of {INT4_BLOCK}, activations float32, after constant "
-        "Transposes are folded and constant Gemms made MatMuls; the embedding table 8-bit as in "
-        "int8",
+        f"4-bit symmetric in blocks of {INT4_BLOCK}, accuracy_level unset (activations "
+        "float32), after constant Transposes are folded and constant Gemms made MatMuls; the "
+        "embedding table 8-bit as in int8",
         "weight_dtype": "UINT8",
         "op": "MatMulNBits",
         "bits": 4,
+        "accuracy_level": None,
     },
 }
 
@@ -599,14 +607,20 @@ def audit_verdict(recipe: str, graph: str, audit: Any) -> Check:
         )
     if "bits" in rule and graph != "embed":
         written, bits = audit.get("matmul_nbits"), audit.get("matmul_nbits_bits")
+        levels = audit.get("matmul_nbits_accuracy_levels")
         others = {k: v for k, v in ops.items() if k in ("MatMulInteger", "DynamicQuantizeLinear")}
-        if written != weights or bits != [rule["bits"]] or others:
+        if (
+            written != weights
+            or bits != [rule["bits"]]
+            or levels != [rule["accuracy_level"]]
+            or others
+        ):
             return Check.failed(
                 name,
                 f"requested {recipe}: the written graph has {written!r} MatMulNBits of bits "
-                f"{bits!r} for the float graph's {weights} constant weights, and {others or 'no'} "
-                f"dynamic quantization ops; each weight must be one {rule['bits']}-bit "
-                "MatMulNBits",
+                f"{bits!r} at accuracy levels {levels!r} for the float graph's {weights} constant "
+                f"weights, and {others or 'no'} dynamic quantization ops; each weight must be one "
+                f"{rule['bits']}-bit MatMulNBits at accuracy level {rule['accuracy_level']}",
                 observed=dict(audit),
             )
     return Check.passed(
@@ -721,6 +735,7 @@ def script_spec(
         "width": WIDTH,
         "opset": OPSET,
         "int4_block": INT4_BLOCK,
+        "accuracy_levels": {r: RECIPE_RULES[r]["accuracy_level"] for r in ("int8", "int4")},
         "answer": str(staging.answer),
     }
 
@@ -1844,11 +1859,12 @@ def folded(np, src, dst):
     return done
 
 
-def nbits(np, src, dst, bits, block, compare):
-    """Weight-only com.microsoft MatMulNBits (onnxruntime's MatMulNBitsQuantizer, `bits` bits,
-    symmetric, blocks of `block` along K, accuracy_level unset: activations stay float32) of the
-    float graph after `folded`. `compare(path)` checks the folded float graph against the float
-    graph before anything is quantized. Returns the fold's record."""
+def nbits(np, src, dst, bits, block, level, compare):
+    """com.microsoft MatMulNBits (onnxruntime's MatMulNBitsQuantizer, `bits`-bit weights,
+    symmetric, blocks of `block` along K, accuracy_level `level`: 4 lets the operator quantize its
+    float32 input to int8 to compute, None leaves it float32) of the float graph after `folded`.
+    `compare(path)` checks the folded float graph against the float graph before anything is
+    quantized. Returns the fold's record."""
     import onnx
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
@@ -1857,7 +1873,7 @@ def nbits(np, src, dst, bits, block, compare):
     fold["parity"] = compare(stage)
     model = onnx.load(str(stage), load_external_data=True)
     quantizer = MatMulNBitsQuantizer(model, bits=bits, block_size=block, is_symmetric=True,
-                                     accuracy_level=None, op_types_to_quantize=("MatMul",))
+                                     accuracy_level=level, op_types_to_quantize=("MatMul",))
     quantizer.process()
     save_with_data(quantizer.model.model, dst)
     del quantizer, model
@@ -1879,10 +1895,10 @@ def copy_graph(src, dst):
 NBITS = {"int8": 8, "int4": 4}
 
 
-def build(np, recipe, g, src, dst, block, compare):
+def build(np, recipe, g, src, dst, block, level, compare):
     """Write `recipe` of graph `g`; the fold's record for int8 and int4 (None otherwise). The
     embed graph's table is 8-bit in both (quantize_dynamic of its Gather); every other graph is
-    MatMulNBits weight-only, 8 or 4 bits, on the folded graph."""
+    MatMulNBits, 8- or 4-bit weights at accuracy_level `level`, on the folded graph."""
     if recipe == "fp32":
         copy_graph(src, dst)
     elif recipe == "fp16":
@@ -1891,7 +1907,7 @@ def build(np, recipe, g, src, dst, block, compare):
         if g == "embed":
             int8_dynamic(src, dst, ["Gather"])
             return None
-        return nbits(np, src, dst, NBITS[recipe], block, compare)
+        return nbits(np, src, dst, NBITS[recipe], block, level, compare)
     else:
         raise ValueError(f"no recipe {recipe!r}")
     return None
@@ -1932,6 +1948,16 @@ def matmul_forms(model):
             bits = next((helper.get_attribute_value(a) for a in n.attribute if a.name == "bits"), 4)
             forms[f"MatMulNBits:{bits}"] += 1
     return dict(sorted(forms.items())), sorted(constant)
+
+
+def accuracy_levels(model):
+    """The accuracy_level of the main graph's MatMulNBits, each level once, unset as None."""
+    from onnx import helper
+
+    found = {next((helper.get_attribute_value(a) for a in n.attribute
+                   if a.name == "accuracy_level"), None)
+             for n in model.graph.node if n.op_type == "MatMulNBits"}
+    return sorted(found, key=str)
 
 
 def audit(src, path, recipe, g):
@@ -1976,6 +2002,7 @@ def audit(src, path, recipe, g):
         block["matmul_nbits"] = sum(v for k, v in after.items() if k.startswith("MatMulNBits:"))
         block["matmul_nbits_bits"] = sorted(
             int(k.split(":")[1]) for k in after if k.startswith("MatMulNBits:"))
+        block["matmul_nbits_accuracy_levels"] = accuracy_levels(model)
     block.update({"quantizable_weights": len(weights), "float_weights": left})
     return block
 
@@ -2100,7 +2127,7 @@ def onnx_recipe(spec, entry, np, torch, inputs, records, lay, post):
             return fold_parity(np, src, path, inputs[g], spec["threads"])
 
         fold = phase("quantize", lambda: build(np, recipe, g, src, dst, spec["int4_block"],
-                                                compare))
+                                                spec["accuracy_levels"].get(recipe), compare))
         block = {"quantize_seconds": time.time() - began, "fold": fold}
         block["dtype_audit"] = phase("audit", lambda: audit(src, dst, recipe, g))
         block["external_data"] = phase("audit", lambda: external_locations(dst))

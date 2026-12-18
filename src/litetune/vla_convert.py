@@ -30,11 +30,13 @@ Recipes, each a rewrite of the fp32 export:
   `HALF_MIN_ELEMENTS` values is stored as float16 and read through a Cast to float32 under its
   own name, so every operator computes as in the fp32 graph. One float16 cannot hold stays
   float32 and is named.
-- `int8`, weight-only 8-bit `MatMulNBits`. The export reads most linear weights through a
+- `int8`, 8-bit `MatMulNBits` weights. The export reads most linear weights through a
   `Transpose` of an initializer, which ONNX Runtime's weight quantizers do not take, so int8
   first folds each such Transpose into a constant weight (`fold_constant_transposes`) and checks
   the folded graph against the fp32 graph (`FOLD_TOLERANCE`); then `MatMulNBitsQuantizer` writes
-  every MatMul with a constant weight as `MatMulNBits` (`INT8_NBITS`), activations float32.
+  every MatMul with a constant weight as `MatMulNBits` (`INT8_NBITS`) with `accuracy_level` 4,
+  which lets ONNX Runtime quantize each MatMulNBits' float32 input to int8, in the same blocks,
+  to compute it; the graph's inputs, outputs and other operators stay float32.
 - `int4`, weight-only int4: every MatMul and Gemm that reads a constant weight (`weight_sites`,
   through a Transpose or not) becomes a com.microsoft `MatMulNBits`, 4 bits, symmetric, blocks
   of `INT4_BLOCK` input columns (a width 32 does not divide, SmolVLA's 720-wide action expert,
@@ -139,17 +141,19 @@ INT4_BLOCK: Final = 32
 HALF_MIN_ELEMENTS: Final = 1024
 PARITY_INPUTS: Final = 4
 PARITY_SEED: Final = 0
-# int8: weight-only com.microsoft MatMulNBits by onnxruntime's MatMulNBitsQuantizer, 8 bits,
-# symmetric, blocks of 32 along K, `accuracy_level` unset (activations stay float32). On
-# lerobot/smolvla_libero's 60 LIBERO frames (2026-12-17), mean |Δ| from torch was 0.0044 with
-# these settings and 0.0316 for the quantize_dynamic recipe it replaces. The file is smaller than
-# fp32 but slower on the CPU: on ONNX Runtime's CPU provider at 4 threads, an action chunk of a
-# LoRA tune of it took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon.
+# int8: com.microsoft MatMulNBits by onnxruntime's MatMulNBitsQuantizer, 8-bit weights,
+# symmetric, blocks of 32 along K, `accuracy_level` 4: the operator may quantize its float32
+# input A to int8 in the same blocks to compute (onnxruntime 1.32.0's description of the
+# attribute). Unset, every call turns the weights back into float32. On a LoRA tune of
+# lerobot/smolvla_libero (lora_project measurements/2026-12-17-smolvla-onnx-acc4), LIBERO over
+# 400 episodes was 0.7825 at level 4 against the float policy's 0.785, a cost that did not
+# resolve (+0.0025 ±0.026); one whole sample_actions call on ONNX Runtime's x86 CPU provider at 4
+# threads took 2.97 s at level 4, 4.01 s unset and 2.56 s in fp32.
 INT8_NBITS: Final[Mapping[str, Any]] = {
     "bits": 8,
     "block_size": 32,
     "symmetric": True,
-    "accuracy_level": None,
+    "accuracy_level": 4,
 }
 # The largest |Δ| allowed between the fp32 graph and the same graph with its Transposes of
 # initializers folded, both in ONNX Runtime's CPU provider on the parity inputs. A transpose
@@ -771,6 +775,7 @@ def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -
     eligible, written = audit.get("eligible_matmuls"), audit.get("matmul_nbits")
     left, by_bits = audit.get("float_matmuls"), audit.get("matmul_nbits_by_bits")
     by_block, by_op = audit.get("matmul_nbits_by_block"), audit.get("float_weights_by_op")
+    by_level = audit.get("matmul_nbits_by_accuracy_level")
     if not (
         _count(eligible)
         and eligible > 0
@@ -778,6 +783,7 @@ def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -
         and isinstance(left, list)
         and isinstance(by_bits, dict)
         and isinstance(by_block, dict)
+        and isinstance(by_level, dict)
         and isinstance(by_op, dict)
         and isinstance(audit.get("constant_gemms"), list)
         and _count(audit.get("subgraphs"))
@@ -803,13 +809,20 @@ def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -
             observed=dict(audit),
         )
     bits, block = str(INT8_NBITS["bits"]), str(INT8_NBITS["block_size"])
-    if written != eligible or by_bits != {bits: written} or by_block != {block: written}:
+    level = str(INT8_NBITS["accuracy_level"])
+    if (
+        written != eligible
+        or by_bits != {bits: written}
+        or by_block != {block: written}
+        or by_level != {level: written}
+    ):
         return Check.failed(
             name,
             f"requested int8, and the written graph has {written} MatMulNBits node(s) (by bits: "
-            f"{by_bits}; by block size: {by_block}) for the fp32 graph's {eligible} MatMuls "
-            f"that read an initializer, directly or through a Transpose, where each must be one "
-            f"{bits}-bit MatMulNBits in blocks of {block}",
+            f"{by_bits}; by block size: {by_block}; by accuracy level: {by_level}) for the fp32 "
+            f"graph's {eligible} MatMuls that read an initializer, directly or through a "
+            f"Transpose, where each must be one {bits}-bit MatMulNBits in blocks of {block} at "
+            f"accuracy level {level}",
             observed=dict(audit),
         )
     return None
@@ -841,9 +854,10 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
             return wrong
         return Check.passed(
             name,
-            f"{audit['matmul_nbits']} {INT8_NBITS['bits']}-bit MatMulNBits for the fp32 graph's "
-            f"{audit['eligible_matmuls']} MatMuls that read an initializer, directly or through "
-            "a Transpose; none of those left float; "
+            f"{audit['matmul_nbits']} {INT8_NBITS['bits']}-bit MatMulNBits at accuracy level "
+            f"{INT8_NBITS['accuracy_level']} for the fp32 graph's {audit['eligible_matmuls']} "
+            "MatMuls that read an initializer, directly or through a Transpose; none of those "
+            "left float; "
             f"initializers: {shown}",
         )
     if recipe == "fp32" and quant > 0:
@@ -1405,7 +1419,8 @@ BUILT_HOW: Final[Mapping[str, str]] = {
     f"{HALF_MIN_ELEMENTS} values in float16, each read through a Cast to float32, external data",
     "int8": "the fp32 export with its Transposes of initializers folded, every MatMul with a "
     "constant weight in MatMulNBits (8 bits, symmetric, blocks of "
-    f"{INT8_NBITS['block_size']}, activations float32), external data",
+    f"{INT8_NBITS['block_size']}, accuracy_level {INT8_NBITS['accuracy_level']}: int8 compute "
+    "inside each MatMulNBits, float32 everywhere else), external data",
     "int4": "the fp32 export with every constant MatMul/Gemm weight in MatMulNBits (4 bits, "
     f"symmetric, blocks of {INT4_BLOCK}) and its other large initializers in float16, external "
     "data",
@@ -1950,9 +1965,9 @@ class Notes(logging.Handler):
 def int8(np, spec, src, dst, names, probes):
     """int8: every Transpose of an initializer folded (`fold_constant_transposes`), the folded
     graph checked against the fp32 graph (`fold_parity`), then every MatMul with a constant
-    weight in com.microsoft MatMulNBits by ONNX Runtime's MatMulNBitsQuantizer, weight-only, as
-    `spec["int8"]` says (8 bits, symmetric, blocks along K); activations stay float32. Returns
-    what the fold did."""
+    weight in com.microsoft MatMulNBits by ONNX Runtime's MatMulNBitsQuantizer, as
+    `spec["int8"]` says (8 bits, symmetric, blocks along K, the accuracy level that lets the
+    operator compute in int8). Returns what the fold did."""
     import onnx
     from onnxruntime.quantization.matmul_nbits_quantizer import (
         DefaultWeightOnlyQuantConfig,
@@ -2119,6 +2134,7 @@ def nbits_coverage(src, path):
 
     by_bits = collections.Counter(attr(n, "bits") for n in nbits)
     by_block = collections.Counter(attr(n, "block_size") for n in nbits)
+    by_level = collections.Counter(attr(n, "accuracy_level") for n in nbits)
     # The float32 weights of the other operators that read one (a Gemm's, an embedding table a
     # Gather reads, a convolution's): what weight-only MatMulNBits leaves in float.
     floats = {t.name for t in written.graph.initializer
@@ -2133,6 +2149,7 @@ def nbits_coverage(src, path):
             "matmul_nbits": len(nbits),
             "matmul_nbits_by_bits": dict(sorted(by_bits.items())),
             "matmul_nbits_by_block": dict(sorted(by_block.items())),
+            "matmul_nbits_by_accuracy_level": dict(sorted(by_level.items())),
             "float_weights_by_op": {op: sorted(v) for op, v in sorted(others.items())},
             "subgraphs": subgraphs(fp32),
             "float_matmuls": sorted({w for _, w in constant_weight_reads(written, "MatMul")}),

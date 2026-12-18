@@ -1123,8 +1123,8 @@ by ONNX Runtime's tools from the float32 export:
 |---|---|
 | `fp32` | the float32 export |
 | `fp16` | float16 weights for every MatMul and Gemm and the embedding table, read through a Cast to float32; float32 compute |
-| `int8` | weight-only `MatMulNBits`, 8 bits, symmetric in blocks of 32, for every MatMul and Gemm weight; activations stay float32; the embedding table 8-bit |
-| `int4` | the same at 4 bits; the table 8-bit |
+| `int8` | `MatMulNBits` with 8-bit weights, symmetric in blocks of 32, for every MatMul and Gemm weight, at `accuracy_level` 4: ONNX Runtime may quantize each one's float32 input to int8 to compute it; the graphs' inputs, outputs and other operators stay float32; the embedding table 8-bit |
+| `int4` | the same at 4 bits, with `accuracy_level` unset: computed in float32; the table 8-bit |
 
 Before `int8` and `int4` quantize, each graph's Transposes of initializers are folded into constant
 weights and its constant Gemms (the timestep and AdaLN linears of `head_step`) are made MatMuls,
@@ -1185,7 +1185,7 @@ made from the fp32 export:
 |---|---|---|
 | `fp32` | the export as it is | standard ONNX operators (opset 18) |
 | `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
-| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in float32, after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8-bit weights, symmetric, blocks of 32, `accuracy_level` 4 (ONNX Runtime may quantize the operator's float32 input to int8 to compute it), after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
 | `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, symmetric (no zero points), blocks of 32 input columns, one float32 scale per row and block, `accuracy_level` unset; SmolVLA's 720-wide action expert padded to whole blocks; each weight packed once for every flow-matching step that reads it. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
 
 The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
@@ -1205,8 +1205,10 @@ For `int8`, the exporter reads most linear weights through a `Transpose`,
 which ONNX Runtime's quantizers skip, so `int8` first folds each `Transpose` of a weight into the
 weight, and publishes nothing unless the folded graph gives the fp32 graph's actions on the
 parity inputs within 1e-4. ONNX Runtime's `MatMulNBitsQuantizer` then writes every `MatMul` that
-reads a weight as a com.microsoft `MatMulNBits`: 8 bits, symmetric, blocks of 32, activations in
-float32. A folder where any such `MatMul` is not an 8-bit `MatMulNBits` is not published, and an
+reads a weight as a com.microsoft `MatMulNBits`: 8-bit weights, symmetric, blocks of 32, at
+`accuracy_level` 4, which lets ONNX Runtime quantize the operator's float32 input to int8 in the
+same blocks to compute it; the graph's inputs, outputs and other operators stay float32. A folder
+where any such `MatMul` is not an 8-bit `MatMulNBits` at that level is not published, and an
 engine that runs the int8 graph needs that operator. The check counts the `MatMul`s of the main
 graph only, so int8 of a graph that holds subgraphs (an `If`, `Loop` or `Scan` body) or local
 functions ends `could_not_check` and is not published; SmolVLA's export holds none. The quantizer
@@ -1215,12 +1217,14 @@ float32, and the report names them by operator: on
 `lerobot/smolvla_libero`, the state projection's `Gemm`, the token and position embedding tables
 a `Gather` reads, and the vision patch embedding's `Conv`.
 
-What int8 buys is size, not speed. On a LoRA tune of `lerobot/smolvla_libero` its weights file is
-0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU it succeeded in 0.7875 of 400 episodes, with
-fp32 at 0.785. On ONNX Runtime's CPU provider with 4 threads it is slower than fp32, because
-`MatMulNBits` with `accuracy_level` unset turns the weights back into float32 inside every call.
-One action chunk took 3.70 s against fp32's 2.50 s on a 128-vCPU Intel Xeon. On an M5
-Pro Mac it took 2.29 s against 1.31 s.
+What int8 buys is size; on a CPU it is close to fp32's speed, not faster. On a LoRA tune of
+`lerobot/smolvla_libero` its weights file is 0.64 GB against fp32's 1.63 GB. In LIBERO on the CPU
+it succeeded in 0.7825 of 400 episodes, with the float policy at 0.785, a cost that does not
+resolve. On ONNX Runtime's CPU provider with 4 threads one action chunk took 2.97 s against
+fp32's 2.56 s on an x86 CPU; for `lerobot/smolvla_libero` itself on an M5 Pro Mac, 1.01 s against
+0.80 s. The int8 of 0.12.3 had `accuracy_level` unset, which turns the weights back into float32
+inside every call: 4.01 s on the same x86 CPU, 1.14 s on the Mac. Converting such a file again
+makes it faster.
 
 An app that runs `model.tflite`, or the ONNX folder's `model.onnx`, whose `convert.json` carries
 the same `interface` block, does what LeRobot's processors do around it, as `convert.json`'s

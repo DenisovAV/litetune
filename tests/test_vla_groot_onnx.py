@@ -113,12 +113,14 @@ AUDITS: dict[str, dict[str, Any]] = {
         "ops": {"MatMulNBits": 30},
         "matmul_nbits": 30,
         "matmul_nbits_bits": [8],
+        "matmul_nbits_accuracy_levels": [4],
     },
     "int4": {
         "initializers_by_dtype": {"FLOAT": 10, "UINT8": 60},
         "ops": {"MatMulNBits": 30},
         "matmul_nbits": 30,
         "matmul_nbits_bits": [4],
+        "matmul_nbits_accuracy_levels": [None],
     },
 }
 
@@ -308,6 +310,7 @@ def test_four_recipes_publish_five_graphs_and_their_weights_each(tmp_path, onnx_
     spec = onnx_run.spec
     assert [r["name"] for r in spec["recipes"]] == list(RECIPES)
     assert spec["opset"] == 18 and spec["int4_block"] == 32 and spec["width"] == WIDTH
+    assert spec["accuracy_levels"] == {"int8": 4, "int4": None}
     assert result.as_dict()["request"]["environment"]["name"] == "vla-groot"
 
 
@@ -451,6 +454,116 @@ def test_a_matmulnbits_count_or_width_that_is_not_the_recipes_fails():
     )
     dynamic = graph_audit("int8", ops={"MatMulNBits": 30, "MatMulInteger": 2})
     assert audit_verdict("int8", "llm", dynamic).outcome is Outcome.FAILED
+
+
+@pytest.mark.parametrize(("recipe", "level"), [("int8", 4), ("int4", None)])
+def test_the_script_quantizes_at_the_accuracy_level_the_spec_gives(tmp_path, recipe, level):
+    ns = _namespace(GROOT_ONNX_EXPORT_SCRIPT)
+    seen = []
+
+    def build(np, recipe, g, src, dst, block, level, compare):
+        seen.append((recipe, g, block, level))
+        raise RuntimeError("stop after the first graph")
+
+    ns["build"] = build
+    spec = {
+        "float_dir": str(tmp_path),
+        "int4_block": 32,
+        "threads": 1,
+        "accuracy_levels": {"int8": 4, "int4": None},
+    }
+    entry = {"name": recipe, "out_dir": str(tmp_path / recipe)}
+    lay = {"num_inference_timesteps": 4, "num_timestep_buckets": 1000}
+    with pytest.raises(ns["Stopped"]):
+        ns["onnx_recipe"](spec, entry, np, None, {}, [], lay, None)
+    assert seen == [(recipe, "embed", 32, level)]
+
+
+def _fake_onnx_modules(monkeypatch: pytest.MonkeyPatch, quantizer: Any = None) -> None:
+    """`onnx` and onnxruntime's MatMulNBitsQuantizer as modules the script imports, for a run
+    without either installed."""
+    import types
+
+    onnx = types.ModuleType("onnx")
+    helper = types.ModuleType("onnx.helper")
+    helper.get_attribute_value = lambda a: a.i  # type: ignore[attr-defined]
+    onnx.helper = helper  # type: ignore[attr-defined]
+    onnx.load = lambda path, load_external_data=True: ("model", str(path))  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnx", onnx)
+    monkeypatch.setitem(sys.modules, "onnx.helper", helper)
+    if quantizer is not None:
+        names = (
+            "onnxruntime",
+            "onnxruntime.quantization",
+            "onnxruntime.quantization.matmul_nbits_quantizer",
+        )
+        for name in names:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        sys.modules[names[2]].MatMulNBitsQuantizer = quantizer  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("level", [4, None])
+def test_nbits_hands_the_quantizer_its_accuracy_level(monkeypatch, tmp_path, level):
+    ns = _namespace(GROOT_ONNX_EXPORT_SCRIPT)
+    asked = []
+
+    class Quantizer:
+        def __init__(self, model: Any, **kw: Any) -> None:
+            asked.append(kw)
+            self.model = type("Wrapped", (), {"model": model})()
+
+        def process(self) -> None:
+            pass
+
+    _fake_onnx_modules(monkeypatch, Quantizer)
+    ns["folded"] = lambda np, src, dst: {"transposes_folded": 0, "gemms_as_matmuls": 0}
+    ns["save_with_data"] = lambda model, dst: None
+    ns["nbits"](np, tmp_path / "llm.onnx", tmp_path / "out.onnx", 8, 32, level, lambda p: {})
+    assert asked == [
+        {
+            "bits": 8,
+            "block_size": 32,
+            "is_symmetric": True,
+            "accuracy_level": level,
+            "op_types_to_quantize": ("MatMul",),
+        }
+    ]
+
+
+def test_the_audit_reads_each_matmulnbits_accuracy_level(monkeypatch):
+    from types import SimpleNamespace as N
+
+    ns = _namespace(GROOT_ONNX_EXPORT_SCRIPT)
+    _fake_onnx_modules(monkeypatch)
+
+    def node(op: str, **attrs: int) -> Any:
+        return N(op_type=op, attribute=[N(name=k, i=v) for k, v in attrs.items()])
+
+    model = N(
+        graph=N(
+            node=[
+                node("MatMulNBits", bits=8, block_size=32, accuracy_level=4),
+                node("MatMulNBits", bits=8, block_size=32),
+                node("MatMul"),
+            ]
+        )
+    )
+    assert ns["accuracy_levels"](model) == [4, None]
+    model.graph.node = model.graph.node[:1]
+    assert ns["accuracy_levels"](model) == [4]
+
+
+@pytest.mark.parametrize(
+    ("recipe", "levels"),
+    [("int8", [None]), ("int8", [None, 4]), ("int8", None), ("int4", [4])],
+)
+def test_a_matmulnbits_accuracy_level_that_is_not_the_recipes_fails(recipe, levels):
+    """int8 computes at accuracy_level 4 (0.12.3's unset level turned the weights back into
+    float32 in every call); int4 leaves it unset."""
+    audit = graph_audit(recipe, matmul_nbits_accuracy_levels=levels)
+    check = audit_verdict(recipe, "llm", audit)
+    assert check.outcome is Outcome.FAILED
+    assert f"at accuracy level {4 if recipe == 'int8' else None}" in check.detail
 
 
 def test_the_fold_is_checked_before_quantizing():
@@ -1034,7 +1147,8 @@ def test_each_recipe_writes_what_its_audit_passes(tmp_path, recipe):
     out.mkdir()
     for g in ("embed", "llm"):
         src, dst = float_dir / f"{g}.onnx", out / f"{g}.onnx"
-        fold = ns["build"](np, recipe, g, src, dst, 32, lambda path: {"max_abs": 0.0})
+        level = {"int8": 4, "int4": None}.get(recipe)
+        fold = ns["build"](np, recipe, g, src, dst, 32, level, lambda path: {"max_abs": 0.0})
         if recipe in ("int8", "int4") and g == "llm":
             assert fold["transposes_folded"] == 1 and fold["gemms_as_matmuls"] == 1
         assert ns["external_locations"](dst) == [f"{g}.onnx.data"]
@@ -1046,8 +1160,8 @@ def test_each_recipe_writes_what_its_audit_passes(tmp_path, recipe):
         assert session.names == (["input_ids"] if g == "embed" else ["x", "t"])
 
 
-@pytest.mark.parametrize(("recipe", "bits"), [("int8", 8), ("int4", 4)])
-def test_int8_and_int4_fold_then_write_every_weight_as_matmulnbits(tmp_path, recipe, bits):
+@pytest.mark.parametrize(("recipe", "bits", "level"), [("int8", 8, 4), ("int4", 4, None)])
+def test_int8_and_int4_fold_then_write_every_weight_as_matmulnbits(tmp_path, recipe, bits, level):
     ns, float_dir, root = _tiny_graphs(tmp_path)
     out = root / recipe
     out.mkdir()
@@ -1059,6 +1173,7 @@ def test_int8_and_int4_fold_then_write_every_weight_as_matmulnbits(tmp_path, rec
         src,
         dst,
         32,
+        level,
         lambda path: ns["fold_parity"](
             np,
             src,
@@ -1075,6 +1190,7 @@ def test_int8_and_int4_fold_then_write_every_weight_as_matmulnbits(tmp_path, rec
         "MatMul:transpose": 1,
     }
     assert audit["forms"]["written"] == {f"MatMulNBits:{bits}": 3}
+    assert audit["matmul_nbits_accuracy_levels"] == [level]
     assert audit["quantizable_weights"] == 3 and audit["float_weights"] == []
     assert "MatMulInteger" not in audit["ops"] and "DynamicQuantizeLinear" not in audit["ops"]
     assert audit_verdict(recipe, "llm", audit).outcome is Outcome.PASSED
