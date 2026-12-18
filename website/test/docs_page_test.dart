@@ -373,6 +373,10 @@ void main() {
         '/measurements',
       );
       expect(
+        from('README.md', '$kSiteOrigin/docs/models#language-models'),
+        '/docs/models#language-models',
+      );
+      expect(
         from('README.md', '$kRepositoryUrl/blob/main/CONTRIBUTING.md'),
         '$kRepositoryUrl/blob/main/CONTRIBUTING.md',
       );
@@ -538,6 +542,15 @@ void main() {
           '${defs.join('\n')}\n';
       final summaries = DocsOverview.summariesIn(fake);
       expect(summaries.keys, names);
+      // README.md links the site's pages, by absolute URL.
+      final onSite = fake.replaceAllMapped(
+        RegExp(
+          r'https://github\.com/DenisovAV/litetune/blob/main/docs/(\w+)\.md',
+        ),
+        (m) => '$kSiteOrigin/docs/${m.group(1)}',
+      );
+      expect(onSite, isNot(fake));
+      expect(DocsOverview.summariesIn(onSite).keys, names);
       expect(DocsOverview.renderSummary(summaries[names[0]]!), 'line 0');
       expect(
         DocsOverview.renderSummary(summaries[names[1]]!),

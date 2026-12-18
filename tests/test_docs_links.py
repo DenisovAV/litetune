@@ -20,6 +20,9 @@ FILES = [ROOT / "README.md", ROOT / "MEASUREMENTS.md", ROOT / "CHANGELOG.md"] + 
 _HEADING = re.compile(r"^(#{1,6}) (.+?)\s*$")
 _LINK = re.compile(r"\]\(([^)\s]+)\)|^\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
 _BLOB = "https://github.com/DenisovAV/litetune/blob/main/"
+# A docs page on the site: `docs/<name>.md` rendered, its headings given GitHub's ids
+# (website/lib/repo_markdown.dart, `githubSlug`).
+_SITE_DOCS = re.compile(r"https://litetune\.dev/docs/([a-z0-9-]+)(#.*)?$")
 
 
 def _slugs(text: str) -> set[str]:
@@ -65,7 +68,13 @@ def test_every_link_between_the_markdown_files_resolves() -> None:
         for match in _LINK.finditer(source.read_text(encoding="utf-8")):
             # An inline link, or a reference definition `[label]: url`.
             url = match.group(1) or match.group(2)
-            if url.startswith(_BLOB):
+            site = _SITE_DOCS.match(url)
+            if site:
+                # The README's links to the docs: the site's page, whose source is a file here.
+                url = os.path.relpath(ROOT / "docs" / f"{site.group(1)}.md", source.parent) + (
+                    site.group(2) or ""
+                )
+            elif url.startswith(_BLOB):
                 # The README's links: absolute, because PyPI renders it and cannot
                 # resolve a relative one. They name files in this repository.
                 url = os.path.relpath(ROOT / url[len(_BLOB) :], source.parent)
@@ -111,3 +120,13 @@ def test_every_reference_label_is_defined() -> None:
             if m.group(1).lower() not in defined:
                 missing.append(f"{source.relative_to(ROOT)}: [{m.group(1)}]")
     assert not missing, "\n".join(missing)
+
+
+def test_the_readme_links_the_sites_docs_pages() -> None:
+    """Every file in docs/ is a page on litetune.dev (website/lib/docs/docs_index.dart), and
+    the README links that page, absolute because PyPI renders the README too, rather than
+    GitHub's copy of the file."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    on_github = re.findall(re.escape(_BLOB) + r"docs/[^/)\s#]+\.md\S*", readme)
+    assert not on_github, on_github
+    assert "https://litetune.dev/docs/models" in readme

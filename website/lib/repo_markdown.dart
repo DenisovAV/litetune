@@ -16,7 +16,7 @@ import 'package:markdown/markdown.dart' as md;
 
 import 'changelog/changelog_page.dart';
 import 'docs/docs_index.dart';
-import 'seo.dart' show kRepositoryUrl;
+import 'seo.dart' show kRepositoryUrl, kSiteOrigin;
 import 'theme/brand.dart';
 
 /// GitHub's anchor for a heading: lower case, punctuation other than `-` and
@@ -58,7 +58,9 @@ String _unescaped(String text) => text
 /// - anything else in the repository is that path on GitHub's `main`;
 /// - a URL to a file of this repository on GitHub's `main`
 ///   (`https://github.com/DenisovAV/litetune/blob/main/docs/data.md`) is read
-///   as that file's path, so it lands on its page here as a relative link does.
+///   as that file's path, so it lands on its page here as a relative link does;
+/// - a URL on this site (`https://litetune.dev/docs/data#your-data`), which
+///   README.md writes for its docs pages, is that page's path.
 ///
 /// A `?query` on a repository path is dropped: GitHub ignores one on a file
 /// link (`?plain=1` aside, which shows the same file), and no page here reads
@@ -75,6 +77,11 @@ String repoHref(String href, {required String source, required String page}) {
       source: source,
       page: page,
     );
+  }
+  // This site's own pages, written as URLs for the same reason: the path,
+  // so a link between two pages here stays one and the link checks see it.
+  if (href.startsWith('$kSiteOrigin/')) {
+    return href.substring(kSiteOrigin.length);
   }
   if (_hasScheme(href)) return href;
   final hash = href.indexOf('#');

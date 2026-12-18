@@ -72,7 +72,11 @@ class DocsOverview extends StatelessComponent {
       r'^- \[([^\]]+)\](?:\(([^)\s]+)\)|\[([^\]]*)\])?:\s*(.+?)\s*$',
       multiLine: true,
     );
-    final docsFile = RegExp(r'(?:^|/)docs/([^/#?]+)\.md(?:[#?].*)?$');
+    // A file in docs/, by path or GitHub URL, or its page on this site.
+    final docsFile = RegExp(
+      r'(?:(?:^|/)docs/([^/#?]+)\.md|^https://litetune\.dev/docs/([^/#?]+))'
+      r'(?:[#?].*)?$',
+    );
     final summaries = <String, String>{};
     for (final m in bullet.allMatches(section)) {
       final reference = m.group(3);
@@ -81,7 +85,8 @@ class DocsOverview extends StatelessComponent {
           definitions[label(
             reference == null || reference.isEmpty ? m.group(1)! : reference,
           )];
-      final name = url == null ? null : docsFile.firstMatch(url)?.group(1);
+      final match = url == null ? null : docsFile.firstMatch(url);
+      final name = match?.group(1) ?? match?.group(2);
       if (name != null) summaries[name] = '${m.group(4)!}\n\n$definitionLines';
     }
     final missing = [
