@@ -56,6 +56,25 @@ void main() {
     }
   });
 
+  test('the drawing hash is the drawing\'s: update kOgDrawingSource', () {
+    final bytes = [
+      for (final path in ogDrawingFiles) ...File(path).readAsBytesSync(),
+    ];
+    expect(
+      kOgDrawingSource,
+      fnv1a(bytes),
+      reason:
+          'tool/og_models.py, og_fonts.py or a font changed: set '
+          'kOgDrawingSource to the new hash and redraw the images',
+    );
+    // Every face og_fonts.py names is one of the hashed files.
+    final fonts = File('tool/og_fonts.py').readAsStringSync();
+    for (final m in RegExp(r'FONTS / "([^"]+)"').allMatches(fonts)) {
+      expect(ogDrawingFiles, contains('tool/fonts/${m.group(1)}'));
+    }
+    expect(File('tool/fonts/OFL.txt').readAsStringSync(), contains('IBM'));
+  });
+
   test('a changed figure names a new file', () {
     final paths = [for (final e in kModelPages) e.ogImagePath];
     expect(paths.toSet(), hasLength(paths.length));

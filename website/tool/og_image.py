@@ -4,13 +4,10 @@ Run from `website/` when the wording or the palette changes, and commit the PNG
 under a new name (`firebase.json` caches images as immutable; `kOgImagePath` in
 `lib/seo.dart` names the file):
 
-    uv run --with pillow==12.3.0 python tool/og_image.py <font-dir>
+    uv run --no-project --with pillow==12.3.0 python tool/og_image.py
 
-<font-dir> holds `IBMPlexMono-Light.ttf`, `IBMPlexMono-SemiBold.ttf` and
-`IBMPlexSans-Light.ttf` -- the last is the variable `IBMPlexSans[wdth,wght].ttf`
-from github.com/google/fonts, renamed. They are the faces the page loads from
-Google Fonts and are not in this repository. The colours are the ones
-`lib/theme/brand.dart` declares.
+The faces are `tool/og_fonts.py`'s, committed in `tool/fonts/`. The colours are
+the ones `lib/theme/brand.dart` declares.
 """
 
 from __future__ import annotations
@@ -19,6 +16,8 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+
+from og_fonts import MONO_LIGHT, MONO_SEMIBOLD, sans_light
 
 WIDTH, HEIGHT = 1200, 630
 BG = "#0B0B0A"
@@ -39,12 +38,11 @@ TAGLINE = (
 FOOTER = "litetune.dev"
 
 
-def draw(font_dir: Path, out: Path) -> None:
-    lite = ImageFont.truetype(str(font_dir / "IBMPlexMono-Light.ttf"), 132)
-    tune = ImageFont.truetype(str(font_dir / "IBMPlexMono-SemiBold.ttf"), 132)
-    sans = ImageFont.truetype(str(font_dir / "IBMPlexSans-Light.ttf"), 44)
-    sans.set_variation_by_name("Light")
-    mono = ImageFont.truetype(str(font_dir / "IBMPlexMono-Light.ttf"), 30)
+def draw(out: Path) -> None:
+    lite = ImageFont.truetype(str(MONO_LIGHT), 132)
+    tune = ImageFont.truetype(str(MONO_SEMIBOLD), 132)
+    sans = sans_light(44)
+    mono = ImageFont.truetype(str(MONO_LIGHT), 30)
 
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     pen = ImageDraw.Draw(image)
@@ -72,6 +70,6 @@ def draw(font_dir: Path, out: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 1:
         sys.exit(__doc__)
-    draw(Path(sys.argv[1]), Path(__file__).resolve().parent.parent / "web/images/og-image-2.png")
+    draw(Path(__file__).resolve().parent.parent / "web/images/og-image-2.png")

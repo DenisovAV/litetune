@@ -46,26 +46,48 @@ class ModelPageEntry {
 
   String get _reference => tab == ModelsTab.robots ? 'policy' : 'model';
 
+  /// The label's hue on the share image ([Brand.familyColors]).
+  String get ogHue => Brand.familyColors[ModelFamily.of(run).name]!;
+
   /// The share image, `web/images/og/<slug>-<hash>.png`. The hash is of
-  /// [ogLines], so a changed figure names a new file: `firebase.json` caches
-  /// images for a year, and a redrawn image under the old name would not
-  /// reach anyone who had it. `test/og_images_test.dart` requires the file.
-  String get ogImagePath =>
-      '/images/og/${run.slug}-${_fnv1a(ogLines.join('\n'))}.png';
+  /// everything the image is drawn from -- [ogLines], [ogHue] and the drawing
+  /// itself ([kOgDrawingSource]) -- so any change names a new file:
+  /// `firebase.json` caches images for a year, and a redrawn image under the
+  /// old name would not reach anyone who had it. `test/og_images_test.dart`
+  /// requires the file.
+  String get ogImagePath {
+    final input = [...ogLines, ogHue, kOgDrawingSource].join('\n');
+    return '/images/og/${run.slug}-${fnv1a(utf8.encode(input))}.png';
+  }
 
   /// The image's alt text: what it says, in a sentence.
   String get ogImageAlt =>
       '${run.name} ${ogFormats.replaceFirst('→', 'to')}: '
       '${introOf(run).headline}, against the float $_reference. litetune.';
+}
 
-  /// 32-bit FNV-1a of [text]'s UTF-8 bytes, as eight hex digits.
-  static String _fnv1a(String text) {
-    var hash = 0x811c9dc5;
-    for (final byte in utf8.encode(text)) {
-      hash = ((hash ^ byte) * 0x01000193) & 0xffffffff;
-    }
-    return hash.toRadixString(16).padLeft(8, '0');
+/// The drawing every share image comes out of: FNV-1a of `tool/og_models.py`,
+/// `tool/og_fonts.py` and the fonts in `tool/fonts/`, in that order
+/// (`ogDrawingFiles`). `test/og_images_test.dart` recomputes it, so a change to
+/// the drawing fails until this is updated -- which renames every image.
+const String kOgDrawingSource = '0ac85f49';
+
+/// The files [kOgDrawingSource] is the hash of, relative to `website/`.
+const List<String> ogDrawingFiles = [
+  'tool/og_models.py',
+  'tool/og_fonts.py',
+  'tool/fonts/IBMPlexMono-Light.ttf',
+  'tool/fonts/IBMPlexMono-SemiBold.ttf',
+  'tool/fonts/IBMPlexSans[wdth,wght].ttf',
+];
+
+/// 32-bit FNV-1a of [bytes], as eight hex digits.
+String fnv1a(List<int> bytes) {
+  var hash = 0x811c9dc5;
+  for (final byte in bytes) {
+    hash = ((hash ^ byte) * 0x01000193) & 0xffffffff;
   }
+  return hash.toRadixString(16).padLeft(8, '0');
 }
 
 /// Every model page, in the tabs' order and each tab's card order.
