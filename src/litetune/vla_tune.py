@@ -493,8 +493,9 @@ def train_argv(
 ) -> list[str]:
     """`lerobot-train`'s arguments, without `--policy.pretrained_revision`.
 
-    The script adds the revision once it has resolved the Hub's `main` to a commit; a local
-    policy directory has none. `--policy.input_features=null` and `output_features=null` are
+    The script adds the revision once it has resolved the Hub's `main` to a commit, or, when it
+    read the base from huggingface_hub's cache, gives the cached snapshot folder as
+    `--policy.path` instead (`base_argv`); a local policy directory has none. `--policy.input_features=null` and `output_features=null` are
     what LeRobot's PEFT example passes (`peft_training.mdx:22-23`); `make_policy` then takes the
     features from the dataset (`lerobot/policies/factory.py:338-341`), which is why no camera
     rename map is passed. That is read from the code, not established by a run. `--policy.device`
@@ -688,14 +689,28 @@ def model_config(spec):
     return json.loads(path.read_text(encoding="utf-8")), path.parent.name, None, how
 
 
-def train_env(how):
-    """lerobot-train's environment: this one, with HF_HUB_OFFLINE=1 when the base was read from
-    the cache (`model_config`'s `how`), so the training reads that snapshot rather than asking
-    the Hub again the question it just failed (a 401 on a gated base would end the run as a
-    training failure). None keeps this environment as it is."""
-    if how is None or not how.startswith("cache"):
-        return None
-    return dict(os.environ, HF_HUB_OFFLINE="1")
+def cached_snapshot(spec, sha):
+    """The snapshot folder huggingface_hub's cache holds for the base at commit `sha`, read from
+    the cache alone (`local_files_only`): where `model_config` read the base's config."""
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(spec["model"], "config.json", revision=sha,
+                                local_files_only=True)).parent
+
+
+def base_argv(train_argv, sha, how, snapshot):
+    """lerobot-train's policy arguments for the base: the Hub id at the commit `sha` when the Hub
+    resolved it; the cached snapshot folder as `--policy.path`, with no revision, when the base
+    was read from the cache (`how` "cache: ..."), so training never asks the Hub for the base
+    again (a 401 on a gated base would end the run as a training failure) while the dataset is
+    fetched as it always is. lerobot-train takes a local policy folder as `--policy.path`, as
+    tune does for a local base (`VlaTuneRequest.policy_path`)."""
+    if how is not None and how.startswith("cache"):
+        return [f"--policy.path={snapshot}" if a.startswith("--policy.path=") else a
+                for a in train_argv]
+    if sha is not None:
+        return [*train_argv, f"--policy.pretrained_revision={sha}"]
+    return list(train_argv)
 
 
 def width_problem(config, widths):
@@ -865,17 +880,17 @@ def main():
         print(problem, file=sys.stderr)
         sys.exit(REFUSED_EXIT)
 
+    snapshot = cached_snapshot(spec, sha) if how is not None and how.startswith("cache") else None
+    policy_args = base_argv(spec["train_argv"], sha, how, snapshot)
     if kind == "groot":
-        argv = [sys.executable, __file__, "--lerobot-train", *spec["train_argv"]]
+        argv = [sys.executable, __file__, "--lerobot-train", *policy_args]
     else:
-        argv = [sys.executable, "-m", spec["train_module"], *spec["train_argv"]]
-    if sha is not None:
-        argv.append(f"--policy.pretrained_revision={sha}")
+        argv = [sys.executable, "-m", spec["train_module"], *policy_args]
     result.update(stage="train", argv=argv[3:])
     write(out, result)
     started = time.perf_counter()
     with open(spec["train_log"], "w", encoding="utf-8", errors="replace") as log:
-        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, env=train_env(how))
+        proc = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
     result["train_seconds"] = time.perf_counter() - started
     text = Path(spec["train_log"]).read_text(encoding="utf-8", errors="replace")
     result["train_loss_last"], result["train_loss_line"] = last_loss(text)

@@ -671,9 +671,10 @@ Before you start:
   from `lerobot/smolvla_base`. It passes LeRobot no camera rename map and lets LeRobot take the
   input features, cameras included, from your dataset, as LeRobot's PEFT example does; that is
   read from LeRobot's code, not established by a run. With `HF_HUB_OFFLINE=1` set, or when the
-  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds,
-  and `litetune.json` records that snapshot's commit as `base_revision` and where it came from
-  as `base_revision_source`.
+  Hub does not answer, a Hub id's base is read from the snapshot huggingface_hub's cache holds
+  and LeRobot trains from that snapshot's folder; `litetune.json` records the Hub id as
+  `base_model`, the snapshot's commit as `base_revision` and where it came from as
+  `base_revision_source`. The dataset is fetched as on any run.
 - **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
   instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.

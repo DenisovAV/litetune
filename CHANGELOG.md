@@ -10,7 +10,7 @@ Newest first. Full notes for each release are on
 - `convert onnx` int4 of a robot policy is rounded to nearest with the reason, marked `!`, when its GPTQ calibration cannot run or raises, as `convert litertlm` does, and a stopped phase's reason keeps the error itself (#TBD).
 - `prepare` of a robot dataset with no `action` feature or no camera fails with the reason, saying when a `split.json` left from an earlier run is still in the folder, and `tune` fails before training on a state or action wider than the base policy takes (#TBD).
 - `prepare` of a robot dataset writes only into a new or empty `--output-dir` or one it recorded in `.litetune-prepare-run`, never through a link, and `split.json` takes the folder's normal file mode; a folder an earlier version prepared is refused, so name a new one (#TBD).
-- `tune` of a robot policy from a Hub id reads the base from the cached snapshot with `HF_HUB_OFFLINE` set or when asking the Hub fails, trains from that snapshot offline, and records its commit (#TBD).
+- `tune` of a robot policy from a Hub id reads the base from the cached snapshot with `HF_HUB_OFFLINE` set or when asking the Hub fails, trains from that snapshot folder without asking the Hub for the base again, and records its commit (#TBD).
 - `tune` of a robot policy records no `scheduler_decay_lr` for GR00T, which is not given one, and says "training completed" only on a run that trained (#TBD).
 
 ## 0.12.3 — 2026-12-17
