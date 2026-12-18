@@ -66,7 +66,7 @@ def _int8(**over: Any) -> dict[str, Any]:
 def test_the_int8_audit_passes_what_the_recipe_writes_and_records_the_counts():
     check = audit_verdict("int8", _int8())
     assert check.outcome is Outcome.PASSED
-    assert "1269 8-bit MatMulNBits for the fp32 graph's 1269 MatMuls" in check.detail
+    assert "1269 8-bit MatMulNBits at accuracy level 4 for the fp32 graph's 1269" in check.detail
 
 
 @pytest.mark.parametrize(
@@ -101,12 +101,16 @@ def test_the_int8_audit_passes_what_the_recipe_writes_and_records_the_counts():
                 "matmul_nbits": 108,
                 "matmul_nbits_by_bits": {"8": 108},
                 "matmul_nbits_by_block": {"32": 108},
+                "matmul_nbits_by_accuracy_level": {"4": 108},
             },
             "108 MatMulNBits node(s)",
         ),
         # The right count at the wrong width, or in the wrong blocks.
         ({"matmul_nbits_by_bits": {"4": 1269}}, "each must be one 8-bit MatMulNBits"),
         ({"matmul_nbits_by_block": {"128": 1269}}, "in blocks of 32"),
+        # 0.12.3's int8: the level unset, every call turning its weights back into float32.
+        ({"matmul_nbits_by_accuracy_level": {"None": 1269}}, "at accuracy level 4"),
+        ({"matmul_nbits_by_accuracy_level": {"4": 1268, "None": 1}}, "at accuracy level 4"),
     ],
 )
 def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_path, over, said):
@@ -126,6 +130,7 @@ def test_the_int8_audit_fails_unless_every_eligible_matmul_is_8_bit(run, tmp_pat
         {"float_matmuls": None},
         {"matmul_nbits_by_bits": None},
         {"matmul_nbits_by_block": None},
+        {"matmul_nbits_by_accuracy_level": None},
         {"float_weights_by_op": None},
         # Without it a Gemm left float would go unnamed.
         {"constant_gemms": None},
@@ -173,7 +178,7 @@ def test_the_fold_is_a_check_of_its_own_before_the_audit(run, tmp_path):
     assert names.index(FOLD) < names.index(AUDIT)
     assert "189 Transpose(s) of initializers folded" in _detail(result, FOLD)
     assert run.spec["int8"] == dict(INT8_NBITS) and run.spec["fold_tolerance"] == FOLD_TOLERANCE
-    assert INT8_NBITS == {"bits": 8, "block_size": 32, "symmetric": True, "accuracy_level": None}
+    assert INT8_NBITS == {"bits": 8, "block_size": 32, "symmetric": True, "accuracy_level": 4}
 
 
 @pytest.mark.parametrize(
@@ -355,7 +360,11 @@ def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_elig
                 ["a", "w2_q", "w2_s"],
                 ["b"],
                 name="mm2",
-                attribute=[_Attr("bits", i=8), _Attr("block_size", i=32)],
+                attribute=[
+                    _Attr("bits", i=8),
+                    _Attr("block_size", i=32),
+                    _Attr("accuracy_level", i=4),
+                ],
             ),
             _Node("MatMul", ["b", "a"], ["c"], name="attention"),
             _Node("Gemm", ["c", "w3"], ["y"], name="gemm"),
@@ -372,6 +381,7 @@ def test_the_audit_counts_matmuls_that_read_a_weight_through_a_transpose_as_elig
         "matmul_nbits": 1,
         "matmul_nbits_by_bits": {"8": 1},
         "matmul_nbits_by_block": {"32": 1},
+        "matmul_nbits_by_accuracy_level": {"4": 1},
         "float_weights_by_op": {"Gemm": ["w3"]},
         "subgraphs": 0,
         "float_matmuls": ["w1"],
@@ -514,7 +524,7 @@ def test_int8_asks_the_quantizer_for_8_bit_symmetric_blocks_of_32(monkeypatch, t
     go()
     (config,) = [c[2] for c in calls if c[0] == "quantizer"]
     assert isinstance(config, _Config)
-    assert config.kw == {"block_size": 32, "is_symmetric": True, "accuracy_level": None, "bits": 8}
+    assert config.kw == {"block_size": 32, "is_symmetric": True, "accuracy_level": 4, "bits": 8}
 
 
 def test_int8_stops_before_quantizing_when_the_fold_changed_the_graph(monkeypatch, tmp_path):

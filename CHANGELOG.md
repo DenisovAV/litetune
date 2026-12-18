@@ -3,6 +3,9 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `convert onnx` int8 of SmolVLA and GR00T N1.7 now writes `MatMulNBits` at `accuracy_level` 4, which lets ONNX Runtime compute it in int8; converting a 0.12.3 int8 file again makes it faster (#TBD).
+
 ## 0.12.3 — 2026-12-17
 - Convert again any SmolVLA ONNX `int8` made by 0.12.2 or earlier: `convert onnx` int8 now quantizes every weight-reading MatMul (weight-only 8-bit `MatMulNBits` after folding the exporter's transposes), where it used to quantize only the language model's layers (#204).
 - Run `verify` again where a gate passed with no, one or two discordant rows: the paired interval is now at least 3/n and at most 1 (#204).

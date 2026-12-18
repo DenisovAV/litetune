@@ -142,6 +142,7 @@ def _audit(recipe: str) -> dict[str, Any]:
             "matmul_nbits": 1269,
             "matmul_nbits_by_bits": {"8": 1269},
             "matmul_nbits_by_block": {"32": 1269},
+            "matmul_nbits_by_accuracy_level": {"4": 1269},
             "float_weights_by_op": {
                 "Conv": ["m.vision.patch_embedding.weight"],
                 "Gather": ["m.text.embed_tokens.weight", "m.vision.position_embedding.weight"],
@@ -394,7 +395,7 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
         nbits = report["exporter"]["matmul_nbits"]
         if recipe == "int8":
             assert nbits["bits"] == 8 and nbits["block_size"] == 32
-            assert nbits["symmetric"] is True and nbits["accuracy_level"] is None
+            assert nbits["symmetric"] is True and nbits["accuracy_level"] == 4
             assert nbits["fold"] == _fold()
             assert "vla onnx fold int8" in names
         else:
