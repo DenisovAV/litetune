@@ -393,8 +393,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
             "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
-            "policy goes the same way, to LiteRT (SmolVLA also to ONNX), compared on its actions "
-            "and in a simulator."
+            "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
+            "simulator."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -462,8 +462,8 @@ def _add_verify(sub) -> None:
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
-            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, or GR00T N1.7's "
-            "LiteRT graphs), scored by action"
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA or GR00T N1.7), "
+            "scored by action"
         ),
     )
     verify.add_argument(
@@ -744,9 +744,9 @@ def _add_prepare(sub) -> None:
         required=True,
         type=Path,
         help=(
-            "where the splits are written. For JSONL rows: a new or empty folder, or one an "
-            "earlier prepare wrote, whose files it replaces only while they are the ones it "
-            "recorded; any other is refused"
+            "where the splits are written: a new or empty folder, or one an earlier prepare "
+            "wrote, whose files it replaces only while they are the ones it recorded; any other "
+            "is refused. A link given here is followed once; a link below it is refused"
         ),
     )
     prep.add_argument(
@@ -958,7 +958,8 @@ def _add_tune(sub) -> None:
     tune.add_argument(
         "--learning-rate",
         type=float,
-        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 and 1e-3)",
+        help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7)",
     )
     tune.add_argument(
         "--epochs",
@@ -1157,9 +1158,9 @@ def _add_convert(sub) -> None:
         "(convert onnx); a robot policy to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
-            f"{CONVERT_FORMATS}. A SmolVLA robot policy takes both: a LiteRT file for "
-            "LiteRT's CompiledModel, or an ONNX graph; a GR00T N1.7 policy takes litertlm, four "
-            "LiteRT graphs."
+            f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
+            "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
+            "graphs or five ONNX graphs per recipe."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
