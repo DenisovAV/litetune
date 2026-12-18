@@ -28,7 +28,8 @@ class RobotModels extends StatelessComponent {
         'policy, as LeRobot fine-tuned it on lerobot/libero. It reads two '
         "camera images, the robot's state and an instruction and writes a "
         'chunk of actions. litetune converts it into one LiteRT file per '
-        "recipe for LiteRT's CompiledModel, and compares each with the float "
+        "recipe for LiteRT's CompiledModel, or one ONNX graph per recipe for "
+        'ONNX Runtime, and compares each with the float '
         "policy on recorded frames and in LIBERO's simulator.",
     hubId: 'lerobot/smolvla_libero',
     revision: '1611e7bf',
@@ -47,7 +48,8 @@ class RobotModels extends StatelessComponent {
         'policy, as NVIDIA fine-tuned it on LIBERO-Spatial. It reads two '
         "camera images, the robot's state and an instruction and writes a "
         'chunk of actions. litetune converts it into four LiteRT graphs per '
-        "recipe for LiteRT's CompiledModel, and compares them with the float "
+        "recipe for LiteRT's CompiledModel, or five ONNX graphs per recipe for "
+        'ONNX Runtime, and compares them with the float '
         "policy on recorded frames and in LIBERO's simulator.",
     hubId: 'nvidia/gr00t17-lerobot-libero_spatial-640',
     revision: null,
@@ -76,7 +78,9 @@ class RobotModels extends StatelessComponent {
       "the float policy in LIBERO, both on an x86 host's CPU, and offline on "
       "recorded frames on a Mac's CPU and GPU. GR00T N1.7's fp32, fp16, int8 "
       "and int4 graphs were compared in LIBERO on one suite, both on an x86 "
-      "host's CPU, and offline on a Mac's CPU and GPU. ";
+      "host's CPU, and offline on a Mac's CPU and GPU. SmolVLA's fp16 and "
+      "int4 ONNX graphs, and GR00T N1.7's fp32, fp16, int8 and int4 ONNX "
+      "graphs, were compared in LIBERO on an x86 host's CPU too. ";
 
   @override
   Component build(BuildContext context) {

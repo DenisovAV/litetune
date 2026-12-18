@@ -204,8 +204,8 @@ its action head was trained on.
 - **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
 
 Measured: `nvidia/gr00t17-lerobot-libero_spatial-640` converted and verified, fp32, fp16, int8 and
-int4 with no resolved cost on 100 LIBERO-Spatial episodes, and all four recipes offline on a Mac's
-CPU and Metal GPU
+int4 with no resolved cost on 100 LIBERO-Spatial episodes, as LiteRT graphs and as ONNX graphs,
+and the four LiteRT recipes offline on a Mac's CPU and Metal GPU
 ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero),
 [GR00T N1.7](limitations.md#gr00t-n17)).
 

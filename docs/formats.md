@@ -14,7 +14,7 @@ In reading order:
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
-  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs per recipe.
+  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 

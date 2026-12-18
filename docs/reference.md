@@ -127,8 +127,9 @@ The table lists the main ones. The others, none of them measured for size: `trai
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
 LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-litert-export`
 (`convert litertlm` of a policy) and `vla-sim` (`vla`'s pins with LIBERO and MuJoCo, the closed
-loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers and
-ai-edge-litert: `tune`, `convert litertlm` and the offline half of `verify`) and `vla-groot-sim`
+loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers,
+ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and the offline half of
+`verify`) and `vla-groot-sim`
 (`vla-groot`'s pins with LIBERO and MuJoCo).
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the

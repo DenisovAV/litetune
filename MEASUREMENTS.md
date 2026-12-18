@@ -20,7 +20,7 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
 GPUs, LoRA files, ONNX folders and `.litertlm` files with float32 and float16
 weights. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
-converted to LiteRT and measured by the tasks they complete in LIBERO's simulator.
+converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
 what reproduced, what did not, and which published claims were withdrawn.

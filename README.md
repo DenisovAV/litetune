@@ -102,8 +102,8 @@ model all five. Each is separate because each fails differently, and a single
   merged Hugging Face checkpoint lands in `<output-dir>/model`
   ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
-  folder (`convert onnx`), across quantization recipes; a robot policy to a LiteRT file or an
-  ONNX graph
+  folder (`convert onnx`), across quantization recipes; a robot policy to LiteRT or ONNX
+  files
 - **verify** — compare the converted model with its float reference before you ship
 - **bundle** — package the artifact with what was measured about it
 

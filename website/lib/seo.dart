@@ -64,8 +64,8 @@ const String kSummary =
     'whole model or a small LoRA file on a shared base, or ONNX Runtime GenAI — '
     'and checks the converted file against the model it came from, on CPU, GPU '
     'and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT '
-    '(SmolVLA also to ONNX), checked on its actions and on the tasks it '
-    'completes in a simulator.';
+    'or ONNX, checked on its actions and on the tasks it completes in a '
+    'simulator.';
 
 /// Each page's `<title>` and meta description. Public because `/llms.txt`
 /// describes the pages with the same words.
@@ -148,13 +148,12 @@ final String kEmbeddingsDescription =
     'decider on text or pictures, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
 
-/// What the two cards say: SmolVLA and GR00T N1.7 converted to LiteRT and
-/// checked against the float policy offline and by task success in LIBERO
-/// (`RobotModels.summary`).
+/// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
+/// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
+/// measures both formats on both policies).
 const String kRobotsDescription =
-    'SmolVLA and GR00T N1.7, robot policies, converted to LiteRT and checked '
-    "against the float policy offline and by task success in LIBERO's "
-    'simulator.';
+    'SmolVLA and GR00T N1.7 robot policies, converted to LiteRT and ONNX, '
+    'checked against the float policy offline and by task success in LIBERO.';
 
 /// `/docs`, the overview: the eight pages in reading order, named by what
 /// README.md's *Docs* list names them for.
