@@ -128,6 +128,14 @@ class ModelPage extends StatelessComponent {
   static String measuredHow(MeasuredRun run) =>
       run.how.replaceFirst('the same ', '');
 
+  /// An intro's text with each `` `x` `` as code, the way the measurements
+  /// below it show a recipe or a file name.
+  static List<Component> introComponents(String text) => [
+    for (final (i, part) in text.split('`').indexed)
+      if (part.isNotEmpty)
+        i.isOdd ? code([Component.text(part)]) : Component.text(part),
+  ];
+
   static const _newTab = {'target': '_blank', 'rel': 'noopener'};
 
   @override
@@ -150,7 +158,7 @@ class ModelPage extends StatelessComponent {
           ]),
           ModelFamily.of(run).tag(),
           h1(classes: 'model-page-title', [Component.text(heading)]),
-          p(classes: 'model-page-what', [Component.text(introOf(run).text)]),
+          p(classes: 'model-page-what', introComponents(introOf(run).text)),
           dl(classes: 'model-page-facts', [
             dt([Component.text('Checkpoint')]),
             dd(classes: 'model-page-id', [Component.text(run.hubId)]),
@@ -245,6 +253,13 @@ class ModelPage extends StatelessComponent {
       fontSize: 1.05.rem,
       margin: Margin.zero,
       raw: const {'line-height': '1.65', 'max-width': '62ch'},
+    ),
+    css('.model-page-what code').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.85.em,
+      color: Brand.ink,
+      backgroundColor: Brand.surface,
+      padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
     ),
     css('.model-page-facts').styles(
       display: Display.grid,

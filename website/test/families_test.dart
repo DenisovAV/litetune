@@ -93,7 +93,9 @@ void main() {
         expect(
           card.group(1),
           matches(
-            RegExp(r'<span class="family family-[a-z]+">[A-Za-z0-9]+</span>'),
+            RegExp(
+              r'<span class="family family-[a-z]+" aria-hidden="true">[A-Za-z0-9]+</span>',
+            ),
           ),
         );
       }

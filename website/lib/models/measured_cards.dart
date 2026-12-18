@@ -100,8 +100,14 @@ enum ModelFamily {
   }
 
   /// The label as a component: `<span class="family family-<name>">`.
-  Component tag() =>
-      span(classes: 'family family-$name', [Component.text(label)]);
+  ///
+  /// [hidden] keeps it out of the accessible name of the card link it sits
+  /// in, where the model's own name, which says the family, follows it.
+  Component tag({bool hidden = false}) => span(
+    classes: 'family family-$name',
+    attributes: hidden ? const {'aria-hidden': 'true'} : null,
+    [Component.text(label)],
+  );
 
   /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
   /// the cards and the model pages.
@@ -246,7 +252,7 @@ class MeasuredCards extends StatelessComponent {
 
   Component _card(MeasuredRun model) =>
       a(classes: 'measured-card', href: pagePath(page, model), [
-        ModelFamily.of(model).tag(),
+        ModelFamily.of(model).tag(hidden: true),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named

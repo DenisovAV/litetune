@@ -41,8 +41,8 @@
         ]
       },
       {
-        "comment": "The icons and the manifest keep fixed names, which browsers and the manifest ask for by name, so they cannot be renamed on a change the way og-image-2.png was. A day, not a year: this rule comes after the immutable one for **/*.png and overrides its Cache-Control for these three files.",
-        "source": "/@(apple-touch-icon.png|favicon-48x48.png|site.webmanifest)",
+        "comment": "The icons and the manifest keep fixed names, which browsers and the manifest ask for by name, so they cannot be renamed on a change the way og-image-2.png was. A day, not a year: this rule comes after the immutable one for **/*.png and **/*.svg, and Hosting applies matching rules in order, the later value winning (superstatic's headers middleware); check with `curl -sI https://litetune.dev/apple-touch-icon.png` after a deploy.",
+        "source": "/@(favicon.svg|apple-touch-icon.png|favicon-48x48.png|site.webmanifest)",
         "headers": [
           {
             "key": "Cache-Control",
