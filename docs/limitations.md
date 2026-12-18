@@ -557,9 +557,10 @@ on the GPU and its first message failed.
   rounded to nearest, the ONNX `int4` cost +0.3075
   ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-fp16-and-int4)).
 - **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
-  ran on the CPU against the float policy (0.785 of 400 LIBERO episodes):
+  ran on the CPU against the float policy, which succeeded in 0.7850 (±0.0403) of its LIBERO
+  episodes, 400 per side:
   - ONNX fp32 succeeded in 0.79;
-  - ONNX int8 succeeded in 0.7825 (a paired difference of +0.0025 ± 0.026, which does not
+  - ONNX int8 succeeded in 0.7825 (a paired difference of +0.0025 ±0.0264, which does not
     resolve);
   - the int8 `quantize_dynamic` wrote in 0.12.2 and earlier succeeded in 0.615. Convert those again.
 
