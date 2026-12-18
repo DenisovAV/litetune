@@ -53,7 +53,8 @@ String _unescaped(String text) => text
 ///   `/measurements` and `CHANGELOG.md` is `/changelog`, fragment kept;
 /// - `README.md` is the repository's front page on GitHub, which renders it
 ///   and gives its headings the same anchors -- but for its quickstart
-///   section, which is a page here ([Quickstart]);
+///   section's own heading, which is a page here ([Quickstart]); a link to a
+///   heading inside that section still goes to GitHub, which has it too;
 /// - anything else in the repository is that path on GitHub's `main`;
 /// - a URL to a file of this repository on GitHub's `main`
 ///   (`https://github.com/DenisovAV/litetune/blob/main/docs/data.md`) is read
@@ -172,12 +173,18 @@ class RepoMarkdown {
   /// is the [title], as a file's `# ` heading is, and at 2 it opens the
   /// [body] under a page's own `<h1>`. A heading the shift would take past
   /// `h6` stays an `h6`. Refused when no heading has the id.
+  ///
+  /// [elsewhere], when given, is where the file's own page is, for a section
+  /// shown at [page] without the rest of its file: a bare `#x` naming a
+  /// heading outside the section goes to `[elsewhere]#x` rather than to
+  /// `[page]#x`, which would name nothing.
   factory RepoMarkdown.section(
     String markdown, {
     required String source,
     required String page,
     required String anchor,
     required int level,
+    String? elsewhere,
   }) {
     final (nodes, _) = _parsed(markdown, source: source, page: page);
     final start = nodes.indexWhere(
@@ -208,6 +215,21 @@ class RepoMarkdown {
     }
 
     section.forEach(collect);
+    if (elsewhere != null) {
+      void redirect(md.Node node) {
+        if (node is! md.Element) return;
+        final href = node.attributes['href'];
+        if (node.tag == 'a' && href != null && href.startsWith('$page#')) {
+          final fragment = href.substring(page.length + 1);
+          if (!ids.contains(fragment)) {
+            node.attributes['href'] = '$elsewhere#$fragment';
+          }
+        }
+        (node.children ?? const <md.Node>[]).forEach(redirect);
+      }
+
+      section.forEach(redirect);
+    }
     return RepoMarkdown._fromNodes(section, ids, source);
   }
 

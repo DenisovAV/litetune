@@ -419,6 +419,19 @@ void main() {
       expect(three.body, contains('<h4 id="deep">'));
     });
 
+    test('sends a fragment outside it to the whole file, when told where', () {
+      final b = RepoMarkdown.section(
+        file,
+        source: 'README.md',
+        page: '/docs/x',
+        anchor: 'b',
+        level: 1,
+        elsewhere: kRepositoryUrl,
+      );
+      expect(b.body, contains('href="$kRepositoryUrl#a"'));
+      expect(cut('b', 1).body, contains('href="/measurements#a"'));
+    });
+
     test('is refused for an id no heading has', () {
       expect(() => cut('nope', 2), throwsStateError);
     });

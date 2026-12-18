@@ -4,6 +4,7 @@ import 'package:jaspr/jaspr.dart';
 import '../landing/sections/nav_bar.dart';
 import '../landing/sections/site_footer.dart';
 import '../repo_markdown.dart';
+import '../seo.dart' show kRepositoryUrl;
 import '../theme/brand.dart';
 import 'docs_index.dart';
 
@@ -65,6 +66,7 @@ class DocsPage extends StatelessComponent {
     page: Quickstart.path,
     anchor: Quickstart.anchor,
     level: 1,
+    elsewhere: kRepositoryUrl,
   );
 
   /// Every page the nav lists and the pager steps through, as (path, label):
