@@ -1,0 +1,852 @@
+"""QLoRA: when `tune` holds the base in 4 bits, and what the script merges into.
+
+torch and bitsandbytes are not installed here. The decision is pure and is tested on
+the sizes of bases it was measured or refused on; the size probe and the training
+script run as processes over stand-ins for torch, transformers, peft and
+bitsandbytes, which show what they do and not what those compute.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_prompt_mode import _checkpoint, _verify
+from test_tune import (  # noqa: F401  # noqa: F401
+    _STUB_PEFT,
+    bare_train_data,
+    request_for,
+    run_real_script,
+    stub_env,
+    stub_log,
+    train_data,
+    trainer,
+)
+from test_tune import _STUB_TRANSFORMERS as _STUB_TRANSFORMERS_SCRIPT
+
+from litetune import envs, quantized_base
+from litetune.checks import Outcome
+from litetune.events import EventStream
+from litetune.prompt_mode import PromptMode
+from litetune.quantized_base import (
+    QUANTIZATION,
+    QUANTIZED_BASE_CHECK,
+    QUANTIZED_BASE_SOURCE,
+    BaseSize,
+    decide,
+    read_size,
+)
+from litetune.tune import TuneError, run_tune
+
+# An A100 40GB's memory, as torch reported it to the 31B run of 2026-12-19.
+A100_40GB = 42_404_806_656
+A100_80GB = 2 * A100_40GB
+GIB = 2**30
+
+
+def size(linear: float, other: float, largest: float, gpu: int = A100_40GB, **kwargs) -> BaseSize:
+    return BaseSize(int(linear), int(other), int(largest), gpu, **kwargs)
+
+
+def experts(gpu: int = A100_40GB) -> BaseSize:
+    linear, other, largest = GEMMA4_26B_A4B
+    return size(linear, other, largest, gpu, expert_parameters=int(22.8e9))
+
+
+# Linear parameters, the others, and the largest tensor among them, as the probe counts
+# them on transformers 5.16.1.
+QWEN3_8B = (6_945_767_424, 1_244_967_936, 622_329_856)
+GEMMA4_E2B = (2.337e9, 2.768e9, 2.349e9)
+GEMMA3_270M = (100e6, 168e6, 167.8e6)
+GEMMA4_31B = (29.839e9, 1.434e9, 1.409e9)
+GEMMA4_26B_A4B = (2.205e9, 23.601e9, 0.738e9)
+
+
+# -- the decision --------------------------------------------------------------
+
+
+def test_auto_keeps_bfloat16_wherever_the_base_fits():
+    """4 bits scored lower where both fitted, so fitting is the whole question."""
+    decision = decide("auto", size(*QWEN3_8B))
+    assert not decision.quantized and decision.refusal is None
+    assert decision.as_dict()["base"] == "bfloat16"
+    assert decision.as_dict()["quantization"] is None
+
+
+def test_auto_takes_4_bits_for_a_base_whose_weights_do_not_fit():
+    decision = decide("auto", size(*GEMMA4_31B))
+    assert decision.quantized and decision.refusal is None
+    assert "58.3 GiB" in decision.reason and "39.5 GiB" in decision.reason
+    assert decision.as_dict()["base"] == "nf4"
+
+
+def test_the_same_base_is_not_quantized_on_a_gpu_that_holds_it():
+    assert not decide("auto", size(*GEMMA4_31B, gpu=A100_80GB)).quantized
+
+
+def test_what_4_bits_need_is_what_torch_had_allocated_when_training_began():
+    """9.15 GiB on Qwen3-8B and 22.34 on Gemma 4 31B (2026-12-18)."""
+    assert size(*QWEN3_8B).needed_in_nf4 / GIB == pytest.approx(9.15, abs=0.03)
+    assert size(*GEMMA4_31B).needed_in_nf4 / GIB == pytest.approx(22.34, abs=0.04)
+
+
+@pytest.mark.parametrize("asked", ["auto", "nf4"])
+def test_a_base_4_bits_does_not_shrink_is_refused_with_why(asked):
+    """Gemma 4 26B-A4B ran out of memory loading on one and on two 40 GB GPUs."""
+    decision = decide(asked, experts())
+    assert not decision.quantized
+    assert "45.0 GiB to load" in decision.refusal
+    assert "22.8 of its 25.8 billion" in decision.refusal
+    assert "experts" in decision.refusal
+    assert "a GPU with more memory" in decision.refusal
+    record = decision.as_dict()
+    assert record["base"] is None and record["refusal"] == decision.refusal
+
+
+def test_nf4_on_experts_that_fit_in_bfloat16_says_to_leave_it_out():
+    big = experts(A100_80GB)
+    assert not decide("auto", big).quantized and decide("auto", big).refusal is None
+    assert "It fits in bfloat16: leave --quantized-base nf4 out" in decide("nf4", big).refusal
+
+
+def test_a_base_too_large_at_4_bits_is_not_blamed_on_experts():
+    assert "experts" not in decide("auto", size(200e9, 2e9, 1e9)).refusal
+    # More embedding than linear layers, and no experts at all.
+    embeddings = decide("auto", size(*GEMMA4_E2B, gpu=8 * GIB)).refusal
+    assert "experts" not in embeddings and "2.8 of its 5.1 billion" in embeddings
+
+
+def test_room_beside_the_weights_is_part_of_fitting():
+    weights = int(1e9) * 2
+    least = quantized_base.LEAST_WORKING_BYTES
+    assert not decide("auto", size(1e9, 0, 0, gpu=weights + least)).quantized
+    assert decide("auto", size(1e9, 0, 0, gpu=weights + least - 1)).quantized
+
+
+@pytest.mark.parametrize("largest", [0.1e9, 1.2e9], ids=["a step's memory", "the conversion"])
+def test_4_bits_are_refused_one_byte_below_what_they_need(largest):
+    needed = size(30e9, 1.4e9, largest).needed_in_nf4
+    assert decide("auto", size(30e9, 1.4e9, largest, gpu=needed)).quantized
+    assert decide("auto", size(30e9, 1.4e9, largest, gpu=needed - 1)).refusal
+
+
+def test_the_callers_choice_is_taken_either_way():
+    assert decide("nf4", size(*QWEN3_8B)).quantized
+    none = decide("none", size(*GEMMA4_31B))
+    assert not none.quantized and none.refusal is None
+
+
+def test_an_unread_size_changes_nothing_unless_4_bits_were_asked():
+    auto = decide("auto", None, "offline")
+    assert not auto.quantized and "offline" in auto.reason
+    assert decide("nf4", None, "offline").quantized
+
+
+def test_a_checkpoint_quantized_already_is_never_quantized_again():
+    """`auto` leaves it to load as it did; `nf4` is refused, not dropped."""
+    again = BaseSize(0, 0, 0, A100_40GB, quantized_already=True)
+    assert decide("auto", again).refusal is None and not decide("auto", again).quantized
+    assert "full-precision base" in decide("nf4", again).refusal
+    assert decide("auto", again).as_dict()["base"] == "as stored"
+    assert quantized_base.out_of_memory_advice(decide("auto", again)) == ""
+
+
+@pytest.mark.parametrize("resumed", [True, False])
+def test_auto_resumes_on_the_base_the_checkpoint_trained_on(resumed):
+    """Whatever the GPU is now, and whether or not the size was read."""
+    for seen in (size(*GEMMA4_31B), size(*GEMMA4_31B, gpu=A100_80GB), None):
+        assert decide("auto", seen, resumed=resumed).quantized is resumed
+
+
+def test_a_resumed_4_bit_run_is_still_refused_where_it_cannot_load():
+    small = size(*GEMMA4_31B, gpu=16 * GIB)
+    assert "does not fit this GPU in 4 bits" in decide("auto", small, resumed=True).refusal
+    # Where bfloat16 fits, it is not trained in that instead, nor told to drop a flag
+    # it was not given.
+    refusal = decide("auto", size(*GEMMA4_E2B, gpu=12 * GIB), resumed=True).refusal
+    assert "start a new run" in refusal and "--quantized-base" not in refusal
+
+
+def test_what_the_caller_asks_outranks_the_checkpoint_resumed():
+    """The manifest then refuses the resume, rather than the flag being dropped."""
+    assert decide("nf4", size(*QWEN3_8B), resumed=False).quantized
+    assert not decide("none", size(*GEMMA4_31B), resumed=True).quantized
+
+
+def test_a_decision_is_not_both_taken_and_refused():
+    with pytest.raises(ValueError):
+        quantized_base.QuantizedBaseDecision(True, "auto", "x", refusal="y")
+
+
+# -- what a run out of memory is told ------------------------------------------
+
+
+def test_4_bits_are_offered_only_where_they_take_less():
+    offered = quantized_base.out_of_memory_advice
+    assert "nf4" in offered(decide("auto", size(*QWEN3_8B)))
+    # Mostly embeddings, which 4 bits hold in float32.
+    assert offered(decide("auto", size(*GEMMA3_270M))) == ""
+    assert offered(decide("nf4", size(*QWEN3_8B))) == ""
+    assert offered(None) == ""
+
+
+def test_a_base_whose_size_was_not_read_may_be_what_did_not_fit():
+    said = quantized_base.out_of_memory_advice(decide("auto", None, "offline"))
+    assert "the base itself does not fit" in said and "offline" in said
+    assert "the base itself does not fit" in quantized_base.out_of_memory_advice(
+        decide("none", None)
+    )
+
+
+def test_the_merge_warning_is_for_a_machine_that_is_short():
+    """Gemma 4 31B's merge held 60.6 GiB at its peak (2026-12-19), 58.2 GiB of them weights."""
+    warn = quantized_base.merge_memory_warning
+    assert "61.2 GiB" in warn(size(*GEMMA4_31B, ram_bytes=60 * GIB))
+    assert warn(size(*GEMMA4_31B, ram_bytes=62 * GIB)) is None
+    assert warn(size(*GEMMA4_31B)) is None and warn(None) is None
+
+
+# -- reading the size ----------------------------------------------------------
+
+_STUB_TORCH = """
+import contextlib
+where = []
+@contextlib.contextmanager
+def device(name):
+    where.append(name); yield; where.pop()
+class Parameter:
+    def __init__(self, n): self.n = n
+    def numel(self): return self.n
+class nn:
+    class Module: pass
+    class Linear(Module): pass
+class cuda:
+    @staticmethod
+    def is_available(): return GPU is not None
+    @staticmethod
+    def get_device_properties(i): return type("P", (), {"total_memory": GPU})
+"""
+_STUB_TRANSFORMERS = r"""
+import sys, torch
+def layer(kind, **parameters):
+    made = kind()
+    made.named_parameters = lambda recurse: parameters.items()
+    return made
+class AutoConfig:
+    @staticmethod
+    def from_pretrained(model, revision=None):
+        print("a banner before the answer")
+        if model == "gone":
+            raise OSError("no such model\n  and two lines\n  of advice")
+        config = type("Config", (), {})()
+        config.asked = (model, revision)
+        if model in ("repack", "unknown"):
+            config.quantization_config = {
+                "quant_method": "bitsandbytes" if model == "repack" else "custom"
+            }
+        return config
+class Model:
+    def __init__(self, revision):
+        P = torch.Parameter
+        self.table = P(800)
+        Linear, Module = torch.nn.Linear, torch.nn.Module
+        self.head = layer(Linear, weight=self.table if revision == "tied" else P(801))
+        self.parts = [
+            layer(Module, weight=self.table),
+            layer(Linear, weight=P(64), bias=P(8)),
+            layer(Linear, weight=P(128)),
+            layer(Module, down_proj=P(5000)),
+            layer(type("Subclass", (Linear,), {}), weight=P(30)),
+            self.head,
+        ]
+    def tie_weights(self): pass
+    def get_output_embeddings(self): return self.head
+    def named_modules(self):
+        names = ("embed", "q", "k", "layers.0.experts", "odd", "lm_head")
+        return list(zip(names, self.parts, strict=True))
+class AutoModelForCausalLM:
+    @staticmethod
+    def from_config(config):
+        assert torch.where == ["meta"], "built with real memory"
+        return Model(config.asked[1])
+"""
+_STUB_QUANTIZERS = """
+class AutoHfQuantizer:
+    @staticmethod
+    def supports_quant_method(stored): return stored["quant_method"] == "bitsandbytes"
+"""
+
+
+class ProbeEnv:
+    """Runs the probe with this interpreter over stand-ins for torch and transformers."""
+
+    def __init__(self, root: Path, gpu: int | None = A100_40GB):
+        self.stub = root / "stub"
+        self.stub.mkdir(parents=True)
+        (self.stub / "torch.py").write_text(f"GPU = {gpu}\n{_STUB_TORCH}", encoding="utf-8")
+        package = self.stub / "transformers"
+        (package / "quantizers").mkdir(parents=True)
+        (package / "__init__.py").write_text(_STUB_TRANSFORMERS, encoding="utf-8")
+        (package / "quantizers" / "__init__.py").write_text("", encoding="utf-8")
+        (package / "quantizers" / "auto.py").write_text(_STUB_QUANTIZERS, encoding="utf-8")
+
+    def run(self, args, timeout=None):
+        return subprocess.run(
+            [sys.executable, *args[1:]],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "PYTHONPATH": str(self.stub)},
+        )
+
+
+def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "org/model", None)
+
+    assert why == ""
+    # A linear layer's weight, and not its bias, nor the head, nor experts in one tensor.
+    assert read.linear_parameters == 64 + 128
+    # Nor a subclass of one, which transformers leaves as it is.
+    assert read.other_parameters == 800 + 8 + 5000 + 30 + 801
+    assert read.expert_parameters == 5000
+    assert read.largest_other == 5000
+    assert read.gpu_total_bytes == A100_40GB
+    assert not read.quantized_already
+    assert read.ram_bytes and read.ram_bytes > 2**30
+
+
+def test_the_probe_counts_a_tied_head_once_and_reads_the_revision_asked(tmp_path):
+    read, _ = read_size(ProbeEnv(tmp_path), "org/model", "tied")
+    assert read.other_parameters == 800 + 8 + 5000 + 30
+
+
+def test_the_probe_says_when_the_checkpoint_is_quantized_already(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "repack", None)
+    assert read is not None and read.quantized_already, why
+    # transformers skips a method it does not know and loads plain weights.
+    read, why = read_size(ProbeEnv(tmp_path / "again"), "unknown", None)
+    assert read is not None and not read.quantized_already, why
+
+
+def test_a_base_that_cannot_be_read_is_reported_by_the_errors_own_line(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "gone", None)
+    assert read is None and why == "OSError: no such model"
+
+
+def test_a_gpu_the_environment_cannot_see_is_said_so(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path, gpu=None), "org/model", None)
+    assert read is None and "no CUDA device" in why
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [(1, "", "killed"), (1, "", ""), (0, "", ""), (0, "a banner\n", ""), (0, "{}\n", "")],
+)
+def test_an_answer_that_cannot_be_used_is_no_size_and_says_why(returncode, stdout, stderr):
+    env = SimpleNamespace(
+        run=lambda args, timeout=None: subprocess.CompletedProcess(args, returncode, stdout, stderr)
+    )
+    read, why = read_size(env, "m", None)
+    assert read is None and why
+
+
+@pytest.mark.parametrize("error", [OSError("gone"), subprocess.TimeoutExpired("python", 180)])
+def test_a_probe_that_does_not_run_is_no_size(error):
+    def fail(args, timeout=None):
+        raise error
+
+    read, why = read_size(SimpleNamespace(run=fail), "m", None)
+    assert read is None and why
+
+
+# -- the merge -----------------------------------------------------------------
+
+
+class Weight:
+    dtype, device = "bf16", "cpu"
+
+    def __init__(self, value, shape=(2, 2)):
+        self.value, self.shape, self.data = value, shape, self
+
+    def copy_(self, other):
+        self.value = other.value
+
+    def to(self, dtype, device):
+        assert (dtype, device) == ("bf16", "cpu")
+        return self
+
+
+def _module(value, four_bit=True, shape=(2, 2)):
+    return SimpleNamespace(weight=Weight(value, shape), four_bit=four_bit)
+
+
+class RunRefused(Exception):
+    pass
+
+
+class Tree:
+    def __init__(self, modules):
+        self.modules = modules
+
+    def named_modules(self):
+        return list(self.modules.items())
+
+    def get_submodule(self, name):
+        return self.modules[name]
+
+
+@pytest.fixture(scope="module")
+def merge():
+    # The script's own refusal type, which the spliced source raises.
+    namespace: dict = {"RunRefused": RunRefused}
+    exec(compile(QUANTIZED_BASE_SOURCE, "quantized_base_source.py", "exec"), namespace)
+
+    def run(base, trained, container=None):
+        return namespace["dequantize_into"](
+            base, trained, container, lambda m: m.weight, lambda m: m.four_bit
+        )
+
+    return run
+
+
+def test_the_merge_base_takes_the_weights_the_adapter_was_trained_against(merge):
+    base = Tree({n: _module("own") for n in ("a.q_proj", "a.other", "a.norm")})
+    trained = Tree(
+        {
+            # A layer peft adapted holds the 4-bit one inside; the wrapper is not one.
+            "a.q_proj": _module("wrapper", four_bit=False),
+            "a.q_proj.base_layer": _module("nf4-q"),
+            "a.other": _module("nf4-other"),
+            "a.norm": _module("float", four_bit=False),
+        }
+    )
+    assert merge(base, trained) == ["a.q_proj", "a.other"]
+    assert base.modules["a.q_proj"].weight.value == "nf4-q"
+    assert base.modules["a.other"].weight.value == "nf4-other"
+    assert base.modules["a.norm"].weight.value == "own"
+
+
+def test_a_tower_that_took_no_part_in_training_keeps_its_own_weights(merge):
+    names = ("model.language_model.q", "model.vision_tower.q", "model.xlanguage_model.q")
+    base = Tree({n: _module("own") for n in names})
+    merge(base, Tree({n: _module("nf4") for n in names}), "language_model")
+    assert [base.modules[n].weight.value for n in names] == ["nf4", "own", "own"]
+
+
+def test_a_merge_that_finds_nothing_or_another_shape_stops(merge):
+    with pytest.raises(RunRefused, match="no 4-bit layer"):
+        merge(Tree({}), Tree({"a": _module("x", four_bit=False)}))
+    with pytest.raises(RunRefused, match="in the base"):
+        merge(Tree({"a": _module("own")}), Tree({"a": _module("nf4", shape=(4, 4))}))
+
+
+# -- the run -------------------------------------------------------------------
+
+
+@pytest.fixture
+def sized(trainer, monkeypatch):  # noqa: F811
+    """The fake trainer on CUDA, answering the size probe with `sized.size`.
+
+    `sized.ran_in` names the environment of every call, and a call into one that was
+    not provisioned fails, as the real one does.
+    """
+    trainer.probe_device = "cuda"
+    trainer.device = "cuda"
+    state = SimpleNamespace(
+        size=size(*GEMMA4_31B, ram_bytes=10**12), asked=[], ran_in=[], trainer=trainer
+    )
+
+    def answer(env, model, revision, timeout=0):
+        state.asked.append((env.name, model, revision))
+        return state.size, "" if state.size else "offline"
+
+    def run(self, args, timeout=3600, **kwargs):
+        if not self.ready:
+            raise FileNotFoundError(self.name)
+        state.ran_in.append(self.name)
+        return trainer(args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr("litetune.tune.read_size", answer)
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    monkeypatch.setattr("litetune.tune.sys.platform", "linux")
+    return state
+
+
+@pytest.fixture
+def lora(request_for, bare_train_data):  # noqa: F811
+    def build(**kwargs):
+        return request_for(
+            **{
+                "model": "Qwen/Qwen3-1.7B",
+                "data": bare_train_data,
+                "prompt_mode": PromptMode.RUNTIME_RENDERED,
+                "method": "lora",
+                **kwargs,
+            }
+        )
+
+    return build
+
+
+def the_check(result):
+    return next((c for c in result.checks.checks if c.name == QUANTIZED_BASE_CHECK), None)
+
+
+def said(result) -> bool:
+    return any("QLoRA" in text for text in result.limitations)
+
+
+def test_a_base_that_does_not_fit_trains_in_4_bits_and_says_so(sized, lora):
+    result = run_tune(lora(revision="abc"))
+
+    assert result.outcome is Outcome.PASSED
+    assert sized.trainer.configs[0]["quantization"] == {
+        "type": "nf4",
+        "double_quant": True,
+        "compute_dtype": "bfloat16",
+    }
+    assert sized.asked == [("train", "Qwen/Qwen3-1.7B", "abc")]
+    assert sized.ran_in[-1] == "train-qlora"
+    assert the_check(result).outcome is Outcome.PASSED
+    report = result.as_dict()
+    assert report["quantized_base_decision"]["base"] == "nf4"
+    assert (
+        report["quantized_base_decision"]["quantization"]
+        == sized.trainer.configs[0]["quantization"]
+    )
+    assert report["request"]["quantized_base_asked"] == "auto"
+    assert report["request"]["environment"]["name"] == "train-qlora"
+    assert said(result)
+
+
+def test_a_base_that_fits_trains_exactly_as_before(sized, lora):
+    sized.size = size(*QWEN3_8B)
+    result = run_tune(lora())
+
+    assert "quantization" not in sized.trainer.configs[0]
+    assert set(sized.ran_in) == {"train"}
+    assert the_check(result) is None and not said(result)
+    assert result.as_dict()["quantized_base_decision"]["base"] == "bfloat16"
+
+
+def test_a_declared_bfloat16_is_asked_about_like_the_default(sized, lora):
+    assert "quantization" in (run_tune(lora(dtype="bfloat16")) and sized.trainer.configs[0])
+    assert lora(dtype="bfloat16", quantized_base="nf4").quantized_base == "nf4"
+
+
+def test_a_base_that_cannot_fit_stops_before_training(sized, lora):
+    sized.size = experts()
+    result = run_tune(lora())
+
+    assert sized.trainer.configs == []
+    assert the_check(result).outcome is Outcome.UNCHECKED
+    assert "mixture of experts" in the_check(result).detail
+    assert result.as_dict()["quantized_base_decision"]["base"] is None
+    assert not said(result)
+
+
+def test_an_unread_size_leaves_the_run_as_it_was_and_is_reported(sized, lora):
+    sized.size = None
+    result = run_tune(lora())
+    assert "quantization" not in sized.trainer.configs[0]
+    assert any("was not checked" in text and "offline" in text for text in result.limitations)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"method": "full"}, {"delivery": "adapter"}, {"dtype": "float32"}],
+    ids=["full", "adapter", "float32"],
+)
+def test_runs_4_bits_was_not_measured_for_are_never_switched(sized, lora, kwargs):
+    run_tune(lora(**kwargs))
+    assert sized.asked == []
+    assert all("quantization" not in config for config in sized.trainer.configs)
+
+
+def test_none_is_not_asked_about(sized, lora):
+    run_tune(lora(quantized_base="none"))
+    assert sized.asked == []
+    assert "quantization" not in sized.trainer.configs[0]
+
+
+def test_nf4_is_taken_on_a_base_that_fits(sized, lora):
+    sized.size = size(*QWEN3_8B)
+    run_tune(lora(quantized_base="nf4"))
+    assert "quantization" in sized.trainer.configs[0]
+    assert set(sized.ran_in) == {"train-qlora"}
+
+
+def test_nf4_on_a_quantized_checkpoint_stops_before_training(sized, lora):
+    sized.size = BaseSize(0, 0, 0, A100_40GB, quantized_already=True)
+    result = run_tune(lora(quantized_base="nf4"))
+    assert sized.trainer.configs == []
+    assert "full-precision base" in the_check(result).detail
+    assert "quantization" not in (run_tune(lora()) and sized.trainer.configs[0])
+
+
+@pytest.mark.parametrize("device", ["cpu", None])
+def test_nf4_off_cuda_stops_before_training(sized, lora, device):
+    sized.trainer.probe_device = device
+    result = run_tune(lora(quantized_base="nf4"))
+    assert sized.trainer.configs == []
+    assert "needs CUDA" in the_check(result).detail
+
+
+def test_nf4_on_a_mac_is_refused_for_the_gpu_not_for_a_missing_package(sized, lora, monkeypatch):
+    monkeypatch.setattr("litetune.tune.sys.platform", "darwin")
+    result = run_tune(lora(quantized_base="nf4"))
+    assert sized.ran_in == []
+    assert "needs CUDA" in the_check(result).detail
+
+
+@pytest.mark.parametrize("kind", ["image", "audio"])
+def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, kind, monkeypatch):
+    rows = [SimpleNamespace(kind=kind, sha256="x")]
+    monkeypatch.setattr("litetune.tune.split_media", lambda *a, **k: rows)
+    for refusal in ("_refuse_pictures_here", "_refuse_audio_here"):
+        monkeypatch.setattr(f"litetune.tune.{refusal}", lambda *a, **k: None)
+    result = run_tune(lora(quantized_base="nf4"))
+    assert "text rows only" in the_check(result).detail
+    assert sized.trainer.configs == []
+    # And `auto` does not ask: the base loads as those rows' path always loaded it.
+    run_tune(lora())
+    assert sized.asked == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"method": "full"}, "--method lora"),
+        ({"delivery": "adapter"}, "has not been measured"),
+        ({"dtype": "float32"}, "--dtype float32"),
+    ],
+)
+def test_nf4_is_refused_where_it_cannot_be_what_was_asked(lora, kwargs, said):
+    with pytest.raises(TuneError, match=said):
+        lora(quantized_base="nf4", **kwargs)
+
+
+def test_an_unknown_choice_is_refused(lora):
+    with pytest.raises(TuneError, match="quantized_base must be one of"):
+        lora(quantized_base="int8")
+
+
+# -- a stopped run -------------------------------------------------------------
+
+
+@pytest.fixture
+def killed_in_4_bits(sized, lora):
+    sized.trainer.returncode = -9
+    killed = run_tune(lora())
+    # Nothing was trained to the end, so nothing is said about what was.
+    assert not said(killed)
+    sized.trainer.returncode = 0
+    sized.trainer.configs.clear()
+    return sized
+
+
+@pytest.mark.parametrize("now", ["a larger GPU", "offline"])
+def test_the_same_command_resumes_a_4_bit_run_wherever_it_is_run(killed_in_4_bits, lora, now):
+    """The merge is what runs out of main memory, and the advice is to resume on a
+    larger machine: `auto` must not decide afresh there and refuse its own checkpoint."""
+    killed_in_4_bits.size = size(*GEMMA4_31B, gpu=A100_80GB) if now == "a larger GPU" else None
+    result = run_tune(lora(resume=True))
+    assert result.outcome is Outcome.PASSED
+    assert "quantization" in killed_in_4_bits.trainer.configs[0]
+
+
+def test_a_run_in_4_bits_is_not_resumed_as_one_in_bfloat16(killed_in_4_bits, lora):
+    """The loop continues an adapter against the base it was trained on, or not at all."""
+    result = run_tune(lora(quantized_base="none", resume=True))
+    assert killed_in_4_bits.trainer.configs == []
+    assert result.outcome is not Outcome.PASSED
+
+
+def test_a_bfloat16_run_resumes_in_bfloat16_on_a_smaller_gpu(sized, lora):
+    sized.size = None
+    sized.trainer.returncode = -9
+    run_tune(lora())
+    sized.trainer.returncode = 0
+    sized.trainer.configs.clear()
+    sized.size = size(*GEMMA4_31B)
+    assert run_tune(lora(resume=True)).outcome is Outcome.PASSED
+    assert "quantization" not in sized.trainer.configs[0]
+
+
+def test_running_out_of_memory_offers_4_bits_and_does_not_take_them(sized, lora):
+    sized.size = size(*QWEN3_8B)
+    sized.trainer.returncode = 1
+    sized.trainer.write_model = sized.trainer.write_adapter = sized.trainer.write_metrics = False
+    sized.trainer.stderr = "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB"
+    result = run_tune(lora())
+    assert len(sized.trainer.configs) == 1
+    assert any("--quantized-base nf4" in c.detail for c in result.checks.checks)
+
+
+def test_a_machine_too_small_for_the_merge_is_told_before_the_run(sized, lora, monkeypatch):
+    sized.size = size(*GEMMA4_31B, ram_bytes=32 * GIB)
+    events = EventStream(echo_json=False)
+    heard: list[tuple[str, int]] = []
+    note = events.note
+    monkeypatch.setattr(
+        events,
+        "note",
+        lambda text, **k: (heard.append((text, len(sized.trainer.configs))), note(text, **k)),
+    )
+    result = run_tune(lora(), events=events)
+    assert [trained for text, trained in heard if "may be killed" in text] == [0]
+    assert any("may be killed" in text for text in result.limitations)
+
+
+def test_no_provision_without_the_4_bit_environment_says_which_one_and_why(sized, lora):
+    from conftest import mark_provisioned
+
+    mark_provisioned(envs.TRAIN)
+    result = run_tune(lora(auto_provision=False))
+    assert sized.trainer.configs == []
+    assert any("train-qlora" in text and "4 bits" in text for text in result.limitations)
+
+
+# -- the training script -------------------------------------------------------
+
+_SCRIPT_TRANSFORMERS = (
+    _STUB_TRANSFORMERS_SCRIPT
+    + """
+class BitsAndBytesConfig:
+    def __init__(self, load_in_4bit, bnb_4bit_quant_type, bnb_4bit_use_double_quant,
+                 bnb_4bit_compute_dtype):
+        self.said = [load_in_4bit, bnb_4bit_quant_type, bnb_4bit_use_double_quant]
+
+class _W:
+    device = "cpu"
+    def __init__(self, value, dtype):
+        self.value, self.dtype, self.shape = value, dtype, (2, 2)
+        self.data, self.quant_state = self, "qs"
+    def copy_(self, other): self.value = other.value
+    def to(self, dtype=None, device=None): return self
+
+class Params4bit(_Parameter): pass
+
+def _load(model, **kw):
+    q = kw.get("quantization_config")
+    _log({"event": "load", "revision": kw.get("revision"), "device_map": kw.get("device_map"),
+          "q": q and q.said})
+    m = _Model("full")
+    m.config._commit_hash = "c0ffee"
+    if q is None:
+        m.mods = {n: type("L", (), {})() for n in
+                  ("model.language_model.q", "model.vision_tower.q")}
+        for x in m.mods.values(): x.weight = _W("own", "bf16")
+        m.get_submodule = m.mods.__getitem__
+        def save(path, old=m.save_pretrained):
+            old(path)
+            _log({"event": "weights", "w": {n: x.weight.value for n, x in m.mods.items()}})
+        m.save_pretrained = save
+        m.merge_and_unload = lambda: (_log({"event": "merge", "from": m.tag}), m)[1]
+    else:
+        import bitsandbytes as bnb
+        m._parameters = [("base", Params4bit(500)), ("lora_A", _Parameter(10))]
+        m.mods = {}
+        for n in ("model.language_model.q.base_layer", "model.vision_tower.q"):
+            layer = bnb.nn.Linear4bit(); layer.weight = _W("nf4", "u8"); m.mods[n] = layer
+        def refuse(device): raise ValueError("moved a 4-bit model")
+        m.to = refuse
+        base = type("B", (), {})(); base.named_modules = lambda: list(m.mods.items())
+        m.get_base_model = lambda: base
+    return m
+AutoModelForCausalLM.from_pretrained = staticmethod(_load)
+"""
+)
+_SCRIPT_PEFT = (
+    _STUB_PEFT
+    + """
+def prepare_model_for_kbit_training(model, use_gradient_checkpointing):
+    import transformers
+    transformers._log({"event": "prepare", "gc": use_gradient_checkpointing})
+    model._parameters[0][1].requires_grad = False
+    return model
+"""
+)
+_SCRIPT_BITSANDBYTES = """
+__version__ = "0.47.0"
+class nn:
+    class Linear4bit: pass
+class functional:
+    @staticmethod
+    def dequantize_4bit(data, quant_state):
+        import transformers
+        return transformers._W("dequantized", "f32")
+"""
+
+
+def test_the_real_script_loads_trains_and_merges_a_4_bit_base(request_for, stub_env):  # noqa: F811
+    """`main` on the 4-bit path, over stand-ins: what is loaded, at which revision, what
+    the adapter is merged into and what is recorded. Not what bitsandbytes computes."""
+    stubs, _ = stub_env
+    (stubs / "transformers.py").write_text(_SCRIPT_TRANSFORMERS, encoding="utf-8")
+    (stubs / "peft.py").write_text(_SCRIPT_PEFT, encoding="utf-8")
+    (stubs / "bitsandbytes.py").write_text(_SCRIPT_BITSANDBYTES, encoding="utf-8")
+    request = request_for(method="lora")
+
+    ran = run_real_script(
+        request,
+        stub_env,
+        cuda=True,
+        device="cuda",
+        lora_container="language_model",
+        quantization=QUANTIZATION,
+    )
+
+    assert ran.returncode == 0, ran.stderr
+    log = stub_log(stub_env)
+    trained, merged_into = [e for e in log if e["event"] == "load"]
+    assert trained["device_map"] == {"": 0} and trained["q"] == [True, "nf4", True]
+    # The merge's base is the commit the training load resolved, though none was asked.
+    assert (trained["revision"], merged_into["revision"]) == (None, "c0ffee")
+    assert merged_into["q"] is None
+    assert [e["gc"] for e in log if e["event"] == "prepare"] == [True]
+    assert [e["from"] for e in log if e["event"] == "merge"] == ["reloaded"]
+    assert [e["w"] for e in log if e["event"] == "weights"] == [
+        {"model.language_model.q": "dequantized", "model.vision_tower.q": "own"}
+    ]
+    record = json.loads((request.output_dir / "model" / "litetune.json").read_text())
+    metrics = json.loads((request.output_dir / "metrics.json").read_text())
+    assert record["quantized_base"] == {
+        **QUANTIZATION,
+        "merged_into": "the dequantized 4-bit weights",
+        "layers_dequantized": 1,
+        "bitsandbytes": "0.47.0",
+    }
+    assert record["base_model_revision"] == "c0ffee"
+    assert metrics["quantized_base"] == record["quantized_base"]
+    assert metrics["base_parameters"] == 1010 and metrics["gradient_checkpointing"] is True
+
+
+def test_the_environment_is_train_plus_the_4_bit_loader():
+    assert envs.TRAIN_QLORA.requirements[: len(envs.TRAIN.requirements)] == envs.TRAIN.requirements
+    assert {r.split("==")[0] for r in envs.TRAIN_QLORA.requirements} - {
+        r.split("==")[0] for r in envs.TRAIN.requirements
+    } == {"bitsandbytes", "accelerate"}
+    assert envs.TRAIN_QLORA.identity != envs.TRAIN.identity
+
+
+def test_the_environment_is_claimed_in_the_cache_listing(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
+    envs.TRAIN_QLORA.path.mkdir(parents=True)
+    assert "train-qlora" in {entry.stage for entry in envs.cached_environments()}
+
+
+# -- what verify says ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("record", [{"type": "nf4", "layers_dequantized": 196}, None])
+def test_verify_says_what_its_reference_was_trained_on(tmp_path, write_split, record):
+    trained = {"prompt_mode": "runtime_rendered", **({"quantized_base": record} if record else {})}
+    result = _verify(tmp_path, write_split, _checkpoint(tmp_path, trained))
+    assert result.manifest["harness"].get("quantized_base") == record
+    assert any("QLoRA" in text for text in result.manifest["limitations"]) is bool(record)

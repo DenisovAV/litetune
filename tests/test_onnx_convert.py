@@ -861,10 +861,10 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
         ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
-        ("google/gemma-3-4b-it", "this size is not one litetune's rules claim"),
-        ("google/gemma-3-27b-it", "this size is not one litetune's rules claim"),
-        ("Qwen/Qwen3-4B", "this size is not one litetune's rules claim"),
-        ("Qwen/Qwen2.5-7B-Instruct", "this size is not one litetune's rules claim"),
+        ("google/gemma-3-4b-it", "convert onnx has not been built for this size"),
+        ("google/gemma-3-27b-it", "convert onnx has not been built for this size"),
+        ("Qwen/Qwen3-4B", "convert onnx has not been built for this size"),
+        ("Qwen/Qwen2.5-7B-Instruct", "convert onnx has not been built for this size"),
     ],
 )
 def test_what_the_scope_does_not_hold_is_refused_with_its_reason(run, tmp_path, base, said):
@@ -879,7 +879,7 @@ def test_a_size_the_onnx_table_does_not_hold_is_refused_even_where_a_rule_names_
         onnx_convert, "SIZES", tuple(s for s in onnx_convert.SIZES if s.name != "gemma-3-270m")
     )
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
-    _refused(run, result, "this size is not one litetune's rules claim")
+    _refused(run, result, "convert onnx has not been built for this size")
 
 
 def test_an_unnamed_gemma3_text_checkpoint_is_refused_until_named(run, tmp_path):

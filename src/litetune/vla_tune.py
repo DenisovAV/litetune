@@ -220,6 +220,7 @@ LLM_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("max_seq_length", "--max-seq-length"),
     ("lora_dropout", "--lora-dropout"),
     ("adapter_targets", "--adapter-targets"),
+    ("quantized_base", "--quantized-base"),
     ("delivery", "--delivery"),
     ("attn_implementation", "--attn-implementation"),
     ("dtype", "--dtype"),

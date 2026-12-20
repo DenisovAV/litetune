@@ -23,7 +23,7 @@ from test_export import FakeToolchain, RecipeRun, request_for, toolchain  # noqa
 from litetune import envs, gptq_core, int4_gptq
 from litetune.checks import Outcome
 from litetune.events import Event, EventStream
-from litetune.export import ExportRequest, run_export
+from litetune.export import HUB_EXPORT_TIMEOUT_S, ExportRequest, run_export
 from litetune.recipes import readback_recipe
 
 G = gptq_core.GROUP
@@ -1334,7 +1334,7 @@ def test_a_killed_gptq_step_exports_nothing_and_says_it_was_killed(gptq_fake, re
 
 
 def test_a_gptq_step_has_no_time_limit_by_default(gptq_fake, request_for, split):  # noqa: F811
-    """--timeout-s's 1800 s default is not GPTQ's: a limit that ends GPTQ ends the recipe."""
+    """The export's own default is not GPTQ's: a limit that ends GPTQ ends the recipe."""
     result = run_export(gptq_request(request_for, split))
     assert result.exports[0].ok
     assert gptq_fake.gptq_runs[0]["timeout"] is None
@@ -1696,7 +1696,7 @@ def test_convert_gives_gptq_no_time_limit_without_timeout_s(gptq_fake, tmp_path,
     assert gptq_fake.gptq_runs[0]["timeout"] is None
     assert gptq_fake.compare_timeouts == [None]
     # The exporter keeps its own default.
-    assert {c.timeout for c in gptq_fake.toolchain.exports} == {ExportRequest.timeout_s}
+    assert {c.timeout for c in gptq_fake.toolchain.exports} == {HUB_EXPORT_TIMEOUT_S}
     err = capsys.readouterr().err
     assert "int4: GPTQ computes the weights on the CPU, layer by layer (no time limit)" in err
 

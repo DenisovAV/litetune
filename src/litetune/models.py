@@ -957,6 +957,32 @@ second makes it write nothing between a system message and the first
 declaration, where LiteRT-LM's file writes `\n` and the checkpoint's own nothing.
 """
 
+GEMMA4_31B_TEMPLATE = "litert-lm-v0.20.0-gemma4-litetune.jinja"
+"""LiteRT-LM v0.20.0's `models/gemma4/chat_template.jinja` with `CANONICAL_EDITS`' two edits.
+
+What every bundle of a Gemma 4 31B checkpoint carries, with tool declarations or
+without, as `--jinja_chat_template_override`.
+LiteRT-LM's `models/gemma4/README.md` names this file the canonical template for 12B,
+26B and 31B, and the bundle Google publishes for 31B carries it byte for byte
+(`litert-community/gemma-4-31B-it-litert-lm` at fe36f5a6, `gemma-4-31B-it-gpu.litertlm`,
+its LlmMetadata's `jinja_prompt_template`, sha256 739cc852...). The repository that
+bundle sits in publishes no `chat_template.jinja`, so the per-variant repository the
+E2B and E4B rules name has no 31B counterpart: an export pointed at it fails at its
+last step, fetching the file (measured 2026-12-18, after a 90-minute export). E4B's
+template is not a substitute: it writes no empty thought block after the generation
+prompt where this one and the 31B checkpoint's own do, and verify's rendering check
+found 47 runtime tokens against the reference's 51 on 200 of 200 prompts.
+The first edit makes it print `bos_token` first. Google's bundle carries the BOS as a start
+token in its metadata (`models/gemma4/LlmMetadataProto_26b_31b.pbtext`, start_token id
+2), which the exporter writes only when the template renders one
+(`_tokenizer_prepends_bos`); without it the runtime rendered 50 tokens where the
+reference rendered 51, differing at position 0, on 200 of 200 prompts. With it, a
+bundle of a tuned google/gemma-4-31B-it rendered the reference's token ids on all 200
+prompts and the runtime's prefill count matched on 8 of 8 (2026-12-19). The second, as
+for `GEMMA4_TOOL_TEMPLATE`, writes nothing between a system message and the first
+declaration. The tool path has not been measured on this size.
+"""
+
 BOLT_TOOL_TEMPLATE = "litert-lm-v0.20.0-gemma4-e2b-e4b-bolt-litetune.jinja"
 """`GEMMA4_TOOL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' three edits, for Bolt.
 
@@ -1018,6 +1044,7 @@ CANONICAL_TEMPLATES = {
     GEMMA4_TOOL_TEMPLATE: "c159efc75dd6a36b0298db251b8b76ad79a9ae7dad4c589847d44e991079afb6",
     QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
     BOLT_TOOL_TEMPLATE: "17774f52800fb3935ecbbb507d60089ac8fd4dbd42ccee655368b9d702b88f47",
+    GEMMA4_31B_TEMPLATE: "d2aa567ad8d816863b1d467302135ac5d56b2797524d778f96a0b35f792e6ce6",
 }
 
 # The edits that make a packaged LFM template write a conversation's tool history as
@@ -1163,6 +1190,26 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     # declaration, where LiteRT-LM's writes `\n`.
     GEMMA4_TOOL_TEMPLATE: (
         "5cdb725e75377d5781c44649fcf72da05c3b13eaeb1e559f66b4366042487b5d",
+        (
+            (
+                "{%- macro format_parameters(properties) -%}",
+                "{{- bos_token -}}\n{%- macro format_parameters(properties) -%}",
+            ),
+            (
+                "    {%- if tools -%}\n        {{- '\\n' -}}\n",
+                "    {%- if tools -%}\n"
+                "        {%- if not is_first_system -%}\n"
+                "            {{- '\\n' -}}\n"
+                "        {%- endif -%}\n",
+            ),
+        ),
+    ),
+    # Gemma 4's two edits, on the template LiteRT-LM names for 12B, 26B and 31B
+    # (`GEMMA4_31B_TEMPLATE`). With them a conversation with declarations, a call and
+    # a tool's response renders as google/gemma-4-31B-it's own template at 842da379
+    # writes it (tests/test_gemma4_31b.py).
+    GEMMA4_31B_TEMPLATE: (
+        "739cc852ce9823b71687a854abfe231b46e97e12778294ab2e56484e797c8102",
         (
             (
                 "{%- macro format_parameters(properties) -%}",
@@ -1342,8 +1389,8 @@ CANONICAL_HEADER_END = "-#}\n"
 # Read from the Hub on 2026-10-14: Qwen/Qwen3-1.7B (70d244c), -4B (1cfa9a7),
 # -8B (b968826), -14B (40c0698), -32B (9216db5) and -30B-A3B (ad44e77) ship
 # these same bytes, so the one digest is theirs too -- though the qwen-3 rule
-# claims only names containing Qwen3-0.6B or Qwen3-1.7B, so of them only the
-# 1.7B reaches this.
+# claims only names containing Qwen3-0.6B, Qwen3-1.7B or Qwen3-8B, so of them only
+# the 1.7B and the 8B reach this.
 # Qwen/Qwen3-0.6B-Base at da87bfb ships other bytes (sha256 87a2728c...), and
 # is left out: nothing here establishes which format a base model is in.
 #
@@ -2194,6 +2241,17 @@ RULES: tuple[ModelRules, ...] = (
         "litert-community/gemma-4-E4B-it-litert-lm",
         tool_path=True,
     ),
+    # The template is a file this package ships (`GEMMA4_31B_TEMPLATE` says why), not
+    # a repository: the one Google's 31B bundle sits in publishes no template file.
+    # Claims 31B only, the size run end to end; 26B-A4B and 12B, which LiteRT-LM
+    # names the same template for, stay with the family rule below.
+    _gemma4(
+        "gemma-4-31b",
+        (r"gemma-?4-31b",),
+        packaged_template(GEMMA4_31B_TEMPLATE),
+        tool_path=True,
+        tool_template=GEMMA4_31B_TEMPLATE,
+    ),
     # `(?![\db])` so that a size suffix is not read as the generation number:
     # `gemma-40m` and a `gemma-4b` are not Gemma 4, and matching them would
     # refuse a perfectly good export for a family these rules say nothing about.
@@ -2375,7 +2433,16 @@ RULES: tuple[ModelRules, ...] = (
         # from the checkpoint: a `quantization_config` in its `config.json`. A
         # full-precision merge whose config's `_name_or_path` names the bnb
         # repack it was tuned from is claimed, which a name read would refuse.
-        patterns=(r"qwen-?3-(?:0-6b|1-7b)",),
+        #
+        # Qwen3-8B: Qwen/Qwen3-8B at b968826 ships the same template bytes again
+        # (`CANONICAL_UPSTREAM`) under the same `model_type`. Measured 2026-12-18 on
+        # banking77, 600 held-out rows: dynamic_wi8_afp32 and int4 by GPTQ exported
+        # with this rule's template override, rendered the reference's token ids and
+        # verified (MEASUREMENTS.md, "A LoRA on a 4-bit base (QLoRA)").
+        #
+        # Not DeepSeek-R1-0528-Qwen3-8B, which keeps the name and has DeepSeek's chat
+        # template.
+        patterns=(r"(?<!deepseek-r1-0528-)qwen-?3-(?:0-6b|1-7b|8b)",),
         repack_guard=True,
         required_flags=(
             RequiredFlag(

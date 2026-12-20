@@ -30,6 +30,7 @@ from litetune.envs import (
     RUNTIME,
     TRAIN,
     TRAIN_AUDIO,
+    TRAIN_QLORA,
     TRAIN_VISION,
     StageEnv,
     UnpinnedRequirement,
@@ -126,6 +127,7 @@ def test_shipped_environments_are_pinned():
         TRAIN,
         TRAIN_VISION,
         TRAIN_AUDIO,
+        TRAIN_QLORA,
         EMBED_TRAIN,
         NPU_QUALCOMM,
         NPU_LLM,
@@ -1321,6 +1323,7 @@ def test_an_environment_for_another_interpreter_is_not_reported_as_junk():
         RUNTIME,
         TRAIN,
         TRAIN_AUDIO,
+        TRAIN_QLORA,
         TRAIN_VISION,
     )
 
@@ -1329,6 +1332,7 @@ def test_an_environment_for_another_interpreter_is_not_reported_as_junk():
         TRAIN,
         TRAIN_VISION,
         TRAIN_AUDIO,
+        TRAIN_QLORA,
         EXPORT,
         EXPORT_VISION,
         EMBED_TRAIN,

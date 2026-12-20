@@ -974,7 +974,7 @@ def family_refusal(family: str | None, identity: str) -> str | None:
 
 
 def _size_refusal(shown: str) -> str:
-    return f"{shown}: this size is not one litetune's rules claim; convert onnx takes {ACCEPTED}"
+    return f"{shown}: convert onnx has not been built for this size; it takes {ACCEPTED}"
 
 
 def config_refusal(model: Path, size: Size) -> str | None:

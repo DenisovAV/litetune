@@ -969,7 +969,7 @@ def test_without_calibration_data_a_base_gets_none(monkeypatch, tmp_path):
 
 def test_a_base_s_gptq_step_has_the_time_limit_given_and_none_without(monkeypatch, tmp_path):
     _, seen = lora_convert(monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4)
-    assert seen[0].gptq_timeout_s is None and seen[0].timeout_s == 3600
+    assert seen[0].gptq_timeout_s is None and seen[0].timeout_s == export.HUB_EXPORT_TIMEOUT_S
     _, seen = lora_convert(
         monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4, "--timeout-s", "900"
     )
@@ -989,6 +989,15 @@ def test_calibration_data_for_bases_of_no_int4_recipe_is_refused(monkeypatch, tm
     )
     assert code != 0 and seen == []
     assert "--calibration-data is read by the int4 block-32 recipe" in capsys.readouterr().err
+
+
+def test_a_slotted_base_gets_its_own_floor_and_more_for_large_weights(monkeypatch, tmp_path):
+    from litetune import cli
+
+    for by_weights, wanted in ((1800, 3600), (4920, 4920)):
+        monkeypatch.setattr(cli, "default_export_timeout_s", lambda model, s=by_weights: s)
+        _, seen = lora_convert(monkeypatch, tmp_path, "--lora-slots", "16", "--recipe", I4)
+        assert [r.timeout_s for r in seen] == [wanted]
 
 
 def test_calibration_data_with_for_base_is_refused(monkeypatch, tmp_path, capsys):

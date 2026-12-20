@@ -981,7 +981,7 @@ def test_an_lfm2_size_the_rules_do_not_claim_is_refused_by_name():
 
     for model in ("LiquidAI/LFM2-350M", "LiquidAI/LFM2-1.2B", "LiquidAI/LFM2.5-1.2B-Base"):
         refusal = onnx_convert.family_refusal(None, model)
-        assert refusal is not None and "this size is not one" in refusal, model
+        assert refusal is not None and "has not been built for this size" in refusal, model
 
 
 # ---------------------------------------------------------------------------

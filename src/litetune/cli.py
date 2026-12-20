@@ -97,12 +97,15 @@ from litetune.events import (
     close_progress_lines,
 )
 from litetune.export import (
+    EXPORT_SECONDS_PER_WEIGHT_GB,
+    HUB_EXPORT_TIMEOUT_S,
     MEASURED_RECIPES,
     ExportRequest,
     ExportResult,
     NoRecipesRequested,
     RecipeExport,
     SizeComparison,
+    default_export_timeout_s,
     describe_gpu_activation,
     run_export,
 )
@@ -153,6 +156,7 @@ from litetune.prepare import (
     prepare,
 )
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
+from litetune.quantized_base import CHOICES as QUANTIZED_BASE_CHOICES
 from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES, readback_recipe
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
@@ -984,6 +988,16 @@ def _add_tune(sub) -> None:
     tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64)")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
     tune.add_argument(
+        "--quantized-base",
+        choices=QUANTIZED_BASE_CHOICES,
+        help=(
+            "with --method lora on CUDA: hold the frozen base in 4 bits (NF4, as QLoRA does) "
+            "while the adapter trains. auto, the default, does so only when the base's bfloat16 "
+            "weights do not fit the GPU; nf4 always, for a base that fits and runs out of memory "
+            "on long rows; none never. Measured where both fit, 4 bits scored lower"
+        ),
+    )
+    tune.add_argument(
         "--adapter-targets",
         choices=("attention", "all"),
         help=(
@@ -1171,7 +1185,9 @@ def _add_convert(sub) -> None:
         "minutes and needs the network"
     )
     timeout = (
-        f"seconds the conversion may run (default {ExportRequest.timeout_s}; "
+        f"seconds the conversion may run (default {ExportRequest.timeout_s}, or "
+        f"{EXPORT_SECONDS_PER_WEIGHT_GB} per GB of a local checkpoint's weights when that is more, "
+        f"and {HUB_EXPORT_TIMEOUT_S} for a Hub id, never under {BASE_TIMEOUT_S} with --lora-slots; "
         f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes, "
         "when given, it also bounds the GPTQ step and the bundle check, each; without it they "
         "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
@@ -2204,6 +2220,7 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("attn_implementation", "--attn-implementation"),
     ("delivery", "--delivery"),
     ("adapter_targets", "--adapter-targets"),
+    ("quantized_base", "--quantized-base"),
 )
 
 # The flags above that configure a LoRA adapter, which `--method full` refuses.
@@ -2212,6 +2229,7 @@ _LORA_ONLY_TUNE_FLAGS = (
     ("lora_alpha", "--lora-alpha"),
     ("lora_dropout", "--lora-dropout"),
     ("adapter_targets", "--adapter-targets"),
+    ("quantized_base", "--quantized-base"),
 )
 
 # What `TuneRequest` takes for the flags above when they were not given.
@@ -2227,6 +2245,7 @@ _TUNE_DEFAULTED = (
     "attn_implementation",
     "delivery",
     "adapter_targets",
+    "quantized_base",
 )
 
 
@@ -2699,7 +2718,11 @@ def _convert_lora(args: argparse.Namespace) -> int:
             # (`lora_export.default_mlp_slots`).
             mlp=None if args.lora_slot_targets is None else args.lora_slot_targets == "all",
             auto_provision=not args.no_provision,
-            timeout_s=args.timeout_s if args.timeout_s is not None else BASE_TIMEOUT_S,
+            timeout_s=(
+                args.timeout_s
+                if args.timeout_s is not None
+                else max(BASE_TIMEOUT_S, default_export_timeout_s(args.model))
+            ),
             calibration_data=args.calibration_data,
             # GPTQ has no time limit unless one is given (`int4_gptq.GPTQ_UNFINISHED`).
             gptq_timeout_s=args.timeout_s,
@@ -2923,7 +2946,9 @@ def _convert(args: argparse.Namespace) -> int:
         recipes=args.recipe or (),
         externalize_embedder=args.externalize_embedder,
         extra_flags=tuple(args.flag),
-        timeout_s=args.timeout_s if args.timeout_s is not None else ExportRequest.timeout_s,
+        timeout_s=(
+            args.timeout_s if args.timeout_s is not None else default_export_timeout_s(args.model)
+        ),
         auto_provision=not args.no_provision,
         # The block-32 int4 recipes get GPTQ's weights (`int4_gptq`), calibrated on
         # --calibration-data or on the training split `tune` recorded; without either, or

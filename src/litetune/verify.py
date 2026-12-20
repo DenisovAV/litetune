@@ -2757,6 +2757,17 @@ def _run_verify(
         return run.finish(Status.FAILED_HARNESS)
     if request.declarations is not None:
         run.manifest["harness"]["declarations_sha256"] = digest
+    # A reference whose LoRA trained on a 4-bit base is the merged checkpoint like any
+    # other, so the conversion cost reads as usual; what it was trained on is said here.
+    trained = read_training_record(request.reference)
+    quantized = trained[0].get("quantized_base") if trained is not None else None
+    if quantized:
+        run.manifest["harness"]["quantized_base"] = quantized
+        run.limitation(
+            "the float reference is a LoRA trained on a 4-bit base (QLoRA) and merged into those "
+            "weights, dequantized: the conversion cost is measured from there and does not "
+            "include what training in 4 bits cost"
+        )
 
     # -- does the scorer read what the tool path returns? -------------------
     # Known from the rule alone, so refused here: before the LoRA probe and the
