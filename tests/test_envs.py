@@ -89,9 +89,9 @@ def _identity_of(requirements: tuple[str, ...]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
-@pytest.mark.parametrize("minor", [10, 11, 12])
+@pytest.mark.parametrize("minor", [12])
 def test_train_keeps_its_identity_where_its_pins_did_not_change(monkeypatch, minor):
-    """3.10 to 3.12 install exactly what main installs, so the cache they built is theirs.
+    """3.12 installs exactly what main installs, so the cache it built stays valid.
 
     A changed identity would rebuild every user's training environment for a
     definition that installs the same files.
@@ -138,7 +138,7 @@ def test_shipped_environments_are_pinned():
 def test_embed_train_pins_every_requirement_exactly_and_moves_with_the_closure():
     names = {wheels.canonical(wheels.pin(r)[0]) for r in EMBED_TRAIN.requirements}
     assert {"tokenizers", "huggingface-hub", "safetensors"} <= names
-    # numpy is left to the resolver: the measured 2.4.6 has no CPython 3.10 wheel.
+    # numpy is left to the resolver.
     assert "numpy" not in names
     without_tokenizers = StageEnv(
         name=EMBED_TRAIN.name,
@@ -516,7 +516,7 @@ def test_the_opt_out_does_not_lift_the_python_floor(monkeypatch, tmp_path):
     reached = _tripwires(monkeypatch)
     _host(monkeypatch, "linux_x86_64", (3, 9))
 
-    with pytest.raises(RuntimeError, match=r"needs at least python3\.10") as caught:
+    with pytest.raises(RuntimeError, match=r"needs at least python3\.12") as caught:
         TRAIN.provision()
     assert reached == []
     assert envs.ALLOW_MISSING_WHEELS not in str(caught.value)
@@ -532,7 +532,7 @@ def test_an_unready_environment_says_what_pypi_lacks(monkeypatch, tmp_path, allo
 
     detail = EXPORT.unready_detail
 
-    assert "litert-converter==0.4.0 publishes no wheel for win_amd64" in detail
+    assert "litert-converter==0.6.0 publishes no wheel for win_amd64" in detail
     if allowed:
         assert detail.startswith(f"is not provisioned at {EXPORT.path}; by PyPI's file lists it ")
         assert detail.endswith(f"though {envs.ALLOW_MISSING_WHEELS}=1 lets pip try")
@@ -544,8 +544,8 @@ def test_an_unready_environment_says_what_pypi_lacks(monkeypatch, tmp_path, allo
 def test_a_pin_missing_for_one_python_names_the_pythons_that_work_here(monkeypatch):
     """glibc 2.26 on 3.13: `sentencepiece==0.2.1` has no wheel below glibc 2.27.
 
-    3.10 to 3.12 get `sentencepiece==0.2.0`, whose wheels are manylinux2014,
-    so on the same machine they work. A refusal worded as if the platform could
+    3.12 gets `sentencepiece==0.2.0`, whose wheels are manylinux2014, so on the
+    same machine it works. A refusal worded as if the platform could
     never install `train` sent the reader away from a Python that would.
     """
     _host(monkeypatch, "linux_x86_64_glibc_2_26", (3, 13))
@@ -554,7 +554,7 @@ def test_a_pin_missing_for_one_python_names_the_pythons_that_work_here(monkeypat
 
     assert refusal is not None and "sentencepiece==0.2.1" in refusal
     assert (
-        ". On this platform every pin has its wheel for python3.10, python3.11, python3.12 "
+        ". On this platform every pin has its wheel for python3.12 "
         "-- run litetune under one of those"
     ) in refusal
 
@@ -565,7 +565,7 @@ def test_a_pin_missing_for_this_python_names_the_others(monkeypatch):
     refusal = TRAIN.refusal()
 
     assert refusal is not None
-    assert "every pin has its wheel for python3.10, python3.11, python3.12" in refusal
+    assert "every pin has its wheel for python3.12" in refusal
 
 
 def test_no_python_is_named_where_none_works(monkeypatch):
@@ -931,7 +931,7 @@ def test_pips_words_are_redacted_before_they_are_cut():
 
 
 def test_convert_is_refused_on_windows_before_anything_is_installed(monkeypatch, tmp_path):
-    """`litert-converter==0.4.0` publishes no Windows wheel and no source distribution.
+    """`litert-converter==0.6.0` publishes no Windows wheel and no source distribution.
 
     pip used to be asked anyway, and failed while resolving. The refusal now
     comes first, names the package and says where `convert` does run -- and
@@ -947,9 +947,9 @@ def test_convert_is_refused_on_windows_before_anything_is_installed(monkeypatch,
 
     assert reached == [], "nothing is built or installed for an environment that cannot be"
     assert message.startswith("environment 'export' cannot be provisioned on win_amd64")
-    assert "litert-converter==0.4.0 publishes no wheel for win_amd64" in message
+    assert "litert-converter==0.6.0 publishes no wheel for win_amd64" in message
     assert "no source distribution" in message
-    assert "https://pypi.org/pypi/litert-converter/0.4.0/json" in message
+    assert "https://pypi.org/pypi/litert-converter/0.6.0/json" in message
     assert "WSL2" in message and "`verify` takes it" in message
 
 
@@ -958,13 +958,12 @@ def test_what_runs_on_windows_x64_is_not_refused(monkeypatch, tmp_path, env):
     """`verify` and `tune` keep working where they work.
 
     Every pin in `runtime` and `train`, and every exact pin behind them, has a
-    win_amd64 wheel for 3.10 to 3.12. A refusal here would turn a working
+    win_amd64 wheel for 3.12. A refusal here would turn a working
     platform into a refused one, which is the same overclaim pointing the other
     way.
     """
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
-    for minor in (10, 11, 12):
-        assert env.unprovisionable(machine("win_amd64", (3, minor))) is None
+    assert env.unprovisionable(machine("win_amd64", (3, 12))) is None
 
 
 @pytest.mark.parametrize(
@@ -1060,7 +1059,7 @@ def test_an_environment_that_cannot_be_built_here_says_so_when_unready(monkeypat
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
 
     _host(monkeypatch, "win_amd64", (3, 12))
-    assert "litert-converter==0.4.0 publishes no wheel" in EXPORT.unready_detail
+    assert "litert-converter==0.6.0 publishes no wheel" in EXPORT.unready_detail
     assert EXPORT.unready_detail.startswith(f"is not provisioned at {EXPORT.path}, and cannot")
 
     _host(monkeypatch, "linux_x86_64", (3, 12))
@@ -1072,7 +1071,7 @@ def test_a_python_below_the_floor_is_still_refused_first(monkeypatch, tmp_path):
     reached = _tripwires(monkeypatch)
     _host(monkeypatch, "win_amd64", (3, 9))
 
-    with pytest.raises(RuntimeError, match=r"needs at least python3\.10; this is python3\.9"):
+    with pytest.raises(RuntimeError, match=r"needs at least python3\.12; this is python3\.9"):
         EXPORT.provision()
     assert reached == []
 
@@ -1133,7 +1132,7 @@ def test_environments_link_their_interpreter_outside_windows(monkeypatch, tmp_pa
 @pytest.mark.skipif(os.name == "nt", reason="venv links the interpreter only outside Windows")
 @pytest.mark.parametrize("symlinks", [True, False])
 def test_a_linked_environment_links_the_interpreters_own_file(monkeypatch, tmp_path, symlinks):
-    """Under 3.10 inside a virtualenv, `sys._base_executable` is that
+    """`sys._base_executable` can be a
     virtualenv's own `bin/python`; linking it would hang every stage
     environment off litetune's. The link goes to the file a copy would have
     been taken from, and `pyvenv.cfg`'s `home` with it."""
@@ -5109,20 +5108,20 @@ def test_the_debian_names_follow_the_running_platform_by_default(monkeypatch):
 
 
 def test_the_export_environment_pins_what_litert_torch_leaves_open():
-    """Found by mutation: no test read these pins. litert-torch-nightly names
-    its quantizer, LiteRT and converter without a version, so each is pinned
-    here; transformers is the one training uses, so a checkpoint is exported
-    by the version that trained it."""
+    """Found by mutation: no test read these pins. litert-torch names its
+    quantizer, LiteRT and converter by a range, so each is pinned here;
+    transformers is the one training uses, so a checkpoint is exported by the
+    version that trained it."""
     pins = dict(r.split("==", 1) for r in envs.EXPORT.requirements if "==" in r)
     train = dict(r.split("==", 1) for r in envs.TRAIN.requirements if "==" in r)
 
-    for name in ("ai-edge-litert-nightly", "ai-edge-quantizer-nightly", "litert-converter"):
+    for name in ("ai-edge-litert", "litert-quantizer", "litert-converter"):
         assert name in pins
     assert pins["transformers"] == train["transformers"]
     assert pins["litert-lm"] == pins["litert-lm-builder"]
     runtime = dict(r.split("==", 1) for r in envs.RUNTIME.requirements if "==" in r)
-    assert pins["litert-torch-nightly"] == "0.10.0.dev20260926"
-    assert pins["litert-lm-builder"] == "0.18.0"
+    assert pins["litert-torch"] == "0.11.1"
+    assert pins["litert-lm-builder"] == "0.21.0"
     assert runtime["litert-lm"] == "0.20.0"
     assert pins["litert-lm"] != runtime["litert-lm"]
 

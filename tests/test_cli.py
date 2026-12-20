@@ -751,7 +751,7 @@ class FakeToolchain:
         out_dir = Path(flags["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "model.litertlm").write_bytes(b"\0" * 4096)
-        # The override's text, as `package_model` reads it (`litert_lm_builder.py:430`).
+        # The override's text, as `package_model` reads it (`litert_lm_builder.py`).
         override = Path(flags.get("jinja_chat_template_override") or "")
         known = override.name != "" and override.is_file()
         template = override.read_text(encoding="utf-8") if known else None
@@ -924,7 +924,7 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     saying the one-table rows were measured without it and what an int4 recipe does then, and
     --for-base's naming the record the adapter carries, and --lora-slots' taking a Hugging Face
     cache snapshot directory, and --timeout-s's default growing with a local checkpoint's
-    weights."""
+    weights, and --train-metrics' naming the type the exporter gives FunctionGemma now."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -1242,7 +1242,7 @@ def test_convert_on_windows_is_refused_by_the_converter_and_says_so(tmp_path, ca
 
     report = capsys.readouterr().out
     assert code == 4
-    assert "litert-converter==0.4.0 publishes no wheel for win_amd64" in report
+    assert "litert-converter==0.6.0 publishes no wheel for win_amd64" in report
     assert json.loads(report)["outcome"] == "could_not_check"
     assert sorted(p.name for p in model.iterdir()) == ["config.json"]
     assert not (tmp_path / "out").exists()

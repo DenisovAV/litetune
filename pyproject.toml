@@ -10,10 +10,10 @@ readme = "README.md"
 # No upper bound, deliberately, and this was tried the other way first.
 #
 # The stage environments are built from the interpreter that runs litetune, and
-# their pinned `numpy==2.0.2` publishes no wheel above cp312 -- so `convert litertlm` and
-# `verify` of a `.litertlm` cannot provision on 3.13+ (`convert onnx` provisions on 3.11 to
-# 3.14; `verify` of its folder also needs `tune`'s environment, so 3.13 on Linux x86_64 only
-# and 3.14 nowhere) -- while `torch==2.5.1` has a cp313 wheel
+# `verify`'s pinned `numpy==2.0.2` publishes no wheel above cp312 -- so `verify` of a
+# `.litertlm` cannot provision on 3.13+ (`convert litertlm` of a language model provisions on
+# 3.13; `convert onnx` to 3.14; `verify` of its folder also needs `tune`'s environment, so 3.13
+# on Linux x86_64 only and 3.14 nowhere) -- while `torch==2.5.1` has a cp313 wheel
 # for Linux x86_64 alone, so `tune` provisions on 3.13 there and nowhere else.
 # But `prepare` and `bundle` work there, and the whole test suite passes on
 # 3.14. Declaring `<3.13` made pip refuse to install a package that still runs.
@@ -22,7 +22,10 @@ readme = "README.md"
 # refuses with a message naming the interpreter, the platform and the pin,
 # read from what each pin publishes on PyPI (`litetune/wheels.py`), instead
 # of letting pip spend minutes failing to build numpy from source.
-requires-python = ">=3.10"
+#
+# The floor is 3.12: the robot policies' LeRobot 0.7.0 requires it (`envs.VLA`), and
+# every other stage runs there too, so one interpreter serves every stage.
+requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Sasha Denisov", email = "denisov.shureg@gmail.com" }]
@@ -61,12 +64,10 @@ keywords = [
     "gr00t",
     "lerobot",
 ]
-# The classifiers list the Python versions every stage but the ONNX path provisions on
-# (README, Install: the table's Python column, 3.10-3.12); 3.13 installs and runs `prepare` and `bundle`, but
-# not `convert litertlm` or `verify` of a `.litertlm` -- see `requires-python` above.
-# `convert onnx` provisions on 3.11-3.14; `verify` of its folders on 3.11-3.12, and on 3.13
-# on Linux x86_64. No license classifier: `license` is an SPDX expression, which PEP 639 says
-# replaces them.
+# The classifiers list the one Python version every stage provisions on (README, Install:
+# the table's Python column); 3.13 installs and runs `prepare`, `bundle` and `convert` of a language
+# model, but not `verify` of a `.litertlm` -- see `requires-python` above. No license classifier: `license` is
+# an SPDX expression, which PEP 639 says replaces them.
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
@@ -76,8 +77,6 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
@@ -129,9 +128,6 @@ dev = [
     "ruff==0.8.4",
     "mypy==1.14.0",
     "types-PyYAML==6.0.12.20241230",
-    # The repack script runs inside the export env, which has tomli via
-    # litert-lm-builder; the tests run that script with the host interpreter.
-    "tomli==2.4.1; python_version < '3.11'",
     # The tests render the text-parts block, and checkpoint templates behind it,
     # with the MiniJinja LiteRT-LM v0.19.0 builds with (`Cargo.toml` at v0.19.0,
     # L16-L20: `minijinja = { version = "=2.14.0", ... }`).
@@ -140,9 +136,9 @@ dev = [
     # the version a provisioned export environment holds (`jinja2-3.1.6.dist-info`
     # there; `envs.EXPORT` does not pin it).
     "jinja2==3.1.6",
-    # The EmbeddingGemma graft script runs inside the export env (numpy 2.0.2
-    # there); the tests run it with the host interpreter. 2.0.2 has no wheel for
-    # Python 3.13, which CI also tests; 2.2.6 has wheels for 3.10 to 3.13.
+    # The EmbeddingGemma graft script runs inside the embed-export env (numpy
+    # 2.0.2 there); the tests run it with the host interpreter. 2.0.2 has no
+    # wheel for Python 3.13, which CI also tests; 2.2.6 has.
     "numpy==2.2.6",
     # `prepare`'s image check script runs inside the embed-train env (pillow
     # 12.3.0 there, `envs.EMBED_TRAIN`); the tests run it with the host
@@ -166,13 +162,13 @@ packages = ["src/litetune"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "I", "UP", "BLE"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 # The tests too. `conftest.py` argues that a typed fake beats a mock because
 # "a mock would accept a typo in a method name and this will not" -- which is
 # only true if something checks it.
@@ -187,14 +183,6 @@ strict_equality = true
 # and mypy does not. Worth doing, not worth doing badly in a hurry. So the
 # fakes' *declarations* are checked -- which is what makes `_CONFORMS` in
 # conftest catch a renamed Protocol method -- and their call sites are not.
-
-# `tomllib` ships no stubs and is 3.11+; the packaging test imports it behind a
-# `ModuleNotFoundError` guard so it also runs on the declared 3.10 floor. An
-# inline ignore is either unused or missing depending on the interpreter, which
-# `warn_unused_ignores` then reports -- so the exemption is stated once here.
-[[tool.mypy.overrides]]
-module = "tomllib"
-ignore_missing_imports = true
 
 # `minijinja` (a dev dependency, the renderer LiteRT-LM uses) ships no stubs.
 [[tool.mypy.overrides]]

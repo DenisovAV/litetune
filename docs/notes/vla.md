@@ -244,15 +244,16 @@ Traps found by running (each now handled in code):
 The VLA path's main format; ONNX is the second. `litetune convert litertlm
 --model <SmolVLA policy> --recipe ... --output-dir C` takes the LiteRT path by what `--model` is and
 refuses the LLM and embedding flags by name. It runs in its own environment, `vla-litert-export`
-(torch 2.14.1, because litert-torch 0.10.0 requires `torch<2.15.0`; litert-torch 0.10.0,
-ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0, jax/jaxlib 0.11.2), exports `sample_actions` as one
+(torch 2.14.1, because litert-torch 0.11.1's `ai-edge-litert[model-utils]` needs
+`typing-extensions<4.13` and torch 2.15.0 needs `>=4.13`; litert-torch 0.11.1, litert-quantizer
+0.12.0, ai-edge-litert 2.4.1, jax/jaxlib 0.11.2), exports `sample_actions` as one
 graph with nine rewrites (`vla_litert.PATCHES`, each with its reason), quantizes it per recipe with
-ai-edge-quantizer as `export_hf` quantizes a `.litertlm` (`fp32` = none; `fp16`, `int8` and
+litert-quantizer as `export_hf` quantizes a `.litertlm` (`fp32` = none; `fp16`, `int8` and
 `int4` are the LLM recipes with one change each, see below and "Quantized files on the Metal GPU";
 or any quantizer recipe by name), runs each file in CompiledModel on the CPU against the patched torch model, audits the
 flatbuffer's constant tensors against the recipe, and writes `C/<recipe>/` with `model.tflite`,
 the processor files and `convert.json` (`"format": "litert"`). The `vla` and `vla-sim`
-environments carry ai-edge-litert 2.3.0 for verify.
+environments carry ai-edge-litert 2.4.1 for verify, the version the export checks parity with.
 
 Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), an
 Apple M5 Pro, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
@@ -271,7 +272,8 @@ seeded random inputs with the same noise, over the action columns, in normalised
 | dynamic_wi4_afp32 | 206 MB | 3.65 | 0.43 | INT4 300 quantized |
 
 The LLM's int4 stops in the quantizer: "Quantized dimension 720 in tensor shape (720, 720) is not
-divisible by block size 32". ai-edge-quantizer 0.10.1 has no block below 32 and XNNPACK takes
+divisible by block size 32". ai-edge-quantizer 0.10.1 has no block below 32, nor has
+litert-quantizer 0.12.0 (32, 64, 128 or 256), and XNNPACK takes
 multiples of 32; 720 is a multiple of none of 32, 64, 128 or 256. So the VLA path's `int4` is
 dynamic_wi4b32_fb8_emb8_afp32: the LLM's rules, then int8 channelwise for every fully connected
 weight whose input dimension 32 does not divide, a list read off the float graph's shapes. On
@@ -422,8 +424,8 @@ part of the policy carries the remaining cost.
 `litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T
 path when `--model` is a LeRobot policy directory of type `groot` (or a tune output naming it), with
 no flag of its own (`vla_groot`). It runs in the `vla-groot` environment: lerobot 0.7.0 with its
-`groot` extra, torch 2.14.1, transformers 5.22.2, diffusers 0.39.0, litert-torch 0.10.0,
-ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0 (huggingface-hub 1.33.0: diffusers 0.39 needs
+`groot` extra, torch 2.14.1, transformers 5.22.2, diffusers 0.39.0, litert-torch 0.11.1,
+litert-quantizer 0.12.0, ai-edge-litert 2.4.1 (huggingface-hub 1.33.0: diffusers 0.39 needs
 `<2.0`, which is why this is not the `vla-litert-export` environment). The policy is three models in
 a row, so the export is four graphs per recipe, each audited, each compared with LeRobot's own
 module, and the four chained against `predict_action_chunk`:

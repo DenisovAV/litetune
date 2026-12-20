@@ -63,9 +63,7 @@ class StageInterrupted(BaseException):
 
     def __init__(self, signum: int):
         self.signum = signum
-        # `set(...)` rather than `signum in signal.Signals`: the direct form is
-        # a TypeError before 3.12, and this package supports 3.10.
-        name = signal.Signals(signum).name if signum in set(signal.Signals) else str(signum)
+        name = signal.Signals(signum).name if signum in signal.Signals else str(signum)
         super().__init__(f"{name} arrived while a stage subprocess was running")
 
 
@@ -321,11 +319,9 @@ def forget_reported_drops() -> None:
 class _StageEnvBuilder(venv.EnvBuilder):
     """`venv.EnvBuilder`, linking the interpreter's own file when it links.
 
-    `venv` links `sys._base_executable` as given. Under Python 3.10 inside a
-    virtualenv -- litetune installed with pip, pipx or uv -- that is the
-    virtualenv's own `bin/python` (`venv/__init__.py` in 3.10 sets it to
-    `sys.executable` there), so every stage environment would hang off
-    litetune's, and recreating that one would leave them all dangling. The
+    `venv` links `sys._base_executable` as given. Where that is itself a link, every
+    stage environment would hang off it, and recreating it would leave them all
+    dangling. The
     resolved file is what a copy would have been taken from: `shutil.copyfile`
     follows links.
     """
@@ -421,10 +417,7 @@ class Reach(Enum):
     not be reported as "nothing could be signalled" because the SIGKILL after
     it was refused.
 
-    A plain `Enum`, not `str, Enum`: the values are never read, and the mixin
-    makes `f"{Reach.GROUP}"` render as `group` on 3.10 and `Reach.GROUP` on
-    3.11+, which is a difference waiting for the first person to log one
-    directly.
+    A plain `Enum`, not `str, Enum`: the values are never read.
     """
 
     NOTHING = 0  # every attempt was refused; it is still out there
@@ -2559,7 +2552,7 @@ def _child_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
 # why `train` pins 0.2.1 on 3.13). So the limits are not recorded here at all.
 # They are read off what each pin that applies publishes, for this platform, in
 # `wheels`.
-STAGE_PYTHON_MIN = (3, 10)
+STAGE_PYTHON_MIN = (3, 12)
 
 
 def _try_lock(handle) -> bool | None:
@@ -3047,7 +3040,7 @@ class StageEnv:
         marker: a pin whose marker is false here installs nothing and changes
         nothing, so it changes no identity. An environment whose pins carry no
         markers hashes exactly as it did before markers were read at all --
-        which is what keeps `train` on 3.10 to 3.12 the environment it was.
+        which is what keeps `train` on 3.12 the environment it was.
         """
         environment = wheels.marker_environment()
         applied = [
@@ -3819,35 +3812,32 @@ RUNTIME = StageEnv(
     system_requirements=("libvulkan1",),
 )
 
-# Conversion stays on the 0.10/0.18 line while RUNTIME moved to 0.19.1 and then 0.20.0: a
-# Qwen3.5 bundle exported by litert-torch-nightly 0.11.0.dev20261107 does not
-# load on litert-lm 0.19.1 (it loads on litert-lm-nightly 0.20.0.dev20261107), while bundles
-# exported by this set load on 0.19.1 and on 0.20.0 and score the same on both
-# (MEASUREMENTS.md, "On LiteRT-LM 0.20.0").
+# litert-torch 0.11.1 resolves its settings per target and per model family where
+# 0.10.0.dev20260926 had one set of defaults, and several of the new values change the
+# bundle (its answers, its size, the runtimes that open it), so `export.EXPORTER_SETTINGS`
+# names each one litetune relies on.
 EXPORT = StageEnv(
     name="export",
     requirements=(
-        "litert-torch-nightly==0.10.0.dev20260926",
-        "litert-lm==0.18.0",
+        "litert-torch==0.11.1",
+        "litert-lm==0.21.0",
         # Provides `litert-lm-builder` and `litert-lm-peek`, which `export`
         # runs to write the GPU activation type into each bundle and to read
         # the result back. Pinned by name: `litert-lm` happens to require
-        # this exact version today and `litert-torch` accepts any, so without
-        # this line the builder floats the moment the other two pins move.
-        "litert-lm-builder==0.18.0",
-        # `litert-torch-nightly` requires the first two by name only and the
-        # third as `>=0.0.0.dev0`, so up to 0.1.9 each install took whatever
-        # was newest that day: the same pin could convert with a different
-        # quantizer a day later. These are what `uv pip compile` resolved
-        # 0.10.0.dev20260926 to on 2026-09-26, for Linux x86-64 and macOS
-        # arm64 alike. `convert` records the full `pip freeze`.
-        "ai-edge-litert-nightly==2.3.0.dev20260925",
-        "ai-edge-quantizer-nightly==0.10.0.dev20260926",
-        "litert-converter==0.4.0",
+        # this exact version today and `litert-torch` accepts any from 0.20.1 up, so
+        # without this line the builder floats the moment the other two pins move.
+        "litert-lm-builder==0.21.0",
+        # `litert-torch` bounds these three by range (`ai-edge-litert<2.5.0,>=2.4.1`,
+        # `litert-quantizer==0.12.*`, `litert-converter==0.6.*`): up to 0.1.9 the
+        # packages behind the pin floated, and one pin could convert with a different
+        # quantizer a day later. `convert` records the full `pip freeze`.
+        "ai-edge-litert==2.4.1",
+        "litert-quantizer==0.12.0",
+        "litert-converter==0.6.0",
         # The version `TRAIN` pins, so a checkpoint is exported by the
         # transformers that trained it; unpinned, it resolved to 5.17.0.
         "transformers==5.16.1",
-        "numpy==2.0.2",  # last of the 2.0 line; `<2.1` is a bound, not a pin
+        "numpy==2.2.6",
     ),
     system_requirements=("libvulkan1",),
 )
@@ -3879,8 +3869,8 @@ TRAIN = StageEnv(
         # (https://pypi.org/pypi/sentencepiece/0.2.1/json) -- but its Linux
         # wheels are `manylinux_2_27`, where 0.2.0's are `manylinux2014`, so
         # 0.2.1 everywhere would raise `tune`'s glibc floor from 2.17 to 2.27 on
-        # the Pythons that already worked. 3.10 to 3.12 install what they always
-        # did, and keep their identity; 3.13 gets the release it has wheels for.
+        # the Python that already worked. 3.12 installs what it always did, and
+        # keeps its identity; 3.13 gets the release it has wheels for.
         # Measured 2026-10-12: on Linux x86_64 under Python 3.13.16, 0.2.0
         # stopped at "Failed building wheel for sentencepiece" (no cmake or
         # pkg-config there) and 0.2.1 installed as a wheel; for all five
@@ -3973,14 +3963,13 @@ TRAIN_AUDIO = StageEnv(
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
 # tuned on images in, with its vision encoder, and one tuned on audio clips in,
 # with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
-# (2026-12-06) exported Gemma 4 E2B's audio encoder with exactly these pins; plain
+# (2026-12-06) exported Gemma 4 E2B's audio encoder with the pins EXPORT had then; plain
 # EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export
-# (`generative/export_hf/core/export_lib.py:369-376` in litert-torch-nightly
-# 0.10.0.dev20260926). In the spike above that raised `ImportError:
-# AutoImageProcessor requires the Torchvision library but it was not found in your
-# environment` in EXPORT as pinned here; with torchvision 0.29.2 added and nothing
-# else changed, the same command exported. 0.29.2 requires torch>=2.14.0
+# (`load_model` in `generative/export_hf/core/export_lib.py`). In the spike above that
+# raised `ImportError: AutoImageProcessor requires the Torchvision library but it was not
+# found in your environment` in EXPORT as pinned then; with torchvision 0.29.2 added and
+# nothing else changed, the same command exported. 0.29.2 requires torch>=2.14.0
 # (https://pypi.org/pypi/torchvision/0.29.2/json), which EXPORT leaves to
 # litert-torch; that spike's EXPORT resolved torch 2.14.1.
 EXPORT_VISION = StageEnv(
@@ -4003,9 +3992,7 @@ EXPORT_VISION = StageEnv(
 # The three after pillow are the rest of that freeze that the recipe's code
 # loads through (tokenizers, huggingface_hub, safetensors), at the versions in
 # it; its other packages (numpy, scikit-learn, scipy, ...) are not pinned.
-# numpy is left to the resolver on purpose: the freeze's 2.4.6 publishes wheels
-# from CPython 3.11 only (PyPI `requires_python` >=3.11), and litetune runs on
-# 3.10. Their wheels are on record in `wheels` like the first five's.
+# numpy is left to the resolver. Their wheels are on record in `wheels` like the first five's.
 #
 # A floor comes with the pins, readable in `wheels.PUBLISHED`: torch 2.9.1 and
 # torchvision 0.24.1 publish Linux wheels as `manylinux_2_28` only and a macOS
@@ -4076,17 +4063,24 @@ NPU_QUALCOMM = StageEnv(
 )
 
 # `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stages
-# 1-4. The export environment's pins -- the toolchain every LLM bundle of this litetune is exported
-# with, and the one the measured NPU bundles were built with -- plus the Qualcomm SDK as
+# 1-4, on the toolchain the measured NPU bundles were built with -- not EXPORT's: litert-torch
+# 0.11.1 calibrates and quantizes these stages differently (`experimental/calib/quantize.py`),
+# and no bundle of it has run on an NPU here -- plus the Qualcomm SDK as
 # NPU_QUALCOMM installs it, from its exact sdist. Not `--only-binary=:all:` as there: the
 # export toolchain's dependency closure is not all wheels. The compiler plugin itself comes
 # with ai-edge-litert-nightly's Linux x86-64 wheel.
 NPU_LLM = StageEnv(
     name="npu-llm",
     # flatbuffers pinned as NPU_QUALCOMM pins it: the script repacks the stage-3 graph with it.
-    # numpy is EXPORT's own pin.
     requirements=(
-        *EXPORT.requirements,
+        "litert-torch-nightly==0.10.0.dev20260926",
+        "litert-lm==0.18.0",
+        "litert-lm-builder==0.18.0",
+        "ai-edge-litert-nightly==2.3.0.dev20260925",
+        "ai-edge-quantizer-nightly==0.10.0.dev20260926",
+        "litert-converter==0.4.0",
+        "transformers==5.16.1",
+        "numpy==2.0.2",
         "ai-edge-litert-sdk-qualcomm==2.3.0",
         "flatbuffers==25.12.19",
     ),
@@ -4107,14 +4101,21 @@ NPU_LLM = StageEnv(
 # (`pip freeze` of its environment on this project's Mac, 2026-12-04); on one banking77 text
 # checkpoint (2026-12-04) the int8 and int4 files written here equalled EXPORT's section by
 # section, the headers differing only in the uuid and creation_timestamp litert-lm-builder
-# stamps on every pack. numpy 2.0.2 has no wheel for Python 3.13 or later (`wheels`), so this
-# environment installs on 3.12 at the newest. protobuf is pinned because litert_lm_builder
-# serialises the metadata with it. ai-edge-litert 2.3.0 rather than EXPORT's nightly: its
-# schema module is the one the Intel compile environment (`NPU_INTEL`) reads the cut with.
+# stamps on every pack. litert-lm-builder moved from 0.18.0 to EXPORT's 0.21.0 on 2026-12-20,
+# and absl-py, which both builders require (`Requires-Dist`) unbounded, is now pinned: on one
+# banking77 checkpoint tuned that day, five of the six sections of the int8 and int4 files were
+# byte for byte 0.18.0's, the metadata differing in the min_runtime_version 0.21.0 stamps on a
+# bundle with TFLiteWeights sections, and LiteRT-LM 0.20.0 gave bit-identical embeddings of 40
+# texts for both (measurements/2026-12-20-llm-stack-update). numpy 2.0.2 has no wheel for
+# Python 3.13 or later (`wheels`), so this environment installs on 3.12 at the newest. protobuf
+# is pinned because litert_lm_builder serialises the metadata with it. ai-edge-litert 2.3.0
+# rather than EXPORT's version: its schema module is the one the Intel compile environment
+# (`NPU_INTEL`) reads the cut with.
 EMBED_EXPORT = StageEnv(
     name="embed-export",
     requirements=(
-        "litert-lm-builder==0.18.0",
+        "litert-lm-builder==0.21.0",
+        "absl-py==2.5.1",
         "numpy==2.0.2",
         "huggingface-hub==1.33.0",
         "protobuf==7.36.2",
@@ -4183,7 +4184,7 @@ NPU_INTEL = StageEnv(
 # generated ids are decoded in TRAIN, by the reference's own call, so nothing here decodes.
 # numpy 2.4.6 is what `uv pip compile` resolved for these pins on Python 3.11 (2026-12-06; on
 # 3.12 it picks 2.5.5, which has no cp311 wheel), so the environment installs where onnxruntime
-# does: Python 3.11 and later, by `wheels`.
+# does, by `wheels`.
 ONNX_RUNTIME = StageEnv(
     name="onnx-runtime",
     requirements=(
@@ -4308,30 +4309,37 @@ VLA = StageEnv(
         # The LiteRT runtime `verify` serves a `convert litertlm` VLA folder with (`vla_verify`).
         # Added to the same `uv pip compile` inputs (uv 0.13.1, 2026-12-09, Python 3.12, macOS 14
         # arm64 and manylinux_2_28 x86-64, and VLA_SIM's on Linux): it
-        # co-resolves, moving no pin above and adding only backports-strenum.
-        "ai-edge-litert==2.3.0",
+        # co-resolves, moving no pin above and adding only backports-strenum. 2.4.1, the
+        # version VLA_LITERT_EXPORT checks the converted policy with (litert-torch 0.11.1
+        # requires `>=2.4.1,<2.5.0`): the same inputs compiled again with it (uv 0.13.1,
+        # 2026-12-20, Python 3.12, macOS 14 arm64, manylinux_2_28 x86-64, Windows x86-64)
+        # moved no other pin.
+        "ai-edge-litert==2.4.1",
     ),
     system_requirements=("ffmpeg",),
     python_floor=(3, 12),
 )
 
 # `convert litertlm` of a VLA policy (`vla_litert.run_vla_litert_export`): SmolVLA's
-# `sample_actions` through litert-torch into one .tflite, quantized by ai-edge-quantizer, and run
-# with ai-edge-litert's CompiledModel for parity. Its own environment because litert-torch 0.10.0
-# requires `torch<2.15.0` and VLA pins torch 2.15.0. The probe behind docs/notes/vla.md ("LiteRT")
-# ran these versions on an M5 Pro Mac (2026-12-09; lerobot 0.7.1 there): the graph converted
-# after the rewrites in `vla_litert` and ran on the CPU within max |Δ| 8.8e-6 of torch.
-# jax and jaxlib 0.11.2 because litert-torch requires jax unpinned, and with jax 0.12.1 that
-# conversion stopped on `vhlo.fma_v1` (lowered from the exact GELU). ai-edge-quantizer 0.10.1 and
-# litert-converter 0.5.0 are what litert-torch 0.10.0's `==0.10.*` and `==0.5.*` resolved to;
-# pinned so neither floats. Resolved with `uv pip compile` (uv 0.13.1, 2026-12-09) of
-# `lerobot[smolvla]==0.7.0 torch==2.14.1 torchvision transformers==5.22.2 litert-torch==0.10.0
-# ai-edge-litert==2.3.0 ai-edge-quantizer jax==0.11.2 jaxlib==0.11.2` for Python 3.12 on macOS 14
-# arm64 and on manylinux_2_28 x86-64; the two agree on every package they share (Linux adds
-# torch's CUDA wheels and triton). lerobot 0.7.0 asks for `torch>=2.7,<2.16.0`, so 2.14.1 is in
-# its range. Pinned here: what the export script imports or hands data through, at those
-# versions. litert-converter 0.5.0 publishes wheels for macOS arm64 and Linux x86-64 only, and
-# jaxlib 0.11.2 for CPython 3.12 and later; `wheels` refuses other hosts by that.
+# `sample_actions` through litert-torch into one .tflite, quantized by litert-quantizer, and run
+# with ai-edge-litert's CompiledModel for parity. Its own environment because of torch: litert-torch
+# 0.11.1 requires `ai-edge-litert[model-utils]>=2.4.1,<2.5.0`, whose `xdsl==0.28.0` requires
+# `typing-extensions<4.13`, and torch 2.15.0, which VLA pins, requires `>=4.13.0`, so the two do
+# not resolve together (uv 0.13.1, 2026-12-20); torch 2.14.1 does. jax and jaxlib 0.11.2 because
+# litert-torch requires jax unpinned, and with jax 0.12.1 the conversion stopped on `vhlo.fma_v1`
+# (lowered from the exact GELU; litert-torch 0.10.0, 2026-12-09). litert-quantizer 0.12.0,
+# litert-converter 0.6.0 and ai-edge-litert 2.4.1 are what litert-torch 0.11.1's `==0.12.*`,
+# `==0.6.*` and `>=2.4.1,<2.5.0` resolved to; pinned so none floats. Resolved with `uv pip compile`
+# (uv 0.13.1, 2026-12-20) of `lerobot[smolvla,dataset]==0.7.0 torch==2.14.1 torchvision==0.29.2
+# transformers==5.22.2 huggingface-hub==2.6.0 litert-torch==0.11.1 ai-edge-litert litert-quantizer
+# litert-converter jax==0.11.2 jaxlib==0.11.2` for Python 3.12 on macOS 14 arm64 and on
+# manylinux_2_28 x86-64: both chose every version pinned below. lerobot 0.7.0 asks for
+# `torch>=2.7,<2.16.0`. Pinned here: what the export script imports or hands data through, at
+# those versions. On lerobot/smolvla_libero (2026-12-20, this project's Mac) the float graph
+# converted with these versions ran within max |Δ| 4.6e-6 of torch, against 8.1e-6 with
+# litert-torch 0.10.0, and the int8 graph's quantized constants were the same. litert-converter
+# 0.6.0 publishes wheels for macOS arm64 and Linux x86-64 only, and jaxlib 0.11.2 for CPython
+# 3.12 and later; `wheels` refuses other hosts by that.
 #
 # LeRobot's `dataset` extra, for the frames int4's GPTQ step calibrates on (`vla_litert`, "int4
 # by GPTQ"): the same inputs compiled again with the extra and with every pin above held (uv
@@ -4360,10 +4368,10 @@ VLA_LITERT_EXPORT = StageEnv(
         "pandas==2.3.3",
         "torchcodec==0.17.0",
         "av==15.1.0",
-        "litert-torch==0.10.0",
-        "litert-converter==0.5.0",
-        "ai-edge-litert==2.3.0",
-        "ai-edge-quantizer==0.10.1",
+        "litert-torch==0.11.1",
+        "litert-converter==0.6.0",
+        "ai-edge-litert==2.4.1",
+        "litert-quantizer==0.12.0",
         "jax==0.11.2",
         "jaxlib==0.11.2",
     ),
@@ -4372,15 +4380,18 @@ VLA_LITERT_EXPORT = StageEnv(
 
 # GR00T N1.7 (LeRobot policy `groot`, docs/notes/vla.md "GR00T N1.7"): `convert litertlm`
 # (`vla_groot.run_groot_litert_export`), offline `verify` of its LiteRT folder and `tune`. One
-# environment for the three because the export needs litert-torch 0.10.0, which requires
-# `torch<2.15.0`, and the reference `verify` compares against must be the same LeRobot code.
+# environment for the three because the export needs litert-torch, whose dependencies do not
+# resolve with torch 2.15.0 (VLA_LITERT_EXPORT says why), and the reference `verify` compares
+# against must be the same LeRobot code.
 # Not VLA_LITERT_EXPORT with an extra: lerobot 0.7.0's `groot` extra asks for
 # `diffusers>=0.38.0,<0.40.0`, and diffusers 0.38/0.39 require `huggingface-hub<2.0`, where VLA and
 # VLA_LITERT_EXPORT pin 2.6.0; adding it there would move SmolVLA's pins. Resolved with
 # `uv pip compile` (uv 0.13.1, 2026-12-11) of `lerobot[groot]==0.7.0` and VLA_LITERT_EXPORT's pins
 # but huggingface-hub, for Python 3.12 on macOS 14 arm64 and on manylinux_2_28 x86-64: it chose
 # huggingface-hub 1.33.0, diffusers 0.39.0 and dm-tree 0.1.10, and VLA_LITERT_EXPORT's versions for
-# every other package both pin. Pinned here: what the GR00T scripts import or hand data through
+# every other package both pin. Compiled again with litert-torch 0.11.1 and its converter,
+# quantizer and runtime unpinned (uv 0.13.1, 2026-12-20, the same two hosts), it chose the
+# versions below. Pinned here: what the GR00T scripts import or hand data through
 # (lerobot, torch, transformers, diffusers for the action head's attention, dm-tree for
 # `GR00TN17.prepare_input`, the dataset reader, the converter, quantizer and runtime).
 VLA_GROOT = StageEnv(
@@ -4405,10 +4416,10 @@ VLA_GROOT = StageEnv(
         "pillow==13.0.0",
         "diffusers==0.39.0",
         "dm-tree==0.1.10",
-        "litert-torch==0.10.0",
-        "litert-converter==0.5.0",
-        "ai-edge-litert==2.3.0",
-        "ai-edge-quantizer==0.10.1",
+        "litert-torch==0.11.1",
+        "litert-converter==0.6.0",
+        "ai-edge-litert==2.4.1",
+        "litert-quantizer==0.12.0",
         "jax==0.11.2",
         "jaxlib==0.11.2",
         # `convert onnx` of a GR00T policy and `verify` of its ONNX folder (`vla_groot_onnx`):

@@ -166,10 +166,8 @@ constraints instead builds the grammar from any tokenizer; none was measured her
 LFM2 and LFM2.5's runtime renders the declarations through the bundle's chat
 template too, and reads the calls of a reply as a Python list between
 `<|tool_call_start|>` and `<|tool_call_end|>` — but only in a bundle typed `lfm2`,
-which the exporter litetune pins does not write: it types every LFM bundle
-`generic_model`, whose reader hands a call back as text. So `convert litertlm`
-writes `lfm2` into every LFM bundle's metadata after the export, changing nothing
-else, and refuses a bundle it could not type. A checkpoint trained with
+so `convert litertlm` checks every LFM bundle's type after the export and refuses
+one that is typed otherwise. A checkpoint trained with
 `--declarations` is converted with the template its family's other bundles carry,
 which renders the declarations as the checkpoint's own does, and ships merged, as
 Gemma 4's does. LFM2.5-1.2B-Instruct and -1.2B-Thinking, and LFM2-2.6B and -2.6B-Exp,

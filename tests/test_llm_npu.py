@@ -153,9 +153,9 @@ def test_an_unmeasured_family_is_refused(family):
 # ---------------------------------------------------------------------------
 
 
-def test_the_environment_is_export_plus_the_qualcomm_sdk_on_linux_x86_64():
+def test_the_environment_is_the_older_exporter_plus_the_qualcomm_sdk_on_linux_x86_64():
     env = envs.NPU_LLM
-    assert set(envs.EXPORT.requirements) < set(env.requirements)
+    assert "litert-torch-nightly==0.10.0.dev20260926" in env.requirements
     assert {"ai-edge-litert-sdk-qualcomm==2.3.0", "flatbuffers==25.12.19"} <= set(env.requirements)
     assert any(r.startswith("numpy==") for r in env.requirements)
     assert env.install_as == envs.NPU_QUALCOMM.install_as

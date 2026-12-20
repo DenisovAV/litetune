@@ -2170,11 +2170,11 @@ The float reference scored 0.7300. The same int8 file on that VM's CPU scored 0.
 LFM2 export: with its short-convolution composite (`--use_short_conv_composite`)
 LiteRT-LM 0.20.0's GPU refused LFM2.5-350M at Engine creation, the composite's state
 being channels-first, and with its GPU composites (`--apply_gpu_composites`) the Engine
-was created and the first message failed, both on an Apple M5 Pro's GPU; `convert
-litertlm` refuses both flags for these families. LFM2.5-350M as published, exported
-without them at fp32, fp16, int8 and int4 (GPTQ), answered one prompt on that GPU at
-every precision; litert-lm 0.20.0 sets its hint that the graph be fully delegated to
-the GPU and refuses an Engine whose graph is not, so each of those ran whole on the
+was created and the first message failed, both on an Apple M5 Pro's GPU. LFM2.5-350M as
+published, exported without them at fp32, fp16, int8 and int4 (GPTQ), answered one
+prompt on that GPU at every precision; litert-lm 0.20.0 sets its hint that the graph be
+fully delegated to the GPU and refuses an Engine whose graph is not, so each of those
+ran whole on the
 GPU. The int8 bundles of the fine-tuned 230M, 700M and 2.6B and of
 LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as published
 each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),

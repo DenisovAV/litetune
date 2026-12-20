@@ -113,11 +113,10 @@ class ExporterFlag:
 # litetune's.
 OWNED_FLAGS = {"model": "--model", "output_dir": "--output-dir", "quantization_recipe": "--recipe"}
 
-# litert-torch's `export` (`export_hf/export.py:79-142`, litert-torch-nightly
-# 0.10.0.dev20260926) takes `**kwargs`, so Fire accepts every keyword
-# (`fire/core.py:881-884`). A valueless `--no<name>` then sets <name> to False
-# unless `no<name>` is itself a parameter (`:902-912`); none of `export`'s
-# parameters begins with "no".
+# litert-torch's `export` (`export_hf/export.py`, litert-torch 0.11.1) takes `**kwargs`,
+# so Fire accepts every keyword (`fire/core.py:881-884`). A valueless `--no<name>` then
+# sets <name> to False unless `no<name>` is itself a parameter (`:902-912`); none of
+# `export`'s parameters begins with "no".
 _EXPORT_PARAMETERS_NAMED_NO: frozenset[str] = frozenset()
 
 
@@ -400,7 +399,7 @@ class ModelRules:
     bundle_model_type: str | None = None
     bundle_model_type_reason: str = ""
     # The `llm_model_type` case a bundle of this family needs for its tool path where the
-    # exporter writes that case itself -- Qwen's: litert-torch-nightly 0.10.0.dev20260926
+    # exporter writes that case itself -- Qwen's: litert-torch 0.11.1
     # types it from the checkpoint's config (`litert_lm_builder.py`, `case 'qwen3'`,
     # `case 'qwen2' | 'qwen2p5'`). Nothing is written, and `verify` measures no bundle typed
     # otherwise, whose reader would hand every call back as text (`toolpath.WRONG_TYPE`).
@@ -597,12 +596,11 @@ _TEMPLATE_VARIANT_UNKNOWN = (
 
 # Measured when litetune 0.1.0a1 pinned an earlier litert-torch nightly: the
 # value `gemma4` left `generic_model` set *and* skipped the Gemma 4 metadata
-# builder. In litert-torch-nightly 0.10.0.dev20260926, pinned now, `gemma4` does
-# select the gemma4 type (`litert_lm_builder.py:368-371`), but the
-# model-specific metadata builder -- Gemma 4's, for a Gemma 4 config
-# (`model_ext/metadata_builder.py:32-35`) -- runs only when there is no override
-# at all (`litert_lm_builder.py:379-387`). So every value the exporter acts on is
-# refused, not only `gemma4`.
+# builder. In litert-torch 0.11.1, pinned now, `gemma4` does select the gemma4 type,
+# but the model-specific metadata builder -- Gemma 4's, for a Gemma 4 config -- runs
+# only when there is no override at all (`build_llm_metadata` in
+# `core/litert_lm_builder.py`). So every value the exporter acts on is refused, not only
+# `gemma4`.
 _TYPE_OVERRIDE_REASON = (
     "--litert_lm_model_type_override does the opposite of what it suggests on Gemma 4: whatever "
     "its value, the exporter then skips the Gemma 4 metadata builder, which it runs only when "
@@ -832,13 +830,12 @@ _GEMMA4_LORA_MLP_REASON = (
 # -- the model-type trap ------------------------------------------------------
 #
 # `litert_lm_builder.py` chooses the bundle's declared type by matching
-# `config.json`'s `model_type` against a fixed list -- `qwen3`, `qwen2`,
-# `gemma3`, `function_gemma`, `gemma3n` -- and everything else falls to a silent
-# `case _` that writes `generic_model`.
+# `config.json`'s `model_type` against a fixed list, and everything else falls to a
+# silent `case _` that writes `generic_model`.
 #
 # FunctionGemma's config says `model_type: "gemma3_text"`. So does plain
-# Gemma 3. Neither string is in that list -- not even `gemma3_text` against
-# `gemma3` -- so both export as `generic_model` with no warning, and the model's
+# Gemma 3. litert-torch 0.11.1 types both `gemma3` (the nightly litetune pinned before
+# it typed both `generic_model`), with no warning, and the model's
 # *name* is the only place the word "function" appears.
 #
 # What a generic type costs, from LiteRT-LM's own source: the runtime picks a
@@ -951,7 +948,7 @@ in a conversation's history it writes `none`, where the checkpoint's writes `nul
 The first edit makes it print `bos_token` first, as the checkpoint's own does:
 without it the exporter writes no start token (it writes one where plain
 tokenization or the template puts the BOS first: `_tokenizer_prepends_bos`,
-litert-torch-nightly 0.10.0.dev20260926), and the runtime then sent every prompt
+litert-torch 0.11.1), and the runtime then sent every prompt
 without the BOS the model was trained after (measured 2026-12-14: 587 tokens
 where the reference rendered 588, differing at position 0, on 640 of 640). The
 second makes it write nothing between a system message and the first
@@ -1270,8 +1267,8 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     # `{{- bos_token }}`, which LiteRT-LM's does not: the runtime renders it empty
     # either way, but the exporter writes the BOS as the bundle's start token, which
     # the runtime then prepends, only when the template it is handed prints one
-    # (litert-torch-nightly 0.10.0.dev20260926,
-    # `generative/export_hf/core/litert_lm_builder.py:119-199`). LiteRT-LM's own
+    # (litert-torch 0.11.1, `_tokenizer_prepends_bos` in
+    # `generative/export_hf/core/litert_lm_builder.py`). LiteRT-LM's own
     # metadata for the family carries that start token, `<s>`
     # (`models/minicpm5/LlmMetadataProto.pbtext` at v0.18.0, git blob 5b65487e).
     MINICPM5_CANONICAL_TEMPLATE: (
@@ -1342,7 +1339,7 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     # answers"); LiteRT-LM's ends it after the role. The edit writes the marker
     # in two pieces so that the template's text holds no `<think>`: the exporter
     # declares a `thought` channel for a template whose text does
-    # (`litert_lm_builder.py:388-394`, litert-torch-nightly 0.10.0.dev20260926),
+    # (`build_llm_metadata` in `litert_lm_builder.py`, litert-torch 0.11.1),
     # and with that channel and a prompt that opens it, litert-lm 0.20.0 put the
     # reply in the channel and left its text empty, and prefilled one token more
     # than the prompt holds (measured 2026-12-13 on LFM2.5-350M exported with this
@@ -1496,14 +1493,14 @@ def canonical_template_text(name: str) -> str:
 # `transformers.AutoTokenizer.from_pretrained` on the model it converts
 # (`export_lib.py`, `litert_lm_builder.py` `package_model`).
 # `export.compose_chat_template` loads the tokenizer the same way, in the same
-# environment, and falls back to `chat_template.json` as `export_lib.py:390-402`
+# environment, and falls back to `chat_template.json` as `export_lib.load_model`
 # does. Where the two part: a tokenizer carrying several named templates, of
 # which litetune takes "default" where the exporter would unpack the dict into
-# three prompt parts (`litert_lm_builder.py:320`), raising unless it holds
+# three prompt parts (`build_llm_metadata` in `litert_lm_builder.py`), raising unless it holds
 # exactly three; and
 # what it refuses -- no template after that fallback, one that is only
 # whitespace, one with a carriage return (the exporter reads the override file
-# in text mode, `litert_lm_builder.py:430`, so it could not arrive unchanged),
+# in text mode, in `litert_lm_builder.py`, so it could not arrive unchanged),
 # and one the block is not for.
 #
 # The cases and the renderer are `template_checks`': the checkpoint's side as
@@ -1794,23 +1791,16 @@ _LFM2_NO_CONTAINER = (
     "modeling_lfm2.py; peft 0.20.0 has no entry for this architecture to compare against"
 )
 
-# Measured 2026-12-13 on an Apple M5 Pro's GPU (Metal) through litert-lm 0.20.0's
-# Python API: LFM2.5-350M exported at int8 by this rule's flags ran on the GPU, and
-# with either flag below it did not
-# (lora_project/measurements/2026-12-13-lfm-text/, "gpu").
+# Measured 2026-12-20 on an Apple M5 Pro's GPU (Metal) through litert-lm's Python API:
+# LFM2.5-350M exported at int8 by this rule's flags ran on the GPU, and with this one it
+# did not, on 0.20.0 and on 0.21.0
+# (lora_project/measurements/2026-12-20-llm-stack-update/).
 _LFM2_SHORT_CONV_COMPOSITE_REFUSED = (
-    "litert-torch-nightly 0.10.0.dev20260926's odml.short_conv_step composite carries the "
-    "short-convolution state channels-first, and LiteRT-LM 0.20.0's GPU delegate takes it "
-    "channels-last only: a bundle exported with it was refused on the GPU at Engine creation "
-    "('ShortConvStep supports only a channels-last conv_state [1, 2, H], but got [1, 1024, 2]'; "
-    "LFM2.5-350M, Apple M5 Pro). Without it the same export ran on that GPU"
-)
-_LFM2_GPU_COMPOSITES_REFUSED = (
-    "with litert-torch-nightly 0.10.0.dev20260926's GPU composites the bundle's Engine was "
-    "created on LiteRT-LM 0.20.0's GPU and its first message failed: the executor did not bind "
-    "the device buffers the in-place composites' state inputs need ('kGpuOptimizedInplace "
-    "skipped binding input state tensor'; LFM2.5-350M, Apple M5 Pro). Without them the same "
-    "export ran on that GPU"
+    "a bundle litert-torch 0.11.1 exports with this flag and none of its other GPU ones was "
+    "refused on LiteRT-LM 0.20.0's GPU at Engine creation ('AllocationPolicy::kPingPong requires "
+    "matching input and output buffer types for state tensor kv_cache_c_0'; LFM2.5-350M, Apple M5 "
+    "Pro). Without it the same export ran on that GPU, and so did one with "
+    "--apply_gpu_composites=True, which turns this flag on with the others"
 )
 
 # After a Qwen 3.5 name, what may follow it: a Hub snapshot's folder, and a local
@@ -1844,8 +1834,8 @@ _QWEN35_TOOL_PATH_REASON = (
     "for byte; no other Qwen 3.5 checkpoint records one"
 )
 
-# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` writes a
-# Qwen 3.5 bundle `generic_model` with no `tool_call_config` -- the builder it pins,
+# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` wrote a
+# Qwen 3.5 bundle `generic_model` with no `tool_call_config` -- the builder it pinned,
 # litert-lm-builder 0.18.0, has no such field (`llm_metadata.proto`) -- and LiteRT-LM
 # 0.20.1 then handed back `<tool_call>\n<function=get_weather>...` as text with no
 # `tool_calls`; with LiteRT-LM v0.20.2's own Qwen 3.5 config added to the same bundle
@@ -1864,6 +1854,17 @@ _QWEN35_STOP_REASON = (
     "its end, so the exporter litetune pins writes that stop token alone, while every turn its "
     "chat template writes ends at <|im_end|>; without it the runtime runs on past the end of a "
     "turn"
+)
+
+# Sourced: litert-torch 0.11.1's Qwen 3.5 extension answers `get_llm_model_type_proto`
+# with `qwen3` (`model_ext/qwen3_5/extension.py`), and LiteRT-LM reads a `qwen3` bundle's
+# calls as JSON (`_QWEN3_TOOL_PATH_REASON`), which Qwen 3.5 does not write. An override
+# is asked before that extension (`build_llm_metadata` in `core/litert_lm_builder.py`),
+# and one naming no model it lists packs `generic_model`, its `case _`.
+_QWEN35_TYPE_REASON = (
+    "the exporter litetune pins types a Qwen 3.5 bundle qwen3, whose reader in LiteRT-LM takes "
+    "a tool call as JSON, and Qwen 3.5 writes its calls in another form; typed generic_model, "
+    "the bundle has them read by the tool_call_config litetune writes into it"
 )
 
 _QWEN35_CALL_CONFIG_REASON = (
@@ -1910,18 +1911,14 @@ def _lfm2_rule(
                 reason=template_reason,
             ),
         ),
-        # The exporter's GPU composites, which LiteRT-LM 0.20.0's GPU does not run on
-        # this exporter's LFM2 export; its default export runs there unchanged.
+        # On its own LiteRT-LM 0.20.0's GPU does not open the export; under
+        # `--apply_gpu_composites`, which sets it too, it does. litetune's own settings leave
+        # both off.
         forbidden_flags=(
             ForbiddenFlag(
                 name="--use_short_conv_composite",
                 value=None,
                 reason=_LFM2_SHORT_CONV_COMPOSITE_REFUSED,
-            ),
-            ForbiddenFlag(
-                name="--apply_gpu_composites",
-                value=None,
-                reason=_LFM2_GPU_COMPOSITES_REFUSED,
             ),
         ),
         canonical_template=template,
@@ -1968,11 +1965,10 @@ _LFM2_TOOL_PATH_REASON = (
     "LFM checkpoint records one"
 )
 
-# Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata`
-# (`generative/export_hf/core/litert_lm_builder.py`) matches `model_type` against
-# its own list, which has no `lfm2`, and writes `generic_model`; a
-# `--litert_lm_model_type_override=lfm2` reaches the same case and also skips the
-# model's metadata builder. LiteRT-LM v0.20.0's `GenericDataProcessor` returns a
+# Sourced: litert-torch 0.11.1's `build_llm_metadata`
+# (`generative/export_hf/core/litert_lm_builder.py`) types an LFM2 bundle `lfm2`, and
+# the repack leaves it; litert-torch-nightly 0.10.0.dev20260926 wrote `generic_model`,
+# which the repack still types. LiteRT-LM v0.20.0's `GenericDataProcessor` returns a
 # reply as text, calls and all (`generic_data_processor.cc`), so a litetune LFM
 # bundle on 2026-12-13 handed back `<|tool_call_start|>[get_weather(city="Paris")]
 # <|tool_call_end|>` as text with no `tool_calls`
@@ -1982,9 +1978,9 @@ _LFM2_TOOL_PATH_REASON = (
 # call (lora_project/measurements/2026-12-14-tool-formats-research/). LiteRT-LM's own
 # `models/lfm2/LlmMetadataProto.pbtext` sets image-token fields besides, for LFM2-VL.
 _LFM2_MODEL_TYPE_REASON = (
-    "the exporter litetune pins has no lfm2 case and types an LFM bundle generic_model, whose "
-    "runtime reader returns a call as text; LiteRT-LM reads LFM2's calls only in a bundle typed "
-    "lfm2, which litetune writes into the bundle's metadata after the export"
+    "LiteRT-LM reads LFM2's calls only in a bundle typed lfm2, and the reader of one typed "
+    "generic_model returns a call as text; litetune reads the type back after the export and "
+    "writes lfm2 into a bundle the exporter typed generic_model"
 )
 
 
@@ -2024,7 +2020,7 @@ _TOOL_PATH_REASON = (
 # declarations; it reads a reply with the `fc` syntax between `<|tool_call>` and
 # `<tool_call|>`, a string between `<|"|>` (`gemma4_data_processor_config.h`,
 # `gemma4_data_processor.cc`). The exporter types a Gemma 4 bundle `gemma4` with
-# those tokens (litert-torch-nightly 0.10.0.dev20260926,
+# those tokens (litert-torch 0.11.1,
 # `model_ext/gemma4/metadata_builder.py`). The templates' bytes: E2B's and
 # E4B's `chat_template.jinja` on the Hub (tests/fixtures/README.md), the same
 # file for both variants.
@@ -2048,7 +2044,7 @@ _GEMMA4_TOOL_PATH_REASON = (
 # declarations, and which reads a reply's calls between `<tool_call>` and `</tool_call>`
 # with the `json` syntax (`qwen3_data_processor_config.h`, `qwen3_data_processor.cc`,
 # `json_parser.rs`). The pinned exporter types a checkpoint whose config says
-# `model_type: "qwen3"` `qwen3` (litert-torch-nightly 0.10.0.dev20260926,
+# `model_type: "qwen3"` `qwen3` (litert-torch 0.11.1,
 # `litert_lm_builder.py`, `case 'qwen3'`). The templates: the fixture
 # `qwen3-0.6b-c1899de.chat_template.jinja` and the packaged
 # `litert-lm-v0.18.0-qwen3.jinja`, rendered in tests/test_qwen_tools.py.
@@ -2128,9 +2124,9 @@ _GEMMA3_TEXT_AMBIGUOUS = (
 )
 
 _MODEL_TYPE_REASON = (
-    "config.json declares model_type 'gemma3_text', which the exporter does not "
-    "recognise, so the bundle is typed generic_model and the runtime creates no "
-    "tool-call channel and silently disables constrained decoding"
+    "config.json declares model_type 'gemma3_text' for FunctionGemma and for Gemma 3 alike, so "
+    "the exporter cannot tell them apart and types both gemma3; the runtime gives a tool-call "
+    "channel only to a bundle typed function_gemma. litetune names the type for each"
 )
 
 
@@ -2295,8 +2291,7 @@ RULES: tuple[ModelRules, ...] = (
         # claimed 4B, 12B and 27B, which are `Gemma3ForConditionalGeneration`
         # with a vision tower and a `model_type` of plain `gemma3` -- so the
         # override below is both unnecessary for them and asserts a reason
-        # ("config.json says gemma3_text, which the exporter does not
-        # recognise") that is untrue of them. Multimodal export is not
+        # ("config.json declares gemma3_text") that is untrue of them. Multimodal export is not
         # something this project has run, and a family rule is a claim to have
         # checked. They fall through to the unknown-family note instead.
         #
@@ -2333,6 +2328,11 @@ RULES: tuple[ModelRules, ...] = (
         # and chosen for any checkpoint only when its single turns render as
         # that checkpoint's own template renders them.
         required_flags=(
+            RequiredFlag(
+                name="--litert_lm_model_type_override",
+                value="generic_model",
+                reason=_QWEN35_TYPE_REASON,
+            ),
             RequiredFlag(
                 name=TEMPLATE_FLAG,
                 value=CANONICAL_OR_COMPOSED_TEMPLATE,
@@ -2566,7 +2566,7 @@ RULES: tuple[ModelRules, ...] = (
         # No type override. `config.json` at c065040 declares `model_type: "granite"`
         # and `GraniteForCausalLM`, a dense decoder with no hybrid layers, which
         # the pinned exporter takes on its generic path and packs as
-        # `generic_model`: there is no granite type in litert_lm_builder 0.18.0
+        # `generic_model`: there is no granite type in litert_lm_builder 0.21.0
         # to override to. The checkpoint's own chat template (chat_template.jinja
         # at c065040, `tests/fixtures/granite-4.1-3b-c065040.chat_template.jinja`)
         # reads a list of parts itself but joins the text parts with a newline,
@@ -2628,14 +2628,12 @@ RULES: tuple[ModelRules, ...] = (
     _lfm2_rule(
         family="lfm2.5",
         # No type override. `config.json` at 9921cd4d declares `model_type: "lfm2"`
-        # and `Lfm2ForCausalLM`, which the pinned exporter has no case for
-        # (`litert_lm_builder.py:345-376`, litert-torch-nightly 0.10.0.dev20260926),
-        # so it packs `generic_model`; it exports the model through its own
-        # `model_ext/lfm2` (the short-convolution state as cache inputs). LiteRT-LM
-        # 0.20.0's `lfm2` type, which carries its tool-call parser
-        # (`lfm2_data_processor.cc`), the override cannot reach and a metadata
-        # override would replace the template with; `convert litertlm` writes it
-        # into the bundle after the export instead (`bundle_model_type`,
+        # and `Lfm2ForCausalLM`, which the pinned exporter types `lfm2`
+        # (`build_llm_metadata` in `litert_lm_builder.py`, litert-torch 0.11.1) and
+        # exports through its own `model_ext/lfm2` (the short-convolution state as cache
+        # inputs). That type carries LiteRT-LM 0.20.0's tool-call parser
+        # (`lfm2_data_processor.cc`), and `convert litertlm` holds the bundle to it, writing
+        # it after the export where it is missing (`bundle_model_type`,
         # `_LFM2_MODEL_TYPE_REASON`). Text-path verifies on the typed bundles:
         # MEASUREMENTS.md, "LFM2 and LFM2.5 through the runtime's tool path".
         #
@@ -2697,7 +2695,7 @@ RULES: tuple[ModelRules, ...] = (
         # `gemma3_text` and need different values -- and different templates.
         #
         # So the plan is unusable and the export refuses, rather than producing
-        # a bundle typed `generic_model` with no tool-call channel while every
+        # a bundle typed `gemma3` with no tool-call channel while every
         # check stays green. Any other architecture -- llama, phi3, mistral --
         # matches nothing here and is a note and exit 0, by path or by id alike:
         # about those litetune knows nothing, which is not the same as knowing
@@ -2857,8 +2855,7 @@ _MOUNT_POINT_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 def _is_link(entry: os.stat_result) -> bool:
     # A symbolic link, or on Windows a directory junction, which `os.lstat`
     # opens itself rather than its target (Python 3.8 and later) and reports by
-    # its reparse tag: `os.path.isjunction` is 3.12 and later, and litetune
-    # runs on 3.10.
+    # its reparse tag.
     return stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_reparse_tag", 0) == _MOUNT_POINT_TAG
 
 
@@ -3711,8 +3708,8 @@ def _split_value(model: str, flag: str, name: str) -> str:
 
 
 # The exporter tests both value-bearing overrides litetune requires for truth
-# and proceeds as if they were absent when falsy: the template at
-# `litert_lm_builder.py:414`, the model type at `:380`. A value that is not a
+# and proceeds as if they were absent when falsy (`package_model` and
+# `build_llm_metadata` in `litert_lm_builder.py`). A value that is not a
 # string is no path, repository or model type either.
 _UNUSABLE_VALUE = (
     "which is not a value {name} can take: the exporter would read a falsy one as no override "
@@ -3728,9 +3725,8 @@ _CALLER_TEMPLATE = (
 )
 
 # `package_model` takes a metadata override in place of the LlmMetadata it
-# would build (`litert_lm_builder.py:438-456`, then `add_llm_metadata` at
-# `:487`), and `build_llm_metadata` is the only place a chat template is
-# written into it (`:314-318`).
+# would build (`litert_lm_builder.py`), and `build_llm_metadata` is the only place a
+# chat template is written into it.
 _METADATA_OVERRIDE_REASON = (
     "The exporter puts a metadata override in the bundle in place of the LlmMetadata it builds, "
     "and the chat template litetune writes at export reaches the bundle only through the "

@@ -187,9 +187,13 @@ def test_vla_is_buildable_from_312(monkeypatch, name, minor):
     assert VLA.refusal() is None
 
 
-def test_an_environment_without_a_floor_still_takes_310(monkeypatch):
-    _host(monkeypatch, "linux_x86_64", (3, 10))
+def test_an_environment_without_a_floor_takes_litetunes(monkeypatch):
+    _host(monkeypatch, "linux_x86_64", (3, 12))
     assert envs.TRAIN.refusal() is None
+    _host(monkeypatch, "linux_x86_64", (3, 11))
+    assert (
+        envs.TRAIN.refusal() == "environment 'train' needs at least python3.12; this is python3.11"
+    )
 
 
 def test_the_pythons_offered_start_at_the_floor(monkeypatch):
@@ -243,9 +247,12 @@ def test_vla_sim_on_linux_x86_64_below_the_floor_names_the_floor(monkeypatch):
 
 
 @pytest.mark.parametrize("env", [VLA, VLA_SIM], ids=lambda e: e.name)
-def test_every_vla_runtime_environment_carries_ai_edge_litert_230(env):
-    """verify serves a LiteRT VLA folder from the environment that serves the ONNX one."""
-    assert _pins(env)["ai-edge-litert"] == "2.3.0"
+def test_every_vla_runtime_environment_carries_the_runtime_the_export_checked_with(env):
+    """verify serves a LiteRT VLA folder from the environment that serves the ONNX one, on the
+    ai-edge-litert the export ran the converted policy on for parity."""
+    assert _pins(env)["ai-edge-litert"] == "2.4.1"
+    assert _pins(env)["ai-edge-litert"] == _pins(envs.VLA_LITERT_EXPORT)["ai-edge-litert"]
+    assert _pins(env)["ai-edge-litert"] == _pins(envs.VLA_GROOT)["ai-edge-litert"]
 
 
 def test_the_litert_export_environment_pins_what_the_probe_converted_with():
@@ -268,20 +275,20 @@ def test_the_litert_export_environment_pins_what_the_probe_converted_with():
     }
     assert {
         k: pins[k]
-        for k in ("torch", "litert-torch", "ai-edge-litert", "ai-edge-quantizer", "jax", "jaxlib")
+        for k in ("torch", "litert-torch", "ai-edge-litert", "litert-quantizer", "jax", "jaxlib")
     } == {
         "torch": "2.14.1",
-        "litert-torch": "0.10.0",
-        "ai-edge-litert": "2.3.0",
-        "ai-edge-quantizer": "0.10.1",
+        "litert-torch": "0.11.1",
+        "ai-edge-litert": "2.4.1",
+        "litert-quantizer": "0.12.0",
         "jax": "0.11.2",
         "jaxlib": "0.11.2",
     }
-    # litert-torch 0.10.0's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-09).
-    assert pins["torch"] in SpecifierSet(">=2.4.0,<2.15.0")
-    assert pins["ai-edge-quantizer"] in SpecifierSet("==0.10.*")
-    assert pins["litert-converter"] in SpecifierSet("==0.5.*")
-    assert pins["ai-edge-litert"] in SpecifierSet(">=2.3.0,<2.4.0")
+    # litert-torch 0.11.1's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-20).
+    assert pins["torch"] in SpecifierSet(">=2.4.0,<2.16.0")
+    assert pins["litert-quantizer"] in SpecifierSet("==0.12.*")
+    assert pins["litert-converter"] in SpecifierSet("==0.6.*")
+    assert pins["ai-edge-litert"] in SpecifierSet(">=2.4.1,<2.5.0")
     # lerobot 0.7.0's.
     assert pins["torch"] in SpecifierSet(">=2.7,<2.16.0")
     assert pins["transformers"] in SpecifierSet(">=5.22.0,<5.23.0")
@@ -308,7 +315,7 @@ def test_the_litert_export_environment_is_refused_where_litert_converter_has_no_
     reached = _tripwires(monkeypatch)
     _host(monkeypatch, name, (3, 12))
     refusal = envs.VLA_LITERT_EXPORT.refusal()
-    assert refusal is not None and "litert-converter==0.5.0" in refusal
+    assert refusal is not None and "litert-converter==0.6.0" in refusal
     with pytest.raises(RuntimeError):
         envs.VLA_LITERT_EXPORT.provision()
     assert reached == []

@@ -87,7 +87,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -158,7 +158,7 @@ Reads JSON {mode: "drop"|"add", artifact, work, names: [name, ...], towers: {nam
   {"builder": <version>, "sections": [...], "dropped": [...], "added": [...],
    "metadata_source": ..., "metadata_changes": [...], "metadata_raw_differs": ...,
    "tokens_checked": <int>, "embedding_width": <int>, "rebuilt": <path|null>,
-   "reason": <str|null>}
+   "min_runtime_version": {<metadata section>: <version>}|null, "reason": <str|null>}
 """
 import copy
 import hashlib
@@ -173,12 +173,8 @@ import re
 import shutil
 import struct
 import sys
+import tomllib
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python < 3.11: the builder itself depends on tomli
-    import tomli as tomllib
 
 from litert_lm_builder import litertlm_builder as lb
 from litert_lm_builder import litertlm_core
@@ -244,9 +240,8 @@ def model_type(section):
 
 def builder_model_types():
     """The TF-free model types this builder can write back. 0.19 lists them
-    (`get_all_tflite_model_types`); 0.18.0, which `envs.EXPORT` and
-    `envs.EMBED_EXPORT` pin and the EmbeddingGemma 2 grafts run this script under (in
-    `envs.EMBED_EXPORT`), has only `TfLiteModelType`,
+    (`get_all_tflite_model_types`); 0.18.0, which `envs.EMBED_EXPORT` pinned for the
+    EmbeddingGemma 2 grafts until it moved to 0.21.0, has only `TfLiteModelType`,
     whose `get_enum_from_tf_free_value` accepts exactly these values."""
     if hasattr(lb, "get_all_tflite_model_types"):
         return set(lb.get_all_tflite_model_types())
@@ -1114,6 +1109,44 @@ def floor_stamped(doc, i):
             "cannot be kept byte for byte")
 
 
+def version_tuple(text):
+    """`0.19.0` as (0, 19, 0); None for text that is not dotted numbers."""
+    parts = text.split(".")
+    return tuple(int(p) for p in parts) if all(p.isdigit() for p in parts) else None
+
+
+def only_floor_raised(doc, i, rebuilt, place, source):
+    """The version the builder wrote into metadata section `i`, where that is the one thing
+    it changed: the source names no `min_runtime_version` or one below the builder's floor,
+    and with it raised to the floor it reads as the rebuilt message, field for field. None
+    otherwise."""
+    if not floor_stamped(doc, i):
+        return None
+    try:
+        from google.protobuf.message import DecodeError
+        from litert_lm_builder.runtime.proto import embedding_metadata_pb2, llm_metadata_pb2
+    except ImportError:  # a builder without the messages cannot show what it changed
+        return None
+    kind = doc["section"][i].get("section_type")
+    cls = (llm_metadata_pb2.LlmMetadata if kind == "LlmMetadata"
+           else embedding_metadata_pb2.EmbeddingMetadata)
+    floor = lb.MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS
+    before, after = cls(), cls()
+    raw_before, raw_after = read_span(*source), read_span(rebuilt, place)
+    try:
+        before.ParseFromString(raw_before)
+        after.ParseFromString(raw_after)
+    except DecodeError:  # a section that does not parse is not one the builder only stamped
+        return None
+    was = before.min_runtime_version
+    if was:
+        was_t, floor_t = version_tuple(was), version_tuple(floor)
+        if was_t is None or floor_t is None or was_t >= floor_t:
+            return None  # only a raise from below the floor is the builder's stamp
+    before.min_runtime_version = floor
+    return floor if before == after else None
+
+
 def rebuild(work, doc, sources, scratch, **extra):
     """Pack `doc` and leave it for the parent only if it reads back as asked: the
     same TOML apart from what `pack` regenerates, and every section's raw bytes in
@@ -1124,11 +1157,10 @@ def rebuild(work, doc, sources, scratch, **extra):
     # Weights stay in each model's graph, as every litert-lm-builder before 0.20.0
     # packed them: 0.20.0 moves them into TFLiteWeights sections by default
     # (`DEFAULT_WEIGHTS_IN_MODEL_GRAPH = False`), which would change every section's
-    # bytes. A bundle that keeps TFLiteWeights sections still changes: 0.20.0 raises
-    # its metadata's `min_runtime_version` to 0.19.0 when it is unset or lower, and the
-    # read-back below refuses it (`floor_stamped` says why). Earlier builders take no
-    # such argument (the EmbeddingGemma 2 splice runs this under the export
-    # environment's 0.18.0).
+    # bytes. A bundle that keeps TFLiteWeights sections still changes: 0.20.0 and
+    # 0.21.0 raise its metadata's `min_runtime_version` to 0.19.0 when it is unset or
+    # lower, and the read-back below lets that one change through and names it
+    # (`only_floor_raised`). Builders before 0.20.0 take no such argument.
     placement = {}
     if "weights_in_model_graph" in inspect.signature(lb.pack).parameters:
         placement["weights_in_model_graph"] = True
@@ -1156,12 +1188,19 @@ def rebuild(work, doc, sources, scratch, **extra):
     if len(places) != len(sources):
         raise Refused(f"the rebuilt bundle has {len(places)} sections where "
                       f"{len(sources)} were packed")
+    # A metadata section whose one change is the builder's runtime floor is let through and
+    # named (`min_runtime_version`): the bundle keeps TFLiteWeights sections, which that
+    # floor is about, and runs on the runtimes it names.
+    stamped = {}
     for i, (place, (path, span)) in enumerate(zip(places, sources, strict=True)):
         if digest(rebuilt, place) != digest(path, span):
-            raise Refused(f"the bytes of section {i} ({label(doc['section'][i])}) changed in "
-                          "the rebuild" + floor_stamped(doc, i))
+            floor = only_floor_raised(doc, i, rebuilt, place, (path, span))
+            if floor is None:
+                raise Refused(f"the bytes of section {i} ({label(doc['section'][i])}) changed "
+                              "in the rebuild" + floor_stamped(doc, i))
+            stamped[label(doc["section"][i])] = floor
     return report([describe(s, p) for s, p in zip(after["section"], places, strict=True)],
-                  rebuilt=str(rebuilt), **extra)
+                  rebuilt=str(rebuilt), min_runtime_version=stamped or None, **extra)
 
 
 def main(spec):
@@ -1219,6 +1258,9 @@ class TowersResult:
     # Values per token the bundle's embedder writes and every added adapter does.
     embedding_width: int | None = None
     notes: tuple[str, ...] = ()
+    # Metadata section -> the `min_runtime_version` the builder raised it to, the one change
+    # the read-back lets through (`only_floor_raised`); empty when every section is its source's.
+    min_runtime_version: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1241,6 +1283,7 @@ class TowersResult:
             "sha256": self.sha256,
             "builder": self.builder,
             "notes": list(self.notes),
+            "min_runtime_version": dict(self.min_runtime_version),
         }
 
 
@@ -1382,6 +1425,16 @@ def _publish(rebuilt: Path, output: Path) -> None:
         ) from None
 
 
+def _floor_notes(report: dict[str, Any]) -> list[str]:
+    """What the rebuild's builder wrote into a metadata section by itself: the
+    `min_runtime_version` it stamps on a bundle that keeps TFLiteWeights sections."""
+    return [
+        f"litert-lm-builder raised {section}'s min_runtime_version to {floor}, as it does "
+        "for every bundle that keeps TFLiteWeights sections; nothing else in it changed."
+        for section, floor in sorted((report.get("min_runtime_version") or {}).items())
+    ]
+
+
 def drop_towers(
     model: Path,
     output: Path,
@@ -1414,7 +1467,8 @@ def drop_towers(
         bytes_after=output.stat().st_size,
         sha256=hash_file(output),
         builder=report["builder"],
-        notes=(VERIFY_NOTE.format(name=output.name),),
+        notes=(*_floor_notes(report), VERIFY_NOTE.format(name=output.name)),
+        min_runtime_version=dict(report.get("min_runtime_version") or {}),
     )
 
 
@@ -1433,7 +1487,8 @@ def add_towers(
     """Write `output`: `model` with `donor`'s sections of `towers`.
 
     The bundle's own sections are kept byte for byte, and so is its LlmMetadata
-    unless `metadata_from_donor` takes the donor's, whole and byte for byte --
+    (but for the `min_runtime_version` the builder raises in a bundle with TFLiteWeights
+    sections, `only_floor_raised`) unless `metadata_from_donor` takes the donor's, whole --
     needed when the bundle's metadata names no token for a tower's input, and
     refused where it would change `max_num_tokens`, `kv_cache_init_value` or the
     settings of a tower the bundle keeps. Each added adapter must write as many
@@ -1491,7 +1546,8 @@ def add_towers(
         bytes_after=output.stat().st_size,
         sha256=hash_file(output),
         builder=report["builder"],
-        notes=tuple(notes),
+        notes=(*_floor_notes(report), *notes),
+        min_runtime_version=dict(report.get("min_runtime_version") or {}),
     )
 
 
@@ -1515,7 +1571,13 @@ def summarise(result: TowersResult) -> list[str]:
         )
     lines.append(
         f"{result.output}: {result.bytes_after:,} bytes (was {result.bytes_before:,}), written "
-        f"by litert-lm-builder {result.builder}; every section read back byte for byte"
+        f"by litert-lm-builder {result.builder}; "
+        + (
+            "every section read back byte for byte"
+            if not result.min_runtime_version
+            else "every section read back byte for byte but the min_runtime_version of "
+            + ", ".join(sorted(result.min_runtime_version))
+        )
     )
     lines.extend(result.notes)
     return lines

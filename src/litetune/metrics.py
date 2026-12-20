@@ -159,7 +159,7 @@ FUNCTIONGEMMA_CALLS = CallFormat(
 # block with the `fc` syntax (`gemma4_data_processor.cc`, `ToMessageImpl`). The
 # exporter writes the same tokens into a bundle's Gemma 4 metadata, from the
 # tokenizer's `stc_token`, `etc_token` and `escape_token`
-# (litert-torch-nightly 0.10.0.dev20260926, `model_ext/gemma4/metadata_builder.py`),
+# (litert-torch 0.11.1, `model_ext/gemma4/metadata_builder.py`),
 # and the checkpoint's own chat template writes a call in them.
 GEMMA4_CALLS = CallFormat(name="gemma4", start="<|tool_call>", end="<tool_call|>", escape='<|"|>')
 # Qwen 3 and Qwen 2.5: a bundle typed `qwen3` or `qwen2p5` gets `Qwen3DataProcessor`
@@ -243,8 +243,7 @@ def tool_call_config_bytes(fmt: CallFormat) -> bytes:
     message whose `tool_call_regex` = 1 and `argument_regex` = 2 are strings
     (`llm_metadata.proto`, LiteRT-LM v0.20.2): each a tag, a varint length and the
     UTF-8 bytes, as protobuf's own serializer writes set fields in number order.
-    Written here because the builder litetune exports with (litert-lm-builder
-    0.18.0) has no `ToolCallConfig` to serialize it with.
+    Written here, where litetune runs without the builder's protos.
     """
     fields = tool_call_config_fields(fmt)
     regex = _length_delimited(1, fields["tool_call_regex"].encode("utf-8")) + _length_delimited(

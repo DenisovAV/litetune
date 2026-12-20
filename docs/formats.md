@@ -52,9 +52,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   render as Bolt's own), its Qwen 3 template, its Qwen 2.5 template with one edit,
   its Qwen 3.5 template with litetune's edits, or the LFM rule's own template
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime));
-- for every LFM2 or LFM2.5 checkpoint, the model type `lfm2`, written into the bundle's
-  metadata after the export, because the exporter types it `generic_model` and
-  LiteRT-LM reads LFM calls only in a bundle typed `lfm2`; a Qwen 3 or Qwen 2.5 bundle
+- for every LFM2 or LFM2.5 checkpoint, the model type `lfm2`, checked in the bundle's
+  metadata after the export, because LiteRT-LM reads LFM calls only in a bundle typed `lfm2`; a Qwen 3 or Qwen 2.5 bundle
   keeps the type the exporter writes, `qwen3` or `qwen2p5`, which LiteRT-LM reads their
   calls by, and `verify` measures the tool path on no bundle typed otherwise;
 - for a Qwen 3.5 checkpoint, LiteRT-LM's own `tool_call_config`,
@@ -115,7 +114,7 @@ The conditions are under [Limits on the numbers](limitations.md#limits-on-the-nu
 ### Recipes
 
 The recipes are
-[AI Edge Quantizer](https://github.com/google-ai-edge/ai-edge-quantizer)'s,
+[LiteRT Quantizer](https://pypi.org/project/litert-quantizer/)'s,
 applied by `litert-torch export_hf` during `convert litertlm`, and `--recipe` passes a
 name litetune does not know straight through to it. litetune defines two of its
 own, shipped as quantizer recipe files inside the package; what it adds
@@ -183,7 +182,7 @@ size do not change. How:
   gemma-3-270m-it 0.0333 exact match more than the int8 table
   ([One table](../MEASUREMENTS.md#one-table-for-the-embedding-and-the-head)).
 - **Export.** The checkpoint GPTQ wrote is exported with rules that read its
-  integers back (ai-edge-quantizer's `dequantized_weight_recovery`) instead of
+  integers back (litert-quantizer's `dequantized_weight_recovery`) instead of
   rounding them.
 - **Check.** `convert` reads every fully connected weight out of the `.litertlm` and
   requires them to be the weights GPTQ wrote, one to one, value for value: each int4
@@ -368,7 +367,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
-  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.11–3.14.
+  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.12–3.14.
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -986,7 +985,9 @@ A section belongs to a tower by its `section_type` (a TFLite graph or its
 weights) together with a `model_type` litetune assigns to that tower, from the
 names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
 is written to `--output`: every section, the metadata included, byte for byte
-against the section it came from. A file its own header does not fit -- cut
+against the section it came from. The one change let through: in a bundle that keeps
+TFLiteWeights sections, litert-lm-builder raises the metadata's `min_runtime_version` to
+0.19.0, and the result says so. A file its own header does not fit -- cut
 short, or naming sections outside it or overlapping -- what the builder cannot
 write back (a section `unpack` leaves out, such as TTS or ASR metadata, or a
 model type it does not know), a tower the bundle does not carry and an existing
@@ -1061,7 +1062,7 @@ order and image size, the language width and tokenizer, the state and action siz
 the sampler starts from — and, per recipe, the rules applied, the parity against the torch
 policy on four seeded inputs with the same noise, a dtype audit read from the flatbuffer, and
 the sha256 of every file. The export runs in its own environment, `vla-litert-export`
-(litert-torch 0.10.0 with torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0), on
+(litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0, ai-edge-litert 2.4.1), on
 macOS on Apple Silicon or Linux x86-64 with Python 3.12 or 3.13 (run on 3.12). Before export it rewrites
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
@@ -1087,7 +1088,7 @@ table with it, so `fp32` and `fp16` run without it. The manifest records which.
 
 A GR00T N1.7 policy (`groot` in its `config.json`) takes the same command and the same recipes,
 in its own environment, `vla-groot` (lerobot 0.7.0 with its `groot` extra, torch 2.14.1,
-diffusers 0.39.0, litert-torch 0.10.0, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0). Each
+diffusers 0.39.0, litert-torch 0.11.1, litert-quantizer 0.12.0, ai-edge-litert 2.4.1). Each
 recipe becomes four graphs, each with the signature `serving_default`: `embed.tflite` (the
 language model's token embedding), `vision.tflite` (the vision tower, to the image features and
 the three deepstack features), `llm.tflite` (the language model's layers the action head reads,

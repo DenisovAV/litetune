@@ -107,12 +107,54 @@ COMPOSED_TEMPLATE_PREFIX = "_litetune-chat-template-"
 # On the 0.19 line the #3561 fix leaves nothing to re-prefill (mode `plain`),
 # and with a `prefill_8` signature an Intel Arc B390 under Direct3D 12
 # answered wrong (MEASUREMENTS.md, "Why the decision failed on Intel Arc";
-# google-ai-edge/LiteRT-LM#4460). So only 128 is named: the exporter's own
-# default (`exportable_module_config.py:44`, litert-torch-nightly
-# 0.10.0.dev20260926: `[128]`), kept explicit so a decision bundle keeps the
-# signature it was measured with if that default moves.
+# google-ai-edge/LiteRT-LM#4460). So only 128 is named, the
+# signature every decision bundle here was measured with; litert-torch 0.11.1's
+# own default is 128 and 1024 (`EXPORTER_SETTINGS`).
 PREFILL_FLAG = "--prefill_lengths"
 DECISION_PREFILL_LENGTHS = "128"
+
+EXPORTER_SETTINGS = (
+    "--task=text_generation",
+    f"{PREFILL_FLAG}={DECISION_PREFILL_LENGTHS}",
+    "--cache_length=4096",
+    "--llm_metadata_max_num_tokens_override=0",
+    "--litert_lm_llm_metadata_override=none",
+    "--use_jinja_template=True",
+    "--single_token_embedder=False",
+    "--apply_gpu_composites=False",
+    "--use_rope_composite=False",
+    "--externalize_weights=False",
+)
+"""What litetune passes for the settings litert-torch 0.11.1 would otherwise choose itself.
+
+Its `export` starts from a target's settings and overlays the model family's
+(`export_hf/export.py`, `_CPU_GPU_LLM_KWARGS` and `_resolve_plan`); these are the values
+0.10.0.dev20260926 used for every text model. A flag the caller, the family's rule or a
+picture or audio checkpoint sets wins over the one here (`ExportRequest.argv`). One is not
+here, having no value that turns it off: `sliding_window_ring_buffer_size`, which its Gemma 4
+12B extension sets (`model_ext/gemma4_unified/extension.py`), a size litetune has not run.
+
+- `task`: unset, it is the family's, and Gemma 4's is pictures and text.
+- `prefill_lengths`, `cache_length`: unset, 128 and 1024, and 32771.
+- `llm_metadata_max_num_tokens_override`: unset, 4096 whatever the cache length; 0 leaves the
+  cache length in the metadata.
+- `litert_lm_llm_metadata_override`: unset, some families' metadata is a file fetched from
+  LiteRT-LM's repository, which replaces the template and stop tokens litetune chose.
+- `use_jinja_template`: unset beside the line above, off.
+- `single_token_embedder`: unset, on for Gemma 4. The exporter turns it on itself with a vision
+  or audio encoder.
+- `apply_gpu_composites`: unset, on.
+- `use_rope_composite`: on unless named, whatever `apply_gpu_composites` says.
+- `externalize_weights`: unset, on. A Qwen3-0.6B bundle was 616 MB with it and 771 MB
+  without, but the builder marks one with it as needing LiteRT-LM 0.19.0 or newer
+  (`MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS` in litert-lm-builder 0.21.0).
+
+On a Qwen3-0.6B tuned on banking77, at int8 on the CPU, 590 of 600 answers were
+0.10.0.dev20260926's with litert-torch's own settings and 600 with these (2026-12-20).
+"""
+
+# What the exporter writes into the metadata as the bundle's sampler, when the caller asks.
+SAMPLER_FLAGS = ("sampler_top_k", "sampler_top_p", "sampler_temperature")
 CHAT_TEMPLATE_CHECK = "chat template"
 
 KNOWN_RECIPES = (
@@ -514,7 +556,7 @@ class ExportRequest:
     # identity: `plan_export` matches on the model's *name*, so a local path
     # matches nothing and the family's required flags are silently not applied.
     # That is how a FunctionGemma checkpoint becomes a bundle typed
-    # `generic_model`, with no tool-call channel and a template the runtime
+    # `gemma3`, with no tool-call channel and a template the runtime
     # cannot execute -- while the export succeeds and every check stays green.
     #
     # `config.json` cannot stand in for this: FunctionGemma and plain Gemma 3
@@ -551,6 +593,8 @@ class ExportRequest:
     # `__post_init__` puts it in `env` for such a checkpoint; for any other it is
     # unused.
     vision_env: envs.StageEnv = field(default=envs.EXPORT_VISION, kw_only=True)
+    # Flags for the exporter wherever nothing above sets their keyword (`argv`).
+    exporter_settings: Sequence[str] = field(default=EXPORTER_SETTINGS, kw_only=True)
 
     def __post_init__(self) -> None:
         cleaned: list[str] = []
@@ -970,8 +1014,10 @@ class ExportRequest:
             raise ValueError(f"{self.model}: {leftover} would hand the exporter the marker")
         # One argument per keyword, none of them litetune's own three: the plan
         # is built so, and this is where a change that broke it would show.
-        if len(models.parse_exporter_flags(self.model, flags)) != len(flags):
+        table = models.parse_exporter_flags(self.model, flags)
+        if len(table) != len(flags):
             raise ValueError(f"{self.model}: {flags} set a keyword more than once")
+        flags += [f for f in self.exporter_settings if models.flag_key(f) not in table]
         return [
             "litert-torch",
             "export_hf",
@@ -980,6 +1026,26 @@ class ExportRequest:
             f"--quantization_recipe={quantization or toolchain_argument(recipe)}",
             *flags,
         ]
+
+    @property
+    def drops_sampler(self) -> bool:
+        """Whether the sampler the exporter writes into the bundle is taken out of it.
+
+        litert-torch 0.11.1 writes the checkpoint's own (`core/litert_lm_builder.py`,
+        `_populate_sampler_params`) where 0.10.0.dev20260926 wrote none for a text model, and an
+        application that names no sampler would begin to sample. A picture or audio bundle keeps
+        the one it always had (`llm_images.CANDIDATE_SAMPLER`), and any bundle the one
+        the caller asked the exporter for, by a sampler flag or in a metadata file of their own.
+        """
+        table = models.parse_exporter_flags(self.model, self.extra_flags)
+        task = table.get("task")
+        metadata = table.get(models.flag_key(models.METADATA_OVERRIDE_FLAG))
+        if metadata is not None and str(metadata.value).lower() != "none":
+            return False
+        # `auto` is 0.11.1's own value, the checkpoint's type deciding.
+        return (task is None or task.value in ("text_generation", "auto")) and not any(
+            key in table for key in SAMPLER_FLAGS
+        )
 
     @property
     def unknown_recipes(self) -> tuple[str, ...]:
@@ -1002,6 +1068,7 @@ class ExportRequest:
             "externalize_embedder": self._externalized,  # type: ignore[attr-defined]
             "externalize_embedder_source": self.externalize_source,
             "flags": list(self.extra_flags),
+            "exporter_settings": list(self.exporter_settings),
             "model_rules": self.plan.as_dict(),
             "decision": self.decision_record(),
             "images": self.images,
@@ -1360,11 +1427,11 @@ def repaired_checkpoint(model_dir: Path, config: dict[str, Any], work: Path) -> 
 
 # Runs inside envs.EXPORT, beside the exporter's own transformers, and reads the
 # template the way the exporter reads it when it is given no override:
-# litert-torch's `export_lib.py:389` loads
-# `transformers.AutoTokenizer.from_pretrained(model_path)`, `:390-402` falls
+# litert-torch's `export_lib.py` loads
+# `transformers.AutoTokenizer.from_pretrained(model_path)`, falls
 # back to a `chat_template.json` when that tokenizer has no template, and with
-# its default `use_jinja_template`, `litert_lm_builder.py:432-433` embeds the
-# tokenizer's `chat_template` (litert-torch-nightly 0.10.0.dev20260926). It
+# its default `use_jinja_template`, `litert_lm_builder.py` embeds the
+# tokenizer's `chat_template` (litert-torch 0.11.1). It
 # renders the checkpoint's template through the tokenizer's own
 # `apply_chat_template`, which hands the template the messages as given
 # (transformers 5.16.1, `chat_template_utils.py` `render_jinja_template`), and
@@ -1427,10 +1494,10 @@ def lookup(outcome, where, exc=None):
 
 
 def chat_template_json(model):
-    """The exporter's fallback (export_lib.py:390-402): the Hub file for a repo
+    """The exporter's fallback (export_lib.py, `load_model`): the Hub file for a repo
     id, `<model>/chat_template.json` for anything else, its "chat_template" key.
 
-    The exporter goes on with no template whatever fails there (:403-404);
+    The exporter goes on with no template whatever fails there;
     this tells the failures apart. "absent": no such file -- a Hub 404
     (`RemoteEntryNotFoundError`) or a missing local file. "unreachable": the
     lookup itself failed -- `hf_hub_download` raises `LocalEntryNotFoundError`
@@ -1498,8 +1565,8 @@ def render(tokenizer, template, messages, context=None):
 
 def exporter_prepends_bos(tokenizer, template):
     """Whether the exporter writes the BOS as the bundle's start token when handed
-    `template`: `_tokenizer_prepends_bos` and its caller in litert-torch-nightly
-    0.10.0.dev20260926 (`generative/export_hf/core/litert_lm_builder.py:119-199`),
+    `template`: `_tokenizer_prepends_bos` and its caller in litert-torch
+    0.11.1 (`generative/export_hf/core/litert_lm_builder.py`),
     restated. The runtime hands the template an empty `bos_token` and prepends the
     start token itself (that function's docstring; `PromptTemplateInput`), so a BOS
     the checkpoint's template prints reaches the runtime's prompt only this way."""
@@ -1643,12 +1710,12 @@ _TEMPLATE_FINDINGS = (
 
 # Without a template the exporter writes none: transformers leaves a tokenizer's
 # template None (`tokenization_utils_base.py:1078`), `package_model` passes that
-# on (`litert_lm_builder.py:433`) and `build_llm_metadata` writes a template only
-# when it has one (`:314-318`). LiteRT-LM v0.18.0 then makes its own default for
+# on (`litert_lm_builder.py`) and `build_llm_metadata` writes a template only
+# when it has one. LiteRT-LM v0.18.0 then makes its own default for
 # the model type (`engine_settings.cc:480-484`), which for qwen3, qwen2p5 and
 # generic_model prints each message's text between its `prompt_templates`
 # prefix and suffix (`model_type_utils.cc:359-384`) -- empty here, since
-# `prompt_templates` is filled only from a template too (`:319-330`).
+# `prompt_templates` is filled only from a template too.
 _NO_TEMPLATE_LEFT_ALONE = (
     "Left alone, the exporter would embed no template, and LiteRT-LM 0.18.0 would put its own "
     "default for the model type in its place, which prints the message text without the "
@@ -2293,6 +2360,10 @@ With `stop_tokens` set (`ModelRules.bundle_stop_tokens`), each one the LlmMetada
 not name by its text is added as a `stop_tokens { token_str }`, in the same edit as the
 type; the report's `stop_tokens` are the ones the file left at `artifact` names by text.
 
+With `drop_sampler` set, the LlmMetadata's `sampler_params` is cleared in that edit too; the
+report's `sampler_left` is the sampler the file at `artifact` still declares, where the
+rebuild without it was not made.
+
 With `call_config` set (hex of a serialized `ToolCallConfig`,
 `ModelRules.bundle_call_config`), a bundle whose LlmMetadata carries no field 15
 gets that message as its `tool_call_config`. This builder's proto may have no
@@ -2307,17 +2378,14 @@ field 15. This is the last rebuild of a bundle `convert` makes; `decision_sectio
 which `bundle` makes later, carries the field through as bytes too.
 """
 import copy
+import inspect
 import io
 import json
 import os
 import struct
 import sys
+import tomllib
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python < 3.11: the builder itself depends on tomli
-    import tomli as tomllib
 
 from litert_lm_builder import litertlm_builder as lb
 from litert_lm_builder import litertlm_core
@@ -2419,6 +2487,16 @@ def write_toml(doc, path):
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 
 
+def pack(toml_path, out):
+    """The builder's own `pack`, every model's weights left in its graph. From 0.20.0 on the
+    builder moves them into sections of their own by default, which needs LiteRT-LM 0.19.0
+    (`MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS`); earlier builders take no such argument."""
+    placement = {}
+    if "weights_in_model_graph" in inspect.signature(lb.pack).parameters:
+        placement["weights_in_model_graph"] = True
+    lb.pack(str(toml_path), str(out), **placement)
+
+
 def chat_template_in(directory, doc):
     """The LlmMetadata section's `jinja_prompt_template`, as `unpack` wrote it:
     text, through the builder's own proto (`litertlm_peek` `_dump_llm_metadata_proto`)."""
@@ -2445,6 +2523,15 @@ def chat_template_in(directory, doc):
         "vision": vision_in(doc, meta),
         "audio": audio_in(doc, meta),
     }
+
+
+def readable(reading, dropped):
+    """A `chat_template_in` reading less what a rebuild may change: the vision sections'
+    constraints, and the sampler where it was `dropped`."""
+    audio = reading.get("audio")
+    if dropped and audio:
+        audio = {k: v for k, v in audio.items() if k != "sampler"}
+    return {**reading, "vision": None, "audio": audio}
 
 
 def has(message, name):
@@ -2536,6 +2623,7 @@ def sampler_in(meta):
 TYPE_NOTE = {}
 CONFIG = {}
 STOPS = {}
+SAMPLER = {}
 def stop_strings(meta):
     """The stop tokens `meta` names by their text."""
     return [s.token_str for s in meta.stop_tokens if s.HasField("token_str")]
@@ -2561,8 +2649,15 @@ def report(declared=None, written=False, reason=None, broken=None, model_type=No
         "call_config": CONFIG.get("carried"),
         "call_config_note": CONFIG.get("note"),
         "stop_tokens": STOPS.get("carried"),
+        "sampler_left": SAMPLER.get("left"),
     }
 CALL_CONFIG_FIELD = 15
+def without_config(meta):
+    """`meta` with no `tool_call_config`, where this builder's proto has that field at all."""
+    out = copy.deepcopy(meta)
+    if "tool_call_config" in out.DESCRIPTOR.fields_by_name:
+        out.ClearField("tool_call_config")
+    return out
 def read_varint(data, pos):
     shift = value = 0
     while True:
@@ -2709,7 +2804,7 @@ def main(spec):
     wanted_stops = list(spec.get("stop_tokens") or [])
     found = (
         llm_metadata_in(before_dir, before)
-        if wanted_type or spec.get("call_config") or wanted_stops
+        if wanted_type or spec.get("call_config") or wanted_stops or spec.get("drop_sampler")
         else None
     )
     case = type_case(found[1]) if found is not None else None
@@ -2737,6 +2832,13 @@ def main(spec):
     if missing_stops:
         typed = with_stops(edited_from, missing_stops)
     STOPS["carried"] = stop_strings(edited_from) if edited_from is not None else None
+    # The exporter's sampler, where it is to go: cleared in the same edit, and reported as
+    # left until the rebuild without it is in place.
+    sampler = sampler_in(found[1]) if spec.get("drop_sampler") and found is not None else None
+    if sampler is not None:
+        SAMPLER["left"] = sampler
+        typed = copy.deepcopy(typed if typed is not None else found[1])
+        typed.ClearField("sampler_params")
     # The tool_call_config, where one is asked for, read off the bundle's own bytes:
     # this builder's text unpack would not show it.
     wanted_config = bytes.fromhex(spec["call_config"]) if spec.get("call_config") else None
@@ -2806,9 +2908,7 @@ def main(spec):
         # The LlmMetadata as bytes, the config appended, and the section pointed at
         # them; `patched` keeps the path `unpack` gave it, which is what the rebuild's
         # own unpack is compared with.
-        base = copy.deepcopy(typed if typed is not None else found[1])
-        if "tool_call_config" in base.DESCRIPTOR.fields_by_name:
-            base.ClearField("tool_call_config")
+        base = without_config(typed if typed is not None else found[1])
         blob = base.SerializeToString() + length_delimited(CALL_CONFIG_FIELD, wanted_config)
         binary = work / "llm_metadata_with_call_config.pb"
         binary.write_bytes(blob)
@@ -2822,7 +2922,7 @@ def main(spec):
     patched_toml = work / "patched.toml"
     write_toml(packed, patched_toml)
     rebuilt = work / Path(artifact).name
-    lb.pack(str(patched_toml), str(rebuilt))
+    pack(patched_toml, rebuilt)
 
     # Verify by round-tripping through the same unpack: the parsed document
     # must be the original plus exactly the one entry -- which is what
@@ -2843,14 +2943,19 @@ def main(spec):
     # original, or the original typed `wanted_type` and nothing else changed. A
     # config is not among the fields this builder's unpack reads: it is held to the
     # section's bytes below.
-    asked = wanted_type or wanted_config is not None or wanted_stops
+    asked = wanted_type or wanted_config is not None or wanted_stops or sampler is not None
     rebuilt_meta = llm_metadata_in(after_dir, after) if asked else None
     if asked:
         expected_meta = typed if typed is not None else (found[1] if found is not None else None)
+        # A builder whose proto has the config's field (0.20.1's and 0.21.0's) reads it back
+        # here too; the bytes below are what holds it.
+        if blob is not None and rebuilt_meta is not None:
+            expected_meta = without_config(expected_meta)
+            rebuilt_meta = (rebuilt_meta[0], without_config(rebuilt_meta[1]))
         if (rebuilt_meta[1] if rebuilt_meta is not None else None) != expected_meta:
             return report(
-                reason="the rebuild changed the bundle's LlmMetadata beyond its model type "
-                "and stop tokens",
+                reason="the rebuild changed the bundle's LlmMetadata beyond its model type, "
+                "stop tokens and sampler",
                 model_type=case,
             )
     if blob is not None:
@@ -2862,9 +2967,11 @@ def main(spec):
                 model_type=case,
             )
     rebuilt_reading = chat_template_in(after_dir, after) if template_out else None
-    if template_out and {**rebuilt_reading, "vision": None} != {**template, "vision": None}:
+    dropped = sampler is not None
+    if template_out and readable(rebuilt_reading, dropped) != readable(template, dropped):
         return report(reason="the rebuild changed the bundle's chat template", model_type=case)
     os.replace(rebuilt, artifact)
+    SAMPLER.clear()
     if typed is not None:
         TYPE_NOTE.pop("note", None)
     if wanted_stops and rebuilt_meta is not None:
@@ -2969,6 +3076,8 @@ class Repack:
     # The stop tokens the file left at `artifact` names by their text, where some were
     # asked for and its LlmMetadata was read; `None` otherwise.
     stop_tokens: tuple[str, ...] | None = None
+    # The sampler the file left at `artifact` still declares, where it was to be taken out.
+    sampler_left: dict[str, Any] | None = None
 
 
 def repack_bundle(
@@ -2981,6 +3090,7 @@ def repack_bundle(
     model_type: str | None = None,
     call_config: bytes | None = None,
     stop_tokens: Sequence[str] = (),
+    drop_sampler: bool = False,
 ) -> Repack:
     """`set_gpu_activation`, and with `read_template` the bundle's chat template too.
 
@@ -2997,11 +3107,9 @@ def repack_bundle(
     a bundle carrying none gets it as its LlmMetadata's `tool_call_config` in the
     same rebuild; `Repack.call_config` says whether the file carries it afterwards.
     """
-    # Absolute before anything is derived from it. Below Python 3.12
-    # `tempfile.mkdtemp(dir=...)` returns a relative path for a relative `dir`,
-    # the script then wrote relative `data_path`s, and the builder resolved each
-    # against the TOML's own directory -- a doubled path, and a repack that
-    # failed on every `convert litertlm --output-dir artifacts/...` run on 3.10 or 3.11.
+    # Absolute before anything is derived from it: the script writes `data_path`s
+    # into a TOML, and the builder resolves a relative one against the TOML's own
+    # directory -- a doubled path.
     # `absolute`, not `resolve`: a symlink stays the file that is replaced.
     artifact = Path(artifact).absolute()
     if artifact.stat().st_size == 0:
@@ -3030,6 +3138,7 @@ def repack_bundle(
                 model_type,
                 call_config,
                 stop_tokens,
+                drop_sampler,
             )
         except subprocess.TimeoutExpired:
             ran = Repack(
@@ -3069,6 +3178,7 @@ def _run_repack(
     model_type: str | None = None,
     call_config: bytes | None = None,
     stop_tokens: Sequence[str] = (),
+    drop_sampler: bool = False,
 ) -> Repack:
     """Run `_REPACK_SCRIPT` on `artifact` in `work`: everything `Repack` says but the
     template, which the caller reads off `template_out`."""
@@ -3088,6 +3198,7 @@ def _run_repack(
                 "model_type": model_type,
                 "call_config": call_config.hex() if call_config is not None else None,
                 "stop_tokens": list(stop_tokens),
+                "drop_sampler": drop_sampler,
             }
         ),
         encoding="utf-8",
@@ -3114,6 +3225,8 @@ def _run_repack(
     carried_stops = (
         tuple(str(t) for t in stops) if stop_tokens and isinstance(stops, list) else None
     )
+    left = report.get("sampler_left")
+    sampler_left = left if isinstance(left, dict) else None
     if declared is None:
         return Repack(
             None,
@@ -3124,6 +3237,7 @@ def _run_repack(
             call_config=carried,
             call_config_note=config_note,
             stop_tokens=carried_stops,
+            sampler_left=sampler_left,
         )
     if report.get("written") and reason is not None:
         # The script's contract: a replaced file has no reason to give.
@@ -3144,6 +3258,7 @@ def _run_repack(
         call_config=carried,
         call_config_note=config_note,
         stop_tokens=carried_stops,
+        sampler_left=sampler_left,
     )
 
 
@@ -3173,16 +3288,47 @@ def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
     )
 
 
+def _sampler_said(repack: Repack) -> str:
+    """What a bundle whose sampler was to be taken out says of it: nothing when it has none.
+
+    Read off the file left at the artifact's place, which the repack script reads before
+    anything in it can fail, so a repack that died is covered too.
+    """
+    sampler = repack.sampler_left
+    if sampler is None:
+        read = repack.template
+        if read is not None and read.empty:
+            return ""
+        if read is None or read.unread is not None or read.vision is None:
+            return "; whether the bundle declares a sampler was not read"
+        sampler = read.vision.get("sampler")
+    return "; " + llm_images.sampler_note(sampler) if sampler else ""
+
+
+def as_exporter_writes(template: str) -> str:
+    """`template` as litert-torch 0.11.1 writes it into a bundle's metadata.
+
+    Its `build_llm_metadata` (`generative/export_hf/core/litert_lm_builder.py`) takes the
+    `{% generation %}` tags out and turns `.get("key")` into `["key"]`, whatever template it
+    is handed.
+    """
+    template = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", template)
+    return re.sub(r"\.get\(\s*(['\"][^'\"]+['\"])\s*\)", r"[\1]", template)
+
+
 def _template_carried(
     name: str, artifact: Path, composed: ComposedTemplate, carried: BundleTemplate | None
 ) -> Check | None:
-    """Refuse a bundle whose template is not exactly the composed file's text.
+    """Refuse a bundle whose template is not the composed file's text, as the exporter writes it.
 
-    None when it is. Handing the exporter the file does not settle what the
-    bundle carries: it reads the file in text mode (`litert_lm_builder.py:430`),
-    `--experimental_transpile_chat_template_for_minijinja` rewrites the template
-    (`:316-317`), and a metadata override takes the place of the metadata it
-    builds (`:438-456`). Nothing before this reads what it embedded.
+    None when it is. `as_exporter_writes` is the one difference let through: LiteRT-LM's
+    MiniJinja does not take `.get()` on a message, so a template that reaches one in a single
+    turn is refused before the export, and what is left here is one no checked turn reaches.
+    Handing the exporter the file does not settle what the bundle carries:
+    `--experimental_transpile_chat_template_for_minijinja` rewrites the template, and a
+    metadata override takes the place of the metadata it builds
+    (`generative/export_hf/core/litert_lm_builder.py`, litert-torch 0.11.1). Nothing before
+    this reads what it embedded.
     """
     observed: dict[str, Any] = {
         "artifact": str(artifact),
@@ -3219,7 +3365,7 @@ def _template_carried(
             observed=observed | {"bundle_template_sha256": None},
         )
     carried_sha256 = hashlib.sha256(carried.text.encode("utf-8")).hexdigest()
-    if carried.text != composed.text:
+    if carried.text not in (composed.text, as_exporter_writes(composed.text)):
         return Check.failed(
             name,
             f"{artifact.name} carries a jinja_prompt_template with sha256 {carried_sha256[:12]}, "
@@ -3292,8 +3438,8 @@ def _vision_carried(
             for section, value in sorted(constraints.items())
             if not isinstance(value, str)
             or not (tokens := [part.strip() for part in value.split(",")])
-            # litert-lm-builder 0.18.0's complete Backend enum
-            # (`litertlm_builder.py:263-269`). Keep this
+            # litert-lm-builder 0.21.0's complete Backend enum
+            # (`litertlm_builder.py`, `Backend`). Keep this
             # explicit so reading a bundle never silently accepts a future
             # value the pinned builder has not defined for this release.
             or any(
@@ -3349,8 +3495,8 @@ def _audio_carried(
 
     The markers are checked only when named. litert-torch's Gemma 4 metadata
     builder writes them from the tokenizer's `boa_token` and `eoa_token` when it
-    exports the audio encoder (`model_ext/gemma4/metadata_builder.py:78-88` in
-    litert-torch-nightly 0.10.0.dev20260926), and LiteRT-LM reads them only when
+    exports the audio encoder (`model_ext/gemma4/metadata_builder.py` in
+    litert-torch 0.11.1), and LiteRT-LM reads them only when
     set (`model_data_processor_factory_common.cc:122-129` at v0.20.0), keeping
     its own `<|audio>` and `<audio|>` otherwise (`gemma4_data_processor_config.h:59-62`),
     which are `llm_audio.START_OF_AUDIO` and `END_OF_AUDIO`. Both are read only
@@ -4126,6 +4272,7 @@ def _export_recipe_staged(
         model_type=wanted_type,
         call_config=wanted_config,
         stop_tokens=wanted_stops,
+        drop_sampler=request.drops_sampler,
     )
     gpu_activation, gpu_note = repack.declared, repack.note
     if gpu_activation is None:
@@ -4269,6 +4416,16 @@ def _export_recipe_staged(
                     else ""
                 )
                 if audio is not None
+                else ""
+            )
+            + (_sampler_said(repack) if request.drops_sampler else "")
+            + (
+                '; the exporter wrote the chat template\'s .get("key") as ["key"], which gives '
+                "undefined where .get gives none: a turn that compares one with none can render "
+                "otherwise than in training"
+                if composed is not None
+                and repack.template is not None
+                and repack.template.text != composed.text
                 else ""
             )
             + (f"; {_int4_said(weights)}" if weights is not None else "")

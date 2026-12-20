@@ -2,9 +2,9 @@
 # Run what CI runs on Linux, on the platform CI runs it on. CI's macOS job
 # (`macos-uv-python`) needs a Mac with uv 0.10.6 -- a later uv installs a
 # CPython that links libpython statically, on which the job proves nothing:
-#   uv venv --managed-python --python 3.11.14 && uv pip install -e ".[dev]"
+#   uv venv --managed-python --python 3.12.12 && uv pip install -e ".[dev]"
 #   otool -L "$(.venv/bin/python -c 'import sys; print(sys._base_executable)')" \
-#     | grep -q '@rpath/libpython3.11.dylib'
+#     | grep -q '@rpath/libpython3.12.dylib'
 #   .venv/bin/pytest -q tests/test_envs.py
 #
 # This exists because a green local suite and a red CI run happened at the same
@@ -25,7 +25,7 @@ set -euo pipefail
 ENGINE="${ENGINE:-podman}"
 # Kept in step with .github/workflows/ci.yml by the check at the bottom, which
 # fails loudly rather than letting the two drift apart in silence.
-VERSIONS=(3.10 3.12 3.13)
+VERSIONS=(3.12 3.13)
 IMAGE_PREFIX="docker.io/library/python"
 
 # A `credHelpers` entry in ~/.docker/config.json sends podman to
@@ -63,7 +63,7 @@ check_job() {
 }
 
 wheel_job() {
-  local image="${IMAGE_PREFIX}:3.10-slim"
+  local image="${IMAGE_PREFIX}:3.12-slim"
   echo "==> wheel on linux"
   pull "$image"
   "$ENGINE" run --rm -v "${repo_root}:/src:ro" "$image" bash -euo pipefail -c '

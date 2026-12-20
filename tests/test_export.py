@@ -10,11 +10,14 @@ under test is built to record.
 
 from __future__ import annotations
 
+import ast
+import copy
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -40,6 +43,7 @@ from litetune.export import (
     CHAT_TEMPLATE_CHECK,
     COMPOSED_TEMPLATE_FLAG,
     COMPOSED_TEMPLATE_PREFIX,
+    EXPORTER_SETTINGS,
     KNOWN_RECIPES,
     MEASURED_RECIPES,
     NO_ARTIFACT,
@@ -51,6 +55,7 @@ from litetune.export import (
     NoRecipesRequested,
     SizeComparison,
     Uncompared,
+    as_exporter_writes,
     compare_sizes,
     export_recipe,
     parse_pip_freeze,
@@ -63,14 +68,14 @@ from litetune.export import (
 # closure -- `absl-py` and `flatbuffers` below stand for it, and are exactly the
 # packages a post-hoc diagnosis would need.
 PIP_FREEZE = """absl-py==2.1.0
-ai-edge-litert-nightly==2.3.0.dev20260925
-ai-edge-quantizer-nightly==0.10.0.dev20260926
+ai-edge-litert==2.4.1
 flatbuffers==24.3.25
-litert-converter==0.4.0
-litert-lm==0.18.0
-litert-lm-builder==0.18.0
-litert-torch-nightly==0.10.0.dev20260926
-numpy==2.0.2
+litert-converter==0.6.0
+litert-lm==0.21.0
+litert-lm-builder==0.21.0
+litert-quantizer==0.12.0
+litert-torch==0.11.1
+numpy==2.2.6
 transformers==5.16.1
 """
 
@@ -125,7 +130,7 @@ class FakeToolchain:
     knobs make each builder step fail.
 
     The exporter fake embeds a chat template the way `package_model` does with
-    an override: the file read in text mode (`litert_lm_builder.py:430`).
+    an override: the file read in text mode (`litert_lm_builder.py`).
     `embedded` records it by artifact, and the fake builder's `unpack` writes it
     into the LlmMetadata section's text, where the repack script reads it back.
     `template_embedded` changes what is embedded, for an exporter that put
@@ -456,9 +461,14 @@ def _regenerate_system(toml):
     return re.sub(r"(\\[system_metadata\\]\\nentries = \\[\\n?)", r"\\1" + fresh, toml, count=1)
 
 
-def pack(toml_path, output_path, jinja_prompt_template_path=None):
+def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
+         weights_in_model_graph=False):
     if PACK_FAILS:
         raise RuntimeError("pack: boom")
+    if not weights_in_model_graph:
+        # 0.21.0's default: each model's weights in a section of their own, which
+        # LiteRT-LM 0.18.0 does not open.
+        raise RuntimeError("pack: the weights would leave the model's graph")
     toml_path = Path(toml_path)
     toml = toml_path.read_text(encoding="utf-8")
     metadata = []
@@ -669,7 +679,9 @@ class _Descriptor:
                     },
                 )
             },
-        )
+        ),
+        # LlmMetadata's, which 0.21.0's proto has (0.18.0's had not).
+        "tool_call_config": object(),
     }
 
 
@@ -716,6 +728,9 @@ class _Message:
 
     def Clear(self):
         self.fields.clear()
+
+    def ClearField(self, name):
+        self.fields.pop(name, None)
 
     def SetInParent(self):
         parent = self.parent
@@ -1229,14 +1244,14 @@ def test_resolved_toolchain_versions_are_recorded(toolchain, request_for):
     result = run_export(request_for(("weight_only_wi8_afp32",)))
 
     assert result.toolchain.available
-    assert result.toolchain.resolved["litert-torch-nightly"] == "0.10.0.dev20260926"
-    assert result.toolchain.resolved["numpy"] == "2.0.2"
+    assert result.toolchain.resolved["litert-torch"] == "0.11.1"
+    assert result.toolchain.resolved["numpy"] == "2.2.6"
     # The point of freezing: packages nobody declared are recorded too, because
     # that is where the toolchain actually moved under us.
     assert result.toolchain.resolved["flatbuffers"] == "24.3.25"
     assert result.toolchain.missing == ()
     # The declared pins travel with what they resolved to; neither implies the other.
-    assert "litert-lm==0.18.0" in result.toolchain.declared
+    assert "litert-lm==0.21.0" in result.toolchain.declared
     assert result.as_dict()["toolchain"]["available"] is True
 
 
@@ -1308,6 +1323,18 @@ def test_argv_is_the_documented_command(request_for):
         # and an export without it is a different shape -- 286 MB against
         # 457 MB for this model -- not a smaller version of the same one.
         "--externalize_embedder",
+        # What litert-torch 0.11.1 would otherwise choose itself (`EXPORTER_SETTINGS`), written
+        # out: a list read off the constant holds whatever the constant says.
+        "--task=text_generation",
+        "--prefill_lengths=128",
+        "--cache_length=4096",
+        "--llm_metadata_max_num_tokens_override=0",
+        "--litert_lm_llm_metadata_override=none",
+        "--use_jinja_template=True",
+        "--single_token_embedder=False",
+        "--apply_gpu_composites=False",
+        "--use_rope_composite=False",
+        "--externalize_weights=False",
     ]
     assert request.externalize_source == "litetune default"
     externalised = request_for(MEASURED_RECIPES, externalize_embedder=True)
@@ -1367,14 +1394,14 @@ def test_parse_pip_freeze_records_the_whole_resolved_set():
     # Including packages nobody declared -- that is the point of freezing.
     assert parse_pip_freeze(PIP_FREEZE) == {
         "absl-py": "2.1.0",
-        "ai-edge-litert-nightly": "2.3.0.dev20260925",
-        "ai-edge-quantizer-nightly": "0.10.0.dev20260926",
+        "ai-edge-litert": "2.4.1",
         "flatbuffers": "24.3.25",
-        "litert-converter": "0.4.0",
-        "litert-lm": "0.18.0",
-        "litert-lm-builder": "0.18.0",
-        "litert-torch-nightly": "0.10.0.dev20260926",
-        "numpy": "2.0.2",
+        "litert-converter": "0.6.0",
+        "litert-lm": "0.21.0",
+        "litert-lm-builder": "0.21.0",
+        "litert-quantizer": "0.12.0",
+        "litert-torch": "0.11.1",
+        "numpy": "2.2.6",
         "transformers": "5.16.1",
     }
 
@@ -1583,7 +1610,7 @@ def test_convert_refused_on_this_machine_writes_nothing_into_the_checkpoint(
     assert result.not_attempted == ("dynamic_wi8_afp32",)
     detail = result.checks.first_unchecked.detail
     assert detail.startswith("environment 'export' cannot be provisioned on win_amd64")
-    assert "litert-converter==0.4.0 publishes no wheel for win_amd64" in detail
+    assert "litert-converter==0.6.0 publishes no wheel for win_amd64" in detail
 
     monkeypatch.setattr(envs.wheels, "current_host", lambda: machine("linux_x86_64", (3, 12)))
     _convert_checkpoint(model, tmp_path)
@@ -1603,7 +1630,7 @@ def _pip_fails(monkeypatch) -> None:
         envs,
         "_run_guarded",
         lambda *a, **k: subprocess.CompletedProcess(
-            a[0], 1, "", "ERROR: No matching distribution found for litert-converter==0.4.0\n"
+            a[0], 1, "", "ERROR: No matching distribution found for litert-converter==0.6.0\n"
         ),
     )
 
@@ -1842,7 +1869,7 @@ def test_an_unreadable_sidecar_reaches_the_report(tmp_path, monkeypatch, spoil, 
             output_dir=tmp_path / "out",
             recipes=("dynamic_wi8_afp32",),
             # Without this the request provisions the real export environment:
-            # `pip install litert-torch-nightly ...` from PyPI, on a test that
+            # `pip install litert-torch ...` from PyPI, on a test that
             # only reads a sidecar. The workflow says the suite reaches no
             # network, and on 3.10 and 3.12 -- where the interpreter ceiling
             # does not refuse first -- it did.
@@ -1879,15 +1906,7 @@ def _toml_in(artifact: Path) -> str:
 
 
 def _toml_loads(text: str):
-    """tomllib on 3.11+, tomli below -- the same fallback the repack script
-    uses, resolved by name so mypy's ignore codes do not differ per version."""
-    import importlib
-
-    try:
-        mod = importlib.import_module("tomllib")
-    except ModuleNotFoundError:
-        mod = importlib.import_module("tomli")
-    return mod.loads(text)
+    return tomllib.loads(text)
 
 
 def _sections(toml: str) -> list[str]:
@@ -2886,7 +2905,7 @@ def test_with_no_template_the_refusal_says_what_the_exporter_would_embed(toolcha
 
 
 def test_a_hub_id_with_no_template_falls_back_to_its_chat_template_json(toolchain, qwen_request):
-    """As `export_lib.py:390-402` does for a repo id: `hf_hub_download` of
+    """As `export_lib.py` does for a repo id: `hf_hub_download` of
     chat_template.json, and its "chat_template"."""
     toolchain.chat_template = None
     toolchain.hub_files = {"chat_template.json": json.dumps({"chat_template": TOLERANT})}
@@ -2966,7 +2985,7 @@ def test_what_the_chat_template_json_holds_is_said_as_it_is(
 
 def test_a_template_that_is_not_text_is_refused(toolchain, qwen_request):
     """Reachable through chat_template.json, whose value the exporter assigns as
-    it finds it (`export_lib.py:401-402`); transformers turns a tokenizer's own
+    it finds it (`export_lib.py`); transformers turns a tokenizer's own
     list into named templates when it loads it (`tokenization_utils_base.py:1079-1082`)."""
     toolchain.chat_template = None
     toolchain.hub_files = {"chat_template.json": json.dumps({"chat_template": ["a", "b"]})}
@@ -2986,7 +3005,7 @@ def test_an_empty_template_from_chat_template_json_is_named_as_from_there(toolch
 
 
 def test_an_empty_string_template_falls_back_as_the_exporter_does(toolchain, qwen_request):
-    """`export_lib.py:390` tests `not tokenizer.chat_template`: "" falls back too."""
+    """`export_lib.py` tests `not tokenizer.chat_template`: "" falls back too."""
     toolchain.chat_template = ""
     toolchain.hub_files = {"chat_template.json": json.dumps({"chat_template": TOLERANT})}
     result = run_export(qwen_request(recipes=("dynamic_wi8_afp32",)))
@@ -3039,7 +3058,7 @@ def test_what_a_local_checkpoint_holds_at_chat_template_json_is_its_own(
     toolchain, tmp_path, make, says
 ):
     """The exporter reads the path and goes on with no template whatever it finds
-    there (`export_lib.py:396-404`): a fact about the checkpoint, not the machine."""
+    there (`export_lib.py`): a fact about the checkpoint, not the machine."""
     checkpoint = tmp_path / "Qwen3-0.6B"
     checkpoint.mkdir()
     make(checkpoint / "chat_template.json")
@@ -3952,6 +3971,33 @@ def test_a_bundle_that_does_not_carry_the_composed_template_fails_that_recipe(
         assert f"moved to {aside}" in export.check.detail
         assert export.check.observed["refused_bundle"] == str(aside)
     assert result.artifacts == []
+
+
+def test_a_template_the_exporter_rewrote_its_own_way_is_the_composed_one(toolchain, qwen_request):
+    """litert-torch 0.11.1 turns `.get("key")` into `["key"]` in every template. Here no
+    single turn reaches it, so the composition passes; the bundle must not fail for it."""
+    toolchain.chat_template = (
+        '{%- for m in messages %}{% if m.role == "tool" %}{{ m.get( "name" ) }}{% endif %}'
+        "{{ m.content }}{% endfor %}"
+    )
+    toolchain.template_embedded = lambda text: text.replace('.get( "name" )', '["name"]')
+    result = run_export(qwen_request("Qwen/Qwen2.5-0.5B-Instruct"))
+
+    assert result.outcome is Outcome.PASSED
+    assert '["name"]' in next(iter(toolchain.embedded.values()))
+    assert "undefined where .get gives none" in result.exports[0].check.detail
+
+
+@pytest.mark.parametrize(
+    ("template", "written"),
+    [
+        ("{{ m.get('a') }}", "{{ m['a'] }}"),
+        ("{{ m.get('a', 1) }}", "{{ m.get('a', 1) }}"),
+        ("{% generation %}x{%- endgeneration -%}", "x"),
+    ],
+)
+def test_what_the_exporter_rewrites_in_a_template(template, written):
+    assert as_exporter_writes(template) == written
 
 
 def test_a_bundle_that_cannot_be_moved_aside_says_where_it_is(
@@ -4906,6 +4952,136 @@ def test_the_repack_names_the_familys_stop_tokens(written, carried, toolchain, t
     assert raw.count(b"<|im_end|>") == 1
     if "ids" in written:
         assert b'"ids": [7]' in raw
+
+
+def test_the_rebuild_is_compared_without_a_call_config_where_the_proto_has_one():
+    """litert-lm-builder 0.21.0's LlmMetadata has the field, so the config litetune appends as
+    bytes reads back as a difference from the metadata it started from."""
+    (node,) = (
+        n
+        for n in ast.parse(export_module._REPACK_SCRIPT).body
+        if isinstance(n, ast.FunctionDef) and n.name == "without_config"
+    )
+    scope: dict[str, object] = {"copy": copy}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "_REPACK_SCRIPT", "exec"), scope)
+
+    class Meta:
+        def __init__(self, *fields):
+            self.DESCRIPTOR = type("D", (), {"fields_by_name": dict.fromkeys(fields)})
+            self.cleared = []
+
+        def ClearField(self, name):
+            self.cleared.append(name)
+
+    with_field, without_field = Meta("tool_call_config"), Meta()
+    strip = scope["without_config"]
+    assert callable(strip)
+    assert strip(with_field).cleared == ["tool_call_config"] and with_field.cleared == []
+    assert strip(without_field).cleared == []
+
+
+SAMPLER = 'sampler_params: {"type": 2, "k": 64, "p": 0.95, "temperature": 1.0}\n'
+
+
+def test_the_repack_takes_the_exporters_sampler_out(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL + SAMPLER
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    # With a call config the section is packed as bytes, which the fake bundle keeps.
+    repack = repack_bundle(
+        artifact,
+        _fake_env(toolchain, tmp_path),
+        read_template=True,
+        call_config=QWEN35_CONFIG,
+        drop_sampler=True,
+    )
+
+    assert repack.note is None and repack.sampler_left is None
+    assert repack.call_config is True
+    assert b"sampler_params" not in _section_bytes(artifact)
+
+
+def test_a_sampler_the_repack_could_not_take_out_is_reported(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL + SAMPLER
+    toolchain.repack_pack_drifts = True
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), drop_sampler=True)
+
+    assert repack.declared is None
+    assert repack.sampler_left == {"type": "TOP_P", "k": 64, "p": 0.95, "temperature": 1.0}
+
+
+def test_an_export_whose_repack_died_says_the_sampler_is_still_there(toolchain, qwen_request):
+    """The script's own report is lost with it; what it read of the file first is not."""
+    toolchain.metadata_extra = GENERIC_MODEL + SAMPLER
+    toolchain.repack_pack_fails = True
+    (export,) = run_export(qwen_request(recipes=("dynamic_wi8_afp32",))).exports
+
+    assert export.check.outcome is Outcome.PASSED
+    assert "TOP_P" in export.check.detail
+
+
+def test_a_sampler_nobody_asked_to_drop_stays(toolchain, tmp_path):
+    from litetune.export import repack_bundle
+
+    toolchain.metadata_extra = GENERIC_MODEL + SAMPLER
+    artifact = _with_metadata(toolchain, tmp_path)
+
+    repack = repack_bundle(artifact, _fake_env(toolchain, tmp_path), call_config=QWEN35_CONFIG)
+
+    assert repack.sampler_left is None
+    assert b"sampler_params" in _section_bytes(artifact)
+
+
+@pytest.mark.parametrize(
+    ("flags", "drops"),
+    [
+        ((), True),
+        (("--task=text_generation",), True),
+        (("--task=auto",), True),
+        (("--sampler_top_k=40",), False),
+        (("--sampler_top_p=0.9",), False),
+        (("--sampler-temperature=0.7",), False),
+        (("--task=image_text_to_text",), False),
+        (("--litert_lm_llm_metadata_override=/tmp/mine.pbtext",), False),
+        (("--litert_lm_llm_metadata_override=none",), True),
+    ],
+)
+def test_the_sampler_goes_unless_asked_for_or_a_pictures(flags, drops, request_for):
+    assert request_for(("dynamic_wi8_afp32",), extra_flags=flags).drops_sampler is drops
+
+
+@pytest.mark.parametrize(("flags", "dropped"), [((), True), (("--sampler_top_k=40",), False)])
+def test_the_export_asks_its_repack_for_the_sampler_to_go(
+    flags, dropped, toolchain, qwen_request, monkeypatch
+):
+    from litetune import export as export_module
+
+    real, asked = export_module.repack_bundle, []
+
+    def recording(*args, **kwargs):
+        asked.append(kwargs.get("drop_sampler"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(export_module, "repack_bundle", recording)
+    run_export(qwen_request(recipes=("dynamic_wi8_afp32",), extra_flags=flags))
+
+    assert asked == [dropped]
+
+
+@pytest.mark.parametrize("flag", ["--cache_length=2048", "--cache-length=2048"])
+def test_a_callers_flag_wins_over_an_exporter_setting(flag, request_for):
+    argv = request_for(("dynamic_wi8_afp32",), extra_flags=(flag,)).argv("dynamic_wi8_afp32")
+
+    assert flag in argv and "--cache_length=4096" not in argv
+    assert [f for f in EXPORTER_SETTINGS if f != "--cache_length=4096"] == argv[
+        -len(EXPORTER_SETTINGS) + 1 :
+    ]
 
 
 def test_the_repack_reads_no_stop_tokens_where_none_are_asked(toolchain, tmp_path):

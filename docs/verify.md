@@ -219,14 +219,15 @@ none, the checkpoint's `chat_template.json`. It writes that template unchanged b
 a block that turns a list of text parts back into the string, to
 `_litetune-chat-template-<digest>.jinja` in the output directory, hands that file to
 every recipe, and reads each bundle's template back: a bundle that does not carry
-exactly that text is a failed recipe. `convert litertlm` then tries to rename it to
+that text is a failed recipe; the one difference let through is the exporter's own, which
+writes `.get("key")` as `["key"]`, and the result says so. `convert litertlm` then tries to rename it to
 `model.litertlm.refused`, so that nothing takes it for one that passed, and the result
 names the path the bundle ends up at, which is the original one if the rename fails.
 A bundle whose header cannot be read, or whose header or sections run past the end
 of the file, fails the same way for every family. A tokenizer with several named
 templates gets its `default` composed; the exporter left alone never selects
 `default`: it unpacks the dict -- that is, its keys -- into three values
-(`litert_lm_builder.py:320`), which raises unless there are exactly three templates
+(`litert_lm_builder.py`), which raises unless there are exactly three templates
 and otherwise takes their names for prompt parts. `convert litertlm` refuses, and exports
 nothing, for a checkpoint with no template, one that is only whitespace, one with a
 carriage return (the exporter reads the file in text mode, which would turn it into

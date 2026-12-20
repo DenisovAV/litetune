@@ -35,7 +35,13 @@ from typing import Any
 
 import pytest
 from conftest import mark_provisioned
-from test_towers import BUILDER_018_TYPES, FAKE_BUILDER_018, FAKE_FORMAT, FAKE_PEEK
+from test_towers import (
+    BUILDER_TYPES,
+    FAKE_BUILDER,
+    FAKE_FORMAT,
+    FAKE_PEEK,
+    write_metadata_proto,
+)
 
 from litetune import embedding_convert, envs
 from litetune.embedding_convert import (
@@ -528,23 +534,24 @@ class FakeToolchain:
         package = shim / "litert_lm_builder"
         package.mkdir(parents=True, exist_ok=True)
         (package / "__init__.py").write_text("")
-        builder = FAKE_BUILDER_018
+        builder = FAKE_BUILDER
         if self.pack_alters_encoder:
             anchor = 's.get("model_type") == "prefill_decode"'
             assert builder.count(anchor) == 1
             builder = builder.replace(anchor, 's.get("model_type") == "text_encoder"')
         settings = (
-            f"KNOWN_TYPES = {list(BUILDER_018_TYPES)!r}\nPACK_FAILS = False\n"
+            f"KNOWN_TYPES = {list(BUILDER_TYPES)!r}\nPACK_FAILS = False\n"
             f"PACK_ALTERS_VALUE = False\nPACK_ALTERS_BYTES = {self.pack_alters_encoder}\n"
             "SHRINK_INPUT = None\n"
         )
         (package / "litertlm_builder.py").write_text(settings + builder, encoding="utf-8")
         (package / "litertlm_peek.py").write_text(FAKE_PEEK, encoding="utf-8")
         (package / "litertlm_core.py").write_text(FAKE_FORMAT, encoding="utf-8")
-        dist = shim / "litert_lm_builder-0.18.0.dist-info"
+        write_metadata_proto(package)
+        dist = shim / "litert_lm_builder-0.21.0.dist-info"
         dist.mkdir(exist_ok=True)
         (dist / "METADATA").write_text(
-            "Metadata-Version: 2.1\nName: litert-lm-builder\nVersion: 0.18.0\n"
+            "Metadata-Version: 2.1\nName: litert-lm-builder\nVersion: 0.21.0\n"
         )
         proc = subprocess.run(
             [sys.executable, script, spec, result],
@@ -674,11 +681,16 @@ def test_int8_writes_the_fine_tune_into_both_graphs(toolchain, case, tmp_path):
     assert result.parts["embedder"]["types"] == [INT8]
     assert result.parts["text_encoder"]["types"] == [INT8]
     assert result.parts["text_encoder"]["tensors"] == 2 + 9 * LAYERS
-    assert result.builder == "0.18.0"
+    assert result.builder == "0.21.0"
     # Every other section is Google's, byte for byte.
     header, raw = FORMAT["read"](out)
     kept = [raw[b:e] for b, e in header["sections"]]
-    assert b"embedding metadata" in kept and b"tokenizer" in kept
+    # The metadata with the builder's runtime floor, which it stamps on every bundle
+    # with TFLiteWeights sections; the tokenizer byte for byte.
+    assert b"embedding metadata<min_runtime_version 0.19.0>" in kept and b"tokenizer" in kept
+    # ... and the published report says so (embedding_export writes `as_dict`). The fake
+    # file's metadata section is typed LlmMetadata (line 91); Google's is EmbeddingMetadata.
+    assert result.as_dict()["min_runtime_version"] == {"LlmMetadata": "0.19.0"}
 
 
 def test_every_subgraphs_scale_vector_and_type_are_written(toolchain, case, tmp_path):
@@ -1141,9 +1153,10 @@ def test_the_read_back_refuses_a_norm_buffer_that_differs_from_what_was_written(
         w.read_back(bytes(w.graph), {1: value})
 
 
-def test_the_graft_fake_builder_is_the_one_the_export_environment_pins():
-    # The graft runs towers_script under envs.EXPORT; FAKE_BUILDER_018 stands in
-    # for that builder. 0.9.0 called a 0.19-only function there and every
-    # EmbeddingGemma 2 convert failed, because the fake had 0.19's API.
-    assert "litert-lm-builder==0.18.0" in envs.EXPORT.requirements
-    assert "get_all_tflite_model_types" not in FAKE_BUILDER_018
+def test_the_graft_fake_builder_is_the_one_the_graft_environment_pins():
+    # The graft runs towers_script under envs.EMBED_EXPORT; FAKE_BUILDER stands in for
+    # that builder. 0.9.0 called a 0.19-only function there and every EmbeddingGemma 2
+    # convert failed, because the fake had another version's API.
+    assert "litert-lm-builder==0.21.0" in envs.EMBED_EXPORT.requirements
+    assert "get_all_tflite_model_types" in FAKE_BUILDER
+    assert "weights_in_model_graph=None" in FAKE_BUILDER

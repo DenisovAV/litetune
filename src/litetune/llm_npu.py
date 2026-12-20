@@ -694,6 +694,8 @@ def run_llm_npu_export(
             base_model=request.base_model,
             env=request.env,
             auto_provision=request.auto_provision,
+            # They are for EXPORT's litert-torch; this environment pins another.
+            exporter_settings=(),
         )
     except ValueError as exc:
         return _cannot(result, events, NPU_REQUEST_CHECK, str(exc))

@@ -6,7 +6,7 @@ here is a quantizer recipe file shipped next to this module. Its name is what a
 caller passes to `--recipe` and what the output directory, the check and the
 report carry; its file is what the toolchain receives -- the pinned exporter
 reads a `--quantization_recipe` ending in `.json` as a recipe file
-(`export_lib.quantize_model`, litert-torch-nightly 0.10.0.dev20260826).
+(`export_lib.quantize_model`, litert-torch 0.11.1).
 
 Four short names stand for a precision rather than a recipe: `fp32`, `fp16`,
 `int8` and `int4` (`ALIASES`). Each is resolved here to the recipe it names, and
@@ -78,9 +78,8 @@ DEFINED_RECIPES: dict[str, DefinedRecipe] = {
 }
 
 
-# The toolchain's name for no quantization: `export_lib.maybe_quantize_model`
-# skips quantizing for it (litert-torch-nightly 0.10.0.dev20260926,
-# export_lib.py:593-599).
+# The toolchain's name for no quantization: litert-torch 0.11.1 reads it as no recipe
+# (`export_hf/core/quantization.py`).
 NO_QUANTIZATION = "none"
 
 # Precision names `--recipe` takes, and the recipe each one stands for. `fp32`
@@ -107,14 +106,14 @@ def resolve(recipe: str) -> str:
 
 # The block-32 int4 recipes `convert litertlm` runs GPTQ for (`int4_gptq`), and the rules
 # the toolchain then receives in their place: fully connected weights read back from a
-# checkpoint whose weights already sit on the int4 grid (ai-edge-quantizer's
+# checkpoint whose weights already sit on the int4 grid (litert-quantizer's
 # `dequantized_weight_recovery`), everything else as the recipe asked. Not recipes a caller
 # can name: on a checkpoint off the grid the readback refuses every weight.
 #
 # `readback_dynamic_wi4b32_emb8_afp32.json`: the fully connected rule replaced, embedding
 # lookup int8 channelwise as in `dynamic_wi4b32_emb8_afp32`.
 # `readback_dynamic_wi4b32_afp32.json`: the toolchain preset's own rule (every supported op
-# min-max int4 block 32, ai-edge-quantizer `recipe.py:58-87, 285-287`), then the fully
+# min-max int4 block 32, litert-quantizer `recipe.py`), then the fully
 # connected rule, which wins for those ops (`recipe_manager.py:166-183`).
 READBACK_RECIPES: dict[str, Path] = {
     "dynamic_wi4b32_emb8_afp32": _HERE / "readback_dynamic_wi4b32_emb8_afp32.json",
