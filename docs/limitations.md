@@ -8,8 +8,10 @@
   `<end_of_turn>` and `<start_function_response>` as stop tokens, so whatever
   stops the float path is not stopping this one. Not diagnosed.
 - **Peak memory is not bounded.** A training run on 8,693 examples was
-  OOM-killed at 32 GiB more than once. There is no preflight check; a death with
-  no Python traceback is probably this.
+  OOM-killed at 32 GiB more than once. The one preflight check is for a base held in
+  4 bits, whose merge needs the whole base in memory; a death with no Python traceback
+  is probably this. Converting a large base takes far more than its file: Gemma 4 31B
+  held 368 GiB in `convert litertlm` and 175 GiB in `verify`.
 - **A Gemma 3 270M NPU bundle needs `cache_length` ≤ 896 at `prefill_128` on
   SM8750 and SM8850; above that it keeps only the first prefill chunk.**
   Google's published 270M
@@ -93,20 +95,21 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on nineteen language models, all nineteen fine-tuned here.**
+- **Measured on twenty-one language models, all twenty-one fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
-  `Qwen/Qwen3-1.7B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
+  `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
   `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
+  `google/gemma-4-31B-it` (its conversion cost on 50 rows),
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
   cost against its own float twin. The tool-call scorer through the runtime's tool path is
   measured on seven of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `LiquidAI/LFM2.5-350M` and
-  `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for share a measured
-  one's chat template byte for byte and were not run on it
+  `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for were not run on it. All
+  of them but Gemma 4 31B share a measured one's chat template byte for byte
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
@@ -123,7 +126,7 @@
   in runs of their own, beside the fine-tunes, in MEASUREMENTS.md. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the eighteen
+  prompts the tuned runs use, so that figure is not comparable with the twenty
   above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
   onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
@@ -279,6 +282,18 @@
   checkpoint, near-free after fine-tuning; `contract.json` records which you
   used. See [MEASUREMENTS.md](../MEASUREMENTS.md).
 
+## A LoRA on a 4-bit base
+
+- **It scores lower where the base also fits in bfloat16**: 0.0233 on Qwen3-1.7B, on average
+  over five seeds, more after int4. `tune` takes it only for a base that does not fit.
+- **Measured on one task with short rows**, on Qwen3 1.7B and 8B and Gemma 4 31B. Tool
+  declarations, decisions and structured output on a 4-bit base have not been.
+- **CUDA, text rows and the merged delivery only**, through bitsandbytes 0.47.0, which publishes
+  Linux and Windows wheels.
+- **A mixture of experts held in one tensor is not shrunk**, so Gemma 4 26B-A4B is refused on a
+  GPU its bfloat16 weights do not fit
+  ([A LoRA on a 4-bit base](../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora)).
+
 ## int4 by GPTQ
 
 - **Measured on five tuned models, one task, one draw of calibration rows** each
@@ -344,12 +359,12 @@ so that it renders a single turn as the checkpoint's own does, needs a
 own (google-ai-edge/LiteRT-LM#3165). `convert litertlm` refuses its block-32 int4 recipes,
 `dynamic_wi4b32_afp32` and `dynamic_wi4b32_emb8_afp32`, before exporting anything (below).
 Gemma 4 exports once you name the variant
-— `E2B` or `E4B` — because the chat template override is per-variant; a bare
+— `E2B`, `E4B` or `31B` — because the chat template override is per-variant; a bare
 `gemma-4` is refused rather than guessed at, and the refusal names the flag
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other eighteen models' runs, and a comparison of two LoRA runs that differ only in
+the other twenty models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
@@ -609,7 +624,7 @@ on the GPU and its first message failed.
   runs to the runtime's own. The manifest says so and counts unterminated
   generations.
 - **The runtime's tool path for every family.** It is recorded for FunctionGemma,
-  Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B
+  Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B
   and 1.5B Instruct, Qwen3.5 0.8B and 2B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
   and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma

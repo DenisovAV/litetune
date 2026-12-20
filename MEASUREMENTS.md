@@ -18,8 +18,8 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
-GPUs, LoRA files, ONNX folders and `.litertlm` files with float32 and float16
-weights. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
+GPUs, LoRA files, ONNX folders, `.litertlm` files with float32 and float16
+weights, and a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
@@ -30,7 +30,8 @@ then. From 0.11.0 on, write `litetune convert litertlm ...` to reproduce them.
 
 Every paired interval here follows litetune 0.12.3's rule, recomputed from its n and its
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
-two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)).
+two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
+averages over seeds in "A LoRA on a 4-bit base (QLoRA)" have intervals of their own, named there.
 
 ## Which runtime a number was taken on
 
@@ -5731,6 +5732,117 @@ bundle, so on the GPU the fp16 weights are computed with fp32 activations.
 fp32 is the float model on both backends; fp16 costs nothing this sample resolves, at half the
 bytes. One checkpoint of one model here; fp16 of other families is in the LiquidAI sections and
 the Qwen tool-path sections, and fp16 is not measured on a phone.
+
+## A LoRA on a 4-bit base (QLoRA)
+
+`tune --method lora` holds its base in 4 bits when the base's bfloat16 weights do not fit the GPU
+([docs/reference.md](docs/reference.md#a-base-too-large-for-the-gpu-4-bits-qlora)): NF4 with
+double quantization and bfloat16 compute, bitsandbytes 0.47.0, the adapter merged into those
+weights, dequantized. What that costs where the base fits either way, what it saves, and the base it
+was built for. Runs of 2026-12-18 and 19 on mteb/banking77: the same 3,000 rows split by `prepare`
+into 2,400 to train on and 600 held out (held-out file sha256 `11d96ea6…`), every `tune` default
+(rank 16, alpha 32, the seven projections, lr 2e-4, one epoch, batch 8), `exact-text`, prompt mode
+`runtime_rendered`; training on one A100-SXM4-40GB, conversion and `verify` on litert-lm 0.20.0's CPU
+backend on Intel Xeon machines.
+
+### What 4 bits cost where the base fits: Qwen3-1.7B, five seeds
+
+Exact match of the float checkpoint, and each seed's difference on the same 600 rows:
+
+| seed | LoRA | 4 bits, merged into the checkpoint's own weights | 4 bits, merged into the dequantized ones |
+|---|---|---|---|
+| 0 | 0.7400 | 0.7150 | 0.7367 |
+| 1 | 0.7650 | 0.7283 | 0.7400 |
+| 2 | 0.7633 | 0.7050 | 0.7133 |
+| 3 | 0.6950 | 0.6717 | 0.6733 |
+| 4 | 0.7517 | 0.7000 | 0.7350 |
+| mean | 0.7430 | 0.7040 | 0.7197 |
+
+| mean difference over the seeds | float | int8 | int4 by GPTQ |
+|---|---|---|---|
+| 4 bits as `tune` ships it − LoRA | −0.0233 [−0.037, −0.011] | −0.0223 [−0.036, −0.009] | −0.0490 [−0.064, −0.036] |
+| the merge `tune` uses − the other merge | +0.0157 [+0.005, +0.026] | +0.0167 [+0.006, +0.027] | +0.0043 [−0.009, +0.016] |
+
+Intervals are a 95 % bootstrap over the rows, the same rows drawn for every seed: they say how much
+these five runs' average depends on the rows, not how much another seed would differ, and LoRA alone
+ranged over 0.0700. Taken over the seeds instead (Student's t on the five differences, float), the
+cost is −0.0233 ±0.0212, still resolved, and the merge's advantage +0.0157 ±0.0161, just short of
+it. `tune` merges into the dequantized weights because that is the function it trained; the scores
+agree with it without proving it. 4 bits are for a base that does not fit, and `tune` takes them
+only then.
+
+These runs trained with a development build. The shipped code reproduced its seed 0 byte for byte:
+all 392 adapter tensors and all 310 tensors of the merged model. LoRA on the bfloat16 base, seed 0,
+is unchanged by the same comparison, and a 4-bit run killed after step 200 of 300 and continued with
+`--resume` ended in the uninterrupted run's adapter and model.
+
+### Qwen3-8B, seed 0
+
+`Qwen/Qwen3-8B` @ `b968826d`, 8,190,735,360 parameters, through `tune`, `convert litertlm` and
+`verify`, all 600 rows:
+
+| | float | int8 | cost of conversion |
+|---|---|---|---|
+| LoRA | 0.7917 | 0.7833 | +0.0083 ±0.0142 *(unresolved, 19 discordant)* |
+| 4 bits, as `tune` ships it | 0.8100 | 0.8067 | +0.0033 ±0.0146 *(unresolved, 20)* |
+| difference | +0.0183 ±0.0238 *(unresolved, 53)* | +0.0233 ±0.0261 *(unresolved, 64)* | |
+
+One seed, so no more than that the cost seen at 1.7B did not show here. An earlier 4-bit run with
+the same seed and the same training loss to the last digit, merged into the checkpoint's own
+weights, scored 0.7833, 0.0267 ±0.0153 below the merge `tune` uses. The int8 bundle is
+8,236,970,992 bytes. int4 by GPTQ, measured on the LoRA checkpoint: 4,615,393,472 bytes, 0.7750, a
+cost of +0.0167 ±0.0131.
+
+### Memory and time
+
+Peak memory torch allocated over a run, rows of about 44 tokens on Qwen3 and 54 on Gemma 4:
+
+| base | bfloat16 | 4 bits | training loop |
+|---|---|---|---|
+| Qwen3-1.7B | 4.3–4.5 GiB | 2.9–3.1 GiB | 142–156 s against 160–163 s |
+| Qwen3-8B | 17.0 GiB | 9.8 GiB | 197 s against 212 s |
+| Gemma 4 31B | does not fit: 58.3 GiB of weights | 24.4 GiB | |
+
+### Gemma 4 31B
+
+`google/gemma-4-31B-it` @ `842da379`, 31,273,086,512 parameters, with no flag at any stage. `tune`
+read 58.3 GiB of bfloat16 weights against the GPU's 39.5 GiB and took 4 bits; it trained
+122,429,440 parameters of the language model in 14.5 minutes, the base already downloaded and
+the merge included, and the merge
+held 60.6 GiB of main memory. `convert litertlm --recipe dynamic_wi8_afp32` packed LiteRT-LM
+v0.20.0's template for this size (`GEMMA4_31B_TEMPLATE`), ran for 91 minutes, held 368 GiB at its
+peak and wrote 32,237,966,720 bytes. In `verify` the runtime and the reference rendered identical
+token ids.
+
+| rows | model | exact match |
+|---|---|---|
+| 600 | the 4-bit base with its adapter attached, not merged, on the A100 | 0.7900 ±0.0326 |
+| first 50 | the merged checkpoint, `verify`'s float reference on the CPU | 0.7200 |
+| first 50 | the int8 bundle, LiteRT-LM on the CPU | 0.7600 |
+
+`verify` ran on 50 rows, 31 minutes and 175 GiB of memory on 96 vCPU: the cost of conversion is
+−0.0400 ±0.0600 *(unresolved, 2 discordant)*, which bounds it only loosely. Unmerged, the model was
+right on the same 36 of those 50 rows and wrong on the same 14, so the merge changed no verdict
+there. Fifty rows are few: an earlier 4-bit run on this base, merged into the checkpoint's own
+weights, scored 0.8200 on them, float and int8, and 0.7850 unmerged on all 600, where the two runs
+do not differ (+0.0050 ±0.0271).
+
+### Refused: a mixture of experts in one tensor
+
+`google/gemma-4-26B-A4B-it` keeps 23.6 of its 25.8 billion parameters outside linear layers, its
+experts in shared tensors that bitsandbytes does not quantize. Loading it in 4 bits ran out of
+memory on one A100 40GB and on two. `tune` now refuses it from its config, before downloading a
+weight. Counted the same way, `Qwen/Qwen3-30B-A3B` is refused too: 29.6 of its 30.5 billion.
+
+### Limitations carried by these numbers
+
+- One task, intent classification with short rows. Tool declarations, decisions and structured
+  output on a 4-bit base have not been measured.
+- The cost was measured over seeds at 1.7B only.
+- One GPU model. The tool path of Qwen3-8B and Gemma 4 31B, which the rules accept on their chat
+  templates, has not been measured.
+- On a smaller GPU, whether a base that fits leaves room for your rows is not
+  predicted: `tune` compares the weights, and at least 1 GiB, with the GPU's total memory.
 
 ## A robot policy: SmolVLA in LIBERO
 

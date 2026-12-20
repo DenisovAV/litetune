@@ -119,9 +119,10 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `gemma-3-text` (Gemma 3 270M and 1B) | `--litert_lm_model_type_override=gemma3` |
 | `gemma-4-e2b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm` |
 | `gemma-4-e4b` | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E4B-it-litert-lm` |
+| `gemma-4-31b` | `--externalize_embedder`, `--jinja_chat_template_override=<LiteRT-LM's Gemma 4 template for 12B, 26B and 31B with two edits>` |
 | `nemotron-3.5-bolt-e2b` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`) | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm` |
 | `nemotron-3.5-bolt-e4b` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`) | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E4B-it-litert-lm` |
-| `qwen-3` (Qwen3 0.6B and 1.7B) | `--jinja_chat_template_override=<LiteRT-LM's canonical chat template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `qwen-3` (Qwen3 0.6B, 1.7B and 8B) | `--jinja_chat_template_override=<LiteRT-LM's canonical chat template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `qwen-2.5` (Qwen2.5 0.5B and 1.5B Instruct) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
 | `qwen-3.5` | `--jinja_chat_template_override=<LiteRT-LM's Qwen 3.5 template with four edits if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `minicpm5` (MiniCPM5 1B) | `--jinja_chat_template_override=<LiteRT-LM's MiniCPM5 template with one edit if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
@@ -207,11 +208,11 @@ where 0.17.1 gave it the string, and a template written for a string may print t
 list, drop the user's text or fail: measured on 2026-10-08, a Qwen3 0.6B bundle
 rendered `<|im_start|>user\n<|im_end|>` with no error and every send to a Qwen2.5
 0.5B Instruct bundle failed. For a checkpoint either rule claims -- a name that
-contains Qwen3-0.6B or Qwen3-1.7B, Base included, or ends in Qwen2.5-0.5B-Instruct or
-Qwen2.5-1.5B-Instruct, under any
-organisation, a local snapshot of either and what `tune` made from either, but not
+contains Qwen3-0.6B, Qwen3-1.7B or Qwen3-8B, Base included, or ends in
+Qwen2.5-0.5B-Instruct or Qwen2.5-1.5B-Instruct, under any organisation, a local snapshot of either and what `tune` made from either, but not
 a Hub repack named for its format, such as `-FP8`, `-GGUF` or `-bnb-4bit`, nor a
-local checkpoint whose `config.json` has a `quantization_config` -- `convert litertlm`
+local checkpoint whose `config.json` has a `quantization_config`, nor
+DeepSeek-R1-0528-Qwen3-8B, whose template is DeepSeek's -- `convert litertlm`
 reads the checkpoint's own chat template the way the exporter reads it, through
 `transformers.AutoTokenizer` in the export environment and, when the tokenizer has
 none, the checkpoint's `chat_template.json`. It writes that template unchanged behind
@@ -236,7 +237,7 @@ through the template alone with transformers, as training did, and as parts thro
 block with the export environment's Jinja2 configured as LiteRT-LM's MiniJinja, and each
 pair must print the same; a template using what that renderer does not vouch for is not
 checked, and nothing is exported. Neither renderer is LiteRT-LM; `verify`'s rendering
-check is what checks the runtime. For Qwen3 0.6B and 1.7B the bundle carries LiteRT-LM v0.18.0's
+check is what checks the runtime. For Qwen3 0.6B, 1.7B and 8B the bundle carries LiteRT-LM v0.18.0's
 own Qwen 3 template instead, because Qwen3's template breaks a LiteRT-LM conversation at
 its second message -- when that template prints those prompts as the checkpoint's own does,
 and either the `litetune.json` beside the checkpoint records that `tune` trained it
@@ -282,7 +283,9 @@ was converted with a template of your own, when:
   from them -- so another organisation's copy, or a fine-tune under its own name,
   carries its template alone too;
 - litetune 0.5.1 or earlier converted a Qwen3-1.7B or Qwen2.5-1.5B-Instruct
-  checkpoint: no release up to 0.5.1 claimed those names.
+  checkpoint: no release up to 0.5.1 claimed those names;
+- litetune 0.12.4 or earlier converted a Qwen3-8B checkpoint: no release up to
+  0.12.4 claimed that name.
 
 `verify` refuses a bundle of any of these kinds at its rendering check and names this as a
 possible cause.

@@ -80,6 +80,12 @@ const Map<String, ModelIntro> kModelIntros = {
     sources: ["the-two-qwen-families-one-size-up"],
     headline: "int8 (dynamic_wi8_afp32): +0.0017 ±0.0098",
   ),
+  "qwen3-8b": (
+    text:
+        "Qwen3 8B is the largest Qwen 3 size litetune has measured, 8,190,735,360 parameters, text only, with the 0.6B's chat template byte for byte. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7917 exact match on 600 held-out rows, and 0.8100 with the base held in 4 bits while the adapter trained, a difference that is not resolved. On LiteRT-LM 0.20.0, int8 (`dynamic_wi8_afp32`) cost +0.0083 ±0.0142 on the first and +0.0033 ±0.0146 on the second, neither resolved, and int4 by GPTQ +0.0167 ±0.0131 on the first. litetune converts it to LiteRT-LM, and its bundles have run on an Intel Xeon CPU.",
+    sources: ["a-lora-on-a-4-bit-base-qlora"],
+    headline: "int8 (dynamic_wi8_afp32): +0.0083 ±0.0142",
+  ),
   "qwen2-5-0-5b-instruct": (
     text:
         "Qwen2.5 0.5B Instruct is the instruction-tuned 0.5B model of the Qwen 2.5 family, 494,032,768 parameters, text only. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7700 exact match on 600 held-out rows. On LiteRT-LM 0.17.1, int8 cost +0.0000 ±0.0092 with `dynamic_wi8_afp32` and −0.0017 ±0.0057 with `weight_only_wi8_afp32`, neither resolved, and bundles converted again gave the same costs on LiteRT-LM 0.18.0. On a second banking77 fine-tune on LiteRT-LM 0.20.0, int4 rounded to nearest cost +0.0783 ±0.0267 and int4 by GPTQ +0.0133 ±0.0153. litetune converts it to LiteRT-LM and ONNX: its LiteRT-LM bundles have run on an Intel Xeon CPU and on a Galaxy S25 Ultra's NPU (Qualcomm SM8750), and ONNX folders of separate fine-tunes on CPUs, with CUDA and WebGPU on an NVIDIA Tesla T4, and with WebGPU on an Apple M5 Pro.",
@@ -176,6 +182,12 @@ const Map<String, ModelIntro> kModelIntros = {
         "Gemma 4 E4B is the larger of the two Gemma 4 E sizes litetune measures: LoRA on its language model reaches 258 modules (34,881,536 parameters) where E2B's reaches 205, and its float32 `.litertlm` is 32,547,133,536 bytes against E2B's 20,134,074,464. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, it scored 0.8050 ±0.0317 exact match in float on 600 held-out rows. int8 has not been measured on this checkpoint; on LiteRT-LM 0.20.0 its float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 rounded to nearest cost +0.0367 ±0.0196, resolved. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
     sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b"],
     headline: "int4 (rounded to nearest): +0.0367 ±0.0196",
+  ),
+  "gemma-4-31b": (
+    text:
+        "Gemma 4 31B is the largest model litetune has measured, 31,273,086,512 parameters. Its weights take 58.3 GiB in bfloat16, so on a 40 GB A100 `tune` holds the base in 4 bits while the adapter trains, with nothing passed to ask for it. Tuned on 2,400 rows of banking77 intent classification, it scored 0.7900 ±0.0326 exact match on 600 held-out rows. On LiteRT-LM 0.20.0, int8 (`dynamic_wi8_afp32`) cost −0.0400 ±0.0600 on 50 of those rows, not resolved. litetune converts it to LiteRT-LM, a 32,237,966,720-byte bundle that took 368 GiB of memory to make, and it has run on an Intel Xeon CPU.",
+    sources: ["a-lora-on-a-4-bit-base-qlora"],
+    headline: "int8 (dynamic_wi8_afp32): −0.0400 ±0.0600",
   ),
   "nemotron-3-5-bolt-e2b": (
     text:

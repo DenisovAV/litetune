@@ -18,7 +18,7 @@ what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 
 One row per family and size litetune has rules for, and what each path accepts
 as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
-with that checkpoint's conversion cost; the nineteen are listed under
+with that checkpoint's conversion cost; the twenty-one are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
@@ -28,10 +28,12 @@ with that checkpoint's conversion cost; the nineteen are listed under
 | Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
 | Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
 | Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
+| Gemma 4 31B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no | no | no |
 | Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
 | Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
+| Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
@@ -53,7 +55,7 @@ with that checkpoint's conversion cost; the nineteen are listed under
   Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2 and LFM2.5 rules name their sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
-  until you name `E2B` or `E4B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
+  until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
   block-32 weights computed by GPTQ and the embedding table at int4 too
   ([int4 by GPTQ](formats.md#int4-by-gptq)). Qwen 3.5's block-32 int4 recipes are
   refused, since such a bundle does not open on LiteRT-LM 0.20.0's CPU, and the
@@ -66,11 +68,11 @@ with that checkpoint's conversion cost; the nineteen are listed under
   (`runtime_rendered`) for this path
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 - **Tool calls through the runtime** (`--declarations` in `runtime_rendered`):
-  FunctionGemma, Gemma 4 E2B and Gemma 4 E4B, whose chat template is E2B's byte
-  for byte, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
+  FunctionGemma, Gemma 4 E2B, Gemma 4 E4B, whose chat template is E2B's byte
+  for byte, and Gemma 4 31B, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
   byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
-  Qwen3 0.6B and 1.7B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
+  Qwen3 0.6B, 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
   smaller ones' chat templates byte for byte, and Qwen3.5-0.8B and -2B, whose chat template
   is the 0.8B's byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
   LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B and Qwen3.5-0.8B are measured. Every other model records no call format
@@ -566,6 +568,7 @@ float32 bundle 0.0183 below it.
 [measurements/the-headline-numbers]: ../MEASUREMENTS.md#the-headline-numbers
 [measurements/the-same-family-four-times-the-size]: ../MEASUREMENTS.md#the-same-family-four-times-the-size
 [measurements/the-two-qwen-families-one-size-up]: ../MEASUREMENTS.md#the-two-qwen-families-one-size-up
+[measurements/a-lora-on-a-4-bit-base-qlora]: ../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: ../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
 [measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: ../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b

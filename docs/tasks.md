@@ -114,10 +114,10 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 `tools.json` is a list of OpenAI function objects, the shape `bundle` takes.
 
-These models have this path: FunctionGemma; Gemma 4 E2B and E4B; NVIDIA's Nemotron 3.5 Bolt E2B and
+These models have this path: FunctionGemma; Gemma 4 E2B, E4B and 31B; NVIDIA's Nemotron 3.5 Bolt E2B and
 E4B, post-trained from them; LFM2.5-350M,
--1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; Qwen3 0.6B
-and 1.7B and Qwen2.5 0.5B and 1.5B Instruct; and Qwen3.5-0.8B and -2B
+-1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; Qwen3 0.6B,
+1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct; and Qwen3.5-0.8B and -2B
 (`google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-350M`, `Qwen/Qwen3-0.6B` or
 `Qwen/Qwen3.5-0.8B` in the commands above, the rest
 unchanged). Every other model records no call format and refuses call targets on
@@ -132,7 +132,7 @@ runtime renders the declarations through the bundle's chat template and reads a
 call between `<|tool_call>` and `<tool_call|>`, with the parser FunctionGemma's
 calls go through. Its usual bundle template, litert-community's, puts two more
 newlines ahead of the declarations than the checkpoint's own template, the one
-`tune` renders the training prompt with; so a Gemma 4 checkpoint trained with
+`tune` renders the training prompt with; so a Gemma 4 E2B or E4B checkpoint trained with
 `--declarations` is converted with LiteRT-LM's own Gemma 4 E2B/E4B template
 instead, with two edits: it writes the start token first, and nothing between a
 system message and the first declaration, where LiteRT-LM's file writes a newline.
@@ -144,6 +144,8 @@ model ships merged: `--delivery adapter` with `--declarations` is refused on
 Gemma 4, because the shared base a LoRA file runs on carries the usual template.
 E4B's chat template is E2B's byte for byte; only E2B has been measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-through-the-runtimes-tool-path)).
+Gemma 4 31B's bundle always carries a template with these two edits, with or without
+`--declarations`, and its tool path has not been measured.
 Bolt runs on Gemma 4's runtime path and writes its calls the same way, but its own chat
 template writes an assistant's text before its tool calls, where LiteRT-LM's writes it
 after, and writes nothing between a system message and the first declaration, where

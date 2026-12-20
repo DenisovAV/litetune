@@ -121,7 +121,8 @@ section in the export environment. Measured on macOS:
 On Linux the training environment is larger: the `torch` wheel pulls its CUDA
 dependencies, several hundred megabytes each.
 
-The table lists the main ones. The others, none of them measured for size: `train-vision`,
+The table lists the main ones. The others, none of them measured for size: `train-qlora`
+(`tune`'s with bitsandbytes, for a base held in 4 bits), `train-vision`,
 `train-audio` and `export-vision` (pictures and audio clips), `embed-train` and `embed-export`
 (EmbeddingGemma 2), `npu-qualcomm`, `npu-llm` and `npu-intel` (`convert litertlm --npu`), and a
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
@@ -352,6 +353,42 @@ beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
 steps. That is not a general speed claim or a model-quality result: no score,
 CUDA comparison or completed MPS `verify` run has been measured here.
 
+### A base too large for the GPU: 4 bits (QLoRA)
+
+`tune --method lora` loads its base in bfloat16, two bytes a parameter. On CUDA
+it first builds the base from its config alone, without downloading a weight, and
+counts its parameters. When their bytes do not fit the GPU's memory it holds the
+frozen base in 4 bits while the adapter trains: NF4 with double quantization and
+bfloat16 compute, through bitsandbytes, as QLoRA does. There is nothing to pass.
+`tune.json` records the choice under `quantized_base_decision`, with the sizes it
+was made on, and the summary says so. A base whose size cannot be read, offline
+with no cached config for example, is loaded in bfloat16, and the report says that
+the question was not answered.
+
+A base that fits trains in bfloat16, because 4 bits scored lower where both fit:
+on Qwen3-1.7B, 0.0233 lower on average over five seeds
+([MEASUREMENTS.md](../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora)). Fitting is
+judged on the weights and the GPU's total memory, not on your rows, so a base
+that fits can still run out of memory on long ones. `tune` then says so and stops
+rather than switching. `--quantized-base nf4` asks for 4 bits, and
+`--quantized-base none` rules them out. A run continued with `--resume` keeps the
+base its checkpoint was trained on, whatever GPU it resumes on.
+
+- **What is shipped.** The adapter is merged into the weights it was trained
+  against, the 4-bit ones dequantized, and saved in bfloat16 like any other
+  checkpoint, so `convert` and `verify` are unchanged. `verify`'s conversion cost
+  starts from that checkpoint and does not include what training in 4 bits cost;
+  its report says so.
+- **The merge runs in main memory**, and holds the whole base there in bfloat16:
+  60.6 GiB for Gemma 4 31B. A machine with less is told before training starts.
+- **A base 4 bits do not shrink is refused before the download.** bitsandbytes
+  quantizes linear layers, and a mixture-of-experts model holds its experts in
+  shared tensors: Gemma 4 26B-A4B needs 45 GiB only to load.
+- **Text rows and the merged delivery only.** `--quantized-base nf4` is refused with
+  pictures, audio, `--delivery adapter`, `--method full`, another `--dtype`, a
+  checkpoint that is quantized already, and off CUDA. Without the flag those runs
+  load their base as they always did, whether or not it fits.
+
 ## Training progress and `--resume`
 
 While `tune` trains, it prints a progress line on stderr, such as
@@ -433,6 +470,7 @@ EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
 | `--adapter` | For a LoRA run, pass `<tune output>/adapter`, from outside `--output-dir`. Without it the bundle carries only the merged weights. |
 | `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
+| `--quantized-base` | Whether a LoRA run on CUDA holds its base in 4 bits. `auto`, the default, does so only when the base's bfloat16 weights do not fit the GPU; `nf4` always; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
 | `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, and a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
 | `--wire-convention` | Which property order your tool declarations were rendered in. Optional; unset is recorded as unknown rather than guessed. It applies to prompts your application renders. When the runtime renders the declarations, litetune settles the order itself — see [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). See [MEASUREMENTS.md](../MEASUREMENTS.md). |
