@@ -1,6 +1,6 @@
 """The VLA stage environments, and the per-environment Python floor and host rule they brought.
 
-lerobot 0.7.0 is a `py3-none-any` wheel with `requires_python >=3.12`, so PyPI's file lists
+lerobot 0.7.1 is a `py3-none-any` wheel with `requires_python >=3.12`, so PyPI's file lists
 (`wheels`) admit it on 3.11 and pip would refuse it only after resolving. The floor refuses it
 first, by name; these tests hold that, and hold that no existing environment moved.
 """
@@ -78,10 +78,10 @@ def test_earlier_environments_have_no_floor_and_keep_their_identity(env):
 
 
 def test_the_floor_and_the_host_rule_are_not_part_of_the_identity():
-    plain = StageEnv(name="x", requirements=("lerobot==0.7.0",))
+    plain = StageEnv(name="x", requirements=("lerobot==0.7.1",))
     floored = StageEnv(
         name="x",
-        requirements=("lerobot==0.7.0",),
+        requirements=("lerobot==0.7.1",),
         python_floor=(3, 12),
         only_on=(wheels.linux_x86_64, "Linux x86-64"),
     )
@@ -100,9 +100,9 @@ def test_every_vla_requirement_is_an_exact_pin(env):
         assert Requirement(requirement).marker is None, requirement
 
 
-def test_vla_pins_lerobot_070_with_the_extras_its_stages_use():
+def test_vla_pins_lerobot_071_with_the_extras_its_stages_use():
     lerobot = Requirement(VLA.requirements[0])
-    assert (lerobot.name, str(lerobot.specifier)) == ("lerobot", "==0.7.0")
+    assert (lerobot.name, str(lerobot.specifier)) == ("lerobot", "==0.7.1")
     assert lerobot.extras == {"smolvla", "peft", "dataset"}
     pins = _pins(VLA)
     assert {k: pins[k] for k in ("torch", "onnx", "onnxscript", "onnxruntime")} == {
@@ -111,9 +111,9 @@ def test_vla_pins_lerobot_070_with_the_extras_its_stages_use():
         "onnxscript": "0.7.2",
         "onnxruntime": "1.32.0",
     }
-    # lerobot 0.7.0's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-08).
+    # lerobot 0.7.1's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-20).
     assert pins["transformers"] in SpecifierSet(">=5.22.0,<5.23.0")
-    assert pins["numpy"] in SpecifierSet(">=2.0.0,<2.3.0")
+    assert pins["numpy"] in SpecifierSet(">=2.0.0,<2.6.0")
     assert pins["torch"] in SpecifierSet(">=2.7,<2.16.0")
     assert pins["peft"] in SpecifierSet(">=0.18.0,<1.0.0")
     assert pins["accelerate"] in SpecifierSet(">=1.14.0,<2.0.0")
@@ -129,9 +129,12 @@ def test_vla_pins_lerobot_070_with_the_extras_its_stages_use():
 def test_vla_sim_is_vla_plus_libero():
     lerobot = Requirement(VLA_SIM.requirements[0])
     assert lerobot.extras == {"smolvla", "peft", "dataset", "libero"}
-    assert str(lerobot.specifier) == "==0.7.0"
+    assert str(lerobot.specifier) == "==0.7.1"
     assert VLA_SIM.requirements[1 : len(VLA.requirements)] == VLA.requirements[1:]
-    assert _pins(VLA_SIM)["hf-libero"] == "0.1.5"
+    assert _pins(VLA_SIM)["hf-libero"] == "0.1.6"
+    # hf-libero 0.1.6's own range: from MuJoCo 3.4.0 one libero_spatial start state no longer
+    # settles (huggingface/lerobot#4390).
+    assert _pins(VLA_SIM)["mujoco"] in SpecifierSet(">=3.0.0,<3.4.0")
     assert VLA_SIM.system_requirements == (
         "libegl1",
         "libgl1",
@@ -227,10 +230,10 @@ def test_vla_sim_refuses_other_hosts_by_name(monkeypatch, tmp_path, name):
 
 
 def test_vla_sim_builds_on_linux_x86_64_with_bddl_from_source(monkeypatch):
-    """bddl 1.0.1 is an sdist only, and hf-libero 0.1.5 requires exactly it."""
+    """bddl 1.0.1 is an sdist only, and hf-libero 0.1.6 requires exactly it."""
     _host(monkeypatch, "linux_x86_64", (3, 12))
     assert VLA_SIM.refusal() is None
-    assert wheels.PUBLISHED["hf-libero==0.1.5"].requires == ("robosuite==1.4.0", "bddl==1.0.1")
+    assert wheels.PUBLISHED["hf-libero==0.1.6"].requires == ("robosuite==1.4.0", "bddl==1.0.1")
     assert not wheels.PUBLISHED["bddl==1.0.1"].wheels()
 
 
@@ -264,7 +267,7 @@ def test_the_litert_export_environment_pins_what_the_probe_converted_with():
     lerobot = Requirement(env.requirements[0])
     assert (lerobot.name, str(lerobot.specifier), lerobot.extras) == (
         "lerobot",
-        "==0.7.0",
+        "==0.7.1",
         # `dataset`: the frames int4's GPTQ step calibrates on.
         {"smolvla", "dataset"},
     )
@@ -281,18 +284,18 @@ def test_the_litert_export_environment_pins_what_the_probe_converted_with():
         "litert-torch": "0.11.1",
         "ai-edge-litert": "2.4.1",
         "litert-quantizer": "0.12.0",
-        "jax": "0.11.2",
-        "jaxlib": "0.11.2",
+        "jax": "0.12.1",
+        "jaxlib": "0.12.1",
     }
     # litert-torch 0.11.1's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-20).
     assert pins["torch"] in SpecifierSet(">=2.4.0,<2.16.0")
     assert pins["litert-quantizer"] in SpecifierSet("==0.12.*")
     assert pins["litert-converter"] in SpecifierSet("==0.6.*")
     assert pins["ai-edge-litert"] in SpecifierSet(">=2.4.1,<2.5.0")
-    # lerobot 0.7.0's.
+    # lerobot 0.7.1's.
     assert pins["torch"] in SpecifierSet(">=2.7,<2.16.0")
     assert pins["transformers"] in SpecifierSet(">=5.22.0,<5.23.0")
-    assert pins["numpy"] in SpecifierSet(">=2.0.0,<2.3.0")
+    assert pins["numpy"] in SpecifierSet(">=2.0.0,<2.6.0")
     # The policy is loaded by the transformers and numpy the VLA environment tunes with.
     vla = _pins(VLA)
     for name in ("transformers", "tokenizers", "safetensors", "numpy", "ai-edge-litert"):

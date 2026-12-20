@@ -119,7 +119,7 @@ def dataset_problem(expected, found, root):
     if not wrong:
         return None
     return (
-        f"LeRobot loads the dataset from {root}, and its {'; '.join(wrong)}. LeRobot 0.7.0 reads "
+        f"LeRobot loads the dataset from {root}, and its {'; '.join(wrong)}. LeRobot 0.7.1 reads "
         "a copy under HF_LEROBOT_HOME/<repo_id> before the pinned revision "
         "(lerobot/datasets/dataset_metadata.py:118-152), so a stale copy there wins; remove it, "
         "or prepare the split again from the dataset as it is"
@@ -151,7 +151,7 @@ def check_metadata(meta, data):
         # Prepare hashed this file; the copy LeRobot loads does not have it.
         return found, (
             f"LeRobot loads the dataset from {root}, which has no {exc.filename}, a file the "
-            f"split's {data['task_source']!r} digests cover. LeRobot 0.7.0 reads a copy under "
+            f"split's {data['task_source']!r} digests cover. LeRobot 0.7.1 reads a copy under "
             "HF_LEROBOT_HOME/<repo_id> before the pinned revision "
             "(lerobot/datasets/dataset_metadata.py:118-152); remove a stale copy there, or "
             "prepare the split again from the dataset as it is"

@@ -246,14 +246,16 @@ The VLA path's main format; ONNX is the second. `litetune convert litertlm
 refuses the LLM and embedding flags by name. It runs in its own environment, `vla-litert-export`
 (torch 2.14.1, because litert-torch 0.11.1's `ai-edge-litert[model-utils]` needs
 `typing-extensions<4.13` and torch 2.15.0 needs `>=4.13`; litert-torch 0.11.1, litert-quantizer
-0.12.0, ai-edge-litert 2.4.1, jax/jaxlib 0.11.2), exports `sample_actions` as one
+0.12.0, ai-edge-litert 2.4.1, jax/jaxlib 0.12.1), exports `sample_actions` as one
 graph with nine rewrites (`vla_litert.PATCHES`, each with its reason), quantizes it per recipe with
 litert-quantizer as `export_hf` quantizes a `.litertlm` (`fp32` = none; `fp16`, `int8` and
 `int4` are the LLM recipes with one change each, see below and "Quantized files on the Metal GPU";
 or any quantizer recipe by name), runs each file in CompiledModel on the CPU against the patched torch model, audits the
 flatbuffer's constant tensors against the recipe, and writes `C/<recipe>/` with `model.tflite`,
 the processor files and `convert.json` (`"format": "litert"`). The `vla` and `vla-sim`
-environments carry ai-edge-litert 2.4.1 for verify, the version the export checks parity with.
+environments carry ai-edge-litert 2.4.1 for verify, the version the export checks parity with. The runs below
+are from before 2026-12-20, on lerobot 0.7.0, litert-torch 0.10.0, ai-edge-quantizer 0.10.1 and
+ai-edge-litert 2.3.0.
 
 Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), an
 Apple M5 Pro, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
@@ -423,7 +425,7 @@ part of the policy carries the remaining cost.
 
 `litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T
 path when `--model` is a LeRobot policy directory of type `groot` (or a tune output naming it), with
-no flag of its own (`vla_groot`). It runs in the `vla-groot` environment: lerobot 0.7.0 with its
+no flag of its own (`vla_groot`). It runs in the `vla-groot` environment: lerobot 0.7.1 with its
 `groot` extra, torch 2.14.1, transformers 5.22.2, diffusers 0.39.0, litert-torch 0.11.1,
 litert-quantizer 0.12.0, ai-edge-litert 2.4.1 (huggingface-hub 1.33.0: diffusers 0.39 needs
 `<2.0`, which is why this is not the `vla-litert-export` environment). The policy is three models in
