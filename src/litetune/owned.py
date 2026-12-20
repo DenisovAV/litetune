@@ -57,9 +57,6 @@ from typing import Any
 
 SCHEMA = "litetune.owned-folder/1"
 
-# The record of an output directory a `tune` run claimed.
-MARKER = ".litetune-tune-run"
-
 # How a run writes and deletes under its output directory, and what of it is its
 # own. Pasted into the training scripts that write there and run here (`OWNED`). Every file a run
 # creates, replaces or removes there goes through these: none follows a symlink
@@ -191,6 +188,37 @@ def remove_snapshot(path):
     path.rmdir()
 
 
+# The record of an output directory a `tune` run claimed.
+OWN_MARKER = ".litetune-tune-run"
+
+
+def record_saved(root, path):
+    """List the directory `path` and its files in `root`'s record, when there is one: a run
+    killed later, together with the parent that records what it wrote, can then be resumed."""
+    import hashlib
+
+    marker = root / OWN_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    dirs = set(record.get("dirs", []))
+    dirs.add(path.relative_to(root).as_posix())
+    for entry in sorted(path.rglob("*")):
+        name = entry.relative_to(root).as_posix()
+        if entry.is_symlink():
+            continue
+        if entry.is_dir():
+            dirs.add(name)
+        elif entry.is_file():
+            digest = hashlib.sha256()
+            with open(entry, "rb") as reader:
+                for chunk in iter(lambda: reader.read(1 << 20), b""):
+                    digest.update(chunk)
+            record["files"][name] = digest.hexdigest()
+    record["dirs"] = sorted(dirs)
+    write_owned(root, marker, json.dumps(record, indent=1).encode("utf-8"))
+
+
 def own_pointer(path):
     """Whether `path` is the pointer a run writes: a file, not a link, naming a step."""
     if path.name != OWN_POINTER or path.is_symlink() or not path.is_file():
@@ -248,6 +276,7 @@ OWNED: dict[str, Any] = {
 }
 exec(compile(OWNED_PATHS_SOURCE, "litetune owned paths", "exec"), OWNED)  # noqa: S102
 OwnedPathError: type[OSError] = OWNED["OwnedPathError"]
+MARKER: str = OWNED["OWN_MARKER"]
 link_below: Callable[[Path, Path], Path | None] = OWNED["link_below"]
 check_owned: Callable[[Path, Path], None] = OWNED["check_owned"]
 make_owned_dir: Callable[[Path, Path], None] = OWNED["make_owned_dir"]

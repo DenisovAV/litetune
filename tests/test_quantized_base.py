@@ -243,8 +243,11 @@ class AutoConfig:
         print("a banner before the answer")
         if model == "gone":
             raise OSError("no such model\n  and two lines\n  of advice")
-        config = type("Config", (), {})()
+        config, text = (type("Config", (), {})() for _ in range(2))
         config.asked = (model, revision)
+        config.get_text_config = lambda decoder: text if decoder else None
+        if model == "repack-text":
+            text.quantization_config = {"quant_method": "bitsandbytes"}
         if model in ("repack", "unknown"):
             config.quantization_config = {
                 "quant_method": "bitsandbytes" if model == "repack" else "custom"
@@ -327,6 +330,8 @@ def test_the_probe_counts_a_tied_head_once_and_reads_the_revision_asked(tmp_path
 
 def test_the_probe_says_when_the_checkpoint_is_quantized_already(tmp_path):
     read, why = read_size(ProbeEnv(tmp_path), "repack", None)
+    assert read is not None and read.quantized_already, why
+    read, why = read_size(ProbeEnv(tmp_path / "text"), "repack-text", None)
     assert read is not None and read.quantized_already, why
     # transformers skips a method it does not know and loads plain weights.
     read, why = read_size(ProbeEnv(tmp_path / "again"), "unknown", None)
@@ -565,7 +570,8 @@ def test_an_unread_size_leaves_the_run_as_it_was_and_is_reported(sized, lora):
 def test_runs_4_bits_was_not_measured_for_are_never_switched(sized, lora, kwargs):
     run_tune(lora(**kwargs))
     assert sized.asked == []
-    assert all("quantization" not in config for config in sized.trainer.configs)
+    (config,) = sized.trainer.configs
+    assert "quantization" not in config
 
 
 def test_none_is_not_asked_about(sized, lora):
@@ -597,6 +603,15 @@ def test_nf4_off_cuda_stops_before_training(sized, lora, device):
     assert "needs CUDA" in the_check(result).detail
 
 
+def test_nf4_with_the_device_set_to_cpu_is_refused_before_an_environment(sized, lora, monkeypatch):
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    for platform in ("linux", "darwin"):
+        monkeypatch.setattr("litetune.tune.sys.platform", platform)
+        result = run_tune(lora(quantized_base="nf4"))
+        assert sized.ran_in == []
+        assert "this run's device is cpu" in the_check(result).detail
+
+
 def test_nf4_on_a_mac_is_refused_for_the_gpu_not_for_a_missing_package(sized, lora, monkeypatch):
     monkeypatch.setattr("litetune.tune.sys.platform", "darwin")
     result = run_tune(lora(quantized_base="nf4"))
@@ -616,6 +631,8 @@ def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, kind, monkeypatc
     # And `auto` does not ask: the base loads as those rows' path always loaded it.
     run_tune(lora())
     assert sized.asked == []
+    (config,) = sized.trainer.configs
+    assert "quantization" not in config
 
 
 @pytest.mark.parametrize(
@@ -660,10 +677,19 @@ def test_the_same_command_resumes_a_4_bit_run_wherever_it_is_run(killed_in_4_bit
     assert "quantization" in killed_in_4_bits.trainer.configs[0]
 
 
+def test_a_resumed_4_bit_run_needs_only_its_own_environment(killed_in_4_bits, lora):
+    """A fresh machine builds one environment, not the one `auto` would ask in as well."""
+    killed_in_4_bits.ran_in.clear()
+    assert run_tune(lora(resume=True)).outcome is Outcome.PASSED
+    assert set(killed_in_4_bits.ran_in) == {"train-qlora"}
+
+
 def test_a_run_in_4_bits_is_not_resumed_as_one_in_bfloat16(killed_in_4_bits, lora):
     """The loop continues an adapter against the base it was trained on, or not at all."""
+    killed_in_4_bits.ran_in.clear()
     result = run_tune(lora(quantized_base="none", resume=True))
     assert killed_in_4_bits.trainer.configs == []
+    assert "train-qlora" not in killed_in_4_bits.ran_in
     assert result.outcome is not Outcome.PASSED
 
 

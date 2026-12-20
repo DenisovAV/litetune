@@ -588,10 +588,11 @@ _TEMPLATE_REASON = (
 )
 
 _TEMPLATE_VARIANT_UNKNOWN = (
-    "the override names a per-variant repository (E2B and E4B have different ones) and this model "
-    "id does not say which variant it is, so litetune will not guess: the wrong chat template is "
-    "the exact failure this flag exists to prevent, and it fails silently. Name the variant in the "
-    "model id, or pass --flag=--jinja_chat_template_override=<repo> to convert litertlm yourself"
+    "the override names a per-variant repository (E2B and E4B have different ones; 31B takes the "
+    "one litetune packages) and this model id does not say which variant it is, so litetune will "
+    "not guess: the wrong chat template is the exact failure this flag exists to prevent, and it "
+    "fails silently. Name the variant in the model id, or pass "
+    "--flag=--jinja_chat_template_override=<repo> to convert litertlm yourself"
 )
 
 # Measured when litetune 0.1.0a1 pinned an earlier litert-torch nightly: the
@@ -2193,7 +2194,8 @@ _GEMMA3_NO_TOOL_PATH_REASON = (
     "Gemma 3's own chat template has no tool-call format: it renders no tool declarations, "
     "drops an assistant turn's tool calls and refuses a tool turn. For tool calls on a 270M "
     "model use google/functiongemma-270m-it, which is Gemma 3 270M trained for them; otherwise "
-    "a family with the runtime's tool path: Gemma 4 E2B/E4B, Nemotron 3.5 Bolt E2B/E4B, Qwen3.5, "
+    "a family with the runtime's tool path: Gemma 4 E2B/E4B/31B, Nemotron 3.5 Bolt E2B/E4B, "
+    "Qwen3.5, "
     "Qwen3, Qwen2.5, LFM2 or LFM2.5"
 )
 

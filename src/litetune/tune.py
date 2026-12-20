@@ -2885,6 +2885,8 @@ def main() -> int:
         # a different base, or ship on its own.
         save_dir(Path(model_dir).parent, adapter_dir)
         model.save_pretrained(str(adapter_dir))
+        # Before the merge, which may be killed for its memory and the parent with it.
+        record_saved(Path(model_dir).parent, adapter_dir)
         if spec.get("delivery") == "adapter":
             # Which adapter this reference merges, by the digest of the file
             # `convert litertlm --for-base` reads: `verify --lora-file` refuses a LoRA
@@ -5164,6 +5166,16 @@ def _needs_cuda(device: str | None) -> Check:
     )
 
 
+def _may_go_into_4_bits(request: TuneRequest, media: bool) -> bool:
+    """Whether this run is one 4 bits are chosen for: merged LoRA on text, in their dtype."""
+    return (
+        request.method == "lora"
+        and request.delivery == "merged"
+        and not media
+        and request.dtype in (None, COMPUTE_DTYPE)
+    )
+
+
 def _decide_quantized_base(
     request: TuneRequest,
     result: TuneResult,
@@ -5179,13 +5191,7 @@ def _decide_quantized_base(
     asked = request.quantized_base
     if asked == NF4 and device != "cuda":
         return _needs_cuda(device)
-    if (
-        request.method != "lora"
-        or request.delivery != "merged"
-        or media
-        or device != "cuda"
-        or request.dtype not in (None, COMPUTE_DTYPE)
-    ):
+    if device != "cuda" or not _may_go_into_4_bits(request, media):
         return None
     size, unknown = (
         (None, "") if asked == NONE else read_size(request.env, request.model, request.revision)
@@ -5599,10 +5605,22 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                     observed={"asked": NF4},
                 ),
             )
-        if sys.platform == "darwin":
-            # Before the environment, which has no bitsandbytes to install there: the
-            # reason is the GPU, not the package.
-            return _refused(result, events, _needs_cuda("mps or the CPU"))
+        if setting == "cpu" or sys.platform == "darwin":
+            # Before the environment is built: no environment makes this device CUDA, and
+            # on macOS there is no bitsandbytes to install in one.
+            return _refused(
+                result, events, _needs_cuda("cpu" if setting == "cpu" else "mps or the CPU")
+            )
+        request = replace(request, env=request.qlora_env)
+        result.request = request
+    elif (
+        request.quantized_base == AUTO
+        and setting != "cpu"
+        and sys.platform != "darwin"
+        and _may_go_into_4_bits(request, media=clips is not None or pictures is not None)
+        and _resumed_in_4_bits(request)
+    ):
+        # The checkpoint already answers `auto`: one environment to build, not two.
         request = replace(request, env=request.qlora_env)
         result.request = request
 

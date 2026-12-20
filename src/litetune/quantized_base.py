@@ -107,7 +107,10 @@ def ram_bytes():
 
 
 config = AutoConfig.from_pretrained(sys.argv[1], revision=sys.argv[2] or None)
-stored = getattr(config, "quantization_config", None)
+# As transformers' `get_hf_quantizer` reads it: a composite config may keep it on its text part.
+stored = getattr(config, "quantization_config", None) or getattr(
+    config.get_text_config(decoder=True), "quantization_config", None
+)
 # A method transformers does not know is one it skips, loading plain weights.
 quantized = stored is not None and AutoHfQuantizer.supports_quant_method(stored)
 linear = other = largest = experts = 0

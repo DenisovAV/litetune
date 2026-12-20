@@ -38,7 +38,7 @@ from conftest import (
     write_progress,
 )
 
-from litetune import envs
+from litetune import envs, owned
 from litetune.checks import Outcome
 from litetune.cli import OUTCOME_EXIT_CODES, main
 from litetune.declarations import read_declarations
@@ -51,6 +51,7 @@ from litetune.prompt_mode import PromptMode, PromptModeDecision
 from litetune.storage import hash_file
 from litetune.tune import (
     _TRAIN_SCRIPT,
+    _WRITTEN_NAMES,
     CALL_PROBE_NAME,
     CALLS_CHECK,
     CHECKPOINT_DIR_NAME,
@@ -82,6 +83,7 @@ from litetune.tune import (
     TrainingMetrics,
     TuneError,
     TuneRequest,
+    _left_by_a_stopped_run,
     checkpoint_manifest,
     decide_dtype,
     decide_micro_batch_size,
@@ -2475,6 +2477,8 @@ class _Model:
 
     def merge_and_unload(self):
         _log({"event": "merge", "from": self.tag})
+        if os.environ.get("LITETUNE_STUB_CRASH_IN_MERGE"):
+            os._exit(9)
         return _Model("merged", self._parameters)
 
     def float(self):
@@ -9640,6 +9644,30 @@ def test_a_run_whose_parent_was_killed_after_a_snapshot_resumes(trainer, request
 
     assert resumed.ok, [c.detail for c in resumed.checks.checks if c.outcome is not Outcome.PASSED]
     assert check_named(resumed, RESUME_CHECK).outcome is Outcome.PASSED
+
+
+def test_a_run_killed_with_its_parent_in_the_merge_resumes(request_for, stub_env, tmp_path):
+    """A container that runs out of memory may kill both processes: the adapter is saved by
+    then, and the script has put it on the record itself."""
+    request = request_for(output_dir=tmp_path / "killed", method="lora")
+    out = request.output_dir
+    owned.write_marker(out, "a" * 32)
+    proc = run_real_script(
+        request, stub_env, extra_env={"LITETUNE_STUB_CRASH_IN_MERGE": "1"}, checkpoint_every=2
+    )
+    assert proc.returncode == 9, proc.stderr
+    saved = [p for p in (out / "adapter").rglob("*") if p.is_file()]
+    assert saved and not (out / "model").exists()
+    vouched = _left_by_a_stopped_run(out, "a" * 32)
+
+    def foreign():
+        return [p for p in owned.unrecorded(out, _WRITTEN_NAMES, vouched) if "adapter" in p.parts]
+
+    assert foreign() == []
+    # By its bytes, not its name: one changed since is not the run's to replace.
+    saved[0].write_bytes(b"theirs")
+    (out / "adapter" / "notes.txt").write_text("theirs", encoding="utf-8")
+    assert set(foreign()) == {saved[0], out / "adapter" / "notes.txt"}
 
 
 def test_a_completed_run_is_run_again_in_its_own_directory(trainer, request_for):
