@@ -212,6 +212,35 @@ REPACK_TIMEOUT_S = 300
 # non-result the same day rather than occupying a runner overnight.
 DEFAULT_TIMEOUT_S = 1800
 
+# What an export is allowed per GB of a local checkpoint's weights when no
+# --timeout-s is given, never less than `DEFAULT_TIMEOUT_S`. The flat 1,800 s stopped
+# a Qwen3-8B export (16.4 GB of bfloat16 weights) that took 1,935 s, and a Gemma 4
+# 31B one (62.5 GB) that took 91 minutes. Measured 2026-12-18 on Xeon machines of 64
+# and 96 vCPU, dynamic_wi8_afp32, litert-torch-nightly 0.10.0.dev20260926: 1.7B
+# 369-488 s for 3.4 GB (~143 s/GB), 8B 1,727-1,935 s (~118 s/GB), 31B 5,473-5,525 s
+# (~88 s/GB); the allowance is about twice the slowest.
+EXPORT_SECONDS_PER_WEIGHT_GB = 300
+
+# What a Hub id is allowed: its size is not on disk, and the exporter downloads it
+# inside the same limit. Enough for the largest export measured three times over, and
+# still the same day for one that hangs.
+HUB_EXPORT_TIMEOUT_S = 21600
+
+
+def default_export_timeout_s(model: str | Path) -> int:
+    """The time an export of `model` gets when the caller names none."""
+    path = Path(model)
+    if not path.is_dir():
+        return HUB_EXPORT_TIMEOUT_S
+    files = [p for p in path.iterdir() if p.is_file()]
+    # One format, as a load reads one: a directory can hold both.
+    weights = [p for p in files if p.suffix == ".safetensors"] or [
+        p for p in files if p.suffix == ".bin"
+    ]
+    weight_bytes = sum(p.stat().st_size for p in weights)
+    return max(DEFAULT_TIMEOUT_S, int(weight_bytes / 1e9 * EXPORT_SECONDS_PER_WEIGHT_GB))
+
+
 # `pip show` is metadata collection, not model work; if it has not answered in
 # a minute the environment is broken in a way the export itself will surface.
 TOOLCHAIN_TIMEOUT_S = 60
@@ -3959,7 +3988,7 @@ def _export_recipe_staged(
             check=Check.unchecked(
                 name,
                 f"no result after {request.timeout_s}s (timeout): the export did not finish, "
-                "which says nothing about the recipe",
+                "which says nothing about the recipe. --timeout-s allows it longer",
                 observed={"recipe": recipe, "timeout_s": request.timeout_s},
             ),
         )

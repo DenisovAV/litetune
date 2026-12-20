@@ -923,7 +923,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     dynamic_wi4b32_afp32, and that a VLA policy's int4 reads it, and --externalize-embedder's
     saying the one-table rows were measured without it and what an int4 recipe does then, and
     --for-base's naming the record the adapter carries, and --lora-slots' taking a Hugging Face
-    cache snapshot directory."""
+    cache snapshot directory, and --timeout-s's default growing with a local checkpoint's
+    weights."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -1347,6 +1348,25 @@ def test_tune_refuses_to_force_a_prompt_mode_nobody_declared(monkeypatch, tmp_pa
     assert "--prompt-mode" in captured.out + captured.err
 
 
+@pytest.mark.parametrize("asked", ["nf4", "none", None])
+def test_quantized_base_reaches_the_run(monkeypatch, tmp_path, asked):
+    from litetune import cli
+
+    seen = {}
+
+    def stop(request, events=None):
+        seen["asked"] = request.quantized_base
+        raise cli.TuneError("stopped here")
+
+    monkeypatch.setattr(cli, "run_tune", stop)
+    flag = ["--quantized-base", asked] if asked else []
+    main(
+        ["tune", "--model", "m", "--data", str(tmp_path / "d.jsonl")]
+        + ["--output-dir", str(tmp_path / "run"), "--method", "lora", *flag]
+    )
+    assert seen["asked"] == (asked or "auto")
+
+
 @pytest.mark.parametrize(
     ("given", "named"),
     [
@@ -1354,6 +1374,7 @@ def test_tune_refuses_to_force_a_prompt_mode_nobody_declared(monkeypatch, tmp_pa
         (["--method", "full", "--lora-alpha", "16"], "--lora-alpha"),
         (["--method", "full", "--lora-dropout", "0.1", "--lora-rank", "4"], "--lora-dropout"),
         (["--adapter-targets", "attention"], "--adapter-targets"),
+        (["--quantized-base", "nf4"], "--quantized-base"),
     ],
 )
 def test_tune_refuses_lora_flags_on_a_full_fine_tune(monkeypatch, tmp_path, capsys, given, named):

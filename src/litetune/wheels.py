@@ -1810,6 +1810,23 @@ _RELEASES = (
         ),
     ),
     Release(
+        "accelerate==1.15.0",
+        "https://pypi.org/pypi/accelerate/1.15.0/json",
+        files=(
+            "accelerate-1.15.0-py3-none-any.whl",
+            "accelerate-1.15.0.tar.gz",
+        ),
+    ),
+    Release(
+        "bitsandbytes==0.47.0",
+        "https://pypi.org/pypi/bitsandbytes/0.47.0/json",
+        files=(
+            "bitsandbytes-0.47.0-py3-none-manylinux_2_24_aarch64.whl",
+            "bitsandbytes-0.47.0-py3-none-manylinux_2_24_x86_64.whl",
+            "bitsandbytes-0.47.0-py3-none-win_amd64.whl",
+        ),
+    ),
+    Release(
         "accelerate==1.16.0",
         "https://pypi.org/pypi/accelerate/1.16.0/json",
         files=(

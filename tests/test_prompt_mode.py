@@ -622,6 +622,7 @@ _FAMILY_TEMPLATES = {
     "gemma-4-e2b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
     "gemma-4-e4b": "gemma-4-e2b-it-3e22461.chat_template.jinja",
     "gemma-4": "gemma-4-e2b-it-3e22461.chat_template.jinja",
+    "gemma-4-31b": "gemma-4-31b-it-842da37.chat_template.jinja",
     "nemotron-3.5-bolt-e2b": "nemotron-3.5-bolt-a72c56a.renderings.json",
     "nemotron-3.5-bolt-e4b": "nemotron-3.5-bolt-a72c56a.renderings.json",
     "functiongemma": None,

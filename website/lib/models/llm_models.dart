@@ -101,6 +101,9 @@ class LlmModels extends StatelessComponent {
   /// post-trained from; the Gemma 4 E2B and E4B cards link it for that reason.
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
+  /// Where Qwen3 8B and Gemma 4 31B were measured.
+  static const _qlora = 'a-lora-on-a-4-bit-base-qlora';
+
   /// *The same checkpoints as ONNX folders*: fine-tunes of
   /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, each converted
   /// by `convert onnx` and verified on onnxruntime-genai on a Mac's CPU.
@@ -204,6 +207,20 @@ class LlmModels extends StatelessComponent {
       runtimes: [
         (target: RunTarget.cpu, anchor: 'the-two-qwen-families-one-size-up'),
       ],
+    ),
+    (
+      name: 'Qwen3 8B',
+      slug: 'qwen3-8b',
+      formats: [ModelFormat.litertLm],
+      how: 'exact-text scoring, the same 600 held-out rows',
+      what:
+          '8.2B parameters, text only, with the same chat template as the '
+          '0.6B byte for byte, and the largest text-only model measured here. '
+          'Its LoRA was trained on the bfloat16 base and on a 4-bit one.',
+      hubId: 'Qwen/Qwen3-8B',
+      revision: 'b968826d',
+      anchor: _qlora,
+      runtimes: [(target: RunTarget.cpu, anchor: _qlora)],
     ),
     (
       name: 'Qwen2.5 0.5B Instruct',
@@ -313,9 +330,9 @@ class LlmModels extends StatelessComponent {
       formats: [ModelFormat.litertLm],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
-          '3.4B parameters, text only, and the largest text-only model '
-          "measured here. Its own chat template, composed behind litetune's "
-          'text-parts block, as both Qwen2.5 sizes are.',
+          '3.4B parameters, text only, and the one IBM model measured here. '
+          "Its own chat template, composed behind litetune's text-parts "
+          'block, as both Qwen2.5 sizes are.',
       hubId: 'ibm-granite/granite-4.1-3b',
       revision: 'c0650403',
       anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
@@ -435,6 +452,20 @@ class LlmModels extends StatelessComponent {
       revision: '4ecc2ba6',
       anchor: _bolt,
       runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+    ),
+    (
+      name: 'Gemma 4 31B',
+      slug: 'gemma-4-31b',
+      formats: [ModelFormat.litertLm],
+      how: 'exact-text scoring, 50 held-out rows',
+      what:
+          'About 31B parameters, the largest base measured here. tune holds '
+          'it in 4 bits on a 40 GB GPU without being told, and its bundle '
+          "carries LiteRT-LM's own template for this size.",
+      hubId: 'google/gemma-4-31B-it',
+      revision: '842da379',
+      anchor: _qlora,
+      runtimes: [(target: RunTarget.cpu, anchor: _qlora)],
     ),
     (
       name: 'Nemotron 3.5 Bolt E2B',

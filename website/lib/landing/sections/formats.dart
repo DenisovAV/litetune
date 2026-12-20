@@ -56,7 +56,7 @@ import '../../theme/brand.dart';
 /// check here will notice, and this line needs a size too.
 ///
 /// Qwen3 carries its sizes for the Gemma 3 reason: `models.py` claims `qwen-3`
-/// by size, and 0.6B and 1.7B are the ones run. Its other sizes, and the Qwen 3
+/// by size, and 0.6B, 1.7B and 8B are the ones run. Its other sizes, and the Qwen 3
 /// models built on other architectures, match no rule and export under the
 /// unknown-family note. Qwen2.5 likewise: 0.5B and 1.5B Instruct.
 ///
@@ -134,8 +134,8 @@ class Formats extends StatelessComponent {
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
-      'Gemma 3 (text), Gemma 4 E2B/E4B, Nemotron 3.5 Bolt E2B/E4B, '
-      'Qwen3 0.6B/1.7B, '
+      'Gemma 3 (text), Gemma 4 E2B/E4B/31B, Nemotron 3.5 Bolt E2B/E4B, '
+      'Qwen3 0.6B/1.7B/8B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
       'LFM2.5 230M/350M/1.2B Instruct/1.2B Thinking/1.2B JP/1.2B '
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, FunctionGemma, '

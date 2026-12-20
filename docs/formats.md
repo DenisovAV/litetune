@@ -47,7 +47,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
 - for a checkpoint `tune` trained with tool declarations, on a family with the
   runtime's tool path, the chat template that renders the declarations as training
   did, in place of the family's usual one: LiteRT-LM's own Gemma 4 template with its
-  edits (Gemma 4 E2B and E4B; for Nemotron 3.5 Bolt E2B and E4B, edited further to
+  edits (Gemma 4 E2B and E4B; Gemma 4 31B carries its own, edited, with or without
+  declarations; for Nemotron 3.5 Bolt E2B and E4B, edited further to
   render as Bolt's own), its Qwen 3 template, its Qwen 2.5 template with one edit,
   its Qwen 3.5 template with litetune's edits, or the LFM rule's own template
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime));
@@ -631,7 +632,7 @@ the same form.
   [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)),
   and for Nemotron 3.5 Bolt E2B, attention only
   ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)).
-  Not measured: the larger sizes the rules accept (Qwen3 1.7B, Qwen2.5 1.5B) as
+  Not measured: the larger sizes the rules accept (Qwen3 1.7B and 8B, Qwen2.5 1.5B) as
   files; files on the seven projections on a GPU, an NPU or in an app; tool
   calls, pictures and audio clips through a file anywhere but the wheel on a CPU;
   ranks other than 16. The MLP slots rest on undocumented runtime behaviour

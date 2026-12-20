@@ -26,6 +26,7 @@ STAGES = (
     envs.TRAIN,
     envs.TRAIN_VISION,
     envs.TRAIN_AUDIO,
+    envs.TRAIN_QLORA,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
     envs.EMBED_EXPORT,
@@ -556,3 +557,13 @@ def test_the_runtime_brings_the_builder_towers_runs_with():
     record = next(r for r in PUBLISHED.values() if r.requirement == runtime)
     version = runtime.split("==", 1)[1]
     assert f"litert-lm-builder=={version}" in record.requires
+
+
+@pytest.mark.parametrize("minor", [10, 11, 12, 13])
+def test_train_qlora_installs_where_cuda_is_and_nowhere_else(minor):
+    """bitsandbytes 0.47.0 publishes Linux wheels from glibc 2.24, and Windows ones."""
+    for name in ("linux_x86_64", "win_amd64"):
+        # What TRAIN lacks there this lacks too: torch 2.5.1 has no Windows wheel for 3.13.
+        blocked = _blocking(envs.TRAIN, name, minor)
+        assert _blocking(envs.TRAIN_QLORA, name, minor) == blocked, (name, minor)
+    assert "bitsandbytes==0.47.0" in _blocking(envs.TRAIN_QLORA, "macosx_arm64", minor)

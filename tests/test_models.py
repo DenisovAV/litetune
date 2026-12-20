@@ -69,9 +69,15 @@ E2B_TEMPLATE = "--jinja_chat_template_override=litert-community/gemma-4-E2B-it-l
         # No variant in the name: the family is known, the template repository
         # is not, and that difference is the point.
         ("google/gemma-4-it", "gemma-4"),
+        # 31B has a rule of its own (a packaged template); 26B-A4B, which no run
+        # here took end to end, stays with the family.
+        ("google/gemma-4-31B-it", "gemma-4-31b"),
+        ("google/gemma-4-26B-A4B-it", "gemma-4"),
         ("Qwen/Qwen3.5-4B-Instruct", "qwen-3.5"),
         ("Qwen/Qwen3-0.6B", "qwen-3"),
         ("Qwen/Qwen3-1.7B", "qwen-3"),
+        ("Qwen/Qwen3-8B", "qwen-3"),
+        ("/models/deepseek-eval/Qwen3-8B", "qwen-3"),
         ("Qwen/Qwen2.5-1.5B-Instruct", "qwen-2.5"),
     ],
 )
@@ -93,6 +99,8 @@ def test_families_are_recognised(model, family):
         # export; the rest of both families stays below. Qwen3-1.7B and
         # Qwen2.5-1.5B-Instruct left on 2026-10-19: their templates are the
         # smaller sizes' byte for byte.
+        # DeepSeek's chat template under a name that holds a claimed size.
+        "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
         "Qwen/Qwen2.5-3B-Instruct",
         "Qwen/Qwen2.5-0.5B",
         "Qwen/Qwen2.5-1.5B",
@@ -176,7 +184,7 @@ def test_gemma_4_declares_the_stop_tokens_its_generation_config_names():
     dropped from the factory would leave all three silent while every other
     test stayed green.
     """
-    for family in ("gemma-4-e2b", "gemma-4-e4b", "gemma-4"):
+    for family in ("gemma-4-e2b", "gemma-4-e4b", "gemma-4-31b", "gemma-4"):
         rules = next(r for r in models.RULES if r.family == family)
         assert rules.extra_stop_tokens == ("<turn|>", "<|tool_response>"), family
         assert rules.stop_token_reason, f"{family} declares stop tokens with no evidence"
@@ -195,7 +203,7 @@ def test_gemma_4_scopes_lora_to_its_text_tower():
     Per variant, because `_gemma4` builds three and one dropped argument would
     leave all three unscoped while every other test stayed green.
     """
-    for family in ("gemma-4-e2b", "gemma-4-e4b", "gemma-4"):
+    for family in ("gemma-4-e2b", "gemma-4-e4b", "gemma-4-31b", "gemma-4"):
         rules = next(r for r in models.RULES if r.family == family)
         assert rules.lora_container == "language_model", family
         assert rules.lora_container_reason, f"{family} scopes LoRA with no evidence"
@@ -222,6 +230,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "gemma-3-text",
         "gemma3-text-unidentified",
         "gemma-4",
+        "gemma-4-31b",
         "gemma-4-e2b",
         "gemma-4-e4b",
         "granite-4.1",
@@ -239,6 +248,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
     assert scoped == {
         "gemma-4-e2b",
         "gemma-4-e4b",
+        "gemma-4-31b",
         "gemma-4",
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
@@ -446,6 +456,7 @@ def test_no_checkpoints_template_ships_in_the_package():
             "functiongemma.jinja",
             models.BOLT_TOOL_TEMPLATE,
             models.GEMMA4_TOOL_TEMPLATE,
+            models.GEMMA4_31B_TEMPLATE,
             models.QWEN25_TOOL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
@@ -733,6 +744,7 @@ def test_the_qwen3_rule_claims_a_name_that_still_contains_its_size():
         "mlx-community/Qwen3-0.6B-bf16",
         "Qwen/Qwen3-1.7B",
         "Qwen/Qwen3-1.7B-Base",
+        "Qwen/Qwen3-8B",
         _SNAPSHOT.format("Qwen3-1.7B"),
         "someorg/Qwen3-1.7B-sql-assistant",
     ):

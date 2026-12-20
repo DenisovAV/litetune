@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from litetune import cli
+from litetune import cli, export
 from litetune.cli import main
 from litetune.decisions import Decision, Option
 from litetune.embedding_convert import GRAFT_TIMEOUT_S
@@ -36,7 +36,11 @@ from litetune.embedding_tune import (
     EmbeddingTaskRecord,
     write_embedding_record,
 )
-from litetune.export import ExportRequest
+from litetune.export import (
+    EXPORT_SECONDS_PER_WEIGHT_GB,
+    ExportRequest,
+    default_export_timeout_s,
+)
 
 DECISION = Decision("choice", "What now?", (Option("a"), Option("b")))
 
@@ -148,6 +152,40 @@ def test_an_llm_convert_keeps_the_exports_timeout_default(seen, tmp_path):
     _convert(_llm_checkpoint(tmp_path), tmp_path / "out", "--recipe", "dynamic_wi8_afp32")
     assert seen["llm"].timeout_s == ExportRequest.timeout_s
     assert ExportRequest.timeout_s != GRAFT_TIMEOUT_S
+
+
+@pytest.fixture
+def bytes_for_megabytes(monkeypatch):
+    """A byte on disk counts for a megabyte: NTFS allocates what a sparse file only names."""
+    assert EXPORT_SECONDS_PER_WEIGHT_GB == 300
+    monkeypatch.setattr(export, "EXPORT_SECONDS_PER_WEIGHT_GB", 300 * 1_000_000)
+
+
+def test_an_llm_convert_allows_a_large_checkpoint_time_by_its_weights(
+    seen, tmp_path, bytes_for_megabytes
+):
+    """The flat 1,800 s stopped a Qwen3-8B export that took 1,935 s; the default now
+    grows with the weights on disk (`EXPORT_SECONDS_PER_WEIGHT_GB`)."""
+    model = _llm_checkpoint(tmp_path)
+    for i, size in enumerate((10_000, 6_400)):
+        with open(model / f"model-0000{i + 1}-of-00002.safetensors", "wb") as fh:
+            fh.truncate(size)
+    # Neither the other format's copy of the weights nor another large file counts.
+    for name in ("pytorch_model.bin", "optimizer.pt"):
+        with open(model / name, "wb") as fh:
+            fh.truncate(16_400)
+    _convert(model, tmp_path / "out", "--recipe", "dynamic_wi8_afp32")
+    assert seen["llm"].timeout_s == 4920
+
+
+def test_the_exports_time_is_read_from_bin_weights_and_is_long_for_a_hub_id(
+    tmp_path, bytes_for_megabytes
+):
+    with open(tmp_path / "pytorch_model.bin", "wb") as fh:
+        fh.truncate(16_400)
+    assert default_export_timeout_s(tmp_path) == 4920
+    # 91 minutes was the longest export measured, and a Hub id downloads inside the limit.
+    assert default_export_timeout_s("google/gemma-4-31B-it") >= 2 * 91 * 60
 
 
 def test_an_llm_convert_takes_the_timeout_it_is_given(seen, tmp_path):

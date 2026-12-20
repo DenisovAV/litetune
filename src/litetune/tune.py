@@ -45,6 +45,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -133,6 +134,22 @@ from litetune.prompt_mode import (
     prompt_evidence,
     rendered_markers,
 )
+from litetune.quantized_base import (
+    AUTO,
+    COMPUTE_DTYPE,
+    NF4,
+    NONE,
+    QUANTIZATION,
+    QUANTIZED_BASE_CHECK,
+    QUANTIZED_BASE_FLAG,
+    QUANTIZED_BASE_SOURCE,
+    QuantizedBaseDecision,
+    decide,
+    merge_memory_warning,
+    out_of_memory_advice,
+    read_size,
+)
+from litetune.quantized_base import CHOICES as QUANTIZED_BASE_CHOICES
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -1530,6 +1547,8 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
     + PROGRESS_SCRIPT_SOURCE
+    # The 4-bit load and the merge that goes with it (`quantized_base`).
+    + QUANTIZED_BASE_SOURCE
     # `fix_audio_attention` and `check_audio_padding`, which the training load
     # of Gemma 4 for audio rows runs, and the clip reader `verify`'s reference
     # shares (`llm_audio`).
@@ -2473,12 +2492,16 @@ def main() -> int:
     prompt_tokens = total - supervised
     masked = sum(1 for example in examples for label in example[1] if label == IGNORE_INDEX)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        spec["model"],
-        dtype=getattr(torch, spec["dtype"]),
-        attn_implementation=spec["attn_implementation"],
-        **from_kwargs
-    )
+    quantized = bool(spec.get("quantization"))
+    if quantized:
+        model = load_quantized_base(AutoModelForCausalLM, spec, torch, **from_kwargs)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            spec["model"],
+            dtype=getattr(torch, spec["dtype"]),
+            attn_implementation=spec["attn_implementation"],
+            **from_kwargs
+        )
     model.config.use_cache = False
     # The revision the base was loaded at, which the records name: the commit transformers
     # resolved a Hub id or a cache snapshot directory to, else the one asked for. An adapter
@@ -2537,15 +2560,26 @@ def main() -> int:
     # a long row fits where it otherwise would not, whatever the attention or
     # the device. The loss is the same; a step takes longer, which a small
     # model, whose activations fit anyway, is not made to pay.
-    parameters = sum(p.numel() for p in model.parameters())
-    checkpointing = parameters >= CHECKPOINT_FROM_PARAMETERS
-    if checkpointing:
+    # A 4-bit weight holds two parameters in each element it counts.
+    parameters = sum(
+        p.numel() * (2 if type(p).__name__ == "Params4bit" else 1) for p in model.parameters()
+    )
+    # Always on for a 4-bit base, where `load_quantized_base` turned it on.
+    checkpointing = quantized or parameters >= CHECKPOINT_FROM_PARAMETERS
+    if checkpointing and not quantized:
         model.gradient_checkpointing_enable()
     device = training_device(torch, spec.get("device"))
     on_cuda = str(device).startswith("cuda")
-    model.to(device)
+    if not quantized:
+        # A 4-bit model was placed on its GPU as it loaded (`device_map`).
+        model.to(device)
 
-    trainable_before = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    # A 4-bit base arrives frozen, so what it would train is not what it has.
+    trainable_before = (
+        parameters
+        if quantized
+        else sum(p.numel() for p in model.parameters() if p.requires_grad)
+    )
     target_modules = list(spec["lora_targets"])
     container = spec.get("lora_container")
     if container:
@@ -2843,6 +2877,7 @@ def main() -> int:
     model_dir = Path(spec["model_dir"])
     adapter_dir = Path(spec["adapter_dir"]) if spec.get("adapter_dir") else None
     adapter_sha256 = None
+    quantization_record = None
     if spec["method"] == "lora":
         # The adapter is saved before the merge, as an artifact of its own. A
         # merged checkpoint cannot be un-merged, and an adapter that lived only
@@ -2850,6 +2885,8 @@ def main() -> int:
         # a different base, or ship on its own.
         save_dir(Path(model_dir).parent, adapter_dir)
         model.save_pretrained(str(adapter_dir))
+        # Before the merge, which may be killed for its memory and the parent with it.
+        record_saved(Path(model_dir).parent, adapter_dir)
         if spec.get("delivery") == "adapter":
             # Which adapter this reference merges, by the digest of the file
             # `convert litertlm --for-base` reads: `verify --lora-file` refuses a LoRA
@@ -2890,6 +2927,25 @@ def main() -> int:
                 frozen_before = frozen_digests(base, media["frozen_prefixes"], torch)
             merged = PeftModel.from_pretrained(base, str(adapter_dir)).float().merge_and_unload()
             merge_dtype = "float32"
+        elif quantized:
+            # The optimiser's state goes first; the 4-bit model stays until its
+            # weights are read back out of it.
+            del optimiser
+            # The revision trained on, as above: a Hub id's `main` may have moved since.
+            merged, quantization_record = merge_into_dequantized_base(
+                AutoModelForCausalLM,
+                spec,
+                model,
+                adapter_dir,
+                container,
+                torch,
+                **(
+                    {**from_kwargs, "revision": resolved_revision}
+                    if resolved_revision
+                    else from_kwargs
+                )
+            )
+            merge_dtype = spec["dtype"]
         else:
             merged = model.merge_and_unload()
             merge_dtype = spec["dtype"]
@@ -3007,6 +3063,10 @@ def main() -> int:
                 # refuses the adapter when its delivery is not `adapter`.
                 "delivery": spec.get("delivery", "merged"),
                 "merge_dtype": merge_dtype,
+                # Only on a run whose base trained in 4 bits: how it was quantized
+                # and what the adapter was merged into. `verify` says so beside
+                # the reference this checkpoint is.
+                **({"quantized_base": quantization_record} if quantization_record else {}),
                 # With delivery `adapter`: the digest of the adapter merged
                 # here, which a LoRA file carries as `source_sha256`.
                 "adapter_sha256": adapter_sha256,
@@ -3071,6 +3131,7 @@ def main() -> int:
                 # device, which on mps is not the default anywhere else.
                 "dtype_source": spec.get("dtype_source"),
                 "attn_implementation": spec["attn_implementation"],
+                **({"quantized_base": quantization_record} if quantization_record else {}),
                 # Where it ran. A CUDA box and a laptop produce the same
                 # checkpoint; they do not take the same time, and a report
                 # that cannot say which it was cannot explain the difference.
@@ -3440,6 +3501,11 @@ class TuneRequest:
     # LiteRT-LM names); `all` the seven projections, for a base with MLP slots.
     # `None`, the default, is the family's own: `default_adapter_targets`.
     adapter_targets: str | None = field(default=None, kw_only=True)
+    # Whether a LoRA run's base is held in 4 bits: `auto` only where its bfloat16
+    # weights do not fit the GPU, `nf4` always, `none` never (`quantized_base`).
+    quantized_base: str = field(default=AUTO, kw_only=True)
+    # Where it then trains: TRAIN plus bitsandbytes. `run_tune` swaps it in for `env`.
+    qlora_env: envs.StageEnv = field(default=envs.TRAIN_QLORA, kw_only=True)
     # Continue from the checkpoint a stopped run left in `checkpoint_dir`,
     # given the same arguments as that run (`checkpoint_manifest`). Without
     # it, a checkpoint there is refused rather than overwritten or resumed.
@@ -3466,6 +3532,29 @@ class TuneRequest:
             raise TuneError(f"method must be one of {list(METHODS)}, got {self.method!r}")
         if self.delivery not in DELIVERIES:
             raise TuneError(f"delivery must be one of {list(DELIVERIES)}, got {self.delivery!r}")
+        if self.quantized_base not in QUANTIZED_BASE_CHOICES:
+            raise TuneError(
+                f"quantized_base must be one of {list(QUANTIZED_BASE_CHOICES)}, "
+                f"got {self.quantized_base!r}"
+            )
+        if self.quantized_base == NF4:
+            if self.method != "lora":
+                raise TuneError(
+                    f"{QUANTIZED_BASE_FLAG} nf4 freezes the base in 4 bits and trains a LoRA "
+                    f"adapter on it, and --method {self.method} trains every weight; pass "
+                    "--method lora"
+                )
+            if self.delivery == "adapter":
+                raise TuneError(
+                    f"{QUANTIZED_BASE_FLAG} nf4 trains the adapter against 4-bit weights, and "
+                    "--delivery adapter attaches it to a base exported from the checkpoint's own: "
+                    "that pairing has not been measured. Leave out one of the two"
+                )
+            if self.dtype not in (None, COMPUTE_DTYPE):
+                raise TuneError(
+                    f"{QUANTIZED_BASE_FLAG} nf4 computes in {COMPUTE_DTYPE}, the one dtype it was "
+                    f"run in; leave out --dtype {self.dtype}"
+                )
         if self.delivery == "adapter":
             if self.method != "lora":
                 raise TuneError(
@@ -3592,6 +3681,7 @@ class TuneRequest:
         mps_out_of_memory: Mapping[str, Any] | None = None,
         dtype_decision: DtypeDecision | None = None,
         micro_batch_decision: MicroBatchDecision | None = None,
+        quantization: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Everything the generated script needs. Also what the report records.
 
@@ -3654,6 +3744,9 @@ class TuneRequest:
             "dtype": dtype.dtype,
             "dtype_source": dtype.source,
             "attn_implementation": self.attn_implementation,
+            # How the base is held in 4 bits while it trains. Absent for every
+            # other run, whose spec and checkpoint manifest stay what they were.
+            **({"quantization": dict(quantization)} if quantization else {}),
             "prompt_mode": mode.value if mode is not None else None,
             # How the mode was decided and on what evidence. The script writes it
             # beside the checkpoint, so the decision outlives this process.
@@ -3783,6 +3876,8 @@ class TuneRequest:
         record["dtype"] = dtype.dtype if dtype is not None else None
         record["dtype_source"] = dtype.source if dtype is not None else dtype_undecided
         record["micro_batch_size_declared"] = self.micro_batch_size
+        # What the caller asked; what was decided is `quantized_base_decision`.
+        record["quantized_base_asked"] = self.quantized_base
         # The mode decision is the result's too, and is reported at the top
         # level of `TuneResult.as_dict`.
         record.pop("prompt_mode_decision")
@@ -4228,6 +4323,13 @@ class TuneResult:
     # The micro-batch the run trained with, decided with the dtype. `None`
     # before that; the request record then decides it from `device`.
     micro_batch: MicroBatchDecision | None = None
+    # Whether the base is held in 4 bits, and on what numbers (`quantized_base`).
+    # `None` where the question does not arise and the base loads as it always did: a
+    # full fine-tune, a run off CUDA, rows with pictures or audio, an adapter
+    # delivered on its own, a declared dtype other than bfloat16. Reported as
+    # `quantized_base_decision`: `quantized_base` is the record a checkpoint trained
+    # in 4 bits carries, and is absent from every other.
+    quantized_base: QuantizedBaseDecision | None = None
     # The optimiser steps the schedule plans for this split (`epoch_schedule`),
     # planned before the environment. `None` when the run stopped before that.
     steps_planned: int | None = None
@@ -4317,6 +4419,9 @@ class TuneResult:
             # choose it, the family's rules do. See the pop in
             # `TuneRequest.as_dict`.
             "lora_container": self.lora_container,
+            "quantized_base_decision": (
+                self.quantized_base.as_dict() if self.quantized_base else None
+            ),
             # Top-level for the reason the container is: the parent found
             # these, the caller did not choose them.
             "device_probe": self.device_probe.as_dict() if self.device_probe else None,
@@ -4433,7 +4538,12 @@ def _dtype_limitations(result: TuneResult, dtype: DtypeDecision) -> None:
         )
 
 
-def _cuda_oom_advice(stderr: str, request: TuneRequest, micro_batch_size: int) -> str:
+def _cuda_oom_advice(
+    stderr: str,
+    request: TuneRequest,
+    micro_batch_size: int,
+    quantized_base: QuantizedBaseDecision | None = None,
+) -> str:
     """ " (what the run used, and what lowers it)" for a CUDA out-of-memory
     ending in `stderr`, or "" for any other ending.
 
@@ -4444,11 +4554,12 @@ def _cuda_oom_advice(stderr: str, request: TuneRequest, micro_batch_size: int) -
     if not _CUDA_OOM_RE.search(stderr or ""):
         return ""
     smaller = " or a smaller --micro-batch-size" if micro_batch_size > 1 else ""
+    four_bits = out_of_memory_advice(quantized_base)
     return (
         f" (micro-batch {micro_batch_size}, max_seq_length {request.max_seq_length}: the longest "
         f"training row needs more memory than this GPU has; shorter rows{smaller} or a GPU with "
         f"more memory. Shorter rows{smaller} make a different run, which cannot continue this "
-        f"one's checkpoint: remove {request.checkpoint_dir} before training again)"
+        f"one's checkpoint: remove {request.checkpoint_dir} before training again{four_bits})"
     )
 
 
@@ -5009,6 +5120,133 @@ def run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRes
     return result
 
 
+def _provisioned(request: TuneRequest, result: TuneResult, events: EventStream) -> bool:
+    """Whether `request.env` is ready, recorded; a run it stops is finished here."""
+    with guard(ENV_CHECK) as sink:
+        if request.auto_provision:
+            request.env.provision(events=events)
+        if request.env.ready:
+            sink.append(
+                Check.passed(
+                    ENV_CHECK,
+                    f"{request.env.name} ({request.env.identity}) ready at {request.env.path}",
+                    observed={
+                        "name": request.env.name,
+                        "identity": request.env.identity,
+                        "requirements": envs.shown_requirements(request.env.requirements),
+                    },
+                )
+            )
+        else:
+            sink.append(
+                Check.unchecked(
+                    ENV_CHECK,
+                    f"environment {request.env.name!r} {request.env.unready_detail}",
+                    observed={"name": request.env.name, "identity": request.env.identity},
+                )
+            )
+    environment = result.checks.add(sink[0])
+    events.check(environment)
+    if not environment.conclusive:
+        # Nothing was attempted, so nothing failed. Recording a training failure
+        # here would be a verdict about the model drawn from a fact about this
+        # machine.
+        result.limitation(f"training was not attempted: {environment.detail}")
+        events.stage_finished(result.outcome.value, attempted=False)
+        return False
+    return True
+
+
+def _needs_cuda(device: str | None) -> Check:
+    return Check.unchecked(
+        QUANTIZED_BASE_CHECK,
+        f"training was not attempted: {QUANTIZED_BASE_FLAG} nf4 needs CUDA, and this run's device "
+        f"is {device or 'not established'}",
+        observed={"asked": NF4, "device": device},
+    )
+
+
+def _may_go_into_4_bits(request: TuneRequest, media: bool) -> bool:
+    """Whether this run is one 4 bits are chosen for: merged LoRA on text, in their dtype."""
+    return (
+        request.method == "lora"
+        and request.delivery == "merged"
+        and not media
+        and request.dtype in (None, COMPUTE_DTYPE)
+    )
+
+
+def _decide_quantized_base(
+    request: TuneRequest,
+    result: TuneResult,
+    events: EventStream,
+    device: str | None,
+    media: bool,
+) -> Check | None:
+    """Settle `result.quantized_base` before anything is downloaded, or say why the run stops.
+
+    Asked only of a LoRA run on text that will be merged, on CUDA, in the dtype the
+    4-bit path computes in: everywhere else the run is what it was before this.
+    """
+    asked = request.quantized_base
+    if asked == NF4 and device != "cuda":
+        return _needs_cuda(device)
+    if device != "cuda" or not _may_go_into_4_bits(request, media):
+        return None
+    size, unknown = (
+        (None, "") if asked == NONE else read_size(request.env, request.model, request.revision)
+    )
+    resumed = _resumed_in_4_bits(request)
+    decision = decide(asked, size, unknown, resumed)
+    result.quantized_base = decision
+    if decision.refusal is not None:
+        return Check.unchecked(
+            QUANTIZED_BASE_CHECK,
+            f"training was not attempted: {decision.refusal}",
+            observed=decision.as_dict(),
+        )
+    if not decision.quantized:
+        if asked == AUTO and size is None and resumed is None:
+            events.note(decision.reason, model=request.model)
+            result.limitation(f"whether the base fits the GPU was not checked: {decision.reason}")
+        return None
+    check = Check.passed(
+        QUANTIZED_BASE_CHECK,
+        f"the base is held in 4 bits (NF4) while the adapter trains: {decision.reason}",
+        observed=decision.as_dict(),
+    )
+    result.checks.add(check)
+    events.check(check)
+    if (warning := merge_memory_warning(size)) is not None:
+        # In the stream as well as the report: a run killed there may leave no report.
+        events.note(warning, model=request.model)
+        result.limitation(warning)
+    return None
+
+
+QUANTIZED_LIMITATION = (
+    "this LoRA trained on a 4-bit base (QLoRA) and was merged into those weights, dequantized. "
+    "Where the base also fitted in bfloat16 that scored lower: Qwen3-1.7B on banking77, five "
+    "seeds, 0.0233 below LoRA on the bfloat16 base on average. Not measured on declarations, "
+    "decisions or structured output"
+)
+
+
+def _resumed_in_4_bits(request: TuneRequest) -> bool | None:
+    """Whether the checkpoint a `--resume` run continues trained on a 4-bit base.
+
+    `None` without `--resume`, and for a checkpoint that cannot be read, which
+    `_resume_check` refuses with its own reason.
+    """
+    if not request.resume:
+        return None
+    try:
+        saved = read_checkpoint(request.checkpoint_dir)
+    except CheckpointError:
+        return None
+    return None if saved is None else bool((saved.manifest.get("spec") or {}).get("quantization"))
+
+
 def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
     """`run_tune`'s run, before what it wrote is recorded."""
     # This run's own record of which host variables it dropped, so a second
@@ -5353,38 +5591,41 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             ),
         )
 
+    # A base asked for in 4 bits trains in the environment that can load one, which
+    # also answers everything asked before the run; `auto` finds out below.
+    if request.quantized_base == NF4:
+        if clips is not None or pictures is not None:
+            return _refused(
+                result,
+                events,
+                Check.failed(
+                    QUANTIZED_BASE_CHECK,
+                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text rows only, and this split's "
+                    "rows carry pictures or audio clips; leave it out",
+                    observed={"asked": NF4},
+                ),
+            )
+        if setting == "cpu" or sys.platform == "darwin":
+            # Before the environment is built: no environment makes this device CUDA, and
+            # on macOS there is no bitsandbytes to install in one.
+            return _refused(
+                result, events, _needs_cuda("cpu" if setting == "cpu" else "mps or the CPU")
+            )
+        request = replace(request, env=request.qlora_env)
+        result.request = request
+    elif (
+        request.quantized_base == AUTO
+        and setting != "cpu"
+        and sys.platform != "darwin"
+        and _may_go_into_4_bits(request, media=clips is not None or pictures is not None)
+        and _resumed_in_4_bits(request)
+    ):
+        # The checkpoint already answers `auto`: one environment to build, not two.
+        request = replace(request, env=request.qlora_env)
+        result.request = request
+
     # -- can this run at all? ---------------------------------------------
-    with guard(ENV_CHECK) as sink:
-        if request.auto_provision:
-            request.env.provision(events=events)
-        if request.env.ready:
-            sink.append(
-                Check.passed(
-                    ENV_CHECK,
-                    f"{request.env.name} ({request.env.identity}) ready at {request.env.path}",
-                    observed={
-                        "name": request.env.name,
-                        "identity": request.env.identity,
-                        "requirements": envs.shown_requirements(request.env.requirements),
-                    },
-                )
-            )
-        else:
-            sink.append(
-                Check.unchecked(
-                    ENV_CHECK,
-                    f"environment {request.env.name!r} {request.env.unready_detail}",
-                    observed={"name": request.env.name, "identity": request.env.identity},
-                )
-            )
-    environment = result.checks.add(sink[0])
-    events.check(environment)
-    if not environment.conclusive:
-        # Nothing was attempted, so nothing failed. Recording a training failure
-        # here would be a verdict about the model drawn from a fact about this
-        # machine.
-        result.limitation(f"training was not attempted: {environment.detail}")
-        events.stage_finished(result.outcome.value, attempted=False)
+    if not _provisioned(request, result, events):
         return result
 
     # -- does this environment's transformers support this model? -----------
@@ -5490,6 +5731,28 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         result.limitation(probe.detail)
         events.note(probe.detail, device=device, source=probe.source)
     result.host = devices.host_record(probe)
+
+    # -- does the base fit this GPU? -----------------------------------------
+    refusal = _decide_quantized_base(
+        request, result, events, device, media=clips is not None or pictures is not None
+    )
+    if refusal is not None:
+        return _refused(result, events, refusal)
+    if (
+        result.quantized_base is not None
+        and result.quantized_base.quantized
+        and request.env != request.qlora_env
+    ):
+        # `auto`, decided in the environment the run would otherwise train in.
+        request = replace(request, env=request.qlora_env)
+        result.request = request
+        if not _provisioned(request, result, events):
+            if not request.auto_provision:
+                result.limitation(
+                    f"this run needs {request.env.name} because its base goes into 4 bits; run it "
+                    "once without --no-provision to build that environment"
+                )
+            return result
 
     # -- how much of this Mac may the run take? -----------------------------
     # Set here, in the parent, because the watermarks reach torch's MPS
@@ -5863,6 +6126,11 @@ def _train(
         ),
         dtype_decision=dtype,
         micro_batch_decision=micro_batch,
+        quantization=(
+            QUANTIZATION
+            if result.quantized_base is not None and result.quantized_base.quantized
+            else None
+        ),
     )
     # -- is the checkpoint this run's to continue? ----------------------------
     # Before anything is written into the output directory: a refused resume
@@ -6225,7 +6493,7 @@ def _train(
                     micro_batch=micro_batch,
                 )
         advice = _mps_advice(result.stderr, result.mps_memory) or _cuda_oom_advice(
-            result.stderr, request, micro_batch.size
+            result.stderr, request, micro_batch.size, result.quantized_base
         )
         accelerator = Check.unchecked(
             TRAINING_CHECK,
@@ -6333,6 +6601,8 @@ def _train(
             },
         )
         result.limitation(NOT_VERIFIED)
+        if result.quantized_base is not None and result.quantized_base.quantized:
+            result.limitation(QUANTIZED_LIMITATION)
     result.checks.add(training)
     events.check(training)
     if training.outcome is Outcome.PASSED:

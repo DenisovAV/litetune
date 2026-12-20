@@ -2941,6 +2941,7 @@ def cached_environments() -> list[CachedEnv]:
             TRAIN,
             TRAIN_VISION,
             TRAIN_AUDIO,
+            TRAIN_QLORA,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -3892,6 +3893,19 @@ TRAIN = StageEnv(
         'sentencepiece==0.2.0; python_version < "3.13"',
         'sentencepiece==0.2.1; python_version >= "3.13"',
     ),
+)
+
+# TRAIN, plus what loads a base in 4 bits: the environment `tune` trains a LoRA in
+# when the base does not fit the GPU in bfloat16 (`quantized_base`). Its own, for the
+# reason TRAIN_VISION is: every other text run keeps the environment its baseline was
+# trained in. transformers 5.16.1 loads bitsandbytes weights through accelerate.
+# bitsandbytes 0.47.0 is what the QLoRA runs of 2026-12-18 trained with
+# (https://pypi.org/pypi/bitsandbytes/0.47.0/json: Linux x86_64 and aarch64 from glibc
+# 2.24, and Windows; no macOS, where there is no CUDA either), and accelerate 1.15.0
+# with them: pip found no 1.16.0 for the Python 3.10 of those machines.
+TRAIN_QLORA = StageEnv(
+    name="train-qlora",
+    requirements=(*TRAIN.requirements, "bitsandbytes==0.47.0", "accelerate==1.15.0"),
 )
 
 # TRAIN, plus what Gemma 4's image processor needs: the environment `tune` trains

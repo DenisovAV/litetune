@@ -56,6 +56,10 @@ is `litert-community/gemma-4-E2B-it-litert-lm`'s `chat_template.jinja` at
 `b3ca0d2f076785a8f4b2219ddbd2bdb99954eae1` (Apache-2.0), the template every Gemma 4
 bundle but a tool-path one carries; `test_gemma4_tools.py` checks both.
 
+`gemma-4-31b-it-842da37.chat_template.jinja` is `google/gemma-4-31B-it`'s
+`chat_template.jinja` at `842da3794eaa0b77d5f08bae87a17459d91ff475` (Apache-2.0),
+byte for byte; `test_gemma4_31b.py` renders the 31B rule's packaged template against it.
+
 `nemotron-3.5-bolt-a72c56a.renderings.json` is not a template: it holds what the chat
 template of `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` at
 `a72c56a64fbff24246ca8ffb44e7e445c1d08631` renders, through Jinja2 as transformers 5 does, for

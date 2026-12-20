@@ -177,8 +177,8 @@ measured through the runtime's tool path has to be served the way it was measure
 
 A model trained with tools the runtime renders
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime))
-— FunctionGemma, Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B, six LFM2 and
-LFM2.5 checkpoints, Qwen3 0.6B and 1.7B, Qwen2.5 0.5B and 1.5B Instruct, and
+— FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, six LFM2 and
+LFM2.5 checkpoints, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B and 1.5B Instruct, and
 Qwen3.5-0.8B and -2B — needs four things of the app, whatever the API:
 
 - **The declarations are the bundle's `declarations.json`, in its order.** It is the

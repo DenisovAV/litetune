@@ -25,8 +25,8 @@ class Tasks extends StatelessComponent {
   static const tasks =
       'any prompt → completion; JSON a schema describes, such as fields '
       'extracted from text; tool calling through the runtime, on '
-      'FunctionGemma, Gemma 4 E2B and E4B, Nemotron Bolt, and the LFM and '
-      'Qwen checkpoints the docs list; decisions, '
+      'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron Bolt, and the LFM '
+      'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
       'included) or on EmbeddingGemma 2; robot actions from camera images, '
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
