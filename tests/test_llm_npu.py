@@ -939,6 +939,18 @@ def test_the_cache_length_reaches_the_script_and_an_unmeasured_one_is_a_limitati
     assert any("cache_length 512 has not been measured" in t for t in result.limitations)
 
 
+def test_a_clock_that_has_not_ticked_gives_the_first_half_the_limit_and_no_more(
+    monkeypatch, tmp_path, ready_env
+):
+    import litetune.llm_npu as llm_npu
+
+    # A start at which the deadline minus the start is a hair above 77 in floating point.
+    monkeypatch.setattr(llm_npu.time, "monotonic", lambda: 262111.34789938826)
+    fake = FakeRun()
+    _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch, timeout_s=77)
+    assert fake.timeouts[0] == 77
+
+
 def test_a_prerendered_checkpoint_hands_its_mode_to_the_script(monkeypatch, tmp_path, ready_env):
     fake = FakeRun()
     model = _checkpoint(tmp_path)
