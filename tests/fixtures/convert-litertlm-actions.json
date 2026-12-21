@@ -256,7 +256,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, and a directory carries no identity — so without this the per-family export flags have nothing to key on and are silently not applied, which is how a FunctionGemma bundle ends up typed gemma3 with no tool-call channel. Pass `--base-model` instead if you did not train here"
+  "help": "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, and a directory carries no identity \u2014 so without this the per-family export flags have nothing to key on and are silently not applied, which is how a FunctionGemma bundle ends up typed gemma3 with no tool-call channel. Pass `--base-model` instead if you did not train here"
  },
  {
   "option_strings": [
