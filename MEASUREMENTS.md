@@ -5904,12 +5904,82 @@ The policy was trained by LeRobot on all of `lerobot/libero`, held-out episodes 
 measures conversion, not a fine-tune litetune ran. Conversion in the `vla-litert-export`
 environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edge-litert 2.3.0;
 verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0. The files' `model.tflite`
-sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the current int4
-recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
-the Mac below. int4 by GPTQ ran against the same
-reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference). The current int4 keeps some
-layers at int8, or is tuned on a GPU: [int4 with int8 layers](#int4-with-int8-layers),
-[int4 tuned on a GPU](#int4-tuned-on-a-gpu).
+sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (rounded to nearest,
+with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
+the Mac below.
+
+`convert`'s int4 of this policy costs no task success that resolves, in LiteRT and in ONNX: with
+every layer tuned on a machine with a GPU, and with some layers at int8 on one without. Those two
+come first, against a later float run on newer versions of the simulator; the rounded int4 a policy
+without a split gets, and the int4 by GPTQ alone `convert` wrote before them, are with fp32, fp16
+and int8 in [Task success in LIBERO](#task-success-in-libero) and the sections after it.
+
+### int4 tuned on a GPU
+
+`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
+(in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
+([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
+versions and float reference of [int4 with int8 layers](#int4-with-int8-layers), 400 episodes a side:
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
+| int4, LiteRT | 283 MB | 0.8425 ±0.0357 | −0.0075 ±0.0357 *(unresolved)* |
+| int4, ONNX | 349 MB | 0.8400 ±0.0359 | −0.0050 ±0.0353 *(unresolved)* |
+
+- **It costs nothing this protocol resolves, in either format**, in a file 72 MB
+  (LiteRT) and 75 MB (ONNX) smaller than with int8 layers.
+- **By suite**, the ONNX file against the reference, successes out of 100: `libero_spatial` 86 / 85,
+  `libero_object` 89 / 92, `libero_goal` 87 / 85, `libero_10` 74 / 72.
+- **By task:** the ONNX file completed no task 3 or more times of 10 fewer than the reference; the
+  LiteRT file one, `libero_goal` 9, 5 against 8.
+- **Which files.** The development scripts the recipe comes from made both: the ONNX one with the
+  400 steps `convert` takes, the LiteRT one with 120 steps at 2e-4.
+- **`convert`'s own files against those**, made on an Apple M5 Pro's GPU in 55 (ONNX) and 59 (LiteRT)
+  minutes, 349 and 283 MB: mean distance to the float policy's actions over the first 10 steps of a
+  chunk, on 127 frames of 84 held-out episodes no file was fitted on, 39 tasks, 50 of the frames
+  from two of them ("pick up the black bowl on the stove…" and "turn on the stove"):
+
+  | format | `convert`'s file | the file LIBERO ran | difference, 95% over episodes |
+  |---|---|---|---|
+  | ONNX | 0.0319 | 0.0314 | +0.0006 ±0.0023 *(unresolved)* |
+  | LiteRT | 0.0462 | 0.0519 | −0.0057 ±0.0035 |
+
+- **On the Mac's GPU** `convert`'s LiteRT file runs fully accelerated, with constant tensor sharing:
+  offline `verify`, 2 held-out episodes and 10 chunks, mean / max |Δ| 0.045 / 0.55 there and
+  0.046 / 0.39 on the CPU, normalised units.
+
+### int4 with int8 layers
+
+`convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX: the vision
+encoder, the first eight
+text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
+linear layers), the rest int4 by GPTQ. `lerobot/smolvla_libero`, the LIBERO protocol of
+[Task success in LIBERO](#task-success-in-libero), 400 episodes a side, on the CPU of a 128-vCPU x86-64 host, 2026-12-20 and 2026-12-21, with lerobot
+0.7.1, hf-libero 0.1.6, mujoco 3.3.7, ai-edge-litert 2.4.1 and ONNX Runtime 1.32.0, converted by the
+development build this recipe comes from. The float reference was run anew there, once, and reused:
+it is not the 0.8200 of [Task success in LIBERO](#task-success-in-libero), which ran on earlier
+versions of the simulator.
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
+| int4, LiteRT (`9bea76df`) | 355 MB | 0.8450 ±0.0355 | −0.0100 ±0.0346 *(unresolved, 50)* |
+| int4, ONNX | 424 MB | 0.8400 ±0.0359 | −0.0050 ±0.0318 *(unresolved, 42)* |
+
+Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85 / 89 / 86,
+`libero_object` 92 / 89 / 92, `libero_goal` 85 / 84 / 87, `libero_10` 72 / 76 / 71.
+
+- **int4 costs nothing this protocol resolves, in either format.** The recipe was chosen on two of
+  the 40 tasks, `libero_spatial` 7 and `libero_goal` 7; on the other 38 the costs are −0.0079
+  ±0.0361 and −0.0053 ±0.0326.
+- **By task:** the LiteRT file completed no task 3 or more times of 10 fewer than the reference; the
+  ONNX file one, `libero_10` 4, 2 against 6.
+- **How the weights were made.** GPTQ on 256 frames of 80 of the split's training episodes, drawn
+  evenly over its 40 tasks, layer after layer, each reading the output of the layers already
+  quantized. It needs no GPU: the ONNX convert took 5253 s on an Apple Silicon Mac mini's CPU, 4798 s
+  of it GPTQ. In the ONNX file GPTQ computed 166 of the 297 weights and the other 131 are 8-bit; the
+  Hessian-weighted error of the rounded weights fell from 1685 to 262.
 
 ### Task success in LIBERO
 
@@ -5945,10 +6015,11 @@ candidate completed:
 | `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) | 48 (30 / 7) |
 
 - **fp32, fp16 and int8: no conversion cost this protocol resolves.**
-- **int4 rounded to nearest breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
+- **int4 rounded to nearest breaks the policy.** It is what `convert` writes for a policy
+  with no split to calibrate on, and says so. It lost in every suite, and 55.5 % of its episodes ran to the
   step limit, against 18.0 % of the reference's (fp32 18.25 %, fp16 16.25 %, int8 19.75 %).
   With GPTQ's integers it costs far less ([below](#int4-by-gptq-against-the-same-reference)), and
-  with some layers at int8 nothing that resolves ([below](#int4-with-int8-layers)).
+  with some layers at int8 nothing that resolves ([above](#int4-with-int8-layers)).
 - **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
   not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
   prints under the status.
@@ -5986,7 +6057,9 @@ beside it:
 Per suite, successes out of 100 (reference / rounded / GPTQ): `libero_spatial` 79 / 44 / 69,
 `libero_object` 92 / 52 / 90, `libero_goal` 86 / 35 / 74, `libero_10` 71 / 48 / 67.
 
-- **GPTQ cuts int4's cost from +0.3725 to +0.0700, and that is still resolved.**
+- **GPTQ cuts int4's cost from +0.3725 to +0.0700, and that is still resolved.** `convert` no
+  longer writes this file: its int4 is [int4 with int8 layers](#int4-with-int8-layers) or
+  [int4 tuned on a GPU](#int4-tuned-on-a-gpu).
 - **How GPTQ's weights were made.** 256 frames from 32 of the split's training episodes,
   through the policy's own preprocessor and `predict_action_chunk`; GPTQ on the 234 linear
   layers the int4 rules write in blocks of 32, which lowered the Hessian-weighted error of the
@@ -6023,79 +6096,14 @@ Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spa
 47 / 65, `libero_object` 92 / 90 / 67 / 90, `libero_goal` 86 / 88 / 45 / 81, `libero_10`
 71 / 72 / 46 / 73.
 
-- **int4 by GPTQ costs +0.0475, still resolved; rounded, +0.3075.** All 297 weights the graph's
+- **int4 by GPTQ costs +0.0475, still resolved; rounded, +0.3075.** `convert` no longer writes
+  the GPTQ file: its int4 is one of the two at the top of this section. All 297 weights the graph's
   1270 MatMul and Gemm nodes read are GPTQ's, each in 4-bit `MatMulNBits`; the Hessian-weighted
   error of the rounded weights fell from 5595 to 1507. The GPTQ step took 1216 s and the whole
   convert of fp16 and int4 1890 s.
 - **fp16 costs nothing that resolves.**
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
   0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
-
-### int4 with int8 layers
-
-`convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX: the vision
-encoder, the first eight
-text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
-linear layers), the rest int4 by GPTQ. `lerobot/smolvla_libero`, the same LIBERO protocol, 400
-episodes a side, on the CPU of a 128-vCPU x86-64 host, 2026-12-20 and 2026-12-21, with lerobot
-0.7.1, hf-libero 0.1.6, mujoco 3.3.7, ai-edge-litert 2.4.1 and ONNX Runtime 1.32.0, converted by the
-development build this recipe comes from. The float reference was run anew there, once, and reused:
-it is not the 0.8200 of the tables above, which ran on earlier versions of the simulator.
-
-| candidate | file | task success | cost against the reference |
-|---|---|---|---|
-| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
-| int4, LiteRT (`9bea76df`) | 355 MB | 0.8450 ±0.0355 | −0.0100 ±0.0346 *(unresolved, 50)* |
-| int4, ONNX | 424 MB | 0.8400 ±0.0359 | −0.0050 ±0.0318 *(unresolved, 42)* |
-
-Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85 / 89 / 86,
-`libero_object` 92 / 89 / 92, `libero_goal` 85 / 84 / 87, `libero_10` 72 / 76 / 71.
-
-- **int4 costs nothing this protocol resolves, in either format.** The recipe was chosen on two of
-  the 40 tasks, `libero_spatial` 7 and `libero_goal` 7; on the other 38 the costs are −0.0079
-  ±0.0361 and −0.0053 ±0.0326.
-- **By task:** the LiteRT file completed no task 3 or more times of 10 fewer than the reference; the
-  ONNX file one, `libero_10` 4, 2 against 6.
-- **How the weights were made.** GPTQ on 256 frames of 80 of the split's training episodes, drawn
-  evenly over its 40 tasks, layer after layer, each reading the output of the layers already
-  quantized. It needs no GPU: the ONNX convert took 5253 s on an Apple Silicon Mac mini's CPU, 4798 s
-  of it GPTQ. In the ONNX file GPTQ computed 166 of the 297 weights and the other 131 are 8-bit; the
-  Hessian-weighted error of the rounded weights fell from 1685 to 262.
-
-### int4 tuned on a GPU
-
-`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
-(in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
-([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
-versions and float reference of [int4 with int8 layers](#int4-with-int8-layers), 400 episodes a side:
-
-| candidate | file | task success | cost against the reference |
-|---|---|---|---|
-| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
-| int4, LiteRT | 283 MB | 0.8425 ±0.0357 | −0.0075 ±0.0357 *(unresolved)* |
-| int4, ONNX | 349 MB | 0.8400 ±0.0359 | −0.0050 ±0.0353 *(unresolved)* |
-
-- **It costs nothing this protocol resolves, in either format**, in a file 72 MB
-  (LiteRT) and 75 MB (ONNX) smaller than with int8 layers.
-- **By suite**, the ONNX file against the reference, successes out of 100: `libero_spatial` 86 / 85,
-  `libero_object` 89 / 92, `libero_goal` 87 / 85, `libero_10` 74 / 72.
-- **By task:** the ONNX file completed no task 3 or more times of 10 fewer than the reference; the
-  LiteRT file one, `libero_goal` 9, 5 against 8.
-- **Which files.** The development scripts the recipe comes from made both: the ONNX one with the
-  400 steps `convert` takes, the LiteRT one with 120 steps at 2e-4.
-- **`convert`'s own files against those**, made on an Apple M5 Pro's GPU in 55 (ONNX) and 59 (LiteRT)
-  minutes, 349 and 283 MB: mean distance to the float policy's actions over the first 10 steps of a
-  chunk, on 127 frames of 84 held-out episodes no file was fitted on, 39 tasks, 50 of the frames
-  from two of them ("pick up the black bowl on the stove…" and "turn on the stove"):
-
-  | format | `convert`'s file | the file LIBERO ran | difference, 95% over episodes |
-  |---|---|---|---|
-  | ONNX | 0.0319 | 0.0314 | +0.0006 ±0.0023 *(unresolved)* |
-  | LiteRT | 0.0462 | 0.0519 | −0.0057 ±0.0035 |
-
-- **On the Mac's GPU** `convert`'s LiteRT file runs fully accelerated, with constant tensor sharing:
-  offline `verify`, 2 held-out episodes and 10 chunks, mean / max |Δ| 0.045 / 0.55 there and
-  0.046 / 0.39 on the CPU, normalised units.
 
 ### ONNX int8 at `accuracy_level` 4
 
