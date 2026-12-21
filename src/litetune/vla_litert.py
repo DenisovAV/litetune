@@ -51,18 +51,20 @@ delegate cannot build such an op as dynamic int8 ("Unable to parse bc coord for 
 one-op model reproduces it, and quantizing every other fully connected op does not); with those
 weights in float16 the file ran on the GPU fully accelerated.
 
-`int4` differs, and only by being made total. litetune's dynamic_wi4b32_emb8_afp32, the LLM's
-int4 up to 0.11.2 (fully connected weights int4 in blocks of 32, embeddings int8), stops on
-SmolVLA: "Quantized dimension
+`int4` differs: it is made total, and it keeps some layers at int8. litetune's
+dynamic_wi4b32_emb8_afp32, the LLM's int4 up to 0.11.2 (fully connected weights int4 in blocks of
+32, embeddings int8), stops on SmolVLA: "Quantized dimension
 720 in tensor shape (720, 720) is not divisible by block size 32" (lerobot/smolvla_base,
-2026-12-10). ai-edge-quantizer 0.10.1 offers no block below 32, nor does litert-quantizer 0.12.0
-(`qtyping.QuantGranularity`: 32, 64, 128, 256), XNNPACK takes blocks that are
+2026-12-10). litert-quantizer 0.12.0 offers no block below 32, XNNPACK takes blocks that are
 multiples of 32, and 720 is a multiple of none of 32, 64, 128 or 256. So on the VLA path `int4` is
 `VLA_INT4`, dynamic_wi4b32_fb8_emb8_afp32: the LLM rules, then int8 channelwise for every fully
 connected op whose weight's input dimension is not a multiple of 32 -- a list the script reads
 off the float graph's shapes, not off names, and records. On lerobot/smolvla_base that is 66
 weights, all 720 wide on the input side (the action expert's projections and MLP, and
-action_out_proj and action_time_mlp_out), each used by the ten Euler steps: 660 ops.
+action_out_proj and action_time_mlp_out), each used by the ten Euler steps: 660 ops. Then int8
+channelwise for the layers `PROTECTED_INT8` names, 131 weights on lerobot/smolvla_libero, found in
+the float graph by value (`protected_fully_connected`): LiteRT op scopes do not carry every
+layer's module path.
 
 Each recipe's file is run in CompiledModel on the CPU against the patched torch model on
 `PARITY_INPUTS` seeded random inputs with the same noise, over the action columns, and recorded
@@ -236,6 +238,24 @@ FLATTENING_FP16_RULE: Final[Mapping[str, Any]] = {
         "min_weight_elements": 0,
     },
 }
+# SmolVLA's linear layers int4 keeps at int8, in LiteRT (`PROTECTED_INT8_RULE`, channelwise) and in
+# ONNX (8-bit MatMulNBits), as regular expressions over the policy's module names: the vision
+# encoder, the first eight text layers and three projections of the action path. With every other
+# layer at int4 by GPTQ, lerobot/smolvla_libero completed 0.8450 (LiteRT) and 0.8400 (ONNX) of 400
+# LIBERO episodes against 0.8350 for float32 (MEASUREMENTS.md, "int4 with int8 layers").
+PROTECTED_INT8: Final[tuple[str, ...]] = (
+    r"\.vision_model\.",
+    r"\.text_model\.layers\.[0-7]\.",
+    r"^state_proj$",
+    r"^action_in_proj$",
+    r"^action_time_mlp_in$",
+)
+PROTECTED_INT8_RULE: Final[Mapping[str, Any]] = {
+    "regex": "<generated: the FULLY_CONNECTED ops of the layers PROTECTED_INT8 names>",
+    "operation": "FULLY_CONNECTED",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": dict(_INT8_CHANNELWISE),
+}
 # A recipe whose last rules the script generates, in order: which weights each selects, and the
 # rule. The selections of one recipe are disjoint (an unaligned weight is never one block).
 GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
@@ -245,11 +265,15 @@ GENERATED: Final[Mapping[str, tuple[tuple[str, Mapping[str, Any]], ...]]] = {
 
 
 # int4 by GPTQ (module docstring): GPTQ calibrates on CALIBRATION_FRAMES frames of the split's
-# training episodes, drawn with CALIBRATION_SEED from at most CALIBRATION_EPISODES of them, each
-# through the policy's own preprocessor and `predict_action_chunk`, the path the graph is.
+# training episodes, drawn with CALIBRATION_SEED evenly over the tasks, from two episodes of each
+# task and no fewer than CALIBRATION_EPISODES in all (`calibration_batches`), each through the
+# policy's own preprocessor and `predict_action_chunk`, the path the graph is.
 CALIBRATION_FRAMES: Final = 256
 CALIBRATION_EPISODES: Final = 32
 MIN_CALIBRATION_FRAMES: Final = 16
+# Frames run through the policy together; a Hessian is a sum over input rows, so it does not
+# change with them (`joined_batches` checks the policy's own output does not either).
+CALIBRATION_BATCH: Final = 16
 CALIBRATION_SEED: Final = 0
 # The int4 rule for the weights of the GPTQ float file that are not on the grid (the
 # converter built them from a layer's weight): the LLM int4's own fully connected rule, appended
@@ -307,30 +331,36 @@ def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] |
 
 
 def recipe_rules(
-    recipe: str, generated: Any, readback: bool = False, off_grid: Any = None
+    recipe: str,
+    generated: Any,
+    readback: bool = False,
+    off_grid: Any = None,
+    protected: Any = None,
 ) -> list[dict[str, Any]] | None:
     """The rules a recipe was quantized with: `definition_of`, with each generated regex the
     script reported in place of its placeholder, a generated rule no weight needed left out (the
-    script did not append it), and the placeholder kept where the script reported nothing."""
+    script did not append it), the placeholder kept where the script reported nothing, and any
+    protected-int8 and off-grid rules appended in the order the script applied them."""
     rules = definition_of(recipe, readback)
     if rules is None or resolve(recipe) not in GENERATED:
         return rules
-    regex = off_grid.get("regex") if isinstance(off_grid, dict) else None
-    if readback and regex:
-        return [
-            *(recipe_rules(recipe, generated, readback) or []),
-            {**off_grid_rule(), "regex": regex},
-        ]
     n = len(GENERATED[resolve(recipe)])
-    if not (isinstance(generated, list) and len(generated) == n):
-        return rules
-    out = rules[:-n]
-    for got, rule in zip(generated, rules[-n:], strict=True):
-        regex = got.get("regex") if isinstance(got, dict) else None
-        if regex:
-            out.append({**rule, "regex": regex})
-        elif not (isinstance(got, dict) and got.get("ops") == []):
-            out.append(rule)
+    if isinstance(generated, list) and len(generated) == n:
+        out = list(rules[:-n])
+        for got, rule in zip(generated, rules[-n:], strict=True):
+            regex = got.get("regex") if isinstance(got, dict) else None
+            if regex:
+                out.append({**rule, "regex": regex})
+            elif not (isinstance(got, dict) and got.get("ops") == []):
+                out.append(rule)
+    else:
+        out = list(rules)
+    prot_regex = protected.get("regex") if isinstance(protected, dict) else None
+    if prot_regex:
+        out.append({**PROTECTED_INT8_RULE, "regex": prot_regex})
+    off_regex = off_grid.get("regex") if isinstance(off_grid, dict) else None
+    if readback and off_regex:
+        out.append({**off_grid_rule(), "regex": off_regex})
     return out
 
 
@@ -704,8 +734,9 @@ def calibration_spec(calibration: Calibration, policy_dir: Path) -> dict[str, An
         "dataset": split_dataset_spec(split),
         "episodes": list(split.train_episodes),
         "frames": CALIBRATION_FRAMES,
-        "max_episodes": CALIBRATION_EPISODES,
+        "min_episodes": CALIBRATION_EPISODES,
         "min_frames": MIN_CALIBRATION_FRAMES,
+        "batch": CALIBRATION_BATCH,
         "seed": CALIBRATION_SEED,
         "block": INT4_BLOCK,
     }
@@ -733,6 +764,15 @@ def int4_record(got: Mapping[str, Any], calibration: Calibration | None) -> dict
     return record
 
 
+def protected_missing(layers: Sequence[Any]) -> str:
+    """What a report says of the layers int4 keeps at int8 that were not found in the graph."""
+    shown = ", ".join(map(str, layers[:3])) + (", ..." if len(layers) > 3 else "")
+    return (
+        f"{len(layers)} layer(s) int4 keeps at int8 were not found in the exported graph and may "
+        f"be int4 in this file: {shown}"
+    )
+
+
 def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
     """GPTQ's weights must be the file's, one to one (`int4_gptq.judge` on the script's
     comparison); a file that does not hold them fails. Rounded to nearest passes, saying why."""
@@ -755,7 +795,8 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
     return Check.passed(
         name,
         f"int4 weights by GPTQ on {record.get('frames')} frames of "
-        f"{record.get('episodes')} training episodes; {verdict.detail}"
+        f"{record.get('episodes')} training episodes of {record.get('tasks')} task(s); "
+        f"{verdict.detail}"
         + (f"; {len(rounded)} rounded to nearest, never reached" if rounded else "")
         + (
             f"; {len(held['absent_scaled'])} a constant multiple of in the graph, rounded by the "
@@ -1019,7 +1060,12 @@ def _counts(value: Any) -> dict[str, int] | None:
 # against the files lerobot/smolvla_libero converted to on 2026-12-10 and 2026-12-12 (298
 # weights each).
 def expected_weight(
-    resolved: str, op: str, unaligned: bool, single_block: bool, flattening: bool
+    resolved: str,
+    op: str,
+    unaligned: bool,
+    single_block: bool,
+    flattening: bool,
+    protected: bool = False,
 ) -> tuple[str, bool, bool] | None:
     """The weight a VLA recipe must have written, or None for a recipe this table does not hold."""
     if resolved == recipes.NO_QUANTIZATION:
@@ -1031,7 +1077,7 @@ def expected_weight(
             return ("FLOAT16", False, False)
         return ("INT8", True, False)
     if resolved == VLA_INT4:
-        if op != "FULLY_CONNECTED" or unaligned:
+        if op != "FULLY_CONNECTED" or unaligned or protected:
             return ("INT8", True, False)
         if single_block:
             return ("INT4", True, False)
@@ -1039,18 +1085,39 @@ def expected_weight(
     return None
 
 
-def weight_problems(resolved: str, weights: Any) -> list[str] | None:
+def weight_problems(resolved: str, weights: Any, require_marked: bool = False) -> list[str] | None:
     """Each kind of weight whose dtype is not what the recipe selects, with its count; [] when
-    every weight is; None when the audit has no weights a VLA recipe can be checked against."""
+    every weight is; None when the audit has no weights a VLA recipe can be checked against.
+    Rows have 8 fields (shape-selected only) or 9 fields (with a boolean `protected` mark before
+    the count); `require_marked` insists on 9-field rows."""
     if not isinstance(weights, list) or not weights:
         return None
     problems = []
     for row in weights:
-        if not (isinstance(row, list) and len(row) == 8):
+        if isinstance(row, list) and len(row) == 8 and not require_marked:
+            op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
+            protected = False
+        elif isinstance(row, list) and len(row) == 9:
+            (
+                op,
+                dtype,
+                quantized,
+                blockwise,
+                unaligned,
+                single_block,
+                flattening,
+                protected,
+                count,
+            ) = row
+        else:
             return None
-        op, dtype, quantized, blockwise, unaligned, single_block, flattening, count = row
         wanted = expected_weight(
-            resolved, op, bool(unaligned), bool(single_block), bool(flattening)
+            resolved,
+            op,
+            bool(unaligned),
+            bool(single_block),
+            bool(flattening),
+            bool(protected),
         )
         if wanted is None:
             return None
@@ -1059,6 +1126,7 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
                 ("unaligned", unaligned),
                 ("single block", single_block),
                 ("flattening", flattening),
+                ("protected", protected),
             )
             what = ", ".join([w for w, on in flags if on])
             problems.append(
@@ -1070,12 +1138,13 @@ def weight_problems(resolved: str, weights: Any) -> list[str] | None:
     return problems
 
 
-def audit_verdict(recipe: str, audit: Any) -> Check:
+def audit_verdict(recipe: str, audit: Any, protected: bool = False) -> Check:
     """The written file's constant tensors against the recipe it resolves to (`EXPECTED_WEIGHTS`).
 
     A quantizing recipe must have written constants of its type (quantized, for an integer type);
     no quantization must have written no quantized and no 16-bit float constant; a recipe not
-    in the table must have written at least one narrow (`NARROW_DTYPES`) or quantized constant."""
+    in the table must have written at least one narrow (`NARROW_DTYPES`) or quantized constant.
+    `protected`: require the 9-field `weight_audit` rows that mark protected int8 weights."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -1088,7 +1157,7 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
     shown = ", ".join(f"{k} {v}" for k, v in sorted(constants.items())) or "none"
     if expected_weight(resolved, "FULLY_CONNECTED", False, False, False) is not None:
         # A VLA recipe: every weight its rules select, not only one of each type.
-        problems = weight_problems(resolved, audit.get("weights"))
+        problems = weight_problems(resolved, audit.get("weights"), require_marked=protected)
         if problems is None:
             return Check.unchecked(
                 name, "the dtype audit does not list the weights the recipe's rules select"
@@ -1214,6 +1283,7 @@ def script_spec(
         "float": str(staging.float_file),
         "gptq_float": str(staging.gptq_float_file),
         "calibration": cal,
+        "protected_layers": list(PROTECTED_INT8),
         "recipes": [
             {
                 "name": recipe,
@@ -1227,6 +1297,15 @@ def script_spec(
                         for select, rule in GENERATED[resolve(recipe)]
                     ]
                     if resolve(recipe) in GENERATED
+                    else None
+                ),
+                # The layers PROTECTED_INT8 names, kept at int8 channelwise under VLA_INT4.
+                "protected": (
+                    {
+                        "layers": list(PROTECTED_INT8),
+                        "rule": dict(PROTECTED_INT8_RULE),
+                    }
+                    if resolve(recipe) == VLA_INT4
                     else None
                 ),
                 "out": str(staging.out(recipe) / MODEL_FILE),
@@ -1536,9 +1615,11 @@ def _finish_one(
                     f"{export.int4.get('reason')}"
                 )
         assert result.interface is not None
+        prot = got.get("protected")
+        has_protected = isinstance(prot, dict) and bool(prot.get("ops"))
         for check in (
             parity_verdict(recipe, export.parity, result.interface),
-            audit_verdict(recipe, export.dtype_audit),
+            audit_verdict(recipe, export.dtype_audit, protected=has_protected),
         ):
             if check.outcome is not Outcome.PASSED:
                 _stop(export.checks, events, check)
@@ -1614,7 +1695,19 @@ def _built(
             f", with {one['weights']} fully connected weight(s) {chosen} "
             f"({len(one.get('ops') or [])} ops) as {written}"
         )
-    _add(export.checks, events, Check.passed(name, how))
+    protected = got.get("protected")
+    if isinstance(protected, dict) and _count(protected.get("weights")) and protected["weights"]:
+        how += (
+            f", with {protected['weights']} protected fully connected weight(s) "
+            f"({len(protected.get('ops') or [])} ops) as int8 channelwise"
+        )
+    built = Check.passed(name, how)
+    missing = protected.get("missing_layers") if isinstance(protected, dict) else None
+    if missing:
+        caveat = protected_missing(missing)
+        built = replace(built, caveat=caveat)
+        export.limitations.append(caveat)
+    _add(export.checks, events, built)
     return out, got
 
 
@@ -1684,8 +1777,10 @@ def folder_report(
             got.get("generated"),
             readback=by_gptq,
             off_grid=(export.int4 or {}).get("off_grid"),
+            protected=got.get("protected"),
         ),
         "generated_rule": got.get("generated"),
+        "protected_int8": got.get("protected"),
         "verified": False,
         "outcome": so_far.outcome.value,
         "checks": [
@@ -2516,10 +2611,68 @@ def apply_patches(model):
 # input Hessians of the layers GPTQ is for, and gptq_core.py, copied beside the script. Uses
 # `check_metadata` (vla_dataset.DATASET_CHECK_SOURCE), which each script puts ahead of it.
 GPTQ_CALIBRATION_SOURCE: Final = r'''
+def episode_tasks(meta, task_source):
+    """Each episode's task or tasks, as a key to group it by, read where prepare read them:
+    the episode table's `tasks`, or, for a dataset whose table has none (lerobot/libero), the
+    `task_index` of the episode's frames in data/, which `check_metadata` has fetched."""
+    if task_source == "meta/episodes":
+        pairs = zip(meta.episodes["episode_index"], meta.episodes["tasks"])
+        return {int(e): tuple(sorted(tasks)) for e, tasks in pairs}
+    from pathlib import Path
+    import pyarrow.parquet as pq
+
+    found = {}
+    for path in sorted((Path(meta.root) / "data").glob("**/*.parquet")):
+        table = pq.read_table(path, columns=["episode_index", "task_index"])
+        for row in table.group_by(["episode_index", "task_index"]).aggregate([]).to_pylist():
+            found.setdefault(row["episode_index"], set()).add(row["task_index"])
+    return {e: tuple(sorted(tasks)) for e, tasks in found.items()}
+
+
+def shares(rng, sizes, total):
+    """How many of `total` each group gives, {group: count}: one each in turn, in an order drawn
+    with the seed, until the total is reached or every group has given all it has."""
+    order = sorted(sizes)
+    rng.shuffle(order)
+    out = dict.fromkeys(order, 0)
+    total = min(total, sum(sizes.values()))
+    while total:
+        for group in order:
+            if total and out[group] < sizes[group]:
+                out[group] += 1
+                total -= 1
+    return out
+
+
+def episodes_by_task(rng, pool, task_of, at_least, frames):
+    """The calibration episodes: EPISODES_PER_TASK of every task, and no fewer than `at_least`,
+    but never more than there are frames to draw."""
+    groups = {}
+    for e in pool:
+        groups.setdefault(task_of[e], []).append(e)
+    total = min(max(at_least, EPISODES_PER_TASK * len(groups)), frames)
+    count = shares(rng, {t: len(g) for t, g in groups.items()}, total)
+    return sorted(e for t in sorted(groups) for e in rng.sample(groups[t], count[t]))
+
+
+def frames_by_task(rng, row_tasks, frames):
+    """The calibration rows: the same number from every task's episodes, as far as they go."""
+    groups = {}
+    for row, task in enumerate(row_tasks):
+        groups.setdefault(task, []).append(row)
+    count = shares(rng, {t: len(g) for t, g in groups.items()}, frames)
+    return sorted(r for t in sorted(groups) for r in rng.sample(groups[t], count[t]))
+
+
+# With 32 episodes drawn from all of lerobot/libero, 21 of its 40 tasks were calibrated on.
+EPISODES_PER_TASK = 2
+
+
 def calibration_batches(torch, policy, cal):
     """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
-    at most `max_episodes` of them drawn with the seed, then the frames drawn from their rows.
-    The dataset is held to the split's digests first (`check_metadata`, as tune and verify)."""
+    drawn with the seed, evenly over the tasks those episodes perform (`episodes_by_task`,
+    `frames_by_task`). Returns (episodes, tasks covered, rows, the batches). The dataset is held
+    to the split's digests first (`check_metadata`, as tune and verify)."""
     import random
     from torch.utils.data import default_collate
     from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
@@ -2532,7 +2685,8 @@ def calibration_batches(torch, policy, cal):
         raise ValueError(problem)
     rng = random.Random(cal["seed"])
     pool = sorted(int(e) for e in cal["episodes"])
-    episodes = sorted(rng.sample(pool, min(cal["max_episodes"], len(pool))))
+    task_of = episode_tasks(meta, ds["task_source"])
+    episodes = episodes_by_task(rng, pool, task_of, cal["min_episodes"], cal["frames"])
     pre, _ = make_pre_post_processors(
         policy_cfg=policy.config, pretrained_path=cal["policy"],
         preprocessor_overrides={"device_processor": {"device": "cpu"}})
@@ -2541,8 +2695,23 @@ def calibration_batches(torch, policy, cal):
     dataset = LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
                              delta_timestamps=resolve_delta_timestamps(policy.config, meta),
                              revision=ds["revision"], video_backend="pyav")
-    rows = sorted(rng.sample(range(len(dataset)), min(cal["frames"], len(dataset))))
-    return episodes, rows, (pre(default_collate([dataset[r]])) for r in rows)
+    row_tasks = [task_of[int(e)] for e in dataset.hf_dataset["episode_index"]]
+    rows = frames_by_task(rng, row_tasks, cal["frames"])
+    return (episodes, len({task_of[e] for e in episodes}), rows,
+            (pre(default_collate([dataset[r]])) for r in rows))
+
+
+def protected_layers(torch, model, patterns):
+    """The linear layers of `model` whose names `patterns` (`PROTECTED_INT8`) match, each pattern
+    at least one."""
+    import re
+
+    linear = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
+    found = {p: [n for n in linear if re.search(p, n)] for p in patterns}
+    empty = [p for p, names in found.items() if not names]
+    if empty:
+        raise ValueError(f"int4 keeps {empty} at int8, and they name no linear layer of the policy")
+    return sorted({n for names in found.values() for n in names})
 
 
 def input_hessians(torch, np, policy, targets, batches, seed):
@@ -2577,6 +2746,620 @@ def input_hessians(torch, np, policy, targets, batches, seed):
     hessians = {n: (None if not counts[n] else (2.0 / counts[n]) * sums[n].numpy())
                 for n in targets}
     return hessians, frames, counts
+
+
+def joined_batches(torch, policy, items, size):
+    """`items`, (batch, noise) of one frame each, joined along the batch axis up to `size` frames
+    where their inputs have the same shapes, each frame keeping its own noise. The largest joined
+    batch is held to its frames run one by one. Returns (batches, how), and `items` as they are
+    where joining changes the actions or a frame has no batch axis of 1."""
+    groups = {}
+    for batch, noise in items:
+        key = tuple((k, tuple(v.shape), str(v.dtype)) for k, v in sorted(batch.items())
+                    if isinstance(v, torch.Tensor))
+        if any(not shape or shape[0] != 1 for _, shape, _ in key):
+            return items, "frames run one by one: an input has no batch axis of 1"
+        groups.setdefault(key, []).append((batch, noise))
+    out = []
+    for found in groups.values():
+        for i in range(0, len(found), size):
+            part = found[i:i + size]
+            joined = {}
+            for k, v in part[0][0].items():
+                vs = [b[k] for b, _ in part]
+                joined[k] = (torch.cat(vs) if isinstance(v, torch.Tensor)
+                             else [x for y in vs for x in y] if isinstance(v, list) else v)
+            out.append((joined, torch.cat([n for _, n in part]), part))
+    out.sort(key=lambda o: -len(o[2]))
+    joined, noise, part = out[0]
+
+    def run(batch, eps):
+        policy.reset()
+        with torch.no_grad():
+            return policy.predict_action_chunk(dict(batch), noise=eps.clone())
+
+    far = float((run(joined, noise) - torch.cat([run(b, n) for b, n in part])).abs().max())
+    # Not `far > ...`: a NaN is not taken either.
+    if not far <= JOINED_TOLERANCE:
+        return items, f"frames run one by one: joined, the actions moved by {far:.2g}"
+    return [(b, n) for b, n, _ in out], f"frames joined in batches of at most {size}"
+
+
+# How far joining frames may move an action; 16 SmolVLA frames on a CPU moved one by 5.9e-4.
+JOINED_TOLERANCE = 5e-3
+
+
+def sequential_gptq(torch, np, core, policy, targets, batches, seed, quantise_group,
+                    progress=None, batch_size=1):
+    """Sequential group-by-group GPTQ over `targets`: each shared-input group (`core.in_groups`)
+    is measured on the current policy and quantized in place via `quantise_group(names, h)` before
+    the next group is measured, so downstream layers see upstream quantization error.
+
+    Verified accelerations (each checked on frame 0 and falling back to full-model sequential
+    passes if verification fails):
+    - Stage A: any `torch.nn.ModuleList` whose children's `forward()` are called directly in order
+      with contiguous targets (SmolVLA's vision encoder) captures layer-0 inputs once and replays
+      layer-by-layer, advancing quantized `hidden`.
+    - Stage B: once all targets inside `policy.model.embed_prefix` are quantized, `embed_prefix`
+      outputs are memoized per frame (cloned on read).
+    - Stage C: once all targets inside call #0 of `policy.model.vlm_with_expert.forward` are
+      quantized, call #0's output (including its KV cache) is deep-cloned and memoized per frame
+      after a two-call frame-0 check catches in-place cache mutation.
+    - Single-call groups (`call_counts == 1`) stop the forward immediately after reading their
+      input; multi-call groups (e.g. Euler denoising steps) run the full frame.
+
+    Restores modified target weights and temporary wrappers on any exception.
+    Returns `(frames, counts, mode_description)`."""
+    import copy
+
+    class _Stop(Exception):
+        pass
+
+    cfg = policy.config
+    items = []
+    for i, batch in enumerate(batches):
+        generator = torch.Generator().manual_seed(seed + i)
+        noise = torch.randn((1, cfg.chunk_size, cfg.max_action_dim), generator=generator)
+        items.append((batch, noise))
+    real_frames = len(items)
+    joined = None
+    if batch_size > 1 and real_frames > 1:
+        items, joined = joined_batches(torch, policy, items, batch_size)
+    frames = len(items)
+    counts = {n: 0 for n in targets}
+    if progress is not None:
+        progress["frames"] = real_frames
+        progress["counts"] = counts
+    if not frames:
+        for name in targets:
+            quantise_group([name], None)
+        return 0, counts, "sequential by group (no calibration frames)"
+
+    saved_weights = {
+        n: m.weight.detach().clone()
+        for n, m in targets.items()
+        if hasattr(m, "weight") and m.weight is not None
+    }
+    model = getattr(policy, "model", None)
+    orig_ep_own = model is not None and "embed_prefix" in getattr(model, "__dict__", {})
+    orig_ep = getattr(model, "embed_prefix", None) if model is not None else None
+    has_ep = callable(orig_ep)
+    vlm = getattr(model, "vlm_with_expert", None) if model is not None else None
+    orig_vlm_own = vlm is not None and "forward" in getattr(vlm, "__dict__", {})
+    orig_vlm = getattr(vlm, "forward", None) if vlm is not None else None
+    has_vlm = vlm is not None and callable(orig_vlm)
+
+    state = {
+        "frame": 0,
+        "ep_active": False,
+        "ep_cache": {},
+        "ep_call": 0,
+        "vlm_active": False,
+        "vlm_cache": {},
+        "vlm_call": 0,
+    }
+
+    def restore_ep():
+        if not has_ep:
+            return
+        if orig_ep_own:
+            model.embed_prefix = orig_ep
+        elif "embed_prefix" in model.__dict__:
+            delattr(model, "embed_prefix")
+
+    def restore_vlm():
+        if not has_vlm:
+            return
+        if orig_vlm_own:
+            vlm.forward = orig_vlm
+        elif "forward" in vlm.__dict__:
+            delattr(vlm, "forward")
+
+    def clone_tree(obj):
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().clone()
+        if isinstance(obj, tuple):
+            return tuple(clone_tree(x) for x in obj)
+        if isinstance(obj, list):
+            return [clone_tree(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: clone_tree(v) for k, v in obj.items()}
+        if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+            return obj
+        return copy.deepcopy(obj)
+
+    def trees_close(a, b, rtol=1e-4, atol=1e-5):
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, torch.Tensor):
+            return (a.shape == b.shape and a.dtype == b.dtype
+                    and bool(torch.allclose(a, b, rtol=rtol, atol=atol)))
+        if isinstance(a, (tuple, list)):
+            return len(a) == len(b) and all(trees_close(x, y, rtol, atol) for x, y in zip(a, b))
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(trees_close(a[k], b[k], rtol, atol) for k in a)
+        return bool(a == b)
+
+    def hidden_of(args, kwargs):
+        if args and isinstance(args[0], torch.Tensor):
+            return "pos", args[0]
+        if isinstance(kwargs.get("hidden_states"), torch.Tensor):
+            return "kw", kwargs["hidden_states"]
+        return None
+
+    def extra_of(args, kwargs, kind):
+        if kind == "pos":
+            return args[1:], dict(kwargs)
+        return args, {k: v for k, v in kwargs.items() if k != "hidden_states"}
+
+    def with_hidden(kind, extra_args, extra_kwargs, h):
+        if kind == "pos":
+            return (h, *extra_args), extra_kwargs
+        return extra_args, {**extra_kwargs, "hidden_states": h}
+
+    def first_tensor(out):
+        if isinstance(out, torch.Tensor):
+            return out
+        if isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
+            return out[0]
+        return None
+
+    def call_policy(idx):
+        batch, noise = items[idx]
+        state["frame"] = idx
+        state["ep_call"] = 0
+        state["vlm_call"] = 0
+        arg = dict(batch) if isinstance(batch, dict) else batch
+        policy.reset()
+        return policy.predict_action_chunk(arg, noise=noise)
+
+    def memo_ep(*args, **kwargs):
+        key = (state["frame"], state["ep_call"])
+        state["ep_call"] += 1
+        if key in state["ep_cache"]:
+            return clone_tree(state["ep_cache"][key])
+        res = orig_ep(*args, **kwargs)
+        state["ep_cache"][key] = clone_tree(res)
+        return res
+
+    def memo_vlm(*args, **kwargs):
+        idx = state["vlm_call"]
+        state["vlm_call"] += 1
+        if idx == 0:
+            key = state["frame"]
+            if key in state["vlm_cache"]:
+                return clone_tree(state["vlm_cache"][key])
+            res = orig_vlm(*args, **kwargs)
+            state["vlm_cache"][key] = clone_tree(res)
+            return res
+        return orig_vlm(*args, **kwargs)
+
+    # Candidate ModuleLists that hold targets in at least two direct children.
+    target_ids = {id(m): n for n, m in targets.items()}
+    ml_candidates = []
+    if isinstance(model, torch.nn.Module):
+        for ml_name, mod in model.named_modules():
+            if not isinstance(mod, torch.nn.ModuleList) or len(mod) < 2:
+                continue
+            child_targets = []
+            for child in mod:
+                names = {target_ids[id(sub)] for sub in child.modules() if id(sub) in target_ids}
+                child_targets.append(names)
+            if sum(1 for s in child_targets if s) >= 2:
+                ml_candidates.append((ml_name, mod, child_targets))
+
+    replayed_lists, memoized, notes = [], [], []
+    done = set()
+    try:
+        # 1. Frame-0 discovery: execution order, per-target input id tuples, call counts,
+        # invoked ModuleList children, and embed_prefix / vlm_with_expert[0] membership.
+        order, seen_order, input_ids, alive = [], set(), {}, []
+        invoked_ml = {ml_name: [] for ml_name, _, _ in ml_candidates}
+        in_ep, in_vlm0 = set(), set()
+        depth = {"ep": 0, "vlm_calls": 0, "in_vlm0": False}
+
+        def disc_ep(*args, **kwargs):
+            depth["ep"] += 1
+            try:
+                return orig_ep(*args, **kwargs)
+            finally:
+                depth["ep"] -= 1
+
+        def disc_vlm(*args, **kwargs):
+            first = depth["vlm_calls"] == 0
+            depth["vlm_calls"] += 1
+            if first:
+                depth["in_vlm0"] = True
+            try:
+                return orig_vlm(*args, **kwargs)
+            finally:
+                if first:
+                    depth["in_vlm0"] = False
+
+        def target_hook(name):
+            def hook(mod, inputs):
+                if name not in seen_order:
+                    seen_order.add(name)
+                    order.append(name)
+                alive.append(inputs[0])
+                input_ids.setdefault(name, []).append(id(inputs[0]))
+                if depth["ep"] > 0:
+                    in_ep.add(name)
+                if depth["in_vlm0"]:
+                    in_vlm0.add(name)
+            return hook
+
+        def ml_hook(ml_name, child_idx):
+            def hook(mod, inputs):
+                invoked_ml[ml_name].append(child_idx)
+            return hook
+
+        hooks = [m.register_forward_pre_hook(target_hook(n)) for n, m in targets.items()]
+        for ml_name, ml, _ in ml_candidates:
+            for c_idx, child in enumerate(ml):
+                hooks.append(child.register_forward_pre_hook(ml_hook(ml_name, c_idx)))
+        if has_ep:
+            model.embed_prefix = disc_ep
+        if has_vlm:
+            vlm.forward = disc_vlm
+        try:
+            with torch.no_grad():
+                call_policy(0)
+        finally:
+            for h in hooks:
+                h.remove()
+            restore_ep()
+            restore_vlm()
+
+        sigs = {n: tuple(ids) for n, ids in input_ids.items()}
+        groups = core.in_groups(order, sigs)
+        call_counts = {n: len(ids) for n, ids in input_ids.items()}
+        missed = [n for n in targets if n not in seen_order]
+        alive.clear()
+
+        # 2. Match qualifying ModuleLists to contiguous spans of `groups`.
+        ml_by_start = {}
+        ml_group_indices = set()
+        for ml_name, ml, child_targets in ml_candidates:
+            all_ml = set().union(*child_targets)
+            seq = invoked_ml[ml_name]
+            n_children = len(ml)
+            if not seq or len(seq) % n_children != 0:
+                continue
+            reps = len(seq) // n_children
+            if seq != list(range(n_children)) * reps:
+                continue
+            g_indices = [i for i, g in enumerate(groups) if any(n in all_ml for n in g)]
+            if not g_indices:
+                continue
+            # Contiguous groups and no group mixes ml targets with external targets.
+            if (g_indices != list(range(g_indices[0], g_indices[-1] + 1))
+                    or any(not set(groups[i]) <= all_ml for i in g_indices)):
+                continue
+            if any(i in ml_group_indices for i in g_indices):
+                continue
+            ml_by_start[g_indices[0]] = (ml_name, ml, child_targets, g_indices)
+            ml_group_indices.update(g_indices)
+
+        def measure_full(names, stop_early):
+            leader = names[0]
+            total = None
+            rows = 0
+
+            def hook(mod, inputs):
+                nonlocal total, rows
+                x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+                part = (x.T @ x).to(torch.float64)
+                total = part if total is None else total + part
+                rows += int(x.shape[0])
+                if stop_early:
+                    raise _Stop()
+
+            h = targets[leader].register_forward_pre_hook(hook)
+            try:
+                with torch.no_grad():
+                    for f in range(frames):
+                        try:
+                            call_policy(f)
+                        except _Stop:
+                            pass
+            finally:
+                h.remove()
+            for n in names:
+                counts[n] = rows
+            return None if not rows else (2.0 / rows) * total.numpy()
+
+        def try_enable_ep():
+            if not (has_ep and in_ep and not state["ep_active"] and in_ep <= done):
+                return
+            try:
+                with torch.no_grad():
+                    ref = call_policy(0)
+                    state["ep_cache"].clear()
+                    model.embed_prefix = memo_ep
+                    out1 = call_policy(0)
+                    out2 = call_policy(0)
+                if state["ep_cache"] and trees_close(ref, out1) and trees_close(ref, out2):
+                    state["ep_active"] = True
+                    memoized.append("embed_prefix")
+                else:
+                    restore_ep()
+                    state["ep_cache"].clear()
+                    notes.append("embed_prefix memoization verification mismatched")
+            except Exception as exc:  # noqa: BLE001 -- fall back cleanly
+                restore_ep()
+                state["ep_cache"].clear()
+                notes.append(f"embed_prefix memoization skipped: {type(exc).__name__}")
+
+        def try_enable_vlm0():
+            if not (has_vlm and in_vlm0 and not state["vlm_active"]
+                    and in_vlm0 <= done and in_ep <= done):
+                return
+            try:
+                with torch.no_grad():
+                    ref = call_policy(0)
+                    state["vlm_cache"].clear()
+                    vlm.forward = memo_vlm
+                    out1 = call_policy(0)
+                    out2 = call_policy(0)
+                    out3 = call_policy(0)
+                if (0 in state["vlm_cache"] and trees_close(ref, out1)
+                        and trees_close(ref, out2) and trees_close(ref, out3)):
+                    state["vlm_active"] = True
+                    memoized.append("vlm_with_expert[0]")
+                else:
+                    restore_vlm()
+                    state["vlm_cache"].clear()
+                    notes.append("vlm_with_expert[0] memoization verification mismatched")
+            except Exception as exc:  # noqa: BLE001 -- fall back cleanly
+                restore_vlm()
+                state["vlm_cache"].clear()
+                notes.append(f"vlm_with_expert[0] memoization skipped: {type(exc).__name__}")
+
+        def run_modulelist(ml_name, ml, child_targets, g_indices):
+            next_idx = g_indices[-1] + 1
+            stop_target = groups[next_idx][0] if next_idx < len(groups) else None
+
+            def stop_hook(mod, inputs):
+                raise _Stop()
+
+            # Verify layer-by-layer replay on frame 0 before capturing all frames.
+            n_children = len(ml)
+            cap0 = [[] for _ in range(n_children)]
+            inner_counts = [{} for _ in range(n_children)]
+
+            def cap0_hook(c_idx):
+                def hook(mod, args, kwargs):
+                    got = hidden_of(args, kwargs)
+                    if got is None:
+                        cap0[c_idx].append(None)
+                        return
+                    kind, h_ten = got
+                    ex_a, ex_k = extra_of(args, kwargs, kind)
+                    cap0[c_idx].append((kind, h_ten.detach().clone(),
+                                        clone_tree(ex_a), clone_tree(ex_k)))
+                return hook
+
+            def inner_hook(c_idx, name):
+                def hook(mod, inputs):
+                    if len(cap0[c_idx]) == 1:
+                        inner_counts[c_idx][name] = inner_counts[c_idx].get(name, 0) + 1
+                return hook
+
+            v_hooks = [
+                child.register_forward_pre_hook(cap0_hook(c_idx), with_kwargs=True)
+                for c_idx, child in enumerate(ml)
+            ]
+            for c_idx, names in enumerate(child_targets):
+                for name in names:
+                    v_hooks.append(targets[name].register_forward_pre_hook(inner_hook(c_idx, name)))
+            if stop_target is not None:
+                v_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            try:
+                with torch.no_grad():
+                    try:
+                        call_policy(0)
+                    except _Stop:
+                        pass
+            finally:
+                for h in v_hooks:
+                    h.remove()
+
+            ok = (all(cap0) and all(len(c) == len(cap0[0]) for c in cap0)
+                  and all(entry is not None for c in cap0 for entry in c))
+            if ok:
+                kind = cap0[0][0][0]
+                ok = all(entry[0] == kind for c in cap0 for entry in c)
+            if ok:
+                try:
+                    with torch.no_grad():
+                        for call_i in range(len(cap0[0])):
+                            h_cur = cap0[0][call_i][1].clone()
+                            base_extra = (cap0[0][call_i][2], cap0[0][call_i][3])
+                            for c_idx in range(n_children):
+                                _, exp_h, ex_a, ex_k = cap0[c_idx][call_i]
+                                if not (trees_close(h_cur, exp_h)
+                                        and trees_close((ex_a, ex_k), base_extra)):
+                                    ok = False
+                                    break
+                                a_in, k_in = with_hidden(kind, ex_a, ex_k, h_cur)
+                                nxt = first_tensor(ml[c_idx](*a_in, **k_in))
+                                if nxt is None:
+                                    ok = False
+                                    break
+                                h_cur = nxt
+                            if not ok:
+                                break
+                except Exception:  # noqa: BLE001 -- any replay failure falls back
+                    ok = False
+            cap0.clear()
+            if not ok:
+                notes.append(f"{ml_name} replay fallback: layer replay did not match forward")
+                return False
+
+            # Capture layer-0 inputs across all frames, stopping at first target after ml.
+            hidden_list, extras = [], []
+
+            def cap_all_hook(mod, args, kwargs):
+                got = hidden_of(args, kwargs)
+                if got is None:
+                    return
+                k_got, h_ten = got
+                ex_a, ex_k = extra_of(args, kwargs, k_got)
+                hidden_list.append(h_ten.detach().clone())
+                extras.append((k_got, clone_tree(ex_a), clone_tree(ex_k)))
+
+            c_hooks = [ml[0].register_forward_pre_hook(cap_all_hook, with_kwargs=True)]
+            if stop_target is not None:
+                c_hooks.append(targets[stop_target].register_forward_pre_hook(stop_hook))
+            try:
+                with torch.no_grad():
+                    for f in range(frames):
+                        try:
+                            call_policy(f)
+                        except _Stop:
+                            pass
+            finally:
+                for h in c_hooks:
+                    h.remove()
+
+            # Replay layer-by-layer, group-by-group, quantizing in place and advancing hidden.
+            for c_idx, child in enumerate(ml):
+                c_names = child_targets[c_idx]
+                c_groups = [groups[i] for i in g_indices if groups[i][0] in c_names]
+                for group in c_groups:
+                    leader = group[0]
+                    stop_layer = inner_counts[c_idx].get(leader, 0) == 1
+                    total = None
+                    rows = 0
+
+                    def grp_hook(mod, inputs):
+                        nonlocal total, rows
+                        x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+                        part = (x.T @ x).to(torch.float64)
+                        total = part if total is None else total + part
+                        rows += int(x.shape[0])
+                        if stop_layer:
+                            raise _Stop()
+
+                    gh = targets[leader].register_forward_pre_hook(grp_hook)
+                    try:
+                        with torch.no_grad():
+                            for idx_c, h_in in enumerate(hidden_list):
+                                k_got, ex_a, ex_k = extras[idx_c]
+                                a_in, k_in = with_hidden(k_got, ex_a, ex_k, h_in)
+                                try:
+                                    child(*a_in, **k_in)
+                                except _Stop:
+                                    pass
+                    finally:
+                        gh.remove()
+                    for n in group:
+                        counts[n] = rows
+                    h_mat = None if not rows else (2.0 / rows) * total.numpy()
+                    quantise_group(group, h_mat)
+                    done.update(group)
+                if c_idx < n_children - 1:
+                    with torch.no_grad():
+                        for idx_c, h_in in enumerate(hidden_list):
+                            k_got, ex_a, ex_k = extras[idx_c]
+                            a_in, k_in = with_hidden(k_got, ex_a, ex_k, h_in)
+                            hidden_list[idx_c] = first_tensor(child(*a_in, **k_in)).detach()
+            hidden_list.clear()
+            extras.clear()
+            replayed_lists.append(ml_name)
+            return True
+
+        # 3. Execute stages in chronological order.
+        ep_tried = vlm_tried = False
+        gi = 0
+        while gi < len(groups):
+            if gi < len(groups):
+                if not ep_tried and in_ep and in_ep <= done:
+                    ep_tried = True
+                    try_enable_ep()
+                if not vlm_tried and in_vlm0 and in_vlm0 <= done and in_ep <= done:
+                    vlm_tried = True
+                    try_enable_vlm0()
+            if gi in ml_by_start:
+                ml_name, ml, child_targets, g_indices = ml_by_start[gi]
+                if run_modulelist(ml_name, ml, child_targets, g_indices):
+                    gi = g_indices[-1] + 1
+                    continue
+            group = groups[gi]
+            h_mat = measure_full(group, stop_early=call_counts.get(group[0], 0) == 1)
+            quantise_group(group, h_mat)
+            done.update(group)
+            gi += 1
+
+        if missed:
+            # All targets unreached on frame 0 are checked together in one pass over frames 1..N-1.
+            m_sums = {n: None for n in missed}
+            m_rows = {n: 0 for n in missed}
+
+            def missed_hook(name):
+                def hook(mod, inputs):
+                    x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).to(torch.float32)
+                    part = (x.T @ x).to(torch.float64)
+                    m_sums[name] = part if m_sums[name] is None else m_sums[name] + part
+                    m_rows[name] += int(x.shape[0])
+                return hook
+
+            if frames > 1:
+                m_hooks = [targets[n].register_forward_pre_hook(missed_hook(n)) for n in missed]
+                try:
+                    with torch.no_grad():
+                        for f in range(1, frames):
+                            call_policy(f)
+                finally:
+                    for h in m_hooks:
+                        h.remove()
+            for name in missed:
+                counts[name] = m_rows[name]
+                h_mat = None if not m_rows[name] else (2.0 / m_rows[name]) * m_sums[name].numpy()
+                quantise_group([name], h_mat)
+                done.add(name)
+    except Exception:
+        with torch.no_grad():
+            for n, w in saved_weights.items():
+                targets[n].weight.data.copy_(w)
+        raise
+    finally:
+        restore_ep()
+        restore_vlm()
+        state["ep_cache"].clear()
+        state["vlm_cache"].clear()
+
+    parts = ["sequential by group (each group quantized in place before measuring the next)"]
+    if replayed_lists:
+        parts.append("replayed ModuleList(s): " + ", ".join(replayed_lists))
+    if memoized:
+        parts.append("memoized: " + ", ".join(memoized))
+    if notes:
+        parts.append("notes: " + "; ".join(notes))
+    if joined:
+        parts.append(joined)
+    return real_frames, counts, "; ".join(parts)
 
 
 def gptq_core():
@@ -2647,13 +3430,26 @@ def parity(np, path, probes, refs, seed, action_dim, threads):
 # -- int4 by GPTQ (vla_litert, "int4 by GPTQ") ---------------------------------------------------
 
 
-def gptq_targets(torch, model, block):
+def extract_weights(torch, model, names):
+    """Float32 copies of the named linear layers' weights from `model`, in torch's (N, K) layout."""
+    wanted = set(names)
+    if not wanted:
+        return {}
+    return {
+        n: m.weight.detach().to(torch.float32).numpy().copy()
+        for n, m in model.named_modules()
+        if n in wanted and isinstance(m, torch.nn.Linear)
+    }
+
+
+def gptq_targets(torch, model, block, exclude=()):
     """The linear layers whose weights the int4 rules write in blocks: an input width `block`
-    divides and that is wider than one block (`generated_fully_connected` gives the others
-    their own rules)."""
+    divides and that is wider than one block, excluding layers protected at int8
+    (`PROTECTED_INT8`)."""
+    skip = set(exclude)
     return {n: m for n, m in model.named_modules()
-            if isinstance(m, torch.nn.Linear) and m.in_features % block == 0
-            and m.in_features > block}
+            if isinstance(m, torch.nn.Linear) and n not in skip
+            and m.in_features % block == 0 and m.in_features > block}
 
 
 def put_on_grid(torch, np, core, targets, hessians):
@@ -2801,22 +3597,50 @@ def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
 
     started = time.time()
     cal = spec["calibration"]
+    protected_names = protected_layers(torch, policy.model, spec["protected_layers"])
     try:
         core = gptq_core()
-        targets = gptq_targets(torch, policy.model, cal["block"])
+        targets = gptq_targets(torch, policy.model, cal["block"], protected_names)
         if not targets:
             return {"method": "round_to_nearest",
                     "reason": f"no linear layer wider than one block of {cal['block']}"}
-        episodes, rows, batches = calibration_batches(torch, policy, cal)
+        episodes, tasks, rows, batches = calibration_batches(torch, policy, cal)
         if len(rows) < cal["min_frames"]:
             return {"method": "round_to_nearest",
                     "reason": f"{len(rows)} frames in the {len(episodes)} training episodes drawn, "
                               f"fewer than {cal['min_frames']}"}
         # Before the Hessians: GPTQ measures each layer's input as the folded layer reads it.
         norms = folded_norms(torch, np, policy, whole, trace)
-        hessians, frames, counts = input_hessians(torch, np, policy, targets, batches,
-                                                  cal["seed"])
-        grid, report = put_on_grid(torch, np, core, targets, hessians)
+        protected_weights = extract_weights(torch, policy.model, protected_names)
+        grid = {}
+        report = {"layers_gptq": 0, "layers_rounded": [], "repaired_blocks": 0,
+                  "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}}
+
+        def quantise_group(names, h):
+            hinv = None if h is None or not np.any(np.diag(h)) else core.inverse_factor(h)
+            for name in names:
+                module = targets[name]
+                w = module.weight.detach().to(torch.float32).numpy().copy()
+                if hinv is None:
+                    q, s = core.rtn(w)
+                    report["layers_rounded"].append(name)
+                else:
+                    q, s = core.gptq(w, h, hinv=hinv)
+                    rq, rs = core.rtn(w, clip=False)
+                    report["layers_gptq"] += 1
+                    report["weighted_error"]["gptq"] += core.weighted_error(
+                        w, core.dequantize(q, s), h)
+                    report["weighted_error"]["round_to_nearest"] += core.weighted_error(
+                        w, core.dequantize(rq, rs), h)
+                q, changed = core.make_recoverable(q, s, w)
+                report["repaired_blocks"] += changed
+                values = core.dequantize(q, s)
+                module.weight.data.copy_(torch.from_numpy(values))
+                grid[name] = values
+
+        frames, counts, mode = sequential_gptq(
+            torch, np, core, policy, targets, batches, cal["seed"], quantise_group,
+            batch_size=cal["batch"])
         if not report["layers_gptq"]:
             return {"method": "round_to_nearest",
                     "reason": f"no calibration frame reached any of the {len(targets)} layers GPTQ "
@@ -2826,10 +3650,12 @@ def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
         with torch.no_grad():
             converted = litert_torch.convert(whole, trace, enable_x64=False)
         converted.export(str(path))
+        report["rescaled"] = rescale_off_grid(np, core, path, grid, cal["block"])
     except Exception as exc:  # noqa: BLE001 -- any failure means: round to nearest, said
         return {"method": "round_to_nearest",
                 "reason": f"the GPTQ step failed: {type(exc).__name__}: {exc}"[:900]}
-    return {"method": "gptq", "grid": grid, "episodes": len(episodes), "frames": frames,
+    return {"method": "gptq", "grid": grid, "protected_weights": protected_weights,
+            "episodes": len(episodes), "tasks": tasks, "frames": frames, "hessians": mode,
             "rows": {"min": min(counts.values()), "max": max(counts.values())},
             "norms_folded": norms, "seconds": time.time() - started, **report}
 
@@ -2844,13 +3670,169 @@ def tensor_bytes(np, model, raw, tensor):
     raise ValueError(f"no data for tensor {tensor.Name()!r}")
 
 
-def off_grid_fully_connected(np, core, path, grid, block):
+def rescale_off_grid(np, core, path, grid, block):
+    """The fully connected weights of `path` that are a constant times a GPTQ weight (the
+    converter folded an attention or connector scale into them) written back as GPTQ's integers
+    with each block's scale times that constant, as a file stores it. Their values are added to
+    `grid`. Returns what it changed."""
+    from ai_edge_litert import schema_py_generated as schema
+
+    with open(path, "rb") as f:
+        raw = bytearray(f.read())
+    model = schema.Model.GetRootAs(raw, 0)
+    codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                 model.OperatorCodes(i).DeprecatedBuiltinCode())
+             for i in range(model.OperatorCodesLength())]
+    by_shape = {}
+    for name, v in sorted(grid.items()):
+        by_shape.setdefault(v.shape, []).append((name, v))
+    done, seen = [], set()
+    for g in range(model.SubgraphsLength()):
+        sub = model.Subgraphs(g)
+        for o in range(sub.OperatorsLength()):
+            op = sub.Operators(o)
+            if (codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED
+                    or op.InputsLength() < 2 or op.Inputs(1) < 0):
+                continue
+            tensor = sub.Tensors(op.Inputs(1))
+            shape = tuple(int(x) for x in tensor.ShapeAsNumpy()) if tensor.ShapeLength() else ()
+            if (tensor.Buffer() <= 0 or tensor.Type() != schema.TensorType.FLOAT32
+                    or tensor.Buffer() in seen or len(shape) != 2
+                    or shape[1] % block or shape[1] <= block):
+                continue
+            seen.add(tensor.Buffer())
+            stored = np.asarray(tensor_bytes(np, model, raw, tensor))
+            values = np.frombuffer(stored.tobytes(), np.float32).reshape(shape)
+            norm = float(np.linalg.norm(values))
+            # Read once: is it one of GPTQ's as written?
+            found = None
+            for name, v in by_shape.get(shape, []):
+                i = int(np.argmax(np.abs(v)))
+                c = float(values.flat[i]) / float(v.flat[i]) if v.flat[i] else 0.0
+                if c > 0 and np.abs(values[0] - c * v[0]).max() <= 1e-3 * np.abs(values[0]).max():
+                    if float(np.linalg.norm(values - c * v)) <= 1e-3 * norm:
+                        found = (name, v, c)
+                        break
+            if found is None or np.array_equal(found[1], values):
+                continue
+            name, v, c = found
+            q, s = core.readback(v)
+            if not np.array_equal(core.dequantize(q, s), v):
+                raise ValueError(f"{name}: GPTQ's own weight does not read back")
+            s = core.stored_scale(s * np.float32(c))
+            q, repaired = core.make_recoverable(q, s, values)
+            new = core.dequantize(q, s)
+            at = stored.__array_interface__["data"][0] - np.frombuffer(
+                raw, np.uint8).__array_interface__["data"][0]
+            if bytes(raw[at:at + 64]) != values.tobytes()[:64]:
+                raise ValueError(f"{name}: its bytes were not found in the file")
+            raw[at:at + new.nbytes] = new.tobytes()
+            grid[f"{name} x {c:.6g}"] = new
+            done.append({"weight": name, "factor": c, "repaired_blocks": int(repaired),
+                         "relative_change": float(np.linalg.norm(new - values)) / norm})
+    if done:
+        with open(path, "wb") as f:
+            f.write(raw)
+    return done
+
+
+# A weight of fewer rows is not matched column by column: one row is a multiple of any other.
+MIN_ROWS_BY_COLUMN = 16
+
+
+def protected_fully_connected(np, path, weights):
+    """The FULLY_CONNECTED ops of the float file whose 2-D float32 weight equals one of `weights`
+    (the protected torch linear layers), or within relative residual 1e-3 is a positive multiple of
+    one, or one with each input column scaled (the converter folds a constant scale, and a
+    LayerNorm's per-column scale, into the weight after it). `missing_layers` are those not found.
+    Matched by weight value because LiteRT op scopes do not carry module paths for every layer."""
+    import hashlib
+    import re
+    from ai_edge_litert import schema_py_generated as schema
+
+    def digest(array):
+        return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
+
+    by_digest = {}
+    by_shape = {}
+    for layer, arr in sorted(weights.items()):
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        by_digest.setdefault(digest(a), layer)
+        by_shape.setdefault(tuple(a.shape), []).append((layer, a))
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    model = schema.Model.GetRootAs(raw, 0)
+    codes = [max(model.OperatorCodes(i).BuiltinCode(),
+                 model.OperatorCodes(i).DeprecatedBuiltinCode())
+             for i in range(model.OperatorCodesLength())]
+    fc_weights = {}
+    for g in range(model.SubgraphsLength()):
+        sub = model.Subgraphs(g)
+        for o in range(sub.OperatorsLength()):
+            op = sub.Operators(o)
+            if codes[op.OpcodeIndex()] != schema.BuiltinOperator.FULLY_CONNECTED:
+                continue
+            if op.InputsLength() < 2 or op.Inputs(1) < 0:
+                continue
+            tensor = sub.Tensors(op.Inputs(1))
+            shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+            if (tensor.Buffer() <= 0 or tensor.Type() != schema.TensorType.FLOAT32
+                    or len(shape) != 2):
+                continue
+            entry = fc_weights.setdefault((g, op.Inputs(1)), {
+                "tensor": tensor.Name().decode("utf-8", "replace"), "shape": shape, "ops": [],
+                "values": np.frombuffer(np.asarray(tensor_bytes(np, model, raw, tensor)).tobytes(),
+                                        dtype=np.float32).reshape(shape)})
+            entry["ops"].append(sub.Tensors(op.Outputs(0)).Name().decode())
+    hits = []
+    for entry in fc_weights.values():
+        values = entry["values"]
+        exact = by_digest.get(digest(values))
+        if exact is not None:
+            match = {"layer": exact, "scale": 1.0, "residual": 0.0}
+        else:
+            match = None
+            norm = float(np.linalg.norm(values)) or 1.0
+            candidates = by_shape.get(tuple(values.shape), ())
+            for layer, ref in candidates:
+                gg = float(np.vdot(ref, ref))
+                scale = float(np.vdot(values, ref)) / gg if gg else 0.0
+                if scale <= 0.0:
+                    continue
+                residual = float(np.linalg.norm(values - scale * ref)) / norm
+                if residual <= 1e-3 and (match is None or residual < match["residual"]):
+                    match = {"layer": layer, "scale": scale, "residual": residual}
+            if match is None and values.shape[0] >= MIN_ROWS_BY_COLUMN:
+                for layer, ref in candidates:
+                    gg = np.einsum("ij,ij->j", ref, ref)
+                    by_column = np.einsum("ij,ij->j", values, ref) / np.where(gg > 0, gg, 1.0)
+                    residual = float(np.linalg.norm(values - ref * by_column)) / norm
+                    if residual <= 1e-3 and (match is None or residual < match["residual"]):
+                        match = {"layer": layer, "scale": "by input column", "residual": residual}
+        if match is not None:
+            hits.append({"tensor": entry["tensor"], "shape": entry["shape"],
+                         "ops": entry["ops"], **match})
+    ops = sorted({s for e in hits for s in e["ops"]})
+    matched = sorted({e["layer"] for e in hits})
+    missing = sorted(set(weights) - set(matched))
+    shapes = collections.Counter("x".join(map(str, e["shape"])) for e in hits)
+    regex = ("^(?:" + "|".join(re.escape(n) for n in ops) + ");$") if ops else None
+    return {"select": "protected", "layers": sorted(weights), "matched_layers": matched,
+            "missing_layers": missing, "ops": ops, "weights": len(hits),
+            "weight_shapes": dict(sorted(shapes.items())), "regex": regex,
+            "tensors": [{k: v for k, v in e.items() if k != "ops"} | {"ops": len(e["ops"])}
+                        for e in hits]}
+
+
+def off_grid_fully_connected(np, core, path, grid, block, exclude_ops=()):
     """The fully connected weights of the GPTQ float file the readback rule would reach (2-D
     float32, an input width `block` divides, wider than one block) whose values are not on the
     int4 grid: a constant the converter built from a layer's weight rather than the weight as
     GPTQ wrote it. The quantizer's readback refuses such a weight, so the int4 rule rounds it
     (`entry["gptq"]["off_grid_rule"]`), and each is named with the GPTQ weight of its shape it is
-    closest to as a multiple (scale, relative residual). Same shape as
+    closest to as a multiple (scale, relative residual). Weights whose ops are in `exclude_ops`
+    (protected int8 weights) are left to their own rule. Same shape as
     `generated_fully_connected`'s answer, plus `tensors`, and `in_graph`: the GPTQ weights some
     fully connected op of the file reads exactly as GPTQ wrote them, whatever rule then takes
     them (`absent_explained`)."""
@@ -2867,6 +3849,7 @@ def off_grid_fully_connected(np, core, path, grid, block):
     def digest(array):
         return hashlib.sha256(np.ascontiguousarray(array, np.float32).tobytes()).digest()
 
+    excluded = set(exclude_ops)
     weights, present = {}, set()
     for g in range(model.SubgraphsLength()):
         sub = model.Subgraphs(g)
@@ -2895,6 +3878,8 @@ def off_grid_fully_connected(np, core, path, grid, block):
     on_grid = {digest(v) for v in grid.values()}
     off = []
     for entry in weights.values():
+        if excluded and any(op_name in excluded for op_name in entry["ops"]):
+            continue
         values = entry["values"]
         if digest(values) in on_grid:
             continue
@@ -3066,18 +4051,27 @@ def grid_check(np, core, path, grid, block, rounded_ops=()):
     return report
 
 
-def build_recipe(spec, entry, src, rules, out, appended=None):
-    """`rules` with the generated ones read off `src` (and `appended`, (selection, rule), last),
-    quantized into `out`; returns (seconds, generated)."""
+def build_recipe(spec, entry, src, rules, out, appended=None, protected=None):
+    """`rules` with the generated ones read off `src` (excluding `protected` ops, then appending
+    the protected-int8 rule and `appended`, (selection, rule), last), quantized into `out`;
+    returns (seconds, generated)."""
     recipe = phase("recipe", lambda: quantizer_recipe(rules))
+    excluded = set(protected["ops"]) if protected and protected.get("ops") else set()
     generated = None
     if entry.get("generated"):
         generated = []
         for extra in entry["generated"]:
-            one = phase("recipe", lambda: generated_fully_connected(
-                src, extra["select"], extra["block"]))
+            if excluded:
+                one = phase("recipe", lambda: generated_fully_connected(
+                    src, extra["select"], extra["block"], exclude=excluded))
+            else:
+                one = phase("recipe", lambda: generated_fully_connected(
+                    src, extra["select"], extra["block"]))
             recipe = phase("recipe", lambda: with_generated(recipe, one, extra["rule"]))
             generated.append(one)
+    if protected is not None and entry.get("protected"):
+        recipe = phase("recipe", lambda: with_generated(
+            recipe, protected, entry["protected"]["rule"]))
     if appended is not None:
         selection, rule = appended
         recipe = phase("recipe", lambda: with_generated(recipe, selection, rule))
@@ -3086,7 +4080,7 @@ def build_recipe(spec, entry, src, rules, out, appended=None):
     return time.time() - began, generated
 
 
-def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
+def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protected_weights=None):
     import shutil
     from pathlib import Path
 
@@ -3095,21 +4089,36 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     quantize_seconds = None
     generated = None
+    protected = None
     int4 = None
+
+    def select_protected(src, weights):
+        if not (entry.get("protected") and weights):
+            return None
+        return phase("recipe", lambda: protected_fully_connected(np, src, weights))
+
     if entry["quantizer"] is None:
         phase("quantize", lambda: shutil.copyfile(spec["float"], out))
     elif entry.get("gptq") and gptq is not None and gptq["method"] == "gptq":
-        int4 = {k: v for k, v in gptq.items() if k != "grid"}
+        int4 = {k: v for k, v in gptq.items() if k not in ("grid", "protected_weights")}
         core = gptq_core()
+        pweights = (gptq["protected_weights"] if gptq.get("protected_weights") is not None
+                    else protected_weights)
+        protected = select_protected(spec["gptq_float"], pweights)
         # litetune's own reading of the GPTQ file: a failure here stops the recipe, it is not
         # the quantizer refusing GPTQ's weights.
-        off = phase("recipe", lambda: off_grid_fully_connected(
-            np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"]))
+        if protected and protected["ops"]:
+            off = phase("recipe", lambda: off_grid_fully_connected(
+                np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"],
+                exclude_ops=protected["ops"]))
+        else:
+            off = phase("recipe", lambda: off_grid_fully_connected(
+                np, core, spec["gptq_float"], gptq["grid"], entry["weight_block"]))
         int4["off_grid"] = off
         try:
             quantize_seconds, generated = build_recipe(
                 spec, entry, spec["gptq_float"], entry["gptq"]["readback"], out,
-                (off, entry["gptq"]["off_grid_rule"]))
+                (off, entry["gptq"]["off_grid_rule"]), protected=protected)
         except Stopped as exc:
             if exc.phase != "quantize":
                 # litetune's own reading of the file (the generated rules): not the quantizer
@@ -3119,8 +4128,9 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
             int4 = {"method": "round_to_nearest", "gptq_attempt": int4,
                     "reason": f"the quantizer did not take GPTQ's weights ({exc.phase}): "
                               f"{str(exc)[:600]}"}
+            protected = select_protected(spec["float"], protected_weights)
             quantize_seconds, generated = build_recipe(
-                spec, entry, spec["float"], entry["quantizer"], out)
+                spec, entry, spec["float"], entry["quantizer"], out, protected=protected)
         else:
             held = phase("audit", lambda: grid_check(
                 np, core, out, gptq["grid"], entry["weight_block"], off["ops"]))
@@ -3130,17 +4140,25 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None):
                          "absent_not_in_graph": split["not_in_graph"]})
             int4["bundle_check"] = held
     else:
+        protected = select_protected(spec["float"], protected_weights)
         quantize_seconds, generated = build_recipe(
-            spec, entry, spec["float"], entry["quantizer"], out)
+            spec, entry, spec["float"], entry["quantizer"], out, protected=protected)
         if entry.get("gptq") and gptq is not None:
-            int4 = dict(gptq)
+            int4 = {k: v for k, v in gptq.items() if k not in ("grid", "protected_weights")}
     block = phase("parity", lambda: parity(np, out, probes, refs, spec["seed"], action_dim,
                                            spec["threads"]))
     answer = {"ok": True, "parity": block,
               "dtype_audit": phase("audit", lambda: {
-                  **audit(out), "weights": weight_audit(out, entry["weight_block"])}),
+                  **audit(out),
+                  "weights": (
+                      weight_audit(out, entry["weight_block"], set(protected["ops"]))
+                      if protected and protected["ops"]
+                      else weight_audit(out, entry["weight_block"])
+                  )}),
               "seconds": time.time() - started, "quantize_seconds": quantize_seconds,
               "generated": generated}
+    if protected is not None:
+        answer["protected"] = protected
     if int4 is not None:
         answer["int4_weights"] = int4
     return answer
@@ -3190,13 +4208,18 @@ def main(spec, answer):
     started = time.time()
     phase("export", export)
     answer["export_seconds"] = time.time() - started
+    protected_weights = {}
+    if any(e.get("protected") for e in spec["recipes"]):
+        protected_weights = phase("recipe", lambda: extract_weights(
+            torch, policy.model, protected_layers(torch, policy.model, spec["protected_layers"])))
     gptq = None
     if spec.get("calibration") and any(e.get("gptq") for e in spec["recipes"]):
         gptq = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
     for entry in spec["recipes"]:
         try:
-            answer["recipes"][entry["name"]] = recipe_answer(spec, entry, np, probes, refs,
-                                                             action_dim, gptq)
+            answer["recipes"][entry["name"]] = recipe_answer(
+                spec, entry, np, probes, refs, action_dim, gptq,
+                protected_weights=protected_weights)
         except Stopped as exc:
             answer["recipes"][entry["name"]] = {"ok": False, "phase": exc.phase,
                                                 "reason": str(exc)}

@@ -18,6 +18,7 @@ from test_vla_litert import (
     FakeRun,
     _checks,
     _detail,
+    _every,
     _policy_dir,
     _published,
     _request,
@@ -650,11 +651,19 @@ def _fake_lerobot(monkeypatch, frames_per_episode: int, seen: dict[str, Any]) ->
     class Meta:
         def __init__(self, repo_id: str, root: Any = None, revision: Any = None) -> None:
             seen["meta"] = (repo_id, root, revision)
+            # Episode e performs task e % tasks_in_dataset.
+            self.episodes = {
+                "episode_index": list(range(100)),
+                "tasks": [[f"task {e % seen.get('tasks', 1)}"] for e in range(100)],
+            }
 
     class Dataset:
         def __init__(self, repo_id: str, **kw: Any) -> None:
             seen["dataset"] = kw
             self.n = frames_per_episode * len(kw["episodes"])
+            self.hf_dataset = {
+                "episode_index": [e for e in kw["episodes"] for _ in range(frames_per_episode)]
+            }
 
         def __len__(self) -> int:
             return self.n
@@ -682,18 +691,24 @@ def _fake_lerobot(monkeypatch, frames_per_episode: int, seen: dict[str, Any]) ->
 def _cal(**over: Any) -> dict[str, Any]:
     return {
         "policy": "/p",
-        "dataset": {"repo_id": "lerobot/libero", "root": None, "revision": "a" * 40},
+        "dataset": {
+            "repo_id": "lerobot/libero",
+            "root": None,
+            "revision": "a" * 40,
+            "task_source": "meta/episodes",
+        },
         "episodes": list(range(100)),
         "frames": 20,
-        "max_episodes": 8,
+        "min_episodes": 8,
         "min_frames": 16,
         "seed": 0,
         "block": 32,
+        "batch": 1,
         **over,
     }
 
 
-def test_the_frames_come_from_at_most_max_episodes_of_the_training_ones_seeded(monkeypatch):
+def test_the_frames_come_from_the_training_episodes_seeded(monkeypatch):
     ns = _script()
     seen: dict[str, Any] = {}
     _fake_lerobot(monkeypatch, 5, seen)
@@ -704,8 +719,11 @@ def test_the_frames_come_from_at_most_max_episodes_of_the_training_ones_seeded(m
 
     ns["check_metadata"] = check
     policy = type("P", (), {"config": object()})()
-    episodes, rows, batches = ns["calibration_batches"](None, policy, _cal(episodes=[7, 3, 9]))
-    # Three training episodes, fewer than the eight allowed: all of them, in order.
+    episodes, tasks, rows, batches = ns["calibration_batches"](
+        None, policy, _cal(episodes=[7, 3, 9])
+    )
+    assert tasks == 1
+    # Three training episodes, fewer than the eight asked for: all of them, in order.
     assert episodes == [3, 7, 9] and seen["dataset"]["episodes"] == [3, 7, 9]
     assert len(rows) == 15 and rows == sorted(rows)
     assert seen["dataset"]["video_backend"] == "pyav"
@@ -713,9 +731,56 @@ def test_the_frames_come_from_at_most_max_episodes_of_the_training_ones_seeded(m
     assert [b["pre"] for b in batches] == [[{"row": r}] for r in rows]
     again = ns["calibration_batches"](None, policy, _cal())
     once_more = ns["calibration_batches"](None, policy, _cal())
-    assert again[0] == once_more[0] and again[1] == once_more[1]
-    assert len(again[0]) == 8 and set(again[0]) <= set(range(100)) and len(again[1]) == 20
+    assert again[0] == once_more[0] and again[2] == once_more[2]
+    assert len(again[0]) == 8 and set(again[0]) <= set(range(100)) and len(again[2]) == 20
     assert ns["calibration_batches"](None, policy, _cal(seed=1))[0] != again[0]
+
+
+@pytest.mark.parametrize(
+    "tasks, frames, episodes_wanted, per_task",
+    [
+        (10, 40, 20, {4}),  # two episodes of each task, the same number of frames from each
+        (2, 20, 8, {10}),  # few tasks: the least number of episodes, split evenly
+        (10, 25, 20, {2, 3}),  # frames that do not divide evenly
+        (50, 20, 20, {0, 1}),  # more tasks than frames: no episode without a frame
+    ],
+)
+def test_the_frames_are_spread_evenly_over_the_tasks(
+    monkeypatch, tasks, frames, episodes_wanted, per_task
+):
+    """32 episodes drawn from all of lerobot/libero left 19 of its 40 tasks without a frame."""
+    ns = _script()
+    seen: dict[str, Any] = {"tasks": tasks}
+    _fake_lerobot(monkeypatch, 5, seen)
+    ns["check_metadata"] = lambda meta, data: ({}, None)
+    policy = type("P", (), {"config": object()})()
+    episodes, covered, rows, _ = ns["calibration_batches"](None, policy, _cal(frames=frames))
+    assert len(episodes) == len(set(episodes)) == episodes_wanted and episodes == sorted(episodes)
+    assert len(rows) == len(set(rows)) == frames
+    assert covered == min(tasks, frames)
+    from_task = [0] * tasks
+    for row in rows:
+        from_task[episodes[row // 5] % tasks] += 1
+    assert set(from_task) == per_task
+
+
+def test_tasks_the_episode_table_lacks_are_read_from_the_frames(tmp_path):
+    """lerobot/libero's episode table has no `tasks` column; its frames carry a task_index."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    for name, episodes, tasks in (("a", [0, 0, 1], [5, 5, 6]), ("b", [2, 2, 2], [6, 5, 6])):
+        path = tmp_path / "data" / "chunk-000" / f"{name}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"episode_index": episodes, "task_index": tasks}), path)
+    meta = type("M", (), {"root": tmp_path, "episodes": {"episode_index": [0, 1, 2]}})()
+    assert _script()["episode_tasks"](meta, "data") == {0: (5,), 1: (6,), 2: (5, 6)}
+
+
+def test_a_task_with_few_frames_leaves_its_share_to_the_others():
+    ns = _script()
+    rng = __import__("random").Random(0)
+    rows = ns["frames_by_task"](rng, ["rare"] * 2 + ["common"] * 50, 20)
+    assert len(rows) == 20 and rows[:2] == [0, 1]
 
 
 def test_a_dataset_that_is_not_the_splits_stops_the_calibration(monkeypatch):
@@ -760,7 +825,7 @@ def test_a_gptq_step_that_cannot_calibrate_rounds_to_nearest_saying_why(
     ns["gptq_core"] = lambda: None
     model = type("M", (), {"named_modules": lambda self: list(layers.items())})()
     policy = type("P", (), {"config": object(), "model": model})()
-    spec = {"calibration": _cal(episodes=[4]), "gptq_float": "unused"}
+    spec = {"calibration": _cal(episodes=[4]), "gptq_float": "unused", "protected_layers": []}
     got = ns["int4_by_gptq"](spec, _fake_torch(), None, None, policy, None, None)
     assert got == {"method": "round_to_nearest", "reason": said}
 
@@ -772,7 +837,10 @@ def test_a_gptq_step_that_raises_rounds_to_nearest_with_the_error(monkeypatch):
         raise ImportError("no datasets")
 
     ns["gptq_core"] = broken
-    got = ns["int4_by_gptq"]({"calibration": _cal()}, None, None, None, None, None, None)
+    model = type("M", (), {"named_modules": lambda self: []})()
+    policy = type("P", (), {"config": object(), "model": model})()
+    spec = {"calibration": _cal(), "protected_layers": []}
+    got = ns["int4_by_gptq"](spec, _fake_torch(), None, None, policy, None, None)
     assert got == {
         "method": "round_to_nearest",
         "reason": "the GPTQ step failed: ImportError: no datasets",
@@ -1179,8 +1247,8 @@ def test_the_hessian_is_two_over_n_x_transpose_x_over_every_row_with_seeded_nois
         torch, np, Policy(), {"l": linear}, iter(rows), 7
     )
     x = torch.cat([r.reshape(-1, 4) for r in rows]).double()
-    assert frames == 2 and counts == {"l": 23}
-    assert np.allclose(hessians["l"], (2.0 / 23) * (x.T @ x).numpy(), atol=1e-6)
+    assert frames == 2 and counts == {"l": 21}
+    assert np.allclose(hessians["l"], (2.0 / 21) * (x.T @ x).numpy(), atol=1e-6)
     first = torch.randn((1, 2, 3), generator=torch.Generator().manual_seed(7))
     assert torch.equal(seen_noise[0], first) and not torch.equal(seen_noise[1], first)
 
@@ -1191,12 +1259,17 @@ def test_a_gptq_step_that_reached_no_layer_rounds_to_nearest_saying_why(monkeypa
     ns["check_metadata"] = lambda meta, data: ({}, None)
     ns["gptq_core"] = lambda: None
     ns["folded_norms"] = lambda *a: {"norms": 0}
-    ns["input_hessians"] = lambda *a: ({"a": None}, 20, {"a": 0})
-    ns["put_on_grid"] = lambda *a: ({}, {"layers_gptq": 0, "layers_rounded": ["a"]})
+    ns["sequential_gptq"] = lambda *a, **kw: (20, {"a": 0}, "sequential")
     model = type("M", (), {"named_modules": lambda self: [("a", _Linear(64))]})()
     policy = type("P", (), {"config": object(), "model": model})()
     got = ns["int4_by_gptq"](
-        {"calibration": _cal(), "gptq_float": "x"}, _fake_torch(), None, None, policy, None, None
+        {"calibration": _cal(), "gptq_float": "x", "protected_layers": []},
+        _fake_torch(),
+        None,
+        None,
+        policy,
+        None,
+        None,
     )
     assert got["method"] == "round_to_nearest"
     assert "no calibration frame reached any of the 1 layers" in got["reason"]
@@ -1437,3 +1510,922 @@ def test_a_weight_the_int4_rule_rounded_is_read_as_strictly_as_gptqs(monkeypatch
     _fake_file(monkeypatch, tensors, ops, buffers)
     got = ns["grid_check"](np, core, str(graph), {"m.x": a[2]}, 32, ["rounded;out"])
     assert got["readings_differ"] == [{"tensor": "fc0"}] and got["rounded_off_grid"] == 1
+
+
+# ---------------------------------------------------------------------------
+# The layers int4 keeps at int8 (LiteRT)
+# ---------------------------------------------------------------------------
+
+
+SMOLVLA_LINEAR = {
+    "action_in_proj": 32,
+    "state_proj": 32,
+    "action_out_proj": 720,
+    "action_time_mlp_in": 1440,
+    "action_time_mlp_out": 720,
+    "vlm_with_expert.vlm.model.connector.modality_projection.proj": 12288,
+    "vlm_with_expert.vlm.model.vision_model.encoder.layers.11.mlp.fc1": 768,
+    "vlm_with_expert.vlm.model.text_model.layers.0.self_attn.q_proj": 960,
+    "vlm_with_expert.vlm.model.text_model.layers.7.mlp.down_proj": 2560,
+    "vlm_with_expert.vlm.model.text_model.layers.8.self_attn.q_proj": 960,
+    "vlm_with_expert.vlm.model.text_model.layers.10.self_attn.q_proj": 960,
+    "vlm_with_expert.lm_expert.layers.0.self_attn.k_proj": 320,
+}
+
+
+def _smolvla_model(names: Any = SMOLVLA_LINEAR) -> Any:
+    layers = [(n, _Linear(SMOLVLA_LINEAR[n])) for n in names]
+    return type("M", (), {"named_modules": lambda self: layers})()
+
+
+def test_int4_keeps_the_vision_encoder_first_text_layers_and_input_projections_at_int8(
+    run, tmp_path
+):
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    _with_int4(run, _gptq_answer())
+    result = run_vla_litert_export(_request(model, tmp_path, recipes=("int4", "int8")))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert run.spec["protected_layers"] == list(vla_litert.PROTECTED_INT8)
+    entries = {e["name"]: e for e in run.spec["recipes"]}
+    assert entries["int4"]["protected"] == {
+        "layers": list(vla_litert.PROTECTED_INT8),
+        "rule": dict(vla_litert.PROTECTED_INT8_RULE),
+    }
+    assert entries["int8"]["protected"] is None
+
+    ns = _script()
+    kept = ns["protected_layers"](_fake_torch(), _smolvla_model(), vla_litert.PROTECTED_INT8)
+    assert kept == sorted(
+        [
+            "action_in_proj",
+            "state_proj",
+            "action_time_mlp_in",
+            "vlm_with_expert.vlm.model.vision_model.encoder.layers.11.mlp.fc1",
+            "vlm_with_expert.vlm.model.text_model.layers.0.self_attn.q_proj",
+            "vlm_with_expert.vlm.model.text_model.layers.7.mlp.down_proj",
+        ]
+    )
+    got = ns["gptq_targets"](_fake_torch(), _smolvla_model(), 32, kept)
+    assert sorted(got) == sorted(
+        [
+            "vlm_with_expert.vlm.model.connector.modality_projection.proj",
+            "vlm_with_expert.vlm.model.text_model.layers.8.self_attn.q_proj",
+            "vlm_with_expert.vlm.model.text_model.layers.10.self_attn.q_proj",
+            "vlm_with_expert.lm_expert.layers.0.self_attn.k_proj",
+        ]
+    )
+
+
+def test_a_policy_without_a_layer_int4_keeps_at_int8_is_refused():
+    ns = _script()
+    names = [n for n in SMOLVLA_LINEAR if "vision_model" not in n]
+    with pytest.raises(ValueError, match="vision_model.*name no linear layer"):
+        ns["protected_layers"](_fake_torch(), _smolvla_model(names), vla_litert.PROTECTED_INT8)
+
+
+def test_a_layer_whose_input_columns_the_converter_scaled_is_still_found(monkeypatch, tmp_path):
+    # LayerNorm's per-column scale folded into the weight after it, as in SmolVLA's vision encoder.
+    np = pytest.importorskip("numpy")
+    ns = _script()
+    rng = np.random.default_rng(11)
+    wide, few, near = (
+        rng.standard_normal(s).astype(np.float32) for s in ((32, 64), (8, 64), (32, 64))
+    )
+    by_column = rng.uniform(0.2, 3.0, 64).astype(np.float32)
+    noise = 0.01 * rng.standard_normal((32, 64)).astype(np.float32)
+    tensors, ops, buffers = _float_layout(
+        np, {"wide": wide * by_column, "few": few * by_column, "near": near * by_column + noise}
+    )
+    (tmp_path / "g").write_bytes(b"")
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    got = ns["protected_fully_connected"](
+        np, str(tmp_path / "g"), {"wide": wide, "few": few, "near": near}
+    )
+    # 8 rows are too few to tell a scaled column from another weight, and 1% off is another weight.
+    assert got["matched_layers"] == ["wide"] and got["missing_layers"] == ["few", "near"]
+    assert got["tensors"][0]["scale"] == "by input column"
+
+
+def test_a_gptq_weight_the_converter_scaled_is_put_back_on_gptqs_grid(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a, b, other = _on_grid(np, core, 1), _on_grid(np, core, 2), _on_grid(np, core, 3)
+    factor = np.float32(1 / np.sqrt(8.0))
+    stored = {
+        "as_written": a[2],
+        "scaled": (b[2] * factor).astype(np.float32),
+        "unrelated": other[2],
+    }
+    tensors, ops, _ = _float_layout(np, stored)
+    raw, buffers = b"\0" * 8, {}
+    for i, values in enumerate(stored.values()):
+        buffers[10 + i] = _Buf(offset=len(raw), size=values.nbytes)
+        raw += values.tobytes()
+    graph = tmp_path / "gptq.tflite"
+    graph.write_bytes(raw)
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    grid = {"m.a": a[2], "m.b": b[2]}
+    done = ns["rescale_off_grid"](np, core, str(graph), grid, 32)
+    assert [d["weight"] for d in done] == ["m.b"]
+    assert done[0]["factor"] == pytest.approx(float(factor), rel=1e-4)
+    assert done[0]["relative_change"] < 3e-3
+
+    after = graph.read_bytes()
+    size = a[2].nbytes
+    got = [
+        np.frombuffer(after, np.float32, size // 4, 8 + i * size).reshape(a[2].shape)
+        for i in range(3)
+    ]
+    assert np.array_equal(got[0], a[2]) and np.array_equal(got[2], other[2])
+    # The scaled weight reads back whole, with GPTQ's integers, and is one of the grid's.
+    q, scales = core.readback(got[1])
+    assert np.array_equal(core.dequantize(q, scales), got[1])
+    assert np.array_equal(q, core.readback(b[2])[0])
+    assert any(np.array_equal(v, got[1]) for v in grid.values()) and len(grid) == 3
+    # Nothing to change: the file is left as it is.
+    assert ns["rescale_off_grid"](np, core, str(graph), grid, 32) == []
+    assert graph.read_bytes() == after
+
+
+def test_a_layer_kept_at_int8_but_not_found_in_the_graph_is_said_aloud(run, tmp_path):
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    prot = {"regex": "^(?:p1);$", "ops": ["p1"], "weights": 1, "missing_layers": ["v.0", "v.1"]}
+
+    def on_run(spec: dict[str, Any]) -> None:
+        run.answer = run._answer(spec)
+        run.answer["recipes"]["int4"].update(int4_weights=_gptq_answer(), protected=prot)
+        audit = run.answer["recipes"]["int4"]["dtype_audit"]
+        audit["weights"] = [
+            *([*r[:-1], False, r[-1]] for r in audit["weights"]),
+            ["FULLY_CONNECTED", "INT8", True, False, False, False, False, True, 1],
+        ]
+
+    run.on_run = on_run
+    result = run_vla_litert_export(_request(model, tmp_path, recipes=("int4",)))
+    said = "2 layer(s) int4 keeps at int8 were not found in the exported graph"
+    built = next(c for c in _every(result) if c.name == "vla litert build int4")
+    assert built.caveat is not None and said in built.caveat and "v.0, v.1" in built.caveat
+    report = json.loads((tmp_path / "out" / "int4" / CONVERT_RECORD_NAME).read_text("utf-8"))
+    assert any(said in x for x in report["limitations"])
+
+
+def _joining_policy(torch: Any, drift: float = 0.0) -> Any:
+    class Policy:
+        def __init__(self) -> None:
+            self.sizes: list[int] = []
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            n = batch["x"].shape[0]
+            self.sizes.append(n)
+            assert len(batch["task"]) == n and noise.shape[0] == n
+            return batch["x"] * 2 + noise + (drift if n > 1 else 0.0)
+
+    return Policy()
+
+
+def test_frames_are_joined_in_batches_each_keeping_its_own_noise():
+    torch = pytest.importorskip("torch")
+    ns = _script()
+    items = [({"x": torch.randn(1, 3), "task": [f"t{i}"]}, torch.randn(1, 3)) for i in range(5)]
+    got, how = ns["joined_batches"](torch, _joining_policy(torch), items, 2)
+    assert how == "frames joined in batches of at most 2"
+    assert [b["x"].shape[0] for b, _ in got] == [2, 2, 1]
+    assert [t for b, _ in got for t in b["task"]] == ["t0", "t1", "t2", "t3", "t4"]
+    assert torch.equal(torch.cat([n for _, n in got]), torch.cat([n for _, n in items]))
+    assert torch.equal(torch.cat([b["x"] for b, _ in got]), torch.cat([b["x"] for b, _ in items]))
+
+
+@pytest.mark.parametrize("drift", [0.01, float("nan")])
+def test_frames_whose_actions_move_when_joined_are_run_one_by_one(drift):
+    torch = pytest.importorskip("torch")
+    ns = _script()
+    items = [({"x": torch.randn(1, 3), "task": ["t"]}, torch.randn(1, 3)) for _ in range(4)]
+    got, how = ns["joined_batches"](torch, _joining_policy(torch, drift), items, 4)
+    assert got is items and how.startswith("frames run one by one: joined, the actions moved by")
+
+
+def test_frames_without_a_batch_axis_of_one_are_run_one_by_one():
+    torch = pytest.importorskip("torch")
+    ns = _script()
+    items = [({"x": torch.randn(3), "task": ["t"]}, torch.randn(1, 3)) for _ in range(4)]
+    got, how = ns["joined_batches"](torch, _joining_policy(torch), items, 4)
+    assert got is items and "no batch axis of 1" in how
+
+
+def test_protected_fully_connected_matches_exact_and_positive_scaled_weights(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    ns = _script()
+    rng = np.random.default_rng(7)
+    action_in = rng.standard_normal((8, 32)).astype(np.float32)
+    connector = rng.standard_normal((16, 64)).astype(np.float32)
+    other = rng.standard_normal((16, 64)).astype(np.float32)
+    # Converter folds sqrt(960) into connector; a negated one is the same
+    # layer by column scales of -1; another weight is unrelated.
+    scale = np.float32(np.sqrt(960.0))
+    weights = {
+        "exact_action": action_in,
+        "scaled_conn": (connector * scale).astype(np.float32),
+        "neg_conn": (-connector * scale).astype(np.float32),
+        "noisy_conn": (connector * scale + np.float32(5.0) * other).astype(np.float32),
+        "plain": other,
+    }
+    tensors, ops, buffers = _float_layout(np, weights)
+    # exact_action read by a second op (e.g. second Euler step).
+    tensors.append(_T("exact_action;out2", F32, [1, 8], 0))
+    ops.append(_Op(0, list(ops[0].inputs), output=len(tensors) - 1))
+    graph = tmp_path / "float.tflite"
+    graph.write_bytes(b"")
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    wanted = {
+        "action_in_proj": action_in,
+        "vlm_with_expert.vlm.model.connector.modality_projection.proj": connector,
+        "state_proj": rng.standard_normal((12, 32)).astype(np.float32),
+    }
+    got = ns["protected_fully_connected"](np, str(graph), wanted)
+    assert got["select"] == "protected" and got["weights"] == 3
+    assert got["ops"] == [
+        "exact_action;out",
+        "exact_action;out2",
+        "neg_conn;out",
+        "scaled_conn;out",
+    ]
+    assert got["matched_layers"] == [
+        "action_in_proj",
+        "vlm_with_expert.vlm.model.connector.modality_projection.proj",
+    ]
+    assert got["missing_layers"] == ["state_proj"]
+    by_tensor = {t["tensor"]: t for t in got["tensors"]}
+    assert by_tensor["exact_action"]["ops"] == 2 and by_tensor["exact_action"]["residual"] == 0.0
+    assert by_tensor["scaled_conn"]["scale"] == pytest.approx(float(scale), rel=1e-4)
+    assert by_tensor["scaled_conn"]["residual"] <= 1e-3
+
+
+def test_off_grid_and_build_recipe_exclude_protected_ops_and_apply_protected_int8(
+    monkeypatch, tmp_path
+):
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+    a, b = _on_grid(np, core, 1), _on_grid(np, core, 2)
+    connector = np.random.default_rng(3).standard_normal((4, 64)).astype(np.float32) * 30.0
+    weights = {
+        "gptq_a": a[2],
+        "scaled_b": (b[2] * np.float32(0.37)).astype(np.float32),
+        "connector": connector,
+    }
+    tensors, ops, buffers = _float_layout(np, weights)
+    graph = tmp_path / "gptq.tflite"
+    graph.write_bytes(b"")
+    _fake_file(monkeypatch, tensors, ops, buffers)
+    # Without excluding connector, off_grid picks up both scaled_b and connector; with exclude_ops
+    # it leaves connector to PROTECTED_INT8_RULE.
+    got = ns["off_grid_fully_connected"](
+        np, core, str(graph), {"m.a": a[2], "m.b": b[2]}, 32, exclude_ops={"connector;out"}
+    )
+    assert got["ops"] == ["scaled_b;out"] and got["weights"] == 1
+
+    quantized: list[Any] = []
+    seen_exclude: list[Any] = []
+    ns["quantizer_recipe"] = lambda rules: [{"base": rules}]
+
+    def fake_gen(src: str, select: str, block: int, exclude: Any = ()) -> dict[str, Any]:
+        seen_exclude.append((select, sorted(exclude)))
+        return {"select": select, "regex": f"^{select};$", "ops": [select]}
+
+    ns["generated_fully_connected"] = fake_gen
+    ns["quantize"] = lambda src, out, recipe: quantized.append((src, recipe))
+    entry = {
+        "generated": [
+            {"select": "unaligned", "block": 32, "rule": {"r": "unaligned_int8"}},
+            {"select": "single_block", "block": 32, "rule": {"r": "single_int4"}},
+        ],
+        "protected": {
+            "layers": ["action_in_proj", "connector"],
+            "rule": {"r": "protected_int8"},
+        },
+    }
+    protected = {"select": "protected", "regex": "^(?:connector;out);$", "ops": ["connector;out"]}
+    off = {"select": "off_grid", "regex": "^(?:scaled_b;out);$", "ops": ["scaled_b;out"]}
+    ns["build_recipe"](
+        {}, entry, "gptq.tflite", "readback.json", "out", (off, {"r": "octav"}), protected=protected
+    )
+    assert seen_exclude == [("unaligned", ["connector;out"]), ("single_block", ["connector;out"])]
+    assert quantized[0][1] == [
+        {"base": "readback.json"},
+        {"r": "unaligned_int8", "regex": "^unaligned;$"},
+        {"r": "single_int4", "regex": "^single_block;$"},
+        {"r": "protected_int8", "regex": "^(?:connector;out);$"},
+        {"r": "octav", "regex": "^(?:scaled_b;out);$"},
+    ]
+
+
+def test_recipe_answer_marks_protected_ops_for_weight_audit_and_records_protected(
+    monkeypatch, tmp_path
+):
+    np = pytest.importorskip("numpy")
+    ns = _script()
+    ns["quantizer_recipe"] = lambda rules: [{"base": rules}]
+    ns["quantize"] = lambda src, out, recipe: Path(out).write_bytes(b"tfl")
+    ns["gptq_core"] = lambda: "core"
+    ns["parity"] = lambda *a: {"max_abs": 1.0}
+    ns["audit"] = lambda out: {}
+    seen: dict[str, Any] = {}
+
+    def fake_protected(np_: Any, path: str, weights: Any) -> dict[str, Any]:
+        seen["protected_path"] = path
+        seen["protected_keys"] = sorted(weights)
+        return {
+            "select": "protected",
+            "ops": ["p1;out", "p2;out"],
+            "weights": 2,
+            "matched_layers": sorted(weights),
+            "missing_layers": [],
+            "regex": "^(?:p1;out|p2;out);$",
+            "tensors": [],
+        }
+
+    def fake_off(np_: Any, core: Any, path: str, grid: Any, block: int, exclude_ops: Any = ()):
+        seen["off_excluded"] = sorted(exclude_ops)
+        return {"select": "off_grid", "regex": None, "ops": [], "weights": 0, "tensors": []}
+
+    def fake_weight_audit(out: Any, block: int, marked: Any = None) -> list[Any]:
+        seen["marked"] = sorted(marked) if marked is not None else None
+        return []
+
+    ns["protected_fully_connected"] = fake_protected
+    ns["off_grid_fully_connected"] = fake_off
+    ns["grid_check"] = lambda *a, **kw: {**BUNDLE_OK, "absent": []}
+    ns["absent_explained"] = lambda absent, o: {
+        "scaled": [],
+        "not_in_graph": [],
+        "unexplained": [],
+    }
+    ns["weight_audit"] = fake_weight_audit
+    entry = {
+        "out": str(tmp_path / "int4" / "model.tflite"),
+        "quantizer": "int4.json",
+        "generated": None,
+        "protected": {"layers": ["action_in_proj", "state_proj"], "rule": {"r": "prot"}},
+        "weight_block": 32,
+        "gptq": {"readback": "readback.json", "off_grid_rule": {"r": "octav"}},
+    }
+    spec = {"float": "float.tflite", "gptq_float": "gptq.tflite", "seed": 0, "threads": 1}
+    pweights = {
+        "action_in_proj": np.zeros((4, 32), np.float32),
+        "state_proj": np.zeros((4, 32), np.float32),
+    }
+    got = ns["recipe_answer"](
+        spec,
+        entry,
+        np,
+        [],
+        [],
+        7,
+        {"method": "gptq", "grid": {}, "protected_weights": pweights},
+        protected_weights=pweights,
+    )
+    assert seen["protected_path"] == "gptq.tflite"
+    assert seen["off_excluded"] == ["p1;out", "p2;out"]
+    assert seen["marked"] == ["p1;out", "p2;out"]
+    assert got["protected"]["weights"] == 2
+    assert "protected_weights" not in got["int4_weights"]
+    json.dumps(got)
+
+
+def test_weight_audit_and_audit_verdict_enforce_int8_on_protected_weights(run, tmp_path):
+    # 9-field rows: [op, dtype, quantized, blockwise, unaligned, single_block, flattening,
+    #                protected, count].
+    base = {
+        "tensors_by_dtype": {"FLOAT32": 200, "INT4": 450, "INT8": 140},
+        "constants_by_dtype": {"FLOAT32": 100, "INT4": 225, "INT8": 71},
+        "constant_bytes_by_dtype": {"FLOAT32": 1000, "INT4": 2000, "INT8": 1000},
+        "quantized_constants_by_dtype": {"INT4": 225, "INT8": 71},
+        "blockwise_constants_by_dtype": {"INT4": 225},
+        "ops": {"FULLY_CONNECTED": 400},
+        "operators": 400,
+        "subgraphs": 1,
+        "file_bytes": 1000,
+        "weights": [
+            ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, False, 1],
+            ["FULLY_CONNECTED", "INT4", True, True, False, False, False, False, 225],
+            ["FULLY_CONNECTED", "INT8", True, False, True, False, False, False, 64],
+            ["FULLY_CONNECTED", "INT8", True, False, False, True, False, True, 2],
+            ["FULLY_CONNECTED", "INT8", True, False, True, False, True, True, 2],
+            ["FULLY_CONNECTED", "INT8", True, False, False, False, False, True, 2],
+        ],
+    }
+    assert vla_litert.audit_verdict("int4", base, protected=True).outcome is Outcome.PASSED
+    # Protected weight written as INT4 blockwise or channelwise or FLOAT32 must FAIL.
+    for bad_row in (
+        ["FULLY_CONNECTED", "INT4", True, True, False, False, False, True, 1],
+        ["FULLY_CONNECTED", "INT4", True, False, False, True, False, True, 2],
+        ["FULLY_CONNECTED", "FLOAT32", False, False, False, False, False, True, 1],
+    ):
+        bad = {**base, "weights": [*base["weights"][:-1], bad_row]}
+        check = vla_litert.audit_verdict("int4", bad, protected=True)
+        assert check.outcome is Outcome.FAILED, check.detail
+        assert "protected" in check.detail
+    # If protected ops were expected but audit emitted 8-field rows (unmarked), fail/unchecked.
+    eight_field = {
+        **base,
+        "weights": [
+            ["EMBEDDING_LOOKUP", "INT8", True, False, False, False, False, 1],
+            ["FULLY_CONNECTED", "INT4", True, True, False, False, False, 225],
+        ],
+    }
+    assert vla_litert.audit_verdict("int4", eight_field, protected=True).outcome is (
+        Outcome.UNCHECKED
+    )
+    # recipe_rules places PROTECTED_INT8_RULE between generated rules and off_grid rule.
+    prot = {"regex": "^(?:p1);$", "ops": ["p1"], "weights": 1}
+    off = {"regex": "^(?:o1);$", "ops": ["o1"], "weights": 1}
+    rules = vla_litert.recipe_rules(
+        "int4",
+        [{"ops": ["u1"], "regex": "^(?:u1);$"}, {"ops": [], "regex": None}],
+        readback=True,
+        off_grid=off,
+        protected=prot,
+    )
+    assert rules is not None
+    assert rules[-3] == {**vla_litert.UNALIGNED_INT8_RULE, "regex": "^(?:u1);$"}
+    assert rules[-2] == {**vla_litert.PROTECTED_INT8_RULE, "regex": "^(?:p1);$"}
+    assert rules[-1] == {**vla_litert.off_grid_rule(), "regex": "^(?:o1);$"}
+
+    # End-to-end publication records protected_int8 and recipe_rules, and rejects INT4 on protected.
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+
+    def on_run_ok(spec: dict[str, Any]) -> None:
+        answer = run._answer(spec)
+        answer["recipes"]["int4"]["int4_weights"] = _gptq_answer()
+        answer["recipes"]["int4"]["protected"] = prot
+        answer["recipes"]["int4"]["dtype_audit"] = base
+        run.answer = answer
+
+    run.on_run = on_run_ok
+    result = run_vla_litert_export(_request(model, tmp_path, recipes=("int4",)))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert "1 protected fully connected weight(s)" in _detail(result, "vla litert build int4")
+    report = json.loads((tmp_path / "out" / "int4" / CONVERT_RECORD_NAME).read_text("utf-8"))
+    assert report["protected_int8"] == prot
+    assert report["recipe_rules"][-1] == {**vla_litert.PROTECTED_INT8_RULE, "regex": "^(?:p1);$"}
+
+    bad_out = tmp_path / "out_bad"
+
+    def on_run_bad(spec: dict[str, Any]) -> None:
+        answer = run._answer(spec)
+        answer["recipes"]["int4"]["int4_weights"] = _gptq_answer()
+        answer["recipes"]["int4"]["protected"] = prot
+        answer["recipes"]["int4"]["dtype_audit"] = {
+            **base,
+            "weights": [
+                *base["weights"][:-1],
+                ["FULLY_CONNECTED", "INT4", True, True, False, False, False, True, 1],
+            ],
+        }
+        run.answer = answer
+
+    run.on_run = on_run_bad
+    bad_res = run_vla_litert_export(
+        vla_litert.VlaLitertExportRequest(model=str(model), output_dir=bad_out, recipes=("int4",))
+    )
+    assert _checks(bad_res)["vla litert dtype audit int4"] == "failed"
+    assert not (bad_out / "int4").exists()
+
+
+# ---------------------------------------------------------------------------
+# Sequential group-by-group GPTQ (shared by LiteRT and ONNX)
+# ---------------------------------------------------------------------------
+
+
+def _quantise_in_place(torch: Any, np: Any, core: Any, targets: dict[str, Any]):
+    """Test helper: GPTQ a shared-input group in place using core.inverse_factor."""
+    seen_groups: list[tuple[list[str], Any]] = []
+
+    def quantise(names: list[str], h: Any) -> None:
+        seen_groups.append((list(names), None if h is None else h.copy()))
+        hinv = None if h is None or not np.any(np.diag(h)) else core.inverse_factor(h)
+        for name in names:
+            module = targets[name]
+            w = module.weight.detach().to(torch.float32).numpy().copy()
+            q, s = core.rtn(w) if hinv is None else core.gptq(w, h, hinv=hinv)
+            q, _ = core.make_recoverable(q, s, w)
+            module.weight.data.copy_(torch.from_numpy(core.dequantize(q, s)))
+
+    return seen_groups, quantise
+
+
+def test_sequential_gptq_quantizes_upstream_layer_before_measuring_downstream_hessian():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class Chain(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q = torch.nn.Linear(64, 64, bias=False)
+            self.k = torch.nn.Linear(64, 64, bias=False)
+            self.o = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return self.o(torch.relu(self.q(x) + self.k(x)))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["x"])
+
+    torch.manual_seed(0)
+    m_seq = Chain().eval()
+    m_float = Chain().eval()
+    m_float.load_state_dict(m_seq.state_dict())
+    batches = [{"x": torch.randn(4, 64)} for _ in range(4)]
+
+    # Single-pass float Hessians for comparison.
+    float_targets = {"q": m_float.q, "k": m_float.k, "o": m_float.o}
+    float_h, _, _ = ns["input_hessians"](
+        torch, np, Policy(m_float), float_targets, iter(batches), 0
+    )
+
+    # Sequential GPTQ: [q, k] share one input and are quantized before `o` is measured.
+    seq_targets = {"q": m_seq.q, "k": m_seq.k, "o": m_seq.o}
+    seen_groups, quantise = _quantise_in_place(torch, np, core, seq_targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m_seq), seq_targets, iter(batches), 0, quantise
+    )
+    assert frames == 4 and counts == {"q": 16, "k": 16, "o": 16}
+    assert "sequential" in mode
+    assert [g for g, _ in seen_groups] == [["q", "k"], ["o"]]
+    # `o`'s Hessian must equal 2/N X_q^T X_q from the QUANTIZED q & k, NOT the float ones.
+    with torch.no_grad():
+        xq = torch.cat([torch.relu(m_seq.q(b["x"]) + m_seq.k(b["x"])) for b in batches]).double()
+    expected_h_o = (2.0 / len(xq)) * (xq.T @ xq).numpy()
+    measured_h_o = seen_groups[1][1]
+    assert np.allclose(measured_h_o, expected_h_o, atol=1e-5)
+    assert not np.allclose(measured_h_o, float_h["o"], atol=1e-3)
+
+
+def test_sequential_gptq_replays_modulelist_and_falls_back_when_replay_mismatches():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any, mask: Any = None) -> Any:
+            return x + self.b(torch.relu(self.a(x)))
+
+    class Tower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block(), Block()])
+            self.head = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, imgs: list[Any]) -> Any:
+            outs = []
+            for img in imgs:
+                h = img
+                for blk in self.blocks:
+                    h = blk(h, mask=None)
+                outs.append(h)
+            return self.head(outs[0] + outs[1])
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["imgs"])
+
+    torch.manual_seed(1)
+    m = Tower().eval()
+    batches = [{"imgs": [torch.randn(3, 64), torch.randn(3, 64)]} for _ in range(3)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 3 and "blocks" in mode
+    # 2 cameras x 3 frames x 3 tokens = 18 rows per vision block; 3 frames x 3 tokens = 9 for head.
+    assert counts["blocks.0.a"] == 18 and counts["blocks.2.b"] == 18 and counts["head"] == 9
+    assert [g for g, _ in seen] == [
+        ["blocks.0.a"],
+        ["blocks.0.b"],
+        ["blocks.1.a"],
+        ["blocks.1.b"],
+        ["blocks.2.a"],
+        ["blocks.2.b"],
+        ["head"],
+    ]
+
+    # When an external residual is added between ModuleList children, replay verification fails
+    # cleanly and falls back to the general sequential loop.
+    class SideChannelTower(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+
+        def forward(self, imgs: list[Any]) -> Any:
+            h = self.blocks[0](imgs[0])
+            h = h + 10.0 * imgs[1]  # not produced by blocks[0]
+            return self.blocks[1](h)
+
+    torch.manual_seed(2)
+    m_bad = SideChannelTower().eval()
+    bad_targets = {n: mod for n, mod in m_bad.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen_bad, quantise_bad = _quantise_in_place(torch, np, core, bad_targets)
+    _, bad_counts, bad_mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m_bad), bad_targets, iter(batches), 0, quantise_bad
+    )
+    assert bad_counts == {
+        "blocks.0.a": 9,
+        "blocks.0.b": 9,
+        "blocks.1.a": 9,
+        "blocks.1.b": 9,
+    }
+    assert "replayed" not in bad_mode or "blocks" not in bad_mode.split("fallback")[0]
+    # blocks.1.a must still see blocks.0's quantized output + 10 * imgs[1]!
+    with torch.no_grad():
+        x1 = torch.cat([m_bad.blocks[0](b["imgs"][0]) + 10.0 * b["imgs"][1] for b in batches])
+    expected = (2.0 / len(x1)) * (x1.double().T @ x1.double()).numpy()
+    assert np.allclose(seen_bad[2][1], expected, atol=1e-5)
+
+
+def test_sequential_gptq_memoizes_embed_prefix_and_prefix_kv_cache_without_mutation():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class VisionBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return x + torch.relu(self.proj(x))
+
+    class SubLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q = torch.nn.Linear(64, 64, bias=False)
+            self.o = torch.nn.Linear(64, 64, bias=False)
+
+    class VlmWithExpert(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.text_layers = torch.nn.ModuleList([SubLayer(), SubLayer()])
+            self.expert_layers = torch.nn.ModuleList([SubLayer(), SubLayer()])
+            self.call0_count = 0
+
+        def forward(self, prefix: Any = None, suffix: Any = None, past_key_values: Any = None):
+            if past_key_values is None:
+                self.call0_count += 1
+                h = prefix
+                cache = {}
+                for idx, layer in enumerate(self.text_layers):
+                    h = layer.o(torch.relu(layer.q(h)))
+                    cache[idx] = {"k": h.clone()}
+                return h, cache
+            # Mutate the passed cache in place to ensure deep-cloning protects cached copies!
+            h = suffix
+            for idx, layer in enumerate(self.expert_layers):
+                past_key_values[idx]["k"].add_(0.25)
+                h = layer.o(torch.relu(layer.q(h + past_key_values[idx]["k"])))
+            return h, past_key_values
+
+    class MiniSmolVLA(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision = torch.nn.ModuleList([VisionBlock(), VisionBlock()])
+            self.vlm_with_expert = VlmWithExpert()
+            self.ep_count = 0
+
+        def embed_prefix(self, img: Any) -> Any:
+            self.ep_count += 1
+            h = img
+            for blk in self.vision:
+                h = blk(h)
+            return h
+
+        def sample_actions(self, img: Any, noise: Any) -> Any:
+            prefix = self.embed_prefix(img)
+            _, kv = self.vlm_with_expert(prefix=prefix, past_key_values=None)
+            x = noise
+            for _ in range(3):
+                v, _ = self.vlm_with_expert(suffix=x, past_key_values=kv)
+                x = x + 0.1 * v
+            return x
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 64})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model.sample_actions(batch["img"], noise)
+
+    torch.manual_seed(3)
+    m = MiniSmolVLA().eval()
+    m_plain = MiniSmolVLA().eval()
+    m_plain.load_state_dict(m.state_dict())
+    batches = [{"img": torch.randn(1, 2, 64)} for _ in range(4)]
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    stage_c_calls = {"before": None}
+    _, raw_quantise = _quantise_in_place(torch, np, core, targets)
+
+    def tracking_quantise(names: list[str], h: Any) -> None:
+        if stage_c_calls["before"] is None and names[0].startswith("vlm_with_expert.expert_layers"):
+            stage_c_calls["before"] = m.vlm_with_expert.call0_count
+        raw_quantise(names, h)
+
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m), targets, iter(batches), 0, tracking_quantise
+    )
+    assert frames == 4
+    assert "embed_prefix" in mode and "vlm_with_expert[0]" in mode
+    # Vision & text see 1 call/frame (8 rows); expert sees 3 Euler steps/frame (24 rows).
+    assert counts["vision.0.proj"] == 8
+    assert counts["vlm_with_expert.text_layers.0.q"] == 8
+    assert counts["vlm_with_expert.expert_layers.1.o"] == 24
+    # Memoization avoided running embed_prefix on text/expert groups and vlm_with_expert[0] on
+    # groups 2..4 of Stage C (0 extra prefix calls after group 1 populated the cache).
+    assert m.ep_count < 16
+    assert stage_c_calls["before"] is not None
+    assert m.vlm_with_expert.call0_count == stage_c_calls["before"]
+
+    # Compare final quantized weights against an identical policy without embed_prefix/vlm names
+    # (so no memoization runs): results must match despite in-place KV cache mutation.
+    class UnmemoizedPolicy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 64})()
+
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.inner.sample_actions(batch["img"], noise)
+
+    plain_targets = {
+        n: mod for n, mod in m_plain.named_modules() if isinstance(mod, torch.nn.Linear)
+    }
+    _, plain_quantise = _quantise_in_place(torch, np, core, plain_targets)
+    _, _, plain_mode = ns["sequential_gptq"](
+        torch, np, core, UnmemoizedPolicy(m_plain), plain_targets, iter(batches), 0, plain_quantise
+    )
+    assert "memoized" not in plain_mode
+    for name in targets:
+        assert torch.equal(targets[name].weight, plain_targets[name].weight), name
+
+
+def test_sequential_gptq_restores_weights_and_wrappers_on_error():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class Two(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = torch.nn.Linear(64, 64, bias=False)
+            self.b = torch.nn.Linear(64, 64, bias=False)
+
+        def embed_prefix(self, x: Any) -> Any:
+            return torch.relu(self.a(x))
+
+        def forward(self, x: Any) -> Any:
+            return self.b(self.embed_prefix(x))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["x"])
+
+    torch.manual_seed(4)
+    m = Two().eval()
+    orig_a = m.a.weight.detach().clone()
+    orig_b = m.b.weight.detach().clone()
+    orig_ep = m.embed_prefix
+    targets = {"a": m.a, "b": m.b}
+    calls = 0
+
+    def failing_quantise(names: list[str], h: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("boom on second group")
+        m.a.weight.data.zero_()
+
+    with pytest.raises(RuntimeError, match="boom on second group"):
+        ns["sequential_gptq"](
+            torch,
+            np,
+            core,
+            Policy(m),
+            targets,
+            iter([{"x": torch.randn(2, 64)}]),
+            0,
+            failing_quantise,
+        )
+    assert torch.equal(m.a.weight, orig_a)
+    assert torch.equal(m.b.weight, orig_b)
+    assert m.embed_prefix == orig_ep
+
+
+def test_sequential_gptq_handles_tuple_kwarg_modulelist_unreached_and_memo_fallback():
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    core = _core()
+    ns = _script()
+
+    class TupleBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, hidden_states: Any, mask: Any = None) -> tuple[Any]:
+            return (hidden_states + torch.relu(self.lin(hidden_states)),)
+
+    class TrickyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enc = torch.nn.ModuleList([TupleBlock(), TupleBlock()])
+            self.tail = torch.nn.Linear(64, 64, bias=False)
+            self.dead = torch.nn.Linear(64, 64, bias=False)
+            self.nonce = 0
+
+        def embed_prefix(self, x: Any) -> Any:
+            # Non-deterministic output forces embed_prefix memoization verification to reject.
+            self.nonce += 1
+            h = x
+            for blk in self.enc:
+                (h,) = blk(hidden_states=h, mask=None)
+            return h + float(self.nonce) * 0.5
+
+        def forward(self, x: Any) -> Any:
+            return self.tail(self.embed_prefix(x))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["x"])
+
+    torch.manual_seed(6)
+    m = TrickyModel().eval()
+    orig_ep = m.embed_prefix
+    targets = {n: mod for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear)}
+    seen, quantise = _quantise_in_place(torch, np, core, targets)
+    batches = [{"x": torch.randn(2, 64)} for _ in range(3)]
+    frames, counts, mode = ns["sequential_gptq"](
+        torch, np, core, Policy(m), targets, iter(batches), 0, quantise
+    )
+    assert frames == 3
+    assert "replayed ModuleList(s): enc" in mode
+    assert "embed_prefix memoization verification mismatched" in mode
+    assert m.embed_prefix == orig_ep
+    assert counts == {"enc.0.lin": 6, "enc.1.lin": 6, "tail": 6, "dead": 0}
+    assert seen[-1][0] == ["dead"] and seen[-1][1] is None

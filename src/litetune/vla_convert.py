@@ -37,22 +37,24 @@ Recipes, each a rewrite of the fp32 export:
   every MatMul with a constant weight as `MatMulNBits` (`INT8_NBITS`) with `accuracy_level` 4,
   which lets ONNX Runtime quantize each MatMulNBits' float32 input to int8, in the same blocks,
   to compute it; the graph's inputs, outputs and other operators stay float32.
-- `int4`, weight-only int4: every MatMul and Gemm that reads a constant weight (`weight_sites`,
-  through a Transpose or not) becomes a com.microsoft `MatMulNBits`, 4 bits, symmetric, blocks
-  of `INT4_BLOCK` input columns (a width 32 does not divide, SmolVLA's 720-wide action expert,
-  padded to whole blocks, as MatMulNBits stores it), one float32 scale per row and block, no
-  zero points, `accuracy_level` unset, each weight packed once
-  for all the flow-matching steps that read it; the other float32 initializers as `fp16` writes
-  them. The integers are computed by GPTQ, as `convert litertlm`'s int4 computes them for a
-  SmolVLA policy (`vla_litert.GPTQ_CALIBRATION_SOURCE`, `gptq_core`): 256 frames of the
-  training episodes of the split `tune` recorded, through the policy's own preprocessor and
-  `predict_action_chunk`, give each linear layer's input Hessian. The graph's weights are the
-  torch layers' own (the exporter folds nothing into them; each is matched to its layer by
-  value), so GPTQ's integers are written as they are, with no readback. Without a split
-  (`convert onnx` takes no `--calibration-data`, so a policy that is not a tune output has
-  none) or when GPTQ cannot run, they are rounded to nearest, and the int4 check says so with
-  `!`: rounded int4 cost `lerobot/smolvla_libero` 0.3725 of LIBERO task success in LiteRT, GPTQ
-  0.07 (docs/formats.md, "int4 by GPTQ for a VLA policy").
+- `int4`, weight-only int4 with some layers at 8 bits: every MatMul and Gemm that reads a constant
+  weight (`weight_sites`, through a Transpose or not) becomes a com.microsoft `MatMulNBits` in
+  symmetric blocks of `INT4_BLOCK` input columns (a width 32 does not divide, SmolVLA's 720-wide
+  action expert, padded to whole blocks, as MatMulNBits stores it), one float32 scale per row and
+  block, no zero points, `accuracy_level` unset, each weight packed once for all the flow-matching
+  steps that read it. The layers `vla_litert.PROTECTED_INT8` names are 8 bits, the rest 4, and the
+  other float32 initializers as `fp16` writes them. `convert litertlm` keeps the same layers at
+  int8, and the 720-wide ones too, which its blocks do not divide. The 4-bit integers are
+  computed by GPTQ, as `convert litertlm`'s int4 computes them for a SmolVLA policy
+  (`vla_litert.GPTQ_CALIBRATION_SOURCE`, `gptq_core`): 256 frames of the training episodes of the
+  split `tune` recorded, drawn evenly over the tasks, through the policy's own preprocessor and
+  `predict_action_chunk`, give each linear layer's input Hessian, group by group, each group read
+  with the ones before it already quantized (`sequential_gptq`).
+  The graph's weights are the torch layers' own (the exporter folds nothing into them; each is
+  matched to its layer by value), so GPTQ's integers are written as they are, with no readback.
+  Without a split (`convert onnx` takes no `--calibration-data`, so a policy that is not a tune
+  output has none) or when GPTQ cannot run, the 4-bit weights are rounded to nearest, and the int4
+  check says so with `!`.
 
 Each recipe's graph is run in ONNX Runtime's CPU
 provider against torch CPU fp32 on `PARITY_INPUTS` seeded random inputs with the same noise, and
@@ -904,6 +906,42 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
                 f"weights are still float32: {shown_left}",
                 observed=dict(audit),
             )
+    if recipe == "int4":
+        by_bits = audit.get("matmul_nbits_by_bits")
+        by_block = audit.get("matmul_nbits_by_block")
+        if not (isinstance(by_bits, dict) and all(_count(v) for v in by_bits.values())):
+            return Check.unchecked(
+                name, "the dtype audit does not say the bit-widths of int4's MatMulNBits"
+            )
+        if not (isinstance(by_block, dict) and all(_count(v) for v in by_block.values())):
+            return Check.unchecked(
+                name, "the dtype audit does not say the block sizes of int4's MatMulNBits"
+            )
+        if (
+            sum(by_bits.values()) != nbits
+            or not set(by_bits) <= {"4", "8"}
+            or by_bits.get("4", 0) == 0
+        ):
+            return Check.failed(
+                name,
+                f"requested int4, and the written graph's {nbits} MatMulNBits node(s) have "
+                f"unexpected bit-widths (by bits: {by_bits}), where int4 requires 4-bit nodes "
+                "and 8-bit nodes only",
+                observed=dict(audit),
+            )
+        if by_block != {str(INT4_BLOCK): nbits}:
+            return Check.failed(
+                name,
+                f"requested int4 in blocks of {INT4_BLOCK}, and the written graph's MatMulNBits "
+                f"node(s) have block sizes {by_block}",
+                observed=dict(audit),
+            )
+        prot = f", {by_bits['8']} 8-bit" if by_bits.get("8") else ""
+        return Check.passed(
+            name,
+            f"{by_bits['4']} 4-bit{prot} MatMulNBits in blocks of {INT4_BLOCK}; "
+            f"initializers: {shown}",
+        )
     return Check.passed(name, f"{quant} quantization operator(s); initializers: {shown}")
 
 
@@ -987,6 +1025,16 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
     without = record.get("weights_without_layer")
     if not isinstance(without, list):
         return Check.unchecked(name, "the script's account does not list the unmatched weights")
+    from litetune.vla_litert import protected_missing
+
+    lost = record.get("protected_missing")
+    lost_note = protected_missing(lost) if isinstance(lost, list) and lost else None
+    protected = record.get("protected_weights")
+    kept_note = (
+        f"; {len(protected)} weight(s) kept at 8 bits"
+        if isinstance(protected, list) and protected
+        else ""
+    )
     unmatched = (
         f"; {len(without)} weight(s) no single torch layer equals, rounded to nearest"
         if without
@@ -998,9 +1046,12 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
             Check.passed(
                 name,
                 f"{weights} weights in MatMulNBits, rounded to nearest, GPTQ skipped: {reason}"
+                + kept_note
                 + unmatched,
             ),
-            caveat=int4_gptq.rounded_caveat(reason if isinstance(reason, str) else None),
+            caveat=_joined(
+                int4_gptq.rounded_caveat(reason if isinstance(reason, str) else None), lost_note
+            ),
         )
     rounded = record.get("weights_rounded")
     frames, episodes = record.get("frames"), record.get("episodes")
@@ -1009,16 +1060,20 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
     passed = Check.passed(
         name,
         f"{weights} weights in MatMulNBits, the file holding each as written; by GPTQ on "
-        f"{frames} frames of {episodes} training episodes"
+        f"{frames} frames of {episodes} training episodes of {record.get('tasks')} task(s)"
+        + kept_note
         + (f"; {len(rounded)} rounded to nearest, never reached" if rounded else "")
         + unmatched,
     )
     left = len(rounded) + len(without)
-    if not left:
+    some = int4_gptq.rounded_caveat(partly_rounded(left, weights)) if left else None
+    if not (some or lost_note):
         return passed
-    return dataclasses.replace(
-        passed, caveat=int4_gptq.rounded_caveat(partly_rounded(left, weights))
-    )
+    return dataclasses.replace(passed, caveat=_joined(some, lost_note))
+
+
+def _joined(*said: str | None) -> str:
+    return "; ".join(x for x in said if x)
 
 
 def partly_rounded(left: int, weights: Any) -> str:
@@ -1043,10 +1098,10 @@ def rounded_limitation(record: Mapping[str, Any]) -> str | None:
     return f"{said}. {ROUNDED_COST}"
 
 
-# What rounding cost on the LiteRT path (docs/formats.md, "int4 by GPTQ for a VLA policy").
+# What GPTQ is for (MEASUREMENTS.md, "Task success in LIBERO" and "int4 with int8 layers").
 ROUNDED_COST: Final = (
-    "Rounded int4 cost lerobot/smolvla_libero 0.3725 of LIBERO task success in convert litertlm's "
-    "file, GPTQ 0.0700 (MEASUREMENTS.md)"
+    "With every weight rounded to int4, lerobot/smolvla_libero lost 0.3725 of its LIBERO task "
+    "success in convert litertlm's file; by GPTQ int4 costs nothing that resolves (MEASUREMENTS.md)"
 )
 
 
@@ -1221,7 +1276,7 @@ def script_spec(
     (`vla_litert.calibration_spec`) or why there are none. The fp32 export is always written
     (every other recipe is made from it) and is discarded with the staging folder when fp32 was
     not asked for."""
-    from litetune.vla_litert import calibration_spec
+    from litetune.vla_litert import PROTECTED_INT8, calibration_spec
 
     dirs = {r: str(staging.out(r)) for r in ("fp32", *request.recipes)}
     calibration = (
@@ -1239,6 +1294,7 @@ def script_spec(
         "int8": dict(INT8_NBITS),
         "fold_tolerance": FOLD_TOLERANCE,
         "block": INT4_BLOCK,
+        "protected_layers": list(PROTECTED_INT8),
         "half_min_elements": HALF_MIN_ELEMENTS,
         "calibration": calibration,
         "calibration_reason": (
@@ -1376,6 +1432,11 @@ def _finish_one(
             if held.outcome is not Outcome.PASSED:
                 _stop(export.checks, events, held)
             _add(export.checks, events, held)
+            from litetune.vla_litert import protected_missing
+
+            missing = export.int4.get("protected_missing")
+            if isinstance(missing, list) and missing:
+                export.limitations.append(protected_missing(missing))
             said = rounded_limitation(export.int4)
             if said:
                 export.limitations.append(said)
@@ -1431,8 +1492,8 @@ BUILT_HOW: Final[Mapping[str, str]] = {
     f"{INT8_NBITS['block_size']}, accuracy_level {INT8_NBITS['accuracy_level']}: int8 compute "
     "inside each MatMulNBits, float32 everywhere else), external data",
     "int4": "the fp32 export with every constant MatMul/Gemm weight in MatMulNBits (4 bits, "
-    f"symmetric, blocks of {INT4_BLOCK}) and its other large initializers in float16, external "
-    "data",
+    f"symmetric, blocks of {INT4_BLOCK}, the layers PROTECTED_INT8 "
+    "names at 8 bits) and its other large initializers in float16, external data",
 }
 
 
@@ -1493,7 +1554,7 @@ def folder_report(
     needles: Sequence[bytes],
 ) -> dict[str, Any]:
     """The convert.json written into a recipe's folder, with no local path in it."""
-    from litetune.vla_litert import _no_local
+    from litetune.vla_litert import PROTECTED_INT8, _no_local
 
     def local(text: str) -> bool:
         return any(n in text.encode("utf-8") for n in needles)
@@ -1549,6 +1610,8 @@ def folder_report(
                 else {
                     "domain": "com.microsoft",
                     "bits": 4,
+                    "protected_bits": 8,
+                    "protected_layers": list(PROTECTED_INT8),
                     "block_size": INT4_BLOCK,
                     "symmetric": True,
                     "zero_points": None,
@@ -2318,7 +2381,24 @@ def layer_of(np, torch, policy, model, layouts):
     return out
 
 
-def on_grid(np, core, w, h):
+def padded_hessian(np, core, h):
+    """Pad Hessian `h` (K, K) to whole blocks of `core.GROUP` for MatMulNBits.
+    The padded columns' diagonal is the real columns' mean: gptq_core damps by a share of the
+    diagonal's mean, which zeros there would change, and it would set zero entries to 1.0.
+    The padding stays uncorrelated with the weight's columns, so nothing is spread into it."""
+    k = h.shape[0]
+    kp = -(-k // core.GROUP) * core.GROUP
+    if kp == k:
+        return h
+    hp = np.zeros((kp, kp), dtype=np.float64)
+    hp[:k, :k] = h
+    real = np.diag(h)
+    live = real[real > 0]
+    hp[np.arange(k, kp), np.arange(k, kp)] = float(live.mean()) if live.size else 1.0
+    return hp
+
+
+def on_grid(np, core, w, h, hinv=None):
     """GPTQ of `w` (N, K) on the block-32 int4 grid with the input Hessian `h`, or round to
     nearest without one. A K that 32 does not divide is padded with zero columns to whole
     blocks, as MatMulNBits stores it; a zero column of the Hessian is one GPTQ sets to zero and
@@ -2330,15 +2410,8 @@ def on_grid(np, core, w, h):
     if h is None or not np.any(np.diag(h)):
         q, s = core.rtn(padded)
         return q, s, "round_to_nearest"
-    hp = np.zeros((kp, kp), dtype=np.float64)
-    hp[:k, :k] = h
-    # The padded columns' diagonal is the real columns' mean: gptq_core damps by a share of the
-    # diagonal's mean, which zeros there would change, and it would set zero entries to 1.0.
-    # The padding stays uncorrelated with the weight's columns, so nothing is spread into it.
-    real = np.diag(h)
-    live = real[real > 0]
-    hp[np.arange(k, kp), np.arange(k, kp)] = float(live.mean()) if live.size else 1.0
-    q, s = core.gptq(padded, hp)
+    hp = padded_hessian(np, core, h)
+    q, s = core.gptq(padded, hp, hinv=hinv)
     return q, s, "gptq"
 
 
@@ -2359,6 +2432,36 @@ def unpack_int4(np, packed, n, kp):
     return np.stack([lo, hi], axis=-1).reshape(n, kp).astype(np.int8)
 
 
+def on_grid_int8(np, w, block):
+    """Symmetric 8-bit block-`block` quantization of `w` (N, K) for MatMulNBits: K padded with
+    zeros to whole blocks, one float32 scale max(|block|)/127 per row and block, integers in
+    [-128, 127]. Returns (integers (N, Kp) int8, scales (N, Kp/block) float32)."""
+    n, k = w.shape
+    kp = -(-k // block) * block
+    padded = np.zeros((n, kp), dtype=np.float32)
+    padded[:, :k] = w
+    blocks = padded.reshape(n, kp // block, block)
+    scales = (np.abs(blocks).max(axis=2) / np.float32(127.0)).astype(np.float32)
+    safe = np.where(scales > 0, scales, np.float32(1.0))
+    q = np.clip(
+        np.where(scales[..., None] > 0, np.rint(blocks / safe[..., None]), 0), -128, 127
+    ).astype(np.int8)
+    return q.reshape(n, kp), scales
+
+
+def pack_int8(np, q, scales, block):
+    """MatMulNBits' B and scales for symmetric 8-bit integers q (N, Kp) in [-128, 127]: each
+    stored as q + 128 (the default zero point, 2^(bits-1), with no zero_points input); B is
+    (N, Kp/block, block) uint8 and scales (N*Kp/block,) float32, row-major."""
+    n, kp = q.shape
+    b = (q.astype(np.int16) + 128).astype(np.uint8).reshape(n, kp // block, block)
+    return b, scales.astype(np.float32).reshape(-1)
+
+
+def unpack_int8(np, packed, n, kp):
+    return (packed.astype(np.int16) - 128).reshape(n, kp).astype(np.int8)
+
+
 def digest(np, *arrays):
     import hashlib
 
@@ -2376,13 +2479,19 @@ def gptq_failed(exc):
     return f"{head[:600]}\n…{traceback.format_exc()[-900:]}"
 
 
-def place_on_grid(np, core, layers, hessians):
-    """Every weight on the int4 grid: by GPTQ where its layer has a Hessian, else rounded.
-    Returns (grid {weight: (q, s, K)}, the weights of a layer that were rounded, the summed
-    Hessian-weighted errors of GPTQ and of rounding over the GPTQ weights)."""
+def place_on_grid(np, core, layers, hessians, protected=(), block=32):
+    """Every weight on its grid: protected weights on symmetric 8-bit block-`block`
+    (`on_grid_int8`), the rest on block-32 int4 by GPTQ where its layer has a Hessian, else
+    rounded. Returns (grid {weight: (q, s, K)}, the non-protected weights of a layer that were
+    rounded, the summed Hessian-weighted errors of GPTQ and of rounding over the GPTQ weights)."""
+    prot = set(protected)
     grid, rounded = {}, []
     errors = {"gptq": 0.0, "round_to_nearest": 0.0}
     for weight, (layer, w) in sorted(layers.items()):
+        if weight in prot:
+            q, s = on_grid_int8(np, w, block)
+            grid[weight] = (q, s, w.shape[1])
+            continue
         h = hessians.get(layer) if layer else None
         q, s, how = on_grid(np, core, w, h)
         if how == "gptq":
@@ -2397,62 +2506,133 @@ def place_on_grid(np, core, layers, hessians):
 
 
 def int4_weights(spec, torch, np, policy, model):
-    """The int4 integers and scales of every graph weight, and how they were made: GPTQ on the
-    calibration frames when the spec has them (`calibration_batches`, `input_hessians`, shared
-    with `convert litertlm`), else rounded to nearest, saying why: no split, too few frames, no
-    layer matched or reached, or a GPTQ step that raised (reading the frames, the Hessians, or
-    GPTQ itself), as `convert litertlm`'s `int4_by_gptq` does and docs/formats.md says. A weight
-    no torch layer equals, or several do, is rounded to nearest and named. Returns
-    ({weight: (q, s, K)}, record)."""
+    """The MatMulNBits integers and scales of every graph weight, and how they were made:
+    protected layers (`spec["protected_layers"]`) on symmetric 8-bit block-32, the remaining
+    weights on 4-bit block-32 by sequential group-by-group GPTQ on the calibration frames when
+    the spec has them (`calibration_batches`, `sequential_gptq`, shared with `convert litertlm`),
+    else rounded to nearest, saying why. Target weights on `policy.model` are restored after
+    sequential GPTQ finishes or fails. A weight no torch layer equals, or several do, is rounded
+    to nearest at 4 bits and named. Returns ({weight: (q, s, K)}, record)."""
     core = gptq_core()
+    block = spec.get("block", core.GROUP)
     layouts = {}
     for _, weight, layout, _ in weight_sites(model):
         if layouts.setdefault(weight, layout) != layout:
             raise ValueError(f"{weight} is read in two layouts")
     layers = layer_of(np, torch, policy, model, layouts)
+    protected_names = set(protected_layers(torch, policy.model, spec["protected_layers"]))
+    protected_weights = sorted(w for w, (n, _) in layers.items() if n in protected_names)
+    gptq_layers = sorted({n for _, (n, _) in layers.items() if n and n not in protected_names})
+    kept = sorted({n for n, _ in layers.values() if n in protected_names})
     record = {"layers": sorted({n for n, _ in layers.values() if n}),
+              "protected_layers": kept,
+              "protected_missing": sorted(protected_names - set(kept)),
+              "protected_weights": protected_weights,
+              "protected_bits": 8,
               "weights_without_layer": sorted(w for w, (n, _) in layers.items() if n is None),
               "weights": len(layers)}
-    hessians, reason = {}, None
+    grid, rounded = None, []
+    errors = {"gptq": 0.0, "round_to_nearest": 0.0}
+    reason = None
     cal = spec.get("calibration")
     started = time.time()
     if cal is None:
         reason = spec.get("calibration_reason") or "no split to calibrate on"
     elif not record["layers"]:
         reason = f"none of the graph's {len(layers)} weights equals a linear layer of the policy"
+    elif not gptq_layers:
+        reason = f"every matched layer of the graph's {len(layers)} weights is protected at int8"
     else:
+        modules = dict(policy.model.named_modules())
+        targets = {n: modules[n] for n in gptq_layers}
+        saved = {
+            n: m.weight.detach().clone()
+            for n, m in targets.items()
+            if hasattr(m, "weight") and m.weight is not None
+        }
+        by_layer = {}
+        for weight, (layer, w) in sorted(layers.items()):
+            if layer in targets:
+                by_layer.setdefault(layer, []).append((weight, w))
+        progress = {}
+        episodes = []
         try:
-            modules = dict(policy.model.named_modules())
-            targets = {n: modules[n] for n in record["layers"]}
-            episodes, rows, batches = calibration_batches(torch, policy, cal)
+            episodes, tasks, rows, batches = calibration_batches(torch, policy, cal)
             if len(rows) < cal["min_frames"]:
                 reason = (f"{len(rows)} frames in the {len(episodes)} training episodes drawn, "
                           f"fewer than {cal['min_frames']}")
             else:
-                hessians, frames, counts = input_hessians(torch, np, policy, targets, batches,
-                                                          cal["seed"])
+                seq_grid = {}
+                seq_rounded = []
+                seq_errors = {"gptq": 0.0, "round_to_nearest": 0.0}
+
+                def quantise_group(names, h):
+                    hinv = None
+                    if h is not None and np.any(np.diag(h)):
+                        hinv = core.inverse_factor(padded_hessian(np, core, h))
+                    for layer_name in names:
+                        first_deq = None
+                        for weight, w in by_layer[layer_name]:
+                            q, s, how = on_grid(np, core, w, h, hinv=hinv)
+                            k = w.shape[1]
+                            deq = core.dequantize(q, s)[:, :k]
+                            if first_deq is None:
+                                first_deq = deq
+                            if how == "gptq":
+                                rq, rs, _ = on_grid(np, core, w, None)
+                                seq_errors["gptq"] += core.weighted_error(w, deq, h)
+                                seq_errors["round_to_nearest"] += core.weighted_error(
+                                    w, core.dequantize(rq, rs)[:, :k], h)
+                            else:
+                                seq_rounded.append(weight)
+                            seq_grid[weight] = (q, s, k)
+                        mod = targets[layer_name]
+                        if (first_deq is not None and hasattr(mod, "weight")
+                                and mod.weight is not None):
+                            mod.weight.data.copy_(torch.from_numpy(np.ascontiguousarray(first_deq)))
+
+                frames, counts, mode = sequential_gptq(
+                    torch, np, core, policy, targets, batches, cal["seed"], quantise_group,
+                    progress=progress, batch_size=cal["batch"])
                 reached = [n for n, c in counts.items() if c]
-                record.update({"episodes": len(episodes), "frames": frames,
+                record.update({"episodes": len(episodes), "tasks": tasks, "frames": frames,
+                               "hessians": mode,
                                "rows": {"min": min(counts.values()),
                                         "max": max(counts.values())}})
                 if not reached:
                     reason = ("no calibration frame reached any of the "
                               f"{len(targets)} layers GPTQ is for")
-                    hessians = {}
+                else:
+                    # Add protected (8-bit) and unmatched (4-bit RTN) weights beside GPTQ's.
+                    for weight, (layer, w) in sorted(layers.items()):
+                        if weight in seq_grid:
+                            continue
+                        if weight in protected_weights:
+                            q, s = on_grid_int8(np, w, block)
+                        else:
+                            q, s, _ = on_grid(np, core, w, None)
+                        seq_grid[weight] = (q, s, w.shape[1])
+                    grid, rounded, errors = seq_grid, seq_rounded, seq_errors
         except Exception as exc:  # noqa: BLE001 -- as int4_by_gptq: round to nearest, said
-            hessians, reason = {}, gptq_failed(exc)
-    try:
-        grid, rounded, errors = place_on_grid(np, core, layers, hessians)
-    except Exception as exc:  # noqa: BLE001 -- GPTQ itself raised: round every weight, said
-        if not hessians:
-            raise
-        hessians, reason = {}, gptq_failed(exc)
-        # What the calibration gave describes an attempt whose weights were not used.
-        record["failed_attempt"] = {
-            k: record.pop(k) for k in ("episodes", "frames", "rows") if k in record
-        }
-        grid, rounded, errors = place_on_grid(np, core, layers, hessians)
-    gptq_count = len(grid) - len(rounded) - len(record["weights_without_layer"])
+            reason = gptq_failed(exc)
+            if "frames" in progress and progress.get("counts"):
+                vals = list(progress["counts"].values())
+                if any(vals):
+                    record["failed_attempt"] = {
+                        "episodes": len(episodes),
+                        "tasks": tasks,
+                        "frames": progress["frames"],
+                        "rows": {"min": min(vals), "max": max(vals)},
+                    }
+        finally:
+            if saved:
+                with torch.no_grad():
+                    for n, w in saved.items():
+                        targets[n].weight.data.copy_(w)
+    if grid is None:
+        grid, rounded, errors = place_on_grid(np, core, layers, {}, protected_weights, block)
+    gptq_count = (len(grid) - len(protected_weights) - len(rounded)
+                  - len(record["weights_without_layer"]))
     if reason is None and not gptq_count:
         reason = "GPTQ computed none of the weights"
     if reason is not None:
@@ -2463,14 +2643,16 @@ def int4_weights(spec, torch, np, policy, model):
                   "seconds": time.time() - started}
 
 
-def int4_graph(np, model, grid, block):
-    """Every weight site as com.microsoft MatMulNBits (bits 4, block `block`, no zero points,
-    accuracy_level left unset) reading one packed weight per graph weight; a Gemm's bias
-    becomes an Add after it. The Transposes and float weights nothing reads any more are
-    dropped. Returns {weight: digest of its packed integers and scales}."""
+def int4_graph(np, model, grid, block, protected=()):
+    """Every weight site as com.microsoft MatMulNBits (block `block`, no zero points,
+    accuracy_level left unset; 8 bits for `protected` weights, 4 bits for the rest) reading one
+    packed weight per graph weight; a Gemm's bias becomes an Add after it. The Transposes and
+    float weights nothing reads any more are dropped.
+    Returns {weight: {"bits": 4|8, "digest": hex}}."""
     from onnx import helper, numpy_helper
 
     taken = names_in(model)
+    prot = set(protected)
     # By the node's first output, which no other node writes: a protobuf message's Python object
     # is not the same from one iteration of the repeated field to the next, so not by id().
     sites = {node.output[0]: weight for node, weight, _, _ in weight_sites(model)}
@@ -2483,18 +2665,20 @@ def int4_graph(np, model, grid, block):
             continue
         q, s, k = grid[weight]
         n = q.shape[0]
-        b_name, s_name = f"{weight}_int4", f"{weight}_int4_scales"
+        bits = 8 if weight in prot else 4
+        suffix = f"int{bits}"
+        b_name, s_name = f"{weight}_{suffix}", f"{weight}_{suffix}_scales"
         if weight not in written:
             fresh(taken, b_name, s_name)
-            b, flat = pack_int4(np, q, s, block)
+            b, flat = pack_int8(np, q, s, block) if bits == 8 else pack_int4(np, q, s, block)
             packed += [numpy_helper.from_array(b, b_name), numpy_helper.from_array(flat, s_name)]
-            written[weight] = digest(np, b, flat)
+            written[weight] = {"bits": bits, "digest": digest(np, b, flat)}
         bias = node.input[2] if node.op_type == "Gemm" and len(node.input) > 2 else ""
         out = f"{node.output[0]}_nbits" if bias else node.output[0]
         if bias:
             fresh(taken, out)
         nodes.append(helper.make_node("MatMulNBits", [node.input[0], b_name, s_name], [out],
-                                      domain="com.microsoft", name=node.name, K=k, N=n, bits=4,
+                                      domain="com.microsoft", name=node.name, K=k, N=n, bits=bits,
                                       block_size=block))
         if bias:
             nodes.append(helper.make_node("Add", [out, bias], [node.output[0]],
@@ -2527,8 +2711,8 @@ def int4(spec, torch, np, policy, src, dst):
     if spec["block"] != gptq_core().GROUP:
         raise ValueError(f"block {spec['block']} is not gptq_core's {gptq_core().GROUP}")
     grid, record = int4_weights(spec, torch, np, policy, model)
-    written = int4_graph(np, model, grid, spec["block"])
-    skip = {f"{w}_int4_scales" for w in written}
+    written = int4_graph(np, model, grid, spec["block"], record.get("protected_weights", ()))
+    skip = {f"{w}_int{info['bits']}_scales" for w, info in written.items()}
     record["halved"] = half_initializers(np, model, spec["half_min_elements"], skip)
     save_external(onnx, model, dst)
     record["written"] = written
@@ -2537,33 +2721,65 @@ def int4(spec, torch, np, policy, src, dst):
 
 def int4_held(np, path, written):
     """The packed weights the written file holds, against the ones `int4_graph` wrote: each
-    weight's MatMulNBits initializers read back from the file and digested. A weight missing or
-    different is named."""
+    weight's MatMulNBits initializers read back from the file and digested, with its MatMulNBits
+    nodes checked for the written bit-width. A weight missing or different is named."""
     import onnx
     from onnx import numpy_helper
 
     model = onnx.load(str(path))
     inits = {t.name: t for t in model.graph.initializer}
-    readers = {}
+    node_bits = {}
     for node in all_nodes(model):
-        for name in node.input:
-            readers.setdefault(name, set()).add(node.op_type)
+        if node.op_type == "MatMulNBits" and len(node.input) >= 2:
+            node_bits.setdefault(node.input[1], set()).add(attrs(node).get("bits"))
     equal, differ = 0, []
     for weight, wanted in sorted(written.items()):
-        b, s = inits.get(f"{weight}_int4"), inits.get(f"{weight}_int4_scales")
-        if (b is None or s is None or "MatMulNBits" not in readers.get(b.name, ())
-                or digest(np, numpy_helper.to_array(b), numpy_helper.to_array(s)) != wanted):
+        if isinstance(wanted, dict):
+            bits, expected = wanted["bits"], wanted["digest"]
+        else:
+            bits, expected = 4, wanted
+        suffix = f"int{bits}"
+        b, s = inits.get(f"{weight}_{suffix}"), inits.get(f"{weight}_{suffix}_scales")
+        if (b is None or s is None or node_bits.get(b.name) != {bits}
+                or digest(np, numpy_helper.to_array(b), numpy_helper.to_array(s)) != expected):
             differ.append(weight)
         else:
             equal += 1
     return {"weights": len(written), "equal": equal, "differ": differ}
 
 
+def nbits_summary(path):
+    """MatMulNBits counts of `path` by bit-width and block size, plus distinct packed weights
+    by bit-width."""
+    import collections
+
+    import onnx
+
+    written = onnx.load(str(path), load_external_data=False)
+    nbits = [n for n in all_nodes(written) if n.op_type == "MatMulNBits"]
+
+    def attr(node, name):
+        return str(next((a.i for a in node.attribute if a.name == name), None))
+
+    by_bits = collections.Counter(attr(n, "bits") for n in nbits)
+    by_block = collections.Counter(attr(n, "block_size") for n in nbits)
+    weights_seen = collections.defaultdict(set)
+    for node in nbits:
+        if len(node.input) >= 2:
+            weights_seen[attr(node, "bits")].add(node.input[1])
+    return {
+        "matmul_nbits": len(nbits),
+        "matmul_nbits_by_bits": dict(sorted(by_bits.items())),
+        "matmul_nbits_by_block": dict(sorted(by_block.items())),
+        "weights_by_bits": {k: len(v) for k, v in sorted(weights_seen.items())},
+    }
+
+
 def float_weights(src, path, recipe):
     """The fp32 graph's constant MatMul and Gemm weights (`constant_weights`) the written graph
     still reads as float32: for fp16, each must be the output of a Cast of a FLOAT16
     initializer; for int4, no MatMul or Gemm may read it any more, directly or through a
-    Transpose, and its packed initializer must be read by a MatMulNBits."""
+    Transpose, and its packed initializer (`_int4` or `_int8`) must be read by a MatMulNBits."""
     import onnx
 
     fp32 = onnx.load(str(src), load_external_data=False)
@@ -2583,8 +2799,13 @@ def float_weights(src, path, recipe):
             ok = (cast is not None and cast.op_type == "Cast"
                   and dtypes.get(cast.input[0]) == onnx.TensorProto.FLOAT16)
         else:
-            ok = (weight not in still and dtypes.get(f"{weight}_int4") == onnx.TensorProto.UINT8
-                  and "MatMulNBits" in readers.get(f"{weight}_int4", ())
+            packed = next(
+                (f"{weight}{sfx}" for sfx in ("_int4", "_int8")
+                 if dtypes.get(f"{weight}{sfx}") == onnx.TensorProto.UINT8
+                 and "MatMulNBits" in readers.get(f"{weight}{sfx}", ())),
+                None,
+            )
+            ok = (weight not in still and packed is not None
                   and not readers.get(weight, set()) & {"MatMul", "Gemm"})
         if not ok:
             left.append(weight)
@@ -2661,6 +2882,7 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
         elif recipe in ("fp16", "int4"):
             found.update(float_weights(src, path, recipe))
         if recipe == "int4":
+            found.update(nbits_summary(path))
             written = made["int4_weights"].pop("written")
             made["int4_weights"]["file_check"] = int4_held(np, path, written)
         return found

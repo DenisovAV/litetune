@@ -421,6 +421,29 @@ the vision tower's linear layers int8 0.7675 (+0.0525 ±0.0430, resolved, 320 MB
 (+0.0550 ±0.0410, resolved, 353 MB). Their intervals overlap GPTQ's and each other's: no single
 part of the policy carries the remaining cost.
 
+### int4 with int8 layers (2026-12-21)
+
+What removed the remaining cost was several changes together
+(`measurements/2026-12-20-vla-int4-four-fixes/`, `measurements/2026-12-20-vla-int4-full/`,
+`measurements/2026-12-21-vla-int4-onnx-dig/`). On the two tasks int4 lost most, `libero_spatial` 7
+and `libero_goal` 7, 80 episodes, where the float policy completed 72:
+
+| int4 | LiteRT | ONNX |
+|---|---|---|
+| GPTQ, frames drawn over episodes without regard to the task | 24 | 25 |
+| frames drawn evenly over the tasks | 37 | 53 |
+| and layer after layer (sequential), scaled weights kept on GPTQ's grid | 45 | 61 |
+| and the vision encoder, text layers 0-7 and three projections at int8 | 70 | |
+
+The first draw had frames of 21 of LIBERO's 40 tasks. Over all 40 tasks and 400 episodes the last
+row completed 0.8450 in LiteRT and 0.8400 in ONNX, against 0.8350 for the float policy
+(MEASUREMENTS.md, *int4 with int8 layers*).
+
+The converter's scaled weights (1/√8 on the vision q and k, √960 on the connector) are now written
+back as GPTQ's integers with the block scales multiplied (`rescale_off_grid`). The int8 layers are
+found in the float file by value: equal, a constant times the torch weight, or each input column
+scaled, which is how the vision layers come out when their norms were not folded in torch first.
+
 ## GR00T N1.7
 
 `litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T

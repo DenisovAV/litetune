@@ -5906,8 +5906,9 @@ environment: litert-torch 0.10.0, torch 2.14.1, ai-edge-quantizer 0.10.1, ai-edg
 verify with lerobot 0.7.0, torch 2.15.0, ai-edge-litert 2.3.0. The files' `model.tflite`
 sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the current int4
 recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
-the Mac below. int4 by GPTQ, the default since this release, ran against the same
-reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference).
+the Mac below. int4 by GPTQ ran against the same
+reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference). The current int4 keeps some
+layers at int8: [int4 with int8 layers](#int4-with-int8-layers).
 
 ### Task success in LIBERO
 
@@ -5945,7 +5946,8 @@ candidate completed:
 - **fp32, fp16 and int8: no conversion cost this protocol resolves.**
 - **int4 rounded to nearest breaks the policy.** It lost in every suite, and 55.5 % of its episodes ran to the
   step limit, against 18.0 % of the reference's (fp32 18.25 %, fp16 16.25 %, int8 19.75 %).
-  With GPTQ's integers it costs far less ([below](#int4-by-gptq-against-the-same-reference)).
+  With GPTQ's integers it costs far less ([below](#int4-by-gptq-against-the-same-reference)), and
+  with some layers at int8 nothing that resolves ([below](#int4-with-int8-layers)).
 - **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
   not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
   prints under the status.
@@ -6027,6 +6029,36 @@ Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spa
 - **fp16 costs nothing that resolves.**
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
   0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
+
+### int4 with int8 layers
+
+`convert`'s `int4` for a SmolVLA policy, in LiteRT and in ONNX: the vision encoder, the first eight
+text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
+linear layers), the rest int4 by GPTQ. `lerobot/smolvla_libero`, the same LIBERO protocol, 400
+episodes a side, on the CPU of a 128-vCPU x86-64 host, 2026-12-20 and 2026-12-21, with lerobot
+0.7.1, hf-libero 0.1.6, mujoco 3.3.7, ai-edge-litert 2.4.1 and ONNX Runtime 1.32.0, converted by the
+development build this recipe comes from. The float reference was run anew there, once, and reused:
+it is not the 0.8200 of the tables above, which ran on earlier versions of the simulator.
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
+| int4, LiteRT (`9bea76df`) | 355 MB | 0.8450 ±0.0355 | −0.0100 ±0.0346 *(unresolved, 50)* |
+| int4, ONNX | 424 MB | 0.8400 ±0.0359 | −0.0050 ±0.0318 *(unresolved, 42)* |
+
+Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85 / 89 / 86,
+`libero_object` 92 / 89 / 92, `libero_goal` 85 / 84 / 87, `libero_10` 72 / 76 / 71.
+
+- **int4 costs nothing this protocol resolves, in either format.** The recipe was chosen on two of
+  the 40 tasks, `libero_spatial` 7 and `libero_goal` 7; on the other 38 the costs are −0.0079
+  ±0.0361 and −0.0053 ±0.0326.
+- **By task:** the LiteRT file completed no task 3 or more times of 10 fewer than the reference; the
+  ONNX file one, `libero_10` 4, 2 against 6.
+- **How the weights were made.** GPTQ on 256 frames of 80 of the split's training episodes, drawn
+  evenly over its 40 tasks, layer after layer, each reading the output of the layers already
+  quantized. It needs no GPU: the ONNX convert took 5253 s on an Apple Silicon Mac mini's CPU, 4798 s
+  of it GPTQ. In the ONNX file GPTQ computed 166 of the 297 weights and the other 131 are 8-bit; the
+  Hessian-weighted error of the rounded weights fell from 1685 to 262.
 
 ### ONNX int8 at `accuracy_level` 4
 
