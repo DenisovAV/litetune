@@ -3718,6 +3718,14 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
             "an ONNX folder on ONNX Runtime's CPU execution provider only",
         )
     convert = _json_object(model / CONVERT_RECORD_NAME) or {}
+    npu = _mapping(convert.get("npu"))
+    if npu.get("soc"):
+        return refuse(
+            REQUEST_CHECK,
+            f"{model} was compiled for the {npu['soc']} NPU (`convert litertlm --npu`): it runs on "
+            "that board only, and verify does not run a policy there. Measure the same policy's "
+            "fp16 folder, `convert litertlm --recipe fp16`, on the CPU",
+        )
     interface = _mapping(convert.get("interface"))
     candidate: dict[str, Any] = {"onnx": str(model / ONNX_NAME)}
     # A GR00T N1.7 folder: four LiteRT graphs (`vla_groot`) or five ONNX graphs
