@@ -5911,8 +5911,7 @@ the Mac below.
 `convert`'s int4 of this policy costs no task success that resolves, in LiteRT and in ONNX: with
 every layer tuned on a machine with a GPU, and with some layers at int8 on one without. Those two
 come first, against a later float run on newer versions of the simulator; the rounded int4 a policy
-without a split gets, and the int4 by GPTQ alone `convert` wrote before them, are with fp32, fp16
-and int8 in [Task success in LIBERO](#task-success-in-libero) and the sections after it.
+without a split gets is with fp32, fp16 and int8 in [Task success in LIBERO](#task-success-in-libero).
 
 ### int4 tuned on a GPU
 
@@ -6007,19 +6006,19 @@ three threads. Everything else in the loop is LeRobot's on both sides (hf-libero
 Per suite, successes out of 100, and in brackets the episodes only the reference / only the
 candidate completed:
 
-| suite | reference | fp32 | fp16 | int8 | int4 |
-|---|---|---|---|---|---|
-| `libero_spatial` | 79 | 78 (3 / 2) | 81 (2 / 4) | 78 (5 / 4) | 44 (38 / 3) |
-| `libero_object` | 92 | 92 (2 / 2) | 91 (3 / 2) | 89 (6 / 3) | 52 (42 / 2) |
-| `libero_goal` | 86 | 87 (1 / 2) | 88 (1 / 3) | 82 (4 / 0) | 35 (52 / 1) |
-| `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) | 48 (30 / 7) |
+| suite | reference | fp32 | fp16 | int8 |
+|---|---|---|---|---|
+| `libero_spatial` | 79 | 78 (3 / 2) | 81 (2 / 4) | 78 (5 / 4) |
+| `libero_object` | 92 | 92 (2 / 2) | 91 (3 / 2) | 89 (6 / 3) |
+| `libero_goal` | 86 | 87 (1 / 2) | 88 (1 / 3) | 82 (4 / 0) |
+| `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) |
 
 - **fp32, fp16 and int8: no conversion cost this protocol resolves.**
 - **int4 rounded to nearest breaks the policy.** It is what `convert` writes for a policy
-  with no split to calibrate on, and says so. It lost in every suite, and 55.5 % of its episodes ran to the
-  step limit, against 18.0 % of the reference's (fp32 18.25 %, fp16 16.25 %, int8 19.75 %).
-  With GPTQ's integers it costs far less ([below](#int4-by-gptq-against-the-same-reference)), and
-  with some layers at int8 nothing that resolves ([above](#int4-with-int8-layers)).
+  with no split to calibrate on, and says so; GR00T's int4 is rounded too. It lost in every
+  suite, and 55.5 % of its episodes ran to the step limit, against 18.0 % of the reference's.
+  With a split, `convert`'s int4 costs nothing that resolves
+  ([int4 tuned on a GPU](#int4-tuned-on-a-gpu), [int4 with int8 layers](#int4-with-int8-layers)).
 - **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
   not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
   prints under the status.
@@ -6041,69 +6040,27 @@ normalised units: fp32 6.9e-7 / 9.1e-6, fp16 9.4e-5 / 1.2e-3, int8 0.0162 / 2.03
 int8 file's largest difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one
 thread (below), 2.02 and 2.03 on two x86-64 hosts (16 and 128 vCPUs).
 
-### int4 by GPTQ, against the same reference
-
-`convert litertlm --recipe int4 --calibration-data split.json` of 2026-12-13 (`model.tflite`
-sha256 `9e6aef19`), run on the same host against the same cached reference
-(`closed_loop.reference_run.source` says `reused`), with the rounded int4 of the table above
-beside it:
-
-| candidate | file | task success | cost against the reference |
-|---|---|---|---|
-| Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
-| int4, rounded to nearest (`c9dbde96`) | 282 MB | 0.4475 ±0.0487 | +0.3725 ±0.0648 *(resolved, 175)* |
-| int4, GPTQ (`9e6aef19`) | 282 MB | 0.7500 ±0.0424 | +0.0700 ±0.0433 *(resolved, 78)* |
-
-Per suite, successes out of 100 (reference / rounded / GPTQ): `libero_spatial` 79 / 44 / 69,
-`libero_object` 92 / 52 / 90, `libero_goal` 86 / 35 / 74, `libero_10` 71 / 48 / 67.
-
-- **GPTQ cuts int4's cost from +0.3725 to +0.0700, and that is still resolved.** `convert` no
-  longer writes this file: its int4 is [int4 with int8 layers](#int4-with-int8-layers) or
-  [int4 tuned on a GPU](#int4-tuned-on-a-gpu).
-- **How GPTQ's weights were made.** 256 frames from 32 of the split's training episodes,
-  through the policy's own preprocessor and `predict_action_chunk`; GPTQ on the 234 linear
-  layers the int4 rules write in blocks of 32, which lowered the Hessian-weighted error of the
-  rounded weights from 6358 to 1602. The 24 LayerNorms ahead of the vision tower's attention and
-  MLP were folded into their 48 linear layers first (the actions on the trace inputs moved by
-  1.4e-6), because the converter otherwise folds them into those weights and takes them off the
-  grid. The file's 204 int4 block-32 weights are GPTQ's, one to one; 25 weights the converter
-  multiplies by a constant (the connector's projection by √960, the vision tower's query and
-  key projections by 1/√8) are rounded by the int4 rule, and 6 GPTQ weights are not in the graph
-  (the language head, and the last text layer's outputs the action expert never reads). The GPTQ
-  step took 1112 s and the whole convert 1505 s on this host. A development build ran it; the
-  branch's final code converts the same file byte for byte.
-- **Offline**, on the first 2 held-out episodes (11 chunks), mean / max |Δ| in normalised
-  units: int4 rounded 0.126 / 2.04, int4 GPTQ 0.057 / 2.05.
-- GR00T's int4 is still rounded to nearest: GPTQ is not run for its graphs.
-
 ### ONNX: fp16 and int4
 
 `convert onnx --recipe fp16 --recipe int4` of the same policy, 2026-12-17, verified in ONNX
 Runtime 1.32.0 on the CPU of a 128-vCPU x86-64 host, as above, against a float
 reference run there once and reused for every candidate (0.8200, the same value as above).
-`convert onnx` takes no `--calibration-data`, so for GPTQ the policy was given a `litetune.json`
-naming the split, the record a `tune` output carries; the same policy without it is the rounded
-int4.
+`convert onnx` takes no `--calibration-data` and this policy carries no split, so its int4 is the
+rounded one; with a split it is [int4 tuned on a GPU](#int4-tuned-on-a-gpu) or
+[int4 with int8 layers](#int4-with-int8-layers).
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
 | Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
 | fp16 | 815 MB | 0.8150 ±0.0381 | +0.0050 ±0.0277 *(unresolved, 32)* |
 | int4, rounded to nearest | 342 MB | 0.5125 ±0.0490 | +0.3075 ±0.0582 *(resolved, 141)* |
-| int4, GPTQ | 342 MB | 0.7725 ±0.0411 | +0.0475 ±0.0424 *(resolved, 75)* |
 
-Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spatial` 79 / 76 /
-47 / 65, `libero_object` 92 / 90 / 67 / 90, `libero_goal` 86 / 88 / 45 / 81, `libero_10`
-71 / 72 / 46 / 73.
+Per suite, successes out of 100 (reference / fp16): `libero_spatial` 79 / 76, `libero_object`
+92 / 90, `libero_goal` 86 / 88, `libero_10` 71 / 72.
 
-- **int4 by GPTQ costs +0.0475, still resolved; rounded, +0.3075.** `convert` no longer writes
-  the GPTQ file: its int4 is one of the two at the top of this section. All 297 weights the graph's
-  1270 MatMul and Gemm nodes read are GPTQ's, each in 4-bit `MatMulNBits`; the Hessian-weighted
-  error of the rounded weights fell from 5595 to 1507. The GPTQ step took 1216 s and the whole
-  convert of fp16 and int4 1890 s.
-- **fp16 costs nothing that resolves.**
+- **fp16 costs nothing that resolves; the rounded int4 breaks the policy, as in LiteRT.**
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
-  0.00072, int4 rounded 0.115 / 2.03, int4 GPTQ 0.056 / 2.03.
+  0.00072, int4 rounded 0.115 / 2.03.
 
 ### ONNX int8 at `accuracy_level` 4
 
@@ -6148,7 +6105,6 @@ GPU's constant tensor sharing, which the manifest records. Mean / max |Δ|, norm
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 9.0e-5 / 9.0e-4 | 9.0e-5 / 9.0e-4, fully accelerated |
 | int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated, sharing on |
 | int4 (`dynamic_wi4b32_fb8_emb8_afp32`), rounded | 282 MB | 0.13 / 2.04 | 0.12 / 2.05, fully accelerated, sharing on |
-| int4, GPTQ (`9e6aef19`, converted on the x86-64 host above) | 282 MB | 0.055 / 2.04 | 0.052 / 2.05, fully accelerated, sharing on |
 
 The fp16 and int8 recipes are the VLA path's own, one file for every backend: the GPU delegate
 refuses the LLM path's fp16 for its float16 embedding table and the LLM path's int8
@@ -6203,6 +6159,10 @@ Per suite, successes out of 100 (reference / int8 / fp16 / int4): `libero_spatia
   one LoRA run from the base at litetune's defaults.
 
 ### Earlier runs
+
+Up to litetune 0.12.4, `convert`'s int4 was GPTQ alone: every layer at four bits, nothing tuned.
+It cost +0.0700 ±0.0433 in LiteRT and +0.0475 ±0.0424 in ONNX against the 0.8200 reference, both
+resolved, which is why some layers stay at int8 where there is no GPU to tune on.
 
 Until 2026-12-11 the closed loop rendered LIBERO at LeRobot's default, 360 × 360, not the
 256 × 256 the checkpoint declares; `lerobot-eval` compares a channels-first camera by its channels
