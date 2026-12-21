@@ -2802,35 +2802,33 @@ def table_rows_int8(np, model):
 def tuned_weights(np, torch, policy, model, tuned, tuning):
     """`int4_weights` for the graph of the tuned policy: the codes, scales and zero points tuned
     for the layer each weight is, matched by value; a weight that is no layer's raises, for it may
-    be a tuned one the exporter changed. A layer's no frame reached is rounded to nearest."""
+    be a tuned one the exporter changed, and so does a layer no frame reached."""
     core = gptq_core()
     layouts = {}
     for _, weight, layout, _ in weight_sites(model):
         if layouts.setdefault(weight, layout) != layout:
             raise ValueError(f"{weight} is read in two layouts")
     layers = layer_of(np, torch, policy, model, layouts)
-    grid, rounded = {}, []
-    for weight, (layer, w) in sorted(layers.items()):
-        one = tuned["layers"].get(layer)
-        if one is None:
-            q, s, _ = on_grid(np, core, w, None)
-            grid[weight] = (q, s, w.shape[1])
-            if layer:
-                rounded.append(weight)
-        else:
-            grid[weight] = (one["q"], one["s"], w.shape[1], one["z"])
     without = sorted(w for w, (n, _) in layers.items() if n is None)
     if without:
         raise ValueError(f"{len(without)} weight(s) of the tuned policy's graph equal no single "
                          f"layer: {', '.join(without[:5])}")
+    unreached = sorted({n for n, _ in layers.values()} - set(tuned["layers"]))
+    if unreached:
+        raise ValueError(f"{len(unreached)} layer(s) of the graph were not tuned: "
+                         f"{', '.join(unreached[:5])}")
+    grid = {}
+    for weight, (layer, w) in layers.items():
+        one = tuned["layers"][layer]
+        grid[weight] = (one["q"], one["s"], w.shape[1], one["z"])
     return grid, {"method": "gptq", "layers": sorted({n for n, _ in layers.values() if n}),
                   "protected_layers": [], "protected_missing": [], "protected_weights": [],
                   "weights_without_layer": without, "weights": len(layers),
                   # Reached by a frame, with an output the actions do not depend on.
                   "layers_not_in_graph": sorted(
                       set(tuned["layers"]) - {n for n, _ in layers.values()}),
-                  "weights_gptq": len(grid) - len(rounded),
-                  "weights_rounded": rounded, "episodes": tuning["fit_episodes"],
+                  "weights_gptq": len(grid),
+                  "weights_rounded": [], "episodes": tuning["hessian_episodes"],
                   "tasks": tuning["tasks"], "frames": tuning["hessian_frames"],
                   "hessians": "one pass over the float policy", "tuning": tuning,
                   "seconds": tuning["seconds"]}
@@ -2853,6 +2851,7 @@ def int4_tuned(spec, torch, np, policy, export, dst):
             src = Path(spec["tuned_float"]) / "model.onnx"
             src.parent.mkdir(parents=True, exist_ok=True)
             export(src)
+            scrub(src)
             model = onnx.load(str(src))
             grid, record = tuned_weights(np, torch, policy, model, tuned, tuning)
         finally:
@@ -2865,8 +2864,8 @@ def int4_tuned(spec, torch, np, policy, export, dst):
         record["tables_int8"] = tables
         save_external(onnx, model, dst)
     except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
-        return None, {**tuning, "tuned": False, "reason": "the tuned policy was not written: "
-                      f"{type(exc).__name__}: {exc}"[:600]}
+        return None, not_kept(tuning, f"the tuned policy was not written: {type(exc).__name__}: "
+                                      f"{exc}")
     record["written"] = written
     return record, tuning
 
@@ -3021,7 +3020,44 @@ def constant_fed(model):
     return found
 
 
-def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_dim, export=None):
+def tuned_file_problem(answer):
+    """What is wrong with the tuned int4 file by the script's own reading of it, or None: what the
+    host would refuse it for, where the int4/int8 mix can still be made."""
+    audit, held = answer["dtype_audit"], answer["int4_weights"]["file_check"]
+    if held["differ"]:
+        return f"{len(held['differ'])} packed weight(s) are not in the file as written"
+    if audit["float_weights"]:
+        return f"{len(audit['float_weights'])} weight(s) are still float"
+    if set(audit["matmul_nbits_by_bits"]) != {"4"} or len(audit["matmul_nbits_by_block"]) != 1:
+        return "its MatMulNBits are not all 4 bits in blocks of one size"
+    if not answer["parity"]["finite"]:
+        return "its actions are not finite"
+    return None
+
+
+def int4_answer(spec, *args, export):
+    """int4's `recipe_answer`: the tuned file's, or, where that cannot be made or is not sound, the
+    int4/int8 mix's with the reason."""
+    tuning = None
+    if spec.get("calibration"):
+        got = {}
+        try:
+            answer = recipe_answer(spec, "int4", *args, export=export, tuning=got)
+            problem = tuned_file_problem(answer) if answer else None
+            if answer and problem is None:
+                return answer
+        except Stopped as exc:
+            problem = f"{exc.phase}: {exc}"
+        tuning = got
+        if problem is not None:
+            tuning = not_kept(got, f"the tuned file was not kept: {problem}")
+    return recipe_answer(spec, "int4", *args, tuning=tuning)
+
+
+def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_dim, export=None,
+                  tuning=None):
+    """One recipe's file and what was read of it. int4 with `export` is the tuned one, whose
+    account goes into `tuning`; None when there is none. Without, the mix, recording `tuning`."""
     from pathlib import Path
 
     started = time.time()
@@ -3039,11 +3075,12 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
             made["halved"] = phase("quantize", lambda: half(np, src, path,
                                                            spec["half_min_elements"]))
         elif recipe == "int4":
-            tuned = tuning = None
-            if spec.get("calibration") and export is not None:
-                tuned, tuning = phase("quantize", lambda: int4_tuned(spec, torch, np, policy,
-                                                                     export, path))
-            if tuned is not None:
+            if export is not None:
+                tuned, account = phase("quantize", lambda: int4_tuned(spec, torch, np, policy,
+                                                                      export, path))
+                tuning.update(account)
+                if tuned is None:
+                    return None
                 src = Path(spec["tuned_float"]) / "model.onnx"
                 made["int4_weights"] = tuned
             else:
@@ -3111,9 +3148,11 @@ def main(spec):
     answer["scrubbed"] = phase("export", lambda: scrub(fp32 / "model.onnx"))
     for recipe in spec["recipes"]:
         try:
-            answer["recipes"][recipe] = recipe_answer(
-                spec, recipe, torch, np, policy, names, probes, refs,
-                iface["action_dim"] or iface["max_action_dim"], export)
+            args = (torch, np, policy, names, probes, refs,
+                    iface["action_dim"] or iface["max_action_dim"])
+            answer["recipes"][recipe] = (int4_answer(spec, *args, export=export)
+                                         if recipe == "int4"
+                                         else recipe_answer(spec, recipe, *args))
         except Stopped as exc:
             answer["recipes"][recipe] = {"ok": False, "phase": exc.phase, "reason": str(exc)}
     return answer

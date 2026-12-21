@@ -1,16 +1,17 @@
-"""Tuning after GPTQ: what lets SmolVLA's `int4` be four bits in every layer.
+"""Tuning after GPTQ: what lets SmolVLA's `int4` do without layers kept at int8.
 
 GPTQ alone leaves a four-bit SmolVLA whose actions are too far from the float policy's, so without
 a GPU `int4` keeps some layers at int8 (`vla_litert.PROTECTED_INT8`). Where the export environment
 sees a GPU, the script of `convert litertlm` or `convert onnx` puts every linear layer on the
-four-bit grid of its format instead and tunes what is not an integer: the grids' scales, one bias
+four-bit grid of its format instead (LiteRT's blocks of 32 cannot hold SmolVLA's 720-wide layers,
+which stay int8 there) and tunes what is not an integer: the grids' scales, one bias
 per output, and the norms. The integers stay GPTQ's. The teacher is the float policy itself: on
 frames of the split's training episodes and the same noise, the loss is the distance between the
 two policies' action chunks. No label is read, and no recipe name or flag is added: `int4` is this
 where it can run and the int4/int8 mix where it cannot, and the report says which and why.
 
 On lerobot/smolvla_libero the tuned files completed 0.8400 (ONNX) and 0.8425 (LiteRT) of 400
-LIBERO episodes against 0.8350 for float32 (MEASUREMENTS.md, "int4 in every layer").
+LIBERO episodes against 0.8350 for float32 (MEASUREMENTS.md, "int4 tuned on a GPU").
 
 `TUNE_SOURCE` runs inside the export environment, embedded in both scripts after
 `vla_litert.GPTQ_CALIBRATION_SOURCE`, whose dataset helpers it uses.
@@ -63,13 +64,13 @@ def tuning_note(record: Mapping[str, Any]) -> str:
     if not isinstance(said, dict):
         return ""
     if said.get("tuned") is not True:
-        return f"; not tuned, so some layers are int8: {said.get('reason')}"
+        return f"; not tuned, so more layers are int8: {said.get('reason')}"
     return (
-        f"; every layer int4, tuned on {said.get('device')} for {said.get('steps')} steps on "
+        f"; tuned on {said.get('device')} for {said.get('steps')} steps on "
         f"{said.get('fit_frames')} frames of {said.get('fit_episodes')} training episodes: "
         f"distance to the float policy's actions {said.get('error_before'):.4f} before, "
         f"{said.get('error_after'):.4f} after, on {said.get('choose_frames')} frames of "
-        f"{said.get('choose_episodes')} others"
+        f"{said.get('choose_episodes')} others, which also chose the step"
     )
 
 
@@ -77,6 +78,8 @@ TUNE_SOURCE: Final = r'''
 # Free GPU memory asked for a micro-batch of so many frames, most first; below the last, no tuning.
 # lerobot/smolvla_libero's peaked at 25.5, 16.4 and 13.0 GB on a Mac's GPU (2026-12-21).
 MICRO_BATCHES = ((4, 28e9), (2, 18e9), (1, 14e9))
+# What the frames held in memory may take; larger pictures give fewer frames.
+FRAME_BYTES = 8e9
 # Embedding tables of at least this many values (the token table) are int8 by rows in the ONNX
 # file, and in the policy while it is tuned for one.
 TABLE_VALUES = 4_000_000
@@ -109,6 +112,15 @@ def free_memory(torch, device):
         getattr(torch, device).empty_cache()
 
 
+def release_gpu(torch):
+    """Give back what the tuning held: the export after it runs on the CPU, beside it on a Mac."""
+    import gc
+
+    gc.collect()
+    free_memory(torch, "cuda" if torch.cuda.is_available()
+                else "mps" if torch.backends.mps.is_available() else "cpu")
+
+
 def held_out(rng, episodes, task_of):
     """`episodes` as (to fit on, to choose the best step by): about one in six of each task's, and
     none of a task that has only one."""
@@ -121,6 +133,12 @@ def held_out(rng, episodes, task_of):
         if len(own) > 1:
             choose.update(rng.sample(own, max(1, len(own) // 6)))
     return [e for e in episodes if e not in choose], sorted(choose)
+
+
+def hessian_share(episodes, wanted):
+    index = list(range(0, len(episodes), max(1, len(episodes) // wanted)))
+    return {"hessian_index": index, "hessian_frames": len(index),
+            "hessian_episodes": len({episodes[i] for i in index})}
 
 
 def tuning_frames(torch, policy, cal, tune):
@@ -144,7 +162,14 @@ def tuning_frames(torch, policy, cal, tune):
     keys = [*policy.config.image_features, "observation.state",
             "observation.language.tokens", "observation.language.attention_mask"]
 
+    def frame_bytes(row):
+        batch = pre(default_collate([dataset[row]]))
+        return sum(batch[k].numel() * 2 for k in policy.config.image_features if k in batch)
+
+    room = FRAME_BYTES / max(1, frame_bytes(0)) / (tune["fit_frames"] + tune["choose_frames"])
+
     def taken(part, frames):
+        frames = min(frames, int(frames * room))
         part = set(part)
         rows = [r for r, e in enumerate(of_row) if e in part]
         rows = [rows[i] for i in frames_by_task(rng, [task_of[of_row[r]] for r in rows], frames)]
@@ -161,16 +186,20 @@ def tuning_frames(torch, policy, cal, tune):
                 elif key != "observation.state":
                     v = v.to(torch.float16)  # pixels in [0, 1], within 2.5e-4
                 held.setdefault(key, []).append(v)
-        return {k: torch.cat(v) for k, v in held.items()}, len(rows)
+        # One key at a time, so only one is ever held twice.
+        return {k: torch.cat(held.pop(k)) for k in list(held)}, [of_row[r] for r in rows]
 
-    fit_batch, n_fit = taken(fit, tune["fit_frames"])
-    choose_batch, n_choose = taken(choose, tune["choose_frames"])
+    fit_batch, fit_of = taken(fit, tune["fit_frames"])
+    choose_batch, choose_of = taken(choose, tune["choose_frames"])
+    n_fit, n_choose = len(fit_of), len(choose_of)
     if n_fit < tune["min_fit_frames"] or n_choose < tune["min_choose_frames"]:
         raise NotTuned(f"{n_fit} frames to tune on and {n_choose} to hold out, fewer than "
                        f"{tune['min_fit_frames']} and {tune['min_choose_frames']}")
     return fit_batch, choose_batch, {
-        "tasks": len({task_of[e] for e in fit}), "fit_episodes": len(fit), "fit_frames": n_fit,
-        "choose_episodes": len(choose), "choose_frames": n_choose}
+        "tasks": len({task_of[e] for e in fit_of}), "fit_episodes": len(set(fit_of)),
+        "fit_frames": n_fit, "choose_episodes": len(set(choose_of)), "choose_frames": n_choose,
+        # The first pass over the policy, for GPTQ, takes these of the frames to fit on.
+        **hessian_share(fit_of, tune["hessian_frames"])}
 
 
 def policy_actions(torch, policy, batch, index, noise, device):
@@ -376,9 +405,7 @@ def tuned_int4(torch, np, core, load_policy, cal, target, block):
         teacher.model.to(device)
         for p in teacher.model.parameters():
             p.requires_grad_(False)
-        every = max(1, record["fit_frames"] // tune["hessian_frames"])
-        index = list(range(0, record["fit_frames"], every))
-        record["hessian_frames"] = len(index)
+        index = record.pop("hessian_index")
         hessians, units = layer_statistics(torch, teacher, fit, index, tune["batch"], device,
                                            cal["seed"])
         linears = {n: m for n, m in teacher.model.named_modules()
@@ -471,6 +498,8 @@ def tuned_int4(torch, np, core, load_policy, cal, target, block):
                 except RuntimeError as exc:
                     if "out of memory" not in str(exc) or micro == 1:
                         raise
+                # The failed attempt's graph, or the next one runs on top of it.
+                got = loss = None
                 micro //= 2
                 free_memory(torch, device)
 
@@ -587,11 +616,18 @@ def tune_or_reason(torch, np, load_policy, cal, target, block):
     """`tuned_int4`, or why the int4/int8 mix is made instead: (tuned or None, record). A failure
     here never stops a conversion."""
     try:
-        return tuned_int4(torch, np, gptq_core(), load_policy, cal, target, block)
+        out = tuned_int4(torch, np, gptq_core(), load_policy, cal, target, block)
     except NotTuned as exc:
-        return None, {"tuned": False, "reason": str(exc)}
+        out = None, {"tuned": False, "reason": str(exc)}
     except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
-        return None, {"tuned": False,
-                      "reason": f"tuning failed: {type(exc).__name__}: {exc}"[:600],
-                      "traceback": traceback.format_exc()[-1500:]}
+        out = None, {"tuned": False,
+                     "reason": f"tuning failed: {type(exc).__name__}: {exc}"[:600],
+                     "traceback": traceback.format_exc()[-1500:]}
+    release_gpu(torch)
+    return out
+
+
+def not_kept(tuning, why):
+    """The tuning's account once its file is not the one made: "tuned" false, and why."""
+    return {**tuning, "tuned": False, "reason": why[:600]}
 '''

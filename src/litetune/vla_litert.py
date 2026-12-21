@@ -66,9 +66,9 @@ channelwise for the layers `PROTECTED_INT8` names, 131 weights on lerobot/smolvl
 the float graph by value (`protected_fully_connected`): LiteRT op scopes do not carry every
 layer's module path.
 
-Where the export environment sees a GPU, `int4` keeps none of those layers at int8: every one is
-int4 and the scales, biases and norms are tuned to the float policy's actions (`vla_int4_tune`,
-`int4_tuned`). The int8 layers are what is made without one.
+Where the export environment sees a GPU, `int4` keeps none of the `PROTECTED_INT8` layers at int8:
+they are int4 like the rest and the scales, biases and norms are tuned to the float policy's
+actions (`vla_int4_tune`, `int4_tuned`). The int8 layers are what is made without one.
 
 Each recipe's file is run in CompiledModel on the CPU against the patched torch model on
 `PARITY_INPUTS` seeded random inputs with the same noise, over the action columns, and recorded
@@ -3753,7 +3753,7 @@ def int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned, tunin
         undo()
     rescaled = rescale_off_grid(np, core, path, grid, spec["calibration"]["block"])
     return {"method": "gptq", "grid": grid, "protected_weights": {},
-            "episodes": tuning["fit_episodes"], "tasks": tuning["tasks"],
+            "episodes": tuning["hessian_episodes"], "tasks": tuning["tasks"],
             "frames": tuning["hessian_frames"], "hessians": "one pass over the float policy",
             "layers_gptq": len(grid), "layers_rounded": [], "repaired_blocks": repaired,
             "norms_held": held, "rescaled": rescaled, "tuning": tuning,
@@ -4268,6 +4268,28 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
     return answer
 
 
+def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq, protected_weights):
+    """`recipe_answer` for the tuned file, and what is wrong with it by the script's own reading,
+    or None: what the host would refuse it for, where the int4/int8 mix can still be made."""
+    try:
+        made = recipe_answer(spec, entry, np, probes, refs, action_dim, gptq,
+                             protected_weights=protected_weights)
+    except Stopped as exc:
+        return None, f"{exc.phase}: {exc}"
+    int4 = made["int4_weights"]
+    if int4["method"] != "gptq":
+        return None, int4["reason"]
+    held = int4["bundle_check"]
+    # What `int4_gptq.judge` refuses the file for.
+    wrong = {k: len(held.get(k) or ())
+             for k in ("not_int4_block32", "unmatched", "absent", "readings_differ")}
+    if any(wrong.values()) or not held["shipped"]:
+        return None, f"its weights are not the tuned ones: {wrong}"
+    if not made["parity"]["finite"]:
+        return None, "its actions are not finite"
+    return made, None
+
+
 def main(spec, answer):
     from pathlib import Path
 
@@ -4323,19 +4345,30 @@ def main(spec, answer):
         protected_weights = phase("recipe", lambda: extract_weights(
             torch, policy.model, protected_layers(torch, policy.model, spec["protected_layers"])))
     gptq = None
+
+    def mix(tuning):
+        made = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
+        return {**made, "tuning": tuning}
+
     if spec.get("calibration") and any(e.get("gptq") for e in spec["recipes"]):
         if tuned is not None:
             try:
                 gptq = int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned,
                                   tuning)
             except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
-                tuning = {**tuning, "tuned": False, "reason": "the tuned policy was not exported: "
-                          f"{type(exc).__name__}: {exc}"[:600]}
+                tuning = not_kept(tuning, "the tuned policy was not exported: "
+                                          f"{type(exc).__name__}: {exc}")
         if gptq is None:
-            gptq = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
-            gptq["tuning"] = tuning
+            gptq = mix(tuning)
     for entry in spec["recipes"]:
         try:
+            if entry.get("gptq") and (gptq.get("tuning") or {}).get("tuned"):
+                made, problem = tuned_answer(spec, entry, np, probes, refs, action_dim, gptq,
+                                             protected_weights)
+                if problem is None:
+                    answer["recipes"][entry["name"]] = made
+                    continue
+                gptq = mix(not_kept(gptq["tuning"], f"the tuned file was not kept: {problem}"))
             answer["recipes"][entry["name"]] = recipe_answer(
                 spec, entry, np, probes, refs, action_dim, gptq,
                 protected_weights=protected_weights)

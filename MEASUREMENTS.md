@@ -5908,8 +5908,8 @@ sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the 
 recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
 the Mac below. int4 by GPTQ ran against the same
 reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference). The current int4 keeps some
-layers at int8, or tunes every layer on a GPU: [int4 with int8 layers](#int4-with-int8-layers),
-[int4 in every layer](#int4-in-every-layer).
+layers at int8, or is tuned on a GPU: [int4 with int8 layers](#int4-with-int8-layers),
+[int4 tuned on a GPU](#int4-tuned-on-a-gpu).
 
 ### Task success in LIBERO
 
@@ -6062,10 +6062,10 @@ Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85
   of it GPTQ. In the ONNX file GPTQ computed 166 of the 297 weights and the other 131 are 8-bit; the
   Hessian-weighted error of the rounded weights fell from 1685 to 262.
 
-### int4 in every layer
+### int4 tuned on a GPU
 
-`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ,
-then the scales, the biases and the norms tuned to the float policy's actions
+`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
+(in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
 ([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
 versions and float reference of the section above, 400 episodes a side:
 
@@ -6075,7 +6075,7 @@ versions and float reference of the section above, 400 episodes a side:
 | int4, LiteRT | 283 MB | 0.8425 ±0.0357 | −0.0075 ±0.0357 *(unresolved)* |
 | int4, ONNX | 349 MB | 0.8400 ±0.0359 | −0.0050 ±0.0353 *(unresolved)* |
 
-- **Every layer at int4 costs nothing this protocol resolves, in either format**, in a file 72 MB
+- **It costs nothing this protocol resolves, in either format**, in a file 72 MB
   (LiteRT) and 75 MB (ONNX) smaller than with int8 layers.
 - **By suite**, the ONNX file against the reference, successes out of 100: `libero_spatial` 86 / 85,
   `libero_object` 89 / 92, `libero_goal` 87 / 85, `libero_10` 74 / 72.

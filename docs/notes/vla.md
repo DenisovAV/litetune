@@ -444,7 +444,7 @@ back as GPTQ's integers with the block scales multiplied (`rescale_off_grid`). T
 found in the float file by value: equal, a constant times the torch weight, or each input column
 scaled, which is how the vision layers come out when their norms were not folded in torch first.
 
-### int4 in every layer (2026-12-21)
+### int4 tuned on a GPU (2026-12-21)
 
 What GPTQ leaves in a four-bit SmolVLA is not integers in the wrong place but gains and offsets:
 tuning the scales, a bias per output and the norms against the float policy's own actions, with

@@ -1076,7 +1076,7 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded. In a SmolVLA policy the block-32 integers are computed by GPTQ and, where there is a GPU, their scales are tuned; without one the vision encoder, the first eight text layers and three projections of the action path are int8 channelwise too ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-in-every-layer)) |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded. In a SmolVLA policy the block-32 integers are computed by GPTQ and, where there is a GPU, their scales are tuned; without one the vision encoder, the first eight text layers and three projections of the action path are int8 channelwise too ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
@@ -1147,8 +1147,9 @@ MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 A SmolVLA policy's `int4` is computed by GPTQ, as on the LLM path ([int4 by GPTQ](#int4-by-gptq)),
 with the policy's own data. What is done next depends on the machine, with no flag to set:
 
-- **With a GPU, every layer is int4 and the file is tuned.** `convert litertlm` and `convert onnx`
-  put every linear layer on the four-bit grid of their format and tune what is not an integer (the
+- **With a GPU, the file is tuned and no layer is kept at int8 for accuracy.** `convert litertlm` and
+  `convert onnx` put every linear layer on the four-bit grid of their format (in LiteRT the 720-wide
+  action expert stays int8, for blocks of 32 cannot hold it) and tune what is not an integer (the
   scales, one bias per output, the norms) until the actions are close to the float policy's: 400
   steps of 8 frames, against the float policy on the same frames and noise. It takes CUDA or a
   Mac's GPU with 14 GB of memory free, and about three quarters of an hour on an M5 Pro. It draws
@@ -1219,7 +1220,7 @@ written file is read back and must hold every packed weight as written, or nothi
 policy downloaded as it is) has no split, its `int4` is rounded to nearest, and the int4 check's
 line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
 `fp16` and `int4` by GPTQ, tuned or with int8 layers, cost nothing that resolves
-([MEASUREMENTS.md](../MEASUREMENTS.md#int4-in-every-layer)). It runs in the `vla` environment (Python
+([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)). It runs in the `vla` environment (Python
 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
 provider only.
 

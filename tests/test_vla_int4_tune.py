@@ -1,4 +1,4 @@
-"""int4 in every layer of a SmolVLA policy (`vla_int4_tune`): the zero-point grid and its packing,
+"""SmolVLA's int4 tuned on a GPU (`vla_int4_tune`): the zero-point grid and its packing,
 the tuning itself on a toy policy (where torch is installed), what the script does where it cannot
 tune, and what the host says of either."""
 
@@ -229,11 +229,15 @@ def test_a_table_something_else_reads_stays_as_it_is(ns, tmp_path):
 def _gpu(kind: str | None, free: float) -> Any:
     return SimpleNamespace(
         cuda=SimpleNamespace(
-            is_available=lambda: kind == "cuda", mem_get_info=lambda: (free, free + 1)
+            empty_cache=lambda: None,
+            is_available=lambda: kind == "cuda",
+            mem_get_info=lambda: (free, free + 1),
         ),
         backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: kind == "mps")),
         mps=SimpleNamespace(
-            recommended_max_memory=lambda: free + 1e9, driver_allocated_memory=lambda: 1e9
+            empty_cache=lambda: None,
+            recommended_max_memory=lambda: free + 1e9,
+            driver_allocated_memory=lambda: 1e9,
         ),
     )
 
@@ -447,9 +451,11 @@ def test_the_frames_held_out_are_of_other_episodes_padded_to_the_graphs_width(ns
     assert fit["observation.language.tokens"].shape == (96, 6)
     assert not fit["observation.language.attention_mask"][:, 5].any()
     assert choose["cam"].dtype == torch.float16 and len(choose["cam"]) == 16
-    episode = [seen["episodes"][r // 4] for r in seen["rows"]]
+    # The first row read is the one a frame's size is taken from.
+    episode = [seen["episodes"][r // 4] for r in seen["rows"][1:]]
     assert not set(episode[:96]) & set(episode[96:])
-    assert record["fit_episodes"] + record["choose_episodes"] == 40 and record["tasks"] == 4
+    assert record["fit_episodes"] == len(set(episode[:96])) and record["tasks"] == 4
+    assert record["choose_episodes"] == len(set(episode[96:]))
 
 
 def test_tuning_that_gains_too_little_leaves_the_mix(ns):
@@ -494,21 +500,214 @@ def test_out_of_memory_takes_a_smaller_micro_batch_and_then_the_mix(ns, fits):
         assert tuned is None and "out of memory" in record["reason"]
 
 
+def test_the_graph_of_a_failed_backward_is_let_go_before_the_retry(ns, monkeypatch):
+    torch = pytest.importorskip("torch")
+    import weakref
+
+    actions, backward = ns["policy_actions"], torch.Tensor.backward
+    failed: list[Any] = []
+    alive: list[bool] = []
+
+    def watched(torch_: Any, *rest: Any) -> Any:
+        if failed and not alive:
+            alive.append(failed[0]() is not None)
+        return actions(torch_, *rest)
+
+    def once(self: Any, *a: Any, **kw: Any) -> Any:
+        if not failed:
+            failed.append(weakref.ref(self))
+            raise RuntimeError("CUDA out of memory")
+        return backward(self, *a, **kw)
+
+    ns["policy_actions"] = watched
+    monkeypatch.setattr(torch.Tensor, "backward", once)
+    tuned, record = _tune(ns, "onnx")
+    assert tuned is not None and record["micro_batch"] == 2
+    assert alive == [False]
+
+
+def test_large_pictures_give_fewer_frames(ns):
+    torch = pytest.importorskip("torch")
+    ns["calibration_dataset"] = _toy_dataset(torch, {})
+    ns["FRAME_BYTES"] = 56 * 3 * 4 * 4 * 2  # half of the 112 frames asked for
+    _, _, record = ns["tuning_frames"](
+        torch, _toy(torch), _toy_cal(), {**_toy_cal()["tune"], "min_fit_frames": 1}
+    )
+    assert (record["fit_frames"], record["choose_frames"]) == (48, 8)
+    assert record["hessian_episodes"] <= record["fit_episodes"] <= 48
+
+
+# -- the ONNX path whole, exported for real --------------------------------------------------------
+
+
+NAMES = ["cam", "state", "tokens", "mask", "noise"]
+
+
+def _onnx_run(ns: dict[str, Any], tmp_path: Path) -> tuple[Any, ...]:
+    """What `main` hands `int4_answer`, for the toy policy."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("onnxscript")
+    pytest.importorskip("onnxruntime")
+    import numpy as np
+
+    policy = _toy(torch)
+
+    nn: Any = torch.nn
+
+    class Whole(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = policy.model
+
+        def forward(self, cam: Any, state: Any, tokens: Any, mask: Any, noise: Any) -> Any:
+            return self.model.sample_actions([cam], [None], tokens, mask, state, noise)
+
+    whole = Whole().eval()
+    g = torch.Generator().manual_seed(1)
+    probe = (
+        torch.rand((1, 3, 4, 4), generator=g),
+        torch.randn((1, 32), generator=g),
+        torch.randint(0, 50, (1, 6), generator=g),
+        torch.ones((1, 6), dtype=torch.bool),
+        torch.randn((1, 5, 8), generator=g),
+    )
+
+    def export(path: Path) -> None:
+        with torch.no_grad():
+            torch.onnx.export(
+                whole,
+                probe,
+                str(path),
+                dynamo=True,
+                opset_version=18,
+                external_data=True,
+                input_names=NAMES,
+                output_names=["actions"],
+            )
+
+    dirs = {r: tmp_path / r for r in ("fp32", "int4", "tuned_float")}
+    dirs["fp32"].mkdir()
+    export(dirs["fp32"] / "model.onnx")
+    ns["load"] = lambda path: _toy(torch)
+    ns["calibration_dataset"] = _toy_dataset(torch, {})
+    ns["tuning_device"] = lambda torch, setting: ("cpu", 4)
+    ns["TABLE_VALUES"] = 50 * 64
+    spec = {
+        "policy": "p",
+        "dirs": {r: str(d) for r, d in dirs.items()},
+        "tuned_float": str(dirs["tuned_float"]),
+        "tuned_block": 16,
+        "block": 32,
+        "half_min_elements": 1024,
+        "protected_layers": ["^c$"],
+        "seed": 0,
+        "calibration": {**_toy_cal(), "min_frames": 1, "batch": 1},
+    }
+    with torch.no_grad():
+        refs = [whole(*probe).numpy()]
+    return spec, (torch, np, policy, NAMES, [probe], refs, 7), export
+
+
+def test_the_tuned_graph_is_the_tuned_policy_and_names_no_local_file(ns, tmp_path):
+    spec, args, export = _onnx_run(ns, tmp_path)
+    before = {k: v.clone() for k, v in args[2].model.state_dict().items()}
+    kept: dict[str, Any] = {}
+    real = ns["put_tuned"]
+
+    def put(torch: Any, np: Any, core: Any, policy: Any, tuned: Any) -> Any:
+        undo = real(torch, np, core, policy, tuned)
+        table = policy.model.table.weight
+        q, s = ns["rows_int8"](np, table.detach().numpy())
+        was = table.detach().clone()
+        table.data.copy_(torch.from_numpy(q * s))
+        cam, state, tokens, mask, noise = args[4][0]
+        with torch.no_grad():
+            kept["actions"] = policy.model.sample_actions([cam], [None], tokens, mask, state, noise)
+        table.data.copy_(was)
+        return undo
+
+    ns["put_tuned"] = put
+    answer = ns["int4_answer"](spec, *args, export=export)
+    assert answer["ok"] and vla_int4_tune.tuned(answer["int4_weights"])
+    assert answer["int4_weights"]["file_check"]["differ"] == []
+    assert answer["dtype_audit"]["matmul_nbits_by_block"] == {"16": 4}  # `dead` is not in it
+    assert answer["int4_weights"]["layers_not_in_graph"] == ["dead"]
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    path = tmp_path / "int4" / "model.onnx"
+    model = onnx.load(str(path))
+    assert not any(n.metadata_props or n.doc_string for n in model.graph.node)
+    assert b".py" not in path.read_bytes()
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    got = session.run(None, {n: v.numpy() for n, v in zip(NAMES, args[4][0], strict=True)})[0]
+    # The bias and small tensors are float32, the large ones float16.
+    assert abs(got - kept["actions"].numpy()).max() < 2e-3
+    after = args[2].model.state_dict()
+    assert after.keys() == before.keys() and all((after[k] == v).all() for k, v in before.items())
+
+
+@pytest.mark.parametrize("fault", ("export", "held", "parity", "unreached"))
+def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, fault):
+    spec, args, export = _onnx_run(ns, tmp_path)
+    mix: list[Any] = []
+
+    def int4(spec: Any, torch: Any, np: Any, policy: Any, src: Any, dst: Any) -> Any:
+        mix.append(src)
+        dst.write_bytes(src.read_bytes())
+        return {"method": "gptq", "written": {}}
+
+    ns["int4"] = int4
+    if fault == "export":
+
+        def export(path: Path) -> None:
+            raise RuntimeError("no export")
+
+    elif fault == "held":
+        ns["int4_held"] = lambda np, path, written: {"differ": ["a"] if written else []}
+    elif fault == "parity":
+        real = ns["parity"]
+        ns["parity"] = lambda *a: {**real(*a), "finite": bool(mix)}
+    else:
+        tune = ns["tuned_int4"]
+
+        def without_a_layer(*a: Any) -> Any:
+            tuned, record = tune(*a)
+            del tuned["layers"]["b"]
+            return tuned, record
+
+        ns["tuned_int4"] = without_a_layer
+    external = tmp_path / "fp32" / "model.onnx.data"
+    (tmp_path / "int4").mkdir()
+    if external.is_file():
+        (tmp_path / "int4" / "model.onnx.data").write_bytes(external.read_bytes())
+    answer = ns["int4_answer"](spec, *args, export=export)
+    assert len(mix) == 1 and mix[0] == tmp_path / "fp32" / "model.onnx"
+    tuning = answer["int4_weights"]["tuning"]
+    assert tuning["tuned"] is False and tuning["error_after"] > 0
+    said = {
+        "export": "RuntimeError: no export",
+        "held": "1 packed weight(s) are not in the file",
+        "parity": "actions are not finite",
+        "unreached": "1 layer(s) of the graph were not tuned: b",
+    }[fault]
+    assert said in tuning["reason"]
+
+
 def test_a_smaller_micro_batch_gives_the_same_gradient(ns, monkeypatch):
     torch = pytest.importorskip("torch")
     clip, first = torch.nn.utils.clip_grad_norm_, {}
+    # Every value of the first step's gradient, not its norm, which a wrong sign keeps.
     for micro in (8, 2):
-        sizes: list[float] = []
+        steps: list[Any] = []
 
-        def seen(params: Any, limit: float, sizes: list[float] = sizes) -> Any:
-            size = clip(params, limit)
-            sizes.append(float(size))
-            return size
+        def seen(params: Any, limit: float, steps: list[Any] = steps) -> Any:
+            steps.append(torch.cat([p.grad.flatten() for p in params if p.grad is not None]))
+            return clip(params, limit)
 
         monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", seen)
         _tune_with_micro(ns, micro)
-        first[micro] = sizes[0]
-    assert first[2] == pytest.approx(first[8], rel=1e-3)
+        first[micro] = steps[0]
+    assert torch.allclose(first[2], first[8], rtol=1e-3, atol=1e-5) and first[8].abs().max() > 1e-3
 
 
 def _tune_with_micro(ns: dict[str, Any], micro: int) -> None:
@@ -607,6 +806,121 @@ def test_the_tuned_policy_is_exported_on_the_readable_grid_and_given_back(tmp_pa
     assert "forward" not in policy.model.norm.__dict__
 
 
+def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
+    ns = _litert(tmp_path, monkeypatch)
+    held = {"shipped": 2, "unmatched": [], "absent": [], "not_int4_block32": []}
+    good = {"int4_weights": {"method": "gptq", "bundle_check": held}, "parity": {"finite": True}}
+
+    def judged(made: Any) -> Any:
+        ns["recipe_answer"] = lambda *a, **kw: made
+        return ns["tuned_answer"]({}, {}, None, [], [], 7, {}, {})
+
+    assert judged(good) == (good, None)
+    for bad in (
+        {**good, "parity": {"finite": False}},
+        {**good, "int4_weights": {"method": "round_to_nearest", "reason": "refused"}},
+        *(
+            {**good, "int4_weights": {"method": "gptq", "bundle_check": {**held, **over}}}
+            for over in (
+                {"unmatched": ["w"]},
+                {"absent": ["w"]},
+                {"not_int4_block32": ["w"]},
+                {"readings_differ": ["w"]},
+                {"shipped": 0},
+            )
+        ),
+    ):
+        made, problem = judged(bad)
+        assert made is None and problem
+
+    def stopped(*a: Any, **kw: Any) -> Any:
+        raise ns["Stopped"]("audit", ValueError("unreadable"))
+
+    ns["recipe_answer"] = stopped
+    made, problem = ns["tuned_answer"]({}, {}, None, [], [], 7, {}, {})
+    assert made is None and problem.startswith("audit: ValueError: unreadable")
+
+
+def _litert_main(ns: dict[str, Any], tmp_path: Path, problems: list[Any]) -> tuple[Any, list[str]]:
+    """The script's `main` with everything it calls replaced, and the order of the calls."""
+    import numpy as np
+
+    order: list[str] = []
+    policy = SimpleNamespace(model=SimpleNamespace())
+    face = {"camera_keys": ["cam"], "action_dim": 7, "max_action_dim": 8}
+
+    def says(name: str, value: Any = None) -> Any:
+        def call(*a: Any, **kw: Any) -> Any:
+            order.append(name)
+            return value
+
+        return call
+
+    def tuned_file(*a: Any) -> Any:
+        order.append("tuned file")
+        return {"tuned": 1}, problems.pop()
+
+    def recipe(spec: Any, entry: Any, *a: Any, **kw: Any) -> Any:
+        order.append("recipe")
+        return {"int4_weights": a[-1]}
+
+    out = SimpleNamespace(numpy=lambda: np.zeros((1, 5, 8), np.float32))
+    ns.update(
+        load=lambda path: policy,
+        interface=lambda policy: face,
+        draw=lambda *a: (),
+        wrapper=lambda *a: lambda *b: out,
+        tune_or_reason=says("tune", ({}, dict(TUNED))),
+        apply_patches=says("patch", {}),
+        extract_weights=lambda *a: {},
+        protected_layers=lambda *a: [],
+        int4_tuned=says("tuned export", {"method": "gptq", "tuning": dict(TUNED)}),
+        int4_by_gptq=says("mix", {"method": "gptq"}),
+        tuned_answer=tuned_file,
+        recipe_answer=recipe,
+    )
+    fakes = {
+        "litert_torch": SimpleNamespace(
+            convert=lambda *a, **kw: SimpleNamespace(export=lambda path: None)
+        ),
+        "ai_edge_litert.compiled_model": SimpleNamespace(),
+        "litert_quantizer.quantizer": SimpleNamespace(),
+    }
+    real = __import__
+    ns["__builtins__"] = {
+        **(__builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)),
+        "__import__": lambda name, *a, **kw: fakes[name] if name in fakes else real(name, *a, **kw),
+    }
+    spec = {
+        "policy": "p",
+        "seed": 0,
+        "probe_inputs": 1,
+        "float": str(tmp_path / "f" / "model.tflite"),
+        "protected_layers": [],
+        "calibration": {"block": 32},
+        "recipes": [{"name": "int4", "gptq": {"readback": "r"}, "protected": {}}],
+    }
+    return ns["main"](spec, {"recipes": {}}), order
+
+
+def test_litert_tunes_before_it_rewrites_the_policys_classes(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    ns = _litert(tmp_path, monkeypatch)
+    answer, order = _litert_main(ns, tmp_path, [None])
+    assert order == ["tune", "patch", "tuned export", "tuned file"]
+    assert answer["recipes"]["int4"] == {"tuned": 1}
+
+
+def test_a_tuned_litert_file_that_is_not_kept_gives_way_to_gptqs_mix(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    ns = _litert(tmp_path, monkeypatch)
+    answer, order = _litert_main(ns, tmp_path, ["quantize: refused"])
+    assert order[-3:] == ["tuned file", "mix", "recipe"]
+    tuning = answer["recipes"]["int4"]["int4_weights"]["tuning"]
+    assert tuning["tuned"] is False and tuning["error_after"] == 0.0316
+    assert tuning["reason"] == "the tuned file was not kept: quantize: refused"
+
+
 # -- what the host says ---------------------------------------------------------------------------
 
 
@@ -640,7 +954,7 @@ def test_the_report_of_a_tuned_int4_says_what_the_file_holds(run, tmp_path):
     (export,) = result.exports
     assert export.outcome is Outcome.PASSED, export.checks.as_dict()
     said = _detail(result, INT4_CHECK.format(recipe="int4"))
-    assert "every layer int4, tuned on cuda for 400 steps" in said
+    assert "tuned on cuda for 400 steps" in said
     assert "0.0410 before, 0.0316 after" in said
     report = _report(tmp_path, "int4")
     nbits = report["exporter"]["matmul_nbits"]
@@ -654,7 +968,7 @@ def test_the_mix_says_why_it_was_not_tuned():
     record = {"tuning": {"tuned": False, "reason": "no GPU to tune int4 on"}}
     assert vla_int4_tune.tuned(record) is None
     assert vla_int4_tune.tuning_note(record) == (
-        "; not tuned, so some layers are int8: no GPU to tune int4 on"
+        "; not tuned, so more layers are int8: no GPU to tune int4 on"
     )
     assert vla_int4_tune.tuning_note({}) == "" and vla_int4_tune.tuned(None) is None
 
@@ -688,4 +1002,4 @@ def test_the_litert_check_says_the_layers_were_tuned():
         "tuning": dict(TUNED),
     }
     said = vla_litert.int4_verdict("int4", record)
-    assert said.outcome is Outcome.PASSED and "every layer int4, tuned on cuda" in said.detail
+    assert said.outcome is Outcome.PASSED and "tuned on cuda" in said.detail
