@@ -11,6 +11,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -77,8 +78,12 @@ def test_a_pin_behind_a_marker_is_still_a_pin():
     StageEnv(name="ok", requirements=('sentencepiece==0.2.0; python_version < "3.13"',))
 
 
-# `train`'s definition on main before sentencepiece was pinned per Python.
-_TRAIN_ON_MAIN = ("torch==2.5.1", "transformers==5.16.1", "peft==0.20.0", "sentencepiece==0.2.0")
+# Pins that differ by Python, as `train`'s sentencepiece did up to 0.12.4.
+_BY_PYTHON = (
+    "torch==2.5.1",
+    'sentencepiece==0.2.0; python_version < "3.13"',
+    'sentencepiece==0.2.1; python_version >= "3.13"',
+)
 
 
 def _identity_of(requirements: tuple[str, ...]) -> str:
@@ -89,25 +94,15 @@ def _identity_of(requirements: tuple[str, ...]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
-@pytest.mark.parametrize("minor", [12])
-def test_train_keeps_its_identity_where_its_pins_did_not_change(monkeypatch, minor):
-    """3.12 installs exactly what main installs, so the cache it built stays valid.
-
-    A changed identity would rebuild every user's training environment for a
-    definition that installs the same files.
-    """
+@pytest.mark.parametrize(("minor", "applies"), [(12, "0.2.0"), (13, "0.2.1")])
+def test_an_identity_hashes_the_pins_that_apply(monkeypatch, minor, applies):
+    """A cache built where a pin does not apply stays valid when that pin changes."""
     asked = wheels.marker_environment(machine("linux_x86_64", (3, minor)))
     monkeypatch.setattr(envs.wheels, "marker_environment", lambda host=None: asked)
 
-    assert TRAIN.identity == _identity_of(_TRAIN_ON_MAIN)
-
-
-def test_train_on_3_13_is_another_environment(monkeypatch):
-    asked = wheels.marker_environment(machine("linux_x86_64", (3, 13)))
-    monkeypatch.setattr(envs.wheels, "marker_environment", lambda host=None: asked)
-
-    assert TRAIN.identity == _identity_of(_TRAIN_ON_MAIN[:3] + ("sentencepiece==0.2.1",))
-    assert TRAIN.identity != _identity_of(_TRAIN_ON_MAIN)
+    assert StageEnv(name="x", requirements=_BY_PYTHON).identity == _identity_of(
+        ("torch==2.5.1", f"sentencepiece=={applies}")
+    )
 
 
 def test_a_pin_that_does_not_apply_changes_no_identity(monkeypatch):
@@ -405,30 +400,34 @@ def test_a_ceiling_is_a_fact_about_one_platform(monkeypatch, tmp_path):
         torch_only.provision(force=True)
 
 
-def test_train_reaches_3_13_where_torch_does_and_nowhere_else(monkeypatch, tmp_path):
-    """`sentencepiece==0.2.1` has cp313 wheels everywhere; `torch==2.5.1` on Linux x86-64 alone.
-
-    With `sentencepiece==0.2.0`, which had none anywhere, 3.13 on Linux meant
-    a source build that stopped at "Failed building wheel for sentencepiece".
-    Now `tune` provisions there, and elsewhere the refusal names torch -- only
-    torch, since naming a pin that is fine sends the reader to move it.
-    """
+def test_train_provisions_on_3_12_to_3_14_and_not_on_an_intel_mac(monkeypatch, tmp_path):
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
     monkeypatch.setattr(envs.venv.EnvBuilder, "create", _fake_venv)
     monkeypatch.setattr(
         envs, "_run_guarded", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr="")
     )
-
-    _host(monkeypatch, "linux_x86_64", (3, 13))
-    TRAIN.provision()
-    assert TRAIN.ready, "every pin in train has a cp313 wheel for Linux x86-64"
-
-    for platform, python in (("win_amd64", (3, 13)), ("linux_x86_64", (3, 14))):
-        _host(monkeypatch, platform, python)
-        with pytest.raises(RuntimeError) as caught:
+    for platform in ("linux_x86_64", "macosx_arm64", "win_amd64"):
+        for minor in (12, 13, 14):
+            _host(monkeypatch, platform, (3, minor))
             TRAIN.provision(force=True)
-        assert "torch==2.5.1" in str(caught.value)
-        assert "sentencepiece" not in str(caught.value), "0.2.1 has its wheel there"
+            assert TRAIN.ready, (platform, minor)
+
+    _host(monkeypatch, "macosx_x86_64", (3, 12))
+    with pytest.raises(RuntimeError) as caught:
+        TRAIN.provision(force=True)
+    assert "torch==2.15.0" in str(caught.value)
+
+
+# An environment with a wheel gap on one Python and none on another: what `train` was up to
+# torch 2.5.1, on Windows for torch and on an old glibc for sentencepiece.
+GAPPED = StageEnv(
+    name="train",
+    requirements=(
+        "torch==2.5.1",
+        'sentencepiece==0.2.0; python_version < "3.13"',
+        'sentencepiece==0.2.1; python_version >= "3.13"',
+    ),
+)
 
 
 def test_a_missing_wheel_is_refused_and_the_refusal_names_the_opt_out(monkeypatch, tmp_path):
@@ -442,7 +441,7 @@ def test_a_missing_wheel_is_refused_and_the_refusal_names_the_opt_out(monkeypatc
     _host(monkeypatch, "win_amd64", (3, 13))
 
     with pytest.raises(RuntimeError) as caught:
-        TRAIN.provision()
+        GAPPED.provision()
     message = str(caught.value)
 
     assert reached == [], "refused before the venv and before pip"
@@ -451,7 +450,7 @@ def test_a_missing_wheel_is_refused_and_the_refusal_names_the_opt_out(monkeypatc
         "That is by PyPI's file lists. Installing from another index or a wheelhouse that has "
         f"the wheel, set {envs.ALLOW_MISSING_WHEELS}=1: this becomes a note, and pip is asked"
     )
-    assert TRAIN.refusal() == message, "the question a stage asks first gets the same answer"
+    assert GAPPED.refusal() == message, "the question a stage asks first gets the same answer"
 
 
 def _pip_answers_yes(monkeypatch) -> list[list[str]]:
@@ -474,11 +473,11 @@ def test_the_opt_out_turns_the_refusal_into_a_note_and_asks_pip(monkeypatch, tmp
     _host(monkeypatch, "win_amd64", (3, 13))
     notes: list[str] = []
 
-    assert TRAIN.refusal() is None
-    TRAIN.provision(events=types.SimpleNamespace(note=lambda text, **_: notes.append(text)))
+    assert GAPPED.refusal() is None
+    GAPPED.provision(events=types.SimpleNamespace(note=lambda text, **_: notes.append(text)))
 
-    assert TRAIN.ready
-    assert [c[c.index("install") + 2 :] for c in asked] == [list(TRAIN.requirements)]
+    assert GAPPED.ready
+    assert [c[c.index("install") + 2 :] for c in asked] == [list(GAPPED.requirements)]
     (said,) = [n for n in notes if "torch==2.5.1" in n]
     assert said.startswith("by PyPI's file lists, environment 'train' cannot be provisioned")
     assert f"as {envs.ALLOW_MISSING_WHEELS}=1 asks" in said
@@ -491,7 +490,7 @@ def test_without_an_event_stream_the_note_is_a_warning(monkeypatch, tmp_path, ca
     _host(monkeypatch, "win_amd64", (3, 13))
 
     with caplog.at_level("WARNING"):
-        TRAIN.provision()
+        GAPPED.provision()
 
     assert "torch==2.5.1" in caplog.text and f"{envs.ALLOW_MISSING_WHEELS}=1" in caplog.text
 
@@ -505,7 +504,7 @@ def test_only_1_is_the_opt_out(monkeypatch, tmp_path, value):
     _host(monkeypatch, "win_amd64", (3, 13))
 
     with pytest.raises(RuntimeError, match=r"torch==2\.5\.1"):
-        TRAIN.provision()
+        GAPPED.provision()
     assert reached == []
 
 
@@ -517,7 +516,7 @@ def test_the_opt_out_does_not_lift_the_python_floor(monkeypatch, tmp_path):
     _host(monkeypatch, "linux_x86_64", (3, 9))
 
     with pytest.raises(RuntimeError, match=r"needs at least python3\.12") as caught:
-        TRAIN.provision()
+        GAPPED.provision()
     assert reached == []
     assert envs.ALLOW_MISSING_WHEELS not in str(caught.value)
 
@@ -550,7 +549,7 @@ def test_a_pin_missing_for_one_python_names_the_pythons_that_work_here(monkeypat
     """
     _host(monkeypatch, "linux_x86_64_glibc_2_26", (3, 13))
 
-    refusal = TRAIN.refusal()
+    refusal = GAPPED.refusal()
 
     assert refusal is not None and "sentencepiece==0.2.1" in refusal
     assert (
@@ -562,7 +561,7 @@ def test_a_pin_missing_for_one_python_names_the_pythons_that_work_here(monkeypat
 def test_a_pin_missing_for_this_python_names_the_others(monkeypatch):
     _host(monkeypatch, "win_amd64", (3, 13))
 
-    refusal = TRAIN.refusal()
+    refusal = GAPPED.refusal()
 
     assert refusal is not None
     assert "every pin has its wheel for python3.12" in refusal
@@ -1036,12 +1035,12 @@ def test_a_machine_nobody_has_can_be_asked_about(monkeypatch):
     """
     _host(monkeypatch, "win_amd64", (3, 12))
 
-    message = TRAIN.unprovisionable(machine("win_amd64", (3, 13)))
+    message = GAPPED.unprovisionable(machine("win_amd64", (3, 13)))
 
     assert message is not None
     assert message.startswith("cannot be provisioned on python3.13 on win_amd64: ")
     assert "torch==2.5.1" in message
-    assert TRAIN.unprovisionable() is None, "and the default is the host envs sees"
+    assert GAPPED.unprovisionable() is None, "and the default is the host envs sees"
 
 
 def test_a_wheel_missing_for_the_platform_outranks_one_missing_for_the_python(monkeypatch):
@@ -5136,7 +5135,7 @@ def test_the_export_environment_pins_what_litert_torch_leaves_open():
 
     for name in ("ai-edge-litert", "litert-quantizer", "litert-converter"):
         assert name in pins
-    assert pins["transformers"] == train["transformers"]
+    assert pins["transformers"] == train["transformers"] == "5.27.1"
     assert pins["litert-lm"] == pins["litert-lm-builder"]
     runtime = dict(r.split("==", 1) for r in envs.RUNTIME.requirements if "==" in r)
     assert pins["litert-torch"] == "0.11.1"
@@ -5160,3 +5159,23 @@ def test_a_shown_requirement_keeps_only_the_fragments_pip_reads(url, shown):
     """A fragment is free text: only the keys pip reads from a link, with values
     that cannot be a credential, survive (pip/_internal/models/link.py)."""
     assert envs.shown_requirements([url]) == [shown]
+
+
+def test_ci_installs_the_versions_the_environments_pin():
+    """Two CI jobs install a training environment's packages by hand; versions that drifted from
+    the pins would test a stack nobody trains on."""
+    workflow = pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml"
+    jobs = re.split(r"\n  (?=[a-z][\w-]*:\n)", workflow.read_text(encoding="utf-8"))
+    for name, env, needed in (
+        ("reference-on-a-model", envs.TRAIN, {"torch", "transformers"}),
+        (
+            "audio-attention-on-a-tower",
+            envs.TRAIN_AUDIO,
+            {"torch", "torchvision", "transformers", "pillow"},
+        ),
+    ):
+        (job,) = [j for j in jobs if j.startswith(f"{name}:\n")]
+        installed = dict(re.findall(r"([\w-]+)==([\w.]+)", job))
+        pinned = dict(r.split("==") for r in env.requirements if ";" not in r)
+        assert set(installed) == needed
+        assert installed == {k: pinned[k] for k in needed}

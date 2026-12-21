@@ -331,7 +331,21 @@ def test_an_audio_checkpoint_record_is_read(tmp_path, monkeypatch):
     pin_template(monkeypatch)
     model = write_audio_checkpoint(tmp_path / "m")
     record = llm_audio.audio_record(model)
-    assert record is not None and record["attention"]["mask_dtype_after"] == "torch.bool"
+    assert record is not None and record["attention"] == attention_ok()
+
+
+def test_a_checkpoint_tuned_when_litetune_made_the_mask_bool_is_read(tmp_path, monkeypatch):
+    """litetune once recorded the mask it had fixed beside the same padding check."""
+    pin_template(monkeypatch)
+    before = {
+        "mask_dtype_before": "torch.float32",
+        "mask_dtype_after": "torch.bool",
+        "text_attention": "eager",
+        "padding": {"padding_drift": 3.5e-6, "padding_frames": 48, "mask_dtype": "torch.bool"},
+    }
+    model = write_audio_checkpoint(tmp_path / "m", attention=before)
+    record = llm_audio.audio_record(model)
+    assert record is not None and record["attention"] == before
 
 
 def test_a_text_checkpoint_has_no_audio_record(tmp_path):
@@ -343,10 +357,6 @@ def test_a_text_checkpoint_has_no_audio_record(tmp_path):
     ("record", "said"),
     [
         ({"attention": None}, "'audio.attention' is None"),
-        (
-            {"attention": {**attention_ok(), "mask_dtype_after": "torch.float32"}},
-            "with a bool attention mask",
-        ),
         ({"attention": {**attention_ok(), "padding": None}}, "'audio.attention.padding'"),
         (
             {"attention": {**attention_ok(), "padding": {"padding_drift": 0.03}}},
@@ -396,11 +406,11 @@ def test_a_processor_file_the_checkpoint_does_not_have_is_recorded_as_none(tmp_p
     ("attention", "said"),
     [
         (None, "'audio_attention' is None"),
-        ({**attention_ok(), "mask_dtype_after": None}, "with a bool attention mask"),
+        ({}, "'audio_attention.padding' is None"),
         ({**attention_ok(), "padding": {"padding_drift": 0.2}}, "'audio_attention.padding'"),
     ],
 )
-def test_one_rule_reads_what_the_attention_fix_and_the_padding_check_returned(attention, said):
+def test_one_rule_reads_what_the_padding_check_returned(attention, said):
     """`record_problem` and `verify` read the scripts' report with the same function."""
     assert llm_audio.attention_problem(attention_ok(), "audio_attention") is None
     problem = llm_audio.attention_problem(attention, "audio_attention")
@@ -459,67 +469,47 @@ def _clip(torch: Any) -> tuple[Any, Any]:
     return torch.randn(1, 100, 128), torch.ones(1, 100, dtype=torch.bool)
 
 
-def test_an_eager_audio_tower_is_refused_and_the_fixed_one_passes():
-    """With transformers that has Gemma 4 and torch >= 2.6; skipped where they are not installed.
+def _invert_the_mask(tower: Any, monkeypatch: Any) -> None:
+    """Hand every audio attention layer the mask turned around, as transformers 5.16.1 did."""
+    original = tower._convert_4d_mask_to_blocked_5d
 
-    Under "eager" transformers 5.16.1 gives the audio attention an additive float mask,
-    which it inverts; `fix_audio_attention` makes it bool, and only then does the padding
-    check pass, the tower cast back to the dtype it was in.
-    """
+    def inverted(mask: Any) -> Any:
+        blocked = original(mask)
+        return (blocked == 0).to(blocked.dtype) * -1.0
+
+    monkeypatch.setattr(tower, "_convert_4d_mask_to_blocked_5d", inverted)
+
+
+def test_transformers_own_eager_audio_tower_passes():
+    """With transformers >= 5.20 and torch >= 2.6; skipped where they are not installed. The
+    tower is cast back to the type it was in."""
     model = _tiny_model("eager")
     torch = pytest.importorskip("torch")
-
-    guard = _guard()
-    features, mask = _clip(torch)
-    with pytest.raises(ValueError, match="not a bool one"):
-        guard["check_audio_padding"](model, features, mask, torch)
-    seen = guard["fix_audio_attention"](model, torch)
-    assert seen == {
-        "mask_dtype_before": "torch.float32",
-        "mask_dtype_after": "torch.bool",
-        "text_attention": "eager",
-    }
-    checked = guard["check_audio_padding"](model, features, mask, torch)
-    assert checked["mask_dtype"] == "torch.bool"
+    checked = _guard()["check_audio_padding"](model, *_clip(torch), torch)
+    assert checked["mask_dtype"] == "torch.float32"
     assert checked["padding_drift"] <= llm_audio.AUDIO_PADDING_TOLERANCE
     assert next(model.model.audio_tower.parameters()).dtype == torch.bfloat16
 
 
-def test_the_padding_check_alone_catches_an_inverted_mask():
-    """A tower handed the inverted mask is refused by its output, whatever the mask's dtype."""
+def test_a_tower_with_an_inverted_mask_is_refused_by_its_output(monkeypatch):
     model = _tiny_model("eager")
     torch = pytest.importorskip("torch")
-
-    source = llm_audio.AUDIO_ATTENTION_SOURCE.replace(
-        "if received is None or received.dtype != torch.bool:", "if False:"
-    ).replace("if not bool(received.any()):", "if False:")
-    assert source.count("if False:") == 2
-    namespace: dict[str, Any] = {}
-    exec(source, namespace)
-    features, mask = _clip(torch)
+    _invert_the_mask(model.model.audio_tower, monkeypatch)
     with pytest.raises(ValueError, match="lets the padding in"):
-        namespace["check_audio_padding"](model, features, mask, torch)
+        _guard()["check_audio_padding"](model, *_clip(torch), torch)
 
 
-def test_a_fix_that_leaves_the_mask_float_is_refused(monkeypatch):
-    """Should a transformers build the mask float whatever the config says, the fix stops."""
-    model = _tiny_model("eager")
+def test_a_model_without_an_audio_tower_is_refused():
     torch = pytest.importorskip("torch")
-    masking_utils = pytest.importorskip("transformers.masking_utils")
-
-    def float_mask(**kwargs: Any) -> Any:
-        return torch.zeros(1, 1, 3, 3)
-
-    monkeypatch.setattr(masking_utils, "create_bidirectional_mask", float_mask)
-    with pytest.raises(ValueError, match="is torch.float32 after the fix, not torch.bool"):
-        _guard()["fix_audio_attention"](model, torch)
+    model = SimpleNamespace(model=SimpleNamespace(audio_tower=None))
+    with pytest.raises(ValueError, match="has no audio tower"):
+        _guard()["check_audio_padding"](model, *_clip(torch), torch)
 
 
 def test_the_padding_check_runs_the_tower_in_float32_and_casts_it_back():
     model = _tiny_model("eager")
     torch = pytest.importorskip("torch")
     guard = _guard()
-    guard["fix_audio_attention"](model, torch)
     tower = model.model.audio_tower
     seen: list[Any] = []
     tower.register_forward_pre_hook(
@@ -534,7 +524,6 @@ def test_a_clip_whose_mask_allows_nothing_is_refused():
     model = _tiny_model("eager")
     torch = pytest.importorskip("torch")
     guard = _guard()
-    guard["fix_audio_attention"](model, torch)
     features, _ = _clip(torch)
     with pytest.raises(ValueError, match="allows no position"):
         guard["check_audio_padding"](model, features, torch.zeros(1, 100, dtype=torch.bool), torch)
@@ -557,8 +546,8 @@ def _length_telling_tower(torch: Any) -> Any:
             self.scale = parameter(torch.ones(()))
 
         def forward(self, features: Any, mask: Any, return_dict: bool = True) -> Any:
-            allowed = mask[:, None, :, None] & mask[:, None, None, :]
-            hidden = self.attention(features * self.scale, attention_mask=allowed)
+            masked = ~(mask[:, None, :, None] & mask[:, None, None, :])
+            hidden = self.attention(features * self.scale, attention_mask=masked)
             given = torch.full_like(hidden, float(features.shape[1]))
             hidden = torch.where(mask[..., None], hidden, given)
             return SimpleNamespace(last_hidden_state=hidden, attention_mask=mask)
@@ -594,7 +583,6 @@ def test_the_real_feature_extractor_and_processor_count_what_reference_tokens_sa
 
     model = _tiny_model("eager")
     guard = _guard()
-    guard["fix_audio_attention"](model, torch)
     checked = guard["check_audio_padding"](
         model, features["input_features"], features["input_features_mask"], torch
     )

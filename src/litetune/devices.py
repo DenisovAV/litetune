@@ -282,7 +282,7 @@ def runtime_cpu_threads(requested: int | None) -> CpuThreads:
 # recommended working set: its default high watermark ratio is 1.7 and its
 # default low watermark ratio on unified memory 1.4
 # (torch/include/ATen/mps/MPSAllocator.h, `default_high_watermark_ratio` and
-# `default_low_watermark_ratio_unified`, torch 2.5.1 as `envs.TRAIN` pins it).
+# `default_low_watermark_ratio`, torch 2.15.0 as `envs.TRAIN` pins it).
 # So the parent sets both ratios from the memory the machine has available
 # when the run starts, in the child's environment, before the child exists.
 # The header describes the low limit as the "low watermark size limit (in
@@ -359,13 +359,13 @@ def runtime_cpu_threads(requested: int | None) -> CpuThreads:
 # computed budget is still recorded beside it, and a limitation says when
 # litetune would have refused the run with a limit of its own. Each value is checked
 # before anything starts, and one litetune cannot read is refused as a fact
-# about the configuration, not passed on. The ranges are torch 2.5.1's. The
+# about the configuration, not passed on. The ranges are torch 2.15.0's. The
 # upper bound of 2.0 on the high ratio is `default_high_watermark_upper_bound`
 # in the shipped MPSAllocator.h, and 0.0 meaning "no limit" is that header's
-# comment on `m_high_watermark_ratio`. That both are read with `strtod`, that
-# the low ratio must be within [0, high] -- [0, 2.0] when high is 0.0 -- and
-# that the fallback is read with `std::stoi` is from upstream source at
-# v2.5.1 as the review read it (aten/src/ATen/mps/MPSAllocator.mm and
+# comment on `m_high_watermark_ratio`. That the low ratio must be within
+# [0, high] -- [0, 2.0] when high is 0.0 -- was run on 2.15.0 (2026-12-21). That
+# both are read with `strtod` and the fallback with `std::stoi` is from upstream
+# source at v2.5.1 as a review read it (aten/src/ATen/mps/MPSAllocator.mm and
 # MPSFallback.mm), which the wheel does not ship. `strtod` reads "0.5x" as
 # 0.5 and "most" as 0.0 -- no limit at all -- so only a plain decimal is
 # accepted here, a form on which `strtod` and Python's `float` agree;
@@ -620,14 +620,13 @@ AVAILABLE_MEASURE = f"({' + '.join(AVAILABLE_PAGES)}) * {PAGE_SIZE}"
 # How torch says an MPS run could not go on. Out of memory: the allocator's
 # own message, whichever limit it hit. A device fact: an operation MPS does not
 # implement (two adjacent pieces of one message, joined when it is raised, so
-# the phrase is what stderr carries); bfloat16 refused before macOS 14; a
-# watermark ratio the allocator rejected. The way forward for each is the CPU,
-# never `PYTORCH_ENABLE_MPS_FALLBACK=1`, which torch's own message suggests:
-# litetune writes 0 so that a run recorded as mps ran on MPS.
+# the phrase is what stderr carries); a watermark ratio the allocator rejected.
+# The way forward for each is the CPU, never `PYTORCH_ENABLE_MPS_FALLBACK=1`,
+# which torch's own message suggests: litetune writes 0 so that a run recorded
+# as mps ran on MPS.
 MPS_OOM_RE = re.compile(r"MPS backend out of memory", re.IGNORECASE)
 MPS_DEVICE_FACTS = (
     r"is not currently implemented for the MPS device",
-    r"MPS BFloat16 is only supported on MacOS 14",
     r"invalid high watermark ratio",
     r"invalid low watermark ratio",
 )

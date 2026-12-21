@@ -288,7 +288,7 @@
   over five seeds, more after int4. `tune` takes it only for a base that does not fit.
 - **Measured on one task with short rows**, on Qwen3 1.7B and 8B and Gemma 4 31B. Tool
   declarations, decisions and structured output on a 4-bit base have not been.
-- **CUDA, text rows and the merged delivery only**, through bitsandbytes 0.47.0, which publishes
+- **CUDA, text rows and the merged delivery only**, through bitsandbytes 0.51.0, which publishes
   Linux and Windows wheels.
 - **A mixture of experts held in one tensor is not shrunk**, so Gemma 4 26B-A4B is refused on a
   GPU its bfloat16 weights do not fit

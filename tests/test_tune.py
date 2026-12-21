@@ -1926,7 +1926,7 @@ def test_the_recorded_mode_is_what_a_bundle_contract_takes(trainer, request_for)
         base_model_revision="0123456789abcdef0123456789abcdef01234567",
     )
     assert contract.prompt_mode is result.prompt_mode
-    assert contract.as_dict()["established_against"]["transformers"] == "5.16.1"
+    assert contract.as_dict()["established_against"]["transformers"] == "5.27.1"
 
 
 def test_a_report_is_written_for_a_failed_run(trainer, request_for):
@@ -5761,17 +5761,16 @@ def test_an_mps_out_of_memory_behind_the_error_class_still_gets_its_advice(
 @pytest.mark.parametrize(
     "line",
     [
-        # Assembled the way torch 2.5.1 raises it from two adjacent pieces.
+        # Assembled the way torch raises it from two adjacent pieces.
         "NotImplementedError: The operator 'aten::_some_op' is not currently implemented for "
         "the MPS device. If you want this op to be added in priority during the prototype phase "
         "of this feature, please comment on https://github.com/pytorch/pytorch/issues/77764. As "
         "a temporary fix, you can set the environment variable `PYTORCH_ENABLE_MPS_FALLBACK=1` "
         "to use the CPU as a fallback for this op.",
-        "TypeError: MPS BFloat16 is only supported on MacOS 14 or newer",
         "RuntimeError: invalid high watermark ratio 2.5",
         "RuntimeError: invalid low watermark ratio 1.4",
     ],
-    ids=["unsupported-operator", "unsupported-bfloat16", "high-watermark", "low-watermark"],
+    ids=["unsupported-operator", "high-watermark", "low-watermark"],
 )
 def test_an_mps_device_fact_is_the_machines_and_points_at_the_cpu(trainer, request_for, line):
     _mps_trainer(trainer)
@@ -6021,12 +6020,11 @@ def test_a_cuda_out_of_memory_is_not_run_again_on_the_cpu(trainer, request_for):
 @pytest.mark.parametrize(
     "stderr",
     [
-        "TypeError: MPS BFloat16 is only supported on MacOS 14 or newer",
         "ValueError: a bug in the data",
         # Killed, not out of memory as torch reports it.
         "",
     ],
-    ids=["device-fact", "not-a-machine-failure", "no-stderr"],
+    ids=["not-a-machine-failure", "no-stderr"],
 )
 def test_other_mps_endings_are_not_run_again_on_the_cpu(trainer, request_for, stderr):
     _mps_trainer(trainer)

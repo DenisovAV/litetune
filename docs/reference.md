@@ -6,18 +6,16 @@
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
 and a robot policy's stages on Linux `ffmpeg`; which stages take a newer Python is below
 ([Python versions](#python-versions)).
-The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
-`verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
-`manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
-and `onnxruntime-genai` are `manylinux_2_28`); for `tune`, glibc 2.17 on Python 3.12, where it pins
-`sentencepiece==0.2.0` (`manylinux2014`), and 2.27 on 3.13, where it pins
-`sentencepiece==0.2.1`, the first with cp313 wheels and `manylinux_2_27`. On
-macOS: 12 for `convert litertlm`, `verify` of a `.litertlm` and `towers` (`litert-lm-api` is
-`macosx_12_0_arm64`), 14 for `convert onnx` and `verify` of its folders (`onnxruntime` is
-`macosx_14_0_arm64`) and 11 for `tune`. musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
+The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`
+and `towers` (`litert-lm-api` and `litert-converter` are `manylinux_2_27`), and 2.28 for
+`tune` and `verify`, which runs the float reference (`torch` is `manylinux_2_28`), and for
+`convert onnx` (`onnxruntime` and `onnxruntime-genai` are `manylinux_2_28`). On macOS: 12 for
+`convert litertlm` and `towers` (`litert-lm-api` is `macosx_12_0_arm64`), 14 for `tune` and
+`verify` (`torch` is `macosx_14_0_arm64`) and for `convert onnx` (`onnxruntime` is
+`macosx_14_0_arm64`). musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
 every pin it installs publishes a wheel on PyPI that this interpreter accepts —
 the whole tag, matched as pip matches it — and refuses by naming the one that
-does not: the runtime's native library `litert-lm-api` and `torch==2.5.1`
+does not: the runtime's native library `litert-lm-api` and `torch==2.15.0`
 publish none for Intel Macs, 32-bit Python or an ARM64 Python on Windows, so no
 stage that builds an environment runs there. The tag is the interpreter's, not
 the machine's: an x64 Python on Windows 11 on Arm, which runs x64 programs under
@@ -64,8 +62,8 @@ environment.
 
 `tune` on Windows trains on the CPU unless you say otherwise, and that is
 PyTorch's packaging rather than litetune's: every CUDA dependency of
-`torch==2.5.1` is marked `platform_system == "Linux"`, so the wheel PyPI serves
-Windows is the CPU build. `PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cu124`
+`torch==2.15.0` is marked `platform_system == "Linux"`, so the wheel PyPI serves
+Windows is the CPU build. `PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cu132`
 reaches the stage install and gets you the CUDA one — after `litetune env
 --clean`, because an environment's identity is a hash of the interpreter and
 the pins, which an index does not change, so a cached CPU environment would be
@@ -75,16 +73,15 @@ reused in silence. Either way the run records what it got: `device` and
 ### Python versions
 
 litetune needs Python 3.12 or newer, and every stage runs on 3.12.
-Python 3.13 runs `bundle`, and `prepare` without `--tokenizer` or `--base-model`, everywhere;
-`convert litertlm` of a language model where 3.12 does; `tune`, and `prepare` with either, on
-Linux x86_64 only; and `convert litertlm` of EmbeddingGemma 2 and `verify` of a `.litertlm`
-nowhere. Each stage builds its environment from the interpreter you
-launched: `torch==2.5.1` publishes its one cp313 wheel for manylinux x86_64,
-and `numpy==2.0.2`, pinned for those last two, publishes none past 3.12. Past a ceiling the
+Python 3.13 runs `bundle`, `prepare` and `tune` everywhere, `convert litertlm` of a language model
+where 3.12 does, and `convert litertlm` of EmbeddingGemma 2 and `verify` of a `.litertlm`
+nowhere. Each stage builds its environment from the interpreter you launched, and
+`numpy==2.0.2`, pinned for those last two, publishes no wheel past 3.12. `tune` runs on
+3.14 too. Past a ceiling the
 command refuses and names the pin that set it. `convert onnx` installs on Python 3.12 to 3.14,
 by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and `numpy==2.4.6` publish.
-`verify` of its folder needs that runtime and `tune`'s environment for the float reference, so
-it runs on 3.12, on 3.13 on Linux x86_64 only, and on 3.14 nowhere.
+`verify` of its folder needs that runtime and `tune`'s environment for the float reference, and
+runs on 3.12 to 3.14 too.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
 `vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.0 requires 3.12, and
@@ -345,8 +342,8 @@ for rows with a picture as well, is generated again on the CPU the same way,
 from the first prompt, and says so before it starts, in its summary and in
 the manifest. A CUDA
 out-of-memory error is not retried, and neither is an EmbeddingGemma 2 `tune`
-on `mps`. An operation MPS does not implement, bfloat16 refused before macOS 14
-and a watermark ratio torch rejected are the machine's too, each with
+on `mps`. An operation MPS does not implement and a watermark ratio torch rejected are
+the machine's too, each with
 `LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
 beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
 steps. That is not a general speed claim or a model-quality result: no score,

@@ -3485,8 +3485,8 @@ MPS_SAMPLE_POINTS = ("after each generate call",)
 '''
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
-    # `fix_audio_attention` and `check_audio_padding`, which a reference for
-    # rows with an audio clip calls, and the clip reader `tune` trained with;
+    # `check_audio_padding`, which a reference for rows with an audio clip
+    # calls, and the clip reader `tune` trained with;
     # defined, and not called, for any other.
     + llm_audio.AUDIO_ATTENTION_SOURCE
     + llm_audio.AUDIO_CLIP_SOURCE
@@ -3723,9 +3723,6 @@ def main() -> int:
         attn_implementation=spec["attn_implementation"],
     )
     model.eval()
-    # Right after loading, before anything runs through the audio tower: under
-    # eager attention transformers 5.16.1 inverts its mask (`llm_audio`).
-    audio_attention = fix_audio_attention(model, torch) if clips else None
     if pictures and getattr(getattr(model, "model", None), "vision_tower", None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
@@ -3771,10 +3768,11 @@ def main() -> int:
         first = audio_inputs(
             tok, processor, spec["prompts"][0], clips[0], spec["template"]
         ).to(device)
-        audio_attention["padding"] = check_audio_padding(
-            model, first["input_features"], first["input_features_mask"], torch
-        )
-        report["audio_attention"] = audio_attention
+        report["audio_attention"] = {
+            "padding": check_audio_padding(
+                model, first["input_features"], first["input_features_mask"], torch
+            )
+        }
         report["audio_soft_tokens"] = []
     Path(spec["run_report"]).write_text(json.dumps(report), encoding="utf-8")
     print(f"reference generation on {device}", file=sys.stderr, flush=True)
@@ -3881,8 +3879,8 @@ class HuggingFaceBackend:
     # prompt order, rendered with `template` as pictures are. `None` otherwise.
     audio: tuple[Mapping[str, str], ...] | None = None
     # From this call's run report, for rows with an audio clip: what
-    # `fix_audio_attention` and `check_audio_padding` returned (`llm_audio`),
-    # and the soft tokens the processor gave each clip.
+    # `check_audio_padding` returned (`llm_audio`), and the soft tokens the
+    # processor gave each clip.
     audio_attention: dict[str, Any] | None = None
     audio_soft_tokens: list[int] | None = None
     # Where the reference actually generated. Set twice: to what

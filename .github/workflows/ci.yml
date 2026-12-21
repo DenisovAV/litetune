@@ -44,8 +44,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: |
           python -m venv /tmp/train
-          /tmp/train/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
-          /tmp/train/bin/pip install transformers==5.16.1
+          /tmp/train/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+          /tmp/train/bin/pip install transformers==5.27.1
       # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
       - shell: bash
         env:
@@ -54,8 +54,8 @@ jobs:
           pytest -q -rs tests/test_decision_verify.py -k "tiny or batch or batches or alone or positions" | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
-  # The audio attention fix and padding check (`llm_audio.AUDIO_ATTENTION_SOURCE`)
-  # run on a small random Gemma 4 audio tower the tests build, and the clip
+  # The audio tower's padding check (`llm_audio.AUDIO_ATTENTION_SOURCE`)
+  # runs on a small random Gemma 4 audio tower the tests build, and the clip
   # reader on transformers' own feature extractor, which the fakes above cannot
   # run: those tests skip without torch and transformers in the interpreter
   # pytest runs in. This job gives it `envs.TRAIN_AUDIO`'s torch, torchvision,
@@ -68,8 +68,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1 torchvision==0.24.1
-      - run: pip install -e ".[dev]" transformers==5.16.1 pillow==12.3.0
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchvision==0.29.2
+      - run: pip install -e ".[dev]" transformers==5.27.1 pillow==12.3.0
       # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
       - shell: bash
         run: |

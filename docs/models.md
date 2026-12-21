@@ -132,9 +132,7 @@ The rows and `questions.json` are the ones in
 - **tune** fine-tunes the whole text tower with a throwaway classification
   head, in float32, with the one recipe that was measured: there are no
   training flags, and the LLM ones are refused. It runs in an environment of
-  its own (torch 2.9.1, transformers 5.19.0, sentence-transformers 6.1.0),
-  whose torch publishes Linux wheels for glibc 2.28 and later and a macOS
-  wheel for Apple Silicon only.
+  its own: `tune`'s torch and transformers with sentence-transformers 6.3.0.
 - **convert litertlm** checks Google's file and the base checkpoint by their sha256,
   maps every weight and norm of the fine-tune onto Google's graph, writes them
   as int4 (the default, 164,626,432 bytes, Google's size) or int8
@@ -246,7 +244,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   it, at up to 280 soft tokens per picture. That template puts blank lines around the
   picture where the checkpoint's own template does not, so a model tuned on the
   checkpoint's template would be trained on a prompt the app never sends. It runs in
-  the `train-vision` environment (`train` plus `torchvision==0.20.1` and
+  the `train-vision` environment (`train` plus `torchvision==0.29.2` and
   `pillow==12.3.0`; the Gemma 4 image processor does not load without torchvision).
 - **convert litertlm** exports the tuned checkpoint with its vision encoder (litert-torch's
   `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520) in the
@@ -522,11 +520,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   embeddings frozen and checked unchanged after the merge, the bundle's template.
   - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.
   - It trains one clip per forward.
-  - It runs in the `train-audio` environment: `train-vision` with
-    `torch==2.9.1` and `torchvision==0.24.1`. transformers 5.16.1 builds the audio
-    tower's mask with a function torch 2.5.1 does not have. This environment
-    does not install on Intel Macs or on a glibc older than 2.28: torch 2.9.1
-    publishes no wheel for either.
+  - It runs in the `train-audio` environment, whose pins are `train-vision`'s.
 - **convert litertlm** exports the audio encoder (litert-torch's `multimodal_lm` task, no
   vision encoder) in the `export-vision` environment. It reads the bundle back for
   its audio sections, audio markers and template.
@@ -535,22 +529,15 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   sends, with LiteRT-LM's CPU audio backend; `--backend gpu` and `--backend npu`
   are refused for audio clips, since only the CPU audio backend has been measured.
 
-**Gemma 4 audio under eager attention.** transformers 5.16.1 inverts the audio
-tower's attention mask when the model is loaded with `attn_implementation="eager"`,
-as litetune loads Gemma 4. The mask arrives as an additive float mask, and the
-audio attention applies `logical_not` to it, so it masks every position it should
-allow and allows every one it should mask. In a spike outside litetune, the inverted mask cut an untuned E2B's
+**The audio tower's attention mask is checked in every run.** transformers up to 5.19.0
+inverted it when Gemma 4 was loaded with `attn_implementation="eager"`, as litetune loads
+it. In a spike outside litetune, the inverted mask cut an untuned E2B's
 exact-match accuracy on held-out Speech Commands clips by more than half
 ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands)).
 
-- `tune` and `verify`'s reference give the audio tower a bool mask and leave the
-  text tower's attention as it is.
-- Before the first row, each checks that the mask the audio attention receives is
-  bool, and that padding a clip does not move the tower's output at the clip's
-  frames. Either failure stops the run.
-- transformers 5.20.0 changed the audio attention upstream
-  (huggingface/transformers#49404). litetune's fix must go when its pin reaches
-  that release, and the padding check stops a run in which it was left behind.
+- transformers 5.20.0 corrected it (huggingface/transformers#49404), and litetune pins a later one.
+- Before the first row, `tune` and `verify`'s reference each check that padding a clip does
+  not move the tower's output at the clip's frames. If it does, the run stops.
 
 What has been measured is in
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):

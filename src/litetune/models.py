@@ -2520,7 +2520,7 @@ RULES: tuple[ModelRules, ...] = (
         # dynamic_wi8_afp32 bundle held a LiteRT-LM conversation (the other was
         # not run in one).
         #
-        # No `min_transformers` -- the pinned 5.16.1 loaded it, and nothing
+        # No `min_transformers` -- 5.16.1, the pin then, loaded it, and nothing
         # here establishes a floor, which is not the same as there being none.
         #
         # Under any organisation, as before litetune 0.4.0: the template is
@@ -2756,7 +2756,7 @@ class ModelHint:
     # A directory on this machine, whose own files say what it holds; a Hub id
     # has only its name. `quantized` is what the directory's `config.json` says:
     # a `quantization_config`, which is what makes transformers load the weights
-    # as pre-quantized (`quantizers/auto.py:334-338`, transformers 5.16.1).
+    # as pre-quantized (`quantizers/auto.py:350-355`, transformers 5.27.1).
     local: bool = False
     quantized: bool = False
 
@@ -3089,10 +3089,11 @@ def same_family(a: str | None, b: str | None) -> bool:
     return left is not None and right is not None and left.family == right.family
 
 
-# transformers 5.16.1's `AUTO_QUANTIZATION_CONFIG_MAPPING` (`quantizers/auto.py:
-# 107-134`): the methods it loads as pre-quantized.
+# transformers 5.27.1's `AUTO_QUANTIZATION_CONFIG_MAPPING` (`quantizers/auto.py:
+# 110-138`): the methods it loads as pre-quantized.
 _PRE_QUANTIZED_METHODS = frozenset(
     {
+        "gguf",
         "awq",
         "bitsandbytes_4bit",
         "bitsandbytes_8bit",
@@ -3124,12 +3125,12 @@ _PRE_QUANTIZED_METHODS = frozenset(
 
 
 def _pre_quantized(config: dict[str, Any]) -> bool:
-    """Whether transformers 5.16.1 loads this `config.json`'s weights as pre-quantized.
+    """Whether transformers 5.27.1 loads this `config.json`'s weights as pre-quantized.
 
-    `get_hf_quantizer` (`quantizers/auto.py:334-340`) takes the config's
+    `get_hf_quantizer` (`quantizers/auto.py:350-355`) takes the config's
     `quantization_config`, or else its text config's -- the config itself when
     it has no sub-config -- and counts it only when `supports_quant_method`
-    (`:282-299`) knows its method: `load_in_4bit`/`load_in_8bit` name
+    (`:286-303`) knows its method: `load_in_4bit`/`load_in_8bit` name
     bitsandbytes, an unknown method is skipped with a warning and the weights
     load as they are. A config with no method -- `{}` among them, since an empty
     one falls through to the text config, which for a plain config is itself,

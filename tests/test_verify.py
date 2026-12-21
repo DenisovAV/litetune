@@ -2697,10 +2697,9 @@ def test_a_reference_out_of_memory_on_mps_is_generated_again_on_the_cpu(
     ("returncode", "stderr"),
     [
         (1, "ValueError: something that is not memory"),
-        (1, "TypeError: MPS BFloat16 is only supported on MacOS 14 or newer"),
         (-9, _MPS_OOM),
     ],
-    ids=["not-memory", "device-fact", "killed"],
+    ids=["not-memory", "killed"],
 )
 def test_other_reference_endings_on_mps_are_not_generated_again(
     monkeypatch, tmp_path, returncode, stderr

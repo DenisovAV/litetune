@@ -38,8 +38,7 @@ class Hero extends StatelessComponent {
       'against the one it came from, on CPU, GPU and NPU.';
 
   /// README, *Install*: every stage on Python 3.12; an LLM's `convert litertlm`
-  /// on 3.13 too, `convert onnx` to 3.14, `verify` of its folders on 3.13 on
-  /// Linux x86_64 only; an
+  /// on 3.13 too, `tune`, `convert onnx` and `verify` of its folders to 3.14; an
   /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
   /// one of the two stages Windows does not run. A robot policy's environments
   /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.0's floor);

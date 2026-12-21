@@ -45,12 +45,9 @@ def write_float_wav(path: Path, samples: int = 16_000) -> Path:
 
 
 def attention_ok() -> dict[str, Any]:
-    """What `fix_audio_attention` and `check_audio_padding` record for a fixed tower."""
+    """What `check_audio_padding` records for a tower with a working mask."""
     return {
-        "mask_dtype_before": "torch.float32",
-        "mask_dtype_after": "torch.bool",
-        "text_attention": "eager",
-        "padding": {"padding_drift": 0.0, "padding_frames": 48, "mask_dtype": "torch.bool"},
+        "padding": {"padding_drift": 0.0, "padding_frames": 48, "mask_dtype": "torch.float32"},
     }
 
 

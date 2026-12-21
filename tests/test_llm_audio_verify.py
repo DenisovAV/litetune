@@ -272,7 +272,7 @@ def test_the_clips_whose_soft_token_counts_differ_are_counted(tmp_path, differ):
 
 
 def test_the_reference_attention_checks_reach_the_manifest(tmp_path):
-    attention = {"mask_dtype_after": "torch.bool", "padding": {"padding_drift": 1e-7}}
+    attention = {"padding": {"padding_drift": 1e-7}}
     result = run_verify(_request(tmp_path), backends=_pair({"audio_attention": attention}))
     assert result.manifest["harness"]["audio"]["reference_attention"] == attention
     assert _check(result, AUDIO_ATTENTION_CHECK).outcome is Outcome.PASSED
@@ -283,7 +283,6 @@ def test_the_reference_attention_checks_reach_the_manifest(tmp_path):
     ("attention", "said"),
     [
         (None, "'audio_attention' is None"),
-        ({**attention_ok(), "mask_dtype_after": "torch.float32"}, "with a bool attention mask"),
         ({**attention_ok(), "padding": {"padding_drift": 0.04}}, "unmoved by padding"),
         ({**attention_ok(), "padding": None}, "'audio_attention.padding' is None"),
     ],
@@ -329,8 +328,8 @@ def test_a_reference_trained_on_pictures_is_refused_for_audio_rows(tmp_path):
     assert "records no training on audio" in _check(result, AUDIO_CHECK).detail
 
 
-def test_an_audio_record_without_the_attention_fix_is_refused(tmp_path):
-    reference = _checkpoint(tmp_path, attention={"mask_dtype_after": "torch.float32"})
+def test_an_audio_record_without_the_padding_check_is_refused(tmp_path):
+    reference = _checkpoint(tmp_path, attention={"text_attention": "eager"})
     result = run_verify(_request(tmp_path, reference=reference), backends=_pair())
     assert result.status is Status.FAILED_HARNESS
     assert "attention" in _check(result, AUDIO_CHECK).detail
@@ -654,7 +653,7 @@ def test_a_reference_missing_what_audio_needs_runs_nothing(monkeypatch, kwargs):
 
 def test_the_reference_reads_the_attention_checks_from_its_run_report():
     backend = HuggingFaceBackend(model="m", audio=CLIPS, template=TEMPLATE)
-    attention = {"mask_dtype_after": "torch.bool", "padding": {"padding_drift": 0.0}}
+    attention = {"padding": {"padding_drift": 0.0}}
     backend._take_run_report({"device": "cpu", "audio_attention": attention})
     assert backend.describe()["audio_attention"] == attention
     backend._take_run_report({"device": "cpu"})
@@ -826,7 +825,6 @@ def _hf_namespace() -> dict[str, Any]:
 
 def test_the_reference_script_carries_the_audio_attention_source():
     namespace = _hf_namespace()
-    assert callable(namespace["fix_audio_attention"])
     assert callable(namespace["check_audio_padding"])
     assert namespace["AUDIO_PADDING_TOLERANCE"] == llm_audio.AUDIO_PADDING_TOLERANCE
 
@@ -987,27 +985,20 @@ def _run_reference_main(tmp_path, monkeypatch, *, tower=True, soft_tokens=25):
     monkeypatch.setattr(sys, "argv", ["generate.py", str(spec)])
     namespace = _hf_namespace()
 
-    def fix(model, torch_module):
-        seen["order"].append("fix")
+    def padding(model, features, mask, torch_module):
         if model.model.audio_tower is None:
             raise ValueError("Model has no audio tower")
-        return {"mask_dtype_after": "torch.bool"}
-
-    def padding(model, features, mask, torch_module):
         seen["order"].append(("padding", features.dtype, mask))
         return {"padding_drift": 0.0}
 
-    namespace["fix_audio_attention"] = fix
     namespace["check_audio_padding"] = padding
     return namespace, seen, out, run
 
 
-def test_the_reference_main_fixes_and_checks_the_audio_attention_then_generates(
-    tmp_path, monkeypatch
-):
+def test_the_reference_main_checks_the_audio_attention_then_generates(tmp_path, monkeypatch):
     namespace, seen, out, run = _run_reference_main(tmp_path, monkeypatch)
     assert namespace["main"]() == 0
-    assert seen["order"][:2] == ["load", "fix"]
+    assert seen["order"][0] == "load"
     assert seen["order"][-1] == ("padding", "bfloat16", "mask")
     assert seen["template"] == TEMPLATE
     assert seen["messages"][0]["content"][0] == {"type": "text", "text": "q"}
@@ -1015,7 +1006,6 @@ def test_the_reference_main_fixes_and_checks_the_audio_attention_then_generates(
     assert seen["generate"] == ["float32"]
     report = json.loads(run.read_text())
     assert report["audio_attention"] == {
-        "mask_dtype_after": "torch.bool",
         "padding": {"padding_drift": 0.0},
     }
     assert report["audio_soft_tokens"] == [25]
