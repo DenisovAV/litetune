@@ -142,9 +142,10 @@ SIGNATURE: Final = "serving_default"
 OUTPUT_NAME: Final = "output_0"
 FLOAT_DIR: Final = "_float"
 RESERVED: Final = frozenset(n.casefold() for n in (MODEL_FILE, CONVERT_RECORD_NAME))
-# A bound on the whole script, not a measurement of it. The probe's conversion alone took 224 s on
-# an M5 Pro Mac (2026-12-09); each recipe adds a quantization and a parity run.
-DEFAULT_TIMEOUT_S: Final = 3 * 3600
+# A bound on the whole script, not a measurement of it, and one that costs every recipe of the run
+# when it passes. The probe's conversion alone took 224 s on an M5 Pro Mac (2026-12-09), and int4's
+# GPTQ step 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4 with int8 layers").
+DEFAULT_TIMEOUT_S: Final = 8 * 3600
 
 REQUEST_CHECK: Final = "vla litert request"
 ENV_CHECK: Final = "vla litert environment"
@@ -802,6 +803,11 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
             f"; {len(held['absent_scaled'])} a constant multiple of in the graph, rounded by the "
             "int4 rule"
             if held.get("absent_scaled")
+            else ""
+        )
+        + (
+            f"; {len(held['absent_rescaled'])} written with the converter's constant in the scales"
+            if held.get("absent_rescaled")
             else ""
         )
         + (
@@ -2752,7 +2758,8 @@ def joined_batches(torch, policy, items, size):
     """`items`, (batch, noise) of one frame each, joined along the batch axis up to `size` frames
     where their inputs have the same shapes, each frame keeping its own noise. The largest joined
     batch is held to its frames run one by one. Returns (batches, how), and `items` as they are
-    where joining changes the actions or a frame has no batch axis of 1."""
+    where joining fails or changes the actions, or a frame has no batch axis of 1. `items` is
+    emptied once joined, so the frames are not held twice."""
     groups = {}
     for batch, noise in items:
         key = tuple((k, tuple(v.shape), str(v.dtype)) for k, v in sorted(batch.items())
@@ -2760,29 +2767,36 @@ def joined_batches(torch, policy, items, size):
         if any(not shape or shape[0] != 1 for _, shape, _ in key):
             return items, "frames run one by one: an input has no batch axis of 1"
         groups.setdefault(key, []).append((batch, noise))
-    out = []
-    for found in groups.values():
-        for i in range(0, len(found), size):
-            part = found[i:i + size]
-            joined = {}
-            for k, v in part[0][0].items():
-                vs = [b[k] for b, _ in part]
-                joined[k] = (torch.cat(vs) if isinstance(v, torch.Tensor)
-                             else [x for y in vs for x in y] if isinstance(v, list) else v)
-            out.append((joined, torch.cat([n for _, n in part]), part))
-    out.sort(key=lambda o: -len(o[2]))
-    joined, noise, part = out[0]
+    parts = [found[i:i + size] for found in groups.values() for i in range(0, len(found), size)]
+    parts.sort(key=lambda part: -len(part))
+    groups.clear()
+
+    def join(part):
+        joined = {}
+        for k, v in part[0][0].items():
+            vs = [b[k] for b, _ in part]
+            joined[k] = (torch.cat(vs) if isinstance(v, torch.Tensor)
+                         else [x for y in vs for x in y] if isinstance(v, list) else v)
+        return joined, torch.cat([n for _, n in part])
 
     def run(batch, eps):
         policy.reset()
         with torch.no_grad():
             return policy.predict_action_chunk(dict(batch), noise=eps.clone())
 
-    far = float((run(joined, noise) - torch.cat([run(b, n) for b, n in part])).abs().max())
+    alone = torch.cat([run(b, n) for b, n in parts[0]])
+    try:
+        far = float((run(*join(parts[0])) - alone).abs().max())
+    except Exception as exc:  # out of memory on the joined batch, say
+        return items, f"frames run one by one: joined, the policy raised {type(exc).__name__}"
     # Not `far > ...`: a NaN is not taken either.
     if not far <= JOINED_TOLERANCE:
         return items, f"frames run one by one: joined, the actions moved by {far:.2g}"
-    return [(b, n) for b, n, _ in out], f"frames joined in batches of at most {size}"
+    items.clear()
+    out = []
+    while parts:
+        out.append(join(parts.pop(0)))
+    return out, f"frames joined in batches of at most {size}"
 
 
 # How far joining frames may move an action; 16 SmolVLA frames on a CPU moved one by 5.9e-4.
@@ -4134,7 +4148,11 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
         else:
             held = phase("audit", lambda: grid_check(
                 np, core, out, gptq["grid"], entry["weight_block"], off["ops"]))
-            split = absent_explained(held["absent"], off)
+            # A weight the converter scaled is in the grid under its scaled name as well
+            # (`rescale_off_grid`), and `grid_check` looks for that one too.
+            rescaled = {d["weight"] for d in int4.get("rescaled") or ()}
+            held["absent_rescaled"] = [n for n in held["absent"] if n in rescaled]
+            split = absent_explained([n for n in held["absent"] if n not in rescaled], off)
             # Only what nothing explains stays absent (`int4_gptq.judge` fails on it).
             held.update({"absent": split["unexplained"], "absent_scaled": split["scaled"],
                          "absent_not_in_graph": split["not_in_graph"]})

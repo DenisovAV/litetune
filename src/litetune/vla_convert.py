@@ -133,9 +133,9 @@ OPSET: Final = 18
 # The probe export of smolvla_base took 243 s on an M5 Pro Mac mini (docs/notes/vla.md), and
 # this module's export of it 914 s on the same machine while it was shared with other work
 # (2026-12-08, fp32 and int8 together 980 s); the budget is for the whole script, and int4's
-# GPTQ step is in it: on a 128-vCPU Intel Xeon, `convert litertlm`'s took 1112 s of a 1505 s
-# convert (lora_project measurements/2026-12-13-vla-int4-gptq). A bound, as `vla_litert`'s.
-DEFAULT_TIMEOUT_S: Final = 3 * 3600
+# GPTQ step is in it: 4798 s of a 5253 s convert on a Mac mini's CPU (MEASUREMENTS.md, "int4 with
+# int8 layers"). A bound, as `vla_litert`'s.
+DEFAULT_TIMEOUT_S: Final = 8 * 3600
 # int4's MatMulNBits block: the block `convert litertlm`'s int4 and gptq_core.GROUP use.
 INT4_BLOCK: Final = 32
 # The least values an initializer holds for fp16 (and int4) to store it in float16: the weights,

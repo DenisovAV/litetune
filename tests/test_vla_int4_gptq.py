@@ -1693,7 +1693,9 @@ def test_frames_are_joined_in_batches_each_keeping_its_own_noise():
     torch = pytest.importorskip("torch")
     ns = _script()
     items = [({"x": torch.randn(1, 3), "task": [f"t{i}"]}, torch.randn(1, 3)) for i in range(5)]
-    got, how = ns["joined_batches"](torch, _joining_policy(torch), items, 2)
+    held = list(items)
+    got, how = ns["joined_batches"](torch, _joining_policy(torch), held, 2)
+    assert held == []  # not held twice
     assert how == "frames joined in batches of at most 2"
     assert [b["x"].shape[0] for b, _ in got] == [2, 2, 1]
     assert [t for b, _ in got for t in b["task"]] == ["t0", "t1", "t2", "t3", "t4"]
@@ -1708,6 +1710,23 @@ def test_frames_whose_actions_move_when_joined_are_run_one_by_one(drift):
     items = [({"x": torch.randn(1, 3), "task": ["t"]}, torch.randn(1, 3)) for _ in range(4)]
     got, how = ns["joined_batches"](torch, _joining_policy(torch, drift), items, 4)
     assert got is items and how.startswith("frames run one by one: joined, the actions moved by")
+
+
+def test_frames_that_cannot_run_joined_are_run_one_by_one():
+    torch = pytest.importorskip("torch")
+    ns = _script()
+    items = [({"x": torch.randn(1, 3), "task": ["t"]}, torch.randn(1, 3)) for _ in range(4)]
+    policy = _joining_policy(torch)
+    one = policy.predict_action_chunk
+
+    def predict(batch: Any, noise: Any) -> Any:
+        if batch["x"].shape[0] > 1:
+            raise RuntimeError("not enough memory")
+        return one(batch, noise)
+
+    policy.predict_action_chunk = predict
+    got, how = ns["joined_batches"](torch, policy, items, 4)
+    assert got is items and len(items) == 4 and "raised RuntimeError" in how
 
 
 def test_frames_without_a_batch_axis_of_one_are_run_one_by_one():
@@ -1860,10 +1879,10 @@ def test_recipe_answer_marks_protected_ops_for_weight_audit_and_records_protecte
 
     ns["protected_fully_connected"] = fake_protected
     ns["off_grid_fully_connected"] = fake_off
-    ns["grid_check"] = lambda *a, **kw: {**BUNDLE_OK, "absent": []}
+    ns["grid_check"] = lambda *a, **kw: {**BUNDLE_OK, "absent": ["connector", "head"]}
     ns["absent_explained"] = lambda absent, o: {
         "scaled": [],
-        "not_in_graph": [],
+        "not_in_graph": absent,
         "unexplained": [],
     }
     ns["weight_audit"] = fake_weight_audit
@@ -1887,7 +1906,12 @@ def test_recipe_answer_marks_protected_ops_for_weight_audit_and_records_protecte
         [],
         [],
         7,
-        {"method": "gptq", "grid": {}, "protected_weights": pweights},
+        {
+            "method": "gptq",
+            "grid": {},
+            "protected_weights": pweights,
+            "rescaled": [{"weight": "connector", "factor": 30.98}],
+        },
         protected_weights=pweights,
     )
     assert seen["protected_path"] == "gptq.tflite"
@@ -1895,6 +1919,9 @@ def test_recipe_answer_marks_protected_ops_for_weight_audit_and_records_protecte
     assert seen["marked"] == ["p1;out", "p2;out"]
     assert got["protected"]["weights"] == 2
     assert "protected_weights" not in got["int4_weights"]
+    # A weight in the file under the converter's constant is not called missing from the graph.
+    held = got["int4_weights"]["bundle_check"]
+    assert held["absent_rescaled"] == ["connector"] and held["absent_not_in_graph"] == ["head"]
     json.dumps(got)
 
 
