@@ -355,6 +355,89 @@ def linux_x86_64(host: Host) -> bool:
 
 
 _RELEASES = (
+    # `envs.EXPORT`'s, read 2026-12-20.
+    Release(
+        "litert-torch==0.11.1",
+        "https://pypi.org/pypi/litert-torch/0.11.1/json",
+        files=("litert_torch-0.11.1-py3-none-any.whl",),
+    ),
+    Release(
+        "litert-lm==0.21.0",
+        "https://pypi.org/pypi/litert-lm/0.21.0/json",
+        requires=("litert-lm-api==0.21.0", "litert-lm-builder==0.21.0"),
+        files=("litert_lm-0.21.0-py3-none-any.whl",),
+    ),
+    Release(
+        "litert-lm-api==0.21.0",
+        "https://pypi.org/pypi/litert-lm-api/0.21.0/json",
+        files=(
+            "litert_lm_api-0.21.0-py3-none-android_23_arm64_v8a.whl",
+            "litert_lm_api-0.21.0-py3-none-android_23_x86_64.whl",
+            "litert_lm_api-0.21.0-py3-none-macosx_12_0_arm64.whl",
+            "litert_lm_api-0.21.0-py3-none-manylinux_2_27_aarch64.whl",
+            "litert_lm_api-0.21.0-py3-none-manylinux_2_27_x86_64.whl",
+            "litert_lm_api-0.21.0-py3-none-win_amd64.whl",
+            "litert_lm_api-0.21.0-py3-none-win_arm64.whl",
+        ),
+    ),
+    Release(
+        "litert-lm-builder==0.21.0",
+        "https://pypi.org/pypi/litert-lm-builder/0.21.0/json",
+        files=("litert_lm_builder-0.21.0-py3-none-any.whl",),
+    ),
+    Release(
+        "ai-edge-litert==2.4.1",
+        "https://pypi.org/pypi/ai-edge-litert/2.4.1/json",
+        files=(
+            "ai_edge_litert-2.4.1-cp310-cp310-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.4.1-cp310-cp310-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.4.1-cp310-cp310-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.4.1-cp310-cp310-win_amd64.whl",
+            "ai_edge_litert-2.4.1-cp311-cp311-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.4.1-cp311-cp311-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.4.1-cp311-cp311-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.4.1-cp311-cp311-win_amd64.whl",
+            "ai_edge_litert-2.4.1-cp311-cp311-win_arm64.whl",
+            "ai_edge_litert-2.4.1-cp312-cp312-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.4.1-cp312-cp312-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.4.1-cp312-cp312-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.4.1-cp312-cp312-win_amd64.whl",
+            "ai_edge_litert-2.4.1-cp312-cp312-win_arm64.whl",
+            "ai_edge_litert-2.4.1-cp313-cp313-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.4.1-cp313-cp313-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.4.1-cp313-cp313-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.4.1-cp313-cp313-win_amd64.whl",
+            "ai_edge_litert-2.4.1-cp313-cp313-win_arm64.whl",
+            "ai_edge_litert-2.4.1-cp314-cp314-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.4.1-cp314-cp314-win_amd64.whl",
+            "ai_edge_litert-2.4.1-cp314-cp314-win_arm64.whl",
+        ),
+    ),
+    Release(
+        "litert-quantizer==0.12.0",
+        "https://pypi.org/pypi/litert-quantizer/0.12.0/json",
+        requires=("ai-edge-litert==2.4.1",),
+        files=("litert_quantizer-0.12.0-py3-none-any.whl", "litert_quantizer-0.12.0.tar.gz"),
+    ),
+    Release(
+        "litert-converter==0.6.0",
+        "https://pypi.org/pypi/litert-converter/0.6.0/json",
+        requires=("xdsl==0.28.0",),
+        files=(
+            "litert_converter-0.6.0-cp310-cp310-macosx_12_0_arm64.whl",
+            "litert_converter-0.6.0-cp310-cp310-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.6.0-cp311-cp311-macosx_12_0_arm64.whl",
+            "litert_converter-0.6.0-cp311-cp311-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.6.0-cp312-cp312-macosx_12_0_arm64.whl",
+            "litert_converter-0.6.0-cp312-cp312-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.6.0-cp313-cp313-macosx_12_0_arm64.whl",
+            "litert_converter-0.6.0-cp313-cp313-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.6.0-cp314-cp314-macosx_12_0_arm64.whl",
+            "litert_converter-0.6.0-cp314-cp314-manylinux_2_27_x86_64.whl",
+        ),
+    ),
     # The 0.20.0 line, read 2026-11-26.
     Release(
         "litert-lm==0.20.0",
@@ -1037,6 +1120,12 @@ _RELEASES = (
             "safetensors-0.8.0.tar.gz",
         ),
     ),
+    # litert-lm-builder's absl-py (unbounded there), `envs.EMBED_EXPORT`'s pin, read 2026-12-20.
+    Release(
+        "absl-py==2.5.1",
+        "https://pypi.org/pypi/absl-py/2.5.1/json",
+        files=("absl_py-2.5.1-py3-none-any.whl", "absl_py-2.5.1.tar.gz"),
+    ),
     # `envs.EMBED_EXPORT`'s protobuf, and `envs.NPU_INTEL`'s pins, read 2026-12-04.
     Release(
         "protobuf==7.36.2",
@@ -1621,37 +1710,6 @@ _RELEASES = (
             "torch-2.14.1-cp314-cp314t-manylinux_2_28_aarch64.whl",
             "torch-2.14.1-cp314-cp314t-manylinux_2_28_x86_64.whl",
             "torch-2.14.1-cp314-cp314t-win_amd64.whl",
-        ),
-    ),
-    Release(
-        "litert-torch==0.10.0",
-        "https://pypi.org/pypi/litert-torch/0.10.0/json",
-        files=("litert_torch-0.10.0-py3-none-any.whl",),
-    ),
-    Release(
-        "litert-converter==0.5.0",
-        "https://pypi.org/pypi/litert-converter/0.5.0/json",
-        requires=("xdsl==0.28.0",),
-        files=(
-            "litert_converter-0.5.0-cp310-cp310-macosx_12_0_arm64.whl",
-            "litert_converter-0.5.0-cp310-cp310-manylinux_2_27_x86_64.whl",
-            "litert_converter-0.5.0-cp311-cp311-macosx_12_0_arm64.whl",
-            "litert_converter-0.5.0-cp311-cp311-manylinux_2_27_x86_64.whl",
-            "litert_converter-0.5.0-cp312-cp312-macosx_12_0_arm64.whl",
-            "litert_converter-0.5.0-cp312-cp312-manylinux_2_27_x86_64.whl",
-            "litert_converter-0.5.0-cp313-cp313-macosx_12_0_arm64.whl",
-            "litert_converter-0.5.0-cp313-cp313-manylinux_2_27_x86_64.whl",
-            "litert_converter-0.5.0-cp314-cp314-macosx_12_0_arm64.whl",
-            "litert_converter-0.5.0-cp314-cp314-manylinux_2_27_x86_64.whl",
-        ),
-    ),
-    Release(
-        "ai-edge-quantizer==0.10.1",
-        "https://pypi.org/pypi/ai-edge-quantizer/0.10.1/json",
-        requires=("ai-edge-litert==2.3.0",),
-        files=(
-            "ai_edge_quantizer-0.10.1-py3-none-any.whl",
-            "ai_edge_quantizer-0.10.1.tar.gz",
         ),
     ),
     Release(

@@ -9,9 +9,11 @@ word tokenizer and a numpy stand-in for torch.
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1350,14 +1352,14 @@ def readback_function(monkeypatch, ops):
     quantizer.Quantizer = Quantizer
     utils = types.ModuleType("utils")
     utils.tfl_flatbuffer_utils = tfu
-    pkg = types.ModuleType("ai_edge_quantizer")
+    pkg = types.ModuleType("litert_quantizer")
     pkg.quantizer = quantizer
     pkg.utils = utils
     for name, module in {
-        "ai_edge_quantizer": pkg,
-        "ai_edge_quantizer.quantizer": quantizer,
-        "ai_edge_quantizer.utils": utils,
-        "ai_edge_quantizer.utils.tfl_flatbuffer_utils": tfu,
+        "litert_quantizer": pkg,
+        "litert_quantizer.quantizer": quantizer,
+        "litert_quantizer.utils": utils,
+        "litert_quantizer.utils.tfl_flatbuffer_utils": tfu,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     return scope["readback"], seen
@@ -1645,3 +1647,25 @@ def test_a_base_never_written_is_not_said_to_be_rounded(tmp_path):
 
     assert result.artifact is None
     assert not any("rounded to nearest, not computed" in t for t in result.limitations)
+
+
+def test_a_gemma3_base_keeps_its_weights_in_the_graph():
+    """litert-lm-builder 0.21.0 moves them out of it unless told, and litert-torch's
+    `build_litertlm` calls `build(f)` bare."""
+    from litetune.lora_export import BASE_SCRIPT
+
+    tree = ast.parse(BASE_SCRIPT)
+    (node,) = (
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "keep_weights_inline"
+    )
+    scope: dict[str, Any] = {}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "BASE_SCRIPT", "exec"), scope)
+
+    class Builder:
+        def build(self, stream, *, weights_in_model_graph=None):
+            return stream, weights_in_model_graph
+
+    scope["keep_weights_inline"](Builder)
+    assert Builder().build("f") == ("f", True)
+    main = BASE_SCRIPT[BASE_SCRIPT.index("def main(") :]
+    assert main.index("keep_weights_inline(") < main.index("build_litertlm(")

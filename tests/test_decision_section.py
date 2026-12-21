@@ -39,10 +39,7 @@ import os
 import struct
 from pathlib import Path
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python < 3.11: the real builder depends on tomli too
-    import tomli as tomllib
+import tomllib
 
 MAGIC = b"LITERTLM"
 
@@ -80,7 +77,10 @@ def unpack(litertlm_path, output_dir, jinja_prompt_template_path=None):
     return str(out / "model.toml")
 
 
-def pack(toml_path, output_path, jinja_prompt_template_path=None):
+def pack(toml_path, output_path, jinja_prompt_template_path=None, weights_in_model_graph=False):
+    # 0.21.0's default moves the weights out of the graph.
+    if not weights_in_model_graph:
+        raise ValueError("packed without weights_in_model_graph=True")
     toml_path = Path(toml_path)
     doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
     system = [e for e in doc.get("system_metadata", {}).get("entries", [])
@@ -226,7 +226,7 @@ def toy(tmp_path):
             sys.executable,
             "-c",
             "import sys; from litert_lm_builder import litertlm_builder as lb; "
-            "lb.pack(sys.argv[1], sys.argv[2])",
+            "lb.pack(sys.argv[1], sys.argv[2], weights_in_model_graph=True)",
             str(source / "model.toml"),
             str(bundle),
         ],

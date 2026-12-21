@@ -1134,7 +1134,7 @@ class FakeToolchain:
         out_dir = Path(flags["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "model.litertlm").write_bytes(b"\0" * 4096)
-        # The override's text, as `package_model` reads it (`litert_lm_builder.py:430`).
+        # The override's text, as `package_model` reads it (`litert_lm_builder.py`).
         override = Path(flags.get("jinja_chat_template_override") or "")
         known = override.name != "" and override.is_file()
         template = override.read_text(encoding="utf-8") if known else None
@@ -1236,13 +1236,13 @@ def test_the_gemma4_type_override_is_refused_in_every_spelling(spelling):
 @pytest.mark.parametrize("value", ["gemma4", "function_gemma", "generic", "1"])
 def test_every_model_type_override_is_refused_for_gemma4(value):
     """Any override the exporter acts on skips the Gemma 4 metadata builder: it
-    runs only when there is none (`litert_lm_builder.py:379-387`)."""
+    runs only when there is none (`litert_lm_builder.py`)."""
     with pytest.raises(FlagRefused, match="does the opposite"):
         plan_export(GEMMA4_E2B, (f"--litert-lm-model-type-override={value}",), ())
 
 
 def test_a_falsy_model_type_override_is_none_to_the_exporter():
-    """`if not litert_lm_model_type_override` (`litert_lm_builder.py:380`): no override."""
+    """`if not litert_lm_model_type_override` (`litert_lm_builder.py`): no override."""
     plan = plan_export(GEMMA4_E2B, ("--litert_lm_model_type_override=''",), ())
     assert "--litert_lm_model_type_override=''" in plan.flags
 
@@ -1255,7 +1255,7 @@ def test_a_falsy_model_type_override_is_none_to_the_exporter():
 )
 def test_a_value_fire_reads_as_falsy_does_not_satisfy_a_flag_that_needs_one(model, value, read_as):
     """Fire hands the exporter a parsed value (`fire/parser.py` `DefaultParseValue`),
-    and the exporter reads a falsy override as none (`litert_lm_builder.py:414`)
+    and the exporter reads a falsy override as none (`litert_lm_builder.py`)
     and embeds the tokenizer's template: the rule would hold in name only. The
     variant-unknown gemma-4 rule takes a value too."""
     with pytest.raises(FlagRefused, match=f"reads its value as {re.escape(read_as)}, which is not"):
@@ -1487,14 +1487,14 @@ def test_a_callers_template_on_another_rule_carries_no_such_note():
 )
 def test_a_metadata_override_is_refused_where_the_template_is_composed(spelling):
     """The exporter puts the override in place of the metadata it builds
-    (`litert_lm_builder.py:438-456`), the only way the composed template reaches
+    (`litert_lm_builder.py`), the only way the composed template reaches
     the bundle (`:314-318`)."""
     with pytest.raises(FlagRefused, match="in place of the LlmMetadata it builds"):
         plan_export("Qwen/Qwen3-0.6B", (spelling,), ())
 
 
 def test_a_metadata_override_beside_the_callers_own_template_is_refused_too():
-    """The exporter then never uses the template flag (`litert_lm_builder.py:438-456`),
+    """The exporter then never uses the template flag (`litert_lm_builder.py`),
     so "used as given" would be untrue of the caller's template."""
     flags = ("--litert_lm_llm_metadata_override=meta.pbtext", "--jinja_chat_template_override=t")
     with pytest.raises(FlagRefused, match="and not the one passed"):
@@ -2214,9 +2214,13 @@ def test_the_qwen35_rule_offers_its_edited_template():
         plan = plan_export(model, (), ("dynamic_wi8_afp32",))
         assert plan.rules.family == "qwen-3.5"
         marker = models.CANONICAL_OR_COMPOSED_TEMPLATE
-        assert plan.added == (f"--jinja_chat_template_override={marker}",)
+        assert plan.added == (
+            "--litert_lm_model_type_override=generic_model",
+            f"--jinja_chat_template_override={marker}",
+        )
         assert plan.rules.canonical_template == models.QWEN35_CANONICAL_TEMPLATE
-        reason = plan.rules.required_flags[0].reason
+        assert plan.rules.tool_path_model_type == "generic_model"
+        reason = plan.rules.required_flags[1].reason
         assert "google-ai-edge/LiteRT-LM#3166" in reason
         assert "Qwen/Qwen3.5-0.8B's own, byte for byte" in reason
 

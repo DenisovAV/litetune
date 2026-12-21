@@ -1398,16 +1398,14 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "OpenGL", "PIL", "ai_edge_litert", "ai_edge_litert_sdk_intel",
         "ai_edge_litert_sdk_qualcomm", "ai_edge_quantizer", "diffusers",
         "flatbuffers", "google",
-        "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_torch",
+        "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_quantizer",
+        "litert_torch",
         "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
         "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
         "packaging", "peft", "pyarrow", "safetensors",
-        "sentence_transformers", "tokenizers", "tomli",
+        "sentence_transformers", "tokenizers",
         "torch",
         "transformers", "yaml",
-        # Standard from 3.11, so not in 3.10's stdlib_module_names; the scripts
-        # fall back to tomli there.
-        "tomllib",
     }
 )  # fmt: skip
 

@@ -25,13 +25,15 @@ only while those tensors are the base's, and `frozen_changes` holds `convert`
 to that: an image checkpoint whose `FROZEN_PREFIXES` tensors are not the base's
 is refused before the graft.
 
-**Read back twice.** The towers script's `rebuild` packs the TOML and checks the
-packed file against what was packed: the same TOML apart from `uuid` and
-`creation_timestamp`, which `pack` stamps anew, and every section's bytes equal to
-the bytes it was taken from. Then this script reads the packed file again against
-the two input files by role (`read_back`): its TOML is the text-vision file's
-apart from those two entries, each of the four text sections holds the graft's
-bytes, and every other section the text-vision file's.
+**Read back twice.** The towers script's `rebuild` packs the TOML and checks the packed
+file against what was packed: the same TOML apart from `uuid` and `creation_timestamp`,
+which `pack` stamps anew, and every section's bytes equal to the bytes it was taken
+from, but for a metadata section whose one change is the `min_runtime_version` the
+builder raises in a bundle with TFLiteWeights sections (`only_floor_raised`; each
+section's report names it). Then this script reads the packed file again against the two
+input files by role (`read_back`): its TOML is the text-vision file's apart from those
+two entries, each of the four text sections holds the graft's bytes, and every other
+section the text-vision file's.
 
 **Refusals name their cause** (`EmbeddingConvertError.cause`): `base_sha256` for a
 text-vision file whose sha256 is not `VISION_SHA256`; `input` for a file the
@@ -378,14 +380,20 @@ def read_back(rebuilt, after, vision, vision_doc, vision_places, grafted, graft_
         key = role.get(i)
         if key is None:
             want, source = google, "google_vision"
+            taken_from = (vision, vision_places[i])
         else:
-            want, source = T.digest(grafted, graft_places[graft_text[key]]), names["source"]
-        if got != want:
+            taken_from = (grafted, graft_places[graft_text[key]])
+            want, source = T.digest(*taken_from), names["source"]
+        # A metadata section whose one change is the builder's runtime floor is kept and
+        # named: the builder stamps it on every bundle with TFLiteWeights sections.
+        floor = None if got == want else T.only_floor_raised(after, i, rebuilt, place, taken_from)
+        if got != want and floor is None:
             whose = graft_where if key else vision_where
             raise Refused("readback", f"section {i} ({T.label(after['section'][i])}) of "
-                          f"{spliced_where} does not hold the bytes of {whose}")
+                          f"{spliced_where} does not hold the bytes of {whose}"
+                          + T.floor_stamped(after, i))
         sections.append(dict(T.describe(after["section"][i], place), index=i, source=source,
-                             sha256=got, changed=got != google))
+                             sha256=got, changed=got != google, min_runtime_version=floor))
     return sections
 
 

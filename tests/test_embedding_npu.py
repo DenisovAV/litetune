@@ -37,6 +37,7 @@ from test_embedding_vision import (
     ENCODER_SHA,
     NPU_VISION_TOML,
     FakeToolchain,
+    googles,
     read,
     write,
 )
@@ -1356,10 +1357,10 @@ def test_an_image_checkpoint_compiles_and_splices_each_soc(
         assert sorted(p.name for p in npu_file.parent.iterdir()) == [REPORT_NAME, "model.litertlm"]
         _, contents = read(npu_file)
         names = [name for _, name in NPU_VISION_TOML]
-        # Only the text encoder is the compile's; every other section Google's for the SoC.
+        # Only the text encoder is the compile's; every other section Google's for the SoC, the
+        # metadata with the builder's runtime floor (STAMP).
         assert contents == [
-            COMPILED_ENCODER if n == "encoder graph" else f"Google's {soc} {n}".encode()
-            for n in names
+            COMPILED_ENCODER if n == "encoder graph" else googles(f"{soc} {n}") for n in names
         ]
         sibling = _report(out, f"int8-npu-{soc}")
         assert (sibling["kind"], sibling["modality"], sibling["vision_tokens"]) == (
@@ -1768,7 +1769,7 @@ def test_an_image_checkpoint_for_ptl_splices_into_googles_ptl_file(
     _, contents = read(out / "int8-npu-PTL" / "model.litertlm")
     names = [name for _, name in NPU_VISION_TOML]
     assert contents == [
-        COMPILED_ENCODER if n == "encoder graph" else f"Google's PTL {n}".encode() for n in names
+        COMPILED_ENCODER if n == "encoder graph" else googles(f"PTL {n}") for n in names
     ]
     sibling = _report(out, "int8-npu-PTL")
     assert sibling["google_vision_npu_file"]["filename"] == pinned.filename

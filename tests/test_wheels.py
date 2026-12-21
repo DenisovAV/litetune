@@ -102,13 +102,14 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
     ("env", "name", "minor", "blocking"),
     [
         # Linux x86-64 on glibc 2.35: everything to 3.12, and numpy stops
-        # runtime and export at 3.13. Train reaches 3.13 here and nowhere else --
+        # runtime at 3.13 and export at 3.14. Train reaches 3.13 here and nowhere else --
         # torch 2.5.1's one cp313 wheel is manylinux x86_64 -- and stops at 3.14.
         (envs.RUNTIME, "linux_x86_64", 12, []),
         (envs.EXPORT, "linux_x86_64", 12, []),
         (envs.TRAIN, "linux_x86_64", 12, []),
         (envs.RUNTIME, "linux_x86_64", 13, ["numpy==2.0.2"]),
-        (envs.EXPORT, "linux_x86_64", 13, ["numpy==2.0.2"]),
+        (envs.EXPORT, "linux_x86_64", 13, []),
+        (envs.EXPORT, "linux_x86_64", 14, ["numpy==2.2.6"]),
         (envs.TRAIN, "linux_x86_64", 13, []),
         (envs.TRAIN, "linux_x86_64", 14, ["torch==2.5.1"]),
         (envs.TRAIN, "linux_aarch64", 13, ["torch==2.5.1"]),
@@ -121,9 +122,9 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
             "linux_x86_64_glibc_2_26",
             12,
             [
-                "ai-edge-litert-nightly==2.3.0.dev20260925",
-                "litert-converter==0.4.0",
-                "litert-lm-api==0.18.0",
+                "ai-edge-litert==2.4.1",
+                "litert-converter==0.6.0",
+                "litert-lm-api==0.21.0",
             ],
         ),
         (envs.TRAIN, "linux_x86_64_glibc_2_26", 12, []),
@@ -147,7 +148,7 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         # Windows x64: verify and tune install; convert does not, for one pin.
         (envs.RUNTIME, "win_amd64", 12, []),
         (envs.TRAIN, "win_amd64", 12, []),
-        (envs.EXPORT, "win_amd64", 12, ["litert-converter==0.4.0"]),
+        (envs.EXPORT, "win_amd64", 12, ["litert-converter==0.6.0"]),
         (envs.TRAIN, "win_amd64", 13, ["torch==2.5.1"]),
         # Windows on ARM64 and 32-bit Windows: no stage at all.
         (envs.RUNTIME, "win_arm64", 12, ["litert-lm-api==0.20.0", "numpy==2.0.2"]),
@@ -160,14 +161,14 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
             "win32",
             12,
             [
-                "ai-edge-litert-nightly==2.3.0.dev20260925",
-                "litert-converter==0.4.0",
-                "litert-lm-api==0.18.0",
+                "ai-edge-litert==2.4.1",
+                "litert-converter==0.6.0",
+                "litert-lm-api==0.21.0",
             ],
         ),
         # ARM Linux: the runtime installs, the converter does not.
         (envs.RUNTIME, "linux_aarch64", 12, []),
-        (envs.EXPORT, "linux_aarch64", 12, ["litert-converter==0.4.0"]),
+        (envs.EXPORT, "linux_aarch64", 12, ["litert-converter==0.6.0"]),
         # Intel macOS: neither the runtime's native library nor torch.
         (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.20.0"]),
         (envs.TRAIN, "macosx_x86_64", 12, ["torch==2.5.1"]),
@@ -187,7 +188,7 @@ def test_which_pins_stop_which_stage_where(env, name, minor, blocking):
 
 
 def test_the_converter_has_no_windows_wheel_and_no_source_to_build():
-    converter = PUBLISHED["litert-converter==0.4.0"]
+    converter = PUBLISHED["litert-converter==0.6.0"]
     assert not converter.sdist
     assert converter.platforms() == ["macosx_12_0_arm64", "manylinux_2_27_x86_64"]
     for name in ("win_amd64", "win_arm64", "win32", "linux_aarch64", "macosx_x86_64"):
@@ -213,8 +214,8 @@ def test_a_wheel_built_for_no_platform_installs_everywhere():
 
 
 def test_a_pin_is_followed_through_any_spelling_of_its_name():
-    found = gaps(["LiteRT_Converter==0.4.0"], machine("win_amd64", (3, 12)))
-    assert [g.release.requirement for g in found] == ["litert-converter==0.4.0"]
+    found = gaps(["LiteRT_Converter==0.6.0"], machine("win_amd64", (3, 12)))
+    assert [g.release.requirement for g in found] == ["litert-converter==0.6.0"]
 
 
 def test_a_source_distribution_is_said_to_be_one():
@@ -222,7 +223,7 @@ def test_a_source_distribution_is_said_to_be_one():
     host = machine("win_arm64", (3, 12))
     (numpy,) = gaps(["numpy==2.0.2"], host)
     assert "only a source distribution, which pip would try to build" in numpy.describe()
-    (converter,) = gaps(["litert-converter==0.4.0"], host)
+    (converter,) = gaps(["litert-converter==0.6.0"], host)
     assert "no source distribution either, so pip has nothing to install" in converter.describe()
 
 

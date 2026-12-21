@@ -45,8 +45,8 @@ its delimiters taken out of the reply and put in `reasoning_content`
 `runtime/conversation/channel_util.cc`), and the exporter declares one, with
 `<think>` and `</think>`, for a template that contains `<think>` when the
 metadata declares no channel yet (`build_llm_metadata`, `litert_torch/
-generative/export_hf/core/litert_lm_builder.py`, litert-torch-nightly
-0.10.0.dev20260926). So a reply with a think block is checked in both shapes.
+generative/export_hf/core/litert_lm_builder.py`, litert-torch
+0.11.1). So a reply with a think block is checked in both shapes.
 
 **The renderer.** LiteRT-LM renders with MiniJinja 2.14.0 (`Cargo.toml`), after
 rewriting the Python string methods MiniJinja lacks into filters and tests

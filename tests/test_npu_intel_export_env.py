@@ -6,7 +6,7 @@ x * rsqrt(mean(x^2) + 256 eps) * w), and the pack read back. Skipped where that 
 has not been provisioned on this machine (it is found at import, before the suite isolates
 the environment directory).
 
-A local check: no CI job provisions the embed-export environment, so CI skips this module.
+CI runs it in a job of its own, `intel-pack-on-the-builder`, which provisions the environment.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ _BUILD = r"""
 import sys, numpy as np, flatbuffers
 from ai_edge_litert import schema_py_generated as s
 from litert_lm_builder import litertlm_builder as lb
+from litert_lm_builder.runtime.proto import embedding_metadata_pb2
 
 def tensor(name, shape, dtype=s.TensorType.FLOAT32, buffer=0):
     t = s.TensorT(); t.name = name.encode(); t.shape = np.array(shape, dtype=np.int32); t.type = dtype; t.buffer = buffer
@@ -83,14 +84,21 @@ sig.inputs = [ti]; sig.outputs = [to]; m.signatureDefs = [sig]
 b = flatbuffers.Builder(1024); b.Finish(m.Pack(b), file_identifier=b"TFL3")
 out = sys.argv[1]
 open(out + ".enc.tflite", "wb").write(b.Output()); open(out + ".enc.weights", "wb").write(w.tobytes())
-open(out + ".meta.pb", "wb").write(b""); open(out + ".tok.spm", "wb").write(b"tok")
+meta = embedding_metadata_pb2.EmbeddingMetadata(min_runtime_version=sys.argv[2])
+open(out + ".meta.pb", "wb").write(meta.SerializeToString()); open(out + ".tok.spm", "wb").write(b"tok")
 bl = lb.LitertLmFileBuilder()
 bl.add_embedding_metadata(out + ".meta.pb"); bl.add_sentencepiece_tokenizer(out + ".tok.spm")
-bl.add_tflite_model(out + ".enc.tflite", lb.TfLiteModelType.EMBEDDER)
-bl.add_tflite_model(out + ".enc.tflite", lb.TfLiteModelType.TEXT_ENCODER)
-bl.add_tflite_weights(out + ".enc.weights", lb.TfLiteModelType.EMBEDDER)
-bl.add_tflite_weights(out + ".enc.weights", lb.TfLiteModelType.TEXT_ENCODER)
-with open(out, "wb") as f: bl.build(f)
+bl.add_tflite_model(out + ".enc.tflite", "embedder")
+bl.add_tflite_model(out + ".enc.tflite", "text_encoder")
+bl.add_tflite_weights(out + ".enc.weights", "embedder")
+bl.add_tflite_weights(out + ".enc.weights", "text_encoder")
+# The picture side of a graft, for the pack with vision: the adapter with its weights, and end_of_vision.
+bl.add_tflite_model(out + ".enc.tflite", "vision_adapter", backend_constraint="cpu"); bl.add_tflite_model(out + ".enc.tflite", "end_of_vision")
+bl.add_tflite_weights(out + ".enc.weights", "vision_adapter")
+if sys.argv[3] == "as-asked":
+    # A file of a builder before 0.20.0: its metadata is what the caller gave.
+    bl._with_external_weights_min_runtime_version = lambda sections: sections
+with open(out, "wb") as f: bl.build(f, weights_in_model_graph=True)
 print("ok")
 """
 
@@ -124,9 +132,79 @@ def _run(script: str, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]
     )
 
 
+_READ = r"""
+import json, sys
+from litert_lm_builder import litertlm_header_schema_py_generated as hs
+from litert_lm_builder.runtime.proto import embedding_metadata_pb2
+
+data = open(sys.argv[1], "rb").read()
+objs = hs.LiteRTLMMetaData.GetRootAs(data[32:int.from_bytes(data[24:32], "little")], 0).SectionMetadata()
+out = []
+for i in range(objs.ObjectsLength()):
+    o = objs.Objects(i)
+    items = {}
+    for j in range(o.ItemsLength()):
+        v = hs.StringValue(); v.Init(o.Items(j).Value().Bytes, o.Items(j).Value().Pos)
+        items[o.Items(j).Key().decode()] = v.Value().decode()
+    out.append([o.DataType(), items.get("model_type"), items.get("backend_constraint")])
+first = objs.Objects(0)
+meta = embedding_metadata_pb2.EmbeddingMetadata.FromString(data[first.BeginOffset():first.EndOffset()])
+T = hs.AnySectionDataType
+print(json.dumps({"min_runtime_version": meta.min_runtime_version,
+                  "sections": [m for t, m, _ in out if t == T.TFLiteModel],
+                  "constraints": {m: c for _, m, c in out if c},
+                  "weights": [m for t, m, _ in out if t == T.TFLiteWeights]}))
+"""
+
+
+@pytest.mark.parametrize("vision", [False, True], ids=["text", "text and vision"])
+@pytest.mark.parametrize(
+    ("named", "written", "read"),
+    [
+        ("", "stamped", "0.19.0"),
+        # Metadata a builder before 0.20.0 left as it was: the pack raises it, and says ok.
+        ("", "as-asked", "0.19.0"),
+        ("0.9.0", "as-asked", "0.19.0"),
+        ("0.19", "as-asked", "0.19"),
+        ("0.20.0", "stamped", "0.20.0"),
+    ],
+)
+def test_the_pack_reads_back_whatever_builder_wrote_the_base(
+    named, written, read, vision, tmp_path
+):
+    source, out = tmp_path / "s.litertlm", tmp_path / "p.litertlm"
+    built = _run(_BUILD, str(source), named, written, cwd=tmp_path)
+    assert built.returncode == 0, built.stderr
+    encoder = str(source) + ".enc.tflite"
+    spec = {
+        "base": str(source),
+        "text": encoder,
+        "vision": encoder if vision else None,
+        "out": str(out),
+        "answer": str(tmp_path / "pack.out"),
+    }
+    (tmp_path / "pack.json").write_text(json.dumps(spec))
+    _run(npu_intel._PACK_SCRIPT, str(tmp_path / "pack.json"), cwd=tmp_path)
+    answer = json.loads((tmp_path / "pack.out").read_text())
+    assert answer["ok"], answer["reason"]
+    back = _run(_READ, str(out), cwd=tmp_path)
+    assert back.returncode == 0, back.stderr
+    models, weights = ["embedder", "text_encoder"], ["embedder"]
+    if vision:
+        models += ["vision_encoder", "vision_adapter", "end_of_vision"]
+        weights += ["vision_adapter"]
+    assert json.loads(back.stdout.strip().splitlines()[-1]) == {
+        "min_runtime_version": read,
+        "sections": [f"tf_lite_{m}" for m in models],
+        "weights": [f"tf_lite_{m}" for m in weights],
+        # Google's text-vision file marks its adapter this way.
+        "constraints": {"tf_lite_vision_adapter": "cpu"} if vision else {},
+    }
+
+
 def test_cut_rewrite_and_pack_on_a_synthetic_file(tmp_path):
     source = tmp_path / "s.litertlm"
-    built = _run(_BUILD, str(source), cwd=tmp_path)
+    built = _run(_BUILD, str(source), "", "stamped", cwd=tmp_path)
     assert built.returncode == 0, built.stderr
     cut_spec = tmp_path / "cut.json"
     cut_spec.write_text(

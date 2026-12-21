@@ -3552,7 +3552,7 @@ def store_reference(
         "key": key,
         "fields": fields,
         "produced": {
-            "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
             "host": socket.gethostname(),
             "litetune": __version__,
         },

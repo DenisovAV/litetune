@@ -1211,7 +1211,7 @@ def _built(
     how = (
         "litert_torch.convert, no quantization"
         if resolved == recipes.NO_QUANTIZATION
-        else f"ai-edge-quantizer {resolved} ({vl.source_of(export.recipe)} recipe) of each "
+        else f"litert-quantizer {resolved} ({vl.source_of(export.recipe)} recipe) of each "
         "float graph"
     )
     given = got.get("graphs")
@@ -1289,7 +1289,7 @@ def folder_report(
             "quantizer": (
                 None
                 if export.recipe_name == recipes.NO_QUANTIZATION
-                else {"package": "ai-edge-quantizer", "recipe": export.recipe_name}
+                else {"package": "litert-quantizer", "recipe": export.recipe_name}
             ),
         },
         "patches": result.patches,
@@ -1505,7 +1505,7 @@ import time
 import traceback
 
 VERSIONED = ("lerobot", "torch", "transformers", "diffusers", "litert-torch", "litert-converter",
-             "ai-edge-litert", "ai-edge-quantizer", "jax", "jaxlib", "numpy")
+             "ai-edge-litert", "litert-quantizer", "jax", "jaxlib", "numpy")
 SIGNATURE = "serving_default"
 GRAPHS = ("embed", "vision", "llm", "head")
 # The words seeded instructions are drawn from: the parity inputs are random, and an instruction
@@ -2268,7 +2268,7 @@ def link_or_copy(src, dst):
 
 def vanishing_weights(path, block):
     """The FULLY_CONNECTED weights of the float file with a block of `block` input weights whose
-    largest |w| is so small that its int4 scale is 0 in float16, where ai-edge-quantizer writes
+    largest |w| is so small that its int4 scale is 0 in float16, where the quantizer writes
     the block scales: max |w| / 8 rounds to 0. XNNPACK refuses a zero scale ("unsupported scale
     value (0.000000) ... for INT4 tensor"; GR00T N1.7's vision tower has one such weight, blocks
     down to 1.9e-12). Their ops' scopes, as `generated_fully_connected` gives them."""
@@ -2420,7 +2420,7 @@ def main(spec, answer):
     np = phase("import", lambda: __import__("numpy"))
     litert_torch = phase("import", lambda: __import__("litert_torch"))
     phase("import", lambda: __import__("ai_edge_litert.compiled_model"))
-    phase("import", lambda: __import__("ai_edge_quantizer.quantizer"))
+    phase("import", lambda: __import__("litert_quantizer.quantizer"))
     q = phase("import", lambda: __import__(
         "transformers.models.qwen3_vl.modeling_qwen3_vl", fromlist=["x"]))
     torch.set_num_threads(spec["threads"])

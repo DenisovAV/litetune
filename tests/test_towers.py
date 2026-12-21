@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import importlib
 import json
 import logging
 import os
@@ -39,6 +38,7 @@ import re
 import struct
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,6 +47,7 @@ import pytest
 from conftest import mark_provisioned
 
 from litetune import envs
+from litetune import towers as towers_module
 from litetune.cli import main
 from litetune.towers import (
     BUILDER_TYPES,
@@ -55,12 +56,6 @@ from litetune.towers import (
     add_towers,
     drop_towers,
 )
-
-# tomllib on 3.11+, tomli below -- the fallback the towers script itself uses.
-try:
-    tomllib: Any = importlib.import_module("tomllib")
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    tomllib = importlib.import_module("tomli")
 
 GEMMA4_E2B_TOML = """[system_metadata]
 entries = [
@@ -234,10 +229,7 @@ import re
 import uuid as _uuid
 from datetime import datetime, timezone
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
+import tomllib
 
 def _known_types():
     return sorted(KNOWN_TYPES)
@@ -352,8 +344,9 @@ def pack(toml_path, output_path, jinja_prompt_template_path=None, *,
 """
 )
 
-# litert-lm-builder 0.18.0, which `envs.EXPORT` pins and the EmbeddingGemma 2
-# grafts run under: no `get_all_tflite_model_types`, only the `TfLiteModelType`
+# litert-lm-builder 0.18.0, which `envs.EMBED_EXPORT` pinned for the EmbeddingGemma 2
+# grafts until 2026-12-20 (no environment that runs the towers script has it now; the
+# script keeps working with it): no `get_all_tflite_model_types`, only the `TfLiteModelType`
 # enum of `tf_lite_`-prefixed values. `pack` checks the same list either way.
 FAKE_BUILDER_018 = FAKE_BUILDER.replace(
     """def get_all_tflite_model_types():
@@ -382,6 +375,40 @@ FAKE_BUILDER_018 = FAKE_BUILDER_018.replace(
     'MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS = "0.19.0"\n', ""
 )
 assert "MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS" not in FAKE_BUILDER_018
+# The two metadata messages, read the way the fake `pack` writes them: the stamp it
+# appends, or a `min_runtime_version: "x.y.z"` line in the text, is the
+# `min_runtime_version` field, everything else the rest.
+FAKE_METADATA_PB2 = """
+import re
+
+STAMP = b"<min_runtime_version 0.19.0>"
+
+
+class _Message:
+    def __init__(self):
+        self.rest, self.min_runtime_version = b"", ""
+
+    def ParseFromString(self, data):
+        if b"<undecodable>" in data:
+            from google.protobuf.message import DecodeError
+
+            raise DecodeError("Error parsing message")
+        if data.endswith(STAMP):
+            data, self.min_runtime_version = data[: -len(STAMP)], "0.19.0"
+        named = re.search(rb'min_runtime_version: "([0-9.]+)"\\n', data)
+        if named:
+            self.min_runtime_version = named[1].decode()
+            data = data[: named.start()] + data[named.end() :]
+        self.rest = data
+
+    def __eq__(self, other):
+        return (self.rest, self.min_runtime_version) == (other.rest, other.min_runtime_version)
+
+
+LlmMetadata = EmbeddingMetadata = _Message
+"""
+# `google.protobuf.message`, for the one name the script takes from it.
+FAKE_PROTOBUF_MESSAGE = "class DecodeError(Exception):\n    pass\n"
 # `TfLiteModelType` in litert-lm-builder 0.18.0, without its `tf_lite_` prefix.
 BUILDER_018_TYPES: tuple[str, ...] = (
     "artisan_text_decoder", "audio_adapter", "audio_encoder_hw", "audio_frontend", "aux",
@@ -393,10 +420,7 @@ BUILDER_018_TYPES: tuple[str, ...] = (
 FAKE_PEEK = (
     FAKE_FORMAT
     + r"""
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
+import tomllib
 
 
 class _Item:
@@ -546,6 +570,9 @@ class FakeToolchain:
     # Something writes this path while the rebuild runs.
     output_appears: Path | None = None
     times_out: bool = False
+    # Ship `runtime.proto`'s two metadata messages (`FAKE_METADATA_PB2`), so the
+    # script can read what the builder changed in a metadata section.
+    metadata_proto: bool = False
     # The child's return code, in place of running it.
     returncode: int | None = None
     calls: list[list[str]] = field(default_factory=list)
@@ -577,6 +604,8 @@ class FakeToolchain:
         (package / "litertlm_builder.py").write_text(settings + FAKE_BUILDER, encoding="utf-8")
         (package / "litertlm_peek.py").write_text(FAKE_PEEK, encoding="utf-8")
         (package / "litertlm_core.py").write_text(FAKE_FORMAT, encoding="utf-8")
+        if self.metadata_proto:
+            write_metadata_proto(package)
         dist = shim / f"litert_lm_builder-{self.builder_version}.dist-info"
         dist.mkdir(exist_ok=True)
         (dist / "METADATA").write_text(
@@ -606,6 +635,21 @@ def toolchain(monkeypatch, tmp_path) -> FakeToolchain:
     monkeypatch.setattr(envs.StageEnv, "provision", fake_provision)
     monkeypatch.setattr(envs.StageEnv, "run", fake)
     return fake
+
+
+def write_metadata_proto(package: Path) -> None:
+    """`runtime.proto`'s two metadata messages, beside the fake builder in `package`."""
+    proto = package / "runtime" / "proto"
+    proto.mkdir(parents=True, exist_ok=True)
+    (package / "runtime" / "__init__.py").write_text("")
+    (proto / "__init__.py").write_text("")
+    for name in ("llm_metadata_pb2", "embedding_metadata_pb2"):
+        (proto / f"{name}.py").write_text(FAKE_METADATA_PB2, encoding="utf-8")
+    protobuf = package.parent / "google" / "protobuf"
+    protobuf.mkdir(parents=True, exist_ok=True)
+    (package.parent / "google" / "__init__.py").write_text("")
+    (protobuf / "__init__.py").write_text("")
+    (protobuf / "message.py").write_text(FAKE_PROTOBUF_MESSAGE, encoding="utf-8")
 
 
 def no_scratch(directory: Path) -> bool:
@@ -962,6 +1006,108 @@ def test_a_bundle_that_keeps_externalized_weights_is_refused_on_builder_020(tool
         r"the rebuild: this litert-lm-builder raises the metadata's "
         r"min_runtime_version to 0\.19\.0",
     ):
+        drop_towers(gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS), out, ["audio"])
+    assert not out.exists()
+
+
+def test_a_metadata_section_whose_one_change_is_the_builders_runtime_floor_is_kept(
+    toolchain, tmp_path
+):
+    # The builder's messages read both sections, and the floor is all that moved: the
+    # file is written, with every other section byte for byte, and the result says so.
+    toolchain.metadata_proto = True
+    model = gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS)
+    out = tmp_path / "out.litertlm"
+
+    result = drop_towers(model, out, ["audio"])
+
+    assert section(out, "LlmMetadata") == section(model, "LlmMetadata") + (
+        b"<min_runtime_version 0.19.0>"
+    )
+    assert section(out, "SP_Tokenizer") == section(model, "SP_Tokenizer")
+    assert result.notes[0] == (
+        "litert-lm-builder raised LlmMetadata's min_runtime_version to 0.19.0, as it does "
+        "for every bundle that keeps TFLiteWeights sections; nothing else in it changed."
+    )
+    assert result.min_runtime_version == {"LlmMetadata": "0.19.0"}
+    assert result.as_dict()["min_runtime_version"] == {"LlmMetadata": "0.19.0"}
+    told = towers_module.summarise(result)
+    assert any(
+        line.endswith(
+            "every section read back byte for byte but the min_runtime_version of LlmMetadata"
+        )
+        for line in told
+    ), told
+
+
+def test_a_bundle_whose_sections_all_read_back_says_so_and_names_no_floor(toolchain, tmp_path):
+    result = drop_towers(gemma4(tmp_path), tmp_path / "out.litertlm", ["vision"])
+    assert result.min_runtime_version == {}
+    assert any(
+        line.endswith("every section read back byte for byte")
+        for line in towers_module.summarise(result)
+    )
+
+
+def test_a_metadata_section_that_does_not_parse_after_the_rebuild_is_refused(
+    toolchain, tmp_path, monkeypatch
+):
+    toolchain.metadata_proto = True
+    builder_with(
+        monkeypatch,
+        '                contents[i] += b"<min_runtime_version 0.19.0>"\n',
+        '                contents[i] = b"<undecodable>" + contents[i]\n',
+    )
+    out = tmp_path / "out.litertlm"
+    with pytest.raises(TowersError, match=r"the bytes of section \d+ \(LlmMetadata\) changed"):
+        drop_towers(gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS), out, ["audio"])
+    assert not out.exists()
+
+
+def test_a_tower_added_to_a_bundle_with_weights_names_the_builders_floor(toolchain, tmp_path):
+    toolchain.metadata_proto = True
+    model = sm8850(tmp_path)
+    giver = donor(tmp_path, GEMMA4_E2B_TOML + WEIGHTS)
+    result = add_towers(
+        model, tmp_path / "out.litertlm", ["vision", "audio"], giver, metadata_from_donor=True
+    )
+    assert result.min_runtime_version == {"LlmMetadata": "0.19.0"}
+    assert result.notes[0].startswith(
+        "litert-lm-builder raised LlmMetadata's min_runtime_version to 0.19.0"
+    )
+
+
+def test_a_metadata_section_the_builder_lowered_is_refused(toolchain, tmp_path, monkeypatch):
+    # The bundle names 0.20.0, above the builder's floor; a builder that wrote its floor
+    # over it would read as "only the floor changed" if the old value were not checked.
+    toolchain.metadata_proto = True
+    builder_with(
+        monkeypatch,
+        "    # `populate_system_metadata`: both regenerated, appended at the end.\n",
+        "    contents = [c.replace(b'min_runtime_version: \"0.20.0\"\\n', b'')\n"
+        "                + (b'<min_runtime_version 0.19.0>' if b'0.20.0' in c else b'')\n"
+        "                for c in contents]\n",
+    )
+    model = gemma4(
+        tmp_path, GEMMA4_E2B_TOML + WEIGHTS, meta=GEMMA4_META + 'min_runtime_version: "0.20.0"\n'
+    )
+    out = tmp_path / "out.litertlm"
+    with pytest.raises(TowersError, match=r"the bytes of section \d+ \(LlmMetadata\) changed"):
+        drop_towers(model, out, ["audio"])
+    assert not out.exists()
+
+
+def test_a_metadata_section_the_builder_changed_beyond_its_floor_is_refused(
+    toolchain, tmp_path, monkeypatch
+):
+    toolchain.metadata_proto = True
+    builder_with(
+        monkeypatch,
+        '                contents[i] += b"<min_runtime_version 0.19.0>"\n',
+        '                contents[i] = b"?" + contents[i]\n',
+    )
+    out = tmp_path / "out.litertlm"
+    with pytest.raises(TowersError, match=r"the bytes of section \d+ \(LlmMetadata\) changed"):
         drop_towers(gemma4(tmp_path, GEMMA4_E2B_TOML + WEIGHTS), out, ["audio"])
     assert not out.exists()
 

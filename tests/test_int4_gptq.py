@@ -2081,12 +2081,12 @@ def run_compare(
     """`COMPARE_SCRIPT` on a fake bundle of `shipped` (name, ints, scales[, type]); the names in
     `embedding` are also read by an embedding lookup, those in `lookup_only` by nothing else."""
     fake = tmp_path / "fake"
-    (fake / "ai_edge_quantizer" / "utils").mkdir(parents=True)
+    (fake / "litert_quantizer" / "utils").mkdir(parents=True)
     (fake / "safetensors").mkdir()
-    (fake / "ai_edge_quantizer" / "__init__.py").write_text("")
-    (fake / "ai_edge_quantizer" / "utils" / "__init__.py").write_text("")
-    (fake / "ai_edge_quantizer" / "utils" / "litertlm_utils.py").write_text(FAKE_LITERTLM)
-    (fake / "ai_edge_quantizer" / "utils" / "tfl_flatbuffer_utils.py").write_text(
+    (fake / "litert_quantizer" / "__init__.py").write_text("")
+    (fake / "litert_quantizer" / "utils" / "__init__.py").write_text("")
+    (fake / "litert_quantizer" / "utils" / "litertlm_utils.py").write_text(FAKE_LITERTLM)
+    (fake / "litert_quantizer" / "utils" / "tfl_flatbuffer_utils.py").write_text(
         "TFL_OP_CODE_TO_NAME = {9: 'FULLY_CONNECTED', 7: 'EMBEDDING_LOOKUP'}\n"
     )
     (fake / "safetensors" / "__init__.py").write_text("")

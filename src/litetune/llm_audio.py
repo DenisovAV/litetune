@@ -102,7 +102,7 @@ SAMPLE_RATE = 16_000
 CHANNELS = 1
 SAMPLE_WIDTH = 2
 # One window of the exported audio encoder: its one signature takes 816 mel
-# frames (`audio_exportable.py:55-61` in litert-torch-nightly 0.10.0.dev20260926)
+# frames (`audio_exportable.py:56-57` in litert-torch 0.11.1)
 # at a hop of 160 samples, 8.16 s. A clip of at most this many samples is
 # encoded in one window by LiteRT-LM and whole by the reference.
 ENCODER_FRAMES = 816
@@ -401,8 +401,8 @@ def runtime_tokens(samples: int) -> int:
 
     Its front end emits floor(N/160) frames (`audio_preprocessor_miniaudio.h:118-128`,
     `audio_preprocessor_utils.cc:92-150`); the exported encoder halves its mask
-    twice, rounding up (`model_ext/gemma4/patch.py:608-619` in
-    litert-torch-nightly 0.10.0.dev20260926); and LiteRT-LM counts the valid
+    twice, rounding up (`model_ext/gemma4/patch.py:898-911` in
+    litert-torch 0.11.1); and LiteRT-LM counts the valid
     tokens of the mask the encoder gives back
     (`audio_litert_compiled_model_executor.cc:862-871`). Read from the source,
     not measured: the runtime does not report the count.

@@ -37,17 +37,17 @@ class Hero extends StatelessComponent {
       'small LoRA file on a shared base — and checks the converted model '
       'against the one it came from, on CPU, GPU and NPU.';
 
-  /// README, *Install*: Python 3.10–3.12; `convert onnx` runs on 3.11–3.14 and
-  /// `verify` of its folders on 3.11–3.12, and 3.13 on Linux x86_64 only; an
+  /// README, *Install*: every stage on Python 3.12; an LLM's `convert litertlm`
+  /// on 3.13 too, `convert onnx` to 3.14, `verify` of its folders on 3.13 on
+  /// Linux x86_64 only; an
   /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
   /// one of the two stages Windows does not run. A robot policy's environments
   /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.0's floor);
   /// its `convert litertlm` does not run on Windows, since litert-converter
-  /// 0.5.0 has no Windows wheel, nor does its `verify` in LIBERO, and its other
+  /// 0.6.0 has no Windows wheel, nor does its `verify` in LIBERO, and its other
   /// stages have not been run there (README, *Install*).
   static const compatibility =
-      'Apache-2.0 · Python 3.10–3.12; ONNX: convert 3.11–3.14, verify '
-      '3.11–3.12 (3.13 on Linux x86_64); robot policies 3.12–3.13 · Linux '
+      'Apache-2.0 · Python 3.12 · Linux '
       "x86_64 and Apple Silicon macOS · Windows except an LLM's convert "
       'litertlm and robot policies';
 

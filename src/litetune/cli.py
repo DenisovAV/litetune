@@ -1199,7 +1199,7 @@ def _add_convert(sub) -> None:
         "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, "
         "and a directory carries no identity — so without this the per-family export "
         "flags have nothing to key on and are silently not applied, which is how a "
-        "FunctionGemma bundle ends up typed generic_model with no tool-call channel. "
+        "FunctionGemma bundle ends up typed gemma3 with no tool-call channel. "
         "Pass `--base-model` instead if you did not train here"
     )
     convert = formats.add_parser(

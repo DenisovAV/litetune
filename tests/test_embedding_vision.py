@@ -15,11 +15,11 @@ files' headers and as `compile_for_npu`'s pack (`NPU_VISION_TOML`, `COMPILED_TOM
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import subprocess
 import sys
+import tomllib
 import types
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -27,7 +27,13 @@ from typing import Any
 
 import pytest
 from conftest import mark_provisioned
-from test_towers import BUILDER_018_TYPES, FAKE_BUILDER_018, FAKE_FORMAT, FAKE_PEEK
+from test_towers import (
+    BUILDER_TYPES,
+    FAKE_BUILDER,
+    FAKE_FORMAT,
+    FAKE_PEEK,
+    write_metadata_proto,
+)
 
 from litetune import embedding_vision, envs
 from litetune.embedding_convert import EmbeddingConvertError
@@ -46,10 +52,6 @@ from litetune.embedding_tune import (
 )
 from litetune.embedding_vision import _SPLICE_SCRIPT, SpliceResult, splice, splice_npu
 from litetune.towers import _TOWERS_SCRIPT
-
-# tomli below Python 3.11, as the builder itself; by name, so that mypy, checking
-# for 3.10, needs stubs for neither.
-tomllib: Any = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
 
 FORMAT: dict[str, Any] = {}
 exec(FAKE_FORMAT, FORMAT)
@@ -130,6 +132,15 @@ VISION_TOML = [
 ]
 
 TEXT_NAMES = {"embedder graph", "encoder graph", "embedder weights", "encoder weights"}
+# What the fake builder (0.21.0's behaviour) writes into the metadata of a bundle with
+# TFLiteWeights sections: its runtime floor, the one change the splice lets through.
+STAMP = b"<min_runtime_version 0.19.0>"
+
+
+def googles(name: str) -> bytes:
+    """A section of Google's file as the splice writes it back: `name` with the SoC before it
+    where the file is one SoC's, the metadata with the builder's runtime floor."""
+    return f"Google's {name}".encode() + (STAMP if name.split()[-1] == "meta" else b"")
 
 
 def toml_of(sections: list[tuple[str, str]], system: str = SYSTEM) -> str:
@@ -170,29 +181,30 @@ def without_volatile(doc: dict[str, Any]) -> dict[str, Any]:
 def install_shim(
     shim: Path, *, alters_bytes_of: str | None = None, alters_value: bool = False
 ) -> None:
-    """The fake litert-lm-builder 0.18.0, importable from `shim`. `alters_bytes_of`:
+    """The fake litert-lm-builder 0.21.0, importable from `shim`. `alters_bytes_of`:
     pack appends a byte to that model_type's sections; `alters_value`: pack gives
     the embedder's sections a backend constraint."""
     package = shim / "litert_lm_builder"
     package.mkdir(parents=True, exist_ok=True)
     (package / "__init__.py").write_text("")
-    builder = FAKE_BUILDER_018
+    builder = FAKE_BUILDER
     if alters_bytes_of is not None:
         anchor = 's.get("model_type") == "prefill_decode"'
         assert builder.count(anchor) == 1
         builder = builder.replace(anchor, f's.get("model_type") == "{alters_bytes_of}"')
     settings = (
-        f"KNOWN_TYPES = {list(BUILDER_018_TYPES)!r}\nPACK_FAILS = False\n"
+        f"KNOWN_TYPES = {list(BUILDER_TYPES)!r}\nPACK_FAILS = False\n"
         f"PACK_ALTERS_VALUE = {alters_value}\nPACK_ALTERS_BYTES = {alters_bytes_of is not None}\n"
         "SHRINK_INPUT = None\n"
     )
     (package / "litertlm_builder.py").write_text(settings + builder, encoding="utf-8")
     (package / "litertlm_peek.py").write_text(FAKE_PEEK, encoding="utf-8")
     (package / "litertlm_core.py").write_text(FAKE_FORMAT, encoding="utf-8")
-    dist = shim / "litert_lm_builder-0.18.0.dist-info"
+    write_metadata_proto(package)
+    dist = shim / "litert_lm_builder-0.21.0.dist-info"
     dist.mkdir(exist_ok=True)
     (dist / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: litert-lm-builder\nVersion: 0.18.0\n"
+        "Metadata-Version: 2.1\nName: litert-lm-builder\nVersion: 0.21.0\n"
     )
 
 
@@ -284,7 +296,7 @@ def test_the_text_sections_are_the_grafts_and_every_other_googles(toolchain, tmp
     names = [name for _, name in VISION_TOML]
     assert len(contents) == len(names)
     for name, data in zip(names, contents, strict=True):
-        want = GRAFTED[name] if name in TEXT_NAMES else f"Google's {name}".encode()
+        want = GRAFTED[name] if name in TEXT_NAMES else googles(name)
         assert data == want, name
     # The TOML is the text-vision file's, apart from what pack stamps anew.
     google, _ = read(f.vision)
@@ -293,11 +305,16 @@ def test_the_text_sections_are_the_grafts_and_every_other_googles(toolchain, tmp
     assert stamped["uuid"] != "UUID"
     assert result.sha256 == "sha256:" + hashlib.sha256(out.read_bytes()).hexdigest()
     assert result.bytes == out.stat().st_size
-    assert result.builder == "0.18.0"
+    assert result.builder == "0.21.0"
     assert sorted(result.replaced) == sorted(f"{kind} {part}" for part in PARTS for kind in KINDS)
     sources = [s["source"] for s in result.sections]
     assert sources == ["graft" if n in TEXT_NAMES else "google_vision" for n in names]
-    assert [s["changed"] for s in result.sections] == [n in TEXT_NAMES for n in names]
+    assert [s["changed"] for s in result.sections] == [
+        n in TEXT_NAMES or n == "meta" for n in names
+    ]
+    assert [s["min_runtime_version"] for s in result.sections] == [
+        "0.19.0" if n == "meta" else None for n in names
+    ]
     assert [s["sha256"] for s in result.sections] == [
         hashlib.sha256(c).hexdigest() for c in contents
     ]
@@ -503,7 +520,7 @@ def towers_script(tmp_path, monkeypatch) -> types.ModuleType:
     shim = tmp_path / "shim"
     install_shim(shim)
     monkeypatch.syspath_prepend(str(shim))
-    for name in [m for m in sys.modules if m.startswith("litert_lm_builder")]:
+    for name in [m for m in sys.modules if m.startswith(("litert_lm_builder", "google"))]:
         monkeypatch.delitem(sys.modules, name)
     module = types.ModuleType("towers_script")
     exec(compile(_TOWERS_SCRIPT, "towers_script.py", "exec"), module.__dict__)
@@ -554,6 +571,13 @@ def test_the_read_back_takes_a_right_splice(towers_script, tmp_path):
 @pytest.mark.parametrize("name", ["vision weights", "adapter graph", "end of vision", "meta"])
 def test_the_read_back_refuses_a_section_that_is_not_googles(towers_script, tmp_path, name):
     rebuilt = write(tmp_path / "r.litertlm", VISION_TOML, spliced(**{name: b"tampered"}))
+    read_back_refused(towers_script, tmp_path, rebuilt, "bytes of Google's text-vision file")
+
+
+def test_the_read_back_refuses_metadata_changed_beyond_the_builders_floor(towers_script, tmp_path):
+    # The floor stamped and something else changed: compared against Google's metadata, not
+    # against itself.
+    rebuilt = write(tmp_path / "r.litertlm", VISION_TOML, spliced(meta=b"tampered" + STAMP))
     read_back_refused(towers_script, tmp_path, rebuilt, "bytes of Google's text-vision file")
 
 
@@ -693,8 +717,7 @@ def test_the_npu_splice_replaces_the_text_encoder_and_keeps_every_other_section(
     doc, contents = read(out)
     names = [name for _, name in NPU_VISION_TOML]
     assert contents == [
-        COMPILED_ENCODER if name == "encoder graph" else f"Google's {name}".encode()
-        for name in names
+        COMPILED_ENCODER if name == "encoder graph" else googles(name) for name in names
     ]
     google, _ = read(f.vision)
     assert without_volatile(doc) == without_volatile(google)
@@ -702,7 +725,9 @@ def test_the_npu_splice_replaces_the_text_encoder_and_keeps_every_other_section(
     assert [s["source"] for s in result.sections] == [
         embedding_vision.NPU_SOURCE if n == "encoder graph" else "google_vision" for n in names
     ]
-    assert [s["changed"] for s in result.sections] == [n == "encoder graph" for n in names]
+    assert [s["changed"] for s in result.sections] == [
+        n in ("encoder graph", "meta") for n in names
+    ]
     assert result.sections[3]["sha256"] == ENCODER_SHA
     assert result.sha256 == "sha256:" + hashlib.sha256(out.read_bytes()).hexdigest()
     assert [p.name for p in out.parent.iterdir()] == [out.name]

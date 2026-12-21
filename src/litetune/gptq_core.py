@@ -1,19 +1,20 @@
-"""The arithmetic of litetune's int4: GPTQ on the grid ai-edge-quantizer stores, and the readback.
+"""The arithmetic of litetune's int4: GPTQ on the grid litert-quantizer stores, and the readback.
 
 numpy only, and nothing of litetune: `int4_gptq` copies this file beside the scripts it runs
 inside the export environment, and the tests import it with the host interpreter. litetune's
 own modules never import it, so litetune itself does not depend on numpy.
 
-The grid is the one the quantizer's blockwise int4 writes (ai-edge-quantizer-nightly
-0.10.0.dev20260926): signed 4-bit integers in [-8, 7] (`uniform_quantize_tensor.py:37-45`),
+The grid is the one the quantizer's blockwise int4 writes (litert-quantizer
+0.12.0): signed 4-bit integers in [-8, 7] (`uniform_quantize_tensor.py:37-45`),
 one scale per row and 32 input columns, symmetric, no zero point; the scale rounded to a bf16
 mantissa and stored as fp16 (`transformations/quantize_tensor.py:131-136`,
-`uniform_quantize_tensor.py:584-588`).
+`uniform_quantize_tensor.py:601-606`).
 
 A float checkpoint whose weights are exactly `q * s` on that grid is read back by the
 quantizer's `dequantized_weight_recovery` (`algorithms/uniform_quantize/
-dequantized_weight_recovery.py:132-217`): the scale of a block is the least non-zero gap
-between its absolute values with 0 included, and the integers are the values over that scale.
+dequantized_weight_recovery.py`): the scale of a block is the least non-zero gap between its
+absolute values with 0 included, and the integers are the values over that scale. Version
+0.12.0 also re-derives the scale of a block that gap reads wrong (`_repair_sparse_groups`).
 `readable` re-does that reading, storage rounding included, and `make_recoverable` changes the
 few blocks it would read wrong, so that the bundle holds exactly the integers computed here.
 """
@@ -32,8 +33,8 @@ GROUP = 32
 CLIP_RATIOS = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7)
 DAMP = 0.01
 BLOCKSIZE = 128
-# The quantizer's floor for a scale (`uniform_quantize_tensor.py:532`,
-# `dequantized_weight_recovery.py:135`).
+# The quantizer's floor for a scale (`uniform_quantize_tensor.py`,
+# `dequantized_weight_recovery.py`).
 MIN_SCALE = np.float32(1e-9)
 
 

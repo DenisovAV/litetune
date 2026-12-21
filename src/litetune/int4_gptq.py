@@ -9,7 +9,7 @@ int4 recipes (`int4`, which stands for `dynamic_wi4b32_afp32`, and `dynamic_wi4b
 1. picks calibration rows (`calibration_source`): `--calibration-data` when given, else the
    training split `tune` recorded beside the checkpoint (`<output>/tune.json`, `request.data`);
 2. runs GPTQ in torch inside the export environment (`GPTQ_SCRIPT`, arithmetic in
-   `gptq_core`), layer by layer, on the grid ai-edge-quantizer's blockwise int4 stores, and
+   `gptq_core`), layer by layer, on the grid litert-quantizer's blockwise int4 stores, and
    writes a float checkpoint whose fully connected weights are exactly those integers times
    their scales;
 3. exports that checkpoint with the readback rules (`recipes.readback_recipe`), which read the
@@ -1569,7 +1569,7 @@ def data_of(model, litertlm, section, tensor):
 
 
 def main(spec_path, result_path):
-    from ai_edge_quantizer.utils import litertlm_utils, tfl_flatbuffer_utils
+    from litert_quantizer.utils import litertlm_utils, tfl_flatbuffer_utils
     from safetensors.numpy import load_file
 
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))

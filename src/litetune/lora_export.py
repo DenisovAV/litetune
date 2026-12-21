@@ -125,59 +125,72 @@ EXPORT_HF = "export_hf"
 # float32 base and twin the parity check compares.
 FLOAT_RECIPE = "none"
 
-# sha256 of every installed litert-torch file whose internals `HF_SLOTS_SCRIPT`
-# relies on, as litert-torch-nightly 0.10.0.dev20260926 (EXPORT's pin) ships
-# them: `export_lib` for `get_prefill_decode_exportable_cls` and the loop that
-# traces each module's `get_sample_inputs`, the three module files for the
-# `forward` keywords the wrapper passes through (the classes that function
-# returns when `model_ext` has none of its own for the model type, as for
-# qwen3, qwen2 and llama; a class of `model_ext`'s is wrapped the same way, and
-# a projection it reaches without calling the module fails the script's check
-# that every hooked projection received weights), and four of Qwen 3.5's: the
-# routing of qwen3_5 to its own classes (`model_ext/exportables.py`), the wrapper
-# that traces a static copy of the checkpoint (`static_model`, where the script
-# hooks), that copy's layers (`self_attn` on full-attention layers,
-# `linear_attn` on the others, `mlp` on each), and the patch that would swap
-# q_proj or gate_proj for fused modules under export flags litetune does not
-# pass (`model_ext/qwen3_5/patch.py`); and two of Gemma 4's: its exportable
-# classes, which take the per-layer embeddings beside the embeddings and run
-# `model.model.language_model` (`model_ext/gemma4/exportable_module.py`), and the
-# patch that would replace the attention under `fuse_qkv` or `use_rope_composite`
-# and the MLP under `fuse_gate_up`, none of which litetune passes
-# (`model_ext/gemma4/patch.py`; all three default to False in
-# `core/exportable_module_config.py`). The LoRA inputs are a plain mapping of
-# the names the runtime binds, so nothing of litert-torch's own LoRA classes is
-# relied on.
+# sha256 of every installed litert-torch file whose internals `HF_SLOTS_SCRIPT` relies
+# on, as litert-torch 0.11.1 (EXPORT's pin) ships them: `export_lib` for
+# `get_prefill_decode_exportable_cls` and the loop that traces each module's
+# `get_sample_inputs`, the three module files for the `forward` keywords the wrapper
+# passes through (the classes that function returns when `model_ext` has none of its own
+# for the model type, as for qwen3, qwen2 and llama; a class of `model_ext`'s is wrapped
+# the same way, and a projection it reaches without calling the module fails the
+# script's check that every hooked projection received weights), the routing of a model
+# type to classes of its own (`model_ext/exportables.py` and `model_ext/extension.py`,
+# and the two families' `extension.py`), the config whose flags fuse projections
+# (`core/exportable_module_config.py`), and three of Qwen 3.5's: the wrapper that traces
+# a static copy of the checkpoint (`static_model`, where the script hooks), that copy's
+# layers (`self_attn` on full-attention layers, `linear_attn` on the others, `mlp` on
+# each), and the patch that would swap q_proj or gate_proj for fused modules under
+# export flags litetune does not pass (`model_ext/qwen3_5/patch.py`); and two of Gemma
+# 4's: its exportable classes, which take the per-layer embeddings beside the embeddings
+# and run `model.model.language_model` (`model_ext/gemma4/exportable_module.py`), and
+# the patch that would replace the attention under `fuse_qkv` or `use_rope_composite`
+# and the MLP under `fuse_gate_up` (`model_ext/gemma4/patch.py`). litetune passes
+# `use_rope_composite=False` and `apply_gpu_composites=False`
+# (`export.EXPORTER_SETTINGS`), and the other two follow the latter when unset
+# (`_GPU_OPTIMIZATION_FLAGS` in `core/exportable_module_config.py`). The LoRA inputs are
+# a plain mapping of the names the runtime binds, so nothing of litert-torch's own LoRA
+# classes is relied on.
 HF_PATCHED_SOURCES = {
+    "litert_torch/generative/export_hf/core/exportable_module_config.py": (
+        "56e83c210435fb2973f3a6d2fa2887eeb56892498459571a3b98debd0857e105"
+    ),
+    "litert_torch/generative/export_hf/model_ext/extension.py": (
+        "002884cc479a1b3dab3107328965bf2cd952528f85f0bff89b4e57c00bcda1fb"
+    ),
+    "litert_torch/generative/export_hf/model_ext/gemma4/extension.py": (
+        "033bde557643ea6d2cbd24511f4267c3552d7aa3162326f4901157aa0215a86e"
+    ),
+    "litert_torch/generative/export_hf/model_ext/qwen3_5/extension.py": (
+        "6b10e750385630a9394b1e1eb1e670405bb3fa9191461d8e462b5fffd74fc9dc"
+    ),
     "litert_torch/generative/export_hf/model_ext/gemma4/exportable_module.py": (
-        "feb2c1e550aad0656aacc213145a42a3b9a7910319f2ae553e62934b0d6a95ac"
+        "b4fad2fb90e0f7bb3c38b3347f97592fd5f655899de9af2745ac5669fc1abc64"
     ),
     "litert_torch/generative/export_hf/model_ext/gemma4/patch.py": (
-        "ad345aca49d55e706e0df1edf1f356d681615fe657608cb77ea7e271a97dd114"
+        "e3acf122978f8b169313b19e4cd28e5c67f44f1c0dccd9bf9d87bdac2716d6d4"
     ),
     "litert_torch/generative/export_hf/core/export_lib.py": (
-        "79a45c55ab190dcedd5a1918b46cfde1bd7d81ce92cee102b436c011cf307467"
+        "91e0f54a707638eb76e4e49c0325fc2ec58dd746bdccd905d85db6d3f6ad021b"
     ),
     "litert_torch/generative/export_hf/core/exportable_module.py": (
-        "0e007883fb60697087e4f142a8b2c1b08c48e75534ea89a99631b30dfce48403"
+        "dc2199f48fd69e89c9e02f8f830c291278a8c3d4ddf51b4cf095815284d556ea"
     ),
     "litert_torch/generative/export_hf/core/external_emb/exportable_module.py": (
-        "4fa695bc1e054530a981b234b16d0ca14c0a8a21a78bc79c9d76fb553749a82f"
+        "2bd1def71a6517c3607a097178b2112dc510efc7c75841082b56d751a3844a1e"
     ),
     "litert_torch/generative/export_hf/core/split_cache/exportable_module.py": (
-        "7c17f0367139d003e75db3de209361369566eeefd4a7c74a635dbc6466647f9f"
+        "93aeca1b809e9d32653b9b7de38ffbcc6d3b889ca2dd1bf5e7d8969794872ae7"
     ),
     "litert_torch/generative/export_hf/model_ext/exportables.py": (
-        "2b6432a8ddcce3ce96d186907046f0aba7510f87abaecf22f3978e0a1fcb9590"
+        "1d22fbcbac4b8fe1c274c7a1670a180c9633c0d0ae98aa7ce85a8ec00840dc07"
     ),
     "litert_torch/generative/export_hf/model_ext/qwen3_5/exportable_module.py": (
-        "d9244059015a73c777ae0b7b07a4f384c3c104b5d16e7701241cafffaa37d54c"
+        "9562affb1d45cb6ded538eda0c7b06451b0eb22595439ce66ce8b16663b0c05f"
     ),
     "litert_torch/generative/export_hf/model_ext/qwen3_5/modeling_qwen3_5_static.py": (
-        "49fca331055b9a6ae8b5b308fc0458e5f3f95d95e6c926a9542b16d7f4db7514"
+        "8c4ec9e304cba5ddc974f755497f7ba648a6d18a57f54bb689b7480c2236be04"
     ),
     "litert_torch/generative/export_hf/model_ext/qwen3_5/patch.py": (
-        "9cf176e4c0b9a116edb3cf6af630e30366005082da6305c573efeaf985e91da4"
+        "914b4889dad5ef27214c6d300b7f5dab18034fc97ee31d30bbc7bca486c89fbf"
     ),
 }
 
@@ -219,6 +232,29 @@ from litert_torch.generative.layers import lora as lora_utils
 from litert_torch.generative.utilities import converter
 from litert_torch.generative.utilities import litertlm_builder
 from litert_torch.generative.utilities.export_config import ExportConfig
+
+
+def keep_weights_inline(builder):
+    """Make the builder class write every model's weights in its graph. From 0.20.0 on its
+    `build` moves them into sections of their own unless told otherwise, which needs LiteRT-LM
+    0.19.0 (`MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS`), and `build_litertlm` does not say."""
+    import functools
+
+    builder.build = functools.partialmethod(builder.build, weights_in_model_graph=True)
+
+
+def weight_sections(path):
+    """How many sections of weights outside their model's graph the bundle has."""
+    import io
+
+    from litert_lm_builder import litertlm_core, litertlm_peek
+
+    listed = litertlm_peek.read_litertlm_header(str(path), io.StringIO()).SectionMetadata()
+    kinds = [
+        litertlm_core.any_section_data_type_to_string(listed.Objects(i).DataType())
+        for i in range(listed.ObjectsLength())
+    ]
+    return kinds.count("TFLiteWeights")
 
 
 MLP_OFFSETS = {"gate": 1000, "up": 2000, "down": 3000}
@@ -459,8 +495,8 @@ def readback(tflite, rules_path, work):
     table stays one, as the recipe alone would store it. Returns the path and those ops' scopes.
     """
     import re
-    from ai_edge_quantizer import quantizer as quantizer_lib
-    from ai_edge_quantizer.utils import tfl_flatbuffer_utils as tfu
+    from litert_quantizer import quantizer as quantizer_lib
+    from litert_quantizer.utils import tfl_flatbuffer_utils as tfu
 
     rules = json.loads(Path(rules_path).read_text(encoding="utf-8"))
     rounded = next(r for r in rules if r["operation"] == "*")
@@ -546,6 +582,9 @@ def main(spec):
         template = json.load(open(tokenizer_config)).get("chat_template")
     out_dir = work / "built"
     out_dir.mkdir()
+    from litert_lm_builder import litertlm_builder as file_builder
+
+    keep_weights_inline(file_builder.LitertLmFileBuilder)
     litertlm_builder.build_litertlm(
         tflite_model_path=tflite, workdir=str(work), output_path=str(out_dir),
         context_length=spec["kv_cache_length"],
@@ -557,6 +596,8 @@ def main(spec):
     built = glob.glob(str(out_dir / "*.litertlm"))
     if len(built) != 1:
         raise RuntimeError(f"the builder wrote {len(built)} .litertlm files")
+    if weight_sections(built[0]):
+        raise RuntimeError("the builder moved the weights out of the model's graph")
     shutil.move(built[0], spec["output"])
     return {
         "written": True,
@@ -647,7 +688,7 @@ def check_sources():
     if wrong:
         raise SystemExit(
             "the installed litert-torch is not the one litetune's LoRA slot patch was written "
-            "against (litert-torch-nightly 0.10.0.dev20260926, the export environment's pin), "
+            "against (litert-torch 0.11.1, the export environment's pin), "
             "so it was not applied; rebuild that environment with "
             "`litetune convert litertlm` without --no-provision: " + "; ".join(wrong)
         )
@@ -1784,7 +1825,7 @@ def _through_export_hf(
                 checks.add(refused)
                 return None
             # A picture export declares the exporter's sampler (TOP_P, k 64 at
-            # litert-torch-nightly 0.10.0.dev20260926, `llm_images`), where the text
+            # litert-torch 0.11.1, `llm_images`), where the text
             # export of the merged twin declares none: said, as `convert` says it.
             sampler = (carried or {}).get("sampler")
             if sampler:

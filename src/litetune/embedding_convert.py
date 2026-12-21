@@ -44,12 +44,13 @@ is not a power of two, or whose quantization is not per-row scales with zero
 point 0; a norm that cannot be placed one to one; a `layer_scalar` the
 fine-tune changed, or another parameter it changed that the file holds nowhere;
 a non-finite value to be written; a field to patch that the flatbuffer does not
-carry; and a pack that does not read back -- section by section, byte for byte
-(the towers script's `rebuild`), then each graph against Google's outside the
-bytes the graft wrote, then every written tensor, scale vector and norm re-read
-from the packed file.
+carry; and a pack that does not read back -- section by section, byte for byte but for
+the metadata's `min_runtime_version`, which the builder raises in a bundle with
+TFLiteWeights sections (the towers script's `rebuild`, `only_floor_raised`), then each
+graph against Google's outside the bytes the graft wrote, then every written tensor,
+scale vector and norm re-read from the packed file.
 
-The work runs in `envs.EMBED_EXPORT`, which has litert-lm-builder 0.18.0 and
+The work runs in `envs.EMBED_EXPORT`, which has litert-lm-builder 0.21.0 and
 numpy 2.0.2 pinned and no torch requirement of this script: the safetensors files are
 read by hand (an 8-byte header length, a JSON header, raw little-endian data).
 
@@ -1007,6 +1008,7 @@ def graft(spec, T):
         "layer_scalar": {"n": len(scalars), "max_abs_diff": worst},
         "tuned_keys": {"matched": len(names), "base": len(base_keys)},
         "sections": report["sections"],
+        "min_runtime_version": report.get("min_runtime_version"),
     }
 
 
@@ -1071,6 +1073,9 @@ class GraftResult:
             "norms_written": self.norms_written,
             "norms_skipped": list(self.norms_skipped),
             "layer_scalars": self.layer_scalars,
+            # Metadata section -> the min_runtime_version litert-lm-builder raised it to (a
+            # bundle with TFLiteWeights sections), the one change its read-back lets through.
+            "min_runtime_version": self.report.get("min_runtime_version"),
         }
 
 

@@ -154,7 +154,7 @@ def main(spec):
     toml = work / "decision.toml"
     R.write_toml({**built, "section": packed_sections + added}, toml)
     rebuilt = work / Path(artifact).name
-    lb.pack(str(toml), str(rebuilt))
+    R.pack(toml, rebuilt)
     end = header_end(rebuilt)
     if end > spec["header_max"]:
         return {"written": False, "reason": f"the header would end at byte {end}, past "

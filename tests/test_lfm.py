@@ -985,7 +985,7 @@ def test_an_lfm2_size_the_rules_do_not_claim_is_refused_by_name():
 
 
 # ---------------------------------------------------------------------------
-# The GPU: the exporter's GPU composites are refused, its default export kept
+# The GPU: the exporter's short-convolution composite is refused, its other ones taken
 # ---------------------------------------------------------------------------
 
 
@@ -993,18 +993,21 @@ def test_an_lfm2_size_the_rules_do_not_claim_is_refused_by_name():
 @pytest.mark.parametrize(
     "flag,said",
     [
-        ("--use_short_conv_composite=True", "channels-last conv_state"),
-        ("--use_short_conv_composite", "channels-last conv_state"),
-        ("--apply_gpu_composites=True", "kGpuOptimizedInplace"),
+        ("--use_short_conv_composite=True", "kPingPong"),
+        ("--use_short_conv_composite", "kPingPong"),
+        ("--use_short_conv_composite=True", "--apply_gpu_composites=True, which turns this"),
     ],
 )
-def test_the_exporters_gpu_composites_are_refused(model, flag, said):
+def test_the_exporters_short_convolution_composite_is_refused(model, flag, said):
     with pytest.raises(models.FlagRefused, match=said):
         plan_export(model, (flag,), ("dynamic_wi8_afp32",))
 
 
-@pytest.mark.parametrize("flag", ["--use_short_conv_composite=False", "--apply_gpu_composites=0"])
-def test_a_composite_flag_turned_off_is_taken(flag):
+@pytest.mark.parametrize(
+    "flag",
+    ["--use_short_conv_composite=False", "--apply_gpu_composites=0", "--apply_gpu_composites=True"],
+)
+def test_the_other_composite_flags_are_taken(flag):
     assert plan_export("LiquidAI/LFM2.5-230M", (flag,), ("dynamic_wi8_afp32",)).usable
 
 

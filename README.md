@@ -51,20 +51,19 @@ brew install DenisovAV/tap/litetune
 Each of `tune`, `convert`, `verify` and `towers`, `bundle` for a decision model or a
 LoRA file, and `prepare` of a robot policy's dataset, installs what it needs into a cached environment of its own the first time it
 runs ([sizes][reference/stage-environments]). Each environment is built from the
-interpreter you run litetune with, so pick a Python every stage you need accepts: a language
-model's stages run on 3.10–3.12 (ONNX on 3.11–3.12), a robot policy's on 3.12–3.13; the
-table below has the exceptions.
+interpreter you run litetune with, and every stage runs on Python 3.12; the table below says
+which run on newer ones.
 Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
 |---|---|---|---|---|
-| `prepare`, `bundle` | yes | yes | yes | 3.10–3.13; `prepare --tokenizer` or `--base-model` as `tune` |
-| `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.10–3.12; 3.13 on Linux x86_64 only |
-| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.10–3.12 |
-| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there, and that compile needs Python 3.12 | 3.10–3.12 |
-| `verify` of a `.litertlm` | yes | yes | yes | 3.10–3.12 |
-| `convert onnx` | yes | yes | yes | 3.11–3.14 |
-| `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*`; GPU folders not run | 3.11–3.12; 3.13 on Linux x86_64 only |
+| `prepare`, `bundle` | yes | yes | yes | 3.12–3.13; `prepare --tokenizer` or `--base-model` as `tune` |
+| `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.12; 3.13 on Linux x86_64 only |
+| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.12–3.13 |
+| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there | 3.12 |
+| `verify` of a `.litertlm` | yes | yes | yes | 3.12 |
+| `convert onnx` | yes | yes | yes | 3.12–3.14 |
+| `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*`; GPU folders not run | 3.12; 3.13 on Linux x86_64 only |
 | a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
 | a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.13; run on 3.12 |
@@ -138,8 +137,8 @@ litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
 ```
 
 The same checkpoint as ONNX folders for onnxruntime-genai, one per execution
-provider (CPU, CUDA, WebGPU) each recipe runs on. The whole path needs Python 3.11 or 3.12
-(3.13 on Linux x86_64): `tune`, `convert onnx` and `verify` all build their environments
+provider (CPU, CUDA, WebGPU) each recipe runs on. The whole path runs on Python 3.12
+(and 3.13 on Linux x86_64): `tune`, `convert onnx` and `verify` all build their environments
 from the interpreter you run litetune with. On
 Windows, where `convert litertlm` of a language model does not run, this is the path:
 

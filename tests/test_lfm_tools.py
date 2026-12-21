@@ -7,8 +7,8 @@ The facts these hold, and where they were read:
   (`lfm2_data_processor.cc`, `AntlrPythonLexer.g4`, `AntlrPythonParser.g4`,
   `python_parser.rs`): a Python list of calls, a string handed over with its
   quotes stripped and its escapes as written.
-- It runs only in a bundle typed `lfm2`, which the pinned exporter does not
-  write; `convert litertlm` writes it (tests/test_export.py holds the repack).
+- It runs only in a bundle typed `lfm2`, which `convert litertlm`
+  writes where the exporter did not (tests/test_export.py holds the repack).
 - It hands the declarations to the bundle's chat template as given. The
   checkpoints' own templates (`fixtures/lfm2.5-350m-9921cd4.chat_template.jinja`,
   `fixtures/lfm2-700m-86f49fc.chat_template.jinja`) and the packaged ones the

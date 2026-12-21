@@ -1289,7 +1289,7 @@ metadata, tokenizer and embedder graph, the compiled text encoder, the embedder'
 (Google's Qualcomm section order). With vision: metadata, tokenizer, embedder, text encoder,
 vision encoder, vision adapter, end_of_vision, then the embedder's and the vision adapter's
 weights (Google's Intel PTL text-vision file's order). Every section is compared with its
-source after packing.
+source after packing, the metadata with the builder's min_runtime_version floor in it.
 """
 import hashlib
 import json
@@ -1301,6 +1301,7 @@ import traceback
 
 from litert_lm_builder import litertlm_builder as lb
 from litert_lm_builder import litertlm_header_schema_py_generated as hs
+from litert_lm_builder.runtime.proto import embedding_metadata_pb2
 
 
 class Refused(Exception):
@@ -1329,26 +1330,50 @@ def sections(data):
     return out
 
 
+TFLITE = hs.AnySectionDataType.TFLiteModel
+
+
 def pick(secs, dtype, model_type=None):
     found = [x for x in secs
              if x["type"] == dtype
              and (model_type is None or x["items"].get("model_type") == model_type)]
     if len(found) != 1:
         raise Refused("input", f"the base has {len(found)} sections of type {dtype} {model_type}")
-    if set(found[0]["items"]) - {"model_type"}:
+    # litert-lm-builder 0.21.0 writes each section's sha256 beside it, and writes it again for
+    # the packed file; one that is not the section's own is refused. `model_type` is given again
+    # by name, and a model's `backend_constraint` (Google's text-vision file has one on its
+    # vision adapter) by `put_model`.
+    items = dict(found[0]["items"])
+    stamped = items.pop("sha256", None)
+    if stamped is not None and stamped != hashlib.sha256(found[0]["bytes"]).hexdigest():
+        raise Refused("input", f"the base's section of type {dtype} is not the sha256 it records")
+    kept = {"model_type"} | ({"backend_constraint"} if dtype == TFLITE else set())
+    if set(items) - kept:
         raise Refused("input", f"section items {found[0]['items']} would be lost")
-    return found[0]["bytes"]
+    return found[0]
+
+
+def with_floor(meta):
+    """`meta` as the builder writes it beside TFLiteWeights sections: litert-lm-builder 0.21.0
+    raises an unset or lower min_runtime_version to its floor, and changes nothing else."""
+    was = embedding_metadata_pb2.EmbeddingMetadata.FromString(meta)
+    floor = lb.MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS
+    if was.min_runtime_version and not lb._version_less_than(
+            was.min_runtime_version, floor):
+        return meta
+    was.min_runtime_version = floor
+    return was.SerializeToString()
 
 
 def main(spec):
-    T, M = hs.AnySectionDataType, lb.TfLiteModelType
+    T = hs.AnySectionDataType
     base = sections(open(spec["base"], "rb").read())
     text = open(spec["text"], "rb").read()
     vision = open(spec["vision"], "rb").read() if spec.get("vision") else None
-    meta = pick(base, T.EmbeddingMetadataProto)
-    tok = pick(base, T.SP_Tokenizer)
+    meta = pick(base, T.EmbeddingMetadataProto)["bytes"]
+    tok = pick(base, T.SP_Tokenizer)["bytes"]
     emb = pick(base, T.TFLiteModel, "tf_lite_embedder")
-    embw = pick(base, T.TFLiteWeights, "tf_lite_embedder")
+    embw = pick(base, T.TFLiteWeights, "tf_lite_embedder")["bytes"]
     with tempfile.TemporaryDirectory(dir=os.path.dirname(spec["out"])) as d:
         def put(name, blob):
             p = os.path.join(d, name)
@@ -1356,29 +1381,38 @@ def main(spec):
                 f.write(blob)
             return p
 
+        def put_model(name, section):
+            items = section["items"]
+            b.add_tflite_model(put(name, section["bytes"]), items["model_type"],
+                               backend_constraint=items.get("backend_constraint"))
+
         b = lb.LitertLmFileBuilder()
         b.add_embedding_metadata(put("meta.pb", meta))
         b.add_sentencepiece_tokenizer(put("tok.spm", tok))
-        b.add_tflite_model(put("emb.tflite", emb), M.EMBEDDER)
-        b.add_tflite_model(spec["text"], M.TEXT_ENCODER)
-        want = [meta, tok, emb, text]
+        put_model("emb.tflite", emb)
+        b.add_tflite_model(spec["text"], "tf_lite_text_encoder")
+        want = [meta, tok, emb["bytes"], text]
         if vision is None:
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
+            b.add_tflite_weights(put("emb.weights", embw), "tf_lite_embedder")
             want += [embw]
         else:
             adp = pick(base, T.TFLiteModel, "tf_lite_vision_adapter")
             eov = pick(base, T.TFLiteModel, "tf_lite_end_of_vision")
-            adpw = pick(base, T.TFLiteWeights, "tf_lite_vision_adapter")
-            b.add_tflite_model(spec["vision"], M.VISION_ENCODER)
-            b.add_tflite_model(put("adp.tflite", adp), M.VISION_ADAPTER)
-            b.add_tflite_model(put("eov.tflite", eov), M.END_OF_VISION)
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
-            b.add_tflite_weights(put("adp.weights", adpw), M.VISION_ADAPTER)
-            want += [vision, adp, eov, embw, adpw]
+            adpw = pick(base, T.TFLiteWeights, "tf_lite_vision_adapter")["bytes"]
+            b.add_tflite_model(spec["vision"], "tf_lite_vision_encoder")
+            put_model("adp.tflite", adp)
+            put_model("eov.tflite", eov)
+            b.add_tflite_weights(put("emb.weights", embw), "tf_lite_embedder")
+            b.add_tflite_weights(put("adp.weights", adpw), "tf_lite_vision_adapter")
+            want += [vision, adp["bytes"], eov["bytes"], embw, adpw]
         with open(spec["out"], "wb") as f:
-            b.build(f)
+            # Unset, litert-lm-builder 0.21.0 moves each model's weights into a section of
+            # their own; the compiled encoder and Google's section order keep them in place.
+            b.build(f, weights_in_model_graph=True)
     back = open(spec["out"], "rb").read()
     got = [x["bytes"] for x in sections(back)]
+    # Both files carry the embedder's weights as a section, which is what the floor is about.
+    want[0] = with_floor(meta)
     if got != want:
         raise Refused("readback", "the packed file does not read back section by section")
     return {"ok": True, "packed": spec["out"], "bytes": len(back),

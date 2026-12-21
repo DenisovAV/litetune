@@ -65,7 +65,7 @@ IMAGE_FAMILIES = (IMAGE_FAMILY, "nemotron-3.5-bolt-e2b")
 # *Gemma 4 E2B without its towers* bundle); and flutter_edge_ai_litertlm sets
 # `max_num_images` and no vision-token budget (`litert_lm_client.dart:896-900`),
 # so the bundle's applies. litert-torch's own default is 140
-# (`model_ext/gemma4/vision_exportable.py:78, 118`), which the export overrides.
+# (`model_ext/gemma4/vision_budgets.py`), which the export overrides.
 VISION_TOKENS = 280
 # Gemma 4 pools 3x3 patches into one soft token (`pooling_kernel_size` 3), and
 # the bundle's metadata gives the budget as patches (`max_num_patches`).
@@ -218,12 +218,12 @@ EXPORT_FLAGS = (
 # writes none, and the bundle then offers its vision sections to the GPU too.
 VISION_CONSTRAINTS: dict[str, str] = {}
 
-# The sampler a bundle declares is the exporter's, for text and pictures alike.
-# litert-torch writes none for `text_generation`, whose `do_sample` it turns off
-# (`core/export_lib.py:357-359`); a litetune Gemma 4 text bundle describes as
-# `Sampler Temp 0.00, Top K 0, Top P 0.00`. With `image_text_to_text` it keeps
-# the checkpoint's `do_sample` and writes TOP_P, k 64, p 0.95, temperature 1.0
-# (`core/litert_lm_builder.py:274-301`). An application that passes no sampler
+# The sampler a picture bundle declares is the exporter's. litert-torch 0.11.1 writes the
+# checkpoint's for every model whose `generation_config` samples, and litetune takes it out
+# of a text bundle (`ExportRequest.drops_sampler`), which then describes as
+# `Sampler Temp 0.00, Top K 0, Top P 0.00`. For Gemma 4 pictures it stays: TOP_P, k 64,
+# p 0.95, temperature 1.0
+# (`_populate_sampler_params` in `core/litert_lm_builder.py`). An application that passes no sampler
 # samples with either: flutter_edge_ai falls back to the bundle's, and for a
 # bundle that has none to the Gemma 4 family default of the same values
 # (flutter_edge_ai `sampling.dart`). The exporter's one way to make it greedy, a

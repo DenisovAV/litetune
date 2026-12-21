@@ -260,7 +260,7 @@ class FakeRun:
             }
         return {
             "ok": True,
-            "versions": {"lerobot": "0.7.0", "torch": "2.14.1", "litert-torch": "0.10.0"},
+            "versions": {"lerobot": "0.7.0", "torch": "2.14.1", "litert-torch": "0.11.1"},
             "interface": raw,
             "patches": {
                 "counts": {"conv2d_valid_padding": 1},
@@ -561,7 +561,7 @@ def test_each_recipe_is_checked_and_published_with_its_report(run, provisions, t
     int8 = json.loads((tmp_path / "out" / "int8" / CONVERT_RECORD_NAME).read_text("utf-8"))
     assert fp32["exporter"]["quantizer"] is None
     assert int8["exporter"]["quantizer"] == {
-        "package": "ai-edge-quantizer",
+        "package": "litert-quantizer",
         "recipe": "dynamic_wi8_flat16_afp32",
     }
     # Nothing but the recipe folders is left: no staging folder, no float file.
@@ -1065,7 +1065,7 @@ def test_the_export_script_answers_when_it_stops_before_the_policy(tmp_path):
     assert proc.returncode == 0, proc.stderr
     got = json.loads(answer.read_text(encoding="utf-8"))
     assert got["ok"] is False and got["phase"] in ("import", "load")
-    assert set(got["versions"]) >= {"lerobot", "torch", "litert-torch", "ai-edge-quantizer"}
+    assert set(got["versions"]) >= {"lerobot", "torch", "litert-torch", "litert-quantizer"}
     assert not (tmp_path / "_float").exists()
 
 
@@ -1211,11 +1211,11 @@ def test_the_script_measures_parity_over_the_action_columns_and_feeds_int32_toke
 
 def test_the_script_quantizes_with_the_rules_file_or_the_quantizers_own_function(monkeypatch):
     ns = _script()
-    module = type(sys)("ai_edge_quantizer.recipe")
+    module = type(sys)("litert_quantizer.recipe")
     module.dynamic_wi8_afp32 = lambda: [{"rule": "int8"}]
-    monkeypatch.setitem(sys.modules, "ai_edge_quantizer", type(sys)("ai_edge_quantizer"))
-    sys.modules["ai_edge_quantizer"].recipe = module
-    monkeypatch.setitem(sys.modules, "ai_edge_quantizer.recipe", module)
+    monkeypatch.setitem(sys.modules, "litert_quantizer", type(sys)("litert_quantizer"))
+    sys.modules["litert_quantizer"].recipe = module
+    monkeypatch.setitem(sys.modules, "litert_quantizer.recipe", module)
     assert ns["quantizer_recipe"]("/x/weight_only_wf16_afp32.json") == (
         "/x/weight_only_wf16_afp32.json"
     )
@@ -1344,7 +1344,7 @@ def test_the_script_lists_the_fully_connected_weights_a_block_does_not_divide(
     import re
 
     regex = re.compile(got["regex"])
-    # Matched as ai-edge-quantizer matches a rule: re.search against "<scope>;".
+    # Matched as litert-quantizer matches a rule: re.search against "<scope>;".
     assert regex.search("vision/fc1;out;") and regex.search("expert.mlp|x;")
     assert not regex.search("vision/fc2;out;") and not regex.search("vision/fc1;out;more;")
     assert not regex.search("expert.mlp|x/sub;") and not regex.search("x;")

@@ -2,15 +2,14 @@
 
 ## Install in detail
 
-**Linux, macOS on Apple Silicon or Windows on x64**, Python 3.10–3.12 — with
+**Linux, macOS on Apple Silicon or Windows on x64**, Python 3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
-and `convert onnx` and `verify` of its folders Python 3.11 or newer (the ceilings are below);
-a robot policy's stages need Python 3.12 or 3.13, run on 3.12, and on Linux `ffmpeg`
+and a robot policy's stages on Linux `ffmpeg`; which stages take a newer Python is below
 ([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
 `verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
 `manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
-and `onnxruntime-genai` are `manylinux_2_28`); for `tune`, glibc 2.17 on Python 3.10–3.12, where it pins
+and `onnxruntime-genai` are `manylinux_2_28`); for `tune`, glibc 2.17 on Python 3.12, where it pins
 `sentencepiece==0.2.0` (`manylinux2014`), and 2.27 on 3.13, where it pins
 `sentencepiece==0.2.1`, the first with cp313 wheels and `manylinux_2_27`. On
 macOS: 12 for `convert litertlm`, `verify` of a `.litertlm` and `towers` (`litert-lm-api` is
@@ -75,17 +74,17 @@ reused in silence. Either way the run records what it got: `device` and
 
 ### Python versions
 
+litetune needs Python 3.12 or newer, and every stage runs on 3.12.
 Python 3.13 runs `bundle`, and `prepare` without `--tokenizer` or `--base-model`, everywhere;
-`tune`, and `prepare` with either, on Linux x86_64 only; and `convert litertlm` and
-`verify` of a `.litertlm` nowhere. Each stage builds its environment from the interpreter you
+`convert litertlm` of a language model where 3.12 does; `tune`, and `prepare` with either, on
+Linux x86_64 only; and `convert litertlm` of EmbeddingGemma 2 and `verify` of a `.litertlm`
+nowhere. Each stage builds its environment from the interpreter you
 launched: `torch==2.5.1` publishes its one cp313 wheel for manylinux x86_64,
-and `numpy==2.0.2`, pinned for `convert litertlm` and `verify` of a `.litertlm`, publishes
-none past 3.12. Past a ceiling the command refuses and names the pin that set it.
-`convert onnx` is the other way round: its environment installs on Python 3.11 to 3.14 and
-refuses 3.10, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and
-`numpy==2.4.6` publish. `verify` of its folder needs that runtime and `tune`'s environment
-for the float reference, so it runs on 3.11 and 3.12, on 3.13 on Linux x86_64 only, and on
-3.14 nowhere.
+and `numpy==2.0.2`, pinned for those last two, publishes none past 3.12. Past a ceiling the
+command refuses and names the pin that set it. `convert onnx` installs on Python 3.12 to 3.14,
+by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and `numpy==2.4.6` publish.
+`verify` of its folder needs that runtime and `tune`'s environment for the float reference, so
+it runs on 3.12, on 3.13 on Linux x86_64 only, and on 3.14 nowhere.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
 `vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.0 requires 3.12, and

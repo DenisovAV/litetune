@@ -478,8 +478,7 @@ argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 -1.2B-JP-202606's write no tool calls at all.
 
 **Tool calls through the runtime.** Every LFM bundle is typed `lfm2`, which
-`convert litertlm` writes after the export because the exporter litetune pins
-types it `generic_model`; LiteRT-LM reads an LFM model's calls only in a bundle
+`convert litertlm` checks after the export; LiteRT-LM reads an LFM model's calls only in a bundle
 typed `lfm2`. That type has no grammar: on LiteRT-LM 0.20 a conversation with
 constrained decoding on is refused, so an app that turns it on gets no
 conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
@@ -518,11 +517,10 @@ bundles of the fine-tuned 230M, 700M and 2.6B and of
 LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as published
 each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),
 on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
-`convert litertlm` refuses two of the exporter's flags for these families,
-`--use_short_conv_composite` and `--apply_gpu_composites`: with the first the
-pinned exporter writes the short-convolution state channels-first, which LiteRT-LM
-0.20.0's GPU refuses at Engine creation, and with the second the Engine was created
-on the GPU and its first message failed.
+`convert litertlm` refuses one of the exporter's flags for these families,
+`--use_short_conv_composite`: LiteRT-LM 0.20.0's GPU does not open a bundle exported
+with it alone. `--apply_gpu_composites=True` turns it on with the exporter's other GPU
+flags, and that bundle runs.
 
 ## SmolVLA
 
