@@ -3957,8 +3957,8 @@ EXPORT_VISION = StageEnv(
 # torchvision is pinned because the measured environment had it and no run without it was made.
 #
 # The three after pillow are the rest of that freeze that the recipe's code
-# loads through (tokenizers, huggingface_hub, safetensors), at the versions in
-# it; its other packages (numpy, scikit-learn, scipy, ...) are not pinned.
+# loads through (tokenizers, huggingface_hub, safetensors), at the versions the pinned
+# transformers resolves to; its other packages (numpy, scikit-learn, scipy, ...) are not pinned.
 # numpy is left to the resolver. Their wheels are on record in `wheels` like the first five's.
 #
 # A floor comes with the pins, readable in `wheels.PUBLISHED`: torch 2.15.0 publishes

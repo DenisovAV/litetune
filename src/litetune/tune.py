@@ -798,7 +798,7 @@ def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
         )
     return Check.passed(
         AUDIO_RECORD_CHECK,
-        "the audio tower trained with a bool attention mask and an output padding does not move, "
+        "the audio tower trained with an attention mask that keeps padding out of its output, "
         "on the pinned template and the recorded processor",
         observed=observed,
     )

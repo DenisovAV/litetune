@@ -6,13 +6,13 @@
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
 and a robot policy's stages on Linux `ffmpeg`; which stages take a newer Python is below
 ([Python versions](#python-versions)).
-The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`,
-`verify` of a `.litertlm` and `towers` (`litert-lm-api` and `litert-converter` are
-`manylinux_2_27`), and 2.28 for `convert onnx` and `verify` of its folders (`onnxruntime`
-and `onnxruntime-genai` are `manylinux_2_28`) and for `tune` (`torch` is `manylinux_2_28`). On
-macOS: 12 for `convert litertlm`, `verify` of a `.litertlm` and `towers` (`litert-lm-api` is
-`macosx_12_0_arm64`), 14 for `convert onnx` and `verify` of its folders (`onnxruntime` is
-`macosx_14_0_arm64`) and for `tune` (`torch` is `macosx_14_0_arm64`). musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
+The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`
+and `towers` (`litert-lm-api` and `litert-converter` are `manylinux_2_27`), and 2.28 for
+`tune` and `verify`, which runs the float reference (`torch` is `manylinux_2_28`), and for
+`convert onnx` (`onnxruntime` and `onnxruntime-genai` are `manylinux_2_28`). On macOS: 12 for
+`convert litertlm` and `towers` (`litert-lm-api` is `macosx_12_0_arm64`), 14 for `tune` and
+`verify` (`torch` is `macosx_14_0_arm64`) and for `convert onnx` (`onnxruntime` is
+`macosx_14_0_arm64`). musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
 every pin it installs publishes a wheel on PyPI that this interpreter accepts —
 the whole tag, matched as pip matches it — and refuses by naming the one that
 does not: the runtime's native library `litert-lm-api` and `torch==2.15.0`

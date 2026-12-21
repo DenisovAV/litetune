@@ -3269,8 +3269,8 @@ def _run_verify(
         run.record(
             Check.passed(
                 AUDIO_ATTENTION_CHECK,
-                "the reference's audio tower ran with a bool attention mask, and its output at "
-                "a clip's frames did not move when padding was added",
+                "the reference's audio tower ran with an attention mask that keeps padding out: "
+                "its output at a clip's frames did not move when padding was added",
                 observed={"audio_attention": attention},
             )
         )

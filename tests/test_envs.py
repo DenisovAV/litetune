@@ -11,6 +11,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -5158,3 +5159,23 @@ def test_a_shown_requirement_keeps_only_the_fragments_pip_reads(url, shown):
     """A fragment is free text: only the keys pip reads from a link, with values
     that cannot be a credential, survive (pip/_internal/models/link.py)."""
     assert envs.shown_requirements([url]) == [shown]
+
+
+def test_ci_installs_the_versions_the_environments_pin():
+    """Two CI jobs install a training environment's packages by hand; versions that drifted from
+    the pins would test a stack nobody trains on."""
+    workflow = pathlib.Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml"
+    jobs = re.split(r"\n  (?=[a-z][\w-]*:\n)", workflow.read_text(encoding="utf-8"))
+    for name, env, needed in (
+        ("reference-on-a-model", envs.TRAIN, {"torch", "transformers"}),
+        (
+            "audio-attention-on-a-tower",
+            envs.TRAIN_AUDIO,
+            {"torch", "torchvision", "transformers", "pillow"},
+        ),
+    ):
+        (job,) = [j for j in jobs if j.startswith(f"{name}:\n")]
+        installed = dict(re.findall(r"([\w-]+)==([\w.]+)", job))
+        pinned = dict(r.split("==") for r in env.requirements if ";" not in r)
+        assert set(installed) == needed
+        assert installed == {k: pinned[k] for k in needed}
