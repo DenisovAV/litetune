@@ -58,8 +58,8 @@ OWNER_MARKER: Final = ".litetune-prepare-run"
 STAGE_FILES: Final = (SPLIT_NAME, REPORT_NAME)
 
 # The dataset format LeRobot 0.7.1 reads (`CODEBASE_VERSION`,
-# lerobot/datasets/dataset_metadata.py:64). Given no revision, LeRobot asks for the Hub ref of
-# that name (`get_safe_version`, lerobot/datasets/utils.py:447); prepare resolves the same ref, and
+# lerobot/datasets/dataset_metadata.py:66). Given no revision, LeRobot asks for the Hub ref of
+# that name (`get_safe_version`, lerobot/datasets/utils.py:453); prepare resolves the same ref, and
 # refuses a dataset that lacks it rather than following get_safe_version's fallbacks.
 CODEBASE_VERSION: Final = "v3.0"
 
