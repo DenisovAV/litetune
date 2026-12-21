@@ -21,7 +21,7 @@ readme = "README.md"
 # read from what each pin publishes on PyPI (`litetune/wheels.py`), instead
 # of letting pip spend minutes failing to build numpy from source.
 #
-# The floor is 3.12: the robot policies' LeRobot 0.7.0 requires it (`envs.VLA`), and
+# The floor is 3.12: the robot policies' LeRobot 0.7.1 requires it (`envs.VLA`), and
 # every other stage runs there too, so one interpreter serves every stage.
 requires-python = ">=3.12"
 license = "Apache-2.0"

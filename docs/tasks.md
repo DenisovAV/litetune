@@ -685,7 +685,7 @@ Before you start:
 - **Python and system packages.** The robot-policy stages run on Python 3.12 or 3.13 (run on
   3.12), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
   `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
-- **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.0 reads;
+- **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.1 reads;
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each
   episode's task instructions from its frames' `task_index` and `meta/tasks.parquet`. The
   dataset must list an `action` feature and at least one camera (a feature of dtype `image` or

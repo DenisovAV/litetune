@@ -84,7 +84,7 @@ by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and `numpy==2.4
 runs on 3.12 to 3.14 too.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.0 requires 3.12, and
+`vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.1 requires 3.12, and
 their `numpy==2.2.6` publishes no wheel for 3.14. They have
 been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
 `vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.

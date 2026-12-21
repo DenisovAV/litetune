@@ -2870,7 +2870,7 @@ def groot_pin_processor(model, revision):
 
     original = processor_groot._build_n1_7_processor
 
-    def build(model_name=processor_groot.GROOT_N1_7_BACKBONE_MODEL):
+    def build(model_name=processor_groot.GROOT_N1_7_BACKBONE_MODEL, **options):
         if model_name != model:
             raise RuntimeError(
                 f"the preprocessor names processor model {model_name!r}; this run pinned {model!r}"
@@ -2878,7 +2878,8 @@ def groot_pin_processor(model, revision):
         path = snapshot_download(
             model_name, revision=revision, allow_patterns=list(GROOT_PROCESSOR_FILES)
         )
-        return original(path)
+        # LeRobot 0.7.1 passes `trust_remote_code` from the preprocessor step.
+        return original(path, **options)
 
     processor_groot._build_n1_7_processor = build
     return build

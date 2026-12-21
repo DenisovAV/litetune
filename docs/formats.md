@@ -1087,7 +1087,7 @@ delegate builds blockwise int4 weights correctly only with it, and stops on a fl
 table with it, so `fp32` and `fp16` run without it. The manifest records which.
 
 A GR00T N1.7 policy (`groot` in its `config.json`) takes the same command and the same recipes,
-in its own environment, `vla-groot` (lerobot 0.7.0 with its `groot` extra, torch 2.14.1,
+in its own environment, `vla-groot` (lerobot 0.7.1 with its `groot` extra, torch 2.14.1,
 diffusers 0.39.0, litert-torch 0.11.1, litert-quantizer 0.12.0, ai-edge-litert 2.4.1). Each
 recipe becomes four graphs, each with the signature `serving_default`: `embed.tflite` (the
 language model's token embedding), `vision.tflite` (the vision tower, to the image features and

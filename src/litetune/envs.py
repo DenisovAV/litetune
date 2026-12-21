@@ -4225,7 +4225,7 @@ ONNX_EXPORT = StageEnv(
     ),
 )
 
-# The VLA direction (docs/notes/vla.md): LeRobot 0.7.0 with SmolVLA, LoRA and its dataset
+# The VLA direction (docs/notes/vla.md): LeRobot 0.7.1 with SmolVLA, LoRA and its dataset
 # reader, and the ONNX exporter and runtime `convert onnx` and offline `verify` use. Used by
 # `prepare` (the dataset's metadata), `tune` (`lerobot-train`), `convert` and offline `verify`.
 #
@@ -4242,9 +4242,14 @@ ONNX_EXPORT = StageEnv(
 # `smolvla` and `peft` alone do not. torch, transformers, onnx, onnx-ir, onnxscript and
 # onnxruntime are the versions the 2026-12-08 SmolVLA export was measured with
 # (measurements/2026-12-08-vla-smolvla; the probe environment's dist-info). numpy 2.2.6 is
-# lerobot's `numpy<2.3.0`, not ONNX_RUNTIME's 2.4.6.
+# the last one lerobot 0.7.0's `numpy<2.3.0` took, not ONNX_RUNTIME's 2.4.6.
 #
-# lerobot 0.7.0 is `py3-none-any` with `requires_python >=3.12` (PyPI's JSON API), which the
+# Moved on 2026-12-20 to lerobot 0.7.1 and ai-edge-litert 2.4.1, every other pin held: `uv pip
+# compile` (uv 0.13.1) for Python 3.12 on macOS 14 arm64 and manylinux_2_28 x86-64, the two
+# agreeing on every package they share. Not ai-edge-litert 2.5.0: litert-torch 0.11.1
+# (VLA_LITERT_EXPORT) requires `<2.5.0`, and a file is verified by the runtime it was exported with.
+#
+# lerobot 0.7.1 is `py3-none-any` with `requires_python >=3.12` (PyPI's JSON API), which the
 # wheel table cannot see; hence the floor. LeRobot decodes video with torchcodec where it has a
 # wheel (`lerobot/datasets/video_utils.py`, 0.7.0), and torchcodec "uses the version of FFmpeg
 # you already have installed" (its 0.17.0 description on PyPI): on Linux that is the system's
@@ -4252,7 +4257,7 @@ ONNX_EXPORT = StageEnv(
 VLA = StageEnv(
     name="vla",
     requirements=(
-        "lerobot[smolvla,peft,dataset]==0.7.0",
+        "lerobot[smolvla,peft,dataset]==0.7.1",
         "torch==2.15.0",
         "torchvision==0.29.2",
         "torchcodec==0.17.0",
@@ -4293,10 +4298,11 @@ VLA = StageEnv(
 # with ai-edge-litert's CompiledModel for parity. Its own environment because of torch: litert-torch
 # 0.11.1 requires `ai-edge-litert[model-utils]>=2.4.1,<2.5.0`, whose `xdsl==0.28.0` requires
 # `typing-extensions<4.13`, and torch 2.15.0, which VLA pins, requires `>=4.13.0`, so the two do
-# not resolve together (uv 0.13.1, 2026-12-20); torch 2.14.1 does. jax and jaxlib 0.11.2 because
-# litert-torch requires jax unpinned, and with jax 0.12.1 the conversion stopped on `vhlo.fma_v1`
-# (lowered from the exact GELU; litert-torch 0.10.0, 2026-12-09). litert-quantizer 0.12.0,
-# litert-converter 0.6.0 and ai-edge-litert 2.4.1 are what litert-torch 0.11.1's `==0.12.*`,
+# not resolve together (uv 0.13.1, 2026-12-20); torch 2.14.1 does. jax and jaxlib are pinned
+# because litert-torch requires jax unpinned: with litert-torch 0.10.0 the conversion stopped under
+# jax 0.12.1 on `vhlo.fma_v1` (lowered from the exact GELU, 2026-12-09); with 0.11.1 it converts.
+# litert-quantizer 0.12.0, litert-converter 0.6.0 and ai-edge-litert 2.4.1 are what
+# litert-torch 0.11.1's `==0.12.*`,
 # `==0.6.*` and `>=2.4.1,<2.5.0` resolved to; pinned so none floats. Resolved with `uv pip compile`
 # (uv 0.13.1, 2026-12-20) of `lerobot[smolvla,dataset]==0.7.0 torch==2.14.1 torchvision==0.29.2
 # transformers==5.22.2 huggingface-hub==2.6.0 litert-torch==0.11.1 ai-edge-litert litert-quantizer
@@ -4306,7 +4312,7 @@ VLA = StageEnv(
 # those versions. On lerobot/smolvla_libero (2026-12-20, this project's Mac) the float graph
 # converted with these versions ran within max |Δ| 4.6e-6 of torch, against 8.1e-6 with
 # litert-torch 0.10.0, and the int8 graph's quantized constants were the same. litert-converter
-# 0.6.0 publishes wheels for macOS arm64 and Linux x86-64 only, and jaxlib 0.11.2 for CPython
+# 0.6.0 publishes wheels for macOS arm64 and Linux x86-64 only, and jaxlib 0.12.1 for CPython
 # 3.12 and later; `wheels` refuses other hosts by that.
 #
 # LeRobot's `dataset` extra, for the frames int4's GPTQ step calibrates on (`vla_litert`, "int4
@@ -4316,10 +4322,13 @@ VLA = StageEnv(
 # the versions VLA pins. torchcodec 0.17 supports torch >= 2.11 (its README's compatibility
 # table). The step decodes with PyAV, whose wheel carries its own FFmpeg with AV1 decoders
 # (dav1d, libaom), so this environment needs no system FFmpeg.
+#
+# Then moved to lerobot 0.7.1 and jax and jaxlib 0.12.1: every pin here compiled together (uv,
+# 2026-12-21, Python 3.12, the same two hosts).
 VLA_LITERT_EXPORT = StageEnv(
     name="vla-litert-export",
     requirements=(
-        "lerobot[smolvla,dataset]==0.7.0",
+        "lerobot[smolvla,dataset]==0.7.1",
         "torch==2.14.1",
         "torchvision==0.29.2",
         "transformers==5.22.2",
@@ -4340,8 +4349,8 @@ VLA_LITERT_EXPORT = StageEnv(
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.11.2",
-        "jaxlib==0.11.2",
+        "jax==0.12.1",
+        "jaxlib==0.12.1",
     ),
     python_floor=(3, 12),
 )
@@ -4361,11 +4370,12 @@ VLA_LITERT_EXPORT = StageEnv(
 # quantizer and runtime unpinned (uv 0.13.1, 2026-12-20, the same two hosts), it chose the
 # versions below. Pinned here: what the GR00T scripts import or hand data through
 # (lerobot, torch, transformers, diffusers for the action head's attention, dm-tree for
-# `GR00TN17.prepare_input`, the dataset reader, the converter, quantizer and runtime).
+# `GR00TN17.prepare_input`, the dataset reader, the converter, quantizer and runtime). Moved with
+# VLA_LITERT_EXPORT on 2026-12-20, to the same versions.
 VLA_GROOT = StageEnv(
     name="vla-groot",
     requirements=(
-        "lerobot[groot]==0.7.0",
+        "lerobot[groot]==0.7.1",
         "torch==2.14.1",
         "torchvision==0.29.2",
         "torchcodec==0.17.0",
@@ -4388,8 +4398,8 @@ VLA_GROOT = StageEnv(
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.11.2",
-        "jaxlib==0.11.2",
+        "jax==0.12.1",
+        "jaxlib==0.12.1",
         # `convert onnx` of a GR00T policy and `verify` of its ONNX folder (`vla_groot_onnx`):
         # the exporter and runtime at VLA's versions. These requirements with them resolved with
         # every pin above held (2026-12-17, Python 3.12: installed by uv on macOS arm64, where the
@@ -4415,13 +4425,18 @@ VLA_GROOT = StageEnv(
 # to be needed (without it the import fails on libGL.so.1), and libosmesa6 is the software
 # renderer the closed loop falls back to where EGL cannot open a display (measured there:
 # robosuite's "Cannot initialize a EGL device display" with MUJOCO_GL=egl as a non-root user).
+#
+# Moved on 2026-12-20 to hf-libero 0.1.6, which requires `mujoco<3.4.0`: from MuJoCo 3.4.0 on,
+# stored start states settle differently in seven tasks, three of libero_spatial and four of
+# libero_10 (measured in huggingface/lerobot#4390, 3.8.1 against 3.3.7). 3.3.7 is the newest it
+# takes.
 VLA_SIM = StageEnv(
     name="vla-sim",
     requirements=(
-        "lerobot[smolvla,peft,dataset,libero]==0.7.0",
+        "lerobot[smolvla,peft,dataset,libero]==0.7.1",
         *VLA.requirements[1:],
-        "hf-libero==0.1.5",
-        "mujoco==3.8.1",
+        "hf-libero==0.1.6",
+        "mujoco==3.3.7",
         "scipy==1.18.1",
     ),
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
@@ -4436,10 +4451,10 @@ VLA_SIM = StageEnv(
 VLA_GROOT_SIM = StageEnv(
     name="vla-groot-sim",
     requirements=(
-        "lerobot[groot,libero]==0.7.0",
+        "lerobot[groot,libero]==0.7.1",
         *VLA_GROOT.requirements[1:],
-        "hf-libero==0.1.5",
-        "mujoco==3.8.1",
+        "hf-libero==0.1.6",
+        "mujoco==3.3.7",
         "scipy==1.18.1",
     ),
     system_requirements=VLA_SIM.system_requirements,

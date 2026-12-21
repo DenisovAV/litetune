@@ -100,7 +100,7 @@ A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a 
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
 split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
 the dataset's commit and the digests of its metadata recorded so that `tune` and `verify` can
-refuse a dataset that changed. The dataset must be LeRobot format v3.0, the one LeRobot 0.7.0
+refuse a dataset that changed. The dataset must be LeRobot format v3.0, the one LeRobot 0.7.1
 reads; convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. A dataset with no
 `action` feature or no camera fails `prepare`, as no policy `tune` trains can learn from it.
 `prepare` writes into a new or empty `--output-dir`, or one an earlier `prepare` marked with

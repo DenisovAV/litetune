@@ -41,7 +41,7 @@ class Hero extends StatelessComponent {
   /// on 3.13 too, `tune`, `convert onnx` and `verify` of its folders to 3.14; an
   /// LLM's `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
   /// one of the two stages Windows does not run. A robot policy's environments
-  /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.0's floor);
+  /// need Python 3.12 and install on 3.13 (`envs.VLA*`, lerobot 0.7.1's floor);
   /// its `convert litertlm` does not run on Windows, since litert-converter
   /// 0.6.0 has no Windows wheel, nor does its `verify` in LIBERO, and its other
   /// stages have not been run there (README, *Install*).

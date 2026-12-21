@@ -6,9 +6,9 @@ when `--data` is a VLA split (`vla_dataset.is_vla_split`). Training is LeRobot's
 revision prepare resolved and exactly the split's training episodes (`train_argv`). Nothing
 LeRobot trains is reimplemented here.
 
-**Defaults, and where each comes from.** LeRobot 0.7.0 is what `envs.VLA` pins; its docs are not
-in the wheel or the sdist, so the docs are cited at the v0.7.0 tag of huggingface/lerobot
-(commit 410c095), and the code at the 0.7.0 wheel:
+**Defaults, and where each comes from.** `envs.VLA` pins LeRobot 0.7.1; the citations are
+0.7.0's. Its docs are not in the wheel or the sdist, so they are cited at the v0.7.0 tag of
+huggingface/lerobot (commit 410c095), and the code at the 0.7.0 wheel:
 
 - batch 64: `docs/source/smolvla.mdx:62`, LeRobot's SmolVLA fine-tuning example.
 - full learning rate 1e-4: `SmolVLAConfig.optimizer_lr`,
@@ -515,6 +515,9 @@ def train_argv(
         "--policy.input_features=null",
         "--policy.output_features=null",
         "--policy.push_to_hub=false",
+        # LeRobot 0.7.1 logs to trackio unless told not to (`configs/default.py`): it asks for a
+        # package only its `training` extra brings, and would sync the run to a Hugging Face Space.
+        "--trackio.enable=false",
         f"--policy.optimizer_lr={_float_arg(request.rate)}",
     ]
     if request.policy_type == GROOT:

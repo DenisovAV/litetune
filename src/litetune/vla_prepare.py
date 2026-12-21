@@ -57,9 +57,9 @@ SCRIPT_NAME: Final = "litetune_vla_metadata.py"
 OWNER_MARKER: Final = ".litetune-prepare-run"
 STAGE_FILES: Final = (SPLIT_NAME, REPORT_NAME)
 
-# The dataset format LeRobot 0.7.0 reads (`CODEBASE_VERSION`,
-# lerobot/datasets/dataset_metadata.py:64). Given no revision, LeRobot asks for the Hub ref of
-# that name (`get_safe_version`, lerobot/datasets/utils.py:447); prepare resolves the same ref, and
+# The dataset format LeRobot 0.7.1 reads (`CODEBASE_VERSION`,
+# lerobot/datasets/dataset_metadata.py:66). Given no revision, LeRobot asks for the Hub ref of
+# that name (`get_safe_version`, lerobot/datasets/utils.py:453); prepare resolves the same ref, and
 # refuses a dataset that lacks it rather than following get_safe_version's fallbacks.
 CODEBASE_VERSION: Final = "v3.0"
 
@@ -287,7 +287,7 @@ def check_info(info: Any) -> dict[str, Any]:
     if version != CODEBASE_VERSION:
         raise VlaError(
             f"meta/info.json says codebase_version {version!r}; litetune reads LeRobot datasets "
-            f"of format {CODEBASE_VERSION}, the version LeRobot 0.7.0 reads. Convert the dataset "
+            f"of format {CODEBASE_VERSION}, the version LeRobot 0.7.1 reads. Convert the dataset "
             "with LeRobot's converter first"
         )
     fps = info.get("fps")
@@ -906,7 +906,7 @@ def resolve(repo_id, ref):
         names = sorted(r.name for r in [*refs.branches, *refs.tags])
         raise Stopped(
             "revision",
-            f"{repo_id} has no {ref!r} ref, which LeRobot 0.7.0 loads a dataset at; its refs are "
+            f"{repo_id} has no {ref!r} ref, which LeRobot 0.7.1 loads a dataset at; its refs are "
             f"{names}",
         ) from None
 
