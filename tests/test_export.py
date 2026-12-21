@@ -5079,9 +5079,29 @@ def test_a_callers_flag_wins_over_an_exporter_setting(flag, request_for):
     argv = request_for(("dynamic_wi8_afp32",), extra_flags=(flag,)).argv("dynamic_wi8_afp32")
 
     assert flag in argv and "--cache_length=4096" not in argv
-    assert [f for f in EXPORTER_SETTINGS if f != "--cache_length=4096"] == argv[
-        -len(EXPORTER_SETTINGS) + 1 :
+    # The template, too, is this family's own flag and not the setting's.
+    rest = [
+        f
+        for f in EXPORTER_SETTINGS
+        if f not in ("--cache_length=4096", "--jinja_chat_template_override=")
     ]
+    assert rest == argv[-len(rest) :]
+
+
+def test_a_checkpoint_litetune_has_no_template_for_keeps_its_own(tmp_path):
+    """Unset, litert-torch 0.11.1 gives any Gemma 4 E2B or E4B Google's template, one under a
+    name no rule here knows included; empty, the checkpoint's own (`EXPORTER_SETTINGS`)."""
+
+    def templates(model):
+        plan = ExportRequest(
+            model=model, output_dir=tmp_path / "out", recipes=("dynamic_wi8_afp32",)
+        )
+        argv = plan.argv("dynamic_wi8_afp32")
+        return [f for f in argv if f.startswith("--jinja_chat_template_override")]
+
+    assert templates("someone/my-assistant") == ["--jinja_chat_template_override="]
+    (google,) = templates(GEMMA4)
+    assert google != "--jinja_chat_template_override="
 
 
 def test_the_repack_reads_no_stop_tokens_where_none_are_asked(toolchain, tmp_path):

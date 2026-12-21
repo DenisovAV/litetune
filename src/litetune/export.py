@@ -120,6 +120,7 @@ EXPORTER_SETTINGS = (
     "--llm_metadata_max_num_tokens_override=0",
     "--litert_lm_llm_metadata_override=none",
     "--use_jinja_template=True",
+    f"{models.TEMPLATE_FLAG}=",
     "--single_token_embedder=False",
     "--apply_gpu_composites=False",
     "--use_rope_composite=False",
@@ -141,6 +142,9 @@ here, having no value that turns it off: `sliding_window_ring_buffer_size`, whic
 - `litert_lm_llm_metadata_override`: unset, some families' metadata is a file fetched from
   LiteRT-LM's repository, which replaces the template and stop tokens litetune chose.
 - `use_jinja_template`: unset beside the line above, off.
+- `jinja_chat_template_override`: unset, Gemma 4 E2B's and E4B's is Google's template,
+  whatever template the checkpoint carries (`model_ext/gemma4/metadata_builder.py`); empty,
+  it is the checkpoint's own.
 - `single_token_embedder`: unset, on for Gemma 4. The exporter turns it on itself with a vision
   or audio encoder.
 - `apply_gpu_composites`: unset, on.

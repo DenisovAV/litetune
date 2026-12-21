@@ -1289,7 +1289,7 @@ metadata, tokenizer and embedder graph, the compiled text encoder, the embedder'
 (Google's Qualcomm section order). With vision: metadata, tokenizer, embedder, text encoder,
 vision encoder, vision adapter, end_of_vision, then the embedder's and the vision adapter's
 weights (Google's Intel PTL text-vision file's order). Every section is compared with its
-source after packing.
+source after packing, the metadata with the builder's min_runtime_version floor in it.
 """
 import hashlib
 import json
@@ -1301,6 +1301,7 @@ import traceback
 
 from litert_lm_builder import litertlm_builder as lb
 from litert_lm_builder import litertlm_header_schema_py_generated as hs
+from litert_lm_builder.runtime.proto import embedding_metadata_pb2
 
 
 class Refused(Exception):
@@ -1335,13 +1336,30 @@ def pick(secs, dtype, model_type=None):
              and (model_type is None or x["items"].get("model_type") == model_type)]
     if len(found) != 1:
         raise Refused("input", f"the base has {len(found)} sections of type {dtype} {model_type}")
-    if set(found[0]["items"]) - {"model_type"}:
+    # `sha256` is the section's own checksum, which litert-lm-builder 0.21.0 writes on every
+    # section and writes anew below; `model_type` is given again by name.
+    if set(found[0]["items"]) - {"model_type", "sha256"}:
         raise Refused("input", f"section items {found[0]['items']} would be lost")
     return found[0]["bytes"]
 
 
+def version(text):
+    return [int(n) for n in text.split(".")]
+
+
+def with_floor(meta):
+    """`meta` as the builder writes it beside TFLiteWeights sections: litert-lm-builder 0.21.0
+    raises an unset or lower min_runtime_version to its floor, and changes nothing else."""
+    was = embedding_metadata_pb2.EmbeddingMetadata.FromString(meta)
+    floor = lb.MIN_RUNTIME_VERSION_FOR_EXTERNAL_WEIGHTS
+    if was.min_runtime_version and version(was.min_runtime_version) >= version(floor):
+        return meta
+    was.min_runtime_version = floor
+    return was.SerializeToString()
+
+
 def main(spec):
-    T, M = hs.AnySectionDataType, lb.TfLiteModelType
+    T = hs.AnySectionDataType
     base = sections(open(spec["base"], "rb").read())
     text = open(spec["text"], "rb").read()
     vision = open(spec["vision"], "rb").read() if spec.get("vision") else None
@@ -1359,26 +1377,30 @@ def main(spec):
         b = lb.LitertLmFileBuilder()
         b.add_embedding_metadata(put("meta.pb", meta))
         b.add_sentencepiece_tokenizer(put("tok.spm", tok))
-        b.add_tflite_model(put("emb.tflite", emb), M.EMBEDDER)
-        b.add_tflite_model(spec["text"], M.TEXT_ENCODER)
+        b.add_tflite_model(put("emb.tflite", emb), "tf_lite_embedder")
+        b.add_tflite_model(spec["text"], "tf_lite_text_encoder")
         want = [meta, tok, emb, text]
         if vision is None:
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
+            b.add_tflite_weights(put("emb.weights", embw), "tf_lite_embedder")
             want += [embw]
         else:
             adp = pick(base, T.TFLiteModel, "tf_lite_vision_adapter")
             eov = pick(base, T.TFLiteModel, "tf_lite_end_of_vision")
             adpw = pick(base, T.TFLiteWeights, "tf_lite_vision_adapter")
-            b.add_tflite_model(spec["vision"], M.VISION_ENCODER)
-            b.add_tflite_model(put("adp.tflite", adp), M.VISION_ADAPTER)
-            b.add_tflite_model(put("eov.tflite", eov), M.END_OF_VISION)
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
-            b.add_tflite_weights(put("adp.weights", adpw), M.VISION_ADAPTER)
+            b.add_tflite_model(spec["vision"], "tf_lite_vision_encoder")
+            b.add_tflite_model(put("adp.tflite", adp), "tf_lite_vision_adapter")
+            b.add_tflite_model(put("eov.tflite", eov), "tf_lite_end_of_vision")
+            b.add_tflite_weights(put("emb.weights", embw), "tf_lite_embedder")
+            b.add_tflite_weights(put("adp.weights", adpw), "tf_lite_vision_adapter")
             want += [vision, adp, eov, embw, adpw]
         with open(spec["out"], "wb") as f:
-            b.build(f)
+            # Unset, litert-lm-builder 0.21.0 moves each model's weights into a section of
+            # their own; the compiled encoder and Google's section order keep them in place.
+            b.build(f, weights_in_model_graph=True)
     back = open(spec["out"], "rb").read()
     got = [x["bytes"] for x in sections(back)]
+    # Both files carry the embedder's weights as a section, which is what the floor is about.
+    want[0] = with_floor(meta)
     if got != want:
         raise Refused("readback", "the packed file does not read back section by section")
     return {"ok": True, "packed": spec["out"], "bytes": len(back),
