@@ -93,7 +93,7 @@ bl.add_tflite_model(out + ".enc.tflite", "text_encoder")
 bl.add_tflite_weights(out + ".enc.weights", "embedder")
 bl.add_tflite_weights(out + ".enc.weights", "text_encoder")
 # The picture side of a graft, for the pack with vision: the adapter with its weights, and end_of_vision.
-bl.add_tflite_model(out + ".enc.tflite", "vision_adapter"); bl.add_tflite_model(out + ".enc.tflite", "end_of_vision")
+bl.add_tflite_model(out + ".enc.tflite", "vision_adapter", backend_constraint="cpu"); bl.add_tflite_model(out + ".enc.tflite", "end_of_vision")
 bl.add_tflite_weights(out + ".enc.weights", "vision_adapter")
 if sys.argv[3] == "as-asked":
     # A file of a builder before 0.20.0: its metadata is what the caller gave.
@@ -146,13 +146,14 @@ for i in range(objs.ObjectsLength()):
     for j in range(o.ItemsLength()):
         v = hs.StringValue(); v.Init(o.Items(j).Value().Bytes, o.Items(j).Value().Pos)
         items[o.Items(j).Key().decode()] = v.Value().decode()
-    out.append([o.DataType(), items.get("model_type")])
+    out.append([o.DataType(), items.get("model_type"), items.get("backend_constraint")])
 first = objs.Objects(0)
 meta = embedding_metadata_pb2.EmbeddingMetadata.FromString(data[first.BeginOffset():first.EndOffset()])
 T = hs.AnySectionDataType
 print(json.dumps({"min_runtime_version": meta.min_runtime_version,
-                  "sections": [m for t, m in out if t == T.TFLiteModel],
-                  "weights": [m for t, m in out if t == T.TFLiteWeights]}))
+                  "sections": [m for t, m, _ in out if t == T.TFLiteModel],
+                  "constraints": {m: c for _, m, c in out if c},
+                  "weights": [m for t, m, _ in out if t == T.TFLiteWeights]}))
 """
 
 
@@ -164,6 +165,7 @@ print(json.dumps({"min_runtime_version": meta.min_runtime_version,
         # Metadata a builder before 0.20.0 left as it was: the pack raises it, and says ok.
         ("", "as-asked", "0.19.0"),
         ("0.9.0", "as-asked", "0.19.0"),
+        ("0.19", "as-asked", "0.19"),
         ("0.20.0", "stamped", "0.20.0"),
     ],
 )
@@ -195,6 +197,8 @@ def test_the_pack_reads_back_whatever_builder_wrote_the_base(
         "min_runtime_version": read,
         "sections": [f"tf_lite_{m}" for m in models],
         "weights": [f"tf_lite_{m}" for m in weights],
+        # Google's text-vision file marks its adapter this way.
+        "constraints": {"tf_lite_vision_adapter": "cpu"} if vision else {},
     }
 
 

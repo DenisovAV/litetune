@@ -874,9 +874,8 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   DLLs the SDK fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
   `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
   cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
-  `tests/test_npu_intel_export_env.py`, a local check: CI does not provision the
-  environment it needs and skips it. For a checkpoint tuned on
-  images, `PTL` splices the compiled text encoder into Google's
+  `tests/test_npu_intel_export_env.py`, which CI runs in the environment the pack runs in.
+  For a checkpoint tuned on images, `PTL` splices the compiled text encoder into Google's
   `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
   file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
   sections.
@@ -983,7 +982,7 @@ litetune towers --model gemma-4-E2B-it.litertlm --drop vision --drop audio \
 
 A section belongs to a tower by its `section_type` (a TFLite graph or its
 weights) together with a `model_type` litetune assigns to that tower, from the
-names litert-lm-builder 0.21.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
+names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
 is written to `--output`: every section, the metadata included, byte for byte
 against the section it came from. The one change let through: in a bundle that keeps
 TFLiteWeights sections, litert-lm-builder raises the metadata's `min_runtime_version` to
