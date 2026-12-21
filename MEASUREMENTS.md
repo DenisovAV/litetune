@@ -6067,7 +6067,7 @@ Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85
 `convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
 (in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
 ([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
-versions and float reference of the section above, 400 episodes a side:
+versions and float reference of [int4 with int8 layers](#int4-with-int8-layers), 400 episodes a side:
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
