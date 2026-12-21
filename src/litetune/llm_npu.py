@@ -1060,8 +1060,10 @@ def _run_half(
     spec_path.write_text(
         json.dumps({**spec, "half": half, "answer": str(answer)}), encoding="utf-8"
     )
-    # Rounded up, so a first half that has not started is given the whole limit.
-    left = math.ceil(deadline - time.monotonic())
+    # Rounded up, so a first half that has not started is given the whole limit, and never past
+    # it: on a clock that has not ticked since `deadline` was set, the subtraction can come out a
+    # hair above the limit (262111.34789938826 + 77 - itself is 77.0000000000291).
+    left = min(request.timeout_s, math.ceil(deadline - time.monotonic()))
     late = f"{half}: the export did not finish within {request.timeout_s}s"
     if left <= 0:
         raise LlmNpuError("run", late)
