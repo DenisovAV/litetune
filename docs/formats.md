@@ -745,9 +745,9 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   INT16, and the bundle does not load (Qwen and MiniCPM; Gemma 3 loads anyway, for a
   reason not traced). litetune gives the two unused inputs their decode twins' type before
   packing, and refuses a compiled bundle whose KV inputs are not all INT16.
-- **Linux x86-64 only**, with `libc++1`, `libatomic1` and `libvulkan1`; the first run builds the
-  `npu-llm` environment (the export pins plus Qualcomm's SDK, which downloads QAIRT
-  2.50.0.260828). On 32 vCPUs stages 1–3 took 4–8 min for a model whose calibration replies
+- **Linux x86-64 only**, with `libc++1`, `libatomic1` and `libvulkan1`; the first run builds two
+  environments: `export`, which stages 1–3 run in, and `npu-llm`, which holds the compiler and
+  Qualcomm's SDK (it downloads QAIRT 2.50.0.260828). On 32 vCPUs stages 1–3 took 4–8 min for a model whose calibration replies
   stop early and 28–69 min for one that thinks through all 128 calibration steps (MiniCPM5,
   Qwen3); each compile took 1–3 min.
 - **What it checks:** each compiled file's prefill/decode graph has exactly the `prefill_128`

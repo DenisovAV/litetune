@@ -97,12 +97,11 @@ FLOAT_RECIPE_REFUSAL = (
 # `--recipe int4` under `--npu`: w4a16, channelwise. Stage 1 exports with this recipe -- int4
 # channelwise weights on FULLY_CONNECTED, int8 channelwise on every other op, as
 # dynamic_wi8_afp32 does -- and stage 3's static quantization leaves weights that are already
-# quantized as they are (ai_edge_quantizer params_generator.py:43-46,
-# algorithms/uniform_quantize/common_quantize.py:551-557, ai-edge-quantizer-nightly
-# 0.10.0.dev20260926), so the bundle's FULLY_CONNECTED weights are int4 under int16 activations.
+# quantized as they are (litert-quantizer 0.12.0, params_generator.py:42-47), so the
+# bundle's FULLY_CONNECTED weights are int4 under int16 activations.
 # Built and compiled for SM8750 and measured on 2026-12-08 (the lora_project tree's
 # measurements/2026-12-08-npu-w4a16/): `INT4_LIMITATION`. Block-wise int4
-# is not offered: a block-wise stage 1 stopped the pinned toolchain.
+# is not offered: a block-wise stage 1 stopped litert-torch-nightly 0.10.0.dev20260926.
 
 
 def _weight_entry(operation: str, bits: int) -> dict[str, Any]:
@@ -140,8 +139,9 @@ INT4_LIMITATION = (
     "once, on 2026-12-08: a gemma-3-270m-it tuned on banking77 compiled for SM8750, and on a "
     "Galaxy S25 Ultra 431 of its 600 held-out generations were degenerate (verify stopped at its "
     "smoke check, so no cost was scored), at about 1 s a row. Block-wise int4 is not built: a "
-    "block-wise stage 1 stopped the pinned toolchain (`cannot reshape array of size 327680 into "
-    "shape (1024,640)`) and is not expressible without patching it. Verify measures this bundle"
+    "block-wise stage 1 stopped litert-torch-nightly 0.10.0.dev20260926 (`cannot reshape array "
+    "of size 327680 into shape (1024,640)`) and is not expressible without patching it. "
+    "Verify measures this bundle"
 )
 INT4_WEIGHTS_UNCHECKED = (
     "that the compiled bundle's FULLY_CONNECTED weights are 4-bit is not checked here: stage 1 is "
@@ -242,8 +242,8 @@ BLOCKED: dict[str, str] = {
     ),
     "gemma-4-e4b": "as gemma-4-e2b",
     "qwen-3.5": (
-        "litert-torch-nightly 0.10.0.dev20260926's split-cache export raises "
-        "AttributeError: 'Qwen3_5StaticModelHFWrapper' object has no attribute 'model'"
+        "litert-torch 0.11.1's split-cache export raises AttributeError: "
+        "'LiteRTLMSplitCacheLayer' object has no attribute 'conv_states'"
     ),
     "functiongemma": (
         "not measured on this toolchain: its five-chunk tool prompts were measured only on an "
@@ -893,9 +893,7 @@ def run_llm_npu_export(
                 else request.model
             )
             try:
-                result.answer = _compile(
-                    request, result, rows, mode, template, work, exporter_model
-                )
+                _compile(request, result, rows, mode, template, work, exporter_model)
             except LlmNpuError as exc:
                 check = (Check.unchecked if exc.cause in RUN_CAUSES else Check.failed)(
                     NPU_COMPILE_CHECK, f"{exc.cause}: {exc}"
@@ -965,7 +963,10 @@ def _compile(
     template: Path | None,
     work: Path,
     exporter_model: str | None = None,
-) -> dict[str, Any]:
+) -> None:
+    """Runs both halves and leaves what they answered on `result.answer`: the quantize half's as
+    soon as it is there, so that a compile that fails still reports the calibration, the retyped
+    inputs and the time already spent."""
     script, data = work / "npu_llm.py", work / "rows.jsonl"
     data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     script.write_text(_NPU_LLM_SCRIPT, encoding="utf-8")
@@ -999,6 +1000,13 @@ def _compile(
         QUANTIZE_KEYS,
         deadline,
     )
+    result.answer = {
+        "calibration": quantized["calibration"],
+        "dead_kv": quantized["dead_kv"],
+        "sampler_dropped": quantized["sampler_dropped"],
+        "stage_s": quantized["stage_s"],
+        "versions": {"quantize": quantized["versions"]},
+    }
     stage3 = Path(str(quantized["stage3"]))
     if not stage3.is_file():
         raise LlmNpuError("run", f"the quantize half's answer names {stage3}, not there")
@@ -1011,15 +1019,13 @@ def _compile(
         COMPILE_KEYS,
         deadline,
     )
-    got = {
-        "calibration": quantized["calibration"],
-        "dead_kv": quantized["dead_kv"],
-        "sampler_dropped": quantized["sampler_dropped"],
-        "socs": compiled["socs"],
+    socs = compiled["socs"]
+    result.answer = {
+        **result.answer,
+        "socs": socs,
         "stage_s": {**quantized["stage_s"], **compiled["stage_s"]},
         "versions": {"quantize": quantized["versions"], "compile": compiled["versions"]},
     }
-    socs = got["socs"]
     if not isinstance(socs, dict) or sorted(socs) != sorted(request.socs):
         raise LlmNpuError("run", f"the export's answer names SoCs {sorted(socs or {})}")
     for soc, entry in socs.items():
@@ -1034,7 +1040,6 @@ def _compile(
             raise LlmNpuError("compiled", f"{soc}: {problem}")
         if not entry["qairt"]:
             raise LlmNpuError("compiled", f"{soc}: the compiled bundle names no QAIRT build")
-    return got
 
 
 def _run_half(
@@ -1077,7 +1082,7 @@ def _run_half(
     if not isinstance(got, dict):
         raise LlmNpuError("run", f"{half}: the export's answer is not an object: {got!r:.200}")
     if not got.get("ok"):
-        raise LlmNpuError(str(got.get("cause", "run")), str(got.get("reason", got)))
+        raise LlmNpuError(str(got.get("cause", "run")), f"{half}: {got.get('reason', got)}")
     if proc.returncode != 0:
         reading = read_returncode(proc.returncode)
         raise LlmNpuError(
@@ -1300,8 +1305,8 @@ def summarise(result: LlmNpuResult) -> list[str]:
 
 
 # The script whose halves run inside envs.EXPORT and envs.NPU_LLM. Its top level imports the
-# standard library only,
-# so tests/test_llm_npu.py runs `retype_dead_kv`, `kv_quantization_problem`, `kv_type_counts`,
+# standard library only, so tests/test_llm_npu.py runs `packer`, `stage1_kwargs`,
+# `retype_dead_kv`, `kv_quantization_problem`, `kv_type_counts`,
 # `make_render`, `render_problem`, `long_targets`, `calibration_plan`, `exporter_kwargs`,
 # `check_compiled(_aux)`, `decode_summary`,
 # `recording_decode` and `compare_metadata` for real without the toolchain.
@@ -1809,6 +1814,36 @@ def without_sampler(path, parse, dump):
     return held
 
 
+def stage1_kwargs(spec):
+    """What stage 1's export is asked for: litetune's settings, under the family's own flags."""
+    return {**spec["settings"], **exporter_kwargs(spec["flags"])}
+
+
+def packer(original, load, rewrite, take_sampler, type_names, copy_quantization, dead, sampler):
+    """`pack_litertlm` with what litetune does to the stage-3 graph and its metadata first:
+    `load(path)` reads a graph, `rewrite(path, model)` writes it back when an input was retyped,
+    `take_sampler(path)` empties the metadata's sampler. `dead` and `sampler` are filled with
+    what was found."""
+    def pack(**kw):
+        path = kw["prefilldecode_model_path"]
+        m = load(path)
+        dead["before"] = kv_type_counts(m, type_names)
+        dead["changed"] = retype_dead_kv(m, type_names, copy_quantization)
+        graphs = [m]
+        if kw.get("auxiliary_model_path"):
+            graphs.append(load(kw["auxiliary_model_path"]))
+            dead["aux"] = kv_type_counts(graphs[1], type_names)
+        problem = kv_quantization_problem(graphs, type_names)
+        if problem:
+            raise Refused("quantization", problem)
+        if dead["changed"]:
+            rewrite(path, m)
+        if kw.get("llm_metadata_path"):
+            sampler["dropped"] = take_sampler(kw["llm_metadata_path"])
+        return original(**packed_like_before(kw))
+    return pack
+
+
 def quantize_half(spec):
     import copy
 
@@ -1884,7 +1919,13 @@ def quantize_half(spec):
                     raw, dtype=np.uint8, count=b.size, offset=b.offset
                 ).copy()
                 b.offset, b.size = 0, 0
-        return raw, m
+        return m
+
+    def rewrite(path, m):
+        builder = flatbuffers.Builder(os.path.getsize(path) + (1 << 20))
+        builder.Finish(m.Pack(builder), file_identifier=b"TFL3")
+        with open(path, "wb") as f:
+            f.write(builder.Output())
 
     dead, sampler = {}, {}
 
@@ -1895,32 +1936,12 @@ def quantize_half(spec):
     def dump_metadata(meta):
         return text_format.MessageToString(meta).encode("utf-8")
 
-    def packed_with_fix(original):
-        def pack(**kw):
-            path = kw["prefilldecode_model_path"]
-            raw, m = load(path)
-            dead["before"] = kv_type_counts(m, type_names)
-            dead["changed"] = retype_dead_kv(m, type_names, copy.deepcopy)
-            graphs = [m]
-            if kw.get("auxiliary_model_path"):
-                graphs.append(load(kw["auxiliary_model_path"])[1])
-                dead["aux"] = kv_type_counts(graphs[1], type_names)
-            problem = kv_quantization_problem(graphs, type_names)
-            if problem:
-                raise Refused("quantization", problem)
-            if dead["changed"]:
-                builder = flatbuffers.Builder(len(raw) + (1 << 20))
-                builder.Finish(m.Pack(builder), file_identifier=b"TFL3")
-                open(path, "wb").write(builder.Output())
-            if kw.get("llm_metadata_path"):
-                sampler["dropped"] = without_sampler(
-                    kw["llm_metadata_path"], parse_metadata, dump_metadata
-                )
-            return original(**packed_like_before(kw))
-        return pack
-
-    qmod.litertlm_utils.pack_litertlm = packed_with_fix(qmod.litertlm_utils.pack_litertlm)
-    kwargs = {**spec["settings"], **exporter_kwargs(spec["flags"])}
+    qmod.litertlm_utils.pack_litertlm = packer(
+        qmod.litertlm_utils.pack_litertlm, load, rewrite,
+        lambda path: without_sampler(path, parse_metadata, dump_metadata),
+        type_names, copy.deepcopy, dead, sampler,
+    )
+    kwargs = stage1_kwargs(spec)
     stage_s = {}
     timed = timer(stage_s)
 

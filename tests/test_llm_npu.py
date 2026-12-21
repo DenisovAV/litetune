@@ -15,16 +15,17 @@ import hashlib
 import json
 import os
 import subprocess
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 from conftest import run_compose_script
 from test_embedding_export import _convert
 
-from litetune import cli, envs, llm_npu, wheels
+from litetune import cli, envs, export, llm_npu, wheels
 from litetune.checks import Check, Outcome
 from litetune.events import EventStream
 from litetune.llm_npu import (
@@ -728,7 +729,20 @@ def _soc_entry(packed: Path, soc: str, kv_types=None) -> dict[str, Any]:
     }
 
 
-def _good_answer(work: Path, socs=("SM8750",)) -> dict[str, Any]:
+def _good_answer(spec: dict[str, Any], socs=None) -> dict[str, Any]:
+    """What the half named by `spec` answers, and nothing of the other half's."""
+    work = Path(spec["work"])
+    if spec["half"] == "quantize":
+        return {
+            "ok": True,
+            "calibration": CALIBRATION,
+            "stage3": _stage3(work),
+            "versions": {"litert-torch": "0.11.1"},
+            "stage_s": {"stage1": 1.0},
+            "dead_kv": {"changed": [{"input": "kv_cache_k_17"}]},
+            "sampler_dropped": "type: TOP_P k: 64",
+        }
+    socs = socs or spec["socs"]
     entries = {}
     for soc in socs:
         packed = work / f"{soc}.litertlm"
@@ -736,13 +750,9 @@ def _good_answer(work: Path, socs=("SM8750",)) -> dict[str, Any]:
         entries[soc] = _soc_entry(packed, soc)
     return {
         "ok": True,
-        "calibration": CALIBRATION,
         "socs": entries,
-        "stage3": _stage3(work),
         "versions": {"litert-lm-builder": "0.18.0"},
-        "stage_s": {"stage1": 1.0},
-        "dead_kv": {"changed": [{"input": "kv_cache_k_17"}]},
-        "sampler_dropped": "type: TOP_P k: 64",
+        "stage_s": {"compile SM8750": 2.0},
     }
 
 
@@ -754,8 +764,8 @@ def _stage3(work: Path) -> str:
 
 @dataclass
 class FakeRun:
-    """`StageEnv.run`: answers either half of the NPU script with `make(spec)` (a good answer,
-    which carries both halves' keys, by default), and the chat-template script as the other
+    """`StageEnv.run`: answers either half of the NPU script with `make(spec)` (that half's
+    good answer by default), and the chat-template script as the other
     toolchain fakes do."""
 
     make: Any = None
@@ -782,7 +792,7 @@ class FakeRun:
         self.envs.append(_env.name if _env is not None else "")
         if self.raises is not None:
             raise self.raises
-        answer = (self.make or (lambda s: _good_answer(Path(s["work"]), s["socs"])))(spec)
+        answer = (self.make or _good_answer)(spec)
         if isinstance(answer, str):
             Path(spec["answer"]).write_text(answer, encoding="utf-8")
         elif answer is not None:
@@ -792,8 +802,8 @@ class FakeRun:
 
 def _with_kv(kv_types):
     def make(spec):
-        answer = _good_answer(Path(spec["work"]), spec["socs"])
-        for entry in answer["socs"].values():
+        answer = _good_answer(spec)
+        for entry in answer.get("socs", {}).values():
             entry["kv_types"] = kv_types
         return answer
 
@@ -858,7 +868,11 @@ def test_a_bundle_is_published_with_its_report(monkeypatch, tmp_path, ready_env)
         environments = report["request"]["environments"]
         assert environments["quantize"]["identity"] == envs.EXPORT.identity
         assert environments["compile"]["identity"] == envs.NPU_LLM.identity
-        assert set(report["versions"]) == {"quantize", "compile"}
+        assert report["versions"] == {
+            "quantize": {"litert-torch": "0.11.1"},
+            "compile": {"litert-lm-builder": "0.18.0"},
+        }
+        assert report["stage_s"] == {"stage1": 1.0, "compile SM8750": 2.0}
         assert NOT_VERIFIED in report["limitations"]
         assert any("longer than 890 tokens" in t for t in report["limitations"])
         assert report["npu"]["stamp"] == ["Qualcomm", soc] and report["npu"]["qairt"]
@@ -960,13 +974,13 @@ def test_a_script_refusal_keeps_its_cause_and_its_grade(
     fake = FakeRun(make=lambda s: {"ok": False, "cause": cause, "reason": "why"}, returncode=3)
     result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
     check = _check(result, llm_npu.NPU_COMPILE_CHECK)
-    assert check.detail == f"{cause}: why" and check.outcome is outcome
+    assert check.detail == f"{cause}: quantize: why" and check.outcome is outcome
 
 
 def _without(key):
     def make(spec):
-        answer = _good_answer(Path(spec["work"]), spec["socs"])
-        del answer[key]
+        answer = _good_answer(spec)
+        answer.pop(key, None)
         return answer
 
     return make
@@ -974,8 +988,9 @@ def _without(key):
 
 def _soc_replaced(entry_for):
     def make(spec):
-        answer = _good_answer(Path(spec["work"]), spec["socs"])
-        answer["socs"] = {"SM8750": entry_for(Path(spec["work"]))}
+        answer = _good_answer(spec)
+        if "socs" in answer:
+            answer["socs"] = {"SM8750": entry_for(Path(spec["work"]))}
         return answer
 
     return make
@@ -991,7 +1006,7 @@ def _soc_replaced(entry_for):
         (FakeRun(raises=OSError("no python")), "could not be started"),
         (FakeRun(returncode=1), "answered ok but"),
         (FakeRun(make=_without("versions")), "has no versions"),
-        (FakeRun(make=lambda s: _good_answer(Path(s["work"]), ("SM8650",))), "names SoCs"),
+        (FakeRun(make=lambda s: _good_answer(s, ("SM8650",))), "names SoCs"),
         (FakeRun(make=_soc_replaced(lambda w: {"packed": str(w / "gone")})), "has no kv_types"),
         (FakeRun(make=_soc_replaced(lambda w: _soc_entry(w / "gone", "SM8750"))), "not there"),
     ],
@@ -1012,7 +1027,7 @@ def test_the_compile_half_gets_what_the_quantize_half_left_of_the_time(
 
     def make(spec):
         now[0] += 60
-        return _good_answer(Path(spec["work"]), spec["socs"])
+        return _good_answer(spec)
 
     fake = FakeRun(make=make)
     result = _run(
@@ -1034,11 +1049,56 @@ def test_the_compile_half_gets_what_the_quantize_half_left_of_the_time(
     assert check.detail == "run: compile: the export did not finish within 60s"
 
 
+def test_a_failed_compile_still_reports_what_the_quantize_half_found(
+    monkeypatch, tmp_path, ready_env
+):
+    def make(spec):
+        if spec["half"] == "quantize":
+            return _good_answer(spec)
+        return {"ok": False, "cause": "compiled", "reason": "no context binary"}
+
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=FakeRun(make=make), monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_COMPILE_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "compiled: compile: no context binary"
+    report = json.loads((tmp_path / "out" / RUN_REPORT_NAME).read_text())
+    assert report["calibration"] == CALIBRATION
+    assert report["versions"] == {"quantize": {"litert-torch": "0.11.1"}}
+    assert report["stage_s"] == {"stage1": 1.0} and report["npu"] == []
+    assert report["dead_kv"] == {"changed": [{"input": "kv_cache_k_17"}]}
+    assert report["sampler_dropped"] == "type: TOP_P k: 64"
+
+
+@pytest.mark.parametrize("key", ["calibration", "stage3", "stage_s", "dead_kv", "sampler_dropped"])
+def test_a_quantize_answer_without_one_of_its_keys_is_a_run_failure(
+    monkeypatch, tmp_path, ready_env, key
+):
+    fake = FakeRun(make=_without(key))
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_COMPILE_CHECK)
+    assert check.detail == f"run: quantize: the export's answer has no {key}"
+
+
+@pytest.mark.parametrize("key", ["socs", "versions", "stage_s"])
+def test_a_compile_answer_without_one_of_its_keys_is_a_run_failure(
+    monkeypatch, tmp_path, ready_env, key
+):
+    def make(spec):
+        answer = _good_answer(spec)
+        if spec["half"] == "compile":
+            del answer[key]
+        return answer
+
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=FakeRun(make=make), monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_COMPILE_CHECK)
+    assert check.detail == f"run: compile: the export's answer has no {key}"
+
+
 def test_nothing_is_compiled_when_the_quantized_bundle_is_not_there(
     monkeypatch, tmp_path, ready_env
 ):
     def make(spec):
-        return {**_good_answer(Path(spec["work"])), "stage3": str(tmp_path / "gone")}
+        return {**_good_answer(spec), "stage3": str(tmp_path / "gone")}
 
     fake = FakeRun(make=make)
     result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
@@ -1047,15 +1107,281 @@ def test_nothing_is_compiled_when_the_quantized_bundle_is_not_there(
     assert [s["half"] for s in fake.specs] == ["quantize"]
 
 
-def test_the_family_flags_win_over_the_npu_settings_and_no_executor_metadata_is_packed(script):
-    settings = llm_npu.NPU_EXPORTER_SETTINGS
-    assert settings["target"] == "npu:qualcomm" and settings["externalize_weights"] is False
-    assert 'kwargs = {**spec["settings"], **exporter_kwargs(spec["flags"])}' in (
-        llm_npu._NPU_LLM_SCRIPT
+def test_the_npu_settings_are_the_ones_the_measured_bundles_were_built_with():
+    assert llm_npu.NPU_EXPORTER_SETTINGS == {
+        "target": "npu:qualcomm",
+        "task": "text_generation",
+        "llm_metadata_max_num_tokens_override": 0,
+        "litert_lm_llm_metadata_override": "none",
+        "use_jinja_template": True,
+        "single_token_embedder": False,
+        "apply_gpu_composites": False,
+        "use_rope_composite": False,
+        "externalize_weights": False,
+    }
+
+
+def test_the_family_flags_win_over_the_npu_settings(script):
+    spec = {
+        "settings": {"a": 1, "externalize_embedder": False},
+        "flags": ["--externalize_embedder"],
+    }
+    assert script["stage1_kwargs"](spec) == {"a": 1, "externalize_embedder": True}
+
+
+def test_each_half_is_run_by_its_own_function(script):
+    assert script["HALVES"] == {
+        "quantize": script["quantize_half"],
+        "compile": script["compile_half"],
+    }
+    assert set(script["VERSIONED"]) == {"quantize", "compile"}
+
+
+class _Pack:
+    """`packer` over an in-memory graph; `done` is what happened to the files, in order."""
+
+    def __init__(self, script, graphs):
+        self.done: list[Any] = []
+        self.dead: dict[str, Any] = {}
+        self.sampler: dict[str, Any] = {}
+
+        def original(**kw):
+            self.done.append(("pack", kw))
+            return "packed"
+
+        def take_sampler(path):
+            self.done.append(("sampler", path))
+            return "k: 64"
+
+        self.pack = script["packer"](
+            original,
+            graphs.__getitem__,
+            lambda path, m: self.done.append(("rewrite", path, m)),
+            take_sampler,
+            TYPE_NAMES,
+            _copy,
+            self.dead,
+            self.sampler,
+        )
+
+
+def test_the_graph_is_repaired_and_the_sampler_taken_out_before_the_pack(script):
+    graph, aux = _graph(), _graph()
+    script["retype_dead_kv"](aux, TYPE_NAMES, _copy)
+    run = _Pack(script, {"main": graph, "aux": aux})
+    out = run.pack(
+        prefilldecode_model_path="main",
+        auxiliary_model_path="aux",
+        llm_metadata_path="meta",
+        executor_metadata_path="executor",
+        output_path="out",
     )
-    given = {"prefilldecode_model_path": "a", "executor_metadata_path": "b"}
-    assert script["packed_like_before"](given) == {"prefilldecode_model_path": "a"}
-    assert set(script["HALVES"]) == set(script["VERSIONED"]) == {"quantize", "compile"}
+    assert out == "packed"
+    assert run.done == [
+        ("rewrite", "main", graph),
+        ("sampler", "meta"),
+        (
+            "pack",
+            {
+                "prefilldecode_model_path": "main",
+                "auxiliary_model_path": "aux",
+                "llm_metadata_path": "meta",
+                "output_path": "out",
+            },
+        ),
+    ]
+    assert graph.subgraphs[0].tensors[1].type == INT16
+    assert run.dead["before"]["prefill_128"] == {"INT16": 1, "FLOAT32": 1}
+    assert [c["input"] for c in run.dead["changed"]] == ["kv_cache_k_1"]
+    assert run.dead["aux"]["prefill_128"] == {"INT16": 2}
+    assert run.sampler == {"dropped": "k: 64"}
+
+
+def test_a_graph_with_nothing_to_repair_is_packed_as_it_is(script):
+    graph = _graph()
+    script["retype_dead_kv"](graph, TYPE_NAMES, _copy)
+    run = _Pack(script, {"main": graph})
+    run.pack(prefilldecode_model_path="main")
+    assert run.done == [("pack", {"prefilldecode_model_path": "main"})]
+    assert run.dead["changed"] == [] and run.sampler == {}
+
+
+def test_nothing_is_packed_when_the_kv_inputs_do_not_share_one_quantization(script):
+    graph, aux = _graph(), _graph()
+    script["retype_dead_kv"](aux, TYPE_NAMES, _copy)
+    aux.subgraphs[1].tensors[0].quantization = _quant(0.75)
+    run = _Pack(script, {"main": graph, "aux": aux})
+    with pytest.raises(script["Refused"], match="kv_cache_k_0 has 2 different") as refused:
+        run.pack(prefilldecode_model_path="main", auxiliary_model_path="aux")
+    assert refused.value.cause == "quantization" and run.done == []
+
+
+def _stub(monkeypatch, name, **attributes):
+    """Installs `name`, and the packages above it, as modules holding `attributes`."""
+    parts = name.split(".")
+    for i in range(1, len(parts) + 1):
+        path = ".".join(parts[:i])
+        if not isinstance(sys.modules.get(path), _StubModule):
+            monkeypatch.setitem(sys.modules, path, _StubModule(path))
+            if i > 1:
+                setattr(sys.modules[".".join(parts[: i - 1])], parts[i - 1], sys.modules[path])
+    for key, value in attributes.items():
+        setattr(sys.modules[name], key, value)
+
+
+class _StubModule(ModuleType):
+    __path__: list[str] = []
+
+
+CALIB = "litert_torch.generative.export_hf.experimental.calib"
+NPU_EXPORT = "litert_torch.generative.export_hf.experimental.npu_export"
+
+
+def _stub_schema(monkeypatch, model):
+    class ModelT:
+        InitFromPackedBuf = staticmethod(lambda raw, at: model)
+
+    _stub(
+        monkeypatch,
+        "ai_edge_litert.schema_py_generated",
+        ModelT=ModelT,
+        TensorType=type("TensorType", (), {"FLOAT32": FLOAT32, "INT16": INT16}),
+    )
+
+
+def test_the_quantize_half_runs_stages_1_to_3_with_all_of_litetunes_changes(
+    monkeypatch, tmp_path, script
+):
+    seen: dict[str, Any] = {}
+    model = _graph()
+    model.buffers = []
+    model.Pack = lambda builder: "root"
+    _stub_schema(monkeypatch, model)
+
+    class Builder:
+        def __init__(self, size):
+            pass
+
+        def Finish(self, root, file_identifier):
+            assert (root, file_identifier) == ("root", b"TFL3")
+
+        def Output(self):
+            return b"repaired"
+
+    class Executor:
+        def sample_text(self):
+            for step in range(3):
+                self.decode_step(step)
+
+        def decode_step(self, step):
+            return SimpleNamespace(time_step=step)
+
+    meta = _Metadata("k: 64")
+    _stub(monkeypatch, "flatbuffers", Builder=Builder)
+    _stub(monkeypatch, "numpy")
+    _stub(
+        monkeypatch,
+        "google.protobuf.text_format",
+        Parse=lambda raw, into: meta,
+        MessageToString=lambda m: "no sampler",
+    )
+    _stub(monkeypatch, "litert_lm_builder.runtime.proto.llm_metadata_pb2", LlmMetadata=lambda: None)
+    tokenizer = SimpleNamespace(
+        apply_chat_template=lambda turns, **kw: turns[0]["content"],
+    )
+    _stub(
+        monkeypatch,
+        "transformers",
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda path: _Tokenizer(tokenizer)),
+    )
+
+    def pack_litertlm(**kw):
+        seen["packed"] = kw
+
+    utils = SimpleNamespace(pack_litertlm=pack_litertlm)
+    _stub(monkeypatch, f"{CALIB}.quantize", litertlm_utils=utils)
+    _stub(monkeypatch, f"{CALIB}.sampling_executor", Executor=Executor)
+
+    def npu_export(cfg, out, **kwargs):
+        seen["stage1"] = kwargs
+        return "stage1.litertlm"
+
+    def npu_calibrate(cfg, bundle, data, out, **kwargs):
+        for _ in Path(data, "ALL.jsonl").read_text().splitlines():
+            Executor().sample_text()
+
+    def npu_quantize(cfg, bundle, out, calibrated):
+        assert bundle == "stage1.litertlm"
+        seen["stage3"] = out
+        graph, metadata = tmp_path / "graph.tflite", tmp_path / "meta.pbtext"
+        graph.write_bytes(b"graph")
+        metadata.write_bytes(b"k: 64")
+        utils.pack_litertlm(
+            prefilldecode_model_path=str(graph),
+            llm_metadata_path=str(metadata),
+            executor_metadata_path="executor",
+        )
+
+    _stub(
+        monkeypatch,
+        f"{NPU_EXPORT}.stages",
+        npu_export=npu_export,
+        npu_calibrate=npu_calibrate,
+        npu_quantize=npu_quantize,
+    )
+    _stub(
+        monkeypatch,
+        f"{NPU_EXPORT}.config_manager",
+        build_pipeline_config=lambda **kw: seen.setdefault("config", kw),
+    )
+    rows = _rows(tmp_path / "rows.jsonl", words=20)
+    answer = script["quantize_half"](
+        {
+            "work": str(tmp_path),
+            "model": "m",
+            "prompt_mode": "runtime_rendered",
+            "rows": str(rows),
+            "prompt_limit_tokens": 200,
+            "short": 4,
+            "long": 4,
+            "prefill_length": 128,
+            "socs": ["SM8750"],
+            "cache_length": 1024,
+            "decode_steps": 128,
+            "settings": {"target": "npu:qualcomm", "externalize_embedder": False},
+            "flags": ["--externalize_embedder"],
+            "max_repack_bytes": 1000,
+        }
+    )
+    assert answer["ok"] is True and set(answer) == {
+        "ok",
+        "calibration",
+        "stage3",
+        "versions",
+        "stage_s",
+        "dead_kv",
+        "sampler_dropped",
+    }
+    assert set(llm_npu.QUANTIZE_KEYS) == set(answer) - {"ok"}
+    assert seen["stage1"] == {"target": "npu:qualcomm", "externalize_embedder": True}
+    assert answer["stage3"] == seen["stage3"] != "stage1.litertlm"
+    assert set(seen["packed"]) == {"prefilldecode_model_path", "llm_metadata_path"}
+    assert (tmp_path / "graph.tflite").read_bytes() == b"repaired"
+    assert (tmp_path / "meta.pbtext").read_bytes() == b"no sampler"
+    assert answer["sampler_dropped"] == "k: 64"
+    assert [c["input"] for c in answer["dead_kv"]["changed"]] == ["kv_cache_k_1"]
+    assert set(answer["stage_s"]) == {"stage1", "stage2", "stage3"}
+    assert set(answer["versions"]) == set(script["VERSIONED"]["quantize"])
+    assert answer["calibration"]["decode"]["max_steps"] == 3
+
+
+class _Tokenizer:
+    def __init__(self, base):
+        self.apply_chat_template = base.apply_chat_template
+
+    def __call__(self, text, add_special_tokens):
+        assert add_special_tokens is False
+        return {"input_ids": text.split()}
 
 
 class _Metadata:
@@ -1089,7 +1415,6 @@ def test_the_sampler_is_taken_out_of_the_metadata_and_reported(script, tmp_path)
     assert path.read_bytes() == b"without"
     assert script["without_sampler"](path, lambda raw: _Metadata(None), dump) is None
     assert path.read_bytes() == b"without"
-    assert 'sampler["dropped"] = without_sampler(' in llm_npu._NPU_LLM_SCRIPT
 
 
 def _link_failing_for(target_part, error):
@@ -1327,6 +1652,60 @@ def test_an_environment_that_fails_to_provision_cannot_check(monkeypatch, tmp_pa
     )
     assert _check(result, llm_npu.NPU_ENV_CHECK).outcome is Outcome.UNCHECKED
     assert fake.specs == []
+
+
+def test_both_environments_are_provisioned(monkeypatch, tmp_path, ready_env):
+    made = []
+    monkeypatch.setattr(
+        envs.StageEnv, "provision", lambda self, events=None, force=False: made.append(self.name)
+    )
+    result = _run(
+        tmp_path,
+        _checkpoint(tmp_path),
+        fake=FakeRun(),
+        monkeypatch=monkeypatch,
+        auto_provision=True,
+    )
+    assert result.outcome is Outcome.PASSED
+    # The chat-template script may provision its own environment too, so not equality.
+    assert made[:2] == [envs.EXPORT.name, envs.NPU_LLM.name]
+
+
+@pytest.mark.parametrize("env", [envs.EXPORT, envs.NPU_LLM], ids=lambda e: e.name)
+def test_a_machine_that_either_environment_refuses_cannot_check(
+    monkeypatch, tmp_path, ready_env, env
+):
+    monkeypatch.setattr(
+        envs.StageEnv, "refusal", lambda self: f"not here: {self.name}" if self is env else None
+    )
+    fake = FakeRun()
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_REQUEST_CHECK)
+    assert check.outcome is Outcome.UNCHECKED and check.detail == f"not here: {env.name}"
+    assert fake.specs == []
+
+
+def test_the_transformers_that_exports_is_the_one_checked(monkeypatch, tmp_path, ready_env):
+    asked = []
+
+    def check(model, rules, installed, where, unknown_reason=""):
+        asked.append((installed, where))
+        return Check.failed("transformers", "too old")
+
+    monkeypatch.setattr(llm_npu.models, "transformers_check", check)
+    monkeypatch.setattr(
+        export, "resolve_toolchain", lambda env: SimpleNamespace(env=env, unresolved_reason=None)
+    )
+    monkeypatch.setattr(
+        export, "installed_version", lambda toolchain, name: f"{name} of {toolchain.env.name}"
+    )
+    needing = tuple(replace(r, min_transformers="5.0.0") for r in llm_npu.models.RULES)
+    monkeypatch.setattr(llm_npu.models, "RULES", needing)
+    fake = FakeRun()
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
+    name = envs.EXPORT.name
+    assert asked == [(f"transformers of {name}", f"the {name} environment")]
+    assert result.outcome is Outcome.FAILED and fake.specs == []
 
 
 def test_an_environment_that_is_not_ready_cannot_check(monkeypatch, tmp_path):
@@ -1641,7 +2020,7 @@ def test_verify_refuses_an_llm_npu_bundle_before_routing_by_the_reference(tmp_pa
 
 def _calibration_replaced(decode):
     def make(spec):
-        answer = _good_answer(Path(spec["work"]), spec["socs"])
+        answer = _good_answer(spec)
         answer["calibration"] = {**CALIBRATION, "decode": decode}
         if decode is None:
             del answer["calibration"]["decode"]
