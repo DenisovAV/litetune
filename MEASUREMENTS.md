@@ -5908,8 +5908,10 @@ sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (roun
 with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
 the Mac below.
 
-The int4 `convert` writes from the policy's training split showed no loss of task success that
-this protocol resolves, in LiteRT and in ONNX, in both of its forms: every linear layer int4 by
+int4 made from the policy's training split showed no loss of task success that this protocol
+resolves, in LiteRT and in ONNX, in both of the forms `convert` writes (the files LIBERO ran came
+from the development scripts these forms come from; how near `convert`'s own are, in
+[int4 tuned on a GPU](#int4-tuned-on-a-gpu)): every linear layer int4 by
 GPTQ where the format's blocks hold it, with the scales, biases and norms tuned on a GPU; and some
 layers kept at int8 on a machine without one. `convert litertlm` reads the split from
 `--calibration-data`, and both commands from the `litetune.json` a `tune` output carries; for the
@@ -6155,8 +6157,8 @@ Per suite, successes out of 100 (reference / int8 / fp16 / int4): `libero_spatia
 
 ### Earlier runs
 
-Up to litetune 0.12.4, `convert`'s int4 of this policy kept no layer at int8 beyond those the
-format's blocks cannot hold (LiteRT's 720-wide layers), and tuned nothing. Rounded to nearest it
+Up to litetune 0.12.4, `convert`'s int4 of this policy kept no linear layer at int8 beyond
+those the format's blocks cannot hold (LiteRT's 720-wide layers), and tuned nothing. Rounded to nearest it
 cost +0.3725 ±0.0648 in LiteRT (0.4475 against the 0.8200 reference) and +0.3075 ±0.0582 in ONNX;
 by GPTQ on the split, from 0.12.0 in LiteRT and 0.12.3 in ONNX, +0.0700 ±0.0433 and +0.0475
 ±0.0424. All four resolved; that is why int4 now keeps some layers at int8 where there is no GPU to
