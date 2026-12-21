@@ -4871,6 +4871,25 @@ def test_a_stage_child_writes_utf8_whatever_the_host_calls_its_encoding():
     assert env["PYTHONIOENCODING"].startswith("utf-8")
 
 
+def test_a_stage_child_does_not_download_layers_from_the_hub(monkeypatch, caplog):
+    """transformers 5.26.0 and later swap in layers from the Hub unless the variable says NO."""
+    envs.forget_reported_drops()
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    with caplog.at_level("WARNING"):
+        assert envs._child_env()["USE_HUB_KERNELS"] == "NO"
+        monkeypatch.setenv("USE_HUB_KERNELS", "no")
+        assert envs._child_env()["USE_HUB_KERNELS"] == "NO"
+    assert "USE_HUB_KERNELS" not in caplog.text
+
+    monkeypatch.setenv("USE_HUB_KERNELS", "yes")
+    with caplog.at_level("WARNING"):
+        assert envs._child_env({"USE_HUB_KERNELS": "YES"})["USE_HUB_KERNELS"] == "YES"
+        assert "USE_HUB_KERNELS" not in caplog.text
+        for _ in range(2):
+            assert envs._child_env()["USE_HUB_KERNELS"] == "NO"
+    assert caplog.text.count("not passing USE_HUB_KERNELS=yes") == 1
+
+
 def test_the_child_s_error_handler_matches_the_parent_s():
     """`utf-8` with no handler means `strict`, where UTF-8 mode means `surrogateescape`.
 

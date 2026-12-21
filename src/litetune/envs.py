@@ -197,6 +197,12 @@ _HOST_OVERRIDES = (
 # raises on text the other could not represent.
 _CHILD_TEXT = (("PYTHONUTF8", "1"), ("PYTHONIOENCODING", "utf-8:surrogateescape"))
 
+# transformers 5.26.0 and later depend on `kernels` and, unless this says NO, replace layers of a
+# model loaded on an NVIDIA GPU with ones downloaded from the Hub at that moment
+# (`modeling_utils.from_pretrained`, `integrations/hub_kernels.py`): code no pin of an environment
+# names.
+_HUB_KERNELS = "USE_HUB_KERNELS"
+
 
 # pip's two spellings of "there is no such distribution for this machine", and
 # the package name it was looking for. `pip install` prints one of these and
@@ -2516,6 +2522,21 @@ def _child_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
             ", ".join(sorted(replaced)),
         )
     env.update(_CHILD_TEXT)
+    asked = os.environ.get(_HUB_KERNELS)
+    if (
+        asked is not None
+        and asked.upper() in ("1", "Y", "ON", "YES", "TRUE")
+        and _HUB_KERNELS not in (overrides or {})
+        and _HUB_KERNELS not in _REPORTED_DROPS
+    ):
+        _REPORTED_DROPS.add(_HUB_KERNELS)
+        logger.warning(
+            "not passing %s=%s to the stage subprocess: the layers it lets transformers "
+            "download are outside the environment's pins",
+            _HUB_KERNELS,
+            asked,
+        )
+    env[_HUB_KERNELS] = "NO"
     # An override wins, as every override does -- but the parent's pipe is
     # opened UTF-8 whatever the child is told, so a caller choosing another
     # encoding splits the two sides, and what comes back is mojibake in a
