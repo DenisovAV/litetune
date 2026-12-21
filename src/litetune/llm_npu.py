@@ -13,6 +13,9 @@ What runs (MEASUREMENTS.md, "LLMs on a Qualcomm NPU", for every figure below):
   3. stage 3: A16W8 static quantization, then `retype_dead_kv` before the bundle is packed;
   4. stage 4: the Qualcomm compile, once per SoC, and `check_compiled` on what it wrote.
 
+Stages 1-3 run in `envs.EXPORT` (litert-torch 0.11.1) with `NPU_EXPORTER_SETTINGS`, stage 4 in
+`envs.NPU_LLM`, whose Qualcomm SDK is the QAIRT the phone's libraries are built against.
+
 Two defects of the public toolchain are worked around here, both measured on SM8750:
 
 - **The last layer's prefill KV inputs.** The prefill graph ends at the last layer's KV
@@ -53,6 +56,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,13 +84,13 @@ STAGE1_RECIPE = "dynamic_wi8_afp32"
 # `--recipe` under `--npu`. A name for stage 1's own recipe (`int8`, or the recipe itself)
 # is accepted and changes nothing. The float ones are refused: the path is the toolchain's
 # A16W8 one, whose Qualcomm vendor config sets `a16w8: True` and `allow_float_operations:
-# False` (`npu_export/configs/vendor_configs.py:20-27`, litert-torch-nightly 0.10.0.dev20260926);
+# False` (`npu_export/configs/vendor_configs.py`, litert-torch 0.11.1);
 # a float stage 1 has not been tried through it.
 FLOAT_RECIPES = (resolve("fp32"), resolve("fp16"))
 FLOAT_RECIPE_REFUSAL = (
     "--npu builds float weights nowhere: it runs litert-torch's Qualcomm A16W8 path, whose "
     "vendor config sets a16w8: True and allow_float_operations: False "
-    "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
+    "(npu_export/configs/vendor_configs.py, litert-torch 0.11.1), and a "
     f"float stage 1 has not been tried through it. --npu exports int8 weights ({STAGE1_RECIPE}, "
     "then A16W8 static quantization); pass --recipe int8, --recipe int4 or no --recipe"
 )
@@ -153,6 +157,22 @@ OTHER_RECIPE_REFUSAL = (
     "quantization), or with int4 FULLY_CONNECTED weights; it takes --recipe int8, --recipe int4 "
     "or no --recipe"
 )
+# What stage 1 is asked for beside the family's own flags, which win over these. litert-torch
+# 0.11.1's `export` otherwise fills them from its target and its model extensions
+# (`export_hf/export.py`, `_resolve_plan`); the values are the ones litert-torch-nightly
+# 0.10.0.dev20260926, which the bundles measured on SM8750 up to 2026-12-05 were built with,
+# used for every text model (`export.EXPORTER_SETTINGS`).
+NPU_EXPORTER_SETTINGS: dict[str, Any] = {
+    "target": "npu:qualcomm",
+    "task": "text_generation",
+    "llm_metadata_max_num_tokens_override": 0,
+    "litert_lm_llm_metadata_override": "none",
+    "use_jinja_template": True,
+    "single_token_embedder": False,
+    "apply_gpu_composites": False,
+    "use_rope_composite": False,
+    "externalize_weights": False,
+}
 # The NPU runtime's prefill signature: the packaged configs and every bundle measured here
 # use 128, and the npu_export notebook restricts it to 128.
 PREFILL_LENGTH = 128
@@ -285,8 +305,16 @@ ROLLBACK_REASON = (
     'SetCurrentStep only supports rolling back one token at the end of decode.")'
 )
 DECISION_REFUSAL = f"{ROLLBACK_REASON}. Convert it without --npu"
-# The keys a successful answer must carry.
-ANSWER_KEYS: tuple[str, ...] = ("calibration", "socs", "versions", "stage_s", "dead_kv")
+# The keys a successful answer of each half of the script must carry.
+QUANTIZE_KEYS: tuple[str, ...] = (
+    "calibration",
+    "stage3",
+    "versions",
+    "stage_s",
+    "dead_kv",
+    "sampler_dropped",
+)
+COMPILE_KEYS: tuple[str, ...] = ("socs", "versions", "stage_s")
 # The keys each SoC's entry must carry (`check_compiled`'s facts and the staged file).
 SOC_KEYS: tuple[str, ...] = ("packed", "kv_types", "ops", "stamp", "qairt", "metadata")
 
@@ -509,6 +537,9 @@ class LlmNpuRequest:
     base_model: str | None = None
     timeout_s: int = NPU_LLM_TIMEOUT_S
     auto_provision: bool = True
+    # Stages 1-3 run in `export_env`, the environment every other `convert` exports in; the
+    # Qualcomm compile runs in `env` (`envs.NPU_LLM` says why it is another).
+    export_env: envs.StageEnv = envs.EXPORT
     env: envs.StageEnv = envs.NPU_LLM
     # `--recipe` as given; every name here stands for `STAGE1_RECIPE`, or all of them for int4
     # (`recipe_problem`).
@@ -534,10 +565,13 @@ class LlmNpuRequest:
             "calibration_decode_steps": CALIBRATION_DECODE_STEPS,
             "base_model": self.base_model,
             "timeout_s": self.timeout_s,
-            "environment": {
-                "name": self.env.name,
-                "identity": self.env.identity,
-                "system_requirements": list(self.env.system_requirements_on("linux")),
+            "environments": {
+                half: {
+                    "name": env.name,
+                    "identity": env.identity,
+                    "system_requirements": list(env.system_requirements_on("linux")),
+                }
+                for half, env in (("quantize", self.export_env), ("compile", self.env))
             },
         }
 
@@ -614,6 +648,7 @@ class LlmNpuResult:
             "exporter_flags": list(self.exporter_flags),
             "chat_template": self.chat_template,
             "dead_kv": self.answer.get("dead_kv"),
+            "sampler_dropped": self.answer.get("sampler_dropped"),
             "stage_s": self.answer.get("stage_s"),
             "versions": self.answer.get("versions"),
             "npu": [b.as_dict() for b in self.bundles],
@@ -679,6 +714,7 @@ def run_llm_npu_export(
     problem = (
         recipe_problem(request.recipes)
         or (host if host is not None else host_problem())
+        or request.export_env.refusal()
         or request.env.refusal()
     )
     if problem:
@@ -692,9 +728,9 @@ def run_llm_npu_export(
             output_dir=request.output_dir,
             recipes=(STAGE1_RECIPE,),
             base_model=request.base_model,
-            env=request.env,
+            env=request.export_env,
             auto_provision=request.auto_provision,
-            # They are for EXPORT's litert-torch; this environment pins another.
+            # They are for a CPU and GPU bundle; `NPU_EXPORTER_SETTINGS` are this path's.
             exporter_settings=(),
         )
     except ValueError as exc:
@@ -786,18 +822,19 @@ def run_llm_npu_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
 
-    env = request.env
-    try:
-        if request.auto_provision:
-            env.provision(events=events)
-    except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
-        logger.exception("provisioning %s failed", env.name)
-        return _cannot(result, events, NPU_ENV_CHECK, f"{env.name}: {exc}")
-    if not env.ready:
-        return _cannot(
-            result, events, NPU_ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"
-        )
-    _add(result, events, Check.passed(NPU_ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    for env in (request.export_env, request.env):
+        try:
+            if request.auto_provision:
+                env.provision(events=events)
+        except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
+            logger.exception("provisioning %s failed", env.name)
+            return _cannot(result, events, NPU_ENV_CHECK, f"{env.name}: {exc}")
+        if not env.ready:
+            return _cannot(
+                result, events, NPU_ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"
+            )
+    ready = " and ".join(f"{e.name} ({e.identity})" for e in (request.export_env, request.env))
+    _add(result, events, Check.passed(NPU_ENV_CHECK, f"{ready} ready"))
 
     # As run_export does before its sweep: a stale `vocab_file` kills stage 1 after the
     # model has loaded, and the toolchain's transformers must be one this family supports.
@@ -813,12 +850,12 @@ def run_llm_npu_export(
                 "the export below is likely to fail at `export_tokenizer` for the reason above"
             )
     if plan.rules is not None and plan.rules.min_transformers:
-        toolchain = resolve_toolchain(env)
+        toolchain = resolve_toolchain(request.export_env)
         version_check = models.transformers_check(
             request.model,
             plan.rules,
             installed_version(toolchain, "transformers"),
-            f"the {env.name} environment",
+            f"the {request.export_env.name} environment",
             unknown_reason=toolchain.unresolved_reason or "",
         )
         if version_check.outcome is Outcome.FAILED:
@@ -929,59 +966,59 @@ def _compile(
     work: Path,
     exporter_model: str | None = None,
 ) -> dict[str, Any]:
-    script, spec, answer = work / "npu_llm.py", work / "spec.json", work / "answer.json"
-    data = work / "rows.jsonl"
+    script, data = work / "npu_llm.py", work / "rows.jsonl"
     data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     script.write_text(_NPU_LLM_SCRIPT, encoding="utf-8")
-    spec.write_text(
-        json.dumps(
-            {
-                "model": exporter_model or request.model,
-                "flags": result.exporter_flags,
-                "chat_template": str(template) if template else None,
-                "socs": list(request.socs),
-                "cache_length": request.cache_length,
-                "prefill_length": PREFILL_LENGTH,
-                "prompt_limit_tokens": prompt_limit_tokens(request.cache_length),
-                "short": CALIBRATION_SHORT,
-                "long": CALIBRATION_LONG,
-                "decode_steps": CALIBRATION_DECODE_STEPS,
-                "max_repack_bytes": MAX_REPACK_BYTES,
-                "prompt_mode": mode,
-                "rows": str(data),
-                "work": str(work),
-                "answer": str(answer),
-                "stage1_recipe": list(W4A16_STAGE1_RECIPE) if request.int4 else None,
-            }
-        ),
-        encoding="utf-8",
+    common = {
+        "socs": list(request.socs),
+        "prefill_length": PREFILL_LENGTH,
+        "cache_length": request.cache_length,
+        "work": str(work),
+    }
+    deadline = time.monotonic() + request.timeout_s
+    quantized = _run_half(
+        request,
+        "quantize",
+        request.export_env,
+        script,
+        {
+            **common,
+            "model": exporter_model or request.model,
+            "flags": result.exporter_flags,
+            "settings": dict(NPU_EXPORTER_SETTINGS),
+            "chat_template": str(template) if template else None,
+            "prompt_limit_tokens": prompt_limit_tokens(request.cache_length),
+            "short": CALIBRATION_SHORT,
+            "long": CALIBRATION_LONG,
+            "decode_steps": CALIBRATION_DECODE_STEPS,
+            "max_repack_bytes": MAX_REPACK_BYTES,
+            "prompt_mode": mode,
+            "rows": str(data),
+            "stage1_recipe": list(W4A16_STAGE1_RECIPE) if request.int4 else None,
+        },
+        QUANTIZE_KEYS,
+        deadline,
     )
-    try:
-        proc = request.env.run(["python", str(script), str(spec)], timeout=request.timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        raise LlmNpuError("run", f"the export did not finish within {request.timeout_s}s") from exc
-    except OSError as exc:
-        raise LlmNpuError(
-            "run", f"the export could not be started: {type(exc).__name__}: {exc}"
-        ) from exc
-    said = (proc.stderr or "").strip()[-400:] or "no stderr"
-    if not answer.is_file():
-        reading = read_returncode(proc.returncode)
-        raise LlmNpuError("run", f"the export {reading.describe('the script')}: {said}")
-    try:
-        got = json.loads(answer.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise LlmNpuError("run", f"the export's answer could not be read: {exc}") from exc
-    if not isinstance(got, dict):
-        raise LlmNpuError("run", f"the export's answer is not an object: {got!r:.200}")
-    if not got.get("ok"):
-        raise LlmNpuError(str(got.get("cause", "run")), str(got.get("reason", got)))
-    if proc.returncode != 0:
-        reading = read_returncode(proc.returncode)
-        raise LlmNpuError("run", f"the export answered ok but {reading.describe('the script')}")
-    missing = [k for k in ANSWER_KEYS if k not in got]
-    if missing:
-        raise LlmNpuError("run", f"the export's answer has no {', '.join(missing)}")
+    stage3 = Path(str(quantized["stage3"]))
+    if not stage3.is_file():
+        raise LlmNpuError("run", f"the quantize half's answer names {stage3}, not there")
+    compiled = _run_half(
+        request,
+        "compile",
+        request.env,
+        script,
+        {**common, "model": exporter_model or request.model, "stage3": str(stage3)},
+        COMPILE_KEYS,
+        deadline,
+    )
+    got = {
+        "calibration": quantized["calibration"],
+        "dead_kv": quantized["dead_kv"],
+        "sampler_dropped": quantized["sampler_dropped"],
+        "socs": compiled["socs"],
+        "stage_s": {**quantized["stage_s"], **compiled["stage_s"]},
+        "versions": {"quantize": quantized["versions"], "compile": compiled["versions"]},
+    }
     socs = got["socs"]
     if not isinstance(socs, dict) or sorted(socs) != sorted(request.socs):
         raise LlmNpuError("run", f"the export's answer names SoCs {sorted(socs or {})}")
@@ -997,6 +1034,58 @@ def _compile(
             raise LlmNpuError("compiled", f"{soc}: {problem}")
         if not entry["qairt"]:
             raise LlmNpuError("compiled", f"{soc}: the compiled bundle names no QAIRT build")
+    return got
+
+
+def _run_half(
+    request: LlmNpuRequest,
+    half: str,
+    env: envs.StageEnv,
+    script: Path,
+    spec: dict[str, Any],
+    keys: tuple[str, ...],
+    deadline: float,
+) -> dict[str, Any]:
+    """One half of the script in its environment, within what is left of the run's time limit.
+    Raises `LlmNpuError`; returns the half's answer, which carries `keys`."""
+    work = script.parent
+    spec_path, answer = work / f"{half}-spec.json", work / f"{half}-answer.json"
+    spec_path.write_text(
+        json.dumps({**spec, "half": half, "answer": str(answer)}), encoding="utf-8"
+    )
+    # Rounded up, so a first half that has not started is given the whole limit.
+    left = math.ceil(deadline - time.monotonic())
+    late = f"{half}: the export did not finish within {request.timeout_s}s"
+    if left <= 0:
+        raise LlmNpuError("run", late)
+    try:
+        proc = env.run(["python", str(script), str(spec_path)], timeout=left)
+    except subprocess.TimeoutExpired as exc:
+        raise LlmNpuError("run", late) from exc
+    except OSError as exc:
+        raise LlmNpuError(
+            "run", f"{half}: the export could not be started: {type(exc).__name__}: {exc}"
+        ) from exc
+    said = (proc.stderr or "").strip()[-400:] or "no stderr"
+    if not answer.is_file():
+        reading = read_returncode(proc.returncode)
+        raise LlmNpuError("run", f"{half}: the export {reading.describe('the script')}: {said}")
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LlmNpuError("run", f"{half}: the export's answer could not be read: {exc}") from exc
+    if not isinstance(got, dict):
+        raise LlmNpuError("run", f"{half}: the export's answer is not an object: {got!r:.200}")
+    if not got.get("ok"):
+        raise LlmNpuError(str(got.get("cause", "run")), str(got.get("reason", got)))
+    if proc.returncode != 0:
+        reading = read_returncode(proc.returncode)
+        raise LlmNpuError(
+            "run", f"{half}: the export answered ok but {reading.describe('the script')}"
+        )
+    missing = [k for k in keys if k not in got]
+    if missing:
+        raise LlmNpuError("run", f"{half}: the export's answer has no {', '.join(missing)}")
     return got
 
 
@@ -1210,17 +1299,21 @@ def summarise(result: LlmNpuResult) -> list[str]:
     return lines
 
 
-# The script that runs inside envs.NPU_LLM. Its top level imports the standard library only,
+# The script whose halves run inside envs.EXPORT and envs.NPU_LLM. Its top level imports the
+# standard library only,
 # so tests/test_llm_npu.py runs `retype_dead_kv`, `kv_quantization_problem`, `kv_type_counts`,
 # `make_render`, `render_problem`, `long_targets`, `calibration_plan`, `exporter_kwargs`,
 # `check_compiled(_aux)`, `decode_summary`,
 # `recording_decode` and `compare_metadata` for real without the toolchain.
 _NPU_LLM_SCRIPT = r'''
 """npu_export stages 1-4 for one LLM checkpoint, with calibration from its training data and
-the dead last-layer KV inputs retyped. Reads JSON spec from argv[1]; writes spec["answer"]:
-  {"ok": true, "calibration", "socs": {soc: {packed, kv_types, ops, stamp, qairt, metadata}},
-   "versions", "stage_s", "dead_kv"}
-  or {"ok": false, "cause", "reason"}; exits 0 for the first and 3 for the second.
+the dead last-layer KV inputs retyped. Two halves, each in its own environment, named by
+spec["half"]. Reads JSON spec from argv[1]; writes spec["answer"]:
+  quantize (stages 1-3): {"ok": true, "calibration", "stage3", "versions", "stage_s", "dead_kv",
+   "sampler_dropped"}
+  compile (stage 4): {"ok": true, "socs": {soc: {packed, kv_types, ops, stamp, qairt, metadata}},
+   "versions", "stage_s"}
+  or {"ok": false, "cause", "reason"}; exits 0 for the first two and 3 for the last.
 """
 
 import hashlib
@@ -1240,17 +1333,27 @@ KV_PREFIX = "kv_cache_"
 CALIBRATE_KWARGS = {"enable_formatting": False}
 STAMP_BYTES = 250
 QAIRT = re.compile(rb"v(2\.\d+\.\d+\.\d+)")
-VERSIONED = (
-    "litert-torch-nightly",
-    "ai-edge-litert-nightly",
-    "ai-edge-quantizer-nightly",
-    "ai-edge-litert-sdk-qualcomm",
-    "litert-lm-builder",
-    "transformers",
-    "torch",
-    "flatbuffers",
-    "numpy",
-)
+VERSIONED = {
+    "quantize": (
+        "litert-torch",
+        "ai-edge-litert",
+        "litert-quantizer",
+        "litert-converter",
+        "litert-lm-builder",
+        "transformers",
+        "torch",
+        "flatbuffers",
+        "numpy",
+    ),
+    "compile": (
+        "litert-torch-nightly",
+        "ai-edge-litert-nightly",
+        "ai-edge-litert-sdk-qualcomm",
+        "litert-lm-builder",
+        "flatbuffers",
+        "numpy",
+    ),
+}
 
 
 class Refused(Exception):
@@ -1663,16 +1766,60 @@ def _sha(path):
     return h.hexdigest()
 
 
-def main(spec):
+def installed_versions(half):
+    versions = {}
+    for name in VERSIONED[half]:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
+
+
+def timer(stage_s):
+    def timed(name, fn):
+        start = time.time()
+        out = fn()
+        stage_s[name] = round(time.time() - start, 1)
+        return out
+
+    return timed
+
+
+def packed_like_before(kw):
+    """The pack's arguments without the ExecutorMetadata section litert-torch 0.11.1 adds: the
+    compile environment's packer knows no such argument, and the bundles measured on a phone
+    had none."""
+    return {k: v for k, v in kw.items() if k != "executor_metadata_path"}
+
+
+def without_sampler(path, parse, dump):
+    """Takes `sampler_params` out of an LlmMetadata file; returns what it held, as text, or None.
+    litert-torch 0.11.1 writes the checkpoint's own there and 0.10.0.dev20260926 wrote none, and
+    an application that names no sampler would begin to sample (`export.ExportRequest`,
+    `drops_sampler`)."""
+    with open(path, "rb") as f:
+        meta = parse(f.read())
+    if not meta.HasField("sampler_params"):
+        return None
+    held = " ".join(str(meta.sampler_params).split())
+    meta.ClearField("sampler_params")
+    with open(path, "wb") as f:
+        f.write(dump(meta))
+    return held
+
+
+def quantize_half(spec):
     import copy
 
     import flatbuffers
     import numpy as np
     from ai_edge_litert import schema_py_generated as s
+    from google.protobuf import text_format
+    from litert_lm_builder.runtime.proto import llm_metadata_pb2
     from transformers import AutoTokenizer
     from litert_torch.generative.export_hf.experimental.calib import quantize as qmod
     from litert_torch.generative.export_hf.experimental.calib import sampling_executor as sx
-    from litert_torch.generative.export_hf.experimental.litertlm_bundle import litertlm_bundle as lb
     from litert_torch.generative.export_hf.experimental.npu_export import stages
     from litert_torch.generative.export_hf.experimental.npu_export.config_manager import (
         build_pipeline_config,
@@ -1712,16 +1859,15 @@ def main(spec):
         with open(stage1, "w", encoding="utf-8") as f:
             json.dump(spec["stage1_recipe"], f)
 
-    def config(soc):
-        return build_pipeline_config(
-            model_id=spec["model"], target_vendor="qualcomm", target_soc=soc,
-            prefill_lengths=[spec["prefill_length"]], cache_length=spec["cache_length"],
-            max_calibration_decode_steps=spec["decode_steps"],
-            weight_quantization_recipe=stage1, calibration_dataset_format="jsonl",
-            calibration_eval_task_names="ALL", use_float_input_output_normalizer=False,
-            skip_mlir_passes=True, use_profiler_based_calibration=True,
-            enable_min_max_calibration_update=True, calibration_range_scale=1.0,
-        )
+    cfg = build_pipeline_config(
+        model_id=spec["model"], target_vendor="qualcomm", target_soc=spec["socs"][0],
+        prefill_lengths=[spec["prefill_length"]], cache_length=spec["cache_length"],
+        max_calibration_decode_steps=spec["decode_steps"],
+        weight_quantization_recipe=stage1, calibration_dataset_format="jsonl",
+        calibration_eval_task_names="ALL", use_float_input_output_normalizer=False,
+        skip_mlir_passes=True, use_profiler_based_calibration=True,
+        enable_min_max_calibration_update=True, calibration_range_scale=1.0,
+    )
 
     def load(path):
         raw = open(path, "rb").read()
@@ -1740,7 +1886,14 @@ def main(spec):
                 b.offset, b.size = 0, 0
         return raw, m
 
-    dead = {}
+    dead, sampler = {}, {}
+
+    def parse_metadata(raw):
+        # The unpacker writes the section as text.
+        return text_format.Parse(raw, llm_metadata_pb2.LlmMetadata())
+
+    def dump_metadata(meta):
+        return text_format.MessageToString(meta).encode("utf-8")
 
     def packed_with_fix(original):
         def pack(**kw):
@@ -1759,19 +1912,17 @@ def main(spec):
                 builder = flatbuffers.Builder(len(raw) + (1 << 20))
                 builder.Finish(m.Pack(builder), file_identifier=b"TFL3")
                 open(path, "wb").write(builder.Output())
-            return original(**kw)
+            if kw.get("llm_metadata_path"):
+                sampler["dropped"] = without_sampler(
+                    kw["llm_metadata_path"], parse_metadata, dump_metadata
+                )
+            return original(**packed_like_before(kw))
         return pack
 
     qmod.litertlm_utils.pack_litertlm = packed_with_fix(qmod.litertlm_utils.pack_litertlm)
-    kwargs = exporter_kwargs(spec["flags"])
-    cfg = config(spec["socs"][0])
+    kwargs = {**spec["settings"], **exporter_kwargs(spec["flags"])}
     stage_s = {}
-
-    def timed(name, fn):
-        start = time.time()
-        out = fn()
-        stage_s[name] = round(time.time() - start, 1)
-        return out
+    timed = timer(stage_s)
 
     decoded = []
     recording_decode(sx.Executor, decoded)
@@ -1788,6 +1939,30 @@ def main(spec):
     calibration["decode"] = decode_summary(decoded, spec["decode_steps"])
     stage3 = os.path.join(work, "stage3.litertlm")
     timed("stage3", lambda: stages.npu_quantize(cfg, stage1, stage3, calib_result))
+    return {"ok": True, "calibration": calibration, "stage3": stage3,
+            "versions": installed_versions("quantize"), "stage_s": stage_s, "dead_kv": dead,
+            "sampler_dropped": sampler.get("dropped")}
+
+
+def compile_half(spec):
+    from ai_edge_litert import schema_py_generated as s
+    from litert_torch.generative.export_hf.experimental.litertlm_bundle import litertlm_bundle as lb
+    from litert_torch.generative.export_hf.experimental.npu_export import stages
+    from litert_torch.generative.export_hf.experimental.npu_export.config_manager import (
+        build_pipeline_config,
+    )
+
+    type_names = {v: k for k, v in vars(s.TensorType).items() if not k.startswith("_")}
+    work, stage3 = spec["work"], spec["stage3"]
+    stage_s = {}
+    timed = timer(stage_s)
+
+    def config(soc):
+        return build_pipeline_config(
+            model_id=spec["model"], target_vendor="qualcomm", target_soc=soc,
+            prefill_lengths=[spec["prefill_length"]], cache_length=spec["cache_length"],
+        )
+
     reference = lb.unpack_litertlm(stage3, os.path.join(work, "unpacked-stage3"))
     main_signatures, _ = compiled_signatures(spec["prefill_length"])
     aux_before = (
@@ -1834,21 +2009,18 @@ def main(spec):
                 "compiled",
                 f"{soc}: the compiled bundle cannot be read: {type(exc).__name__}: {exc}",
             ) from exc
-    versions = {}
-    for name in VERSIONED:
-        try:
-            versions[name] = importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            versions[name] = None
+    versions = installed_versions("compile")
     versions["qairt"] = sorted({entry["qairt"] for entry in socs.values()})
-    return {"ok": True, "calibration": calibration, "socs": socs, "versions": versions,
-            "stage_s": stage_s, "dead_kv": dead}
+    return {"ok": True, "socs": socs, "versions": versions, "stage_s": stage_s}
+
+
+HALVES = {"quantize": quantize_half, "compile": compile_half}
 
 
 if __name__ == "__main__":
     spec = json.load(open(sys.argv[1], encoding="utf-8"))
     try:
-        answer, code = main(spec), 0
+        answer, code = HALVES[spec["half"]](spec), 0
     except Refused as exc:
         answer, code = {"ok": False, "cause": exc.cause, "reason": str(exc)}, 3
     except Exception as exc:

@@ -1,6 +1,6 @@
 """`convert litertlm --npu` for an LLM checkpoint (`litetune.llm_npu`).
 
-The script that runs inside `envs.NPU_LLM` imports only the standard library at its top level,
+The script whose halves run in `envs.EXPORT` and `envs.NPU_LLM` imports only the standard library,
 so its decision functions -- the dead-KV retype, the KV quantization check, the calibration
 plan, the exporter flags, the compiled-graph check -- run here for real on synthetic inputs.
 The run itself is driven with a stand-in for `StageEnv.run` (`FakeRun`) that writes the answer
@@ -10,6 +10,7 @@ toolchain fakes do.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -153,7 +154,7 @@ def test_an_unmeasured_family_is_refused(family):
 # ---------------------------------------------------------------------------
 
 
-def test_the_environment_is_the_older_exporter_plus_the_qualcomm_sdk_on_linux_x86_64():
+def test_the_compile_environment_is_the_qualcomm_sdk_and_its_exporter_on_linux_x86_64():
     env = envs.NPU_LLM
     assert "litert-torch-nightly==0.10.0.dev20260926" in env.requirements
     assert {"ai-edge-litert-sdk-qualcomm==2.3.0", "flatbuffers==25.12.19"} <= set(env.requirements)
@@ -737,16 +738,25 @@ def _good_answer(work: Path, socs=("SM8750",)) -> dict[str, Any]:
         "ok": True,
         "calibration": CALIBRATION,
         "socs": entries,
-        "versions": {"litert-torch-nightly": "0.10.0.dev20260926"},
+        "stage3": _stage3(work),
+        "versions": {"litert-lm-builder": "0.18.0"},
         "stage_s": {"stage1": 1.0},
         "dead_kv": {"changed": [{"input": "kv_cache_k_17"}]},
+        "sampler_dropped": "type: TOP_P k: 64",
     }
+
+
+def _stage3(work: Path) -> str:
+    path = work / "stage3.litertlm"
+    path.write_bytes(b"stage 3")
+    return str(path)
 
 
 @dataclass
 class FakeRun:
-    """`StageEnv.run`: answers the NPU script with `make(spec)` (a good answer by default),
-    and the chat-template script as the other toolchain fakes do."""
+    """`StageEnv.run`: answers either half of the NPU script with `make(spec)` (a good answer,
+    which carries both halves' keys, by default), and the chat-template script as the other
+    toolchain fakes do."""
 
     make: Any = None
     returncode: int = 0
@@ -754,14 +764,22 @@ class FakeRun:
     chat_template: object = "{%- for m in messages %}{{ m.content }}{% endfor %}"
     specs: list[dict[str, Any]] = field(default_factory=list)
     timeouts: list[int] = field(default_factory=list)
+    envs: list[str] = field(default_factory=list)
 
-    def __call__(self, args, timeout: int = 0, **kwargs) -> subprocess.CompletedProcess:
+    # A method when set on the class, so that it sees which environment it ran in.
+    def __get__(self, env, owner=None):
+        return self if env is None else functools.partial(self, _env=env)
+
+    def __call__(
+        self, args, timeout: int = 0, _env: Any = None, **kwargs
+    ) -> subprocess.CompletedProcess:
         if str(args[1]).endswith(("compose_template.py", "conversation_template.py")):
             return run_compose_script(args, timeout, self.chat_template)[0]
         assert str(args[1]).endswith("npu_llm.py"), args
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.specs.append(spec)
         self.timeouts.append(timeout)
+        self.envs.append(_env.name if _env is not None else "")
         if self.raises is not None:
             raise self.raises
         answer = (self.make or (lambda s: _good_answer(Path(s["work"]), s["socs"])))(spec)
@@ -813,14 +831,19 @@ def test_a_bundle_is_published_with_its_report(monkeypatch, tmp_path, ready_env)
     fake = FakeRun()
     result = _run(tmp_path, _checkpoint(tmp_path), ("SM8750", "SM8650"), fake, monkeypatch)
     assert result.outcome is Outcome.PASSED, result.as_dict()["checks"]
-    spec = fake.specs[0]
+    spec, compiled = fake.specs
+    assert (spec["half"], compiled["half"]) == ("quantize", "compile")
+    assert fake.envs == [envs.EXPORT.name, envs.NPU_LLM.name]
+    assert compiled["stage3"].endswith("stage3.litertlm")
+    assert compiled["socs"] == ["SM8750", "SM8650"] and compiled["cache_length"] == 1024
+    assert spec["settings"] == llm_npu.NPU_EXPORTER_SETTINGS
     assert spec["flags"] == ["--litert_lm_model_type_override=gemma3", "--externalize_embedder"]
     assert spec["chat_template"] is None
     assert spec["socs"] == ["SM8750", "SM8650"] and spec["prompt_limit_tokens"] == 896
     assert spec["prompt_mode"] == "runtime_rendered" and spec["prefill_length"] == 128
     assert spec["short"] == spec["long"] == 32 and spec["decode_steps"] == 128
     assert spec["model"] == str(tmp_path / "tuned")
-    assert fake.timeouts == [llm_npu.NPU_LLM_TIMEOUT_S]
+    assert fake.timeouts[0] == llm_npu.NPU_LLM_TIMEOUT_S
     for soc in ("SM8750", "SM8650"):
         model = tmp_path / "out" / f"npu-{soc}" / "model.litertlm"
         report = json.loads((model.parent / REPORT_NAME).read_text())
@@ -830,7 +853,12 @@ def test_a_bundle_is_published_with_its_report(monkeypatch, tmp_path, ready_env)
         assert report["longest_calibrated_tokens"] == 890 and report["calibration"] == CALIBRATION
         assert report["family_measured"] == FAMILIES["gemma-3-text"]
         assert report["dead_kv"] == {"changed": [{"input": "kv_cache_k_17"}]}
+        assert report["sampler_dropped"] == "type: TOP_P k: 64"
         assert report["request"]["cache_length"] == 1024
+        environments = report["request"]["environments"]
+        assert environments["quantize"]["identity"] == envs.EXPORT.identity
+        assert environments["compile"]["identity"] == envs.NPU_LLM.identity
+        assert set(report["versions"]) == {"quantize", "compile"}
         assert NOT_VERIFIED in report["limitations"]
         assert any("longer than 890 tokens" in t for t in report["limitations"])
         assert report["npu"]["stamp"] == ["Qualcomm", soc] and report["npu"]["qairt"]
@@ -893,7 +921,7 @@ def test_the_cache_length_reaches_the_script_and_an_unmeasured_one_is_a_limitati
         timeout_s=77,
     )
     assert fake.specs[0]["cache_length"] == 512 and fake.specs[0]["prompt_limit_tokens"] == 384
-    assert fake.timeouts == [77]
+    assert fake.timeouts[0] == 77 and 0 < fake.timeouts[1] <= 77
     assert any("cache_length 512 has not been measured" in t for t in result.limitations)
 
 
@@ -974,6 +1002,94 @@ def test_every_answer_guard_is_a_run_failure(monkeypatch, tmp_path, ready_env, f
     assert check.outcome is Outcome.UNCHECKED and check.detail.startswith("run:")
     assert said in check.detail
     assert not (tmp_path / "out" / "npu-SM8750").exists()
+
+
+def test_the_compile_half_gets_what_the_quantize_half_left_of_the_time(
+    monkeypatch, tmp_path, ready_env
+):
+    now = [1000.0]
+    monkeypatch.setattr(llm_npu.time, "monotonic", lambda: now[0])
+
+    def make(spec):
+        now[0] += 60
+        return _good_answer(Path(spec["work"]), spec["socs"])
+
+    fake = FakeRun(make=make)
+    result = _run(
+        tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch, timeout_s=100
+    )
+    assert result.outcome is Outcome.PASSED and fake.timeouts == [100, 40]
+    (tmp_path / "again").mkdir()
+    fake = FakeRun(make=make)
+    result = _run(
+        tmp_path / "again",
+        _checkpoint(tmp_path / "again"),
+        fake=fake,
+        monkeypatch=monkeypatch,
+        timeout_s=60,
+    )
+    assert len(fake.specs) == 1
+    check = _check(result, llm_npu.NPU_COMPILE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert check.detail == "run: compile: the export did not finish within 60s"
+
+
+def test_nothing_is_compiled_when_the_quantized_bundle_is_not_there(
+    monkeypatch, tmp_path, ready_env
+):
+    def make(spec):
+        return {**_good_answer(Path(spec["work"])), "stage3": str(tmp_path / "gone")}
+
+    fake = FakeRun(make=make)
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch)
+    check = _check(result, llm_npu.NPU_COMPILE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED and "gone, not there" in check.detail
+    assert [s["half"] for s in fake.specs] == ["quantize"]
+
+
+def test_the_family_flags_win_over_the_npu_settings_and_no_executor_metadata_is_packed(script):
+    settings = llm_npu.NPU_EXPORTER_SETTINGS
+    assert settings["target"] == "npu:qualcomm" and settings["externalize_weights"] is False
+    assert 'kwargs = {**spec["settings"], **exporter_kwargs(spec["flags"])}' in (
+        llm_npu._NPU_LLM_SCRIPT
+    )
+    given = {"prefilldecode_model_path": "a", "executor_metadata_path": "b"}
+    assert script["packed_like_before"](given) == {"prefilldecode_model_path": "a"}
+    assert set(script["HALVES"]) == set(script["VERSIONED"]) == {"quantize", "compile"}
+
+
+class _Metadata:
+    def __init__(self, sampler):
+        self.sampler_params = sampler
+
+    def HasField(self, name):
+        assert name == "sampler_params"
+        return self.sampler_params is not None
+
+    def ClearField(self, name):
+        assert name == "sampler_params"
+        self.sampler_params = None
+
+
+def test_the_sampler_is_taken_out_of_the_metadata_and_reported(script, tmp_path):
+    path = tmp_path / "meta.pbtext"
+    path.write_bytes(b"with a sampler")
+    metas = []
+
+    def parse(raw):
+        assert raw == b"with a sampler"
+        metas.append(_Metadata("type: TOP_P\nk: 64\n"))
+        return metas[-1]
+
+    def dump(meta):
+        assert meta.sampler_params is None
+        return b"without"
+
+    assert script["without_sampler"](path, parse, dump) == "type: TOP_P k: 64"
+    assert path.read_bytes() == b"without"
+    assert script["without_sampler"](path, lambda raw: _Metadata(None), dump) is None
+    assert path.read_bytes() == b"without"
+    assert 'sampler["dropped"] = without_sampler(' in llm_npu._NPU_LLM_SCRIPT
 
 
 def _link_failing_for(target_part, error):
@@ -1288,7 +1404,7 @@ def test_llm_npu_refuses_the_flags_it_does_not_read(tmp_path, capsys, extra):
 _FLOAT_REFUSAL = (
     "--npu builds float weights nowhere: it runs litert-torch's Qualcomm A16W8 path, whose "
     "vendor config sets a16w8: True and allow_float_operations: False "
-    "(npu_export/configs/vendor_configs.py, litert-torch-nightly 0.10.0.dev20260926), and a "
+    "(npu_export/configs/vendor_configs.py, litert-torch 0.11.1), and a "
     "float stage 1 has not been tried through it. --npu exports int8 weights (dynamic_wi8_afp32, "
     "then A16W8 static quantization); pass --recipe int8, --recipe int4 or no --recipe"
 )
