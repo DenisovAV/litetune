@@ -1855,7 +1855,10 @@ def test_the_scripts_pin_the_processor_before_lerobot_builds_it(monkeypatch, tmp
     built: list[Any] = []
     processor_groot = types.SimpleNamespace(
         GROOT_N1_7_BACKBONE_MODEL="nvidia/Cosmos-Reason2-2B",
-        _build_n1_7_processor=lambda model_name: built.append(model_name) or "processor",
+        # LeRobot 0.7.1's signature.
+        _build_n1_7_processor=lambda model_name, trust_remote_code=False: (
+            built.append((model_name, trust_remote_code)) or "processor"
+        ),
     )
     fetched: list[dict[str, Any]] = []
 
@@ -1876,9 +1879,11 @@ def test_the_scripts_pin_the_processor_before_lerobot_builds_it(monkeypatch, tmp
     ns = _namespace(vla_verify.GROOT_CLOSED_LOOP_SCRIPT)
     assert ns["groot_processor_revision"]("nvidia/Cosmos-Reason2-2B") == "c" * 40
     ns["groot_pin_processor"]("nvidia/Cosmos-Reason2-2B", "c" * 40)
-    assert processor_groot._build_n1_7_processor("nvidia/Cosmos-Reason2-2B") == "processor"
+    # As its preprocessor step calls it (`processor_groot.py`, 0.7.1).
+    step = {"trust_remote_code": True}
+    assert processor_groot._build_n1_7_processor("nvidia/Cosmos-Reason2-2B", **step) == "processor"
     assert fetched[0]["revision"] == "c" * 40 and "*.json" in fetched[0]["patterns"]
-    assert built == [str(tmp_path / "snapshots" / ("c" * 40))]
+    assert built == [(str(tmp_path / "snapshots" / ("c" * 40)), True)]
     with pytest.raises(RuntimeError, match="pinned"):
         processor_groot._build_n1_7_processor("someone/else")
     # Both the listing and every child pin it before LeRobot builds the processor.

@@ -2302,7 +2302,7 @@ _RELEASES = (
         files=("bddl-1.0.1.tar.gz",),
         source_build_on=linux_x86_64,
         source_build=(
-            "it is published as a source distribution only, and hf-libero 0.1.5 requires "
+            "it is published as a source distribution only, and hf-libero 0.1.6 requires "
             "exactly this version"
         ),
     ),
