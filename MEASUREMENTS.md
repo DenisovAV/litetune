@@ -6083,6 +6083,19 @@ versions and float reference of the section above, 400 episodes a side:
   LiteRT file one, `libero_goal` 9, 5 against 8.
 - **Which files.** The development scripts the recipe comes from made both: the ONNX one with the
   400 steps `convert` takes, the LiteRT one with 120 steps at 2e-4.
+- **`convert`'s own files against those**, made on an Apple M5 Pro's GPU in 55 (ONNX) and 59 (LiteRT)
+  minutes, 349 and 283 MB: mean distance to the float policy's actions over the first 10 steps of a
+  chunk, on 127 frames of 84 held-out episodes no file was fitted on, 39 tasks, 50 of the frames
+  from two of them ("pick up the black bowl on the stove…" and "turn on the stove"):
+
+  | format | `convert`'s file | the file LIBERO ran | difference, 95% over episodes |
+  |---|---|---|---|
+  | ONNX | 0.0319 | 0.0314 | +0.0006 ±0.0023 *(unresolved)* |
+  | LiteRT | 0.0462 | 0.0519 | −0.0057 ±0.0035 |
+
+- **On the Mac's GPU** `convert`'s LiteRT file runs fully accelerated, with constant tensor sharing:
+  offline `verify`, 2 held-out episodes and 10 chunks, mean / max |Δ| 0.045 / 0.55 there and
+  0.046 / 0.39 on the CPU, normalised units.
 
 ### ONNX int8 at `accuracy_level` 4
 
