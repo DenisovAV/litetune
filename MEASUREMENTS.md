@@ -31,7 +31,8 @@ then. From 0.11.0 on, write `litetune convert litertlm ...` to reproduce them.
 Every paired interval here follows litetune 0.12.3's rule, recomputed from its n and its
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
 two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
-averages over seeds in "A LoRA on a 4-bit base (QLoRA)" have intervals of their own, named there.
+averages over seeds in "Training on torch 2.15.0 and transformers 5.27.1" and "A LoRA on a 4-bit
+base (QLoRA)" have intervals of their own, named there.
 
 ## Which runtime a number was taken on
 
@@ -5843,6 +5844,28 @@ weight. Counted the same way, `Qwen/Qwen3-30B-A3B` is refused too: 29.6 of its 3
   templates, has not been measured.
 - On a smaller GPU, whether a base that fits leaves room for your rows is not
   predicted: `tune` compares the weights, and at least 1 GiB, with the GPU's total memory.
+
+## Training on torch 2.15.0 and transformers 5.27.1
+
+The fine-tunes `tune` makes on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against those made
+on torch 2.5.1, transformers 5.16.1 and peft 0.20.0 (2026-12-21, one A100 40 GB, LoRA, the same
+data and seeds). Text rows are the 600 held-out banking77 rows, 2,400 training rows, one epoch;
+both stacks' merged checkpoints were scored in one environment, bfloat16, greedy. Intervals are
+a bootstrap over the held-out rows of the mean over seeds.
+
+| base | exact match by seed 0 / 1 / 2, before | now | now − before (95%) |
+|---|---|---|---|
+| gemma-3-270m-it | 0.6683 / 0.6483 / 0.6650 | 0.6900 / 0.6533 / 0.6483 | +0.0033 [−0.0083, +0.0144] |
+| LFM2.5-350M | 0.7517 / 0.7667 / 0.6967 | 0.7683 / 0.7400 / 0.7133 | +0.0022 [−0.0106, +0.0156] |
+| Qwen3.5-0.8B | 0.7817 / 0.7683 / 0.7050 | 0.7833 / 0.7600 / 0.7150 | +0.0011 [−0.0106, +0.0128] |
+
+Gemma 4 E2B on sound clips, seed 0: 618 of 656 held-out clips right, 619 before: −0.0015
+±0.0090, 9 discordant, unresolved. On the 300 beans pictures, seed 1: 0.9467, where the stack before gave 0.9600.
+
+**transformers' Hub kernels are off.** From 5.26.0 transformers downloads replacement layers from
+the Hub when it loads a model on an NVIDIA GPU, unless `USE_HUB_KERNELS=NO`. litetune sets that for
+every stage: those layers are outside the pinned environment. With them, the LFM2.5-350M tunes
+took 82 s; without them 59 s, against 60 s on the stack before under the same load.
 
 ## A robot policy: SmolVLA in LIBERO
 
