@@ -3827,8 +3827,8 @@ RUNTIME = StageEnv(
         # assumed to reproduce each other's answers -- 0.17.1 did not reproduce
         # 0.16.1's (MEASUREMENTS.md, "Which runtime a number was taken on") --
         # so every number records the one it ran on.
-        "litert-lm==0.20.0",
-        "numpy==2.0.2",  # last of the 2.0 line; `<2.1` is a bound, not a pin
+        "litert-lm==0.21.0",
+        "numpy==2.5.5",
     ),
     # litert-lm dlopen()s a native library that links vulkan unconditionally,
     # even for the CPU backend. Without it every invocation -- `--help`
@@ -3861,7 +3861,7 @@ EXPORT = StageEnv(
         # The version `TRAIN` pins, so a checkpoint is exported by the
         # transformers that trained it; unpinned, it resolved to 5.17.0.
         "transformers==5.27.1",
-        "numpy==2.2.6",
+        "numpy==2.5.5",
     ),
     system_requirements=("libvulkan1",),
 )
@@ -3918,7 +3918,7 @@ TRAIN_VISION = StageEnv(
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     ),
 )
 
@@ -3932,7 +3932,7 @@ TRAIN_AUDIO = StageEnv(
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     ),
 )
 
@@ -4133,10 +4133,10 @@ EMBED_EXPORT = StageEnv(
     requirements=(
         "litert-lm-builder==0.21.0",
         "absl-py==2.5.1",
-        "numpy==2.0.2",
-        "huggingface-hub==1.33.0",
-        "protobuf==7.36.2",
-        "flatbuffers==25.12.19",
+        "numpy==2.5.5",
+        "huggingface-hub==2.8.0",
+        "protobuf==7.37.1",
+        "flatbuffers==26.12.11",
         "ai-edge-litert==2.3.0",
     ),
 )
@@ -4266,10 +4266,10 @@ ONNX_EXPORT = StageEnv(
     name="onnx-export",
     requirements=(
         *ONNX_RUNTIME.requirements,
-        "torch==2.15.0",
-        "transformers==5.26.0",
-        "onnx==1.23.2",
-        "onnx-ir==1.1.0",
+        "torch==2.16.0",
+        "transformers==5.27.1",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
     ),
 )
@@ -4317,14 +4317,14 @@ VLA = StageEnv(
         "peft==0.22.0",
         "accelerate==1.16.0",
         "num2words==0.5.14",
-        "huggingface-hub==2.6.0",
+        "huggingface-hub==2.8.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
-        "numpy==2.2.6",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
-        "onnx==1.23.2",
+        "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
         "onnxruntime==1.32.0",
@@ -4385,21 +4385,21 @@ VLA_LITERT_EXPORT = StageEnv(
         "safetensors==0.8.0",
         "accelerate==1.16.0",
         "num2words==0.5.14",
-        "huggingface-hub==2.6.0",
-        "numpy==2.2.6",
+        "huggingface-hub==2.8.0",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
         "torchcodec==0.17.0",
         "av==15.1.0",
         "litert-torch==0.11.1",
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.12.1",
-        "jaxlib==0.12.1",
+        "jax==0.12.2",
+        "jaxlib==0.12.2",
     ),
     python_floor=(3, 12),
 )
@@ -4436,9 +4436,9 @@ VLA_GROOT = StageEnv(
         "accelerate==1.16.0",
         "huggingface-hub==1.33.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
-        "numpy==2.2.6",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
         "diffusers==0.39.0",
@@ -4447,14 +4447,14 @@ VLA_GROOT = StageEnv(
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.12.1",
-        "jaxlib==0.12.1",
+        "jax==0.12.2",
+        "jaxlib==0.12.2",
         # `convert onnx` of a GR00T policy and `verify` of its ONNX folder (`vla_groot_onnx`):
         # the exporter and runtime at VLA's versions. These requirements with them resolved with
         # every pin above held (2026-12-17, Python 3.12: installed by uv on macOS arm64, where the
         # export ran with torch 2.14.1's dynamo exporter; `uv pip compile` for manylinux_2_28
         # x86-64, for these and for VLA_GROOT_SIM's).
-        "onnx==1.23.2",
+        "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
         "onnxruntime==1.32.0",

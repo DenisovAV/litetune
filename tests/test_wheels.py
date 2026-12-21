@@ -101,14 +101,14 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
 @pytest.mark.parametrize(
     ("env", "name", "minor", "blocking"),
     [
-        # Linux x86-64 on glibc 2.35: everything to 3.12, and numpy stops
-        # runtime at 3.13 and export at 3.14. Train installs on 3.12 to 3.14.
+        # Linux x86-64 on glibc 2.35: runtime, export and train install on 3.12 to 3.14.
         (envs.RUNTIME, "linux_x86_64", 12, []),
         (envs.EXPORT, "linux_x86_64", 12, []),
         (envs.TRAIN, "linux_x86_64", 12, []),
-        (envs.RUNTIME, "linux_x86_64", 13, ["numpy==2.0.2"]),
+        (envs.RUNTIME, "linux_x86_64", 13, []),
+        (envs.RUNTIME, "linux_x86_64", 14, []),
         (envs.EXPORT, "linux_x86_64", 13, []),
-        (envs.EXPORT, "linux_x86_64", 14, ["numpy==2.2.6"]),
+        (envs.EXPORT, "linux_x86_64", 14, []),
         (envs.TRAIN, "linux_x86_64", 13, []),
         (envs.TRAIN, "linux_x86_64", 14, []),
         (envs.TRAIN, "linux_aarch64", 13, []),
@@ -123,6 +123,7 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
                 "ai-edge-litert==2.4.1",
                 "litert-converter==0.6.0",
                 "litert-lm-api==0.21.0",
+                "numpy==2.5.5",
             ],
         ),
         (
@@ -136,12 +137,12 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.EXPORT, "linux_x86_64_glibc_2_27", 12, []),
         (envs.TRAIN, "linux_x86_64_glibc_2_27", 12, ["torch==2.15.0"]),
         # musl: nothing, not even the runtime's own library.
-        (envs.RUNTIME, "musl_x86_64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "musl_x86_64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "musl_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         # Apple Silicon: macOS 12 for what carries litert-lm-api, 14 for train.
         (envs.EXPORT, "macosx_arm64", 12, []),
         (envs.TRAIN, "macosx_arm64", 13, []),
-        (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "macosx_12_arm64", 12, ["torch==2.15.0"]),
         (envs.RUNTIME, "macosx_12_arm64", 12, []),
         (envs.EXPORT, "macosx_12_arm64", 12, []),
@@ -150,11 +151,11 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.TRAIN, "win_amd64", 12, []),
         (envs.EXPORT, "win_amd64", 12, ["litert-converter==0.6.0"]),
         (envs.TRAIN, "win_amd64", 13, []),
-        # Windows on ARM64 and 32-bit Windows: no stage at all.
-        (envs.RUNTIME, "win_arm64", 12, ["litert-lm-api==0.20.0", "numpy==2.0.2"]),
+        # Windows on ARM64: the runtime installs, train does not. 32-bit Windows: no stage at all.
+        (envs.RUNTIME, "win_arm64", 12, []),
         (envs.TRAIN, "win_arm64", 12, ["torch==2.15.0"]),
         (envs.TRAIN, "win_arm64", 13, ["torch==2.15.0"]),
-        (envs.RUNTIME, "win32", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "win32", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "win32", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         (
             envs.EXPORT,
@@ -170,13 +171,13 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.RUNTIME, "linux_aarch64", 12, []),
         (envs.EXPORT, "linux_aarch64", 12, ["litert-converter==0.6.0"]),
         # Intel macOS: neither the runtime's native library nor torch.
-        (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "macosx_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         # The Intel NPU convert on Windows x64 needs both of its environments, and they meet
-        # at 3.12 only: embed-export's numpy 2.0.2 has no wheel from 3.13, npu-intel's numpy
-        # 2.5.4 none below 3.12. The Intel SDK is a source distribution built for Windows.
+        # from 3.12: npu-intel's numpy has no wheel below 3.12. The Intel SDK is a source
+        # distribution built for Windows.
         (envs.EMBED_EXPORT, "win_amd64", 12, []),
-        (envs.EMBED_EXPORT, "win_amd64", 13, ["numpy==2.0.2"]),
+        (envs.EMBED_EXPORT, "win_amd64", 13, []),
         (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.4"]),
         (envs.NPU_INTEL, "win_amd64", 12, []),
         (envs.NPU_INTEL, "win_amd64", 13, []),
@@ -309,7 +310,7 @@ def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_n
     assert envs.TRAIN_VISION.requirements == (
         *envs.TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     )
     assert envs.EXPORT_VISION.requirements == (*envs.EXPORT.requirements, "torchvision==0.29.2")
     assert envs.TRAIN_VISION.identity != envs.TRAIN.identity
@@ -330,10 +331,10 @@ def test_the_onnx_environments_install_from_python_3_11(env, name, minor):
 
 def test_the_onnx_environments_refuse_python_3_10_by_their_wheels():
     assert _blocking(envs.ONNX_RUNTIME, "linux_x86_64", 10) == _ONNX_FLOOR
-    assert _blocking(envs.ONNX_EXPORT, "linux_x86_64", 10) == sorted(
-        [*_ONNX_FLOOR, "torch==2.15.0"]
-    )
-    assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == sorted([*_ONNX_FLOOR, "torch==2.15.0"])
+    # onnx 1.24.0 and torch 2.16.0 publish no cp310 wheel either.
+    export_floor = sorted([*_ONNX_FLOOR, "onnx==1.24.0", "torch==2.16.0"])
+    assert _blocking(envs.ONNX_EXPORT, "linux_x86_64", 10) == export_floor
+    assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == export_floor
 
 
 _CUDA_ONLY = [
@@ -407,10 +408,10 @@ def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolcha
     )
     pinned = {canonical(n): v for n, v in map(wheels.pin, envs.ONNX_EXPORT.requirements)}
     assert {k: pinned[k] for k in ("torch", "transformers", "onnx", "onnx-ir", "onnxscript")} == {
-        "torch": "2.15.0",
-        "transformers": "5.26.0",
-        "onnx": "1.23.2",
-        "onnx-ir": "1.1.0",
+        "torch": "2.16.0",
+        "transformers": "5.27.1",
+        "onnx": "1.24.0",
+        "onnx-ir": "1.2.0",
         "onnxscript": "0.7.2",
     }
 
