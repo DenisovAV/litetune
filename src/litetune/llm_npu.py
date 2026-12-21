@@ -257,13 +257,13 @@ DEVICE_RUNS: dict[str, str] = {
     "SM8750": (
         "one Galaxy S25 Ultra's NPU ran, on 2026-11-02, bundles `convert litertlm --npu` built "
         "with litert-torch-nightly 0.10.0.dev20260926 (cache_length 1024), against float32 "
-        "references: gemma-3-270m-it, Qwen3-0.6B and MiniCPM5-1B on needle prompts of two "
-        "prefill chunks and up to the longest calibration prompt and on replies of up to 128 "
-        "tokens; a banking77 fine-tune of Qwen2.5-0.5B-Instruct on 100 intent labels "
-        "only; `verify --backend npu` measured a banking77 fine-tune of each of the four families on that phone model's NPU against its "
-        "float32 model, on 2026-12-05 from that exporter and on 2026-12-21 from litert-torch "
-        "0.11.1, which builds these bundles now. What this family's replies held to is among the "
-        "limitations; MEASUREMENTS.md has the numbers"
+        "references: gemma-3-270m-it, Qwen3-0.6B and MiniCPM5-1B on needle prompts of two prefill "
+        "chunks and up to the longest calibration prompt and on replies of up to 128 tokens; a "
+        "banking77 fine-tune of Qwen2.5-0.5B-Instruct on 100 intent labels only; `verify "
+        "--backend npu` measured a banking77 fine-tune of each of the four families on that phone "
+        "model's NPU against its float32 model, on 2026-12-05 from that exporter and on "
+        "2026-12-21 from litert-torch 0.11.1, which builds these bundles now. What this family's "
+        "replies held to is among the limitations; MEASUREMENTS.md has the numbers"
     ),
 }
 # What a reply held to on that device, per family: put in every report, so that the 128 tokens
