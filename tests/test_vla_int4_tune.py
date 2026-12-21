@@ -247,6 +247,7 @@ def _gpu(kind: str | None, free: float) -> Any:
     [("cuda", 40e9, 4), ("cuda", 23e9, 2), ("cuda", 15e9, 1), ("mps", 30e9, 4), ("mps", 18e9, 2)],
 )
 def test_the_micro_batch_is_the_one_the_free_memory_holds(ns, kind, free, expected):
+    ns["available_memory"] = lambda: 64e9
     assert ns["tuning_device"](_gpu(kind, free), "auto") == (kind, expected)
 
 
@@ -265,6 +266,48 @@ def test_without_a_gpu_that_holds_it_the_mix_is_made_saying_why(ns, kind, free, 
     assert tuned is None and record["tuned"] is False and said in record["reason"]
 
 
+def test_a_macs_gpu_has_no_more_than_the_machine_has_free(ns):
+    ns["available_memory"] = lambda: 19e9
+    assert ns["tuning_device"](_gpu("mps", 40e9), "auto") == ("mps", 2)
+    ns["available_memory"] = lambda: 5e9
+    with pytest.raises(ns["NotTuned"], match="this mps has 5"):
+        ns["tuning_device"](_gpu("mps", 40e9), "auto")
+
+
+def test_a_gpu_that_cannot_be_released_does_not_stop_the_conversion(ns):
+    def broken(torch: Any) -> None:
+        raise RuntimeError("CUDA error: device-side assert triggered")
+
+    ns["release_gpu"] = broken
+    tuned, record = ns["tune_or_reason"](
+        _gpu(None, 0), None, None, {"tune": {"device": "auto"}}, "onnx", 16
+    )
+    assert tuned is None and record["reason"] == "no GPU to tune int4 on"
+    assert record["gpu_not_released"].startswith("RuntimeError: CUDA error")
+
+
+def test_a_failures_record_names_files_and_no_folder(ns):
+    def load() -> Any:
+        raise OSError("[Errno 2] No such file: '/srv/secret-env/lib/model.safetensors'")
+
+    _, record = ns["tune_or_reason"](
+        _gpu("cuda", 80e9), None, load, {"tune": {"device": "auto"}}, "onnx", 16
+    )
+    assert record["reason"].endswith("No such file: 'model.safetensors'")
+    assert any(line.startswith("test_vla_int4_tune.py:") for line in record["traceback"])
+    kept = ns["not_kept"]({}, "at /srv/secret-env/x.py, 3/4 of https and C:\\Users\\me\\y.py")
+    assert kept["reason"] == "at x.py, 3/4 of https and y.py"
+    assert not any(c in json.dumps([record, kept]) for c in ("secret-env", "Users"))
+
+
+def test_tuning_too_slow_for_the_time_limit_is_given_up_early(ns):
+    seen: dict[str, Any] = {}
+    # At 1e-9 s every machine is too slow; the steps after the tenth are not run.
+    tuned, record = _tune(ns, "onnx", seen, max_seconds=1e-9)
+    assert tuned is None and "more than the 0 the time limit leaves it" in record["reason"]
+    assert "checks" not in record
+
+
 def test_a_failure_while_tuning_is_a_reason_not_a_stop(ns):
     def load() -> Any:
         raise OSError("no such policy")
@@ -273,7 +316,7 @@ def test_a_failure_while_tuning_is_a_reason_not_a_stop(ns):
         _gpu("cuda", 80e9), None, load, {"tune": {"device": "auto"}}, "onnx", 16
     )
     assert tuned is None and record["reason"] == "tuning failed: OSError: no such policy"
-    assert "no such policy" in record["traceback"]
+    assert record["traceback"][-1].endswith(" load")
 
 
 def test_the_held_out_episodes_are_a_share_of_every_task_that_can_spare_one(ns):
@@ -363,7 +406,7 @@ def _toy_cal(**tune: Any) -> dict[str, Any]:
         "seed": 0,
         "block": 32,
         "tune": {
-            **vla_int4_tune.tuning_spec(),
+            **vla_int4_tune.tuning_spec(3600),
             "fit_frames": 96,
             "choose_frames": 16,
             "min_episodes": 40,
@@ -646,14 +689,18 @@ def test_the_tuned_graph_is_the_tuned_policy_and_names_no_local_file(ns, tmp_pat
     assert after.keys() == before.keys() and all((after[k] == v).all() for k, v in before.items())
 
 
-@pytest.mark.parametrize("fault", ("export", "held", "parity", "unreached"))
+@pytest.mark.parametrize("fault", ("export", "held", "parity", "signature", "unreached"))
 def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, fault):
     spec, args, export = _onnx_run(ns, tmp_path)
     mix: list[Any] = []
 
     def int4(spec: Any, torch: Any, np: Any, policy: Any, src: Any, dst: Any) -> Any:
         mix.append(src)
-        dst.write_bytes(src.read_bytes())
+        for end in ("", ".data"):
+            if src.with_name(src.name + end).is_file():
+                dst.with_name(dst.name + end).write_bytes(
+                    src.with_name(src.name + end).read_bytes()
+                )
         return {"method": "gptq", "written": {}}
 
     ns["int4"] = int4
@@ -667,6 +714,9 @@ def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, faul
     elif fault == "parity":
         real = ns["parity"]
         ns["parity"] = lambda *a: {**real(*a), "finite": bool(mix)}
+    elif fault == "signature":
+        real_parity = ns["parity"]
+        ns["parity"] = lambda *a: real_parity(*a) if mix else {"probe_inputs": 1}
     else:
         tune = ns["tuned_int4"]
 
@@ -676,10 +726,6 @@ def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, faul
             return tuned, record
 
         ns["tuned_int4"] = without_a_layer
-    external = tmp_path / "fp32" / "model.onnx.data"
-    (tmp_path / "int4").mkdir()
-    if external.is_file():
-        (tmp_path / "int4" / "model.onnx.data").write_bytes(external.read_bytes())
     answer = ns["int4_answer"](spec, *args, export=export)
     assert len(mix) == 1 and mix[0] == tmp_path / "fp32" / "model.onnx"
     tuning = answer["int4_weights"]["tuning"]
@@ -688,9 +734,36 @@ def test_a_tuned_graph_that_is_not_sound_gives_way_to_the_mix(ns, tmp_path, faul
         "export": "RuntimeError: no export",
         "held": "1 packed weight(s) are not in the file",
         "parity": "actions are not finite",
+        "signature": "it does not take the policy's inputs",
         "unreached": "1 layer(s) of the graph were not tuned: b",
     }[fault]
     assert said in tuning["reason"]
+
+
+def test_the_mix_made_after_a_rejected_file_holds_none_of_its_weights(ns, tmp_path):
+    onnx = pytest.importorskip("onnx")
+    spec, args, export = _onnx_run(ns, tmp_path)
+    real, calls = ns["parity"], []
+
+    def parity(*a: Any) -> Any:
+        calls.append(1)
+        return {**real(*a), "finite": len(calls) > 1}
+
+    ns["parity"] = parity
+    answer = ns["int4_answer"](spec, *args, export=export)
+    assert len(calls) == 2 and answer["int4_weights"]["tuning"]["tuned"] is False
+    path = tmp_path / "int4" / "model.onnx"
+    model = onnx.load(str(path), load_external_data=False)
+    ends = [
+        sum(int(e.value) for e in t.external_data if e.key in ("offset", "length"))
+        for t in model.graph.initializer
+        if t.external_data
+    ]
+    lengths = [
+        int(e.value) for t in model.graph.initializer for e in t.external_data if e.key == "length"
+    ]
+    size = path.with_name("model.onnx.data").stat().st_size
+    assert size == max(ends) and size - sum(lengths) < 4096
 
 
 def test_a_smaller_micro_batch_gives_the_same_gradient(ns, monkeypatch):
@@ -809,7 +882,20 @@ def test_the_tuned_policy_is_exported_on_the_readable_grid_and_given_back(tmp_pa
 def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
     ns = _litert(tmp_path, monkeypatch)
     held = {"shipped": 2, "unmatched": [], "absent": [], "not_int4_block32": []}
-    good = {"int4_weights": {"method": "gptq", "bundle_check": held}, "parity": {"finite": True}}
+    ran = {"finite": True, "probe_inputs": 1, "per_input": [{}]}
+    fc, no = "FULLY_CONNECTED", False
+    # lerobot/smolvla_libero's own rows (2026-12-21).
+    rows = [
+        ["EMBEDDING_LOOKUP", "INT8", True, no, no, no, no, 1],
+        [fc, "INT4", True, no, no, True, no, 2],
+        [fc, "INT4", True, True, no, no, no, 163],
+        [fc, "INT8", True, no, True, no, True, 18],
+    ]
+    good = {
+        "int4_weights": {"method": "gptq", "bundle_check": held},
+        "parity": ran,
+        "dtype_audit": {"weights": rows},
+    }
 
     def judged(made: Any) -> Any:
         ns["recipe_answer"] = lambda *a, **kw: made
@@ -817,7 +903,19 @@ def test_a_tuned_litert_file_that_is_not_sound_is_named(tmp_path, monkeypatch):
 
     assert judged(good) == (good, None)
     for bad in (
-        {**good, "parity": {"finite": False}},
+        {**good, "parity": {**ran, "finite": False}},
+        # The signature is not the interface's, and an output of another shape.
+        {**good, "parity": {"probe_inputs": 1}},
+        {**good, "parity": {**ran, "per_input": []}},
+        *(
+            {**good, "dtype_audit": {"weights": [*rows, bad]}}
+            for bad in (
+                [fc, "FLOAT32", no, no, True, no, no, 1],
+                [fc, "INT8", True, no, no, no, no, 1],
+                [fc, "INT4", True, no, no, no, no, 1],
+                ["EMBEDDING_LOOKUP", "FLOAT32", no, no, no, no, no, 1],
+            )
+        ),
         {**good, "int4_weights": {"method": "round_to_nearest", "reason": "refused"}},
         *(
             {**good, "int4_weights": {"method": "gptq", "bundle_check": {**held, **over}}}
@@ -932,6 +1030,8 @@ def test_the_script_is_told_how_to_tune_and_the_operators_device(run, tmp_path, 
     tune = run.spec["calibration"]["tune"]
     assert tune["device"] == "cpu" and tune["phases"] == [[160, 2e-4], [240, 1e-4]]
     assert run.spec["tuned_block"] == 16
+    # Half of the default 8 h: the mix still fits when the tuned file is not kept.
+    assert tune["max_seconds"] == 4 * 3600
 
 
 def test_a_device_litetune_does_not_accept_is_refused_before_anything(run, tmp_path, monkeypatch):

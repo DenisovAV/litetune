@@ -1152,9 +1152,10 @@ with the policy's own data. What is done next depends on the machine, with no fl
   action expert stays int8, for blocks of 32 cannot hold it) and tune what is not an integer (the
   scales, one bias per output, the norms) until the actions are close to the float policy's: 400
   steps of 8 frames, against the float policy on the same frames and noise. It takes CUDA or a
-  Mac's GPU with 14 GB of memory free, and about three quarters of an hour on an M5 Pro. It draws
-  up to 800 frames of twelve episodes a task, and holds out a sixth of those episodes to choose the
-  best step by. The integers stay GPTQ's.
+  Mac's GPU with 14 GB of memory free. On an M5 Pro the whole conversion took 55 minutes in ONNX
+  and 59 in LiteRT; where tuning would take more than half of `--timeout-s`, it is given up and the
+  file is made as without a GPU. It draws up to 800 frames of twelve episodes a task, and holds out
+  a sixth of those episodes to choose the best step by. The integers stay GPTQ's.
 - **Without one, some layers stay at int8.** So does a policy that cannot be tuned: too few
   episodes, or a tuning that brings the actions less than 10% nearer. `int4_weights.tuning` in
   `convert.json` says which was done and why, and so does the int4 check's line.
@@ -1212,7 +1213,7 @@ made from the fp32 export:
 | `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, one float32 scale per row and block of input columns, `accuracy_level` unset, each weight packed once for every flow-matching step that reads it. Tuned on a GPU: every weight in blocks of 16 with a 4-bit zero point each, and the token table int8 with one scale a row. Without a GPU: symmetric blocks of 32, the layers `convert litertlm`'s int4 keeps at int8 in 8 bits, and SmolVLA's 720-wide action expert padded to whole blocks. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
 
 The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
-([above](#int4-by-gptq-for-a-vla-policy)): 256 frames of the training episodes of the split a
+([above](#int4-by-gptq-for-a-vla-policy)), of the training episodes of the split a
 `tune` output records in its `litetune.json`. The graph's weights are the policy's own linear
 layers, each found by its value, so GPTQ's integers go into the file as they are; the
 written file is read back and must hold every packed weight as written, or nothing is published.

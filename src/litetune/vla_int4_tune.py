@@ -47,9 +47,20 @@ TUNING: Final[Mapping[str, Any]] = {
 }
 
 
-def tuning_spec() -> dict[str, Any]:
-    """`TUNING`, with the operator's `LITETUNE_DEVICE`: "cpu" there means no tuning."""
-    return {**TUNING, "device": devices.device_setting(os.environ)}
+# The share of the script's time limit tuning may take: the rest is for the mix, should the tuned
+# file not be kept. Its GPTQ took 4798 s on a Mac mini's CPU (MEASUREMENTS.md, "int4 with int8
+# layers").
+TIME_SHARE: Final = 0.5
+
+
+def tuning_spec(timeout_s: float) -> dict[str, Any]:
+    """`TUNING`, with the operator's `LITETUNE_DEVICE` ("cpu" there means no tuning) and the
+    seconds it may take of the script's `timeout_s`."""
+    return {
+        **TUNING,
+        "device": devices.device_setting(os.environ),
+        "max_seconds": timeout_s * TIME_SHARE,
+    }
 
 
 def tuned(record: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -75,6 +86,9 @@ def tuning_note(record: Mapping[str, Any]) -> str:
 
 
 TUNE_SOURCE: Final = r'''
+import os
+import re
+
 # Free GPU memory asked for a micro-batch of so many frames, most first; below the last, no tuning.
 # lerobot/smolvla_libero's peaked at 25.5, 16.4 and 13.0 GB on a Mac's GPU (2026-12-21).
 MICRO_BATCHES = ((4, 28e9), (2, 18e9), (1, 14e9))
@@ -83,10 +97,36 @@ FRAME_BYTES = 8e9
 # Embedding tables of at least this many values (the token table) are int8 by rows in the ONNX
 # file, and in the policy while it is tuned for one.
 TABLE_VALUES = 4_000_000
+# Steps after which the time the rest will take is known well enough to give up on it.
+PACE_STEPS = 10
 
 
 class NotTuned(Exception):
     """Why int4 keeps some layers at int8 on this machine or with these frames."""
+
+
+def available_memory():
+    """The machine's memory not in use by any program: a Mac's GPU shares it, and Metal counts
+    only what this process holds. psutil is accelerate's own dependency."""
+    import psutil
+
+    return psutil.virtual_memory().available
+
+
+def without_paths(text):
+    """`text` with each absolute path cut to its last part: a record is published, and a path
+    names the machine it was made on."""
+    return re.sub(r"(?<![\w.])(?:[A-Za-z]:)?[\\/](?:[^\s'\":,\\/]+[\\/])+", "", text)
+
+
+def parity_problem(block):
+    """What a parity block says is wrong with a file, or None. A file whose signature or output is
+    not the interface's has not been run on every input."""
+    if len(block.get("per_input") or ()) != block["probe_inputs"]:
+        return "it does not take the policy's inputs or return its actions"
+    if block.get("finite") is not True:
+        return "its actions are not finite"
+    return None
 
 
 def tuning_device(torch, setting):
@@ -97,7 +137,8 @@ def tuning_device(torch, setting):
         device, free = "cuda", torch.cuda.mem_get_info()[0]
     elif torch.backends.mps.is_available():
         device = "mps"
-        free = torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()
+        free = min(torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory(),
+                   available_memory())
     else:
         raise NotTuned("no GPU to tune int4 on")
     for micro, needed in MICRO_BATCHES:
@@ -507,6 +548,7 @@ def tuned_int4(torch, np, core, load_policy, cal, target, block):
         generator = torch.Generator().manual_seed(tune["seed"])
         order, done = [], 0
         stopped = None
+        loop, total = time.time(), sum(steps for steps, _ in tune["phases"])
         for steps, rate in tune["phases"]:
             with torch.no_grad():
                 for p, v in zip(params, best["params"]):
@@ -527,6 +569,13 @@ def tuned_int4(torch, np, core, load_policy, cal, target, block):
                     stopped = f"the gradient was not finite at step {done + i}"
                     break
                 optimizer.step()
+                if done + i == PACE_STEPS:
+                    now = time.time()
+                    whole = now - started + (now - loop) / PACE_STEPS * (total - PACE_STEPS)
+                    if whole > tune["max_seconds"]:
+                        raise NotTuned(f"tuning int4 on this {device} would take about "
+                                       f"{whole / 60:.0f} minutes, more than the "
+                                       f"{tune['max_seconds'] / 60:.0f} the time limit leaves it")
                 if i % tune["check_every"] == 0 or i == steps:
                     check(done + i)
             done += i
@@ -618,16 +667,20 @@ def tune_or_reason(torch, np, load_policy, cal, target, block):
     try:
         out = tuned_int4(torch, np, gptq_core(), load_policy, cal, target, block)
     except NotTuned as exc:
-        out = None, {"tuned": False, "reason": str(exc)}
+        out = None, {"tuned": False, "reason": without_paths(str(exc))}
     except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
         out = None, {"tuned": False,
-                     "reason": f"tuning failed: {type(exc).__name__}: {exc}"[:600],
-                     "traceback": traceback.format_exc()[-1500:]}
-    release_gpu(torch)
+                     "reason": without_paths(f"tuning failed: {type(exc).__name__}: {exc}")[:600],
+                     "traceback": [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
+                                   for f in traceback.extract_tb(exc.__traceback__)][-12:]}
+    try:
+        release_gpu(torch)
+    except Exception as exc:  # noqa: BLE001 -- a GPU in a bad state must not stop the conversion
+        out[1]["gpu_not_released"] = without_paths(f"{type(exc).__name__}: {exc}")[:300]
     return out
 
 
 def not_kept(tuning, why):
     """The tuning's account once its file is not the one made: "tuned" false, and why."""
-    return {**tuning, "tuned": False, "reason": why[:600]}
+    return {**tuning, "tuned": False, "reason": without_paths(why)[:600]}
 '''

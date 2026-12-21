@@ -1194,7 +1194,7 @@ def run_vla_onnx_export(
             )
     if "int4" in request.recipes:
         try:
-            vla_int4_tune.tuning_spec()
+            vla_int4_tune.tuning_spec(request.timeout_s)
         except DeviceSettingError as exc:
             return _refuse(result, events, str(exc))
     _add(
@@ -1293,7 +1293,7 @@ def script_spec(
 
     dirs = {r: str(staging.out(r)) for r in ("fp32", *request.recipes)}
     calibration = (
-        calibration_spec(result_calibration, source.policy_dir)
+        calibration_spec(result_calibration, source.policy_dir, request.timeout_s)
         if result_calibration is not None
         else None
     )
@@ -2006,7 +2006,11 @@ def scrub(path):
     + r'''
 def save_external(onnx, model, path):
     """`model` saved at `path` with its tensors in one external file beside it: what every
-    recipe but fp32 writes (int8's folded copy, fp16 and int4 alike)."""
+    recipe but fp32 writes (int8's folded copy, fp16 and int4 alike). A file already there goes
+    first: onnx appends to a data file it finds, and the mix would carry the rejected tuned
+    file's weights."""
+    for old in (path, path.with_name(f"{path.name}.data")):
+        old.unlink(missing_ok=True)
     onnx.save_model(model, str(path), save_as_external_data=True, all_tensors_to_one_file=True,
                     location=f"{path.name}.data", size_threshold=1024)
 
@@ -3030,9 +3034,7 @@ def tuned_file_problem(answer):
         return f"{len(audit['float_weights'])} weight(s) are still float"
     if set(audit["matmul_nbits_by_bits"]) != {"4"} or len(audit["matmul_nbits_by_block"]) != 1:
         return "its MatMulNBits are not all 4 bits in blocks of one size"
-    if not answer["parity"]["finite"]:
-        return "its actions are not finite"
-    return None
+    return parity_problem(answer["parity"])
 
 
 def int4_answer(spec, *args, export):

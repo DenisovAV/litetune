@@ -729,8 +729,10 @@ def calibration_of(
     return Calibration(split, FROM_TUNE, f"the split {RECORD_NAME} records", digest, split_path)
 
 
-def calibration_spec(calibration: Calibration, policy_dir: Path) -> dict[str, Any] | None:
-    """What the script draws its calibration frames with, or None without a split."""
+def calibration_spec(
+    calibration: Calibration, policy_dir: Path, timeout_s: float
+) -> dict[str, Any] | None:
+    """What the script draws its calibration frames and tunes with, or None without a split."""
     split = calibration.split
     if split is None:
         return None
@@ -744,7 +746,7 @@ def calibration_spec(calibration: Calibration, policy_dir: Path) -> dict[str, An
         "batch": CALIBRATION_BATCH,
         "seed": CALIBRATION_SEED,
         "block": INT4_BLOCK,
-        "tune": vla_int4_tune.tuning_spec(),
+        "tune": vla_int4_tune.tuning_spec(timeout_s),
     }
 
 
@@ -1288,7 +1290,11 @@ def script_spec(
     the staging folder. With a split to calibrate on, the int4 recipe also names the readback
     rules its GPTQ file is quantized with, and the script writes that file beside the float one;
     without one int4 is the rules alone, rounded to nearest."""
-    cal = calibration_spec(calibration, source.policy_dir) if calibration is not None else None
+    cal = (
+        calibration_spec(calibration, source.policy_dir, request.timeout_s)
+        if calibration is not None
+        else None
+    )
     readback = recipes.readback_recipe(LLM_INT4)
     return {
         "policy": str(source.policy_dir.absolute()),
@@ -1385,7 +1391,7 @@ def run_vla_litert_export(
             )
     if any(gptq_applies(r) for r in request.recipes):
         try:
-            vla_int4_tune.tuning_spec()
+            vla_int4_tune.tuning_spec(request.timeout_s)
         except devices.DeviceSettingError as exc:
             return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
         try:
@@ -4268,6 +4274,21 @@ def recipe_answer(spec, entry, np, probes, refs, action_dim, gptq=None, protecte
     return answer
 
 
+def other_weights(rows):
+    """The kinds of weight (`weight_audit`'s rows) that are not what the tuned int4 file holds: a
+    fully connected one int4, in blocks unless it is one block wide, and int8 where blocks do not
+    fit; every other one int8. The host's `expected_weight` refuses a file for the same."""
+    wrong = []
+    for op, dtype, quantized, blockwise, unaligned, single, *_, count in rows:
+        if op != "FULLY_CONNECTED" or unaligned:
+            wanted = ("INT8", True, False)
+        else:
+            wanted = ("INT4", True, not single)
+        if (dtype, quantized, blockwise) != wanted:
+            wrong.append(f"{count} {op} {dtype}")
+    return wrong
+
+
 def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq, protected_weights):
     """`recipe_answer` for the tuned file, and what is wrong with it by the script's own reading,
     or None: what the host would refuse it for, where the int4/int8 mix can still be made."""
@@ -4285,9 +4306,11 @@ def tuned_answer(spec, entry, np, probes, refs, action_dim, gptq, protected_weig
              for k in ("not_int4_block32", "unmatched", "absent", "readings_differ")}
     if any(wrong.values()) or not held["shipped"]:
         return None, f"its weights are not the tuned ones: {wrong}"
-    if not made["parity"]["finite"]:
-        return None, "its actions are not finite"
-    return made, None
+    other = other_weights(made["dtype_audit"]["weights"])
+    if other:
+        return None, f"weights the recipe does not write: {other}"
+    problem = parity_problem(made["parity"])
+    return (None, problem) if problem else (made, None)
 
 
 def main(spec, answer):
