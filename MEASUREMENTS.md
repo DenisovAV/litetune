@@ -5908,17 +5908,23 @@ sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (roun
 with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
 the Mac below.
 
-`convert`'s int4 of this policy costs no task success that resolves, in LiteRT and in ONNX: with
-every layer tuned on a machine with a GPU, and with some layers at int8 on one without. Those two
-come first, against a later float run on newer versions of the simulator; the rounded int4 a policy
-without a split gets is with fp32, fp16 and int8 in [Task success in LIBERO](#task-success-in-libero).
+The int4 `convert` writes from the policy's training split showed no loss of task success that
+this protocol resolves, in LiteRT and in ONNX, in both of its forms: every linear layer int4 by
+GPTQ where the format's blocks hold it, with the scales, biases and norms tuned on a GPU; and some
+layers kept at int8 on a machine without one. `convert litertlm` reads the split from
+`--calibration-data`, and both commands from the `litetune.json` a `tune` output carries; for the
+ONNX files of this Hub policy, which carries none, the policy was given one naming the split. Those
+two forms come first, against a float reference run on 2026-12-20 with lerobot 0.7.1, hf-libero
+0.1.6 and mujoco 3.3.7; fp32, fp16 and int8 against an earlier one follow, in
+[Task success in LIBERO](#task-success-in-libero).
 
 ### int4 tuned on a GPU
 
 `convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ
 (in LiteRT all but the 720-wide ones, which blocks of 32 cannot hold and which are int8), then the scales, the biases and the norms tuned to the float policy's actions
-([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
-versions and float reference of [int4 with int8 layers](#int4-with-int8-layers), 400 episodes a side:
+([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, 400 episodes a
+side, against the float reference of [int4 with int8 layers](#int4-with-int8-layers), run on the
+same host and versions:
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
@@ -5953,12 +5959,13 @@ versions and float reference of [int4 with int8 layers](#int4-with-int8-layers),
 `convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX: the vision
 encoder, the first eight
 text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
-linear layers), the rest int4 by GPTQ. `lerobot/smolvla_libero`, the LIBERO protocol of
+linear layers), the rest int4 by GPTQ (in LiteRT the 720-wide layers int8, as in every int4).
+`lerobot/smolvla_libero`, the LIBERO protocol of
 [Task success in LIBERO](#task-success-in-libero), 400 episodes a side, on the CPU of a 128-vCPU x86-64 host, 2026-12-20 and 2026-12-21, with lerobot
 0.7.1, hf-libero 0.1.6, mujoco 3.3.7, ai-edge-litert 2.4.1 and ONNX Runtime 1.32.0, converted by the
 development build this recipe comes from. The float reference was run anew there, once, and reused:
-it is not the 0.8200 of [Task success in LIBERO](#task-success-in-libero), which ran on earlier
-versions of the simulator.
+it is not the 0.8200 of [Task success in LIBERO](#task-success-in-libero), which ran with
+lerobot 0.7.0, hf-libero 0.1.5 and mujoco 3.8.1.
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
@@ -6001,7 +6008,6 @@ three threads. Everything else in the loop is LeRobot's on both sides (hf-libero
 | fp32 | 1,579 MB | 0.8175 ±0.0379 | +0.0025 ±0.0273 *(unresolved, 31 of 400 episodes discordant)* |
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 0.8375 ±0.0362 | −0.0175 ±0.0273 *(unresolved, 31)* |
 | int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.8025 ±0.0390 | +0.0175 ±0.0298 *(unresolved, 37)* |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`) | 282 MB | 0.4475 ±0.0487 | +0.3725 ±0.0648 *(resolved, 175)* |
 
 Per suite, successes out of 100, and in brackets the episodes only the reference / only the
 candidate completed:
@@ -6014,53 +6020,43 @@ candidate completed:
 | `libero_10` | 71 | 70 (10 / 9) | 75 (6 / 10) | 72 (7 / 8) |
 
 - **fp32, fp16 and int8: no conversion cost this protocol resolves.**
-- **int4 rounded to nearest breaks the policy.** It is what `convert` writes for a policy
-  with no split to calibrate on, and says so; GR00T's int4 is rounded too. It lost in every
-  suite, and 55.5 % of its episodes ran to the step limit, against 18.0 % of the reference's.
-  With a split, `convert`'s int4 costs nothing that resolves
-  ([int4 tuned on a GPU](#int4-tuned-on-a-gpu), [int4 with int8 layers](#int4-with-int8-layers)).
-- **verify said `passed` for all four.** No `--max-conversion-cost` was set, so the gate could
-  not be checked; int4's manifest carries its resolved cost among the warnings, which `verify`
-  prints under the status.
+- **verify said `passed` for all three.** No `--max-conversion-cost` was set, so the gate could
+  not be checked; a manifest carries a resolved cost among its warnings, which `verify` prints
+  under the status.
 
 The same candidates against a float reference on CUDA, one NVIDIA A100 40 GB in four processes of
 three threads (2026-12-12, litetune from a development build of #175 with the same closed-loop
 rules, the candidates on another 128-vCPU host): every candidate episode came out the
 same as above, and the reference succeeded in 0.8500 ±0.0350 of its episodes (per suite 82, 94,
 88, 76). Against it fp32 cost +0.0325 ±0.0225 and int8 +0.0475 ±0.0306, both resolved, fp16
-+0.0125 ±0.0235, unresolved, and int4 +0.4025 ±0.0641. The 0.03 the float policy gained on CUDA
++0.0125 ±0.0235, unresolved. The 0.03 the float policy gained on CUDA
 is the device's, not the conversion's; its cause was not isolated (TF32 was off; `lerobot-eval`
 turns cuDNN's benchmark mode on, lerobot 0.7.0 scripts/lerobot_eval.py:829). `verify` now runs the reference on the candidate's device class: a candidate
 on the CPU is compared with a reference on the CPU.
 
 Offline, in the same runs, on the first 2 held-out episodes (11 action chunks, the same frames
 and noise on both sides, LiteRT on the 128-vCPU host's CPU), mean / max |Δ| of the actions in
-normalised units: fp32 6.9e-7 / 9.1e-6, fp16 9.4e-5 / 1.2e-3, int8 0.0162 / 2.03, int4 0.126 /
-2.04. Offline |Δ| has no threshold; the closed loop is the measurement `verify` gates on. The same
+normalised units: fp32 6.9e-7 / 9.1e-6, fp16 9.4e-5 / 1.2e-3, int8 0.0162 / 2.03. Offline |Δ| has no threshold; the closed loop is the measurement `verify` gates on. The same
 int8 file's largest difference depends on the CPU that ran it: 0.18 on the Mac's CPU on one
 thread (below), 2.02 and 2.03 on two x86-64 hosts (16 and 128 vCPUs).
 
-### ONNX: fp16 and int4
+### ONNX: fp16
 
-`convert onnx --recipe fp16 --recipe int4` of the same policy, 2026-12-17, verified in ONNX
+`convert onnx --recipe fp16` of the same policy, 2026-12-17, verified in ONNX
 Runtime 1.32.0 on the CPU of a 128-vCPU x86-64 host, as above, against a float
 reference run there once and reused for every candidate (0.8200, the same value as above).
-`convert onnx` takes no `--calibration-data` and this policy carries no split, so its int4 is the
-rounded one; with a split it is [int4 tuned on a GPU](#int4-tuned-on-a-gpu) or
-[int4 with int8 layers](#int4-with-int8-layers).
 
 | candidate | file | task success | cost against the reference |
 |---|---|---|---|
 | Float reference, torch on the CPU | | 0.8200 ±0.0377 | |
 | fp16 | 815 MB | 0.8150 ±0.0381 | +0.0050 ±0.0277 *(unresolved, 32)* |
-| int4, rounded to nearest | 342 MB | 0.5125 ±0.0490 | +0.3075 ±0.0582 *(resolved, 141)* |
 
 Per suite, successes out of 100 (reference / fp16): `libero_spatial` 79 / 76, `libero_object`
 92 / 90, `libero_goal` 86 / 88, `libero_10` 71 / 72.
 
-- **fp16 costs nothing that resolves; the rounded int4 breaks the policy, as in LiteRT.**
+- **fp16 costs nothing that resolves.**
 - **Offline**, the first 2 held-out episodes (11 chunks), mean / max |Δ|: fp16 0.000068 /
-  0.00072, int4 rounded 0.115 / 2.03.
+  0.00072.
 
 ### ONNX int8 at `accuracy_level` 4
 
@@ -6104,7 +6100,6 @@ GPU's constant tensor sharing, which the manifest records. Mean / max |Δ|, norm
 | fp32 | 1,579 MB | 6.8e-7 / 7.7e-6 | 7.1e-7 / 6.8e-6, fully accelerated |
 | fp16 (`weight_only_wf16_fc_afp32`) | 890 MB | 9.0e-5 / 9.0e-4 | 9.0e-5 / 9.0e-4, fully accelerated |
 | int8 (`dynamic_wi8_flat16_afp32`) | 437 MB | 0.014 / 0.18 | 0.0065 / 0.10, fully accelerated, sharing on |
-| int4 (`dynamic_wi4b32_fb8_emb8_afp32`), rounded | 282 MB | 0.13 / 2.04 | 0.12 / 2.05, fully accelerated, sharing on |
 
 The fp16 and int8 recipes are the VLA path's own, one file for every backend: the GPU delegate
 refuses the LLM path's fp16 for its float16 embedding table and the LLM path's int8
@@ -6160,9 +6155,12 @@ Per suite, successes out of 100 (reference / int8 / fp16 / int4): `libero_spatia
 
 ### Earlier runs
 
-Up to litetune 0.12.4, `convert`'s int4 was GPTQ alone: every layer at four bits, nothing tuned.
-It cost +0.0700 ±0.0433 in LiteRT and +0.0475 ±0.0424 in ONNX against the 0.8200 reference, both
-resolved, which is why some layers stay at int8 where there is no GPU to tune on.
+Up to litetune 0.12.4, `convert`'s int4 of this policy kept no layer at int8 beyond those the
+format's blocks cannot hold (LiteRT's 720-wide layers), and tuned nothing. Rounded to nearest it
+cost +0.3725 ±0.0648 in LiteRT (0.4475 against the 0.8200 reference) and +0.3075 ±0.0582 in ONNX;
+by GPTQ on the split, from 0.12.0 in LiteRT and 0.12.3 in ONNX, +0.0700 ±0.0433 and +0.0475
+±0.0424. All four resolved; that is why int4 now keeps some layers at int8 where there is no GPU to
+tune on.
 
 Until 2026-12-11 the closed loop rendered LIBERO at LeRobot's default, 360 × 360, not the
 256 × 256 the checkpoint declares; `lerobot-eval` compares a channels-first camera by its channels
