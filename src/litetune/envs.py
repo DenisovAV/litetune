@@ -4426,9 +4426,10 @@ VLA_GROOT = StageEnv(
 # renderer the closed loop falls back to where EGL cannot open a display (measured there:
 # robosuite's "Cannot initialize a EGL device display" with MUJOCO_GL=egl as a non-root user).
 #
-# Moved on 2026-12-20 to hf-libero 0.1.6, which requires `mujoco<3.4.0`: from MuJoCo 3.4.0 on, one
-# libero_spatial task's stored start state no longer settles (huggingface/lerobot#4390). 3.3.7 is
-# the newest it takes.
+# Moved on 2026-12-20 to hf-libero 0.1.6, which requires `mujoco<3.4.0`: from MuJoCo 3.4.0 on,
+# stored start states settle differently in seven tasks, three of libero_spatial and four of
+# libero_10 (measured in huggingface/lerobot#4390, 3.8.1 against 3.3.7). 3.3.7 is the newest it
+# takes.
 VLA_SIM = StageEnv(
     name="vla-sim",
     requirements=(

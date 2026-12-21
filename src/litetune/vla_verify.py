@@ -900,13 +900,12 @@ def choose_render(given):
 def write_libero_config(directory):
     """Write LIBERO's config.yaml into `directory` and point LIBERO_CONFIG_PATH at it.
 
-    hf-libero 0.1.5 asks on stdin where to keep its datasets when
-    $LIBERO_CONFIG_PATH/config.yaml (default ~/.libero) is missing
-    (libero/libero/__init__.py:100-104), and a stage's empty stdin makes that an EOFError
-    that ended lerobot-eval on the measured VM. So the file is written first, with the five
-    paths `get_default_path_dict(None)` gives (:14-39), dumped as that module dumps it
-    (:128-129). Must run before anything imports libero.libero: the module reads the path at
-    import.
+    When $LIBERO_CONFIG_PATH/config.yaml (default ~/.libero) is missing, hf-libero asks where to
+    keep its datasets: 0.1.5 always, which on a stage's empty stdin was an EOFError that ended
+    lerobot-eval; 0.1.6 only on a terminal (libero/libero/__init__.py:102-115), else it writes
+    its defaults under the user's home. So the file is written first, with the five paths
+    `get_default_path_dict(None)` gives (:17-41), dumped as that module dumps it (:138-139).
+    Must run before anything imports libero.libero: the module reads the path at import.
     """
     import importlib.util
 
@@ -914,7 +913,7 @@ def write_libero_config(directory):
 
     if "libero.libero" in sys.modules:
         raise RuntimeError("libero.libero was imported before its config was written")
-    # Imports the parent package `libero` only (an empty __init__.py in hf-libero 0.1.5),
+    # Imports the parent package `libero` only (an empty __init__.py in hf-libero 0.1.6),
     # not libero/libero/__init__.py, which is the module that prompts.
     found = importlib.util.find_spec("libero.libero")
     if found is None or not found.submodule_search_locations:
@@ -936,7 +935,7 @@ def write_libero_config(directory):
     return str(config)
 
 
-# hf-libero 0.1.5 ships no scene or object files: get_assets_path (libero/libero/__init__.py:68-95)
+# hf-libero 0.1.6 ships no scene or object files: get_assets_path (libero/libero/__init__.py:70-99)
 # uses libero/libero/assets when present, which the wheel has not, else downloads the Hub dataset
 # lerobot/libero-assets into ~/.cache/libero/assets (utils/download_utils.py:109-161), and when the
 # download fails it prints a warning and returns the missing package path, so the failure surfaces
@@ -1481,8 +1480,8 @@ def _short(value):
 def gl_strings():
     """GL_VENDOR and GL_RENDERER of a context made as the sim's are, after rendering one frame.
 
-    mujoco 3.8.1's Renderer makes its context current when it is built and again to render
-    (mujoco/rendering/classic/renderer.py:87-91, 161-162), and its EGL context opens the
+    mujoco 3.3.7's Renderer makes its context current when it is built and again to render
+    (mujoco/renderer.py:84-88, 158-159), and its EGL context opens the
     MUJOCO_EGL_DEVICE_ID device (mujoco/egl/__init__.py:37-46), the one robosuite opens.
     """
     try:

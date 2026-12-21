@@ -12,6 +12,7 @@ Exit 0 whatever is found, 1 when a project could not be read.
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import sys
@@ -73,6 +74,9 @@ def verdict(pinned: str, out: dict[Version, str], today: dt.date) -> tuple[str, 
 
 
 def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="List the exact pins PyPI has a newer release of.")
+    parser.add_argument("--all", action="store_true", help="also list pins that are current")
+    show_all = parser.parse_args(argv).all
     wanted = pins()
     projects = sorted({name for name, _ in wanted})
 
@@ -94,7 +98,7 @@ def main(argv: list[str]) -> int:
             continue
         kind, text = verdict(version, out, today)
         rows[kind].append(f"  {name} {version} -> {text}  [{', '.join(where)}]")
-    for kind in ("newer", "quiet") + (("current",) if "--all" in argv else ()):
+    for kind in ("newer", "quiet") + (("current",) if show_all else ()):
         print(f"{kind} ({len(rows[kind])})", *rows[kind], sep="\n")
     return int(failed)
 

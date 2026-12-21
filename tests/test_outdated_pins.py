@@ -49,3 +49,10 @@ def test_a_yanked_release_is_not_listed(monkeypatch):
     reply = io.BytesIO(json.dumps({"releases": files}).encode())
     monkeypatch.setattr(outdated.urllib.request, "urlopen", lambda *a, **k: reply)
     assert outdated.releases("x") == {Version("1.0"): "2026-01-01"}
+
+
+def test_an_unknown_argument_is_refused_before_anything_is_read(monkeypatch):
+    monkeypatch.setattr(outdated, "releases", lambda name: pytest.fail("read PyPI"))
+    with pytest.raises(SystemExit) as stop:
+        outdated.main(["--alll"])
+    assert stop.value.code == 2

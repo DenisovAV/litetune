@@ -92,8 +92,8 @@ def dataset_digests(root, task_source):
 # the three digests); `check_dataset(spec)` loads `spec["dataset"]`'s metadata the way lerobot-train
 # does and checks it. Both return (found, problem): what was hashed where, and None or why the
 # dataset is not the split's. When the tasks come from data/ and no root was given, LeRobot falls
-# back to the revision's Hub snapshot, which holds meta/ only (lerobot 0.7.0
-# `datasets/dataset_metadata.py:276-287`); data/** is then fetched into that same snapshot at the
+# back to the revision's Hub snapshot, which holds meta/ only (lerobot 0.7.1
+# `datasets/dataset_metadata.py:303-315`); data/** is then fetched into that same snapshot at the
 # loaded revision, the call prepare makes, and `found["data_fetched"]` says so. Nothing is ever
 # fetched into a user's root or a copy under HF_LEROBOT_HOME.
 DATASET_CHECK_SOURCE = (
@@ -135,7 +135,7 @@ def check_metadata(meta, data):
 
         if root.resolve().is_relative_to(_CheckPath(HF_LEROBOT_HUB_CACHE).resolve()):
             # LeRobot fell back to the revision's snapshot, which holds meta/ only
-            # (`dataset_metadata.py:276-287`); its data/ files are what the tasks were read from,
+            # (`dataset_metadata.py:303-315`); its data/ files are what the tasks were read from,
             # fetched into the same snapshot the way prepare fetched them.
             from huggingface_hub import snapshot_download
 

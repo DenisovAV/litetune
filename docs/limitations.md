@@ -555,6 +555,13 @@ flags, and that bundle runs.
   discordant episodes of 400 it is ±0.0219, so a measured drop smaller than 0.0219 either way
   does not resolve; at 50 per task and the same share of discordant episodes (100 of 2,000) it
   would be ±0.0098.
+- **Compare success rates from one simulator version only.** `verify` runs MuJoCo 3.3.7, the version
+  hf-libero 0.1.6 takes. The LIBERO success rates here were measured on MuJoCo 3.8.1 unless
+  [MEASUREMENTS.md](../MEASUREMENTS.md) names another version. From 3.4.0 on, some start states of
+  three `libero_spatial` and four `libero_10` tasks settle differently
+  ([huggingface/lerobot#4390](https://github.com/huggingface/lerobot/issues/4390)), so a policy's
+  own success rate can differ between the two. `verify` runs both sides in the same simulator and
+  does not reuse a reference cached on another version.
 - **The reference runs on the candidate's device class.** A candidate on the CPU (or an NPU) is
   compared with the float policy on the CPU, one on the GPU with the float policy on CUDA, and a
   cached reference from the other class is not reused. On SmolVLA the float policy succeeded in

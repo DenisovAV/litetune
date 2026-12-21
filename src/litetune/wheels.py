@@ -7,9 +7,9 @@ later without naming the version -- so the environments are checked before pip
 is asked, against the files each pin actually publishes.
 
 **The facts are data, with their source.** Each `Release` below is what PyPI's
-JSON API returned for one pinned release, read on 2026-10-12 or, for the
-litert-lm 0.19.1 line, from the package-index records cached on 2026-11-08, and for the
-0.20.0 line on 2026-11-26: its file names
+JSON API returned for one pinned release, read on 2026-10-12 or, for a release
+added since, when it was added, which git records (the litert-lm 0.19.1 line from
+the package-index records cached on 2026-11-08): its file names
 (`urls[].filename`) copied verbatim, the URL they were read from, and the `==`
 requirements its metadata names without a marker (`info.requires_dist`), which
 pip can only satisfy with exactly that version. Nothing here is inferred from a

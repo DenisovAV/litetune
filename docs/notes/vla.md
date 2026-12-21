@@ -255,7 +255,7 @@ flatbuffer's constant tensors against the recipe, and writes `C/<recipe>/` with 
 the processor files and `convert.json` (`"format": "litert"`). The `vla` and `vla-sim`
 environments carry ai-edge-litert 2.4.1 for verify, the version the export checks parity with. The runs below
 are from before 2026-12-20, on lerobot 0.7.0, litert-torch 0.10.0, ai-edge-quantizer 0.10.1 and
-ai-edge-litert 2.3.0.
+ai-edge-litert 2.3.0, and in LIBERO on hf-libero 0.1.5 and MuJoCo 3.8.1.
 
 Run 2026-12-10, `lerobot/smolvla_base` (3 cameras, 48 language tokens, 6 action columns), an
 Apple M5 Pro, CPU only, through the CLI, with the first five rewrites. Conversion 111 s, whole script
