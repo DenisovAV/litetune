@@ -1516,7 +1516,7 @@ def test_a_soc_without_a_google_file_is_refused_by_name(
     assert _convert(_checkpoint(text), text / "out", *_npu_args("SM8550")) == 0
 
 
-def test_a_soc_without_a_google_npu_build_is_refused_by_the_parser(
+def test_the_robot_boards_soc_is_refused_for_an_embedding_checkpoint(
     hub,  # noqa: F811
     grafter,  # noqa: F811
     compiler,
@@ -1524,8 +1524,8 @@ def test_a_soc_without_a_google_npu_build_is_refused_by_the_parser(
     capsys,
 ):
     assert _convert(_image_checkpoint(tmp_path), tmp_path / "out", "--npu", "QCS8275") == 4
-    assert "invalid choice: 'QCS8275'" in capsys.readouterr().err
-    assert grafter.calls == []
+    assert "--npu QCS8275: one of SM8550" in capsys.readouterr().err
+    assert hub.asked == [] and grafter.calls == [] and compiler.calls == []
 
 
 def test_int4_with_npu_on_an_image_checkpoint_is_refused(

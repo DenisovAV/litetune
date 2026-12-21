@@ -9,8 +9,8 @@ In reading order:
   tool calls, Gemma 4 E2B's pictures and audio clips — delivered as a LoRA file on one shared `.litertlm`
   base;
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
-  NPU, for four checkpoints, and an EmbeddingGemma 2 file for a Qualcomm or an
-  Intel NPU;
+  NPU, for four checkpoints, an EmbeddingGemma 2 file for a Qualcomm or an
+  Intel NPU, and a SmolVLA policy for a robot board's Qualcomm NPU;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
@@ -687,9 +687,11 @@ took 51 ms once its q, k, v, o adapter had been used (Gemma 3 270M, Mac).
 `convert litertlm --npu <SoC>` writes one file per SoC, and `--npu` repeats to
 compile for several SoCs of one vendor in one run (Qualcomm and Intel compile on
 different hosts, so a mix is refused): a generation bundle for a Qualcomm NPU, for the four
-language-model checkpoints it accepts (below), and an EmbeddingGemma 2 file for a
-Qualcomm or an Intel NPU. A Qualcomm compile runs on Linux x86-64, an Intel one on
-Windows x64. `verify --backend npu` measures what it wrote on the device.
+language-model checkpoints it accepts (below), an EmbeddingGemma 2 file for a
+Qualcomm or an Intel NPU, and a [SmolVLA policy](#a-smolvla-policy-on-a-robot-boards-npu-convert-litertlm---npu-qcs8275)
+for the Qualcomm QCS8275. A Qualcomm compile runs on Linux x86-64, an Intel one on
+Windows x64. `verify --backend npu` measures a language model's or an EmbeddingGemma 2 file on
+the device.
 
 ### A generation bundle for a Qualcomm NPU: `convert litertlm --npu`
 
@@ -970,6 +972,56 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   on the 10-shot decider (mean of five draws) and +0.2250 ±0.0187 on the centroid of
   every training row. A median of 74.5 ms per picture, Google's file 71.6 ms.
 
+### A SmolVLA policy on a robot board's NPU: `convert litertlm --npu QCS8275`
+
+```
+litetune convert litertlm --model policy --output-dir conv --npu QCS8275
+```
+
+- **Writes** `conv/npu-QCS8275/`: `model.tflite`, the whole action sampler in float16 as one
+  graph for the NPU, with the inputs and outputs of the [LiteRT folder](#a-vla-policy-convert-litertlm-and-convert-onnx);
+  the policy's pre- and post-processor files; and `convert.json`, which names the SoC, the
+  compiler's versions and what was changed for float16. QCS8275 is the chip of the Arduino
+  VENTUNO Q.
+- **Runs on** Linux x86-64 with `libc++1` and `libatomic1`. The first run builds the `npu-vla`
+  environment, which downloads Qualcomm's QAIRT.
+- **How:** the policy is exported in float32, and three things in that graph that float16 on
+  this NPU cannot hold or compile are rewritten: a norm whose squares pass 16384 on seeded random
+  inputs is computed on the input scaled by a power of two, the attention mask's fill becomes
+  −30000, and a square key projection becomes the matrix product it is. The rewritten graph must
+  give the float32 graph's actions within 0.001 on the CPU and compute nothing past half of
+  float16's range there, and the compile must put all of it on
+  the NPU, or nothing is published.
+- **Takes** SmolVLA only, in float16 only: a GR00T N1.7 policy, another `--recipe` and
+  `--calibration-data` are refused. `verify` does not run the file; measure the policy's `fp16`
+  folder on the CPU.
+- **On the board:** `pip install ai-edge-litert==2.4.1`, and from QAIRT 2.52
+  `libQnnSystem.so`, `libQnnHtp.so` and `libQnnHtpV75Stub.so` (`lib/aarch64-oe-linux-gcc11.2`) and
+  `libQnnHtpV75Skel.so` (`lib/hexagon-v75/unsigned`) in one directory `lib`, on
+  `LD_LIBRARY_PATH` and `ADSP_LIBRARY_PATH`. Pass it to LiteRT's CompiledModel with the
+  directory that holds the wheel's `libLiteRtDispatch_Qualcomm.so`:
+
+```python
+from pathlib import Path
+
+import ai_edge_litert
+from ai_edge_litert.compiled_model import CompiledModel
+from ai_edge_litert.environment import Environment, EnvironmentOptions
+from ai_edge_litert.hardware_accelerator import HardwareAccelerator
+from ai_edge_litert.options import Options, QualcommOptions
+
+lib = "/home/me/lib"  # the QAIRT files
+dispatch_dir = str(Path(ai_edge_litert.__file__).parent / "vendors/qualcomm/dispatch")
+model = CompiledModel.from_file(
+    "npu-QCS8275/model.tflite",
+    environment=Environment.create(EnvironmentOptions(dispatch_library_path=dispatch_dir)),
+    options=Options(
+        HardwareAccelerator.NPU | HardwareAccelerator.CPU,
+        qualcomm_options=QualcommOptions(qnn_lib_dir=lib, dsp_skel_dir=lib),
+    ),
+)
+```
+
 ## Gemma 4 towers: drop them, or take them from another bundle
 
 Google's Gemma 4 E2B CPU/GPU bundle carries its vision and audio towers as six
@@ -1067,6 +1119,7 @@ macOS on Apple Silicon or Linux x86-64 with Python 3.12 or 3.13 (run on 3.12). B
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
 Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--calibration-data`,
+`--npu` ([a robot board's NPU](#a-smolvla-policy-on-a-robot-boards-npu-convert-litertlm---npu-qcs8275)),
 `--timeout-s` and `--no-provision`; every other `convert litertlm` flag is refused by name.
 
 The precision names stand for the VLA path's own recipes, each one file for every backend:

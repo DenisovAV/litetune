@@ -2960,6 +2960,7 @@ def cached_environments() -> list[CachedEnv]:
             EMBED_TRAIN,
             NPU_QUALCOMM,
             NPU_LLM,
+            NPU_VLA,
             EMBED_EXPORT,
             NPU_INTEL,
             ONNX_RUNTIME,
@@ -4055,6 +4056,38 @@ NPU_LLM = StageEnv(
     system_requirements=("libvulkan1", "libc++1", "libatomic1"),
     install_as=NPU_QUALCOMM.install_as,
     pip_options=("--no-cache-dir",),
+    provision_variables=NPU_QUALCOMM.provision_variables,
+    installed_files=NPU_QUALCOMM.installed_files,
+)
+
+# `convert litertlm --npu QCS8275` of a VLA policy (vla_npu): the compiler of the LiteRT the
+# policy's graph is exported with (VLA_LITERT_EXPORT) and a Linux board installs, ai-edge-litert
+# 2.4.1. Its Qualcomm SDK downloads QAIRT 2.52.0.261104, the runtime the board then needs. Its own
+# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.50 of the phone apps. Installed as NPU_QUALCOMM
+# is: the SDK from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
+NPU_VLA_SDK_SDIST_SHA256 = "de0ad35575240037b3bc1acec620b89de4808e68a64f49450aac22e2df87dbc3"
+NPU_VLA_SDK_SDIST_URL = (
+    "https://files.pythonhosted.org/packages/6f/2c/"
+    "b0f62900e1d7e48426f02ce48210db7308893da693bfbe39ce978272948b/"
+    "ai_edge_litert_sdk_qualcomm-2.4.1.tar.gz"
+)
+NPU_VLA = StageEnv(
+    name="npu-vla",
+    requirements=(
+        "ai-edge-litert==2.4.1",
+        "ai-edge-litert-sdk-qualcomm==2.4.1",
+        "flatbuffers==25.12.19",
+        "numpy==2.2.6",
+    ),
+    system_requirements=NPU_QUALCOMM.system_requirements,
+    install_as=(
+        (
+            "ai-edge-litert-sdk-qualcomm==2.4.1",
+            "ai-edge-litert-sdk-qualcomm @ "
+            f"{NPU_VLA_SDK_SDIST_URL}#sha256={NPU_VLA_SDK_SDIST_SHA256}",
+        ),
+    ),
+    pip_options=NPU_QUALCOMM.pip_options,
     provision_variables=NPU_QUALCOMM.provision_variables,
     installed_files=NPU_QUALCOMM.installed_files,
 )

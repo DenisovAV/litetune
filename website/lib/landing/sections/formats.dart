@@ -69,6 +69,7 @@ import '../../theme/brand.dart';
 /// (`gemma-3-text` 270M, `qwen-3` 0.6B, `qwen-2.5` 0.5B, `minicpm5` 1B; docs/formats.md,
 /// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
 /// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
+/// A SmolVLA policy compiles for QCS8275 on Linux x86-64, which `verify` does not run.
 /// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
 /// file on the phone adb reaches and an Intel one on a Windows machine with the
 /// NPU it was compiled for; LiteRT-LM's CPU and GPU cannot run either. Keeping

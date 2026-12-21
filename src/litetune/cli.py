@@ -176,6 +176,8 @@ from litetune.tune import (
 )
 from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_npu import DEFAULT_TIMEOUT_S as VLA_NPU_TIMEOUT_S
+from litetune.vla_npu import NPU_SOCS as VLA_NPU_SOCS
 from litetune.vla_verify import OFFLINE_THREADS
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
@@ -1192,7 +1194,8 @@ def _add_convert(sub) -> None:
         "when given, it also bounds the GPTQ step and the bundle check, each; without it they "
         "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
         "rounded int4 in its place. With --npu it also bounds "
-        f"each SoC's compile (default {NPU_TIMEOUT_S}). Provisioning an environment has its "
+        f"each SoC's compile (default {NPU_TIMEOUT_S}). A VLA policy's export and its NPU compile: "
+        f"default {VLA_NPU_TIMEOUT_S} each. Provisioning an environment has its "
         f"own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1298,7 +1301,7 @@ def _add_convert(sub) -> None:
     convert.add_argument(
         "--npu",
         action="append",
-        choices=(*NPU_SOCS, *INTEL_SOCS),
+        choices=(*NPU_SOCS, *VLA_NPU_SOCS, *INTEL_SOCS),
         metavar="SOC",
         help=(
             "on Linux x86-64 (Debian packages libc++1 and libatomic1, and libvulkan1 for an "
@@ -1319,9 +1322,12 @@ def _add_convert(sub) -> None:
             "embedding checkpoint tuned on images: the same compile, spliced into Google's "
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
-            f"One of {', '.join(NPU_SOCS)}. PTL or LNL (an embedding checkpoint, on Windows "
-            "x86-64 with Python 3.12 exactly): the int8 graft's text encoder compiled for that "
-            "Intel NPU -- RMSNorm rewritten to stay inside float16, ai-edge-litert 2.3.0 and "
+            f"One of {', '.join(NPU_SOCS)}. {', '.join(VLA_NPU_SOCS)} (a SmolVLA policy, on Linux "
+            "x86-64): the policy compiled in float16 for that robot board's NPU, into "
+            "<output-dir>/npu-<SOC>/model.tflite with its own convert.json. PTL or LNL (an "
+            "embedding checkpoint, on Windows x86-64 with Python 3.12 exactly): the int8 graft's "
+            "text encoder compiled for that Intel NPU -- RMSNorm rewritten to stay inside "
+            "float16, ai-edge-litert 2.3.0 and "
             "ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight "
             "sharing, NPUW_ONLINE_PIPELINE=NONE -- and packed into "
             "<output-dir>/int8-npu-<SOC>/model.litertlm; the machine needs no NPU of its own. "
@@ -2826,14 +2832,14 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
 
 
 # `convert litertlm`'s flags for an LLM or an embedding checkpoint, which a VLA policy's export
-# does not read: it reads --recipe, --output-dir, --timeout-s and --no-provision (`vla_litert`).
+# does not read: it reads --recipe, --output-dir, --npu, --timeout-s and --no-provision
+# (`vla_litert`, `vla_npu`).
 _NOT_FOR_VLA_LITERT = (
     ("train_metrics", "--train-metrics"),
     ("base_model", "--base-model"),
     ("externalize_embedder", "--externalize-embedder"),
     ("flag", "--flag"),
     ("weights", "--weights"),
-    ("npu", "--npu"),
     ("cache_length", "--cache-length"),
     ("base_litertlm", "--base-litertlm"),
     ("base_litertlm_440m", "--base-litertlm-440m"),
@@ -2858,12 +2864,14 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     if given:
         raise vla_litert.VlaLitertConvertError(
             f"{', '.join(given)}: {args.model} is a VLA policy, whose LiteRT export reads only "
-            "--recipe, --output-dir, --calibration-data, --timeout-s and --no-provision; these "
-            "flags apply to LLM and embedding checkpoints"
+            "--recipe, --output-dir, --npu, --calibration-data, --timeout-s and --no-provision; "
+            "these flags apply to LLM and embedding checkpoints"
         )
     from litetune import vla_groot
 
     groot = vla_groot.is_groot_policy(Path(args.model))
+    if args.npu:
+        return _convert_vla_npu(args, groot)
     if groot and args.calibration_data is not None:
         # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
         raise vla_litert.VlaLitertConvertError(
@@ -2887,6 +2895,31 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
         return OUTCOME_EXIT_CODES[grooted.outcome]
     result = vla_litert.run_vla_litert_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
+    """`convert litertlm --npu` of a VLA policy: the policy compiled per SoC, nothing else."""
+    from litetune import vla_npu
+
+    if args.calibration_data is not None:
+        raise vla_npu.VlaNpuError(
+            "--calibration-data is read by int4; --npu compiles a VLA policy in fp16"
+        )
+    result = vla_npu.run_vla_npu(
+        vla_npu.VlaNpuRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            socs=tuple(args.npu),
+            recipes=tuple(args.recipe or ()),
+            timeout_s=args.timeout_s if args.timeout_s is not None else vla_npu.DEFAULT_TIMEOUT_S,
+            auto_provision=not args.no_provision,
+            groot=groot,
+        ),
+        events=_stream(),
+    )
+    if not _report(result.as_dict(), lambda: vla_npu.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 

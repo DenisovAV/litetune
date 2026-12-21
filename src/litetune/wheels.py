@@ -535,6 +535,17 @@ _RELEASES = (
             "2.50.0.260828 from Qualcomm's software center while it builds"
         ),
     ),
+    # envs.NPU_VLA's, read 2026-12-21.
+    Release(
+        "ai-edge-litert-sdk-qualcomm==2.4.1",
+        "https://pypi.org/pypi/ai-edge-litert-sdk-qualcomm/2.4.1/json",
+        files=("ai_edge_litert_sdk_qualcomm-2.4.1.tar.gz",),
+        source_build_on=linux_x86_64,
+        source_build=(
+            "it is published as a source distribution only, and its setup.py downloads QAIRT "
+            "2.52.0.261104 from Qualcomm's software center while it builds"
+        ),
+    ),
     Release(
         "flatbuffers==25.12.19",
         "https://pypi.org/pypi/flatbuffers/25.12.19/json",

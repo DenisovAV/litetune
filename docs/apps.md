@@ -59,7 +59,9 @@ npu` measures it on a phone with that SoC; an Intel Lunar
 Lake NPU ran single-chunk prompts of a hand-compiled one. For EmbeddingGemma 2 it
 compiles the encoder for the four Qualcomm SoCs and for Intel's Panther Lake and Lunar
 Lake NPUs, which `verify --backend npu` measures on the phone or the Windows machine with
-that NPU ([EmbeddingGemma 2 on NPUs](formats.md#embeddinggemma-2-on-npus)). The conditions are under
+that NPU ([EmbeddingGemma 2 on NPUs](formats.md#embeddinggemma-2-on-npus)). A SmolVLA robot
+policy compiles for the QCS8275's NPU, to load on the board with LiteRT's CompiledModel
+([A robot board's NPU](formats.md#a-smolvla-policy-on-a-robot-boards-npu-convert-litertlm---npu-qcs8275)). The conditions are under
 [Limitations](limitations.md#limitations).
 
 Google's own LiteRT-LM APIs load a `.litertlm` too

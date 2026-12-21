@@ -661,9 +661,10 @@ flags, and that bundle runs.
 - **No library API**, and no single `run` command.
 - **Robot policies other than SmolVLA and GR00T N1.7**, and robot hardware. `prepare` splits any
   LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA and GR00T N1.7 only (a policy
-  whose `config.json` says `smolvla` or `groot`), not π0, π0.5, ACT or Diffusion Policy. No VLA
-  file has run on a phone, a Jetson or another robot
-  board, through TensorRT, or on an ONNX execution provider other than the CPU.
+  whose `config.json` says `smolvla` or `groot`), not π0, π0.5, ACT or Diffusion Policy. `verify`
+  runs a VLA file on the machine it is started on, not on a phone or a robot board, and an ONNX
+  one on the CPU execution provider only; litetune writes no TensorRT file. A file `convert
+  litertlm --npu QCS8275` wrote is not measured by any stage.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
   for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
   and OpenVINO are not built: the builder has no QNN or OpenVINO target, and
