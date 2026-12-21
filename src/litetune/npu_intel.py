@@ -1335,13 +1335,19 @@ def pick(secs, dtype, model_type=None):
              and (model_type is None or x["items"].get("model_type") == model_type)]
     if len(found) != 1:
         raise Refused("input", f"the base has {len(found)} sections of type {dtype} {model_type}")
-    if set(found[0]["items"]) - {"model_type"}:
+    # litert-lm-builder 0.21.0 writes each section's sha256 beside it, and writes it again for
+    # the packed file; one that is not the section's own is refused.
+    items = dict(found[0]["items"])
+    stamped = items.pop("sha256", None)
+    if stamped is not None and stamped != hashlib.sha256(found[0]["bytes"]).hexdigest():
+        raise Refused("input", f"the base's section of type {dtype} is not the sha256 it records")
+    if set(items) - {"model_type"}:
         raise Refused("input", f"section items {found[0]['items']} would be lost")
     return found[0]["bytes"]
 
 
 def main(spec):
-    T, M = hs.AnySectionDataType, lb.TfLiteModelType
+    T = hs.AnySectionDataType
     base = sections(open(spec["base"], "rb").read())
     text = open(spec["text"], "rb").read()
     vision = open(spec["vision"], "rb").read() if spec.get("vision") else None
@@ -1359,24 +1365,26 @@ def main(spec):
         b = lb.LitertLmFileBuilder()
         b.add_embedding_metadata(put("meta.pb", meta))
         b.add_sentencepiece_tokenizer(put("tok.spm", tok))
-        b.add_tflite_model(put("emb.tflite", emb), M.EMBEDDER)
-        b.add_tflite_model(spec["text"], M.TEXT_ENCODER)
+        b.add_tflite_model(put("emb.tflite", emb), "embedder")
+        b.add_tflite_model(spec["text"], "text_encoder")
         want = [meta, tok, emb, text]
         if vision is None:
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
+            b.add_tflite_weights(put("emb.weights", embw), "embedder")
             want += [embw]
         else:
             adp = pick(base, T.TFLiteModel, "tf_lite_vision_adapter")
             eov = pick(base, T.TFLiteModel, "tf_lite_end_of_vision")
             adpw = pick(base, T.TFLiteWeights, "tf_lite_vision_adapter")
-            b.add_tflite_model(spec["vision"], M.VISION_ENCODER)
-            b.add_tflite_model(put("adp.tflite", adp), M.VISION_ADAPTER)
-            b.add_tflite_model(put("eov.tflite", eov), M.END_OF_VISION)
-            b.add_tflite_weights(put("emb.weights", embw), M.EMBEDDER)
-            b.add_tflite_weights(put("adp.weights", adpw), M.VISION_ADAPTER)
+            b.add_tflite_model(spec["vision"], "vision_encoder")
+            b.add_tflite_model(put("adp.tflite", adp), "vision_adapter")
+            b.add_tflite_model(put("eov.tflite", eov), "end_of_vision")
+            b.add_tflite_weights(put("emb.weights", embw), "embedder")
+            b.add_tflite_weights(put("adp.weights", adpw), "vision_adapter")
             want += [vision, adp, eov, embw, adpw]
+        # A compiled encoder stays as it was compiled: litert-lm-builder 0.21.0 moves a model's
+        # weights into a TFLiteWeights section of their own unless told not to.
         with open(spec["out"], "wb") as f:
-            b.build(f)
+            b.build(f, weights_in_model_graph=True)
     back = open(spec["out"], "rb").read()
     got = [x["bytes"] for x in sections(back)]
     if got != want:

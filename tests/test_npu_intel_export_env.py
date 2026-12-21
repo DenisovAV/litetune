@@ -86,11 +86,11 @@ open(out + ".enc.tflite", "wb").write(b.Output()); open(out + ".enc.weights", "w
 open(out + ".meta.pb", "wb").write(b""); open(out + ".tok.spm", "wb").write(b"tok")
 bl = lb.LitertLmFileBuilder()
 bl.add_embedding_metadata(out + ".meta.pb"); bl.add_sentencepiece_tokenizer(out + ".tok.spm")
-bl.add_tflite_model(out + ".enc.tflite", lb.TfLiteModelType.EMBEDDER)
-bl.add_tflite_model(out + ".enc.tflite", lb.TfLiteModelType.TEXT_ENCODER)
-bl.add_tflite_weights(out + ".enc.weights", lb.TfLiteModelType.EMBEDDER)
-bl.add_tflite_weights(out + ".enc.weights", lb.TfLiteModelType.TEXT_ENCODER)
-with open(out, "wb") as f: bl.build(f)
+bl.add_tflite_model(out + ".enc.tflite", "embedder")
+bl.add_tflite_model(out + ".enc.tflite", "text_encoder")
+bl.add_tflite_weights(out + ".enc.weights", "embedder")
+bl.add_tflite_weights(out + ".enc.weights", "text_encoder")
+with open(out, "wb") as f: bl.build(f, weights_in_model_graph=True)
 print("ok")
 """
 
