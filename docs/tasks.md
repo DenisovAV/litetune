@@ -667,9 +667,9 @@ litetune prepare --data lerobot/libero --output-dir split
 litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir tuned \
               --method lora
 
-# 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4; SmolVLA's int4
-#    with some layers at int8, the rest by GPTQ on frames of the training episodes), or with `convert onnx` one ONNX
-#    graph per recipe (fp32, fp16, int8, int4).
+# 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with `convert onnx` one
+#    ONNX graph per recipe. SmolVLA's int4 is computed on frames of the training episodes: tuned
+#    on a GPU where there is one, with some layers at int8 where there is not.
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 

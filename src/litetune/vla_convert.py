@@ -52,6 +52,10 @@ Recipes, each a rewrite of the fp32 export:
   with the ones before it already quantized (`sequential_gptq`).
   The graph's weights are the torch layers' own (the exporter folds nothing into them; each is
   matched to its layer by value), so GPTQ's integers are written as they are, with no readback.
+  Where the environment sees a GPU, every weight is 4 bits instead, in blocks of
+  `vla_int4_tune.TUNED_ONNX_BLOCK` with a zero point each and the token table int8 by rows, and
+  the scales, biases and norms are tuned to the float policy's actions (`vla_int4_tune`,
+  `int4_tuned`).
   Without a split (`convert onnx` takes no `--calibration-data`, so a policy that is not a tune
   output has none) or when GPTQ cannot run, the 4-bit weights are rounded to nearest, and the int4
   check says so with `!`.
@@ -90,8 +94,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypeGuard
 
-from litetune import envs, int4_gptq
+from litetune import envs, int4_gptq, vla_int4_tune
 from litetune.checks import Check, CheckSet, Outcome
+from litetune.devices import DeviceSettingError
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.onnx_convert import (
@@ -839,13 +844,14 @@ def _int8_verdict(name: str, audit: Mapping[str, Any], quant: int, shown: str) -
     return None
 
 
-def audit_verdict(recipe: str, audit: Any) -> Check:
+def audit_verdict(recipe: str, audit: Any, tuned: bool = False) -> Check:
     """The written file's operators and weights against the recipe. int8 must be MatMulNBits
     alone, one 8-bit MatMulNBits for each of the fp32 graph's MatMuls that reads a constant
     weight, directly or through a Transpose (`eligible_matmuls`), and no MatMul of the written
     graph may still read a constant weight in float (`float_matmuls`) but those
     `FLOAT_WEIGHTS_ALLOWED` names; a file without them is the failure arXiv 2609.14146 found in
-    another tool. fp32 with any quantization operator is the converse."""
+    another tool. fp32 with any quantization operator is the converse. `tuned`: int4 is every
+    weight at 4 bits in blocks of `TUNED_ONNX_BLOCK` (`vla_int4_tune`)."""
     name = AUDIT_CHECK.format(recipe=recipe)
     if not isinstance(audit, dict):
         return Check.unchecked(name, "the script's answer has no dtype audit")
@@ -919,27 +925,28 @@ def audit_verdict(recipe: str, audit: Any) -> Check:
             )
         if (
             sum(by_bits.values()) != nbits
-            or not set(by_bits) <= {"4", "8"}
+            or not set(by_bits) <= ({"4"} if tuned else {"4", "8"})
             or by_bits.get("4", 0) == 0
         ):
             return Check.failed(
                 name,
                 f"requested int4, and the written graph's {nbits} MatMulNBits node(s) have "
                 f"unexpected bit-widths (by bits: {by_bits}), where int4 requires 4-bit nodes "
-                "and 8-bit nodes only",
+                f"{'only' if tuned else 'and 8-bit nodes only'}",
                 observed=dict(audit),
             )
-        if by_block != {str(INT4_BLOCK): nbits}:
+        block = vla_int4_tune.TUNED_ONNX_BLOCK if tuned else INT4_BLOCK
+        if by_block != {str(block): nbits}:
             return Check.failed(
                 name,
-                f"requested int4 in blocks of {INT4_BLOCK}, and the written graph's MatMulNBits "
+                f"requested int4 in blocks of {block}, and the written graph's MatMulNBits "
                 f"node(s) have block sizes {by_block}",
                 observed=dict(audit),
             )
         prot = f", {by_bits['8']} 8-bit" if by_bits.get("8") else ""
         return Check.passed(
             name,
-            f"{by_bits['4']} 4-bit{prot} MatMulNBits in blocks of {INT4_BLOCK}; "
+            f"{by_bits['4']} 4-bit{prot} MatMulNBits in blocks of {block}; "
             f"initializers: {shown}",
         )
     return Check.passed(name, f"{quant} quantization operator(s); initializers: {shown}")
@@ -1063,7 +1070,8 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
         f"{frames} frames of {episodes} training episodes of {record.get('tasks')} task(s)"
         + kept_note
         + (f"; {len(rounded)} rounded to nearest, never reached" if rounded else "")
-        + unmatched,
+        + unmatched
+        + vla_int4_tune.tuning_note(record),
     )
     left = len(rounded) + len(without)
     some = int4_gptq.rounded_caveat(partly_rounded(left, weights)) if left else None
@@ -1184,6 +1192,11 @@ def run_vla_onnx_export(
                 events,
                 f"{target} already exists; nothing is written over it. Use another --output-dir",
             )
+    if "int4" in request.recipes:
+        try:
+            vla_int4_tune.tuning_spec()
+        except DeviceSettingError as exc:
+            return _refuse(result, events, str(exc))
     _add(
         result.checks,
         events,
@@ -1294,6 +1307,8 @@ def script_spec(
         "int8": dict(INT8_NBITS),
         "fold_tolerance": FOLD_TOLERANCE,
         "block": INT4_BLOCK,
+        "tuned_block": vla_int4_tune.TUNED_ONNX_BLOCK,
+        "tuned_float": str(staging.out("_tuned_float")),
         "protected_layers": list(PROTECTED_INT8),
         "half_min_elements": HALF_MIN_ELEMENTS,
         "calibration": calibration,
@@ -1443,7 +1458,9 @@ def _finish_one(
         assert result.interface is not None
         verdicts = [
             parity_verdict(recipe, export.parity, result.interface),
-            audit_verdict(recipe, export.dtype_audit),
+            audit_verdict(
+                recipe, export.dtype_audit, tuned=vla_int4_tune.tuned(export.int4) is not None
+            ),
         ]
         if recipe == "int8":
             verdicts.insert(0, fold_verdict(recipe, got.get("fold")))
@@ -1495,6 +1512,11 @@ BUILT_HOW: Final[Mapping[str, str]] = {
     f"symmetric, blocks of {INT4_BLOCK}, the layers PROTECTED_INT8 "
     "names at 8 bits) and its other large initializers in float16, external data",
 }
+BUILT_TUNED_INT4: Final = (
+    "the tuned policy's export with every constant MatMul/Gemm weight in MatMulNBits (4 bits, "
+    f"blocks of {vla_int4_tune.TUNED_ONNX_BLOCK}, a zero point each), its token table in int8 by "
+    "rows and its other large initializers in float16, external data"
+)
 
 
 def _built(
@@ -1519,7 +1541,8 @@ def _built(
             events,
             Check.failed(name, f"the script reported {export.recipe} and wrote no {missing}"),
         )
-    how = BUILT_HOW[export.recipe]
+    tuned = vla_int4_tune.tuned(got.get("int4_weights"))
+    how = BUILT_TUNED_INT4 if export.recipe == "int4" and tuned else BUILT_HOW[export.recipe]
     _add(export.checks, events, Check.passed(name, how))
     return out
 
@@ -1559,6 +1582,7 @@ def folder_report(
     def local(text: str) -> bool:
         return any(n in text.encode("utf-8") for n in needles)
 
+    tuned = vla_int4_tune.tuned(export.int4)
     shareable = [t for t in result.limitations if not local(t)]
     limitations = [
         NOT_VERIFIED,
@@ -1610,11 +1634,11 @@ def folder_report(
                 else {
                     "domain": "com.microsoft",
                     "bits": 4,
-                    "protected_bits": 8,
-                    "protected_layers": list(PROTECTED_INT8),
-                    "block_size": INT4_BLOCK,
-                    "symmetric": True,
-                    "zero_points": None,
+                    "protected_bits": None if tuned else 8,
+                    "protected_layers": [] if tuned else list(PROTECTED_INT8),
+                    "block_size": vla_int4_tune.TUNED_ONNX_BLOCK if tuned else INT4_BLOCK,
+                    "symmetric": not tuned,
+                    "zero_points": "uint4, one per row and block" if tuned else None,
                     "accuracy_level": None,
                     "scales": "float32",
                 }
@@ -1771,7 +1795,9 @@ def export_script() -> str:
     from litetune.vla_dataset import DATASET_CHECK_SOURCE
     from litetune.vla_litert import GPTQ_CALIBRATION_SOURCE
 
-    return DATASET_CHECK_SOURCE + GPTQ_CALIBRATION_SOURCE + _EXPORT_SCRIPT
+    return (
+        DATASET_CHECK_SOURCE + GPTQ_CALIBRATION_SOURCE + vla_int4_tune.TUNE_SOURCE + _EXPORT_SCRIPT
+    )
 
 
 # Runs inside envs.VLA. Spec: `script_spec`. Writes the answer:
@@ -2415,6 +2441,23 @@ def on_grid(np, core, w, h, hinv=None):
     return q, s, "gptq"
 
 
+def pack_nibbles(np, codes):
+    """Codes 0..15 (..., n) two per byte, the lower index in the low nibble; an odd n is padded."""
+    codes = codes.astype(np.uint8)
+    if codes.shape[-1] % 2:
+        codes = np.concatenate([codes, np.zeros((*codes.shape[:-1], 1), np.uint8)], axis=-1)
+    return (codes[..., 0::2] | (codes[..., 1::2] << 4)).astype(np.uint8)
+
+
+def pack_int4_zeros(np, codes, scales, zeros):
+    """MatMulNBits' B, scales and zero_points for 4-bit codes (N, Kp) in 0..15 with a zero point
+    per row and block: B and scales as `pack_int4`'s, the zero points two per byte, each row
+    padded to whole bytes."""
+    n, blocks = scales.shape
+    return (pack_nibbles(np, codes.reshape(n, blocks, -1)),
+            scales.astype(np.float32).reshape(-1), pack_nibbles(np, zeros).reshape(-1))
+
+
 def pack_int4(np, q, scales, block):
     """MatMulNBits' B and scales for symmetric 4-bit integers q (N, Kp) in [-8, 7]: each stored
     as q + 8 (the default zero point, 2^(bits-1), with no zero_points input), two per byte, the
@@ -2643,12 +2686,19 @@ def int4_weights(spec, torch, np, policy, model):
                   "seconds": time.time() - started}
 
 
+def packed_names(weight, bits, zeros):
+    """The initializers a packed weight is written as, in MatMulNBits' input order."""
+    base = f"{weight}_int{bits}"
+    return [base, f"{base}_scales", *([f"{base}_zero_points"] if zeros else [])]
+
+
 def int4_graph(np, model, grid, block, protected=()):
     """Every weight site as com.microsoft MatMulNBits (block `block`, no zero points,
     accuracy_level left unset; 8 bits for `protected` weights, 4 bits for the rest) reading one
-    packed weight per graph weight; a Gemm's bias becomes an Add after it. The Transposes and
-    float weights nothing reads any more are dropped.
-    Returns {weight: {"bits": 4|8, "digest": hex}}."""
+    packed weight per graph weight; a Gemm's bias becomes an Add after it. A weight whose entry in
+    `grid` has zero points, (codes, scales, K, zero points), is written with them, in the blocks
+    its scales have. The Transposes and float weights nothing reads any more are dropped.
+    Returns {weight: {"bits": 4|8, "digest": hex, "zero_points": bool}}."""
     from onnx import helper, numpy_helper
 
     taken = names_in(model)
@@ -2663,23 +2713,24 @@ def int4_graph(np, model, grid, block, protected=()):
         if weight is None:
             nodes.append(node)
             continue
-        q, s, k = grid[weight]
+        q, s, k, *zeros = grid[weight]
         n = q.shape[0]
         bits = 8 if weight in prot else 4
-        suffix = f"int{bits}"
-        b_name, s_name = f"{weight}_{suffix}", f"{weight}_{suffix}_scales"
+        reads = packed_names(weight, bits, bool(zeros))
         if weight not in written:
-            fresh(taken, b_name, s_name)
-            b, flat = pack_int8(np, q, s, block) if bits == 8 else pack_int4(np, q, s, block)
-            packed += [numpy_helper.from_array(b, b_name), numpy_helper.from_array(flat, s_name)]
-            written[weight] = {"bits": bits, "digest": digest(np, b, flat)}
+            fresh(taken, *reads)
+            arrays = (pack_int4_zeros(np, q, s, zeros[0]) if zeros
+                      else pack_int8(np, q, s, block) if bits == 8 else pack_int4(np, q, s, block))
+            packed += [numpy_helper.from_array(a, name) for a, name in zip(arrays, reads)]
+            written[weight] = {"bits": bits, "digest": digest(np, *arrays),
+                               "zero_points": bool(zeros)}
         bias = node.input[2] if node.op_type == "Gemm" and len(node.input) > 2 else ""
         out = f"{node.output[0]}_nbits" if bias else node.output[0]
         if bias:
             fresh(taken, out)
-        nodes.append(helper.make_node("MatMulNBits", [node.input[0], b_name, s_name], [out],
+        nodes.append(helper.make_node("MatMulNBits", [node.input[0], *reads], [out],
                                       domain="com.microsoft", name=node.name, K=k, N=n, bits=bits,
-                                      block_size=block))
+                                      block_size=q.shape[1] // s.shape[1]))
         if bias:
             nodes.append(helper.make_node("Add", [out, bias], [node.output[0]],
                                           name=f"{node.name}_bias"))
@@ -2700,6 +2751,124 @@ def int4_graph(np, model, grid, block, protected=()):
     if not any(o.domain == "com.microsoft" for o in model.opset_import):
         model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
     return written
+
+
+def table_rows_int8(np, model):
+    """Each float32 table of at least `TABLE_VALUES` values that only Gathers along its rows read,
+    as int8 with one scale a row (`rows_int8`): the gathered rows are scaled after the Gather, so
+    the table is never float32 in memory. Returns the names of the new initializers."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    taken = names_in(model)
+    readers = {}
+    for node in all_nodes(model):
+        for name in node.input:
+            readers.setdefault(name, []).append(node)
+    made = {}
+    for t in model.graph.initializer:
+        read = readers.get(t.name, [])
+        if (t.data_type == TensorProto.FLOAT and len(t.dims) == 2
+                and t.dims[0] * t.dims[1] >= TABLE_VALUES and read
+                and all(n.op_type == "Gather" and n.input[0] == t.name
+                        and attrs(n).get("axis", 0) == 0 for n in read)):
+            made[t.name] = rows_int8(np, numpy_helper.to_array(t))
+    nodes = []
+    for node in model.graph.node:
+        if node.op_type != "Gather" or node.input[0] not in made:
+            nodes.append(node)
+            continue
+        table, out = node.input[0], node.output[0]
+        inner = [f"{out}_rows_int8", f"{out}_rows", f"{out}_row_scales"]
+        fresh(taken, *inner)
+        nodes += [
+            helper.make_node("Gather", [f"{table}_int8_rows", node.input[1]], [inner[0]], axis=0),
+            helper.make_node("Cast", [inner[0]], [inner[1]], to=TensorProto.FLOAT),
+            helper.make_node("Gather", [f"{table}_row_scales", node.input[1]], [inner[2]], axis=0),
+            helper.make_node("Mul", [inner[1], inner[2]], [out])]
+    inits = [t for t in model.graph.initializer if t.name not in made]
+    names = []
+    for table, (q, s) in made.items():
+        pair = [f"{table}_int8_rows", f"{table}_row_scales"]
+        fresh(taken, *pair)
+        inits += [numpy_helper.from_array(q, pair[0]), numpy_helper.from_array(s, pair[1])]
+        names += pair
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(inits)
+    return names
+
+
+def tuned_weights(np, torch, policy, model, tuned, tuning):
+    """`int4_weights` for the graph of the tuned policy: the codes, scales and zero points tuned
+    for the layer each weight is, matched by value; a weight that is no layer's raises, for it may
+    be a tuned one the exporter changed. A layer's no frame reached is rounded to nearest."""
+    core = gptq_core()
+    layouts = {}
+    for _, weight, layout, _ in weight_sites(model):
+        if layouts.setdefault(weight, layout) != layout:
+            raise ValueError(f"{weight} is read in two layouts")
+    layers = layer_of(np, torch, policy, model, layouts)
+    grid, rounded = {}, []
+    for weight, (layer, w) in sorted(layers.items()):
+        one = tuned["layers"].get(layer)
+        if one is None:
+            q, s, _ = on_grid(np, core, w, None)
+            grid[weight] = (q, s, w.shape[1])
+            if layer:
+                rounded.append(weight)
+        else:
+            grid[weight] = (one["q"], one["s"], w.shape[1], one["z"])
+    without = sorted(w for w, (n, _) in layers.items() if n is None)
+    if without:
+        raise ValueError(f"{len(without)} weight(s) of the tuned policy's graph equal no single "
+                         f"layer: {', '.join(without[:5])}")
+    return grid, {"method": "gptq", "layers": sorted({n for n, _ in layers.values() if n}),
+                  "protected_layers": [], "protected_missing": [], "protected_weights": [],
+                  "weights_without_layer": without, "weights": len(layers),
+                  # Reached by a frame, with an output the actions do not depend on.
+                  "layers_not_in_graph": sorted(
+                      set(tuned["layers"]) - {n for n, _ in layers.values()}),
+                  "weights_gptq": len(grid) - len(rounded),
+                  "weights_rounded": rounded, "episodes": tuning["fit_episodes"],
+                  "tasks": tuning["tasks"], "frames": tuning["hessian_frames"],
+                  "hessians": "one pass over the float policy", "tuning": tuning,
+                  "seconds": tuning["seconds"]}
+
+
+def int4_tuned(spec, torch, np, policy, export, dst):
+    """The int4 graph with every layer at 4 bits, tuned (`tuned_int4`), or None and why not. The
+    tuned policy is exported again, so its biases and norms are the exporter's own; that float
+    graph is left at `spec["tuned_float"]` for the audit, and the policy given back as it was."""
+    import onnx
+    from pathlib import Path
+
+    tuned, tuning = tune_or_reason(torch, np, lambda: load(spec["policy"]), spec["calibration"],
+                                   "onnx", spec["tuned_block"])
+    if tuned is None:
+        return None, tuning
+    try:
+        undo = put_tuned(torch, np, gptq_core(), policy, tuned)
+        try:
+            src = Path(spec["tuned_float"]) / "model.onnx"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            export(src)
+            model = onnx.load(str(src))
+            grid, record = tuned_weights(np, torch, policy, model, tuned, tuning)
+        finally:
+            undo()
+        written = int4_graph(np, model, grid, spec["block"])
+        tables = table_rows_int8(np, model)
+        skip = {n for w, i in written.items() for n in packed_names(w, i["bits"], i["zero_points"])}
+        record["halved"] = half_initializers(np, model, spec["half_min_elements"],
+                                             skip | set(tables))
+        record["tables_int8"] = tables
+        save_external(onnx, model, dst)
+    except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
+        return None, {**tuning, "tuned": False, "reason": "the tuned policy was not written: "
+                      f"{type(exc).__name__}: {exc}"[:600]}
+    record["written"] = written
+    return record, tuning
 
 
 def int4(spec, torch, np, policy, src, dst):
@@ -2728,20 +2897,22 @@ def int4_held(np, path, written):
 
     model = onnx.load(str(path))
     inits = {t.name: t for t in model.graph.initializer}
-    node_bits = {}
+    node_bits, reads = {}, {}
     for node in all_nodes(model):
         if node.op_type == "MatMulNBits" and len(node.input) >= 2:
             node_bits.setdefault(node.input[1], set()).add(attrs(node).get("bits"))
+            reads.setdefault(node.input[1], set()).add(tuple(node.input[1:]))
     equal, differ = 0, []
     for weight, wanted in sorted(written.items()):
         if isinstance(wanted, dict):
             bits, expected = wanted["bits"], wanted["digest"]
+            names = packed_names(weight, bits, wanted.get("zero_points"))
         else:
             bits, expected = 4, wanted
-        suffix = f"int{bits}"
-        b, s = inits.get(f"{weight}_{suffix}"), inits.get(f"{weight}_{suffix}_scales")
-        if (b is None or s is None or node_bits.get(b.name) != {bits}
-                or digest(np, numpy_helper.to_array(b), numpy_helper.to_array(s)) != expected):
+            names = packed_names(weight, bits, False)
+        held = [inits.get(n) for n in names]
+        if (None in held or node_bits.get(names[0]) != {bits} or reads[names[0]] != {tuple(names)}
+                or digest(np, *map(numpy_helper.to_array, held)) != expected):
             differ.append(weight)
         else:
             equal += 1
@@ -2850,7 +3021,7 @@ def constant_fed(model):
     return found
 
 
-def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_dim):
+def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_dim, export=None):
     from pathlib import Path
 
     started = time.time()
@@ -2868,8 +3039,17 @@ def recipe_answer(spec, recipe, torch, np, policy, names, probes, refs, action_d
             made["halved"] = phase("quantize", lambda: half(np, src, path,
                                                            spec["half_min_elements"]))
         elif recipe == "int4":
-            made["int4_weights"] = phase("quantize", lambda: int4(spec, torch, np, policy, src,
-                                                                  path))
+            tuned = tuning = None
+            if spec.get("calibration") and export is not None:
+                tuned, tuning = phase("quantize", lambda: int4_tuned(spec, torch, np, policy,
+                                                                     export, path))
+            if tuned is not None:
+                src = Path(spec["tuned_float"]) / "model.onnx"
+                made["int4_weights"] = tuned
+            else:
+                made["int4_weights"] = phase("quantize", lambda: int4(spec, torch, np, policy, src,
+                                                                      path))
+                made["int4_weights"]["tuning"] = tuning
         else:
             raise ValueError(f"no quantizer for recipe {recipe!r}")
     block = phase("parity", lambda: parity(np, path, names, probes, refs, spec["seed"],
@@ -2919,21 +3099,21 @@ def main(spec):
     fp32 = Path(spec["dirs"]["fp32"])
     fp32.mkdir(parents=True, exist_ok=True)
 
-    def export():
+    def export(path):
         with torch.no_grad():
-            torch.onnx.export(whole, trace, str(fp32 / "model.onnx"), dynamo=True,
+            torch.onnx.export(whole, trace, str(path), dynamo=True,
                               opset_version=spec["opset"], external_data=True,
                               input_names=names, output_names=["actions"])
 
     started = time.time()
-    phase("export", export)
+    phase("export", lambda: export(fp32 / "model.onnx"))
     answer["export_seconds"] = time.time() - started
     answer["scrubbed"] = phase("export", lambda: scrub(fp32 / "model.onnx"))
     for recipe in spec["recipes"]:
         try:
             answer["recipes"][recipe] = recipe_answer(
                 spec, recipe, torch, np, policy, names, probes, refs,
-                iface["action_dim"] or iface["max_action_dim"])
+                iface["action_dim"] or iface["max_action_dim"], export)
         except Stopped as exc:
             answer["recipes"][recipe] = {"ok": False, "phase": exc.phase, "reason": str(exc)}
     return answer

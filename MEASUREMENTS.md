@@ -5908,7 +5908,8 @@ sha256: fp32 `820bd29b`, fp16 `38f34e55`, int8 `5fd7c245`, int4 `c9dbde96` (the 
 recipe, with the single-block rule); fp32, fp16 and int8 are byte for byte the files verified on
 the Mac below. int4 by GPTQ ran against the same
 reference: [int4 by GPTQ](#int4-by-gptq-against-the-same-reference). The current int4 keeps some
-layers at int8: [int4 with int8 layers](#int4-with-int8-layers).
+layers at int8, or tunes every layer on a GPU: [int4 with int8 layers](#int4-with-int8-layers),
+[int4 in every layer](#int4-in-every-layer).
 
 ### Task success in LIBERO
 
@@ -6032,7 +6033,8 @@ Per suite, successes out of 100 (reference / fp16 / rounded / GPTQ): `libero_spa
 
 ### int4 with int8 layers
 
-`convert`'s `int4` for a SmolVLA policy, in LiteRT and in ONNX: the vision encoder, the first eight
+`convert`'s `int4` for a SmolVLA policy on a machine without a GPU, in LiteRT and in ONNX: the vision
+encoder, the first eight
 text layers and the projections `state_proj`, `action_in_proj` and `action_time_mlp_in` at int8 (131
 linear layers), the rest int4 by GPTQ. `lerobot/smolvla_libero`, the same LIBERO protocol, 400
 episodes a side, on the CPU of a 128-vCPU x86-64 host, 2026-12-20 and 2026-12-21, with lerobot
@@ -6059,6 +6061,28 @@ Per suite, successes out of 100 (reference / LiteRT / ONNX): `libero_spatial` 85
   quantized. It needs no GPU: the ONNX convert took 5253 s on an Apple Silicon Mac mini's CPU, 4798 s
   of it GPTQ. In the ONNX file GPTQ computed 166 of the 297 weights and the other 131 are 8-bit; the
   Hessian-weighted error of the rounded weights fell from 1685 to 262.
+
+### int4 in every layer
+
+`convert`'s `int4` for a SmolVLA policy on a machine with a GPU: every linear layer int4 by GPTQ,
+then the scales, the biases and the norms tuned to the float policy's actions
+([how](docs/formats.md#int4-by-gptq-for-a-vla-policy)). `lerobot/smolvla_libero`, the protocol,
+versions and float reference of the section above, 400 episodes a side:
+
+| candidate | file | task success | cost against the reference |
+|---|---|---|---|
+| Float reference, torch on the CPU | | 0.8350 ±0.0364 | |
+| int4, LiteRT | 283 MB | 0.8425 ±0.0357 | −0.0075 ±0.0357 *(unresolved)* |
+| int4, ONNX | 349 MB | 0.8400 ±0.0359 | −0.0050 ±0.0353 *(unresolved)* |
+
+- **Every layer at int4 costs nothing this protocol resolves, in either format**, in a file 72 MB
+  (LiteRT) and 75 MB (ONNX) smaller than with int8 layers.
+- **By suite**, the ONNX file against the reference, successes out of 100: `libero_spatial` 86 / 85,
+  `libero_object` 89 / 92, `libero_goal` 87 / 85, `libero_10` 74 / 72.
+- **By task:** the ONNX file completed no task 3 or more times of 10 fewer than the reference; the
+  LiteRT file one, `libero_goal` 9, 5 against 8.
+- **Which files.** The development scripts the recipe comes from made both: the ONNX one with the
+  400 steps `convert` takes, the LiteRT one with 120 steps at 2e-4.
 
 ### ONNX int8 at `accuracy_level` 4
 

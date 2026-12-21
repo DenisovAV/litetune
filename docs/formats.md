@@ -1076,7 +1076,7 @@ The precision names stand for the VLA path's own recipes, each one file for ever
 | `fp32` | `none` | no quantization | CPU; Metal GPU, fully |
 | `fp16` | `weight_only_wf16_fc_afp32` | float16 weights for the fully connected ops; the embedding table stays float32, which the Metal GPU delegate needs | CPU; Metal GPU, fully |
 | `int8` | `dynamic_wi8_flat16_afp32` | dynamic int8, except float16 for the weights of the fully connected ops that take a 3-D input to a 2-D output, which the Metal GPU delegate refuses as dynamic int8 | CPU; Metal GPU, fully |
-| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded. In a SmolVLA policy the vision encoder, the first eight text layers and three projections of the action path are int8 channelwise too, and the block-32 integers are computed by GPTQ ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-int8-layers)) |
+| `int4` | `dynamic_wi4b32_fb8_emb8_afp32` | int4 in blocks of 32, embeddings int8, int8 channelwise for every fully connected weight whose input dimension 32 does not divide (SmolVLA's action expert is 720 wide), and int4 channelwise for one whose input is a single block of 32, which the Metal GPU delegate refuses in blocks; both lists are read off the float graph and recorded. In a SmolVLA policy the block-32 integers are computed by GPTQ and, where there is a GPU, their scales are tuned; without one the vision encoder, the first eight text layers and three projections of the action path are int8 channelwise too ([below](#int4-by-gptq-for-a-vla-policy)) | CPU; Metal GPU, fully, with constant tensor sharing. In LIBERO it costs `lerobot/smolvla_libero` nothing that resolves ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-in-every-layer)) |
 
 A recipe name the LLM path takes (`dynamic_wi8_afp32`, say) is taken here too. `verify --model
 <output-dir>/<recipe>` runs the file on `--backend cpu`, `gpu` or `npu` through CompiledModel, with
@@ -1144,8 +1144,22 @@ MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 
 #### int4 by GPTQ for a VLA policy
 
-A SmolVLA policy's `int4` keeps some layers at int8 and computes the rest by GPTQ, as on the LLM
-path ([int4 by GPTQ](#int4-by-gptq)), with the policy's own data:
+A SmolVLA policy's `int4` is computed by GPTQ, as on the LLM path ([int4 by GPTQ](#int4-by-gptq)),
+with the policy's own data. What is done next depends on the machine, with no flag to set:
+
+- **With a GPU, every layer is int4 and the file is tuned.** `convert litertlm` and `convert onnx`
+  put every linear layer on the four-bit grid of their format and tune what is not an integer (the
+  scales, one bias per output, the norms) until the actions are close to the float policy's: 400
+  steps of 8 frames, against the float policy on the same frames and noise. It takes CUDA or a
+  Mac's GPU with 14 GB of memory free, and about three quarters of an hour on an M5 Pro. It draws
+  up to 800 frames of twelve episodes a task, and holds out a sixth of those episodes to choose the
+  best step by. The integers stay GPTQ's.
+- **Without one, some layers stay at int8.** So does a policy that cannot be tuned: too few
+  episodes, or a tuning that brings the actions less than 10% nearer. `int4_weights.tuning` in
+  `convert.json` says which was done and why, and so does the int4 check's line.
+  `LITETUNE_DEVICE=cpu` asks for this file on a machine with a GPU.
+
+The file with int8 layers is made so:
 
 - **The int8 layers.** The vision encoder, the first eight layers of the text model, and the
   projections `state_proj`, `action_in_proj` and `action_time_mlp_in`: 131 linear layers of
@@ -1194,7 +1208,7 @@ made from the fp32 export:
 | `fp32` | the export as it is | standard ONNX operators (opset 18) |
 | `fp16` | every float32 initializer of at least 1024 values stored as float16 and read through a `Cast` to float32: float16 weights, float32 activations, the meaning `fp16` has in `convert litertlm`. It halves the file; ONNX Runtime 1.32.0's CPU provider folds each such `Cast` when it loads the graph, so the session holds those weights in float32 | `Cast` from float16 |
 | `int8` | every `MatMul` that reads a weight as `com.microsoft::MatMulNBits`: 8-bit weights, symmetric, blocks of 32, `accuracy_level` 4 (ONNX Runtime may quantize the operator's float32 input to int8 to compute it), after each `Transpose` of a weight is folded into the weight; the weights other operators read (a `Gemm`, a `Gather`, a `Conv`) stay float32 and the report names them | ONNX Runtime's `MatMulNBits` contrib operator |
-| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, symmetric (no zero points), blocks of 32 input columns, one float32 scale per row and block, `accuracy_level` unset; the layers `convert litertlm`'s int4 keeps at int8 are 8 bits here, in the same blocks; SmolVLA's 720-wide action expert padded to whole blocks; each weight packed once for every flow-matching step that reads it. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
+| `int4` | every MatMul and Gemm that reads a constant weight as `com.microsoft::MatMulNBits`: 4 bits, one float32 scale per row and block of input columns, `accuracy_level` unset, each weight packed once for every flow-matching step that reads it. Tuned on a GPU: every weight in blocks of 16 with a 4-bit zero point each, and the token table int8 with one scale a row. Without a GPU: symmetric blocks of 32, the layers `convert litertlm`'s int4 keeps at int8 in 8 bits, and SmolVLA's 720-wide action expert padded to whole blocks. The other float32 initializers as `fp16` writes them | ONNX Runtime's `MatMulNBits` contrib operator |
 
 The `int4` integers are computed by GPTQ with the frames `convert litertlm` uses
 ([above](#int4-by-gptq-for-a-vla-policy)): 256 frames of the training episodes of the split a
@@ -1204,8 +1218,8 @@ written file is read back and must hold every packed weight as written, or nothi
 `convert onnx` takes no `--calibration-data`: a policy that is not a `tune` output (a Hub
 policy downloaded as it is) has no split, its `int4` is rounded to nearest, and the int4 check's
 line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
-`fp16` and `int4` by GPTQ cost nothing that resolves
-([MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-int8-layers)). It runs in the `vla` environment (Python
+`fp16` and `int4` by GPTQ, tuned or with int8 layers, cost nothing that resolves
+([MEASUREMENTS.md](../MEASUREMENTS.md#int4-in-every-layer)). It runs in the `vla` environment (Python
 3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
 provider only.
 

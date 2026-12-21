@@ -66,6 +66,10 @@ channelwise for the layers `PROTECTED_INT8` names, 131 weights on lerobot/smolvl
 the float graph by value (`protected_fully_connected`): LiteRT op scopes do not carry every
 layer's module path.
 
+Where the export environment sees a GPU, `int4` keeps none of those layers at int8: every one is
+int4 and the scales, biases and norms are tuned to the float policy's actions (`vla_int4_tune`,
+`int4_tuned`). The int8 layers are what is made without one.
+
 Each recipe's file is run in CompiledModel on the CPU against the patched torch model on
 `PARITY_INPUTS` seeded random inputs with the same noise, over the action columns, and recorded
 with no threshold, as on the ONNX path. Its flatbuffer is audited: every tensor's type, the
@@ -95,7 +99,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, NoReturn, TypeGuard
 
-from litetune import devices, envs, int4_gptq, recipes
+from litetune import devices, envs, int4_gptq, recipes, vla_int4_tune
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -740,6 +744,7 @@ def calibration_spec(calibration: Calibration, policy_dir: Path) -> dict[str, An
         "batch": CALIBRATION_BATCH,
         "seed": CALIBRATION_SEED,
         "block": INT4_BLOCK,
+        "tune": vla_int4_tune.tuning_spec(),
     }
 
 
@@ -820,7 +825,8 @@ def int4_verdict(recipe: str, record: Mapping[str, Any]) -> Check:
             "the int4 rule"
             if off.get("weights")
             else ""
-        ),
+        )
+        + vla_int4_tune.tuning_note(record),
     )
 
 
@@ -1378,6 +1384,10 @@ def run_vla_litert_export(
                 ),
             )
     if any(gptq_applies(r) for r in request.recipes):
+        try:
+            vla_int4_tune.tuning_spec()
+        except devices.DeviceSettingError as exc:
+            return _stopped(result, events, Check.unchecked(REQUEST_CHECK, str(exc)))
         try:
             result.calibration = calibration_for(request)
         except VlaError as exc:
@@ -2674,13 +2684,10 @@ def frames_by_task(rng, row_tasks, frames):
 EPISODES_PER_TASK = 2
 
 
-def calibration_batches(torch, policy, cal):
-    """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
-    drawn with the seed, evenly over the tasks those episodes perform (`episodes_by_task`,
-    `frames_by_task`). Returns (episodes, tasks covered, rows, the batches). The dataset is held
-    to the split's digests first (`check_metadata`, as tune and verify)."""
-    import random
-    from torch.utils.data import default_collate
+def calibration_dataset(torch, policy, cal):
+    """The split's dataset, held to its digests first (`check_metadata`, as tune and verify):
+    (episodes -> their LeRobotDataset, the policy's own preprocessor, {episode: its tasks}, the
+    split's training episodes)."""
     from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
     from lerobot.policies import make_pre_post_processors
 
@@ -2689,18 +2696,32 @@ def calibration_batches(torch, policy, cal):
     _, problem = check_metadata(meta, ds)
     if problem is not None:
         raise ValueError(problem)
-    rng = random.Random(cal["seed"])
-    pool = sorted(int(e) for e in cal["episodes"])
     task_of = episode_tasks(meta, ds["task_source"])
-    episodes = episodes_by_task(rng, pool, task_of, cal["min_episodes"], cal["frames"])
     pre, _ = make_pre_post_processors(
         policy_cfg=policy.config, pretrained_path=cal["policy"],
         preprocessor_overrides={"device_processor": {"device": "cpu"}})
-    # PyAV, whose wheel carries FFmpeg: the export environment needs no system FFmpeg
-    # (envs.VLA_LITERT_EXPORT).
-    dataset = LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
-                             delta_timestamps=resolve_delta_timestamps(policy.config, meta),
-                             revision=ds["revision"], video_backend="pyav")
+
+    def dataset_of(episodes):
+        # PyAV, whose wheel carries FFmpeg: the export environment needs no system FFmpeg
+        # (envs.VLA_LITERT_EXPORT).
+        return LeRobotDataset(ds["repo_id"], root=ds["root"], episodes=episodes,
+                              delta_timestamps=resolve_delta_timestamps(policy.config, meta),
+                              revision=ds["revision"], video_backend="pyav")
+
+    return dataset_of, pre, task_of, sorted(int(e) for e in cal["episodes"])
+
+
+def calibration_batches(torch, policy, cal):
+    """The policy's own preprocessor on `cal["frames"]` frames of the split's training episodes:
+    drawn with the seed, evenly over the tasks those episodes perform (`episodes_by_task`,
+    `frames_by_task`). Returns (episodes, tasks covered, rows, the batches)."""
+    import random
+    from torch.utils.data import default_collate
+
+    rng = random.Random(cal["seed"])
+    dataset_of, pre, task_of, pool = calibration_dataset(torch, policy, cal)
+    episodes = episodes_by_task(rng, pool, task_of, cal["min_episodes"], cal["frames"])
+    dataset = dataset_of(episodes)
     row_tasks = [task_of[int(e)] for e in dataset.hf_dataset["episode_index"]]
     rows = frames_by_task(rng, row_tasks, cal["frames"])
     return (episodes, len({task_of[e] for e in episodes}), rows,
@@ -3674,6 +3695,71 @@ def int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace):
             "norms_folded": norms, "seconds": time.time() - started, **report}
 
 
+def norms_held(torch, model, run):
+    """Every norm that feeds a linear layer (`norm_consumers`) followed by a maximum no value
+    reaches, so the converter folds none of its scale into the layer's weight, which would take
+    the weight off its grid. Returns (how many, the undo)."""
+    modules = dict(model.named_modules())
+    held = [modules[n] for n in norm_consumers(torch, model, run)]
+
+    def after(forward):
+        return lambda x: torch.maximum(forward(x), torch.tensor(-1e30))
+
+    for m in held:
+        m.forward = after(m.forward)
+
+    def undo():
+        for m in held:
+            del m.forward
+
+    return len(held), undo
+
+
+def int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned, tuning):
+    """The tuned policy (`tuned_int4`) exported as the file the readback rules quantize, with no
+    layer kept at int8 but the ones blocks cannot hold. The account is `int4_by_gptq`'s, with
+    "tuning"; the policy is given back as it was."""
+    from pathlib import Path
+
+    started = time.time()
+    core = gptq_core()
+    layers, repaired = {}, 0
+    for name, one in tuned["layers"].items():
+        one = dict(one, b=one["b"].half().float())
+        if "q" in one:
+            s = core.stored_scale(one["s"])
+            q, changed = core.make_recoverable(one["q"], s, core.dequantize(one["q"], s))
+            repaired += changed
+            one.update({"q": q, "s": s})
+        layers[name] = one
+    norms = {n: w.half().float() for n, w in tuned["norms"].items()}
+    grid = {n: core.dequantize(o["q"], o["s"]) for n, o in layers.items() if "q" in o}
+    undo = put_tuned(torch, np, core, policy, {"layers": layers, "norms": norms})
+    try:
+        def run():
+            with torch.no_grad():
+                whole(*trace)
+
+        held, release = norms_held(torch, policy.model, run)
+        try:
+            path = Path(spec["gptq_float"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with torch.no_grad():
+                converted = litert_torch.convert(whole, trace, enable_x64=False)
+            converted.export(str(path))
+        finally:
+            release()
+    finally:
+        undo()
+    rescaled = rescale_off_grid(np, core, path, grid, spec["calibration"]["block"])
+    return {"method": "gptq", "grid": grid, "protected_weights": {},
+            "episodes": tuning["fit_episodes"], "tasks": tuning["tasks"],
+            "frames": tuning["hessian_frames"], "hessians": "one pass over the float policy",
+            "layers_gptq": len(grid), "layers_rounded": [], "repaired_blocks": repaired,
+            "norms_held": held, "rescaled": rescaled, "tuning": tuning,
+            "seconds": time.time() - started + tuning["seconds"]}
+
+
 def tensor_bytes(np, model, raw, tensor):
     """A constant tensor's bytes, from its buffer or from the file at the buffer's offset."""
     buffer = model.Buffers(tensor.Buffer())
@@ -4206,6 +4292,12 @@ def main(spec, answer):
             return [whole(*args).numpy() for args in probes]
 
     unpatched = phase("reference", reference)
+    tuned = tuning = None
+    if spec.get("calibration") and any(e.get("gptq") for e in spec["recipes"]):
+        # Before `apply_patches`, which rewrites the policy's classes for the whole process.
+        tuned, tuning = tune_or_reason(torch, np, lambda: load(spec["policy"]),
+                                       spec["calibration"], "litert",
+                                       spec["calibration"]["block"])
     answer["patches"] = {"counts": phase("patch", lambda: apply_patches(policy.model))}
     refs = phase("reference", reference)
     effect = stats(np, [(p[..., :action_dim], u[..., :action_dim])
@@ -4232,7 +4324,16 @@ def main(spec, answer):
             torch, policy.model, protected_layers(torch, policy.model, spec["protected_layers"])))
     gptq = None
     if spec.get("calibration") and any(e.get("gptq") for e in spec["recipes"]):
-        gptq = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
+        if tuned is not None:
+            try:
+                gptq = int4_tuned(spec, torch, np, litert_torch, policy, whole, trace, tuned,
+                                  tuning)
+            except Exception as exc:  # noqa: BLE001 -- the mix is made instead, saying why
+                tuning = {**tuning, "tuned": False, "reason": "the tuned policy was not exported: "
+                          f"{type(exc).__name__}: {exc}"[:600]}
+        if gptq is None:
+            gptq = int4_by_gptq(spec, torch, np, litert_torch, policy, whole, trace)
+            gptq["tuning"] = tuning
     for entry in spec["recipes"]:
         try:
             answer["recipes"][entry["name"]] = recipe_answer(
@@ -4267,5 +4368,6 @@ EXPORT_SCRIPT: Final = (
     + _SMOLVLA_SCRIPT_HEAD
     + SCRIPT_TOOLS
     + GPTQ_CALIBRATION_SOURCE
+    + vla_int4_tune.TUNE_SOURCE
     + _SMOLVLA_SCRIPT_TAIL
 )
