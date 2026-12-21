@@ -414,8 +414,8 @@ the written file holds them. What the converter does to the weights, read off th
   action expert reads only that layer's keys and values.
 
 In LIBERO, against the float policy on the same CPU: rounded int4 0.4475 (+0.3725, resolved),
-GPTQ 0.7500 (+0.0700 ±0.0433, resolved), the reference 0.8200 (MEASUREMENTS.md, *int4 by GPTQ,
-against the same reference*). Variants over GPTQ, run only as an experiment (not a recipe):
+GPTQ 0.7500 (+0.0700 ±0.0433, resolved), the reference 0.8200 (MEASUREMENTS.md, *Earlier runs*
+under the SmolVLA section). Variants over GPTQ, run only as an experiment (not a recipe):
 the vision tower's linear layers int8 0.7675 (+0.0525 ±0.0430, resolved, 320 MB), float16
 0.7850 (+0.0350 ±0.0392, unresolved, 404 MB); the text model's linear layers int8 0.7650
 (+0.0550 ±0.0410, resolved, 353 MB). Their intervals overlap GPTQ's and each other's: no single
