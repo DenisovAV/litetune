@@ -210,11 +210,11 @@ def test_a_changed_template_exports_nothing(tmp_path, audio_bundle):
 def test_an_unreadable_audio_record_exports_nothing(tmp_path, audio_bundle):
     model = _checkpoint(tmp_path)
     data = json.loads((model / "litetune.json").read_text())
-    data[RECORD_KEY]["attention"]["mask_dtype_after"] = "torch.float32"
+    data[RECORD_KEY]["attention"]["padding"]["padding_drift"] = 0.04
     (model / "litetune.json").write_text(json.dumps(data), encoding="utf-8")
     result = run_export(_request(tmp_path, model))
     assert audio_bundle.exports == []
-    assert "'audio.attention'" in _refusal(result).detail
+    assert "'audio.attention.padding'" in _refusal(result).detail
 
 
 def test_a_checkpoint_recording_pictures_and_audio_exports_nothing(tmp_path, audio_bundle):

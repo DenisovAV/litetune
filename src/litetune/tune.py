@@ -1157,16 +1157,16 @@ def decide_micro_batch_size(
 # `MPS backend out of memory` is how torch's MPS allocator opens the error it
 # raises past the high watermark ("beyond that, the allocations would fail
 # with OOM error", torch/include/ATen/mps/MPSAllocator.h); the string itself is
-# in torch 2.5.1's libtorch_cpu, as `envs.TRAIN` pins it. With the memory
+# in torch 2.15.0's libtorch_cpu, as `envs.TRAIN` pins it. With the memory
 # policy in `devices` that watermark is set from what the Mac had available, or
 # by the operator, so this is the ending of a run whose model needed more than
 # the limit in force allowed.
 #
-# The other four MPS entries are this torch on this Mac, not the recipe, and
+# The other three MPS entries are this torch on this Mac, not the recipe, and
 # every one of them is in that libtorch_cpu: an operator with no MPS kernel
 # ("' is not currently implemented " and "for the MPS device." are two adjacent
 # pieces of one message, joined when it is raised, so the phrase below is what
-# stderr carries); bfloat16 refused before macOS 14; and a watermark ratio the
+# stderr carries); and a high or low watermark ratio the
 # allocator rejected. The way forward for each is the CPU, and never
 # `PYTORCH_ENABLE_MPS_FALLBACK=1`, which torch's own message suggests: litetune
 # writes 0 so that a run recorded as mps ran on MPS.
@@ -1549,8 +1549,8 @@ MPS_SAMPLE_POINTS = ("after forward", "after backward", "after optimiser step")
     + PROGRESS_SCRIPT_SOURCE
     # The 4-bit load and the merge that goes with it (`quantized_base`).
     + QUANTIZED_BASE_SOURCE
-    # `fix_audio_attention` and `check_audio_padding`, which the training load
-    # of Gemma 4 for audio rows runs, and the clip reader `verify`'s reference
+    # `check_audio_padding`, which the training load of Gemma 4 for audio rows
+    # runs, and the clip reader `verify`'s reference
     # shares (`llm_audio`).
     + AUDIO_ATTENTION_SOURCE
     + AUDIO_CLIP_SOURCE
@@ -1802,42 +1802,6 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
         "text": tok.decode(terminator) if terminator else "",
         "call": None,
     }, soft
-
-
-# The keys of a saved `audio_config` that would set the audio tower's attention
-# when the checkpoint is loaded again. transformers 5.16.1 pops
-# `attn_implementation` from a config's keys and sets every other key it is
-# given, `_attn_implementation` through its property, but skips
-# `_attn_implementation_internal` (`configuration_utils.py:332, 339-343`), and
-# writes none of them: `to_dict` serializes the instance's `__dict__` (1083),
-# where the property's value lives as `_attn_implementation_internal`, and
-# `_remove_keys_not_serialized` drops that key from every sub-config
-# (1227-1252, called from `to_diff_dict` and `to_dict` at 1057 and 1111). The
-# check below holds a later transformers to the same.
-LOADED_ATTENTION_KEYS = ("attn_implementation", "_attn_implementation")
-
-
-def saved_audio_config_problem(model_dir):
-    """Why the saved `config.json` would load the audio tower otherwise than its base, or `None`.
-
-    `fix_audio_attention` sets the audio config's attention to "sdpa" in this
-    process. A checkpoint that carried it would load `verify`'s reference and
-    the exporter with it, which neither asked for, so a key that sets it is
-    refused rather than left in the checkpoint.
-    """
-    config = Path(model_dir) / "config.json"
-    if not config.is_file():
-        return "the merged checkpoint has no config.json to check"
-    audio = json.loads(config.read_text(encoding="utf-8")).get("audio_config")
-    if not isinstance(audio, dict):
-        return "%s has no audio_config, so the checkpoint has no audio tower to load" % config
-    for key in LOADED_ATTENTION_KEYS:
-        if key in audio:
-            return (
-                "%s carries audio_config.%s = %r, the attention fix_audio_attention set for "
-                "training: a later load would take it" % (config, key, audio[key])
-            )
-    return None
 
 
 def per_prefix(names, prefixes):
@@ -2547,14 +2511,18 @@ def main() -> int:
     frozen_before = frozen_digests(model, media["frozen_prefixes"], torch) if media else None
     audio_attention = None
     if audio:
-        # The audio tower's mask made bool, then shown to keep padding out on
-        # the first row's clip; either raises and the run stops. After the
+        # The audio tower's mask shown to keep padding out on the first row's
+        # clip; it raises otherwise and the run stops. After the
         # digests above, so that the padding check's float32 round trip of the
         # tower would show in the merge's comparison if it moved a weight.
-        audio_attention = fix_audio_attention(model, torch)
-        audio_attention["padding"] = check_audio_padding(
-            model, examples[0][2]["input_features"], examples[0][2]["input_features_mask"], torch
-        )
+        audio_attention = {
+            "padding": check_audio_padding(
+                model,
+                examples[0][2]["input_features"],
+                examples[0][2]["input_features_mask"],
+                torch,
+            )
+        }
     # From CHECKPOINT_FROM_PARAMETERS up, each layer's activations are
     # recomputed in the backward pass instead of kept from the forward one, so
     # a long row fits where it otherwise would not, whatever the attention or
@@ -2968,12 +2936,6 @@ def main() -> int:
         merge_dtype = None
         save_dir(Path(model_dir).parent, model_dir)
         model.save_pretrained(str(model_dir))
-    if audio:
-        # Before `litetune.json`, so a checkpoint that would load otherwise
-        # than it trained is never one `convert` takes.
-        problem = saved_audio_config_problem(model_dir)
-        if problem is not None:
-            raise RunRefused(problem)
     tok.save_pretrained(str(model_dir))
     if processor is not None:
         processor.save_pretrained(str(model_dir))

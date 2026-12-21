@@ -1323,7 +1323,7 @@ litetune (standalone scripts; transformers 5.16.1, `google/gemma-4-E2B-it` at
 `3e22461f`), the untuned checkpoint scored 0.1771 exact match on its 700 held-out
 Speech Commands clips with the audio attention mask transformers builds under eager
 attention, and 0.4171 with that mask made bool: −0.2400 ±0.0406, resolved. The bool
-mask is what `tune` and `verify`'s reference give the audio tower ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+mask is what `tune` and `verify`'s reference gave the audio tower in the runs below ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
 
 **Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
 24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of

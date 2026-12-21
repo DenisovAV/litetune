@@ -354,11 +354,7 @@ def test_a_run_whose_record_convert_reads_passes_both_checks(trainer, tmp_path):
             FROZEN_CHECK,
             "1 tensor(s) changed",
         ),
-        (
-            {"attention": {**attention_ok(), "mask_dtype_after": "torch.float32"}},
-            AUDIO_RECORD_CHECK,
-            "with a bool attention mask",
-        ),
+        ({"attention": None}, AUDIO_RECORD_CHECK, "mask was checked"),
         (
             {"attention": {**attention_ok(), "padding": {"padding_drift": 0.04}}},
             AUDIO_RECORD_CHECK,
@@ -650,12 +646,7 @@ class _Model:
             (Path(path) / "adapter_model.safetensors").write_bytes(b"adapter")
             return
         audio = {"model_type": "gemma4_audio"}
-        saved = os.environ.get("LITETUNE_STUB_SAVED_ATTN")
-        if saved:
-            audio[saved] = "sdpa"
         config = {"model_type": "gemma4", "audio_config": audio}
-        if os.environ.get("LITETUNE_STUB_NO_AUDIO_CONFIG"):
-            del config["audio_config"]
         (Path(path) / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
     def merge_and_unload(self):
@@ -671,8 +662,8 @@ class AutoModelForCausalLM:
         return _Model("float32" if kwargs.get("dtype") == "float32" else "full")
 """
 
-# Stands in for `llm_audio.AUDIO_ATTENTION_SOURCE` in the script: the two
-# functions, logging each call with the model it was given.
+# Stands in for `llm_audio.AUDIO_ATTENTION_SOURCE` in the script: the
+# check, logging each call with the model it was given.
 _STUB_ATTENTION = """
 AUDIO_PADDING_TOLERANCE = 1e-4
 
@@ -685,16 +676,6 @@ def _attention_log(record):
         sink.write(json.dumps(record) + "\\n")
 
 
-def fix_audio_attention(model, torch):
-    import os
-
-    _attention_log({"event": "fix_audio_attention", "tag": model.tag})
-    if os.environ.get("LITETUNE_STUB_FIX_RAISES"):
-        raise ValueError("stub: the audio tower's attention mask is torch.float32 after the fix")
-    return {"mask_dtype_before": "torch.float32", "mask_dtype_after": "torch.bool",
-            "text_attention": "eager"}
-
-
 def check_audio_padding(model, features, mask, torch):
     import os
 
@@ -702,7 +683,7 @@ def check_audio_padding(model, features, mask, torch):
                     "features": list(features), "mask": list(mask)})
     if os.environ.get("LITETUNE_STUB_PADDING_RAISES"):
         raise ValueError("stub: the audio tower's output at a clip's frames moved by 0.04")
-    return {"padding_drift": 0.0, "padding_frames": 48, "mask_dtype": "torch.bool"}
+    return {"padding_drift": 0.0, "padding_frames": 48, "mask_dtype": "torch.float32"}
 """
 
 
@@ -789,17 +770,14 @@ def test_the_script_trains_each_clip_after_its_text_through_the_bundle_template(
     assert {tuple(t[0]) for t in targets} == {(1000 + len("yes"), 106), (1000 + len("no"), 106)}
 
 
-def test_the_attention_is_fixed_and_checked_after_the_load_and_before_training(
-    tmp_path, audio_stubs
-):
+def test_the_audio_mask_is_checked_after_the_load_and_before_training(tmp_path, audio_stubs):
     _, proc = _run(tmp_path, audio_stubs)
     assert proc.returncode == 0, proc.stderr
     log = stub_log(audio_stubs)
     events = [e["event"] for e in log]
-    fix = events.index("fix_audio_attention")
     check = events.index("check_audio_padding")
-    assert events.index("load_model") < fix < check < events.index("forward")
-    assert events.count("fix_audio_attention") == 1
+    assert events.index("load_model") < check < events.index("forward")
+    assert events.count("check_audio_padding") == 1
     checked = log[check]
     assert checked["tag"] == "full"
     # The first row's clip: its features and its mask, as the processor gave them.
@@ -807,19 +785,9 @@ def test_the_attention_is_fixed_and_checked_after_the_load_and_before_training(
     assert checked["mask"] == [[True, True, False]]
 
 
-def test_only_the_training_load_is_fixed(tmp_path, audio_stubs):
-    """The float32 reload of adapter delivery only merges weights: nothing there runs the
-    audio tower, so the attention fix stays on the training load alone."""
-    request, proc = _run(tmp_path, audio_stubs, delivery="adapter")
-    assert proc.returncode == 0, proc.stderr
-    tags = [e["tag"] for e in stub_log(audio_stubs) if e["event"] == "fix_audio_attention"]
-    assert tags == ["full"]
-
-
 @pytest.mark.parametrize(
     ("switch", "said"),
     [
-        ("LITETUNE_STUB_FIX_RAISES", "attention mask is torch.float32 after the fix"),
         ("LITETUNE_STUB_PADDING_RAISES", "moved by 0.04"),
         ("LITETUNE_STUB_NO_AUDIO_TOWER", "which has no audio tower"),
     ],
@@ -899,31 +867,6 @@ def test_an_adapter_merge_that_touched_a_tower_is_still_named(tmp_path, audio_st
     assert proc.returncode == 0, proc.stderr
     frozen = json.loads((request.output_dir / "metrics.json").read_text())["audio"]["frozen"]
     assert frozen["changed"] == ["model.audio_tower.layers.0.ffw_layer_1.weight"]
-
-
-@pytest.mark.parametrize("key", ["_attn_implementation", "attn_implementation"])
-def test_a_saved_config_that_would_load_the_audio_tower_another_way_is_refused(
-    tmp_path, audio_stubs, key
-):
-    request, proc = _run(tmp_path, audio_stubs, extra_env={"LITETUNE_STUB_SAVED_ATTN": key})
-    assert proc.returncode != 0
-    assert f"carries audio_config.{key}" in proc.stderr
-    assert not (request.model_dir / "litetune.json").exists()
-
-
-def test_the_attention_key_transformers_drops_on_load_is_left_alone(tmp_path, audio_stubs):
-    _, proc = _run(
-        tmp_path,
-        audio_stubs,
-        extra_env={"LITETUNE_STUB_SAVED_ATTN": "_attn_implementation_internal"},
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
-def test_a_saved_config_without_an_audio_config_is_refused(tmp_path, audio_stubs):
-    _, proc = _run(tmp_path, audio_stubs, extra_env={"LITETUNE_STUB_NO_AUDIO_CONFIG": "1"})
-    assert proc.returncode != 0
-    assert "no audio_config" in proc.stderr
 
 
 def test_a_clip_changed_before_the_script_reads_it_stops_training(tmp_path, audio_stubs):

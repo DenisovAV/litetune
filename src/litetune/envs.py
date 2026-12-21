@@ -2568,9 +2568,8 @@ def _child_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
 # One shared ceiling was tried and was wrong: it refused `train` on 3.13 for a
 # `numpy==2.0.2` limit that `train` does not have, in a project whose README
 # said `tune` works there. A ceiling per environment was the next step, and
-# `train`'s 3.13 was a Linux fact: `torch==2.5.1` has a cp313 wheel for
-# manylinux x86_64 alone (and `sentencepiece==0.2.0` has none anywhere, which is
-# why `train` pins 0.2.1 on 3.13). So the limits are not recorded here at all.
+# `train`'s 3.13 was then a Linux fact: `torch==2.5.1`, its pin at the time, has a cp313
+# wheel for manylinux x86_64 alone. So the limits are not recorded here at all.
 # They are read off what each pin that applies publishes, for this platform, in
 # `wheels`.
 STAGE_PYTHON_MIN = (3, 12)
@@ -2759,8 +2758,8 @@ def _refuse_unsupported_host(env: StageEnv, events=None) -> None:
 
     Named per environment and per pin, because what stops one differs: on
     Windows `export` stops at `litert-converter`, which `runtime` does not pin;
-    on Python 3.13 `train` stops at `torch==2.5.1` everywhere but Linux on
-    x86-64, and `export` at `numpy==2.0.2` everywhere. A message naming the
+    on an Intel Mac `train` stops at `torch`, and `runtime` on Python 3.13 at
+    `numpy==2.0.2` everywhere. A message naming the
     wrong pin sends the reader to fix the wrong thing.
 
     With `LITETUNE_ALLOW_MISSING_WHEELS=1` a gap in PyPI's lists is said and
@@ -3528,9 +3527,8 @@ _DEVICE_PROBE_CODE = (
 
 
 # The probe's own MPS settings: both watermark ratios are 0.0 (no limit),
-# which torch 2.5.1 accepts for any pairing (`setHighWatermarkRatio` and
-# `setLowWatermarkRatio` in aten/src/ATen/mps/MPSAllocator.mm at v2.5.1), and
-# fallback is the valid default 0. Asking
+# which torch accepts (run on 2.15.0, 2026-12-21), and fallback is the valid
+# default 0. Asking
 # `recommended_max_memory()` constructs the MPS allocator, and its
 # constructor reads the ratios, while MPS fallback initialization parses its
 # variable as an integer. A probe run in the operator's raw environment can
@@ -3857,13 +3855,13 @@ EXPORT = StageEnv(
         "litert-converter==0.6.0",
         # The version `TRAIN` pins, so a checkpoint is exported by the
         # transformers that trained it; unpinned, it resolved to 5.17.0.
-        "transformers==5.16.1",
+        "transformers==5.27.1",
         "numpy==2.2.6",
     ),
     system_requirements=("libvulkan1",),
 )
 
-# transformers 5.16.1, not the 4.57.3 the reference notebooks pin.
+# transformers 5, not the 4.57.3 the reference notebooks pin.
 #
 # That pin was taken for FunctionGemma reproducibility and quietly became a
 # ceiling on which models exist at all: every 4.x release from 4.55.0 to 4.57.6
@@ -3881,42 +3879,20 @@ EXPORT = StageEnv(
 TRAIN = StageEnv(
     name="train",
     requirements=(
-        "torch==2.5.1",
-        "transformers==5.16.1",
-        "peft==0.20.0",
-        # One sentencepiece per Python. 0.2.0 publishes no cp313 wheel at all
-        # (https://pypi.org/pypi/sentencepiece/0.2.0/json); 0.2.1 does, for Linux
-        # x86_64 and aarch64, macOS and Windows
-        # (https://pypi.org/pypi/sentencepiece/0.2.1/json) -- but its Linux
-        # wheels are `manylinux_2_27`, where 0.2.0's are `manylinux2014`, so
-        # 0.2.1 everywhere would raise `tune`'s glibc floor from 2.17 to 2.27 on
-        # the Python that already worked. 3.12 installs what it always did, and
-        # keeps its identity; 3.13 gets the release it has wheels for.
-        # Measured 2026-10-12: on Linux x86_64 under Python 3.13.16, 0.2.0
-        # stopped at "Failed building wheel for sentencepiece" (no cmake or
-        # pkg-config there) and 0.2.1 installed as a wheel; for all five
-        # measured families (gemma-3-270m, gemma-3-1b, qwen3-0.6b, qwen2.5-0.5b,
-        # functiongemma) the tuned checkpoints' tokenizers load the same class
-        # and give identical token ids on every data row (3000 to 6434 rows
-        # each) with sentencepiece blocked; and the same 8-step LoRA run gave
-        # identical loss and adapter sha256 on main under 3.12 and on this
-        # definition under 3.12 and 3.13.
-        'sentencepiece==0.2.0; python_version < "3.13"',
-        'sentencepiece==0.2.1; python_version >= "3.13"',
+        "torch==2.15.0",
+        "transformers==5.27.1",
+        "peft==0.22.0",
+        "sentencepiece==0.2.3",
     ),
 )
 
 # TRAIN, plus what loads a base in 4 bits: the environment `tune` trains a LoRA in
 # when the base does not fit the GPU in bfloat16 (`quantized_base`). Its own, for the
 # reason TRAIN_VISION is: every other text run keeps the environment its baseline was
-# trained in. transformers 5.16.1 loads bitsandbytes weights through accelerate.
-# bitsandbytes 0.47.0 is what the QLoRA runs of 2026-12-18 trained with
-# (https://pypi.org/pypi/bitsandbytes/0.47.0/json: Linux x86_64 and aarch64 from glibc
-# 2.24, and Windows; no macOS, where there is no CUDA either), and accelerate 1.15.0
-# with them: pip found no 1.16.0 for the Python 3.10 of those machines.
+# trained in. transformers loads bitsandbytes weights through accelerate.
 TRAIN_QLORA = StageEnv(
     name="train-qlora",
-    requirements=(*TRAIN.requirements, "bitsandbytes==0.47.0", "accelerate==1.15.0"),
+    requirements=(*TRAIN.requirements, "bitsandbytes==0.51.0", "accelerate==1.16.0"),
 )
 
 # TRAIN, plus what Gemma 4's image processor needs: the environment `tune` trains
@@ -3924,59 +3900,33 @@ TRAIN_QLORA = StageEnv(
 # and `prepare` opens their pictures in. Its own, so that a text run's environment
 # -- the one every measured LLM baseline was trained in -- stays the one it was.
 #
-# torchvision because transformers 5.16.1's `Gemma4ImageProcessor` imports it at
-# the top of `image_processing_gemma4.py` (line 17, `from torchvision.transforms.v2
-# import functional as tvF`), and `processor_config.json` at google/gemma-4-E2B-it
-# 3e22461f names that class. A spike outside litetune (2026-11-05) found
-# `AutoProcessor.from_pretrained` raising `ModuleNotFoundError: Could not import
-# module 'Gemma4Processor'` with Pillow installed and torchvision not. 0.20.1 is
-# the torchvision whose metadata requires torch==2.5.1, TRAIN's pin
-# (https://pypi.org/pypi/torchvision/0.20.1/json). Pillow at the 12.3.0 that spike
-# trained and measured with: torchvision asks for any Pillow >= 5.3.0, and Pillow
-# decodes every picture the model is trained on.
-#
-# A floor comes with the pins, readable in `wheels.PUBLISHED`: torchvision 0.20.1
-# publishes no CPython 3.13 wheel, so this environment does not install there.
+# torchvision because transformers' `Gemma4ImageProcessor` imports it at the top of
+# `image_processing_gemma4.py`, and `processor_config.json` at google/gemma-4-E2B-it
+# 3e22461f names that class. A spike outside litetune (2026-11-05, transformers 5.16.1)
+# found `AutoProcessor.from_pretrained` raising `ModuleNotFoundError: Could not import
+# module 'Gemma4Processor'` with Pillow installed and torchvision not. 0.29.2 requires
+# torch>=2.14.0 (https://pypi.org/pypi/torchvision/0.29.2/json) and was published on the day
+# torch 2.15.0, TRAIN's pin, was. Pillow at the 12.3.0 that spike trained and measured with:
+# Pillow decodes every picture the model is trained on.
 TRAIN_VISION = StageEnv(
     name="train-vision",
     requirements=(
         *TRAIN.requirements,
-        "torchvision==0.20.1",
+        "torchvision==0.29.2",
         "pillow==12.3.0",
     ),
 )
 
-# TRAIN_VISION on torch 2.9.1: the environment `tune` trains Gemma 4 E2B on rows
-# that carry an audio clip in, `verify`'s float reference for those rows runs in.
-# Its own, so that a text run's and a picture run's environments -- the ones
-# every measured LLM and picture baseline was trained in -- stay the ones they
-# were.
-#
-# torch 2.9.1 because transformers 5.16.1's Gemma 4 audio tower builds its mask
-# with `create_bidirectional_mask(..., and_mask_function=...)`
-# (`modeling_gemma4.py:1975-1982`), which raises "Using or_mask_function or
-# and_mask_function arguments require torch>=2.6" on TRAIN's torch 2.5.1. A spike
-# outside litetune (2026-12-06, Gemma 4 E2B on Speech Commands) hit that raise on
-# the first forward with audio and trained in this set instead: torch 2.9.1,
-# torchvision 0.24.1, transformers 5.16.1, peft 0.20.0, pillow 12.3.0
-# (`res/freeze.vtrain29.txt` in `measurements/2026-12-06-g4-audio-spike/`).
-# TRAIN_AUDIO also carries TRAIN's sentencepiece pins, which that set did not
-# have.
-# torchvision stays for audio rows: `AutoProcessor` builds `Gemma4Processor`,
-# whose image processor imports it (TRAIN_VISION above). 0.24.1 is the
-# torchvision whose metadata requires torch==2.9.1
-# (https://pypi.org/pypi/torchvision/0.24.1/json), as EMBED_TRAIN pins them.
-#
-# Floors come with the pins, readable in `wheels.PUBLISHED`: torch 2.9.1 and
-# torchvision 0.24.1 publish Linux wheels as `manylinux_2_28` only and a macOS
-# wheel for arm64 only, so this environment does not install on Intel macOS or
-# on a glibc older than 2.28. Unlike TRAIN_VISION it installs on CPython 3.13.
+# The environment `tune` trains Gemma 4 E2B on rows that carry an audio clip in, `verify`'s
+# float reference for those rows runs in. The pins are TRAIN_VISION's: torchvision stays for
+# audio rows because `AutoProcessor` builds `Gemma4Processor`, whose image processor imports
+# it. Until TRAIN moved to torch 2.15.0 this was torch 2.9.1 beside its 2.5.1: the audio
+# tower's `create_bidirectional_mask(..., and_mask_function=...)` requires torch>=2.6.
 TRAIN_AUDIO = StageEnv(
     name="train-audio",
     requirements=(
-        "torch==2.9.1",
-        *(r for r in TRAIN.requirements if not r.startswith("torch==")),
-        "torchvision==0.24.1",
+        *TRAIN.requirements,
+        "torchvision==0.29.2",
         "pillow==12.3.0",
     ),
 )
@@ -4000,35 +3950,31 @@ EXPORT_VISION = StageEnv(
 )
 
 # The environment `tune` fine-tunes google/embeddinggemma-2 in
-# (`embedding_tune`). Its own, because TRAIN's transformers 5.16.1 predates the
-# `embedding_gemma2` model type, and moving TRAIN would change every measured
-# LLM baseline. The pins are the ones the EG2 fine-tunes that passed were trained
-# with (MEASUREMENTS.md, "EmbeddingGemma 2: the graft"): torch 2.9.1 and
-# torchvision 0.24.1 (+cpu builds there; PyPI's here), transformers 5.19.0,
-# sentence-transformers 6.1.0, pillow 12.3.0.
-# Pillow is pinned because with 13.0.0 `EmbeddingGemma2Processor` would not
-# import (same README). torchvision is pinned because the measured environment
-# had it and no run without it was made.
+# (`embedding_tune`). Its own for sentence-transformers and Pillow; torch, torchvision and
+# transformers are TRAIN's and TRAIN_VISION's. The fine-tunes in MEASUREMENTS.md,
+# "EmbeddingGemma 2: the graft", were trained with torch 2.9.1, torchvision 0.24.1,
+# transformers 5.19.0, sentence-transformers 6.1.0 and pillow 12.3.0.
+# torchvision is pinned because the measured environment had it and no run without it was made.
 #
 # The three after pillow are the rest of that freeze that the recipe's code
 # loads through (tokenizers, huggingface_hub, safetensors), at the versions in
 # it; its other packages (numpy, scikit-learn, scipy, ...) are not pinned.
 # numpy is left to the resolver. Their wheels are on record in `wheels` like the first five's.
 #
-# A floor comes with the pins, readable in `wheels.PUBLISHED`: torch 2.9.1 and
-# torchvision 0.24.1 publish Linux wheels as `manylinux_2_28` only and a macOS
-# wheel for arm64 only, so this environment does not install on Intel macOS or
-# on a glibc older than 2.28.
+# A floor comes with the pins, readable in `wheels.PUBLISHED`: torch 2.15.0 publishes
+# Linux wheels as `manylinux_2_28` only and macOS wheels as `macosx_14_0_arm64` only, so
+# this environment, like TRAIN, does not install on Intel macOS, on a macOS older than 14
+# or on a glibc older than 2.28.
 EMBED_TRAIN = StageEnv(
     name="embed-train",
     requirements=(
-        "torch==2.9.1",
-        "torchvision==0.24.1",
-        "transformers==5.19.0",
-        "sentence-transformers==6.1.0",
-        "pillow==12.3.0",
+        "torch==2.15.0",
+        "torchvision==0.29.2",
+        "transformers==5.27.1",
+        "sentence-transformers==6.3.0",
+        "pillow==13.0.0",
         "tokenizers==0.23.3",
-        "huggingface-hub==1.33.0",
+        "huggingface-hub==2.8.0",
         "safetensors==0.8.0",
     ),
 )

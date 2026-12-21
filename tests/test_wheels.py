@@ -102,8 +102,7 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
     ("env", "name", "minor", "blocking"),
     [
         # Linux x86-64 on glibc 2.35: everything to 3.12, and numpy stops
-        # runtime at 3.13 and export at 3.14. Train reaches 3.13 here and nowhere else --
-        # torch 2.5.1's one cp313 wheel is manylinux x86_64 -- and stops at 3.14.
+        # runtime at 3.13 and export at 3.14. Train installs on 3.12 to 3.14.
         (envs.RUNTIME, "linux_x86_64", 12, []),
         (envs.EXPORT, "linux_x86_64", 12, []),
         (envs.TRAIN, "linux_x86_64", 12, []),
@@ -111,12 +110,11 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.EXPORT, "linux_x86_64", 13, []),
         (envs.EXPORT, "linux_x86_64", 14, ["numpy==2.2.6"]),
         (envs.TRAIN, "linux_x86_64", 13, []),
-        (envs.TRAIN, "linux_x86_64", 14, ["torch==2.5.1"]),
-        (envs.TRAIN, "linux_aarch64", 13, ["torch==2.5.1"]),
+        (envs.TRAIN, "linux_x86_64", 14, []),
+        (envs.TRAIN, "linux_aarch64", 13, []),
         # glibc: litert-lm-api, the converter and ai-edge-litert are
         # manylinux_2_27, so 2.27 is runtime's and export's floor. Train's is
-        # 2.17 to 3.12 -- sentencepiece 0.2.0 is manylinux2014 -- and 2.27 on
-        # 3.13, where 0.2.1, manylinux_2_27, is the one with a cp313 wheel.
+        # 2.28, torch's.
         (
             envs.EXPORT,
             "linux_x86_64_glibc_2_26",
@@ -127,35 +125,37 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
                 "litert-lm-api==0.21.0",
             ],
         ),
-        (envs.TRAIN, "linux_x86_64_glibc_2_26", 12, []),
-        (envs.TRAIN, "linux_x86_64_glibc_2_17", 12, []),
-        (envs.TRAIN, "linux_x86_64_glibc_2_16", 12, ["sentencepiece==0.2.0"]),
-        (envs.TRAIN, "linux_x86_64_glibc_2_26", 13, ["sentencepiece==0.2.1"]),
-        (envs.TRAIN, "linux_x86_64_glibc_2_27", 13, []),
+        (
+            envs.TRAIN,
+            "linux_x86_64_glibc_2_26",
+            12,
+            ["sentencepiece==0.2.3", "torch==2.15.0"],
+        ),
+        (envs.TRAIN, "linux_x86_64_glibc_2_27", 13, ["torch==2.15.0"]),
         (envs.RUNTIME, "linux_x86_64_glibc_2_27", 12, []),
         (envs.EXPORT, "linux_x86_64_glibc_2_27", 12, []),
-        (envs.TRAIN, "linux_x86_64_glibc_2_27", 12, []),
+        (envs.TRAIN, "linux_x86_64_glibc_2_27", 12, ["torch==2.15.0"]),
         # musl: nothing, not even the runtime's own library.
         (envs.RUNTIME, "musl_x86_64", 12, ["litert-lm-api==0.20.0"]),
-        (envs.TRAIN, "musl_x86_64", 12, ["sentencepiece==0.2.0", "torch==2.5.1"]),
-        # Apple Silicon: macOS 12 for what carries litert-lm-api, 11 for train.
+        (envs.TRAIN, "musl_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
+        # Apple Silicon: macOS 12 for what carries litert-lm-api, 14 for train.
         (envs.EXPORT, "macosx_arm64", 12, []),
-        (envs.TRAIN, "macosx_arm64", 13, ["torch==2.5.1"]),
+        (envs.TRAIN, "macosx_arm64", 13, []),
         (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.20.0"]),
-        (envs.TRAIN, "macosx_11_arm64", 12, []),
+        (envs.TRAIN, "macosx_12_arm64", 12, ["torch==2.15.0"]),
         (envs.RUNTIME, "macosx_12_arm64", 12, []),
         (envs.EXPORT, "macosx_12_arm64", 12, []),
         # Windows x64: verify and tune install; convert does not, for one pin.
         (envs.RUNTIME, "win_amd64", 12, []),
         (envs.TRAIN, "win_amd64", 12, []),
         (envs.EXPORT, "win_amd64", 12, ["litert-converter==0.6.0"]),
-        (envs.TRAIN, "win_amd64", 13, ["torch==2.5.1"]),
+        (envs.TRAIN, "win_amd64", 13, []),
         # Windows on ARM64 and 32-bit Windows: no stage at all.
         (envs.RUNTIME, "win_arm64", 12, ["litert-lm-api==0.20.0", "numpy==2.0.2"]),
-        (envs.TRAIN, "win_arm64", 12, ["sentencepiece==0.2.0", "torch==2.5.1"]),
-        (envs.TRAIN, "win_arm64", 13, ["torch==2.5.1"]),
+        (envs.TRAIN, "win_arm64", 12, ["torch==2.15.0"]),
+        (envs.TRAIN, "win_arm64", 13, ["torch==2.15.0"]),
         (envs.RUNTIME, "win32", 12, ["litert-lm-api==0.20.0"]),
-        (envs.TRAIN, "win32", 12, ["torch==2.5.1"]),
+        (envs.TRAIN, "win32", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         (
             envs.EXPORT,
             "win32",
@@ -171,7 +171,7 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.EXPORT, "linux_aarch64", 12, ["litert-converter==0.6.0"]),
         # Intel macOS: neither the runtime's native library nor torch.
         (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.20.0"]),
-        (envs.TRAIN, "macosx_x86_64", 12, ["torch==2.5.1"]),
+        (envs.TRAIN, "macosx_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         # The Intel NPU convert on Windows x64 needs both of its environments, and they meet
         # at 3.12 only: embed-export's numpy 2.0.2 has no wheel from 3.13, npu-intel's numpy
         # 2.5.4 none below 3.12. The Intel SDK is a source distribution built for Windows.
@@ -274,45 +274,46 @@ def test_a_pypy_wheel_installs_on_no_cpython():
     )
 
 
-def test_embed_train_pins_the_measured_closure():
+def test_embed_train_pins_its_closure_on_trains_libraries():
     pins = envs.EMBED_TRAIN.requirements
-    """The versions the graft was measured with (MEASUREMENTS.md, "EmbeddingGemma 2: the graft")."""
-    measured = {
-        "torch": "2.9.1",
-        "torchvision": "0.24.1",
-        "transformers": "5.19.0",
-        "sentence-transformers": "6.1.0",
-        "pillow": "12.3.0",
+    for shared in ("torch", "transformers"):
+        assert [r for r in pins if r.startswith(f"{shared}==")] == [
+            r for r in envs.TRAIN.requirements if r.startswith(f"{shared}==")
+        ]
+    expected = {
+        "torch": "2.15.0",
+        "torchvision": "0.29.2",
+        "transformers": "5.27.1",
+        "sentence-transformers": "6.3.0",
+        "pillow": "13.0.0",
         "tokenizers": "0.23.3",
-        "huggingface-hub": "1.33.0",
+        "huggingface-hub": "2.8.0",
         "safetensors": "0.8.0",
     }
     pinned = {canonical(name): version for name, version in map(wheels.pin, pins)}
-    assert pinned == {canonical(n): v for n, v in measured.items()}
+    assert pinned == {canonical(n): v for n, v in expected.items()}
 
 
 def test_embed_train_installs_on_the_machines_its_comments_say_and_not_on_the_others():
     """The floors `envs.EMBED_TRAIN`'s comment states, from the files on record."""
-    for name, minor in (("linux_x86_64", 10), ("linux_aarch64", 12), ("macosx_arm64", 12)):
+    for name, minor in (("linux_x86_64", 14), ("linux_aarch64", 12), ("macosx_arm64", 12)):
         assert _blocking(envs.EMBED_TRAIN, name, minor) == [], (name, minor)
     # torch and torchvision: no macOS wheel for Intel, manylinux_2_28 only.
-    torch_pair = ["torch==2.9.1", "torchvision==0.24.1"]
+    torch_pair = ["torch==2.15.0", "torchvision==0.29.2"]
     assert _blocking(envs.EMBED_TRAIN, "macosx_x86_64", 12) == torch_pair
     assert _blocking(envs.EMBED_TRAIN, "linux_x86_64_glibc_2_27", 12) == torch_pair
 
 
 def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_needs():
-    """TRAIN and EXPORT keep the identity every text run was measured in."""
+    """A text run's environment carries nothing a picture needs."""
     assert envs.TRAIN_VISION.requirements == (
         *envs.TRAIN.requirements,
-        "torchvision==0.20.1",
+        "torchvision==0.29.2",
         "pillow==12.3.0",
     )
     assert envs.EXPORT_VISION.requirements == (*envs.EXPORT.requirements, "torchvision==0.29.2")
     assert envs.TRAIN_VISION.identity != envs.TRAIN.identity
     assert envs.EXPORT_VISION.identity != envs.EXPORT.identity
-    # torchvision 0.20.1 is the release built against TRAIN's torch.
-    assert PUBLISHED["torchvision==0.20.1"].requires == ("torch==2.5.1",)
 
 
 _ONNX_FLOOR = ["numpy==2.4.6", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
@@ -414,38 +415,29 @@ def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolcha
     }
 
 
-def test_train_audio_is_train_vision_on_the_torch_the_audio_tower_needs():
-    """TRAIN and TRAIN_VISION keep the identity every text and picture run was measured in."""
-    torch_free = tuple(r for r in envs.TRAIN.requirements if not r.startswith("torch=="))
-    assert envs.TRAIN_AUDIO.requirements == (
-        "torch==2.9.1",
-        *torch_free,
-        "torchvision==0.24.1",
-        "pillow==12.3.0",
-    )
-    assert envs.TRAIN_AUDIO.identity not in (envs.TRAIN.identity, envs.TRAIN_VISION.identity)
-    # torchvision 0.24.1 is the release built against torch 2.9.1.
-    assert PUBLISHED["torchvision==0.24.1"].requires == ("torch==2.9.1",)
+def test_train_audio_is_train_vision_under_its_own_name():
+    assert envs.TRAIN_AUDIO.requirements == envs.TRAIN_VISION.requirements
 
 
 def test_train_audio_installs_on_the_machines_its_comment_says_and_not_on_the_others():
     """The floors `envs.TRAIN_AUDIO`'s comment states, from the files on record."""
     for name, minor in (
-        ("linux_x86_64", 10),
+        ("linux_x86_64", 14),
         ("linux_aarch64", 12),
         ("macosx_arm64", 12),
         ("linux_x86_64", 13),
     ):
         assert _blocking(envs.TRAIN_AUDIO, name, minor) == [], (name, minor)
-    torch_pair = ["torch==2.9.1", "torchvision==0.24.1"]
-    assert _blocking(envs.TRAIN_AUDIO, "macosx_x86_64", 12) == torch_pair
-    assert _blocking(envs.TRAIN_AUDIO, "linux_x86_64_glibc_2_27", 12) == torch_pair
+    torch_pair = {"torch==2.15.0", "torchvision==0.29.2"}
+    intel_mac = set(_blocking(envs.TRAIN_AUDIO, "macosx_x86_64", 12))
+    assert intel_mac == torch_pair | {"sentencepiece==0.2.3"}
+    assert set(_blocking(envs.TRAIN_AUDIO, "linux_x86_64_glibc_2_27", 12)) == torch_pair
 
 
-def test_train_vision_has_no_python_3_13_wheel_for_torchvision():
-    """The floor `envs.TRAIN_VISION`'s comment states, from the files on record."""
-    assert _blocking(envs.TRAIN_VISION, "linux_x86_64", 12) == []
-    assert "torchvision==0.20.1" in _blocking(envs.TRAIN_VISION, "linux_x86_64", 13)
+def test_train_vision_installs_on_python_3_12_to_3_14():
+    for name in ("linux_x86_64", "macosx_arm64", "win_amd64"):
+        for minor in (12, 13, 14):
+            assert _blocking(envs.TRAIN_VISION, name, minor) == [], (name, minor)
 
 
 # Every tag a wheel on record carries: what a host's tags are asked about.
@@ -561,10 +553,8 @@ def test_the_runtime_brings_the_builder_towers_runs_with():
 
 
 @pytest.mark.parametrize("minor", [10, 11, 12, 13])
-def test_train_qlora_installs_where_cuda_is_and_nowhere_else(minor):
-    """bitsandbytes 0.47.0 publishes Linux wheels from glibc 2.24, and Windows ones."""
+def test_train_qlora_installs_wherever_train_does_with_cuda(minor):
+    """Only `tune` on a CUDA machine asks for it (`quantized_base`); the wheels are there too."""
     for name in ("linux_x86_64", "win_amd64"):
-        # What TRAIN lacks there this lacks too: torch 2.5.1 has no Windows wheel for 3.13.
         blocked = _blocking(envs.TRAIN, name, minor)
         assert _blocking(envs.TRAIN_QLORA, name, minor) == blocked, (name, minor)
-    assert "bitsandbytes==0.47.0" in _blocking(envs.TRAIN_QLORA, "macosx_arm64", minor)

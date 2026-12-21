@@ -897,8 +897,8 @@ class AudioInputs:
             "audio_backend": AUDIO_BACKEND,
             "tokens_differ": self.tokens_differ,
             "reference_environment": envs.TRAIN_AUDIO.name,
-            # What the reference's script returned from `fix_audio_attention`
-            # and `check_audio_padding`; filled in once the reference has run.
+            # What the reference's script returned from `check_audio_padding`;
+            # filled in once the reference has run.
             "reference_attention": None,
         }
 
@@ -938,8 +938,8 @@ AUDIO_PREFILL_UNCHECKED = (
 AUDIO_ATTENTION_CHECK = "the reference's audio tower ran with a working attention mask"
 
 AUDIO_ATTENTION_UNSHOWN = (
-    "the reference's run report does not show its audio tower ran with the attention mask "
-    "`llm_audio.fix_audio_attention` gives it, so the reference is not the model `tune` trained: "
+    "the reference's run report does not show its audio tower ran with a working attention "
+    "mask, so the reference is not the model `tune` trained: "
     "{problem}"
 )
 

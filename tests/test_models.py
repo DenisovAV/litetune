@@ -1047,7 +1047,7 @@ def test_a_version_that_could_not_be_read_is_could_not_check(installed):
 
 
 def test_the_declared_pin_is_read_from_a_requirement_list():
-    assert models.declared_version(envs.TRAIN.requirements) == "5.16.1"
+    assert models.declared_version(envs.TRAIN.requirements) == "5.27.1"
     assert models.declared_version(("Transformers==5.0.0",)) == "5.0.0"
     assert models.declared_version(("torch==2.5.1",)) is None
 

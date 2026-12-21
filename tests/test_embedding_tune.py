@@ -864,7 +864,7 @@ def test_embed_train_installs_where_its_pins_have_wheels():
     assert wheels.gaps(pins, machine("linux_x86_64", (3, 11))) == []
     assert wheels.gaps(pins, machine("macosx_arm64", (3, 12))) == []
     blocked = [g.release.requirement for g in wheels.gaps(pins, machine("macosx_x86_64", (3, 12)))]
-    assert "torch==2.9.1" in blocked
+    assert "torch==2.15.0" in blocked
 
 
 # ---------------------------------------------------------------------------

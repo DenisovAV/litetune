@@ -2520,7 +2520,7 @@ RULES: tuple[ModelRules, ...] = (
         # dynamic_wi8_afp32 bundle held a LiteRT-LM conversation (the other was
         # not run in one).
         #
-        # No `min_transformers` -- the pinned 5.16.1 loaded it, and nothing
+        # No `min_transformers` -- 5.16.1, the pin then, loaded it, and nothing
         # here establishes a floor, which is not the same as there being none.
         #
         # Under any organisation, as before litetune 0.4.0: the template is

@@ -39,7 +39,7 @@ encodes it whole; that was not measured.
 
 **`tune`** trains in `envs.TRAIN_AUDIO` with the bundle template
 (`llm_images.TEMPLATE_FILE`), the clip through the checkpoint's own processor,
-the audio attention mask fixed and checked (`AUDIO_ATTENTION_SOURCE`), and the
+the audio attention mask checked (`AUDIO_ATTENTION_SOURCE`), and the
 towers left as the base's (`llm_images.FROZEN_PREFIXES`).
 
 **`convert`** exports with litert-torch's `multimodal_lm` task and the audio
@@ -477,17 +477,12 @@ def record_problem(record: Any) -> str | None:
 def attention_problem(attention: Any, name: str) -> str | None:
     """Why `attention` does not show the audio tower ran with a working mask, or `None`.
 
-    `attention` is what `fix_audio_attention` returned, with what
-    `check_audio_padding` returned under `padding`: the record `tune` writes
-    (`record_problem`) and the reference's run report `verify` reads. `name` is
-    the key it was read from, for the refusal.
+    `attention` holds what `check_audio_padding` returned under `padding`: the
+    record `tune` writes (`record_problem`) and the reference's run report
+    `verify` reads. `name` is the key it was read from, for the refusal.
     """
-    if not isinstance(attention, Mapping) or attention.get("mask_dtype_after") != "torch.bool":
-        return (
-            f"'{name}' is {attention!r}: it does not show the audio tower ran with a bool "
-            "attention mask, which transformers 5.16.1 inverts under eager attention unless "
-            "litetune fixes it"
-        )
+    if not isinstance(attention, Mapping):
+        return f"'{name}' is {attention!r}: it does not show the audio tower's mask was checked"
     padding = attention.get("padding")
     drift = padding.get("padding_drift") if isinstance(padding, Mapping) else None
     if (
@@ -504,92 +499,31 @@ def attention_problem(attention: Any, name: str) -> str | None:
 
 # Kept as source because the two consumers are scripts that run in
 # `envs.TRAIN_AUDIO` and cannot import litetune: `tune`'s training script and
-# `verify`'s float reference. `tune` loads Gemma 4 with --attn-implementation,
-# "eager" unless the caller names another, and `verify`'s reference with "eager"
-# (`evaluate.HuggingFaceBackend`). Under "eager" transformers 5.16.1 inverts the
-# audio tower's attention mask:
-# `Gemma4AudioModel.forward` builds it with `create_bidirectional_mask`, which
-# under "eager" returns an additive float mask (0 where attention is allowed,
-# the dtype's minimum where it is not), and `Gemma4AudioAttention.forward` hands
-# it to `masked_fill(attention_mask.logical_not(), ...)`, which is right for a
-# bool mask only (`modeling_gemma4.py:342-346, 1975-1984` in 5.16.1). On the
-# float mask every allowed position is masked and every padded one kept.
+# `verify`'s float reference.
+#
+# An audio tower whose attention mask is inverted runs, trains and answers, only
+# worse, so both check the tower's output before the first row: at a clip's
+# frames it must not change when masked frames are added after them (the relative
+# L2 at most `AUDIO_PADDING_TOLERANCE`), computed in float32. That holds whatever
+# builds the mask, so it outlives a change in transformers.
+#
+# transformers 5.16.1 to 5.19.0 inverted it under eager attention; 5.20.0
+# (huggingface/transformers PR #49404, commit c48824e) reads `attention_mask != 0`
+# as masked, which is right for the additive mask eager builds. Until litetune's pin
+# passed 5.20.0 it made the mask bool itself, which that code would invert.
 # Measured by the audio spike (2026-12-06, outside litetune; `res/` of
-# `measurements/2026-12-06-g4-audio-spike/` in the lora_project tree): the
-# untuned checkpoint answered 0.1771 of 700 held-out Speech Commands clips under
-# eager against 0.4171 with the fix (`res/compare_hf_s0.txt`), and on four real
-# clips eager's audio tower output was 0.90 to 1.01 away from sdpa's (relative
-# L2), and moved by 0.035 to 0.045 when padding was added, sdpa's by under 1e-6
+# `measurements/2026-12-06-g4-audio-spike/` in the lora_project tree): with the
+# inverted mask the untuned checkpoint answered 0.1771 of 700 held-out Speech Commands
+# clips against 0.4171 (`res/compare_hf_s0.txt`), and on four real clips the tower's
+# output moved by 0.035 to 0.045 when padding was added, against under 1e-6
 # (`res/attn_probe.json`).
-#
-# The fix is the spike's: the audio config's `_attn_implementation` becomes
-# "sdpa". `Gemma4AudioAttention` computes its attention itself whatever that
-# says, so the only thing it changes is the mask, which becomes a bool one; the
-# text tower keeps the attention it was loaded with.
-#
-# Two guards follow it, and a run that fails either stops:
-# - the mask the first audio attention layer receives, on a clip with padding,
-#   must be bool and must allow some position;
-# - the audio tower's output at a clip's frames must not change when masked
-#   frames are added after them (the relative L2 at most
-#   `AUDIO_PADDING_TOLERANCE`), computed in float32.
-# The second holds whatever builds the mask, so a transformers that inverted it
-# another way would stop the run too.
-#
-# transformers 5.20.0 changed both halves (huggingface/transformers PR #49404,
-# commit c48824e): the attention masks with `attention_mask != 0`, and
-# `Gemma4AudioModel` declares no sdpa support, so the audio tower always runs
-# eager with a float mask. On such a transformers this fix gives the audio
-# attention a bool mask, which `!= 0` inverts again; the padding check then
-# stops the run. The fix is for transformers 5.16.1 to 5.19.0, and is to be
-# revisited -- removed -- when litetune's pin is raised to 5.20.0 or later.
 AUDIO_PADDING_TOLERANCE = 1e-4
 AUDIO_ATTENTION_SOURCE = r'''
 AUDIO_PADDING_TOLERANCE = @TOLERANCE@
 
 
-def fix_audio_attention(model, torch):
-    """Give the audio tower a bool attention mask; the text tower keeps its attention.
-
-    Returns what was seen, for the record. Raises when the checkpoint has no
-    audio tower or the mask is still not bool afterwards.
-    """
-    from transformers.masking_utils import create_bidirectional_mask
-
-    inner = getattr(model, "model", None)
-    tower = getattr(inner, "audio_tower", None)
-    audio = getattr(model.config, "audio_config", None)
-    if tower is None or audio is None:
-        raise ValueError(
-            "%s has no audio tower: the rows' audio clips would reach nothing"
-            % type(model).__name__
-        )
-
-    def mask_dtype(config):
-        mask = create_bidirectional_mask(
-            config=config,
-            inputs_embeds=torch.zeros(1, 3, 4),
-            attention_mask=torch.tensor([[True, True, False]]),
-        )
-        return None if mask is None else str(mask.dtype)
-
-    before = mask_dtype(audio)
-    audio._attn_implementation = "sdpa"
-    if tower.config is not audio:
-        tower.config._attn_implementation = "sdpa"
-    after = mask_dtype(tower.config)
-    if after != "torch.bool":
-        raise ValueError(
-            "the audio tower's attention mask is %s after the fix, not torch.bool: "
-            "Gemma4AudioAttention applies logical_not to it, which inverts any other mask"
-            % after
-        )
-    text = getattr(getattr(model.config, "text_config", None), "_attn_implementation", None)
-    return {"mask_dtype_before": before, "mask_dtype_after": after, "text_attention": text}
-
-
 def check_audio_padding(model, features, mask, torch, pad=48):
-    """Refuse an audio tower that is not padding-invariant, or whose mask is not bool.
+    """Refuse a model without an audio tower, or whose audio tower lets padding in.
 
     `features` and `mask` are one clip's `input_features` (1, frames, bins) and
     `input_features_mask` (1, frames). The clip is run as it is and with `pad`
@@ -597,7 +531,12 @@ def check_audio_padding(model, features, mask, torch, pad=48):
     two outputs are compared at the clip's own frames. Returns the relative L2
     and the mask the first audio attention layer received.
     """
-    tower = model.model.audio_tower
+    tower = getattr(getattr(model, "model", None), "audio_tower", None)
+    if tower is None:
+        raise ValueError(
+            "%s has no audio tower: the rows' audio clips would reach nothing"
+            % type(model).__name__
+        )
     attention = next(
         (m for m in tower.modules() if type(m).__name__ == "Gemma4AudioAttention"), None
     )
@@ -625,13 +564,9 @@ def check_audio_padding(model, features, mask, torch, pad=48):
         handle.remove()
         tower.to(dtype)
     received = seen[0] if seen else None
-    if received is None or received.dtype != torch.bool:
-        raise ValueError(
-            "the audio attention received a %s mask on a padded clip, not a bool one: "
-            "Gemma4AudioAttention applies logical_not to it, which inverts any other mask"
-            % (None if received is None else received.dtype)
-        )
-    if not bool(received.any()):
+    if received is None:
+        raise ValueError("the audio attention received no mask on a padded clip")
+    if bool((received != 0).all()):
         raise ValueError(
             "the audio attention's mask on a padded clip allows no position: it masks everything"
         )
