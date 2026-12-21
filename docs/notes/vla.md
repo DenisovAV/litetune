@@ -421,6 +421,57 @@ the vision tower's linear layers int8 0.7675 (+0.0525 ±0.0430, resolved, 320 MB
 (+0.0550 ±0.0410, resolved, 353 MB). Their intervals overlap GPTQ's and each other's: no single
 part of the policy carries the remaining cost.
 
+### int4 with int8 layers (2026-12-21)
+
+What removed the remaining cost was several changes together
+(`measurements/2026-12-20-vla-int4-four-fixes/`, `measurements/2026-12-20-vla-int4-full/`,
+`measurements/2026-12-21-vla-int4-onnx-dig/`). On the two tasks int4 lost most, `libero_spatial` 7
+and `libero_goal` 7, 80 episodes, where the float policy completed 72:
+
+| int4 | LiteRT | ONNX |
+|---|---|---|
+| GPTQ, frames drawn over episodes without regard to the task | 24 | 25 |
+| frames drawn evenly over the tasks | 37 | 53 |
+| and layer after layer (sequential), scaled weights kept on GPTQ's grid | 45 | 61 |
+| and the vision encoder, text layers 0-7 and three projections at int8 | 70 | |
+
+The first draw had frames of 21 of LIBERO's 40 tasks. Over all 40 tasks and 400 episodes the last
+row completed 0.8450 in LiteRT and 0.8400 in ONNX, against 0.8350 for the float policy
+(MEASUREMENTS.md, *int4 with int8 layers*).
+
+The converter's scaled weights (1/√8 on the vision q and k, √960 on the connector) are now written
+back as GPTQ's integers with the block scales multiplied (`rescale_off_grid`). The int8 layers are
+found in the float file by value: equal, a constant times the torch weight, or each input column
+scaled, which is how the vision layers come out when their norms were not folded in torch first.
+
+### int4 tuned on a GPU (2026-12-21)
+
+What GPTQ leaves in a four-bit SmolVLA is not integers in the wrong place but gains and offsets:
+tuning the scales, a bias per output and the norms against the float policy's own actions, with
+every integer fixed, brings the actions nearer than sequential GPTQ does. Mean |action − float| over
+the first 10 steps of a chunk, 100 frames of episodes neither GPTQ nor the tuning fitted on (they
+chose the step the tuned rows stop at), ONNX's grids:
+
+| weights | distance |
+|---|---|
+| blocks of 32, symmetric, GPTQ | 0.0570 |
+| blocks of 32, zero points | 0.0491 |
+| blocks of 16, zero points | 0.0410 |
+| blocks of 32, symmetric, tuned | 0.0444 |
+| blocks of 16, zero points, tuned 160 steps | 0.0353 |
+| and 240 more at half the rate | 0.0316 |
+
+A learning rate of 4e-4 diverged (0.0609 at step 60). The symmetric tuned file completed 0.8075 of
+400 LIBERO episodes in ONNX, the last row 0.8400, the float policy 0.8350. LiteRT holds no zero
+points and no blocks of 16; its symmetric tuned file, in training with its int8 activations, completed
+0.8425 (`measurements/2026-12-20-vla-int4-full/`, `measurements/2026-12-21-vla-int4-onnx-b16/`).
+
+`vla_int4_tune.TUNE_SOURCE` is that tuning, in both export scripts. The tuned policy is exported
+again, so its new biases are the exporter's own, and in LiteRT a maximum no value reaches follows
+each norm that feeds a linear layer, or the converter folds the norm into the weight and takes it
+off its grid. A micro-batch of 4 frames peaked at 25.5 GB on a Mac's GPU, of 2 at 16.4 and of 1 at
+13.0; the gradients are the same sum.
+
 ## GR00T N1.7
 
 `litetune convert litertlm --model <GR00T N1.7 policy> --recipe ... --output-dir C` takes the GR00T

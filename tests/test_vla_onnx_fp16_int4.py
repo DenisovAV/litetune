@@ -81,6 +81,10 @@ INT4_AUDIT = {
     "nodes": 11000,
     "quantizable_weights": 297,
     "float_weights": [],
+    "matmul_nbits": 1379,
+    "matmul_nbits_by_bits": {"4": 1336, "8": 43},
+    "matmul_nbits_by_block": {"32": 1379},
+    "weights_by_bits": {"4": 291, "8": 6},
 }
 
 
@@ -638,13 +642,20 @@ def test_the_int4_audit_finds_a_matmul_still_fed_a_constant_its_sites_do_not_kno
 # convert litertlm's int4_by_gptq does (docs/formats.md, "int4 by GPTQ for a VLA policy").
 
 
+class _Layer:
+    """A torch linear layer as far as `protected_layers` looks."""
+
+
+FAKE_TORCH = type("torch", (), {"nn": type("nn", (), {"Linear": _Layer})})
+
+
 def _one_layer(s: dict[str, Any], np: Any) -> tuple[Any, Any]:
     from types import SimpleNamespace
 
     w = np.random.default_rng(0).standard_normal((8, 64)).astype(np.float32)
     s["weight_sites"] = lambda model: [(None, "m.a.weight", "nk", None)]
     s["layer_of"] = lambda np_, torch, policy, model, layouts: {"m.a.weight": ("a", w)}
-    policy = SimpleNamespace(model=SimpleNamespace(named_modules=lambda: [("a", object())]))
+    policy = SimpleNamespace(model=SimpleNamespace(named_modules=lambda: [("a", _Layer())]))
     return w, policy
 
 
@@ -666,8 +677,8 @@ def test_a_calibration_step_that_raises_leaves_int4_rounded_with_its_reason(core
         raise ValueError(DATASET_PROBLEM)
 
     s["calibration_batches"] = broken
-    spec = {"calibration": {"min_frames": 1, "seed": 0}}
-    grid, record = s["int4_weights"](spec, None, np, policy, None)
+    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}, "protected_layers": []}
+    grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
     assert record["method"] == "round_to_nearest"
     assert record["reason"].startswith(f"the GPTQ step failed: ValueError: {DATASET_PROBLEM}")
     # The frame that raised it, which the script's stderr would not keep on exit 0.
@@ -682,22 +693,25 @@ def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(c
 
     s, gptq_core = core
     w, policy = _one_layer(s, np)
-    s["calibration_batches"] = lambda torch, policy, cal: ([0], list(range(10)), [])
-    s["input_hessians"] = lambda torch, np_, policy, targets, batches, seed: (
-        {"a": np.eye(64)},
-        10,
-        {"a": 10},
-    )
+    s["calibration_batches"] = lambda torch, policy, cal: ([0], 1, list(range(10)), [])
+
+    def fake_seq(torch, np_, core_, policy_, targets, batches, seed, quantise_group, **kw):
+        kw["progress"]["frames"] = 10
+        kw["progress"]["counts"] = {"a": 10}
+        quantise_group(["a"], np.eye(64))
+        return 10, {"a": 10}, "sequential"
+
+    s["sequential_gptq"] = fake_seq
     rounding = s["on_grid"]
 
-    def on_grid(np_, core_, w_, h):
+    def on_grid(np_, core_, w_, h, hinv=None):
         if h is not None:
             raise np.linalg.LinAlgError("Matrix is not positive definite")
-        return rounding(np_, core_, w_, h)
+        return rounding(np_, core_, w_, h, hinv=hinv)
 
     s["on_grid"] = on_grid
-    spec = {"calibration": {"min_frames": 1, "seed": 0}}
-    grid, record = s["int4_weights"](spec, None, np, policy, None)
+    spec = {"calibration": {"min_frames": 1, "seed": 0, "batch": 1}, "protected_layers": []}
+    grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
     assert record["method"] == "round_to_nearest"
     assert record["reason"].startswith(
         "the GPTQ step failed: LinAlgError: Matrix is not positive definite\n…"
@@ -705,7 +719,12 @@ def test_gptq_that_raises_part_way_leaves_every_weight_rounded_with_its_reason(c
     assert "in on_grid" in record["reason"]
     # The calibration describes an attempt whose weights were not used.
     assert "frames" not in record and "episodes" not in record and "rows" not in record
-    assert record["failed_attempt"] == {"episodes": 1, "frames": 10, "rows": {"min": 10, "max": 10}}
+    assert record["failed_attempt"] == {
+        "episodes": 1,
+        "tasks": 1,
+        "frames": 10,
+        "rows": {"min": 10, "max": 10},
+    }
     assert set(grid) == {"m.a.weight"}
 
 
@@ -727,3 +746,352 @@ def test_a_rounded_int4_whose_reason_names_a_local_path_is_published_without_it(
     assert _published(tmp_path) == ["int4"]
     text = (tmp_path / "out" / "int4" / REPORT_NAME).read_text(encoding="utf-8")
     assert str(model) not in text
+
+
+# ---------------------------------------------------------------------------
+# The layers int4 keeps at 8 bits (ONNX)
+# ---------------------------------------------------------------------------
+
+
+def test_onnx_int4_spec_and_report_record_protected_layers(run, tmp_path):
+    from litetune.vla_litert import PROTECTED_INT8
+
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    _answering(
+        run,
+        _int4_record(
+            protected_layers=["action_in_proj"],
+            protected_weights=["m.action_in_proj.weight"],
+            protected_bits=8,
+            weights_gptq=2,
+        ),
+    )
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert run.spec["protected_layers"] == list(PROTECTED_INT8)
+    report = _report(tmp_path, "int4")
+    nbits = report["exporter"]["matmul_nbits"]
+    assert nbits["bits"] == 4 and nbits["protected_bits"] == 8
+    assert nbits["protected_layers"] == list(PROTECTED_INT8)
+    held = next(c for c in report["checks"] if c["name"] == INT4_CHECK.format(recipe="int4"))
+    assert "caveat" not in held and "1 weight(s) kept at 8 bits" in held["detail"]
+
+
+def test_an_onnx_layer_kept_at_8_bits_but_not_found_in_the_graph_is_said_aloud(run, tmp_path):
+    model = _tune_output(tmp_path)
+    _record_split(model, _split(tmp_path))
+    _answering(run, _int4_record(protected_missing=["v.0"], weights_rounded=["r"]))
+    result = run_vla_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    report = _report(tmp_path, "int4")
+    held = next(c for c in report["checks"] if c["name"] == INT4_CHECK.format(recipe="int4"))
+    said = "1 layer(s) int4 keeps at int8 were not found in the exported graph"
+    assert said in held["caveat"] and "1 of the" in held["caveat"]
+    assert any(said in x for x in report["limitations"])
+
+
+@pytest.mark.parametrize(
+    ("over", "outcome", "said"),
+    [
+        ({"matmul_nbits_by_bits": {"8": 1379}}, Outcome.FAILED, "4-bit"),
+        ({"matmul_nbits_by_bits": {"4": 1370, "2": 9}}, Outcome.FAILED, "by bits"),
+        ({"matmul_nbits_by_block": {"64": 1379}}, Outcome.FAILED, "block"),
+        ({"matmul_nbits_by_bits": {"4": 100}}, Outcome.FAILED, "by bits"),
+        ({"matmul_nbits_by_bits": None}, Outcome.UNCHECKED, "bit-widths"),
+        ({"matmul_nbits_by_block": None}, Outcome.UNCHECKED, "block sizes"),
+    ],
+)
+def test_int4_audit_verdict_checks_matmulnbits_bit_widths_and_block_sizes(over, outcome, said):
+    audit = {**INT4_AUDIT, **over}
+    check = audit_verdict("int4", audit)
+    assert check.outcome is outcome, check.detail
+    assert said in check.detail
+
+
+def test_int8_packing_round_trips_and_pads_unaligned_widths(core):
+    import numpy as np
+
+    s, _ = core
+    q = np.array([[-128, 127, 0, -1, 1] + [0] * 27, [42, -99] + [0] * 30], dtype=np.int8)
+    scales = np.array([[0.25], [0.125]], dtype=np.float32)
+    packed, flat = s["pack_int8"](np, q, scales, 32)
+    assert packed.shape == (2, 1, 32) and packed.dtype == np.uint8
+    assert packed[0, 0, 0] == 0 and packed[0, 0, 1] == 255 and packed[0, 0, 2] == 128
+    assert flat.tolist() == [0.25, 0.125]
+    assert (s["unpack_int8"](np, packed, 2, 32) == q).all()
+
+    rng = np.random.default_rng(0)
+    w = rng.standard_normal((6, 720)).astype(np.float32)
+    w[0, :] = 0.0
+    q8, s8 = s["on_grid_int8"](np, w, 32)
+    assert q8.shape == (6, 736) and s8.shape == (6, 23)
+    assert (q8[:, 720:] == 0).all() and (q8[0] == 0).all()
+    back = (q8.astype(np.float32) * np.repeat(s8, 32, axis=1))[:, :720]
+    assert np.abs(back - w).max() < np.abs(w).max() / 100
+
+
+def test_int4_weights_protects_named_layers_at_8bit_even_without_calibration(core):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    s, gptq_core = core
+    rng = np.random.default_rng(3)
+    w_prot = rng.standard_normal((16, 32)).astype(np.float32)
+    w_main = rng.standard_normal((16, 64)).astype(np.float32)
+    s["weight_sites"] = lambda model: [
+        (None, "m.action_in_proj.weight", "nk", None),
+        (None, "m.main.weight", "nk", None),
+    ]
+    s["layer_of"] = lambda np_, torch, policy, model, layouts: {
+        "m.action_in_proj.weight": ("action_in_proj", w_prot),
+        "m.main.weight": ("main", w_main),
+    }
+    policy = SimpleNamespace(
+        model=SimpleNamespace(
+            named_modules=lambda: [("action_in_proj", _Layer()), ("main", _Layer())]
+        )
+    )
+    # Without calibration: main is int4 RTN, action_in_proj is 8-bit block-32.
+    spec = {"block": 32, "protected_layers": ["action_in_proj"], "calibration": None}
+    grid, record = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
+    assert record["method"] == "round_to_nearest"
+    assert record["protected_layers"] == ["action_in_proj"]
+    assert record["protected_weights"] == ["m.action_in_proj.weight"]
+    assert record["protected_bits"] == 8
+    q_p, s_p, k_p = grid["m.action_in_proj.weight"]
+    q_ref, s_ref = s["on_grid_int8"](np, w_prot, 32)
+    assert k_p == 32 and (q_p == q_ref).all() and (s_p == s_ref).all()
+    q_m, s_m, k_m = grid["m.main.weight"]
+    rq_m, rs_m, _ = s["on_grid"](np, gptq_core, w_main, None)
+    assert k_m == 64 and (q_m == rq_m).all() and (s_m == rs_m).all()
+
+    assert record["protected_missing"] == []
+    # A layer kept at 8 bits whose weight no graph weight equals is named.
+    s["layer_of"] = lambda np_, torch, policy, model, layouts: {
+        "m.action_in_proj.weight": (None, w_prot),
+        "m.main.weight": ("main", w_main),
+    }
+    _, lost = s["int4_weights"](spec, FAKE_TORCH, np, policy, None)
+    assert lost["protected_missing"] == ["action_in_proj"] and lost["protected_weights"] == []
+    s["layer_of"] = lambda np_, torch, policy, model, layouts: {
+        "m.action_in_proj.weight": ("action_in_proj", w_prot),
+        "m.main.weight": ("main", w_main),
+    }
+
+    # With calibration: GPTQ receives ONLY non-protected targets, and protected stays 8-bit.
+    seen_targets: list[list[str]] = []
+    s["calibration_batches"] = lambda torch, policy_, cal: ([0], 1, list(range(10)), [])
+
+    def fake_seq(torch, np_, core_, policy_, targets, batches, seed, quantise_group, **kw):
+        seen_targets.append(sorted(targets))
+        quantise_group(["main"], np.eye(64))
+        return 10, {"main": 10}, "sequential"
+
+    s["sequential_gptq"] = fake_seq
+    spec_cal = {
+        "block": 32,
+        "protected_layers": ["action_in_proj"],
+        "calibration": {"min_frames": 1, "seed": 0, "batch": 1},
+    }
+    grid2, record2 = s["int4_weights"](spec_cal, FAKE_TORCH, np, policy, None)
+    assert seen_targets == [["main"]]
+    assert record2["method"] == "gptq" and record2["weights_gptq"] == 1
+    assert record2["weights_rounded"] == []
+    assert record2["protected_weights"] == ["m.action_in_proj.weight"]
+    assert (grid2["m.action_in_proj.weight"][0] == q_ref).all()
+
+
+def test_int4_graph_emits_mixed_8bit_and_4bit_matmulnbits_and_audits_both(onnx_core, tmp_path):
+    import numpy as np
+
+    onnx = pytest.importorskip("onnx")
+
+    s, gptq_core = onnx_core
+    src, weights = _graph(np, tmp_path)
+    model = onnx.load(str(src))
+    layouts = {w: layout for _, w, layout, _ in s["weight_sites"](model)}
+    protected = {"val_9"}
+    grid = {}
+    for name, layout in layouts.items():
+        w = np.ascontiguousarray(weights[name] if layout == "nk" else weights[name].T)
+        if name in protected:
+            q, scales = s["on_grid_int8"](np, w, 32)
+        else:
+            q, scales, _ = s["on_grid"](np, gptq_core, w, None)
+        grid[name] = (q, scales, w.shape[1])
+    written = s["int4_graph"](np, model, grid, 32, protected=protected)
+    skip = {f"{w}_int{info['bits']}_scales" for w, info in written.items()}
+    s["half_initializers"](np, model, 1024, skip)
+    dst = tmp_path / "int4_mixed" / "model.onnx"
+    dst.parent.mkdir()
+    s["save_external"](onnx, model, dst)
+
+    out = onnx.load(str(dst), load_external_data=False)
+    names = {t.name for t in out.graph.initializer}
+    assert "val_9_int8" in names and "val_9_int8_scales" in names
+    assert "val_9_int4" not in names
+    assert "m.a.weight_int4" in names and "m.g.weight_int4" in names
+    assert s["float_weights"](src, dst, "int4") == {"quantizable_weights": 3, "float_weights": []}
+    assert s["int4_held"](np, dst, written) == {"weights": 3, "equal": 3, "differ": []}
+    summary = s["nbits_summary"](dst)
+    assert summary == {
+        "matmul_nbits": 4,
+        "matmul_nbits_by_bits": {"4": 3, "8": 1},
+        "matmul_nbits_by_block": {"32": 4},
+        "weights_by_bits": {"4": 2, "8": 1},
+    }
+    full_audit = {**s["audit"](dst), **s["float_weights"](src, dst, "int4"), **summary}
+    assert audit_verdict("int4", full_audit).outcome is Outcome.PASSED
+
+    # Exact parity against dequantized mixed 4-bit/8-bit reference in ONNX Runtime.
+    m = onnx.load(str(src))
+    for t in m.graph.initializer:
+        if t.name in grid:
+            q, scales, k = grid[t.name]
+            back = (q.astype(np.float32) * np.repeat(scales, 32, axis=1))[:, :k]
+            back = back if layouts[t.name] == "nk" else back.T
+            t.CopyFrom(onnx.numpy_helper.from_array(np.ascontiguousarray(back), t.name))
+        elif t.name == "table":
+            v = onnx.numpy_helper.to_array(t).astype(np.float16).astype(np.float32)
+            t.CopyFrom(onnx.numpy_helper.from_array(v, t.name))
+    ref = tmp_path / "ref_mixed" / "model.onnx"
+    ref.parent.mkdir()
+    onnx.save_model(m, str(ref))
+    ids = np.array([[0, 7, 31]], dtype=np.int64)
+    assert np.allclose(_run(dst, ids), _run(ref, ids), rtol=1e-4, atol=1e-2)
+
+    # Tampering with val_9_int8_scales or changing its node bits attribute must be caught.
+    tampered = onnx.load(str(dst))
+    for t in tampered.graph.initializer:
+        if t.name == "val_9_int8_scales":
+            v = onnx.numpy_helper.to_array(t) * 2
+            t.CopyFrom(onnx.numpy_helper.from_array(v, t.name))
+    bad = tmp_path / "bad_int8" / "model.onnx"
+    bad.parent.mkdir()
+    s["save_external"](onnx, tampered, bad)
+    assert s["int4_held"](np, bad, written) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
+
+    wrong_bits = onnx.load(str(dst))
+    for node in wrong_bits.graph.node:
+        if node.op_type == "MatMulNBits" and node.input[1] == "val_9_int8":
+            for attr in node.attribute:
+                if attr.name == "bits":
+                    attr.i = 4
+    bad_bits = tmp_path / "bad_bits" / "model.onnx"
+    bad_bits.parent.mkdir()
+    s["save_external"](onnx, wrong_bits, bad_bits)
+    assert s["int4_held"](np, bad_bits, written) == {"weights": 3, "equal": 2, "differ": ["val_9"]}
+
+
+def test_onnx_int4_weights_runs_sequential_gptq_on_padded_widths_and_restores_model(core):
+    torch = pytest.importorskip("torch")
+    import numpy as np
+
+    s, gptq_core = core
+
+    class MiniNet(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.action_in_proj = torch.nn.Linear(32, 72, bias=False)
+            self.l1 = torch.nn.Linear(72, 48, bias=False)  # 72 % 32 != 0 (padded in MatMulNBits)
+            self.l2 = torch.nn.Linear(48, 40, bias=False)
+
+        def forward(self, x: Any) -> Any:
+            return self.l2(torch.relu(self.l1(self.action_in_proj(x))))
+
+    class Policy:
+        config = type("C", (), {"chunk_size": 2, "max_action_dim": 4})()
+
+        def __init__(self, model: Any) -> None:
+            self.model = model
+
+        def reset(self) -> None:
+            pass
+
+        def predict_action_chunk(self, batch: Any, noise: Any) -> Any:
+            return self.model(batch["x"])
+
+    torch.manual_seed(5)
+    m = MiniNet().eval()
+    orig_l1 = m.l1.weight.detach().clone()
+    orig_l2 = m.l2.weight.detach().clone()
+    orig_prot = m.action_in_proj.weight.detach().clone()
+    policy = Policy(m)
+    w_prot = orig_prot.numpy().copy()
+    w1 = orig_l1.numpy().copy()
+    w2 = orig_l2.numpy().copy()
+    s["weight_sites"] = lambda model: [
+        (None, "m.action_in_proj.weight", "nk", None),
+        (None, "m.l1.weight", "nk", None),
+        (None, "m.l2.weight", "nk", None),
+    ]
+    s["layer_of"] = lambda np_, torch_, policy_, model, layouts: {
+        "m.action_in_proj.weight": ("action_in_proj", w_prot),
+        "m.l1.weight": ("l1", w1),
+        "m.l2.weight": ("l2", w2),
+    }
+    batches = [{"x": torch.randn(4, 32)} for _ in range(4)]
+    s["calibration_batches"] = lambda torch_, policy_, cal: ([0], 1, list(range(4)), iter(batches))
+    # Capture float-pass Hessian for l2 to verify sequential differs.
+    float_h, _, _ = s["input_hessians"](
+        torch, np, policy, {"l1": m.l1, "l2": m.l2}, iter(batches), 0
+    )
+    spec = {
+        "block": 32,
+        "protected_layers": ["action_in_proj"],
+        "calibration": {"min_frames": 2, "seed": 0, "batch": 1},
+    }
+    grid, record = s["int4_weights"](spec, torch, np, policy, None)
+    assert record["method"] == "gptq"
+    assert "sequential" in record["hessians"]
+    assert record["protected_weights"] == ["m.action_in_proj.weight"]
+    assert record["weights_gptq"] == 2 and record["weights_rounded"] == []
+    # Policy weights must be restored after ONNX int4_weights returns.
+    assert torch.equal(m.l1.weight, orig_l1)
+    assert torch.equal(m.l2.weight, orig_l2)
+    assert torch.equal(m.action_in_proj.weight, orig_prot)
+    # l2's grid must match sequential quantization against l1's quantized output, not float l1.
+    q1, s1, k1 = grid["m.l1.weight"]
+    w1_q = torch.from_numpy(gptq_core.dequantize(q1, s1)[:, :k1].copy())
+    with torch.no_grad():
+        xq = torch.cat(
+            [
+                torch.relu(torch.nn.functional.linear(m.action_in_proj(b["x"]), w1_q))
+                for b in batches
+            ]
+        ).double()
+    h2_seq = (2.0 / len(xq)) * (xq.T @ xq).numpy()
+    q2_seq, s2_seq, _ = s["on_grid"](np, gptq_core, w2, h2_seq)
+    q2_float, _, _ = s["on_grid"](np, gptq_core, w2, float_h["l2"])
+    assert (grid["m.l2.weight"][0] == q2_seq).all()
+    assert (grid["m.l2.weight"][1] == s2_seq).all()
+    assert not (grid["m.l2.weight"][0] == q2_float).all()
+
+    # Mid-way GPTQ error restores weights, rounds 4-bit weights cleanly, keeps protected at 8-bit.
+    orig_on_grid = s["on_grid"]
+    calls = 0
+
+    def failing_on_grid(np_, core_, w_, h, hinv=None):
+        nonlocal calls
+        if h is not None:
+            calls += 1
+            if calls == 2:
+                raise np.linalg.LinAlgError("not positive definite")
+        return (
+            orig_on_grid(np_, core_, w_, h, hinv=hinv)
+            if hinv is not None
+            else orig_on_grid(np_, core_, w_, h)
+        )
+
+    s["on_grid"] = failing_on_grid
+    grid_fb, rec_fb = s["int4_weights"](spec, torch, np, policy, None)
+    assert rec_fb["method"] == "round_to_nearest"
+    assert "LinAlgError" in rec_fb["reason"]
+    assert torch.equal(m.l1.weight, orig_l1) and torch.equal(m.l2.weight, orig_l2)
+    q_prot_ref, s_prot_ref = s["on_grid_int8"](np, w_prot, 32)
+    assert (grid_fb["m.action_in_proj.weight"][0] == q_prot_ref).all()
+    assert (grid_fb["m.action_in_proj.weight"][1] == s_prot_ref).all()
+    rq1, rs1, _ = orig_on_grid(np, gptq_core, w1, None)
+    assert (grid_fb["m.l1.weight"][0] == rq1).all() and (grid_fb["m.l1.weight"][1] == rs1).all()

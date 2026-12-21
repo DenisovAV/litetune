@@ -549,7 +549,7 @@ def test_a_destination_made_while_the_script_ran_is_not_replaced(run, tmp_path):
         ),
         ({"returncode": 1}, "could_not_check", "exited 1"),
         ({"writes_answer": False}, "could_not_check", "no readable answer"),
-        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 10800s"),
+        ({"raises": subprocess.TimeoutExpired("python", 5)}, "could_not_check", "within 28800s"),
         ({"raises": FileNotFoundError("python")}, "could_not_check", "could not be started"),
         ({"answer": [1, 2]}, "could_not_check", "not an object"),
         ({"answer": {"ok": True, "interface": {}}}, "could_not_check", "camera keys"),

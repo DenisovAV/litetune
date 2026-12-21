@@ -524,15 +524,16 @@ flags, and that bundle runs.
 
 ## SmolVLA
 
-- **int4 costs `lerobot/smolvla_libero` task success.** With its block-32 weights computed by
-  GPTQ, SmolVLA's default, task success in LIBERO fell from 0.8200 to 0.7500, a cost of +0.0700
-  ±0.0433 that resolves; rounded to nearest, as before, it fell to 0.4475, +0.3725 ±0.0648
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq-against-the-same-reference)). fp32,
-  fp16 and int8 cost nothing that resolves there. GPTQ calibrates on frames of the split's
-  training episodes: `--calibration-data`, or the split `tune` recorded; a policy with neither is
-  rounded to nearest and the report says so, with `!` in place of ✓. `convert onnx` takes no
+- **int4 needs the policy's training split.** With it, int4 costs `lerobot/smolvla_libero` no
+  task success in LIBERO that resolves, in LiteRT or ONNX
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)); nor do fp32, fp16 and int8. GPTQ
+  calibrates on frames of the split's training episodes: `--calibration-data`, or the split `tune`
+  recorded; a policy with neither is rounded to nearest and the report says so, with `!` in place
+  of ✓. With every layer rounded to int4, task success fell from 0.8200 to 0.4475. `convert onnx` takes no
   `--calibration-data`, so its `int4` is computed by GPTQ only for a `tune` output whose split is
-  on the machine; a Hub policy converted as it is gets rounded int4, with `!`. GR00T's int4 is
+  on the machine; a Hub policy converted as it is gets rounded int4, with `!`. The tuned int4
+  needs a GPU with 14 GB free besides; without it more layers are int8 and the file is larger
+  ([int4 by GPTQ for a VLA policy](formats.md#int4-by-gptq-for-a-vla-policy)). GR00T's int4 is
   rounded to nearest, and says so the same way. `verify`
   prints a resolved cost under the status and, without `--max-conversion-cost`, still says
   `passed`.
@@ -568,14 +569,14 @@ flags, and that bundle runs.
   0.8500 of its LIBERO episodes on an A100 and 0.8200 on the CPU, against the same CPU candidates.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
   so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
-  whose embedding table is int8; the int4 file by GPTQ has run in LIBERO on the CPU, and on a
-  Mac's GPU offline only. `--backend npu` on a Mac was
+  whose embedding table is int8; the int4 file by GPTQ has run in LIBERO on the CPU, and
+  offline on a Mac's GPU. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
   only. In LIBERO, against the same CPU reference, the ONNX `fp16` file cost nothing that
-  resolves (+0.0050 ±0.0277) and the ONNX `int4` by GPTQ cost +0.0475 ±0.0424, which resolves;
-  rounded to nearest, the ONNX `int4` cost +0.3075
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-fp16-and-int4)).
+  resolves (+0.0050 ±0.0277, [MEASUREMENTS.md](../MEASUREMENTS.md#onnx-fp16-and-int4)), nor did
+  the ONNX `int4` by GPTQ (−0.0050 ±0.0318,
+  [MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-int8-layers)).
 - **ONNX int8 is smaller, not faster.** On a LoRA tune of `lerobot/smolvla_libero`, the closed loop
   ran on the CPU against the float policy, which succeeded in 0.7850 (±0.0403) of its LIBERO
   episodes, 400 per side:

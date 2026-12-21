@@ -166,6 +166,88 @@ def gptq(
     return q, scales
 
 
+# The clip ratios `affine_scale` tries: 1, 0.975, ... 0.6.
+AFFINE_RATIOS = tuple(1.0 - i / 40 for i in range(17))
+
+
+def affine_scale(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """One scale and one 4-bit zero point per row of a (rows, block) group, for codes 0..15 that
+    stand for (code - zero point) * scale: the range of least squared error among the group's own
+    (0 included, so 0 is always a value) with either end or both clipped by `AFFINE_RATIOS`."""
+    w = np.asarray(w, dtype=np.float32)
+    low = np.minimum(w.min(axis=1), np.float32(0))
+    high = np.maximum(w.max(axis=1), np.float32(0))
+    best_s = best_z = best_err = None
+    for ratio in AFFINE_RATIOS:
+        r = np.float32(ratio)
+        ends = (
+            ((low, high),)
+            if ratio == 1.0
+            else ((low * r, high * r), (low * r, high), (low, high * r))
+        )
+        for lo, hi in ends:
+            s = np.maximum(hi - lo, MIN_SCALE) / np.float32(15)
+            z = np.rint(-lo / s).astype(np.float32)  # in 0..15: 0 is between lo and hi
+            q = np.clip(np.rint(w / s[:, None]) + z[:, None], 0, 15)
+            err = (((q - z[:, None]) * s[:, None] - w) ** 2).sum(axis=1)
+            if best_s is None or best_z is None or best_err is None:
+                best_s, best_z, best_err = s, z, err
+            else:
+                better = err < best_err
+                best_s = np.where(better, s, best_s)
+                best_z = np.where(better, z, best_z)
+                best_err = np.where(better, err, best_err)
+    assert best_s is not None and best_z is not None
+    return best_s.astype(np.float32), best_z.astype(np.float32)
+
+
+def gptq_affine(
+    w: np.ndarray, h: np.ndarray, block: int, hinv: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """GPTQ, as `gptq`, on the grid ONNX's MatMulNBits holds with zero points: codes 0..15, one
+    float32 scale and one zero point per row and `block` columns. Returns (codes (rows, cols)
+    uint8, scales, zero points (rows, cols/block) uint8)."""
+    w = np.array(w, dtype=np.float32)
+    rows, cols = w.shape
+    if cols % block or BLOCKSIZE % block:
+        raise ValueError(f"a weight of shape {w.shape} has no whole blocks of {block} columns")
+    if h.shape != (cols, cols):
+        raise ValueError(f"a Hessian of shape {h.shape} for a weight of shape {w.shape}")
+    w[:, np.diag(h) == 0] = 0
+    if hinv is None:
+        hinv = inverse_factor(h)
+    codes = np.zeros((rows, cols), dtype=np.uint8)
+    scales = np.zeros((rows, cols // block), dtype=np.float32)
+    zeros = np.zeros((rows, cols // block), dtype=np.uint8)
+    s = z = np.zeros(rows, dtype=np.float32)
+    for i1 in range(0, cols, BLOCKSIZE):
+        i2 = min(i1 + BLOCKSIZE, cols)
+        w1 = w[:, i1:i2].copy()
+        e1 = np.zeros_like(w1)
+        hinv1 = hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            col = i1 + i
+            if col % block == 0:
+                s, z = affine_scale(w1[:, i : i + block])
+                scales[:, col // block], zeros[:, col // block] = s, z
+            q = np.clip(np.rint(w1[:, i] / s) + z, 0, 15)
+            codes[:, col] = q
+            err = (w1[:, i] - (q - z) * s) / hinv1[i, i]
+            w1[:, i:] -= np.outer(err, hinv1[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return codes, scales, zeros
+
+
+def dequantize_affine(codes: np.ndarray, scales: np.ndarray, zeros: np.ndarray) -> np.ndarray:
+    """The float weights `gptq_affine`'s grid stands for: (code - zero point) * scale."""
+    rows, cols = codes.shape
+    shifted = codes.reshape(rows, scales.shape[1], -1).astype(np.float32) - zeros[..., None].astype(
+        np.float32
+    )
+    return (shifted * scales[..., None].astype(np.float32)).reshape(rows, cols)
+
+
 def dequantize(q: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """The float weights the grid stands for: q * s, in float32."""
     return q.astype(np.float32) * np.repeat(scales.astype(np.float32), GROUP, axis=1)
