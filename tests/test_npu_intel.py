@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1567,3 +1568,112 @@ def test_a_native_file_that_vanishes_while_read_counts_as_not_whole(tmp_path, mo
     monkeypatch.setattr(npu_intel, "_native_problem", gone)
     problem = npu_intel._native_whole(home)
     assert problem is not None and "could not be read whole" in problem
+
+
+# The pack script runs in an environment CI has not built, so its own code runs here on a
+# litert-lm-builder of the version that environment pins: it takes model types as strings only,
+# moves a model's weights out of its graph unless told not to, and stamps every section's sha256.
+class _FakeBuilder:
+    def __init__(self) -> None:
+        self.sections: list[dict[str, Any]] = []
+
+    def _add(self, kind: str, path: str, model_type: str | None = None) -> None:
+        assert model_type is None or type(model_type) is str
+        data = Path(path).read_bytes()
+        items = {"sha256": hashlib.sha256(data).hexdigest()}
+        if model_type is not None:
+            items["model_type"] = f"tf_lite_{model_type}"
+        self.sections.append({"type": kind, "items": items, "bytes": data.decode()})
+
+    def add_embedding_metadata(self, path: str) -> None:
+        self._add("meta", path)
+
+    def add_sentencepiece_tokenizer(self, path: str) -> None:
+        self._add("tok", path)
+
+    def add_tflite_model(self, path: str, model_type: str) -> None:
+        self._add("model", path, model_type)
+
+    def add_tflite_weights(self, path: str, model_type: str) -> None:
+        self._add("weights", path, model_type)
+
+    def build(self, stream: Any, *, weights_in_model_graph: bool | None = None) -> None:
+        if not weights_in_model_graph:
+            for section in self.sections:
+                if section["type"] == "model":
+                    section["bytes"] = "moved out"
+        stream.write(json.dumps(self.sections).encode())
+
+
+def _pack_script(monkeypatch) -> dict[str, Any]:
+    package = types.ModuleType("litert_lm_builder")
+    builder = types.ModuleType("litert_lm_builder.litertlm_builder")
+    header = types.ModuleType("litert_lm_builder.litertlm_header_schema_py_generated")
+    builder.LitertLmFileBuilder = _FakeBuilder  # type: ignore[attr-defined]
+    header.AnySectionDataType = types.SimpleNamespace(  # type: ignore[attr-defined]
+        EmbeddingMetadataProto="meta",
+        SP_Tokenizer="tok",
+        TFLiteModel="model",
+        TFLiteWeights="weights",
+    )
+    package.litertlm_builder = builder  # type: ignore[attr-defined]
+    package.litertlm_header_schema_py_generated = header  # type: ignore[attr-defined]
+    for module in (package, builder, header):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    script: dict[str, Any] = {"__name__": "pack_script"}
+    exec(npu_intel._PACK_SCRIPT, script)
+    script["sections"] = lambda data: [
+        {**x, "bytes": x["bytes"].encode()} for x in json.loads(data)
+    ]
+    return script
+
+
+_BASE_SECTIONS = (
+    ("meta", None),
+    ("tok", None),
+    ("model", "tf_lite_embedder"),
+    ("weights", "tf_lite_embedder"),
+    ("model", "tf_lite_vision_adapter"),
+    ("model", "tf_lite_end_of_vision"),
+    ("weights", "tf_lite_vision_adapter"),
+)
+
+
+def _pack_spec(tmp_path: Path, *, vision: bool, stamp: Callable[[bytes], str]) -> dict[str, Any]:
+    base = []
+    for kind, model_type in _BASE_SECTIONS:
+        text = f"{kind} {model_type}"
+        items = {"sha256": stamp(text.encode())}
+        if model_type is not None:
+            items["model_type"] = model_type
+        base.append({"type": kind, "items": items, "bytes": text})
+    (tmp_path / "base").write_text(json.dumps(base), encoding="utf-8")
+    (tmp_path / "text").write_text("compiled text", encoding="utf-8")
+    (tmp_path / "vision").write_text("compiled vision", encoding="utf-8")
+    return {
+        "base": str(tmp_path / "base"),
+        "text": str(tmp_path / "text"),
+        "vision": str(tmp_path / "vision") if vision else None,
+        "out": str(tmp_path / "out"),
+    }
+
+
+@pytest.mark.parametrize("vision", [False, True])
+def test_the_pack_keeps_every_section_and_the_compiled_encoders_whole(
+    tmp_path, monkeypatch, vision
+):
+    script = _pack_script(monkeypatch)
+    spec = _pack_spec(tmp_path, vision=vision, stamp=lambda b: hashlib.sha256(b).hexdigest())
+    answer = script["main"](spec)
+    assert answer["ok"] and answer["sections"] == (9 if vision else 5)
+    packed = json.loads((tmp_path / "out").read_text(encoding="utf-8"))
+    models = {x["items"]["model_type"]: x["bytes"] for x in packed if x["type"] == "model"}
+    assert models["tf_lite_text_encoder"] == "compiled text"
+    assert models.get("tf_lite_vision_encoder") == ("compiled vision" if vision else None)
+
+
+def test_the_pack_refuses_a_base_section_that_is_not_the_sha256_it_records(tmp_path, monkeypatch):
+    script = _pack_script(monkeypatch)
+    spec = _pack_spec(tmp_path, vision=False, stamp=lambda b: "0" * 64)
+    with pytest.raises(script["Refused"], match="is not the sha256 it records"):
+        script["main"](spec)
