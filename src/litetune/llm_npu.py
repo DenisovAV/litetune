@@ -196,10 +196,11 @@ MIN_CALIBRATION_ROWS = 8
 # Python flatbuffers cannot build a buffer of 2 GiB or more; the dead-KV retype repacks the
 # stage-3 graph through it.
 MAX_REPACK_BYTES = (2 << 30) - (64 << 20)
-# Measured stage times on a 32-vCPU machine: stages 1-3 up to ~19 min with long
-# calibration prompts, ~2 min per SoC compile. An allowance, not a measurement;
-# `convert litertlm --timeout-s` replaces it.
-NPU_LLM_TIMEOUT_S = 7200
+# An allowance, not a measurement; `convert litertlm --timeout-s` replaces it. Stages 1-3 took up
+# to 69 min on 32 vCPUs with the exporter before litert-torch 0.11.1, for a model that thinks
+# through every calibration step, and 0.11.1's calibration step takes about 2.5 times as long
+# (MEASUREMENTS.md, "The same fine-tunes, exported by litert-torch 0.11.1").
+NPU_LLM_TIMEOUT_S = 6 * 3600
 
 # The families whose bundles have run on SM8750 through these stages (`DEVICE_RUNS` says how),
 # and the one checkpoint size each ran at. A larger size of the same family has not compiled
@@ -255,13 +256,14 @@ BLOCKED: dict[str, str] = {
 DEVICE_RUNS: dict[str, str] = {
     "SM8750": (
         "one Galaxy S25 Ultra's NPU ran, on 2026-11-02, bundles `convert litertlm --npu` built "
-        "(cache_length 1024), against float32 references: gemma-3-270m-it, Qwen3-0.6B and "
-        "MiniCPM5-1B on needle prompts of two prefill chunks and up to the longest calibration "
-        "prompt and on replies of up to 128 tokens; a banking77 fine-tune of "
-        "Qwen2.5-0.5B-Instruct on 100 intent labels only; on 2026-12-05, `verify --backend npu` "
-        "measured a banking77 fine-tune of each of the four families on that phone's NPU against "
-        "its float32 model. What this family's replies held to is among the limitations; "
-        "MEASUREMENTS.md has the numbers"
+        "with litert-torch-nightly 0.10.0.dev20260926 (cache_length 1024), against float32 "
+        "references: gemma-3-270m-it, Qwen3-0.6B and MiniCPM5-1B on needle prompts of two "
+        "prefill chunks and up to the longest calibration prompt and on replies of up to 128 "
+        "tokens; a banking77 fine-tune of Qwen2.5-0.5B-Instruct on 100 intent labels only; `verify --backend npu` measured a "
+        "banking77 fine-tune of each of the four families on that phone model's NPU against its "
+        "float32 model, on 2026-12-05 from that exporter and on 2026-12-21 from litert-torch "
+        "0.11.1, which builds these bundles now. What this family's replies held to is among the "
+        "limitations; MEASUREMENTS.md has the numbers"
     ),
 }
 # What a reply held to on that device, per family: put in every report, so that the 128 tokens

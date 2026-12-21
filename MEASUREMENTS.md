@@ -4611,6 +4611,33 @@ the phone, from creating the prompt's conversation to closing it; loading the bu
   answered with intent labels and no calls in both. No tool-calling model was measured on
   the NPU.
 
+### The same fine-tunes, exported by litert-torch 0.11.1 (2026-12-21)
+
+The four checkpoints and the 600 held-out rows of the section above, converted again after
+stages 1–3 of `convert litertlm --npu` moved to the `export` environment: litert-torch 0.11.1,
+litert-quantizer 0.12.0, ai-edge-litert 2.4.1 and litert-lm-builder 0.21.0. Stage 4 is
+unchanged (litert-torch-nightly 0.10.0.dev20260926, QAIRT 2.50.0.260828). Same calibration
+prompts (one sha256 per family, equal to 2026-12-05's), a 64-vCPU x86-64 Linux machine, one
+Galaxy S25 Ultra (SM8750, Android 15), the reference on a Mac's GPU; its 600 answers equalled
+2026-12-05's on every family.
+
+| fine-tune | bundle bytes | NPU exact match | NPU, 2026-12-05 | float32 | conversion cost, paired (95%) | discordant | same NPU answer as 2026-12-05, of 600 | newly right / newly wrong | ms per row, median / mean |
+|---|---|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it | 460,097,327 | 0.6183 ±0.0389 | 0.6317 | 0.6433 ±0.0383 | +0.0250 ±0.0251, not resolved | 59 | 550 | 12 / 20 | 70.1 / 74.4 |
+| Qwen3-0.6B | 781,864,851 | 0.7033 ±0.0365 | 0.6900 | 0.7083 ±0.0364 | +0.0050 ±0.0193, not resolved | 35 | 533 | 21 / 13 | 319.7 / 328.0 |
+| Qwen2.5-0.5B-Instruct | 655,380,179 | 0.7533 ±0.0345 | 0.7567 | 0.7800 ±0.0331 | +0.0267 ±0.0185, resolved | 32 | 585 | 4 / 6 | 158.8 / 160.1 |
+| MiniCPM5-1B | 1,107,809,689 | 0.6833 ±0.0372 | 0.6800 | 0.6867 ±0.0371 | +0.0033 ±0.0139, not resolved | 18 | 558 | 11 / 9 | 239.9 / 241.7 |
+
+- **The graph is the same.** Stages 1–3 of gemma-3-270m-it, run by both exporters on one Mac with
+  the same 64 prompts, gave prefill/decode graphs with the same operations, types, shapes and
+  scales and byte-identical constants; only the order of the prefill graph's operations differs.
+- **The calibrated ranges moved.** Between the two gemma-3-270m-it bundles above, 72 of the 313
+  compiled input and output tensors kept their scale and the rest moved by up to 2.8%, on the
+  same prompts and different machines.
+- **Calibration is slower.** One profiled prefill step on the Mac's CPU took 309–317 ms with
+  ai-edge-litert 2.4.1 and 125–128 ms with 2.3.0.dev20260925; the same step without the
+  profiler took 82–83 and 73–77 ms.
+
 ## The CPU and the GPU on a Mac
 
 Each path was run through the script `verify` runs for it, unchanged except for
