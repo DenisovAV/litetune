@@ -3030,6 +3030,9 @@ class StageEnv:
     # Glob patterns, relative to the environment, that must each match a file once pip
     # has finished: a package whose own build can fail quietly is not ready without them.
     installed_files: tuple[str, ...] = field(default=())
+    # What a missing `installed_files` match usually means, said after pip's own output. Not
+    # part of `identity`: it changes no file the environment holds.
+    installed_files_why: str = ""
     # The lowest Python this environment is built on, where that is above
     # STAGE_PYTHON_MIN; None for every environment that has no floor of its own.
     # A pin's `requires-python` is not in the wheel table: a `py3-none-any` wheel
@@ -3360,7 +3363,8 @@ class StageEnv:
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
                         f"{', '.join(missing)} matched nothing under {self.path}, so the "
-                        f"environment is not ready. pip said:\n{said[-2000:]}"
+                        f"environment is not ready. {self.installed_files_why}"
+                        f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
                     )
                 # Written last, and the only thing `ready` consults: an
                 # environment interrupted anywhere above this line has no
@@ -4005,6 +4009,15 @@ NPU_SDK_SDIST_URL = (
     "617db22b6ea29435db882608f6c753a79a1dd4287c01081aa1318144df2e/"
     "ai_edge_litert_sdk_qualcomm-2.3.0.tar.gz"
 )
+# ai-edge-litert-sdk-qualcomm's setup.py: when its download of QAIRT fails it prints the error
+# and builds the package without QAIRT (2.4.1's `_download_and_extract`, 2026-12-21). On a Linux
+# machine one such install finished without QAIRT; the same command run again there installed it.
+_QAIRT_DOWNLOAD = (
+    "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
+    "software center while it builds, and when that download fails it builds without it and "
+    "says so only in output pip keeps quiet. Run the command again; it builds the environment "
+    "anew."
+)
 _NPU_SDK_LIBS = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang"
 NPU_QUALCOMM = StageEnv(
     name="npu-qualcomm",
@@ -4028,6 +4041,7 @@ NPU_QUALCOMM = StageEnv(
     ),
     provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
     installed_files=(f"{_NPU_SDK_LIBS}/libQnnHtp.so", f"{_NPU_SDK_LIBS}/libQnnSystem.so"),
+    installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stage 4,
@@ -4058,6 +4072,7 @@ NPU_LLM = StageEnv(
     pip_options=("--no-cache-dir",),
     provision_variables=NPU_QUALCOMM.provision_variables,
     installed_files=NPU_QUALCOMM.installed_files,
+    installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu QCS8275` of a VLA policy (vla_npu): the compiler of the LiteRT the
@@ -4090,6 +4105,7 @@ NPU_VLA = StageEnv(
     pip_options=NPU_QUALCOMM.pip_options,
     provision_variables=NPU_QUALCOMM.provision_variables,
     installed_files=NPU_QUALCOMM.installed_files,
+    installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # The environment `convert` writes an EmbeddingGemma 2 file in (`embedding_export`): the graft,

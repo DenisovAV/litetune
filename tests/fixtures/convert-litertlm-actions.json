@@ -243,7 +243,7 @@
   "nargs": null,
   "required": false,
   "choices": null,
-  "help": "seconds the conversion may run (default 1800, or 300 per GB of a local checkpoint's weights when that is more, and 21600 for a Hub id, never under 3600 with --lora-slots; 3600 for an embedding checkpoint's graft). For the int4 block-32 recipes, when given, it also bounds the GPTQ step and the bundle check, each; without it they have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than rounded int4 in its place. With --npu it also bounds each SoC's compile (default 3600). A VLA policy's export and its NPU compile: default 10800 each. Provisioning an environment has its own budget, 1800 s"
+  "help": "seconds the conversion may run (default 1800, or 300 per GB of a local checkpoint's weights when that is more, and 21600 for a Hub id, never under 3600 with --lora-slots; 3600 for an embedding checkpoint's graft). For the int4 block-32 recipes, when given, it also bounds the GPTQ step and the bundle check, each; without it they have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than rounded int4 in its place. With --npu it also bounds each SoC's compile (default 3600). A VLA policy's export and its NPU compile: default 28800 each. Provisioning an environment has its own budget, 1800 s"
  },
  {
   "option_strings": [

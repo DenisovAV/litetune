@@ -23,6 +23,7 @@ from test_vla_litert import _policy_dir
 from litetune import cli, envs, vla_groot, vla_litert, vla_npu, vla_verify, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import STAMP_BYTES
+from litetune.events import EventStream
 from litetune.vla_dataset import CONVERT_RECORD_NAME, DIRECTION
 from litetune.vla_npu import (
     ANSWER_KEYS,
@@ -88,11 +89,14 @@ class Bench:
         self.export_problem: Check | None = None
         self.exports: list[Any] = []
         self.specs: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
         monkeypatch.setattr(vla_litert, "run_vla_litert_export", self.export)
         monkeypatch.setattr(envs.StageEnv, "run", lambda env, args, **k: self.run(env, args))
 
     def export(self, request, events=None):
         self.exports.append(request)
+        events.stage_started("convert-litertlm-vla")
+        events.stage_finished("passed")
         result = vla_litert.VlaLitertExportResult(request=request)
         one = vla_litert.VlaLitertExport(recipe="fp32", checks=CheckSet(name="fp32"))
         result.exports.append(one)
@@ -134,7 +138,9 @@ class Bench:
             auto_provision=False,
             **kwargs,
         )
-        return run_vla_npu(request, host=host)
+        events = EventStream(echo_json=False)
+        events.subscribe(lambda e: self.events.append({"event": e.kind, "stage": e.stage}))
+        return run_vla_npu(request, events, host=host)
 
     def left(self) -> list[str]:
         out = self.tmp / "out"
@@ -166,6 +172,8 @@ def test_the_folder_holds_the_compiled_graph_the_processors_and_its_record(bench
     assert record["environment"]["name"] == "npu-vla"
     assert "recipe" not in record["request"]
     assert any("npu-QCS8275" in line for line in summarise(result))
+    finished = [e for e in bench.events if e["event"] == "stage_finished"]
+    assert finished[-1]["stage"] == "convert-litertlm-vla-npu"
     (float_export,) = result.as_dict()["float_export"]["exports"]
     assert float_export["published"] is False, "it went with the staging folder"
 

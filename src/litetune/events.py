@@ -74,6 +74,10 @@ class EventStream:
         self._stage = stage
         self.emit("stage_started", **data)
 
+    def resume_stage(self, stage: str) -> None:
+        """Name `stage` again after a stage run inside it finished, without a second start."""
+        self._stage = stage
+
     def stage_finished(self, status: str, **data: Any) -> None:
         self.emit("stage_finished", status=status, **data)
         self._stage = None

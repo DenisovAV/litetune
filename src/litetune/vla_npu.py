@@ -71,6 +71,7 @@ logger = logging.getLogger(__name__)
 _add = vla_litert._add
 
 SCHEMA: Final = "litetune.convert.vla-npu/1"
+STAGE: Final = "convert-litertlm-vla-npu"
 # The SoCs whose NPU has run a SmolVLA graph with this module's changes, made by hand
 # (a VENTUNO Q, 2026-12-21).
 NPU_SOCS: Final[tuple[str, ...]] = ("QCS8275",)
@@ -216,7 +217,7 @@ def run_vla_npu(
     result. The host and the compiler's environment are checked before the export, which is the
     longer half."""
     events = events or EventStream(echo_json=False)
-    events.stage_started("convert-litertlm-vla-npu", model=request.model, npu=list(request.socs))
+    events.stage_started(STAGE, model=request.model, npu=list(request.socs))
     result = VlaNpuResult(request=request)
 
     def stop(check: Check) -> VlaNpuResult:
@@ -278,6 +279,7 @@ def run_vla_npu(
             events=events,
         )
         result.source = exported
+        events.resume_stage(STAGE)  # the export's own stage_finished cleared it
         result.seconds["float_export"] = round(time.monotonic() - started, 3)
         folder = exported.exports[0].folder if exported.exports else None
         if folder is None or exported.outcome is not Outcome.PASSED:
