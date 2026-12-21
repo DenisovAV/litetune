@@ -4083,16 +4083,17 @@ NPU_QUALCOMM = StageEnv(
     installed_files=(f"{_NPU_SDK_LIBS}/libQnnHtp.so", f"{_NPU_SDK_LIBS}/libQnnSystem.so"),
 )
 
-# `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stages
-# 1-4, on the toolchain the measured NPU bundles were built with -- not EXPORT's: litert-torch
-# 0.11.1 calibrates and quantizes these stages differently (`experimental/calib/quantize.py`),
-# and no bundle of it has run on an NPU here -- plus the Qualcomm SDK as
+# `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stage 4,
+# the Qualcomm compile; stages 1-3 run in EXPORT. Its own because litert-torch 0.11.1 requires
+# ai-edge-litert 2.4.1, whose Qualcomm SDK (ai-edge-litert-sdk-qualcomm 2.4.1) downloads QAIRT
+# 2.52.0.261104, and a compiled file must match the QAIRT 2.50.0.260828 of the runtime the app
+# loads (NPU_QUALCOMM): the older exporter's compile step, plus that SDK as
 # NPU_QUALCOMM installs it, from its exact sdist. Not `--only-binary=:all:` as there: the
 # export toolchain's dependency closure is not all wheels. The compiler plugin itself comes
 # with ai-edge-litert-nightly's Linux x86-64 wheel.
 NPU_LLM = StageEnv(
     name="npu-llm",
-    # flatbuffers pinned as NPU_QUALCOMM pins it: the script repacks the stage-3 graph with it.
+    # flatbuffers pinned as NPU_QUALCOMM pins it.
     requirements=(
         "litert-torch-nightly==0.10.0.dev20260926",
         "litert-lm==0.18.0",
