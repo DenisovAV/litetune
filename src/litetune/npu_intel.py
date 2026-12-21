@@ -1339,11 +1339,16 @@ def pick(secs, dtype, model_type=None):
              and (model_type is None or x["items"].get("model_type") == model_type)]
     if len(found) != 1:
         raise Refused("input", f"the base has {len(found)} sections of type {dtype} {model_type}")
-    # `sha256` is the section's own checksum, which litert-lm-builder 0.21.0 writes on every
-    # section and writes anew below; `model_type` is given again by name, and a model's
-    # `backend_constraint` (Google's text-vision file has one on its vision adapter) by `put_model`.
-    kept = {"model_type", "sha256"} | ({"backend_constraint"} if dtype == TFLITE else set())
-    if set(found[0]["items"]) - kept:
+    # litert-lm-builder 0.21.0 writes each section's sha256 beside it, and writes it again for
+    # the packed file; one that is not the section's own is refused. `model_type` is given again
+    # by name, and a model's `backend_constraint` (Google's text-vision file has one on its
+    # vision adapter) by `put_model`.
+    items = dict(found[0]["items"])
+    stamped = items.pop("sha256", None)
+    if stamped is not None and stamped != hashlib.sha256(found[0]["bytes"]).hexdigest():
+        raise Refused("input", f"the base's section of type {dtype} is not the sha256 it records")
+    kept = {"model_type"} | ({"backend_constraint"} if dtype == TFLITE else set())
+    if set(items) - kept:
         raise Refused("input", f"section items {found[0]['items']} would be lost")
     return found[0]
 
