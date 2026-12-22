@@ -157,13 +157,20 @@ def test_an_unmeasured_family_is_refused(family):
 
 def test_the_compile_environment_is_the_qualcomm_sdk_and_its_exporter_on_linux_x86_64():
     env = envs.NPU_LLM
-    assert "litert-torch-nightly==0.10.0.dev20260926" in env.requirements
-    assert {"ai-edge-litert-sdk-qualcomm==2.3.0", "flatbuffers==25.12.19"} <= set(env.requirements)
+    assert "litert-torch-nightly==0.12.0.dev20261221" in env.requirements
+    assert {
+        "ai-edge-litert-nightly==2.6.0.dev20261221",
+        "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+        "flatbuffers==26.12.11",
+    } <= set(env.requirements)
     assert any(r.startswith("numpy==") for r in env.requirements)
-    assert env.install_as == envs.NPU_QUALCOMM.install_as
+    ((pin, sdist),) = env.install_as
+    assert pin == "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221"
+    assert sdist.endswith(f"#sha256={envs.NPU_LLM_SDK_SDIST_SHA256}")
+    # The nightly SDK installs the same module, so the same files are checked as for NPU_QUALCOMM.
     assert env.installed_files == envs.NPU_QUALCOMM.installed_files
-    assert env.provision_variables == (("SKIP_SDK_DOWNLOAD", ""),)
-    assert env.pip_options == ("--no-cache-dir",)
+    assert env.provision_variables == envs.NPU_QUALCOMM.provision_variables
+    assert env.pip_options == ("--no-cache-dir", "--no-binary=ai-edge-litert-sdk-qualcomm-nightly")
     assert {"libvulkan1", "libc++1", "libatomic1"} == set(env.system_requirements)
     tags = ("manylinux_2_27_x86_64", "manylinux_2_17_x86_64", "manylinux2014_x86_64")
     linux = wheels.Host.of((*tags, "linux_x86_64"), (3, 12))

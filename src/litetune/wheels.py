@@ -2621,6 +2621,109 @@ _RELEASES = (
             "protobuf-7.37.1-py3-none-any.whl",
         ),
     ),
+    Release(
+        "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+        "https://pypi.org/pypi/ai-edge-litert-sdk-qualcomm-nightly/2.6.0.dev20261221/json",
+        files=("ai_edge_litert_sdk_qualcomm_nightly-2.6.0.dev20261221.tar.gz",),
+        source_build_on=linux_x86_64,
+        source_build=(
+            "it is published as a source distribution only, and its setup.py downloads QAIRT "
+            "2.53.0.261127 from Qualcomm's software center and LiteRT's 2026-12-21 nightly compiler plugin "
+            "while it builds"
+        ),
+    ),
+    Release(
+        "litert-converter==0.7.0",
+        "https://pypi.org/pypi/litert-converter/0.7.0/json",
+        files=(
+            "litert_converter-0.7.0-cp311-cp311-macosx_12_0_arm64.whl",
+            "litert_converter-0.7.0-cp311-cp311-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.7.0-cp312-cp312-macosx_12_0_arm64.whl",
+            "litert_converter-0.7.0-cp312-cp312-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.7.0-cp313-cp313-macosx_12_0_arm64.whl",
+            "litert_converter-0.7.0-cp313-cp313-manylinux_2_27_x86_64.whl",
+            "litert_converter-0.7.0-cp314-cp314-macosx_12_0_arm64.whl",
+            "litert_converter-0.7.0-cp314-cp314-manylinux_2_27_x86_64.whl",
+        ),
+    ),
+    Release(
+        "litert-quantizer-nightly==0.14.0.dev20261222",
+        "https://pypi.org/pypi/litert-quantizer-nightly/0.14.0.dev20261222/json",
+        files=("litert_quantizer_nightly-0.14.0.dev20261222-py3-none-any.whl",),
+    ),
+    Release(
+        "ai-edge-litert-nightly==2.6.0.dev20261221",
+        "https://pypi.org/pypi/ai-edge-litert-nightly/2.6.0.dev20261221/json",
+        files=(
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp311-cp311-macosx_12_0_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp311-cp311-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp311-cp311-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp311-cp311-win_amd64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp311-cp311-win_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp312-cp312-macosx_12_0_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp312-cp312-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp312-cp312-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp312-cp312-win_amd64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp312-cp312-win_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp313-cp313-macosx_12_0_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp313-cp313-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp313-cp313-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp313-cp313-win_amd64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp313-cp313-win_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp314-cp314-macosx_12_0_arm64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp314-cp314-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp314-cp314-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp314-cp314-win_amd64.whl",
+            "ai_edge_litert_nightly-2.6.0.dev20261221-cp314-cp314-win_arm64.whl",
+        ),
+    ),
+    Release(
+        "litert-lm-builder-nightly==0.22.0.dev20261221",
+        "https://pypi.org/pypi/litert-lm-builder-nightly/0.22.0.dev20261221/json",
+        files=("litert_lm_builder_nightly-0.22.0.dev20261221-py3-none-any.whl",),
+    ),
+    Release(
+        "litert-torch-nightly==0.12.0.dev20261221",
+        "https://pypi.org/pypi/litert-torch-nightly/0.12.0.dev20261221/json",
+        files=("litert_torch_nightly-0.12.0.dev20261221-py3-none-any.whl",),
+    ),
+    Release(
+        "ai-edge-litert-sdk-qualcomm==2.5.0",
+        "https://pypi.org/pypi/ai-edge-litert-sdk-qualcomm/2.5.0/json",
+        files=("ai_edge_litert_sdk_qualcomm-2.5.0.tar.gz",),
+        source_build_on=linux_x86_64,
+        source_build=(
+            "it is published as a source distribution only, and its setup.py downloads QAIRT "
+            "2.53.0.261127 from Qualcomm's software center and LiteRT's 2.5.0 compiler plugin "
+            "while it builds"
+        ),
+    ),
+    Release(
+        "ai-edge-litert==2.5.0",
+        "https://pypi.org/pypi/ai-edge-litert/2.5.0/json",
+        files=(
+            "ai_edge_litert-2.5.0-cp311-cp311-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.5.0-cp311-cp311-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.5.0-cp311-cp311-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.5.0-cp311-cp311-win_amd64.whl",
+            "ai_edge_litert-2.5.0-cp311-cp311-win_arm64.whl",
+            "ai_edge_litert-2.5.0-cp312-cp312-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.5.0-cp312-cp312-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.5.0-cp312-cp312-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.5.0-cp312-cp312-win_amd64.whl",
+            "ai_edge_litert-2.5.0-cp312-cp312-win_arm64.whl",
+            "ai_edge_litert-2.5.0-cp313-cp313-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.5.0-cp313-cp313-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.5.0-cp313-cp313-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.5.0-cp313-cp313-win_amd64.whl",
+            "ai_edge_litert-2.5.0-cp313-cp313-win_arm64.whl",
+            "ai_edge_litert-2.5.0-cp314-cp314-macosx_12_0_arm64.whl",
+            "ai_edge_litert-2.5.0-cp314-cp314-manylinux_2_27_aarch64.whl",
+            "ai_edge_litert-2.5.0-cp314-cp314-manylinux_2_27_x86_64.whl",
+            "ai_edge_litert-2.5.0-cp314-cp314-win_amd64.whl",
+            "ai_edge_litert-2.5.0-cp314-cp314-win_arm64.whl",
+        ),
+    ),
 )
 
 

@@ -3984,53 +3984,70 @@ EMBED_TRAIN = StageEnv(
     ),
 )
 
-# `convert litertlm --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin. The
-# plugin and `apply_plugin_main` ship in ai-edge-litert's Linux x86-64 wheels only.
+# `convert litertlm --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin, on
+# Linux x86-64. `apply_plugin_main` ships in ai-edge-litert's Linux x86-64 wheels; from 2.5.0 the
+# Qualcomm compiler plugin does not ship in the wheel but in ai-edge-litert-sdk-qualcomm, and
+# `ai_edge_litert.aot.core.common.get_resource` finds it there (it looks under the installed
+# `ai_edge_litert_sdk_*` packages before the wheel's own `vendors/`).
 #
-# ai-edge-litert-sdk-qualcomm 2.3.0 is published as a source distribution only. Its
-# setup.py downloads QAIRT 2.50.0.260828 from Qualcomm's software center while it builds
-# -- the QAIRT that flutter_edge_ai's Qualcomm dispatch and its QNN runtime pin are built
-# against. That download is trusted on TLS alone, and the QAIRT libraries it unpacks are
-# loaded by the compiler at compile time. The same setup.py prints an error and carries
-# on when the download or the extraction fails, and skips the download whenever
-# SKIP_SDK_DOWNLOAD is set to anything non-empty. So the variable is cleared for the
-# install, pip keeps no wheel it built from the sdist (`--no-cache-dir`; a cached one
-# would be reused without its download), and the install is followed by a check that the
-# two QNN libraries the compiler loads are there (`installed_files`). The sdist is
-# installed from its exact file, checked against the sha256 PyPI listed for it on
-# 2026-10-31; everything else must come as a wheel (`--only-binary=:all:`).
+# ai-edge-litert-sdk-qualcomm 2.5.0 is published as a source distribution only. Its setup.py
+# downloads two things while it builds: QAIRT 2.53.0.261127 from Qualcomm's software center
+# (`QAIRT_URL`) -- the QAIRT 2.53.0 flutter_edge_ai's Qualcomm NPU runs on (litertlm_dart 0.21.0's
+# CHANGELOG: Maven `qnn-runtime` 2.53.0) -- and the compiler plugin from
+# storage.googleapis.com/litert/binaries/2.5.0/litert_prebuilts.zip, each file checked against a
+# sha256 the sdist carries (`_LITERT_PREBUILTS_PIN`). The QAIRT download is trusted on TLS alone,
+# and when it or its extraction fails the setup.py prints an error and carries on; it is skipped
+# whenever SKIP_SDK_DOWNLOAD is non-empty. The plugin download is not checked when
+# LITERT_PREBUILTS_URL names another archive and may be skipped when LITERT_PREBUILTS_OPTIONAL is
+# set. So the three are cleared for the install, pip keeps no wheel it built from the sdist
+# (`--no-cache-dir`; a cached one would be reused without its downloads), and the install is
+# followed by a check that the two QNN libraries and the plugin are there (`installed_files`).
+# The sdist is installed from its exact file, checked against the sha256 PyPI lists for it
+# (read 2026-12-22); everything else must come as a wheel (`--only-binary=:all:`).
 #
-# ai-edge-litert's own `npu-sdk` extra asks for the SDK as ~=0.2.0, which is why the SDK
-# is pinned by name here. The plugin dlopen()s libc++ and libatomic; when one is missing
-# it loads no plugin and says only that.
-NPU_SDK_SDIST_SHA256 = "314831893c060a26f76691747d112a5553d45db3752341a07cbf56d0d6dee638"
+# ai-edge-litert's own `npu-qualcomm` extra asks for the SDK of its own version; the SDK is pinned
+# by name here so that its install can be the sdist above. The plugin dlopen()s libc++ and
+# libatomic; when one is missing it loads no plugin and says only that.
+NPU_SDK_SDIST_SHA256 = "5c1ae8dd930c220e9c696b97a4f5389eb23ab4b68511abfa37df37419247fdd8"
 NPU_SDK_SDIST_URL = (
-    "https://files.pythonhosted.org/packages/72/01/"
-    "617db22b6ea29435db882608f6c753a79a1dd4287c01081aa1318144df2e/"
-    "ai_edge_litert_sdk_qualcomm-2.3.0.tar.gz"
+    "https://files.pythonhosted.org/packages/67/cd/"
+    "001e84e54b9a1cfaf2c2e3b9a8d76ac79e56f493b805eaa624b8ea520a04/"
+    "ai_edge_litert_sdk_qualcomm-2.5.0.tar.gz"
 )
 # ai-edge-litert-sdk-qualcomm's setup.py: when its download of QAIRT fails it prints the error
-# and builds the package without QAIRT (2.4.1's `_download_and_extract`, 2026-12-21). On a Linux
-# machine one such install finished without QAIRT; the same command run again there installed it.
+# and builds the package without QAIRT (2.4.1's `_download_and_extract`, 2026-12-21; 2.5.0's is
+# the same). On a Linux machine one such install finished without QAIRT; the same command run
+# again there installed it.
 _QAIRT_DOWNLOAD = (
     "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
     "software center while it builds, and when that download fails it builds without it and "
     "says so only in output pip keeps quiet. Run the command again; it builds the environment "
     "anew."
 )
-_NPU_SDK_LIBS = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang"
+_NPU_SDK_PACKAGE = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm"
+_NPU_SDK_LIBS = f"{_NPU_SDK_PACKAGE}/data/lib/x86_64-linux-clang"
+_NPU_SDK_VARIABLES = (
+    ("SKIP_SDK_DOWNLOAD", ""),
+    ("LITERT_PREBUILTS_URL", ""),
+    ("LITERT_PREBUILTS_OPTIONAL", ""),
+)
+_NPU_SDK_FILES = (
+    f"{_NPU_SDK_LIBS}/libQnnHtp.so",
+    f"{_NPU_SDK_LIBS}/libQnnSystem.so",
+    f"{_NPU_SDK_PACKAGE}/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so",
+)
 NPU_QUALCOMM = StageEnv(
     name="npu-qualcomm",
     requirements=(
-        "ai-edge-litert==2.3.0",
-        "ai-edge-litert-sdk-qualcomm==2.3.0",
-        "litert-lm-builder==0.18.0",
-        "flatbuffers==25.12.19",
+        "ai-edge-litert==2.5.0",
+        "ai-edge-litert-sdk-qualcomm==2.5.0",
+        "litert-lm-builder==0.21.0",
+        "flatbuffers==26.12.11",
     ),
     system_requirements=("libc++1", "libatomic1"),
     install_as=(
         (
-            "ai-edge-litert-sdk-qualcomm==2.3.0",
+            "ai-edge-litert-sdk-qualcomm==2.5.0",
             f"ai-edge-litert-sdk-qualcomm @ {NPU_SDK_SDIST_URL}#sha256={NPU_SDK_SDIST_SHA256}",
         ),
     ),
@@ -4039,47 +4056,63 @@ NPU_QUALCOMM = StageEnv(
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-qualcomm",
     ),
-    provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
-    installed_files=(f"{_NPU_SDK_LIBS}/libQnnHtp.so", f"{_NPU_SDK_LIBS}/libQnnSystem.so"),
+    provision_variables=_NPU_SDK_VARIABLES,
+    installed_files=_NPU_SDK_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stage 4,
-# the Qualcomm compile; stages 1-3 run in EXPORT. Its own because litert-torch 0.11.1 requires
-# ai-edge-litert 2.4.1, whose Qualcomm SDK (ai-edge-litert-sdk-qualcomm 2.4.1) downloads QAIRT
-# 2.52.0.261104, and a compiled file must match the QAIRT 2.50.0.260828 of the runtime the app
-# loads (NPU_QUALCOMM): the older exporter's compile step, plus that SDK as
-# NPU_QUALCOMM installs it, from its exact sdist. Not `--only-binary=:all:` as there: the
-# export toolchain's dependency closure is not all wheels. The compiler plugin itself comes
-# with ai-edge-litert-nightly's Linux x86-64 wheel.
+# the Qualcomm compile; stages 1-3 run in EXPORT. Its own because litert-torch 0.11.1 (EXPORT)
+# requires ai-edge-litert `<2.5.0`, whose Qualcomm SDK downloads QAIRT 2.52, and the compiled file
+# is for the QAIRT 2.53 of the runtime the app loads (NPU_QUALCOMM). So the compile step is
+# litert-torch-nightly's, on ai-edge-litert-nightly and the Qualcomm SDK nightly of the same day:
+# that SDK downloads the same QAIRT 2.53.0.261127 as NPU_QUALCOMM's, and the compiler plugin of
+# that day's prebuilt archive (`litert_prebuilts_20261221.zip`), checked by sha256 as there. The
+# versions are what `uv pip compile` (uv 0.13.1, 2026-12-22) resolved for Python 3.12 on
+# manylinux_2_28 x86-64 from those three and the toolchain pins; the SDK is installed from its
+# exact sdist. Not `--only-binary=:all:` as NPU_QUALCOMM: the export toolchain's dependency
+# closure is not all wheels.
+NPU_LLM_SDK_SDIST_SHA256 = "3b77d27609d803a5263236dae7e094202d626005237fcd0a787a4dd23a5a3029"
+NPU_LLM_SDK_SDIST_URL = (
+    "https://files.pythonhosted.org/packages/66/7f/"
+    "53b0caf46a8125486623c173c54d58147ac3177224cf331817fd645fcf89/"
+    "ai_edge_litert_sdk_qualcomm_nightly-2.6.0.dev20261221.tar.gz"
+)
 NPU_LLM = StageEnv(
     name="npu-llm",
-    # flatbuffers pinned as NPU_QUALCOMM pins it.
     requirements=(
-        "litert-torch-nightly==0.10.0.dev20260926",
-        "litert-lm==0.18.0",
-        "litert-lm-builder==0.18.0",
-        "ai-edge-litert-nightly==2.3.0.dev20260925",
-        "ai-edge-quantizer-nightly==0.10.0.dev20260926",
-        "litert-converter==0.4.0",
-        "transformers==5.16.1",
-        "numpy==2.0.2",
-        "ai-edge-litert-sdk-qualcomm==2.3.0",
-        "flatbuffers==25.12.19",
+        "litert-torch-nightly==0.12.0.dev20261221",
+        "litert-lm==0.21.0",
+        "litert-lm-builder==0.21.0",
+        "litert-lm-builder-nightly==0.22.0.dev20261221",
+        "ai-edge-litert-nightly==2.6.0.dev20261221",
+        "litert-quantizer-nightly==0.14.0.dev20261222",
+        "litert-converter==0.7.0",
+        "transformers==5.27.1",
+        "numpy==2.5.5",
+        "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+        "flatbuffers==26.12.11",
     ),
     system_requirements=("libvulkan1", "libc++1", "libatomic1"),
-    install_as=NPU_QUALCOMM.install_as,
-    pip_options=("--no-cache-dir",),
-    provision_variables=NPU_QUALCOMM.provision_variables,
-    installed_files=NPU_QUALCOMM.installed_files,
+    install_as=(
+        (
+            "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+            "ai-edge-litert-sdk-qualcomm-nightly @ "
+            f"{NPU_LLM_SDK_SDIST_URL}#sha256={NPU_LLM_SDK_SDIST_SHA256}",
+        ),
+    ),
+    pip_options=("--no-cache-dir", "--no-binary=ai-edge-litert-sdk-qualcomm-nightly"),
+    provision_variables=_NPU_SDK_VARIABLES,
+    installed_files=_NPU_SDK_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu QCS8275` of a VLA policy (vla_npu): the compiler of the LiteRT the
 # policy's graph is exported with (VLA_LITERT_EXPORT) and a Linux board installs, ai-edge-litert
 # 2.4.1. Its Qualcomm SDK downloads QAIRT 2.52.0.261104, the runtime the board then needs. Its own
-# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.50 of the phone apps. Installed as NPU_QUALCOMM
-# is: the SDK from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
+# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.53 of the phone apps, and the file this
+# compiles ran on the board (2026-12-21) with 2.4.1's runtime. Installed as NPU_QUALCOMM is: the SDK
+# from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
 NPU_VLA_SDK_SDIST_SHA256 = "de0ad35575240037b3bc1acec620b89de4808e68a64f49450aac22e2df87dbc3"
 NPU_VLA_SDK_SDIST_URL = (
     "https://files.pythonhosted.org/packages/6f/2c/"
@@ -4102,9 +4135,14 @@ NPU_VLA = StageEnv(
             f"{NPU_VLA_SDK_SDIST_URL}#sha256={NPU_VLA_SDK_SDIST_SHA256}",
         ),
     ),
-    pip_options=NPU_QUALCOMM.pip_options,
-    provision_variables=NPU_QUALCOMM.provision_variables,
-    installed_files=NPU_QUALCOMM.installed_files,
+    pip_options=(
+        "--no-cache-dir",
+        "--only-binary=:all:",
+        "--no-binary=ai-edge-litert-sdk-qualcomm",
+    ),
+    provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
+    # 2.4.1's compiler plugin ships in ai-edge-litert's wheel, not in its SDK.
+    installed_files=_NPU_SDK_FILES[:2],
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
@@ -4207,7 +4245,7 @@ ONNX_RUNTIME = StageEnv(
     requirements=(
         "onnxruntime-genai==0.20.0",
         "onnxruntime==1.32.0",
-        "numpy==2.4.6",
+        "numpy==2.5.5",
     ),
 )
 
@@ -4227,7 +4265,7 @@ ONNX_RUNTIME_CUDA = StageEnv(
     requirements=(
         "onnxruntime-genai-cuda==0.20.0",
         "onnxruntime-gpu==1.32.0",
-        "numpy==2.4.6",
+        "numpy==2.5.5",
         "nvidia-cuda-runtime==13.5.76",
         "nvidia-cuda-nvrtc==13.5.79",
         "nvidia-cublas==13.11.0.59",

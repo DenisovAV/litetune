@@ -171,17 +171,27 @@ def test_the_sdk_is_installed_from_its_exact_file_and_only_it_from_source():
     env = envs.NPU_QUALCOMM
     (sdk,) = [r for r in env.pip_requirements if r.startswith("ai-edge-litert-sdk-qualcomm")]
     assert sdk.endswith(
-        f"ai_edge_litert_sdk_qualcomm-2.3.0.tar.gz#sha256={envs.NPU_SDK_SDIST_SHA256}"
+        f"ai_edge_litert_sdk_qualcomm-2.5.0.tar.gz#sha256={envs.NPU_SDK_SDIST_SHA256}"
     )
-    assert "ai-edge-litert-sdk-qualcomm==2.3.0" in env.requirements
+    assert "ai-edge-litert-sdk-qualcomm==2.5.0" in env.requirements
     assert {
         "--no-cache-dir",
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-qualcomm",
     } <= set(env.pip_options)
-    assert dict(env.provision_variables) == {"SKIP_SDK_DOWNLOAD": ""}
+    # Each variable that skips or redirects one of the SDK's two downloads is cleared.
+    assert dict(env.provision_variables) == {
+        "SKIP_SDK_DOWNLOAD": "",
+        "LITERT_PREBUILTS_URL": "",
+        "LITERT_PREBUILTS_OPTIONAL": "",
+    }
     assert any(p.endswith("/libQnnHtp.so") for p in env.installed_files)
     assert any(p.endswith("/libQnnSystem.so") for p in env.installed_files)
+    # From 2.5.0 the compiler plugin comes with the SDK, not with ai-edge-litert's wheel.
+    assert any(
+        p.endswith("/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so")
+        for p in env.installed_files
+    )
 
 
 def test_the_install_fields_change_the_identity_and_leave_others_alone():
@@ -253,7 +263,7 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
 
 def test_a_failed_provision_names_the_source_build():
     message = envs.NPU_QUALCOMM._provisioning_failed("ERROR: boom", platform="linux")
-    assert "built from source" in message and "QAIRT 2.50.0.260828" in message
+    assert "built from source" in message and "QAIRT 2.53.0.261127" in message
 
 
 # ---------------------------------------------------------------------------

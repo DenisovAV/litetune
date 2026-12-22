@@ -317,19 +317,21 @@ def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_n
     assert envs.EXPORT_VISION.identity != envs.EXPORT.identity
 
 
-_ONNX_FLOOR = ["numpy==2.4.6", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
+_ONNX_FLOOR = ["numpy==2.5.5", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
 
 
 @pytest.mark.parametrize("env", [envs.ONNX_RUNTIME, envs.ONNX_EXPORT], ids=lambda e: e.name)
 @pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
-def test_the_onnx_environments_install_from_python_3_11(env, name, minor):
+@pytest.mark.parametrize("minor", [12, 13, 14])
+def test_the_onnx_environments_install_from_python_3_12(env, name, minor):
     """onnxruntime 1.32.0 and onnxruntime-genai 0.20.0 publish cp311 to cp314 wheels for these
-    three, and numpy 2.4.6 has cp311 to cp314 wheels for them."""
+    three, and numpy 2.5.5 cp312 to cp314 ones."""
     assert _blocking(env, name, minor) == []
 
 
-def test_the_onnx_environments_refuse_python_3_10_by_their_wheels():
+def test_the_onnx_environments_refuse_python_3_11_by_numpy_and_3_10_by_their_wheels():
+    for env in (envs.ONNX_RUNTIME, envs.ONNX_EXPORT):
+        assert _blocking(env, "linux_x86_64", 11) == ["numpy==2.5.5"]
     assert _blocking(envs.ONNX_RUNTIME, "linux_x86_64", 10) == _ONNX_FLOOR
     # onnx 1.24.0 and torch 2.16.0 publish no cp310 wheel either.
     export_floor = sorted([*_ONNX_FLOOR, "onnx==1.24.0", "torch==2.16.0"])
@@ -351,12 +353,12 @@ _CUDA_ONLY = [
 
 
 @pytest.mark.parametrize("name", ["linux_x86_64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_cuda_environment_installs_on_linux_and_windows_x86_64(name, minor):
     assert _blocking(envs.ONNX_RUNTIME_CUDA, name, minor) == []
 
 
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_cuda_environment_has_no_wheels_on_macos(minor):
     """No CUDA build of onnxruntime, onnxruntime-genai or the nvidia-* libraries for macOS."""
     assert _blocking(envs.ONNX_RUNTIME_CUDA, "macosx_arm64", minor) == _CUDA_ONLY
@@ -364,14 +366,14 @@ def test_the_onnx_cuda_environment_has_no_wheels_on_macos(minor):
 
 def test_the_onnx_cuda_environment_refuses_python_3_10_by_its_wheels():
     assert _blocking(envs.ONNX_RUNTIME_CUDA, "linux_x86_64", 10) == [
-        "numpy==2.4.6",
+        "numpy==2.5.5",
         "onnxruntime-genai-cuda==0.20.0",
         "onnxruntime-gpu==1.32.0",
     ]
 
 
 @pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_webgpu_environment_installs_where_the_cpu_one_does(name, minor):
     """onnxruntime-ep-webgpu 0.6.0 is py3-none: manylinux_2_28 x86_64 and aarch64, win_amd64,
     win_arm64 and macosx_14_0_universal2, which a macOS 14 arm64 host takes."""
