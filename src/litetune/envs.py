@@ -3027,8 +3027,8 @@ class StageEnv:
     pip_options: tuple[str, ...] = field(default=())
     # Variables set for the `pip install` only, `(name, value)`.
     provision_variables: tuple[tuple[str, str], ...] = field(default=())
-    # Glob patterns, relative to the environment, that must each match a file once pip
-    # has finished: a package whose own build can fail quietly is not ready without them.
+    # Glob patterns, relative to the environment, that must each match a non-empty file once
+    # pip has finished: a package whose own build can fail quietly is not ready without them.
     installed_files: tuple[str, ...] = field(default=())
     # What a missing `installed_files` match usually means, said after pip's own output. Not
     # part of `identity`: it changes no file the environment holds.
@@ -3092,8 +3092,16 @@ class StageEnv:
         return [replaced.get(r, r) for r in self.requirements]
 
     def missing_installed_files(self) -> list[str]:
-        """The `installed_files` patterns that match no regular file in this environment."""
-        return [p for p in self.installed_files if not any(m.is_file() for m in self.path.glob(p))]
+        """The `installed_files` patterns that match no non-empty regular file here.
+
+        Empty counts as missing: an extraction that died after opening its output leaves a
+        file of no bytes, and a library of no bytes loads nothing.
+        """
+        return [
+            p
+            for p in self.installed_files
+            if not any(m.is_file() and m.stat().st_size > 0 for m in self.path.glob(p))
+        ]
 
     @property
     def path(self) -> Path:
@@ -3362,7 +3370,7 @@ class StageEnv:
                     said = redact_text((proc.stdout or "") + (proc.stderr or ""))
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
-                        f"{', '.join(missing)} matched nothing under {self.path}, so the "
+                        f"{', '.join(missing)} matched no non-empty file under {self.path}, so the "
                         f"environment is not ready. {self.installed_files_why}"
                         f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
                     )
@@ -3993,8 +4001,8 @@ EMBED_TRAIN = StageEnv(
 #
 # ai-edge-litert-sdk-qualcomm 2.5.0 is published as a source distribution only. Its setup.py
 # downloads two things while it builds: QAIRT 2.53.0.261127 from Qualcomm's software center
-# (`QAIRT_URL`) -- the QAIRT 2.53.0 flutter_edge_ai's Qualcomm NPU runs on (litertlm_dart 0.21.0's
-# CHANGELOG: Maven `qnn-runtime` 2.53.0) -- and the compiler plugin from
+# (`QAIRT_URL`) -- the QAIRT 2.53.0 flutter_edge_ai's Qualcomm NPU runs on (litertlm_dart's
+# CHANGELOG, `## 0.21.0-dev.20261214`: Maven `qnn-runtime` 2.53.0) -- and the compiler plugin from
 # storage.googleapis.com/litert/binaries/2.5.0/litert_prebuilts.zip, each file checked against a
 # sha256 the sdist carries (`_LITERT_PREBUILTS_PIN`). The QAIRT download is trusted on TLS alone,
 # and when it or its extraction fails the setup.py prints an error and carries on; it is skipped
@@ -4002,7 +4010,13 @@ EMBED_TRAIN = StageEnv(
 # LITERT_PREBUILTS_URL names another archive and may be skipped when LITERT_PREBUILTS_OPTIONAL is
 # set. So the three are cleared for the install, pip keeps no wheel it built from the sdist
 # (`--no-cache-dir`; a cached one would be reused without its downloads), and the install is
-# followed by a check that the two QNN libraries and the plugin are there (`installed_files`).
+# followed by a check that the plugin and the four QNN libraries it links are there and not
+# empty (`installed_files`): libLiteRtCompilerPlugin_Qualcomm.so's DT_NEEDED, in both the 2.5.0
+# and the 2026-12-21 nightly prebuilt (llvm-readelf -d, 2026-12-22), are libQnnHtp.so,
+# libQnnIr.so, libQnnLpai.so and libQnnSystem.so. QAIRT 2.53.0.261127 has no separate HTP
+# prepare library for x86-64 Linux to load (`lib/x86_64-linux-clang` holds libHtpPrepare.so, the
+# same size as libQnnHtp.so, and no libQnnHtpPrepare.so; its zip listing, 2026-12-22), and the
+# plugin names no such file.
 # The sdist is installed from its exact file, checked against the sha256 PyPI lists for it
 # (read 2026-12-22); everything else must come as a wheel (`--only-binary=:all:`).
 #
@@ -4032,9 +4046,14 @@ _NPU_SDK_VARIABLES = (
     ("LITERT_PREBUILTS_URL", ""),
     ("LITERT_PREBUILTS_OPTIONAL", ""),
 )
-_NPU_SDK_FILES = (
+_NPU_SDK_QNN_FILES = (
     f"{_NPU_SDK_LIBS}/libQnnHtp.so",
     f"{_NPU_SDK_LIBS}/libQnnSystem.so",
+)
+_NPU_SDK_FILES = (
+    *_NPU_SDK_QNN_FILES,
+    f"{_NPU_SDK_LIBS}/libQnnIr.so",
+    f"{_NPU_SDK_LIBS}/libQnnLpai.so",
     f"{_NPU_SDK_PACKAGE}/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so",
 )
 NPU_QUALCOMM = StageEnv(
@@ -4072,7 +4091,12 @@ NPU_QUALCOMM = StageEnv(
 # versions are what `uv pip compile` (uv 0.13.1, 2026-12-22) resolved for Python 3.12 on
 # manylinux_2_28 x86-64 from those three and the toolchain pins; the SDK is installed from its
 # exact sdist. Not `--only-binary=:all:` as NPU_QUALCOMM: the export toolchain's dependency
-# closure is not all wheels.
+# closure is not all wheels. Neither litert-lm nor litert-lm-builder is here:
+# litert-torch-nightly and litert-quantizer-nightly require litert-lm-builder-nightly
+# (`Requires-Dist`), which installs the same top-level `litert_lm_builder/` package, so a
+# second builder distribution would overwrite it file by file; and the compile half imports
+# litert_torch, ai_edge_litert, litert_lm_builder, transformers, flatbuffers and numpy, not the
+# runtime (`_NPU_LLM_SCRIPT`).
 NPU_LLM_SDK_SDIST_SHA256 = "3b77d27609d803a5263236dae7e094202d626005237fcd0a787a4dd23a5a3029"
 NPU_LLM_SDK_SDIST_URL = (
     "https://files.pythonhosted.org/packages/66/7f/"
@@ -4083,8 +4107,6 @@ NPU_LLM = StageEnv(
     name="npu-llm",
     requirements=(
         "litert-torch-nightly==0.12.0.dev20261221",
-        "litert-lm==0.21.0",
-        "litert-lm-builder==0.21.0",
         "litert-lm-builder-nightly==0.22.0.dev20261221",
         "ai-edge-litert-nightly==2.6.0.dev20261221",
         "litert-quantizer-nightly==0.14.0.dev20261222",
@@ -4111,8 +4133,9 @@ NPU_LLM = StageEnv(
 # `convert litertlm --npu QCS8275` of a VLA policy (vla_npu): the compiler of the LiteRT the
 # policy's graph is exported with (VLA_LITERT_EXPORT) and a Linux board installs, ai-edge-litert
 # 2.4.1. Its Qualcomm SDK downloads QAIRT 2.52.0.261104, the runtime the board then needs. Its own
-# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.53 of the phone apps, and the file this
-# compiles ran on the board (2026-12-21) with 2.4.1's runtime. Installed as NPU_QUALCOMM is: the SDK
+# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.53 of the phone apps, and the board runs
+# 2.4.1's runtime. What ran on the board (2026-12-21) was a hand-edited graph; the
+# file this environment compiles has not run on it. Installed as NPU_QUALCOMM is: the SDK
 # from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
 NPU_VLA_SDK_SDIST_SHA256 = "de0ad35575240037b3bc1acec620b89de4808e68a64f49450aac22e2df87dbc3"
 NPU_VLA_SDK_SDIST_URL = (
@@ -4142,8 +4165,9 @@ NPU_VLA = StageEnv(
         "--no-binary=ai-edge-litert-sdk-qualcomm",
     ),
     provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
-    # 2.4.1's compiler plugin ships in ai-edge-litert's wheel, not in its SDK.
-    installed_files=_NPU_SDK_FILES[:2],
+    # 2.4.1's compiler plugin ships in ai-edge-litert's wheel, not in its SDK, and what that
+    # plugin links was not read here, so only the two QNN libraries are checked.
+    installed_files=_NPU_SDK_QNN_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
@@ -4162,8 +4186,9 @@ NPU_VLA = StageEnv(
 # banking77 checkpoint tuned that day, five of the six sections of the int8 and int4 files were
 # byte for byte 0.18.0's, the metadata differing in the min_runtime_version 0.21.0 stamps on a
 # bundle with TFLiteWeights sections, and LiteRT-LM 0.20.0 gave bit-identical embeddings of 40
-# texts for both (measurements/2026-12-20-llm-stack-update). numpy 2.0.2 has no wheel for
-# Python 3.13 or later (`wheels`), so this environment installs on 3.12 at the newest. protobuf
+# texts for both (measurements/2026-12-20-llm-stack-update). numpy moved from 2.0.2, which has
+# no wheel for Python 3.13 or later, to 2.5.5 on 2026-12-22, which has them for 3.12 to 3.14 and
+# none below 3.12 (`wheels`). protobuf
 # is pinned because litert_lm_builder serialises the metadata with it. ai-edge-litert 2.3.0
 # rather than EXPORT's version: its schema module is the one the Intel compile environment
 # (`NPU_INTEL`) reads the cut with.
@@ -4183,8 +4208,9 @@ EMBED_EXPORT = StageEnv(
 # `convert litertlm --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO
 # plugin, on the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
 # environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
-# wheel below Python 3.12 (`wheels`), and EMBED_EXPORT's numpy 2.0.2 none from 3.13: the Intel
-# convert, which needs both, runs on Python 3.12 exactly.
+# wheel below Python 3.12 (`wheels`), nor has EMBED_EXPORT's numpy 2.5.5, and both have them
+# through 3.14: the Intel convert, which needs both, installs on Python 3.12 to 3.14. It was
+# run on 3.12.
 #
 # ai-edge-litert-sdk-intel 2.3.0 is published as a source distribution only. Its setup.py
 # downloads OpenVINO 2026.3.1's Windows archive while it builds and copies the two NPU compiler

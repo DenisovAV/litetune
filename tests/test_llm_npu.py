@@ -157,13 +157,19 @@ def test_an_unmeasured_family_is_refused(family):
 
 def test_the_compile_environment_is_the_qualcomm_sdk_and_its_exporter_on_linux_x86_64():
     env = envs.NPU_LLM
-    assert "litert-torch-nightly==0.12.0.dev20261221" in env.requirements
-    assert {
+    # The whole list: no stable litert-lm or litert-lm-builder beside the nightly builder,
+    # which installs the same `litert_lm_builder/` package (envs.NPU_LLM says why).
+    assert env.requirements == (
+        "litert-torch-nightly==0.12.0.dev20261221",
+        "litert-lm-builder-nightly==0.22.0.dev20261221",
         "ai-edge-litert-nightly==2.6.0.dev20261221",
+        "litert-quantizer-nightly==0.14.0.dev20261222",
+        "litert-converter==0.7.0",
+        "transformers==5.27.1",
+        "numpy==2.5.5",
         "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
         "flatbuffers==26.12.11",
-    } <= set(env.requirements)
-    assert any(r.startswith("numpy==") for r in env.requirements)
+    )
     ((pin, sdist),) = env.install_as
     assert pin == "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221"
     assert sdist.endswith(f"#sha256={envs.NPU_LLM_SDK_SDIST_SHA256}")
@@ -1154,6 +1160,27 @@ def test_each_half_is_run_by_its_own_function(script):
         "compile": script["compile_half"],
     }
     assert set(script["VERSIONED"]) == {"quantize", "compile"}
+
+
+def test_every_version_the_compile_half_records_is_a_distribution_its_environment_pins(
+    script, monkeypatch
+):
+    """A name NPU_LLM does not install is recorded as None in every compile report."""
+    pinned = {}
+    for requirement in envs.NPU_LLM.requirements:
+        name, version = requirement.split("==")
+        pinned[wheels.canonical(name)] = version
+
+    def installed(name):
+        if wheels.canonical(name) not in pinned:
+            raise script["importlib"].metadata.PackageNotFoundError(name)
+        return pinned[wheels.canonical(name)]
+
+    monkeypatch.setattr(script["importlib"].metadata, "version", installed)
+    versions = script["installed_versions"]("compile")
+    assert [name for name, version in versions.items() if version is None] == []
+    assert versions["ai-edge-litert-sdk-qualcomm-nightly"] == "2.6.0.dev20261221"
+    assert versions["litert-lm-builder-nightly"] == "0.22.0.dev20261221"
 
 
 class _Pack:

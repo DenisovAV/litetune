@@ -29,6 +29,8 @@ STAGES = (
     envs.TRAIN_QLORA,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
+    envs.NPU_LLM,
+    envs.NPU_VLA,
     envs.EMBED_EXPORT,
     envs.NPU_INTEL,
     envs.ONNX_RUNTIME,
