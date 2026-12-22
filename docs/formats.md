@@ -893,8 +893,8 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   libraries were loaded from that directory with their pinned bytes, and the first input
   embedded twice gave the same vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
   same way (PTL only).
-- **These versions have not yet run on an Intel NPU.** The runs in this section and in
-  MEASUREMENTS.md used ai-edge-litert 2.3.0, OpenVINO 2026.3.1 and `native-v0.18.0-h`.
+- The runs in this section and in MEASUREMENTS.md used ai-edge-litert 2.3.0, OpenVINO
+  2026.3.1 and `native-v0.18.0-h`.
 - **Measured once**, by an earlier version of these commands that reached the machine over
   `ssh`, on a Core Ultra X7 358H: the beans image
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
