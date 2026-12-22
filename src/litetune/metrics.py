@@ -74,15 +74,14 @@ def rows_to_resolve(threshold: float) -> int | None:
 # The tokens follow the runtime's. LiteRT-LM reads a call with the ANTLR lexer
 # `AntlrFcLexer.g4` (v0.17.1 to v0.21.0): an identifier is `[a-zA-Z_][a-zA-Z0-9_.-]*` but never
 # one of the words its earlier rules take (`call`, `true`, `false`, `null`, or an
-# exponent like `e5` or `e-3`, which lexes as a number); an escape is either of two
-# spellings, `<escape>` and `<|"|>` (v0.21.0; v0.17.1 to v0.20.2 read `<ctrl46>` as a third,
-# which commit 7ee9bdb7 removed, so inside a string it is now text); and a number is
-# `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
+# exponent like `e5` or `e-3`, which lexes as a number); an escape is any of three
+# spellings (two in v0.21.0's source; `ESCAPE_SPELLINGS` says why three are read); and a
+# number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
 # `INT : '0' | [1-9][0-9]*` -- no leading zero, ASCII digits only where Python's
 # `\d` takes any script's, and a fraction and an exponent never together. After
 # a value comes a comma and another pair, or the closing brace; a key given twice
 # keeps its first value; `fc_parser.rs` strips `<escape>` and `<|"|>` from a
-# string's ends. (`-'? EXP` alone lexes but
+# string's ends and leaves `<ctrl46>` in it. (`-'? EXP` alone lexes but
 # `fc_parser.rs` then fails to read it as a number, so it is left out.)
 #
 # Two readers are built on these tokens. `parse_call` is the scorer's on the
@@ -110,7 +109,13 @@ NAME_RULE = (
 # runtime cuts a reply into calls at them before its lexer runs (`parser_utils.cc`).
 START_CALL = "<start_function_call>"
 END_CALL = "<end_function_call>"
-ESCAPE_SPELLINGS = ("<escape>", '<|"|>')
+# `<ctrl46>` stays one of them. LiteRT-LM v0.21.0's source drops it from the lexer (commit
+# 7ee9bdb7; `git grep ctrl46 v0.21.0` finds nothing, v0.20.0's `AntlrFcLexer.g4` has it), but
+# the 0.21.0 wheel's `liblitert-lm.dylib` still carries the literal, beside `<|"|>` among the
+# strings of its function-call grammar, so the shipped library may not be the tag's source.
+# litetune keeps the stricter reading -- `<ctrl46>` ends a string, and `prepare` refuses it in
+# a training string -- until a reply shows which the runtime does.
+ESCAPE_SPELLINGS = ("<escape>", "<ctrl46>", '<|"|>')
 
 
 @dataclass(frozen=True)
@@ -638,7 +643,7 @@ class _CallReader:
     """`AntlrFcParser.g4` over `_runtime_tokens`, with `fc_parser.rs`'s values.
 
     Bails on the first error, as the runtime's `BailErrorStrategy` does. A
-    string loses `<escape>` and `<|"|>` at its ends; a
+    string loses `<escape>` and `<|"|>` at its ends and keeps `<ctrl46>`; a
     number is an integer where `text.parse::<i64>()` takes it and otherwise a
     double (`fc_parser.rs`, v0.17.1 and v0.18.0 -- v0.16.1 read every number as a double),
     `null` where the double is not finite (`json!` of an infinite `f64`), and a

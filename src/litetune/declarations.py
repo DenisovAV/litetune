@@ -450,9 +450,10 @@ _AROUND_THE_TURN = (
 # Text a declaration's strings and keys cannot carry: the model is shown what
 # follows it as something other than this declaration's text -- another
 # declaration, or no declaration at all -- and `tool_names` does not list it.
-# Only `<escape>` of the three escape spellings: the renderers write no other,
-# and FunctionGemma's tokenizer has no token for `<ctrl46>` or `<|"|>`, so in a
-# prompt they are text.
+# Only `<escape>` of the three escape spellings `metrics.ESCAPE_SPELLINGS` reads
+# (`<ctrl46>` among them on the stricter reading it says why it keeps): the renderers
+# write no other, and FunctionGemma's tokenizer has no token for `<ctrl46>` or
+# `<|"|>`, so in a prompt they are text.
 DECLARATION_TEXT = {
     "<escape>": _IN_A_STRING,
     "<start_function_declaration>": _AROUND_A_DECLARATION,

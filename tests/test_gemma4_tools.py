@@ -485,7 +485,7 @@ def test_prepare_writes_gemma4s_calls_for_gemma4(tmp_path):
 
 @pytest.mark.parametrize(
     "text",
-    ["<tool_call|>", "<turn|>", "<|tool_response>", '<|"|>', "<escape>", "<eos>"],
+    ["<tool_call|>", "<turn|>", "<|tool_response>", '<|"|>', "<escape>", "<ctrl46>", "<eos>"],
 )
 def test_a_string_argument_gemma4_cannot_carry_is_refused(text):
     with pytest.raises(ValueError, match="does not survive inside a string"):
