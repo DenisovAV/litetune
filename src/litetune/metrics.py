@@ -71,11 +71,12 @@ def rows_to_resolve(threshold: float) -> int | None:
 # took only the new shape would fail to read both ends of the very comparison it
 # exists to make.
 #
-# The tokens follow the runtime's. LiteRT-LM v0.18.0 (as v0.17.1) reads a call with the ANTLR
-# lexer `AntlrFcLexer.g4`: an identifier is `[a-zA-Z_][a-zA-Z0-9_.-]*` but never
+# The tokens follow the runtime's. LiteRT-LM reads a call with the ANTLR lexer
+# `AntlrFcLexer.g4` (v0.17.1 to v0.21.0): an identifier is `[a-zA-Z_][a-zA-Z0-9_.-]*` but never
 # one of the words its earlier rules take (`call`, `true`, `false`, `null`, or an
 # exponent like `e5` or `e-3`, which lexes as a number); an escape is any of three
-# spellings; and a number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
+# spellings (two in v0.21.0's source; `ESCAPE_SPELLINGS` says why three are read); and a
+# number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
 # `INT : '0' | [1-9][0-9]*` -- no leading zero, ASCII digits only where Python's
 # `\d` takes any script's, and a fraction and an exponent never together. After
 # a value comes a comma and another pair, or the closing brace; a key given twice
@@ -108,6 +109,12 @@ NAME_RULE = (
 # runtime cuts a reply into calls at them before its lexer runs (`parser_utils.cc`).
 START_CALL = "<start_function_call>"
 END_CALL = "<end_function_call>"
+# `<ctrl46>` stays one of them. LiteRT-LM v0.21.0's source drops it from the lexer (commit
+# 7ee9bdb7; `git grep ctrl46 v0.21.0` finds nothing, v0.20.0's `AntlrFcLexer.g4` has it), but
+# the 0.21.0 wheel's `liblitert-lm.dylib` still carries the literal, beside `<|"|>` among the
+# strings of its function-call grammar, so the shipped library may not be the tag's source.
+# litetune keeps the stricter reading -- `<ctrl46>` ends a string, and `prepare` refuses it in
+# a training string -- until a reply shows which the runtime does.
 ESCAPE_SPELLINGS = ("<escape>", "<ctrl46>", '<|"|>')
 
 
@@ -163,7 +170,7 @@ FUNCTIONGEMMA_CALLS = CallFormat(
 # and the checkpoint's own chat template writes a call in them.
 GEMMA4_CALLS = CallFormat(name="gemma4", start="<|tool_call>", end="<tool_call|>", escape='<|"|>')
 # Qwen 3 and Qwen 2.5: a bundle typed `qwen3` or `qwen2p5` gets `Qwen3DataProcessor`
-# (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.20.2), which cuts a reply at
+# (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.21.0), which cuts a reply at
 # `<tool_call>` and `</tool_call>` (`qwen3_data_processor_config.h`) and parses the block
 # with the `json` syntax (`qwen3_data_processor.cc`, `ToMessageImpl`; `json_parser.rs`). It
 # has no grammar (`toolpath.QWEN_NO_GRAMMAR`).
@@ -241,7 +248,7 @@ def tool_call_config_bytes(fmt: CallFormat) -> bytes:
 
     `fence_start` = 1 and `fence_end` = 2, strings, and `regex_syntax` = 3, a
     message whose `tool_call_regex` = 1 and `argument_regex` = 2 are strings
-    (`llm_metadata.proto`, LiteRT-LM v0.20.2): each a tag, a varint length and the
+    (`llm_metadata.proto`, LiteRT-LM v0.20.2 and v0.21.0): each a tag, a varint length and the
     UTF-8 bytes, as protobuf's own serializer writes set fields in number order.
     Written here, where litetune runs without the builder's protos.
     """
@@ -981,7 +988,7 @@ def _python_calls(block: str) -> list[ToolCall] | None:
 # The deepest nesting of arrays and objects `serde_json::from_str` reads: it starts with a
 # depth of 128, takes one per array or object it enters and refuses the text when that reaches
 # 0 ("recursion limit exceeded", `de.rs`, serde_json 1.0.142 to 1.0.151); LiteRT-LM builds it
-# without `unbounded_depth` (`Cargo.toml`, v0.20.2).
+# without `unbounded_depth` (`Cargo.toml`, v0.20.2 and v0.21.0).
 JSON_DEPTH = 127
 
 
@@ -995,7 +1002,7 @@ def json_depth(value: Any) -> int:
 
 
 # The integers `serde_json` hands over as integers: `parsers.rs` (`is_integer`, LiteRT-LM
-# v0.20.2) passes an i64 on as one and every other number as an f64.
+# v0.20.2 and v0.21.0) passes an i64 on as one and every other number as an f64.
 _I64 = (-(2**63), 2**63 - 1)
 
 
@@ -1059,7 +1066,7 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _json_calls(block: str) -> list[ToolCall] | None:
-    """A `json` block as the runtime reads it (`json_parser.rs`, LiteRT-LM v0.20.0 to v0.20.2).
+    """A `json` block as the runtime reads it (`json_parser.rs`, LiteRT-LM v0.20.0 to v0.21.0).
 
     `serde_json::from_str` over the whole block -- JSON whitespace around the value, nothing
     else -- then an array is its items and anything else one item. An item that is not an
@@ -1114,7 +1121,8 @@ def python_regex(pattern: str) -> re.Pattern[str]:
 
 
 def string_parameter(tools: Sequence[Any], function: str, key: str) -> bool:
-    """`IsStringParameter` (`parser_utils.cc`, LiteRT-LM v0.20.2): whether the regex
+    """`IsStringParameter` (`parser_utils.cc` at LiteRT-LM v0.20.2, `regex_parser_utils.cc:33`
+    at v0.21.0): whether the regex
     reader hands `key`'s value over as the text it read.
 
     The first declaration named `function` whose `parameters.properties` holds
@@ -1217,7 +1225,9 @@ def _finite(number: float) -> float:
 
 
 def _regex_calls(block: str, fmt: CallFormat, tools: Sequence[Any] | None) -> list[ToolCall] | None:
-    """A `regex` block as `ParseRegexExpression` reads it (`parser_utils.cc`, LiteRT-LM v0.20.2).
+    """A `regex` block as `ParseRegexExpression` reads it.
+
+    `parser_utils.cc` at LiteRT-LM v0.20.2, `regex_parser_utils.cc:74` at v0.21.0.
 
     A block of whitespace alone is no call. Otherwise every match of
     `fmt.call_regex`, one after another, is a call: its name with ASCII

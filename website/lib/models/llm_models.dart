@@ -176,9 +176,9 @@ class LlmModels extends StatelessComponent {
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
-          '0.6B parameters, text only, and the first family measured here that '
-          'litetune had no per-model rule for — it exported with no flag '
-          'from litetune; since 0.4.3 its rule hands the base '
+          '0.6B parameters, text only. It was measured before litetune had a '
+          'rule for its family, and exported with no flag from litetune; '
+          'since 0.4.3 its rule hands the base '
           'model, and a checkpoint litetune trained on rendered prompts, '
           "LiteRT-LM's own Qwen 3 template.",
       hubId: 'Qwen/Qwen3-0.6B',

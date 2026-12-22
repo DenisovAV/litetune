@@ -29,6 +29,8 @@ STAGES = (
     envs.TRAIN_QLORA,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
+    envs.NPU_LLM,
+    envs.NPU_VLA,
     envs.EMBED_EXPORT,
     envs.NPU_INTEL,
     envs.ONNX_RUNTIME,
@@ -101,14 +103,14 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
 @pytest.mark.parametrize(
     ("env", "name", "minor", "blocking"),
     [
-        # Linux x86-64 on glibc 2.35: everything to 3.12, and numpy stops
-        # runtime at 3.13 and export at 3.14. Train installs on 3.12 to 3.14.
+        # Linux x86-64 on glibc 2.35: runtime, export and train install on 3.12 to 3.14.
         (envs.RUNTIME, "linux_x86_64", 12, []),
         (envs.EXPORT, "linux_x86_64", 12, []),
         (envs.TRAIN, "linux_x86_64", 12, []),
-        (envs.RUNTIME, "linux_x86_64", 13, ["numpy==2.0.2"]),
+        (envs.RUNTIME, "linux_x86_64", 13, []),
+        (envs.RUNTIME, "linux_x86_64", 14, []),
         (envs.EXPORT, "linux_x86_64", 13, []),
-        (envs.EXPORT, "linux_x86_64", 14, ["numpy==2.2.6"]),
+        (envs.EXPORT, "linux_x86_64", 14, []),
         (envs.TRAIN, "linux_x86_64", 13, []),
         (envs.TRAIN, "linux_x86_64", 14, []),
         (envs.TRAIN, "linux_aarch64", 13, []),
@@ -123,6 +125,7 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
                 "ai-edge-litert==2.4.1",
                 "litert-converter==0.6.0",
                 "litert-lm-api==0.21.0",
+                "numpy==2.5.5",
             ],
         ),
         (
@@ -136,12 +139,12 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.EXPORT, "linux_x86_64_glibc_2_27", 12, []),
         (envs.TRAIN, "linux_x86_64_glibc_2_27", 12, ["torch==2.15.0"]),
         # musl: nothing, not even the runtime's own library.
-        (envs.RUNTIME, "musl_x86_64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "musl_x86_64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "musl_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         # Apple Silicon: macOS 12 for what carries litert-lm-api, 14 for train.
         (envs.EXPORT, "macosx_arm64", 12, []),
         (envs.TRAIN, "macosx_arm64", 13, []),
-        (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "macosx_12_arm64", 12, ["torch==2.15.0"]),
         (envs.RUNTIME, "macosx_12_arm64", 12, []),
         (envs.EXPORT, "macosx_12_arm64", 12, []),
@@ -150,11 +153,11 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.TRAIN, "win_amd64", 12, []),
         (envs.EXPORT, "win_amd64", 12, ["litert-converter==0.6.0"]),
         (envs.TRAIN, "win_amd64", 13, []),
-        # Windows on ARM64 and 32-bit Windows: no stage at all.
-        (envs.RUNTIME, "win_arm64", 12, ["litert-lm-api==0.20.0", "numpy==2.0.2"]),
+        # Windows on ARM64: the runtime installs, train does not. 32-bit Windows: no stage at all.
+        (envs.RUNTIME, "win_arm64", 12, []),
         (envs.TRAIN, "win_arm64", 12, ["torch==2.15.0"]),
         (envs.TRAIN, "win_arm64", 13, ["torch==2.15.0"]),
-        (envs.RUNTIME, "win32", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "win32", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "win32", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         (
             envs.EXPORT,
@@ -170,17 +173,18 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.RUNTIME, "linux_aarch64", 12, []),
         (envs.EXPORT, "linux_aarch64", 12, ["litert-converter==0.6.0"]),
         # Intel macOS: neither the runtime's native library nor torch.
-        (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.20.0"]),
+        (envs.RUNTIME, "macosx_x86_64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "macosx_x86_64", 12, ["sentencepiece==0.2.3", "torch==2.15.0"]),
         # The Intel NPU convert on Windows x64 needs both of its environments, and they meet
-        # at 3.12 only: embed-export's numpy 2.0.2 has no wheel from 3.13, npu-intel's numpy
-        # 2.5.4 none below 3.12. The Intel SDK is a source distribution built for Windows.
+        # from 3.12: npu-intel's numpy has no wheel below 3.12. The Intel SDK is a source
+        # distribution built for Windows.
         (envs.EMBED_EXPORT, "win_amd64", 12, []),
-        (envs.EMBED_EXPORT, "win_amd64", 13, ["numpy==2.0.2"]),
-        (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.4"]),
+        (envs.EMBED_EXPORT, "win_amd64", 13, []),
+        (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.5"]),
         (envs.NPU_INTEL, "win_amd64", 12, []),
         (envs.NPU_INTEL, "win_amd64", 13, []),
-        (envs.NPU_INTEL, "linux_x86_64", 12, ["ai-edge-litert-sdk-intel==2.3.0"]),
+        (envs.NPU_INTEL, "win_amd64", 14, []),
+        (envs.NPU_INTEL, "linux_x86_64", 12, ["ai-edge-litert-sdk-intel==2.5.0"]),
     ],
 )
 def test_which_pins_stop_which_stage_where(env, name, minor, blocking):
@@ -309,31 +313,33 @@ def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_n
     assert envs.TRAIN_VISION.requirements == (
         *envs.TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     )
     assert envs.EXPORT_VISION.requirements == (*envs.EXPORT.requirements, "torchvision==0.29.2")
     assert envs.TRAIN_VISION.identity != envs.TRAIN.identity
     assert envs.EXPORT_VISION.identity != envs.EXPORT.identity
 
 
-_ONNX_FLOOR = ["numpy==2.4.6", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
+_ONNX_FLOOR = ["numpy==2.5.5", "onnxruntime-genai==0.20.0", "onnxruntime==1.32.0"]
 
 
 @pytest.mark.parametrize("env", [envs.ONNX_RUNTIME, envs.ONNX_EXPORT], ids=lambda e: e.name)
 @pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
-def test_the_onnx_environments_install_from_python_3_11(env, name, minor):
+@pytest.mark.parametrize("minor", [12, 13, 14])
+def test_the_onnx_environments_install_from_python_3_12(env, name, minor):
     """onnxruntime 1.32.0 and onnxruntime-genai 0.20.0 publish cp311 to cp314 wheels for these
-    three, and numpy 2.4.6 has cp311 to cp314 wheels for them."""
+    three, and numpy 2.5.5 cp312 to cp314 ones."""
     assert _blocking(env, name, minor) == []
 
 
-def test_the_onnx_environments_refuse_python_3_10_by_their_wheels():
+def test_the_onnx_environments_refuse_python_3_11_by_numpy_and_3_10_by_their_wheels():
+    for env in (envs.ONNX_RUNTIME, envs.ONNX_EXPORT):
+        assert _blocking(env, "linux_x86_64", 11) == ["numpy==2.5.5"]
     assert _blocking(envs.ONNX_RUNTIME, "linux_x86_64", 10) == _ONNX_FLOOR
-    assert _blocking(envs.ONNX_EXPORT, "linux_x86_64", 10) == sorted(
-        [*_ONNX_FLOOR, "torch==2.15.0"]
-    )
-    assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == sorted([*_ONNX_FLOOR, "torch==2.15.0"])
+    # onnx 1.24.0 and torch 2.16.0 publish no cp310 wheel either.
+    export_floor = sorted([*_ONNX_FLOOR, "onnx==1.24.0", "torch==2.16.0"])
+    assert _blocking(envs.ONNX_EXPORT, "linux_x86_64", 10) == export_floor
+    assert _blocking(envs.ONNX_EXPORT, "win_amd64", 10) == export_floor
 
 
 _CUDA_ONLY = [
@@ -350,12 +356,12 @@ _CUDA_ONLY = [
 
 
 @pytest.mark.parametrize("name", ["linux_x86_64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_cuda_environment_installs_on_linux_and_windows_x86_64(name, minor):
     assert _blocking(envs.ONNX_RUNTIME_CUDA, name, minor) == []
 
 
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_cuda_environment_has_no_wheels_on_macos(minor):
     """No CUDA build of onnxruntime, onnxruntime-genai or the nvidia-* libraries for macOS."""
     assert _blocking(envs.ONNX_RUNTIME_CUDA, "macosx_arm64", minor) == _CUDA_ONLY
@@ -363,14 +369,14 @@ def test_the_onnx_cuda_environment_has_no_wheels_on_macos(minor):
 
 def test_the_onnx_cuda_environment_refuses_python_3_10_by_its_wheels():
     assert _blocking(envs.ONNX_RUNTIME_CUDA, "linux_x86_64", 10) == [
-        "numpy==2.4.6",
+        "numpy==2.5.5",
         "onnxruntime-genai-cuda==0.20.0",
         "onnxruntime-gpu==1.32.0",
     ]
 
 
 @pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64", "win_amd64"])
-@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+@pytest.mark.parametrize("minor", [12, 13, 14])
 def test_the_onnx_webgpu_environment_installs_where_the_cpu_one_does(name, minor):
     """onnxruntime-ep-webgpu 0.6.0 is py3-none: manylinux_2_28 x86_64 and aarch64, win_amd64,
     win_arm64 and macosx_14_0_universal2, which a macOS 14 arm64 host takes."""
@@ -407,10 +413,10 @@ def test_the_onnx_export_environment_is_the_runtime_one_plus_the_builder_toolcha
     )
     pinned = {canonical(n): v for n, v in map(wheels.pin, envs.ONNX_EXPORT.requirements)}
     assert {k: pinned[k] for k in ("torch", "transformers", "onnx", "onnx-ir", "onnxscript")} == {
-        "torch": "2.15.0",
-        "transformers": "5.26.0",
-        "onnx": "1.23.2",
-        "onnx-ir": "1.1.0",
+        "torch": "2.16.0",
+        "transformers": "5.27.1",
+        "onnx": "1.24.0",
+        "onnx-ir": "1.2.0",
         "onnxscript": "0.7.2",
     }
 
@@ -545,7 +551,7 @@ def test_a_marker_is_read_for_the_python_asked_about():
 
 def test_the_runtime_brings_the_builder_towers_runs_with():
     """towers runs in envs.RUNTIME and imports litert-lm-builder from it; it is there
-    only because litert-lm 0.20.0 requires that exact version."""
+    only because litert-lm 0.21.0 requires that exact version."""
     [runtime] = [r for r in envs.RUNTIME.requirements if r.startswith("litert-lm==")]
     record = next(r for r in PUBLISHED.values() if r.requirement == runtime)
     version = runtime.split("==", 1)[1]

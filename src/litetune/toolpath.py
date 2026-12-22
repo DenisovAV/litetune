@@ -15,15 +15,17 @@ that, and each of them is the reason for a piece of this module:
 writes a call the runtime cannot read is a model that fails for an application.
 The transformers reference produces text and nothing else, and `verify` reads
 it with `metrics.runtime_calls`, which follows the runtime's reading of a reply.
-In 0.20.0 the binding calls `create_checked` from `conversation.py:452-459`, so
-`_ffi.py:1326-1355` raises `RuntimeError("litert_lm_conversation_send_message
-failed with status <NAME> (<n>): <last error>")`: the reason is in the exception
+In 0.21.0 the binding calls `create_checked` from `conversation.py:481-488`, so
+`_ffi.py:1580-1612` raises `LiteRtLmError` (a `RuntimeError`),
+"litert_lm_conversation_send_message failed with status <NAME> (<n>): <last
+error>": the reason is in the exception
 as well as the native log. The last error may carry the model's response, so the
 script classifies the log around each reply and never stores that exception text.
 
 **Constrained decoding is a choice the caller makes, and both are measured.**
-LiteRT-LM v0.17.1 through v0.20.0 leave it off unless the caller enables it
-(`ConstrainedDecodingConfig(enable=True)`; the binding sets nothing otherwise),
+LiteRT-LM v0.17.1 through v0.21.0 leave it off unless the caller enables it
+(`ConstrainedDecodingConfig(enable=True)`; the binding sets nothing otherwise,
+`engine.py:487-501`, and the C API's default is false, `c/conversation_internal.h:74`),
 so the unconstrained number is what an application gets by default. With it on
 the runtime holds the model to the declared grammar -- which can carry a model
 that never learned the format, and which, measured on 2026-09-17, removed
@@ -126,13 +128,19 @@ from pathlib import Path
     + RUNTIME_ENGINE_SOURCE
     + r'''
 
-# The substring in 0.20.0's status-bearing exception when the runtime gave no
-# reply (`conversation.py:452-459`, `_ffi.py:1326-1355`). The last error is in
+# The substring in 0.21.0's status-bearing exception when the runtime gave no
+# reply (`conversation.py:481-488`, `_ffi.py:1580-1612`). The last error is in
 # that exception too, but may carry the model's response, so it is not stored.
 # Anything else `send_message` raises is not an answer from the model -- an API
 # change, memory, a closed conversation -- and ends the run as a harness failure
 # rather than being scored, in either decoding mode.
 NO_REPLY = "send_message failed"
+
+# 0.21.0's sentence when the LLGuidance provider cannot build the tool-call
+# constraint for one message (`llg_constraint_provider.cc:252-254`), returned to the
+# send through `conversation.cc:733-737`. The rest of it is LLGuidance's own error,
+# which is not kept.
+LLG_ROW_REFUSAL = "Failed to create LLGuidance constraint"
 
 # The line an ANTLR parser or lexer writes for an error: `line <n>:<col> ...`.
 ANTLR_LINE = re.compile(r"^line [0-9]+:[0-9]+ ")
@@ -159,38 +167,6 @@ WRONG_TYPE = 6
 # The script's exit when the bundle does not carry the tool_call_config the family
 # needs: its runtime reader would hand every call back as text, the same way.
 WRONG_CALL_CONFIG = 7
-
-
-def tokenizer_sections(path):
-    """The tokenizer section types the bundle's header lists, e.g. {"SP_Tokenizer"}.
-
-    Read for the grammar: LiteRT-LM builds its constraint only from a
-    SentencePiece tokenizer, and where it cannot build one v0.16.1 refused the
-    conversation and v0.17.1 through v0.20.0 log a warning ("Constrained decoding is
-    only supported for SentencePiece tokenizer.") and decode unconstrained. In v0.20.0
-    that is the path of the default build, which defines
-    `LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS` (`gemma3_data_processor.cc:128-131`,
-    `function_gemma_data_processor.cc:204-207`); the refusal "Failed to create the
-    LLGuidance tool call constraint provider" (`llg_constraint_provider.cc:288`) is
-    compiled only without it, and the 0.20.0 macOS library carries the warning and
-    not the refusal. Raises when the header cannot be read.
-    """
-    import io
-
-    from litert_lm_builder import litertlm_core as core
-    from litert_lm_builder import litertlm_peek as peek
-
-    metadata = peek.read_litertlm_header(str(path), io.StringIO())
-    sections = metadata.SectionMetadata()
-    found = set()
-    for i in range(sections.ObjectsLength() if sections else 0):
-        try:
-            name = core.any_section_data_type_to_string(sections.Objects(i).DataType())
-        except ValueError:
-            continue  # a section type this builder does not name is not a tokenizer it knows
-        if name in ("SP_Tokenizer", "HF_Tokenizer_Zlib"):
-            found.add(name)
-    return found
 
 
 def bundle_model_type(path):
@@ -228,7 +204,7 @@ def bundle_call_config(path):
 def llm_metadata_of(path):
     """The bundle's LlmMetadata, parsed from its section's bytes, or None. Raises when unread.
 
-    The header is read as `tokenizer_sections` reads it, section types by name.
+    The header's sections are read by type name, through this runtime's builder.
     """
     import io
 
@@ -263,19 +239,19 @@ def llm_metadata_of(path):
 
 
 # Why a bundle typed lfm2 has no grammar-on mode, on every runtime read: LiteRT-LM
-# v0.20.0's `Lfm2DataProcessor::Create` returns FAILED_PRECONDITION "Constrained
-# decoding is not supported for Lfm2DataProcessor." when it is enabled, so no
-# conversation is created (lfm2_data_processor.cc); from commit 4630f51c
-# (first in nightly 0.21.0-nightly.20261201) it logs a warning and decodes
-# unconstrained (lora_project/measurements/2026-12-14-tool-formats-research/).
+# v0.21.0's `Lfm2DataProcessor::Create` logs a warning, "Constrained decoding is not
+# supported for Lfm2DataProcessor." (`lfm2_data_processor.cc:52-55`), and builds no
+# constraint, so with it enabled the reply is decoded without one (commit 4630f51c).
+# Through v0.20.0 the same sentence was a FAILED_PRECONDITION and no conversation was
+# created (lora_project/measurements/2026-12-14-tool-formats-research/).
 LFM2_NO_GRAMMAR = (
-    "the bundle is typed lfm2, and LiteRT-LM's LFM2 reader has no grammar: v0.20 refuses a "
-    "conversation with constrained decoding on (Lfm2DataProcessor, FAILED_PRECONDITION), and "
-    "later builds decode without one while this mode would be reported as grammar on"
+    "the bundle is typed lfm2, and LiteRT-LM's LFM2 reader has no grammar: with constrained "
+    "decoding on, 0.21.0 logs a warning (Lfm2DataProcessor) and decodes without one, while "
+    "this mode would be reported as grammar on"
 )
 
 # Why a bundle typed qwen3 or qwen2p5 has no grammar-on mode: both get
-# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.20.2),
+# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 to v0.21.0),
 # which does not override `CreateConstraint`; the base class's Unimplemented is what a
 # conversation with constrained decoding enabled gets, and `conversation.cc` then decodes
 # without a constraint and says nothing. Measured 2026-12-14 on LiteRT-LM 0.20.0: Qwen3-0.6B's
@@ -292,8 +268,9 @@ QWEN_NO_GRAMMAR = (
 # `GenericDataProcessor` does not override `CreateConstraint`, whose base answers
 # UNIMPLEMENTED (`model_data_processor.h`), and a conversation opened with constrained
 # decoding on takes that as no constraint and decodes without one (`conversation.cc`,
-# v0.20.2). On a Qwen 3.5 bundle carrying its tool_call_config, 0.20.1 and a
-# 0.21.0 nightly handed back the same call with it on as off, a one-prompt probe
+# v0.20.2; `:722-736` at v0.21.0, `model_data_processor.h:129-131`). On a Qwen 3.5
+# bundle carrying its tool_call_config, 0.20.1 and a 0.21.0 nightly handed back the
+# same call with it on as off, a one-prompt probe
 # (lora_project/measurements/2026-12-15-qwen35-tools/).
 GENERIC_NO_GRAMMAR = (
     "the bundle is typed generic_model, and LiteRT-LM's generic reader has no grammar: with "
@@ -310,15 +287,71 @@ NO_GRAMMAR = {
     "generic_model": GENERIC_NO_GRAMMAR,
 }
 
+# The bundle types the grammar-on mode is offered for: those whose LiteRT-LM v0.21.0 reader
+# overrides `CreateConstraint` and builds the LLGuidance tool-call constraint. gemma3 and
+# gemma3n get `Gemma3DataProcessor`, function_gemma `FunctionGemmaDataProcessor`, gemma4
+# `Gemma4DataProcessor` (`model_data_processor_factory.cc:341-363`), and these three are the
+# readers in `runtime/conversation/model_data_processor/` that override it. Every other reader
+# answers the base class's UNIMPLEMENTED (`model_data_processor.h:129-131`), which a
+# conversation with constrained decoding on takes as no constraint (`conversation.cc:722-738`),
+# so its rows would be the grammar-off run reported as grammar on. An allowlist, not the types
+# above alone: a type nobody read would otherwise be offered the mode by default.
+GRAMMAR_TYPES = ("gemma3", "gemma3n", "function_gemma", "gemma4")
 
-def grammar_refusal(spec):
-    """Why the grammar-on mode cannot be what it says, or None when it can."""
+NO_CONSTRAINT = (
+    "the bundle is typed %s, and LiteRT-LM 0.21.0's reader for that type builds no tool-call "
+    "grammar (it does not override CreateConstraint): with constrained decoding on it decodes "
+    "without one, while this mode would be reported as grammar on"
+)
+
+# The first LiteRT-LM release whose Gemma readers build their grammar from any tokenizer.
+ANY_TOKENIZER_FROM = (0, 21, 0)
+
+
+def release_of(version):
+    """(major, minor, patch) of a litert-lm version string, or None when it reads as none."""
+    found = re.match(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version or "")
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
+def tokenizer_sections(path):
+    """The tokenizer section types the bundle's header lists, e.g. {"SP_Tokenizer"}.
+
+    Read for the grammar on a runtime before v0.21.0: there LiteRT-LM builds its
+    constraint only from a SentencePiece tokenizer, and where it cannot build one
+    v0.16.1 refused the conversation and v0.17.1 through v0.20.0 log a warning
+    ("Constrained decoding is only supported for SentencePiece tokenizer.") and decode
+    unconstrained. In v0.20.0 that is the path of the default build, which defines
+    `LITERT_LM_USE_FST_TOOL_CALL_CONSTRAINTS` (`gemma3_data_processor.cc:128-131`,
+    `function_gemma_data_processor.cc:204-207`). Raises when the header cannot be read.
+    """
+    import io
+
+    from litert_lm_builder import litertlm_core as core
+    from litert_lm_builder import litertlm_peek as peek
+
+    metadata = peek.read_litertlm_header(str(path), io.StringIO())
+    sections = metadata.SectionMetadata()
+    found = set()
+    for i in range(sections.ObjectsLength() if sections else 0):
+        try:
+            name = core.any_section_data_type_to_string(sections.Objects(i).DataType())
+        except ValueError:
+            continue  # a section type this builder does not name is not a tokenizer it knows
+        if name in ("SP_Tokenizer", "HF_Tokenizer_Zlib"):
+            found.add(name)
+    return found
+
+
+def grammar_refusal(spec, version):
+    """Why the grammar-on mode cannot be what it says, or None when it can.
+
+    `version` is the litert-lm the script runs under (`runtime_version`), or None.
+    """
     if not spec["constrained"]:
         return None
     try:
         typed = bundle_model_type(spec["model"])
-        if typed in NO_GRAMMAR:
-            return NO_GRAMMAR[typed]
     except (ImportError, AttributeError):
         # The builder's API, not the bundle: every family's grammar-on mode would
         # read as declined, so the run ends instead.
@@ -328,6 +361,16 @@ def grammar_refusal(spec):
             "could not read the bundle's model type (%s: %s), so whether the runtime has a "
             "grammar for it is not established" % (type(exc).__name__, exc)
         )
+    if typed not in GRAMMAR_TYPES:
+        return NO_GRAMMAR.get(typed) or NO_CONSTRAINT % (typed or "nothing")
+    release = release_of(version)
+    if release is not None and release >= ANY_TOKENIZER_FROM:
+        # From v0.21.0 the Gemma 3, FunctionGemma and Gemma 4 readers build the grammar
+        # through LLGuidance from whichever tokenizer the bundle carries
+        # (`gemma3_data_processor.cc:121-127`, `function_gemma_data_processor.cc:188-195`,
+        # `gemma4_data_processor.cc:115-151`, `llg_constraint_provider.cc:262-293`), and
+        # refuse the conversation where they cannot.
+        return None
     try:
         found = tokenizer_sections(spec["model"])
     except Exception as exc:  # noqa: BLE001
@@ -337,10 +380,16 @@ def grammar_refusal(spec):
         )
     if "SP_Tokenizer" not in found:
         return (
-            "the bundle carries no SentencePiece tokenizer (%s), and the runtime's grammar "
-            "was established only with one: v0.17.1 through v0.20.0 decode without the "
-            "grammar there while this mode would be reported as grammar on"
-            % (", ".join(sorted(found)) or "no tokenizer section")
+            "the bundle carries no SentencePiece tokenizer (%s), and the runtime is %s: "
+            "v0.17.1 through v0.20.0 build the grammar only with one and decode without it "
+            "otherwise, while this mode would be reported as grammar on"
+            % (
+                ", ".join(sorted(found)) or "no tokenizer section",
+                "of a version that was not read"
+                if not version
+                else "litert-lm %s, %s"
+                % (version, "older than 0.21.0" if release else "not read as a release"),
+            )
         )
     return None
 
@@ -395,8 +444,8 @@ def logged(action, log_path, row, mark):
     """Run `action` with file descriptor 2 appended to `log_path`.
 
     Returns (reply, no-reply exception, what the runtime logged). LiteRT-LM
-    0.20.0 includes the last error in its exception (`conversation.py:452-459`,
-    `_ffi.py:1326-1355`), but that text may include the model's response and is
+    0.21.0 includes the last error in its exception (`conversation.py:481-488`,
+    `_ffi.py:1580-1612`), but that text may include the model's response and is
     not stored. The descriptor is redirected because `sys.stderr` is not where
     native code writes. Into a file the
     parent can read, not a temporary one: if native code aborts mid-call, the
@@ -433,18 +482,26 @@ def reason_of(log, quote=True, raised=""):
 
     A parse failure's message carries the model's code block and full response
     (`parser_utils.cc`), and that must not travel into a manifest a bundle
-    ships, so a parse failure is its kind alone. In 0.20.0 the exception carries
-    the same last error (`_ffi.py:1326-1355`), so the reason kept is never the
+    ships, so a parse failure is its kind alone. In 0.21.0 the exception carries
+    the same last error (`_ffi.py:1580-1612`), so the reason kept is never the
     exception's: the kind is read off the log and the exception, and any other
     reason is quoted from the log alone. The two kinds are told apart by the runtime's own
-    sentences, in `liblitert-lm` 0.17.1 through 0.20.0
-    (`parser_utils.cc`, `tasks.cc`). Any other reason is the runtime's last
+    sentences, in `liblitert-lm` 0.17.1 through 0.21.0
+    (`parser_utils.cc:211`, `:218`, `tasks.cc:704`, `:1076` at v0.21.0). One more
+    sentence is named rather than quoted on any version: "Failed to create LLGuidance
+    constraint" (`llg_constraint_provider.cc:252-254`), 0.21.0's when the provider
+    cannot build the tool-call constraint for a message, which the send returns
+    (`conversation.cc:733-737`). Its kind is `other` and the LLGuidance error after
+    it is not kept. The provider's own refusal, "Failed to create the LLGuidance tool
+    call constraint provider" (`:287`), is not read here: it comes when the
+    conversation is created, which ends the mode as CREATE_REFUSED before any row.
+    Any other reason is the runtime's last
     error line, or its last line -- only where `quote` says the runtime is
     the version those sentences were read from: on another, a parse failure
     worded differently would land here, model text and all.
 
     `raised` is the binding's exception text, read for the kind and never kept:
-    a reply LFM2's call parser rejects leaves no such sentence on the log of
+    a reply LFM2's call parser rejects left no such sentence on the log of
     LiteRT-LM 0.20.0, only the ANTLR parser's own lines, which quote the model
     (measured 2026-12-14 on LFM2.5-350M's int8 bundle), while the exception
     carries the status `ParseTextAndToolCalls` returned (`parser_utils.cc`,
@@ -460,6 +517,8 @@ def reason_of(log, quote=True, raised=""):
             "the prompt, with the declarations the runtime renders into it, reached the "
             "bundle's token limit",
         )
+    if LLG_ROW_REFUSAL in log or LLG_ROW_REFUSAL in raised:
+        return "other", "the runtime could not build this reply's tool-call grammar (LLGuidance)"
     if not quote:
         return "other", "not quoted: litetune read the log of another runtime version"
     lines = [ABSL_PREFIX.sub("", line).strip() for line in log.splitlines()]
@@ -567,7 +626,7 @@ def main():
             )
             return WRONG_CALL_CONFIG
 
-    refused = grammar_refusal(spec)
+    refused = grammar_refusal(spec, version)
     if refused is not None:
         sys.stderr.write(refused + "\n")
         return CREATE_REFUSED
@@ -992,7 +1051,7 @@ def _refuse_a_mode_with_unread_reasons(rows: list[ToolPathRow]) -> None:
 # constrained decoding is off unless the caller enables it -- and whose log
 # sentences `reason_of` reads a missing reply's kind from. `verify` says when a
 # run used another.
-GRAMMAR_OFF_BY_DEFAULT_IN = "0.20.0"
+GRAMMAR_OFF_BY_DEFAULT_IN = "0.21.0"
 
 DISAGREEING_MODES = (
     "the two decoding modes did not agree: {constrained:.4f} with the runtime's grammar on and "

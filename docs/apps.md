@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
 | ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout, and its bundled runtime is CPU-only; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
-| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's PyPI wheel and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0 or v0.20.1 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures the CPU only |
+| `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's and 0.21.0's PyPI wheels and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0, v0.20.1 or v0.21.0 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures the CPU only |
 | a robot policy's LiteRT files (`model.tflite`; GR00T N1.7's four graphs) or ONNX graphs (`model.onnx`; GR00T N1.7's five) ([a VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for `model.tflite`; ONNX Runtime for `model.onnx`. The app does what LeRobot's processors do around the graph, as the folder's `convert.json` says | none has been run in one; litetune has run the files through ai-edge-litert and ONNX Runtime in Python | `model.tflite`: CPU, and a Mac's Metal GPU, int8 and int4 with constant tensor sharing on; `model.onnx`: CPU |
 
 To try a `.litertlm` on a phone without writing an app, Google's
@@ -135,16 +135,20 @@ To hold every reply to the schema, LiteRT-LM needs the conversation opened with
 its llguidance constraint provider and the schema sent with each message. With
 litert-lm 0.20.0's macOS wheel on a Mac's CPU and a Gemma 3 270M bundle:
 
-- set the provider only: opening the conversation with constrained decoding
-  *enabled* as well (`ConstrainedDecodingConfig(enable=True, ...)`, which builds
-  the model's tool-call grammar) failed with "Failed to create
-  GemmaModelConstraintProvider";
+- set the provider only: constrained decoding *enabled* as well
+  (`ConstrainedDecodingConfig(enable=True, ...)`) builds the model's tool-call
+  grammar, which is not what holds a reply to the schema. On 0.20.0 opening the
+  conversation with it failed with "Failed to create GemmaModelConstraintProvider";
+  from 0.21.0 the Gemma readers build that grammar through LLGuidance instead
+  (`gemma3_data_processor.cc:115-128` at v0.21.0), and refuse the conversation
+  with "Failed to create the LLGuidance tool call constraint provider" where they
+  cannot;
 - the Python binding refuses `response_format` unless the conversation's config
   says `enable=True`, a check on the Python object only: open it with
   `enable=False` and the provider, then set the object's config to `enable=True`
   before sending — what `verify`'s constrained run does;
 - without the provider the runtime drops the schema and the reply is
-  unconstrained (`conversation.cc:683` at 20a7fbbf).
+  unconstrained (`conversation.cc:683` at 20a7fbbf, `:711` at v0.21.0).
 
 The spacing is not kept on every family. In the MASSIVE runs, on an x86-64 Linux
 CPU with litert-lm 0.20.0, every constrained reply of a Qwen2.5-0.5B bundle came
@@ -200,11 +204,13 @@ Qwen3.5-0.8B, -2B, -4B, -9B, -27B and -35B-A3B — needs four things of the app,
   `<|tool_response>`, the second the token their templates write after a call. A Qwen 3.5 bundle
   names `<|im_end|>` among its own stop tokens, which `convert litertlm` adds; without
   it the runtime runs on past the end of a turn and reads calls from the turns after.
-- **Constrained decoding**: `verify` measures it on FunctionGemma only. LiteRT-LM 0.20
-  refuses a conversation with it on for an LFM bundle; Qwen's and Qwen 3.5's readers
-  have no grammar and decode as with it off; Gemma 4's and Bolt's bundles carry a
-  Hugging Face tokenizer, from which LiteRT-LM 0.20.0's default build builds no
-  grammar.
+- **Constrained decoding**: `verify` measures it on the Gemma readers (FunctionGemma,
+  Gemma 4 and Bolt), which from LiteRT-LM 0.21.0 build their grammar through
+  LLGuidance from whichever tokenizer the bundle carries; through 0.20.0 Gemma 4's
+  and Bolt's Hugging Face tokenizer got none. LFM's, Qwen's and Qwen 3.5's readers
+  have no grammar: with it on, LiteRT-LM 0.21.0 decodes an LFM bundle without one
+  after a warning (0.20 refused the conversation), and Qwen's and Qwen 3.5's as with
+  it off.
 
 It is served as it was measured by:
 
@@ -234,15 +240,18 @@ arrives as one (`fc_parser.rs`). Read it as a number either way.
 
 flutter_edge_ai_litertlm uses this path for FunctionGemma on a `.litertlm`: it hands
 the runtime the declarations (`_nativeTools` in
-`lib/src/adapter/ffi_inference_model.dart`, read in 1.23.1), and the litertlm_dart it
-takes, 0.20.1+1 or later 0.20.x, creates the conversation with constrained decoding on
-whenever tools are set (`lib/src/ffi/litert_lm_client.dart`, read in 0.20.1+1), so the
+`lib/src/adapter/ffi_inference_model.dart`, read in 1.23.1 and 1.25.0), and the
+litertlm_dart it takes, ^0.21.0 from 1.25.0 (0.20.1+1 or later 0.20.x in 1.23.1),
+creates the conversation with constrained decoding on whenever tools are set
+(`lib/src/ffi/litert_lm_client.dart`, read in 0.20.1+1 and 0.21.0), so the
 grammar-on number is its path. Under its former name it took this path from
 flutter_gemma core 1.8.4 with `flutter_gemma_litertlm` 1.7.1; releases before core
 1.8.4 rendered FunctionGemma's declarations in Dart and are not served the way it is
 measured. `flutter_gemma_litertlm` 1.8.0 shipped LiteRT-LM 0.17.1;
-`flutter_edge_ai_litertlm` 1.22.0 runs LiteRT-LM 0.20.0 (its CHANGELOG; the native tag is `native-v0.20.0`), the
+`flutter_edge_ai_litertlm` 1.25.0 runs LiteRT-LM 0.21.0 (its CHANGELOG: `litertlm_dart`
+0.21.0, LiteRT-LM 0.21.0; litertlm_dart's native tag is `native-v0.21.0`), the
 runtime this litetune verifies on. Which other families it hands the declarations
-natively for has not been read here. On a bundle typed `lfm2` LiteRT-LM 0.20 refuses a
-conversation with constrained decoding on, so on those litertlm_dart releases an LFM
-bundle with tools gets no conversation.
+natively for has not been read here. On a bundle typed `lfm2` LiteRT-LM 0.20 refused a
+conversation with constrained decoding on, so on the 0.20.x litertlm_dart releases an
+LFM bundle with tools got no conversation; LiteRT-LM 0.21.0 logs a warning and
+decodes it without a grammar (`lfm2_data_processor.cc:52-55`).

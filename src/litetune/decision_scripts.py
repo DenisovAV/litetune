@@ -647,8 +647,9 @@ def main():
             try:
                 rendered = conv.render_message_to_string(prompt)
             except RuntimeError as exc:
-                # The 0.20.0 binding, as 0.19.1's, raises from `get_checked` (`_ffi.py:1426`,
-                # through `check_status`, L1326-L1355; `conversation.py`, L644-L658).
+                # The 0.21.0 binding, as 0.19.1's and 0.20.0's, raises from `get_checked`
+                # (`_ffi.py:1682`, through `check_status`, L1580-L1612; `conversation.py`,
+                # L716-L730).
                 raise RuntimeError(f"the runtime could not render the prompt: {exc}") from exc
         # An empty successful rendering tokenises to no ids, which every check below would pass.
         if not rendered:

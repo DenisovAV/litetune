@@ -727,7 +727,7 @@ def test_a_row_with_a_picture_goes_to_the_conversation_as_that_message(tmp_path,
         def __exit__(self, *exc):
             return False
 
-        def send_message_async(self, message):
+        def send_message_stream(self, message):
             sent.append(message)
             return iter([{"content": [{"type": "text", "text": "healthy"}]}])
 

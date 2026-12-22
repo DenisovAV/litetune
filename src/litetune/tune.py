@@ -900,7 +900,7 @@ DEFAULT_LORA_TARGETS = (
 # `adapter`: the base is exported once with LoRA input slots (`convert
 # --lora-slots`) and this run's adapter is attached per session by LiteRT-LM
 # v0.20.0 (`lora_export`). The runtime names LoRA inputs for attention q, k, v
-# and o only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 --
+# and o only -- `kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 and v0.21.0 --
 # so `adapter_targets="attention"` adapts those four (`ADAPTER_LORA_TARGETS`).
 # `adapter_targets="all"` adapts the seven projections, for a base whose MLP
 # slots sit under attention names (`lora.MLP_SLOT_OFFSETS`, `convert litertlm
@@ -2324,9 +2324,11 @@ def carry_back_sentencepiece(tok, model_dir, model_id, revision):
     the tokenizer classes no longer expose `vocab_file`. The exporter's
     SentencePiece branch tests for exactly those, so without this every bundle
     silently gets an HF tokenizer section instead of `SP_Tokenizer` -- and
-    LiteRT-LM's FST-constrained decoding is SentencePiece-only, so the artifact
-    runs, scores the same, passes every liveness check, and cannot do
-    constrained tool-calling. Nothing observable fails.
+    through LiteRT-LM 0.20.0 its FST-constrained decoding was SentencePiece-only,
+    so the artifact ran, scored the same, passed every liveness check, and could
+    not do constrained tool-calling. Nothing observable failed. From 0.21.0 the
+    Gemma readers build that grammar through LLGuidance from either tokenizer
+    (`gemma3_data_processor.cc:121-127`).
 
     The measurement harness has carried the file back since 2026-09-02 and its
     bundles read `Data Type: SP_Tokenizer`; the package did not, so every number

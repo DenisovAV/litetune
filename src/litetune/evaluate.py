@@ -861,8 +861,8 @@ class LiteRtLmBackend:
     # Rows with an audio clip: each prompt's clip as `{"path", "sha256"}`, in
     # prompt order. Each is sent as flutter_edge_ai sends it -- the text, then
     # the clip's bytes, base64, as an `audio` part -- to an engine given a CPU
-    # audio backend (`AUDIO_BACKEND`), without which LiteRT-LM 0.20.0 refuses
-    # audio ("Audio options should not be null.", `resource_manager.cc:914-916`).
+    # audio backend (`AUDIO_BACKEND`), without which LiteRT-LM 0.21.0 refuses
+    # audio ("Audio options should not be null.", `resource_manager.cc:975`).
     audio: tuple[Mapping[str, str], ...] | None = None
     # A LoRA file for `model`, a base exported with LoRA slots, and the slots'
     # rank (`verify --lora-file`): the file on every conversation or session the
@@ -1483,7 +1483,7 @@ def picture_spec(
 # The backend LiteRT-LM's audio encoder is given for rows with an audio clip,
 # and the only one: the audio spike measured the bundle with a CPU audio
 # backend and nothing else (its `lrt_eval.py`), and LiteRT-LM's own example
-# passes the same (`python/litert_lm/examples/multimodal_main.py:42` at v0.20.0).
+# passes the same (`python/litert_lm/examples/multimodal_main.py:42` at v0.20.0 and v0.21.0).
 AUDIO_BACKEND = "cpu"
 
 
@@ -2288,7 +2288,7 @@ def engine_kwargs(spec):
         # Rows with an audio clip: without an audio backend the engine refuses
         # one. It gets the text backend's thread count, as the audio spike's
         # driver gave both; `Engine` passes a CPU audio backend's count on as
-        # its own setting (`engine.py:177-186` at litert-lm 0.20.0).
+        # its own setting (`engine.py:203-212` at litert-lm 0.21.0).
         kwargs["audio_backend"] = backend_for(spec["audio_backend"], spec.get("thread_count"))
     if spec.get("lora_file"):
         # A LoRA file (`verify --lora-file`): the rank on the Engine, the file on
@@ -3080,7 +3080,8 @@ def text_from_session(session, prompt):
     """
     session.run_prefill([prompt])
     parts = []
-    for chunk in session.run_decode_async():
+    # `run_decode_stream`, the name from 0.21.0; `run_decode_async` warns there.
+    for chunk in session.run_decode_stream():
         if chunk.texts:
             parts.append(chunk.texts[0])
     return "".join(parts)
@@ -3104,10 +3105,12 @@ def text_from_conversation(conversation, prompt, response_format=None):
     reasoning at all.
 
     So this mirrors `litert_lm_cli/commands/run.py` as a state machine rather
-    than approximating it, from v0.18.0 through v0.20.0, the version
-    `envs.RUNTIME` pins (`run.py` is byte-identical in 0.19.1 and 0.20.0):
-    `close_channel` (run.py:54-57 at 0.19.1) writes `" [/name]"` and a newline, and
-    run.py:112-127 at 0.19.1 calls it before a chunk whose text is not empty (`text =
+    than approximating it, from v0.18.0 through v0.21.0, the version
+    `envs.RUNTIME` pins. `run.py` is byte-identical in 0.19.1 and 0.20.0; 0.21.0's
+    differs (the streaming calls' new names, engine options, an NPU choice), and its
+    channel state machine is the same at the same lines:
+    `close_channel` (run.py:54-57) writes `" [/name]"` and a newline, and
+    run.py:112-127 calls it before a chunk whose text is not empty (`text =
     str(chunk)`, the chunk's text parts joined), on a switch between channels,
     and at the end of the stream. Up to v0.17.1 it was called before every text
     item, empty ones included, so an empty text item between two pieces of one
@@ -3130,11 +3133,12 @@ def text_from_conversation(conversation, prompt, response_format=None):
     # Only a structured-output row's constrained pass names a response format
     # (`constrained_conversation`); every other send is the call it always was.
     # A chunk is a `Message` the runtime buffered and transformed
-    # (`runtime/conversation/internal_callback_util.cc` at v0.20.0), not a
+    # (`runtime/conversation/internal_callback_util.cc` at v0.21.0), not a
     # decoder token, so nothing here counts them. An output-token cap is the
     # conversation's (`score_one`), set for the constrained pass alone.
     sent = {"response_format": response_format} if response_format is not None else {}
-    for chunk in conversation.send_message_async(prompt, **sent):
+    # `send_message_stream`, the name from 0.21.0; `send_message_async` warns there.
+    for chunk in conversation.send_message_stream(prompt, **sent):
         content = chunk.get("content", []) or []
         if isinstance(content, str):
             text = content
@@ -3243,16 +3247,19 @@ def constrained_conversation(schema):
     (`runtime/conversation/conversation.cc:683-713`, `:732-738` at 20a7fbbf).
     `litert_lm_conversation_config_set_enable_constrained_decoding` is another
     thing: it builds the model's tool-call grammar
-    (`gemma3_data_processor.cc:120-152`), and on a Gemma 3 270M q8 bundle with
-    litert-lm 0.20.0's macOS wheel opening a conversation with it fails,
-    "Failed to create GemmaModelConstraintProvider" (measured 2026-12-09). The
+    (from 0.21.0 through LLGuidance, `gemma3_data_processor.cc:115-128`), and where
+    that cannot be built the conversation is refused, "Failed to create the LLGuidance
+    tool call constraint provider" (`llg_constraint_provider.cc:287`). Through 0.20.0
+    it was the FST provider, and on a Gemma 3 270M q8 bundle with 0.20.0's macOS
+    wheel opening a conversation with it failed, "Failed to create
+    GemmaModelConstraintProvider" (measured 2026-12-09). The
     Python binding nevertheless refuses `response_format` unless the
-    conversation's config says `enable=True` (`conversation.py:506-516` at
-    0.20.0), a check on the Python object: `engine.py:437-450` reads the config
-    only when the conversation is created. So the conversation is opened with
-    the provider and the flag left at the C API's default, false
-    (`c/conversation_internal.h:73`) -- as Kotlin's `enableResponseFormat` sets
-    the provider alone (`kotlin/java/com/google/ai/edge/litertlm/jni/litertlm.cc:1718-1721`)
+    conversation's config says `enable=True` (`conversation.py:446-456` and
+    `:536-546` at 0.21.0), a check on the Python object: `engine.py:487-501` reads
+    the config only when the conversation is created. So the conversation is opened
+    with the provider and the flag left at the C API's default, false
+    (`c/conversation_internal.h:74`) -- as Kotlin's `enableResponseFormat` sets
+    the provider alone (`kotlin/java/com/google/ai/edge/litertlm/jni/litertlm.cc:1824-1827`)
     -- and the Python object's config is then told the flag, to pass the
     binding's check.
     """
@@ -3335,8 +3342,8 @@ def score_one(
     except Exception as exc:  # noqa: BLE001
         # One prompt, not the rest of the split. The runtime
         # raises `RuntimeError` when rendering, prefill or a decode call
-        # fails (at 0.20.0, prefill raises at `session.py:93-97` and decode
-        # calls `_ffi.create_checked` at `session.py:102-106`; 0.19.1 has the
+        # fails (at 0.21.0, prefill raises at `session.py:95-98` and decode
+        # calls `_ffi.create_checked` at `session.py:103-106`; 0.19.1 has the
         # same code at L96-100 and L105-109) and when a
         # streamed send fails (`conversation.py`), and
         # without this the first of those ends the process: every

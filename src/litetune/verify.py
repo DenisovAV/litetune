@@ -3751,8 +3751,8 @@ CONSTRAINED_NOTE = (
     "sends the schema with each message -- against the same reference, which litetune does not "
     "constrain. Reported beside the unconstrained measurement and never gated: the gate stays "
     "on what the model writes when nothing holds it to the schema. A reply the schema rejects -- "
-    "one cut short as unterminated JSON included, which LiteRT-LM 0.20 does not tell apart, as it "
-    "reports no finish reason -- is an observed reply, scored as wrong and counted in "
+    "one cut short as unterminated JSON included, which litetune does not tell apart, as it "
+    "reads no finish reason -- is an observed reply, scored as wrong and counted in "
     "schema_valid"
 )
 
@@ -3931,7 +3931,7 @@ def _constrained_pass(
     if rejected:
         failures.append(
             f"{len(rejected)} of {len(texts)} constrained replies are not a JSON value the "
-            "schema accepts (unterminated JSON included: LiteRT-LM 0.20 reports no finish "
+            "schema accepts (unterminated JSON included: litetune reads no finish "
             "reason, so a reply cut short -- at the cap of "
             f"{cap} output tokens or otherwise -- cannot be told apart from one the constraint "
             f"did not hold); the first: {texts[rejected[0]][:200]!r}"

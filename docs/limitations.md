@@ -4,7 +4,7 @@
 
 - **FunctionGemma does not always stop on the device.** 8 of 640 responses ran to
   the token limit — two carried 350 and 351 identical calls — and 13.4% carried
-  more than one call, against 5% on the cloud CPU. The bundle names
+  more than one call, against 5% on the host's CPU. The bundle names
   `<end_of_turn>` and `<start_function_response>` as stop tokens, so whatever
   stops the float path is not stopping this one. Not diagnosed.
 - **Peak memory is not bounded.** A training run on 8,693 examples was
@@ -42,10 +42,12 @@
   `prefill_lengths = [128]`, `cache_length` 896: about 640 tokens of
   declarations plus request, and about 250 for the reply.
   That boundary is the earlier toolchain's (LiteRT-LM 0.16 runtime, QAIRT 2.47).
-  On the one `convert litertlm --npu` uses (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
+  On the next one (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
   exported with litert-torch-nightly 0.10.0.dev20260926, a Gemma 3 270M bundle at
   `cache_length` 1024 kept two-chunk prompts on an SM8750 phone, and five-chunk prompts
   once it was calibrated on prompts that long ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
+  The prompt lengths have not been measured again on the toolchain `convert litertlm --npu`
+  uses now (QAIRT 2.53, a LiteRT-LM 0.21.0 runtime).
 - **A Qualcomm NPU bundle loads only in an app whose QAIRT is at least as new
   as the compiler's.** The public `ai-edge-litert-sdk-qualcomm` 2.2.0 writes
   QAIRT 2.47 context binaries. An app whose QNN libraries are QAIRT 2.44
@@ -60,6 +62,9 @@
   The Maven `litertlm-android` 0.16.1 AAR cannot reach the
   Qualcomm NPU with any public dispatch library
   ([LiteRT#6889](https://github.com/google-ai-edge/LiteRT/issues/6889)).
+  `convert litertlm --npu` now compiles a phone's file on QAIRT 2.53.0.261127, the release of
+  the QNN runtime 2.53.0 flutter_edge_ai's app ships, and a SmolVLA file for QCS8275 on
+  QAIRT 2.52, the runtime that board then needs ([NPU targets](formats.md#npu-targets)).
 - **An Intel NPU keeps only the first prefill chunk, and not for the Qualcomm
   reason.** The `dynamic_wi8_afp32` graph of the same export (the OpenVINO
   compiler rejects the static-int8 stage that follows it), compiled for Lunar
@@ -69,14 +74,15 @@
   output at 896 and 1024. So the mask-size rule is Qualcomm's alone; Intel's
   cause is not found. As of 2026-09-08 there was no Google Gemma 3 Intel
   bundle to compare against.
-- **Gemma 4 cannot be built for an NPU with the public exporter.** On the
-  transformers this tool pins (5.16.1; ≥ 5.14 removes `global_head_dim`) the
-  split-cache NPU export in litert-torch-nightly 0.10.0.dev20260826 fails
-  before the graph, and a bundle built on transformers 5.13.1 loads on the
-  Snapdragon 8 Elite and returns garbage: Google's published Qualcomm Gemma 4
+- **Gemma 4 cannot be built for an NPU with the public exporter.** On
+  transformers 5.16.1, then litetune's pin (≥ 5.14 removes `global_head_dim`), the
+  split-cache NPU export in litert-torch-nightly 0.10.0.dev20260826 failed
+  before the graph, and a bundle built on transformers 5.13.1 loaded on the
+  Snapdragon 8 Elite and returned garbage: Google's published Qualcomm Gemma 4
   bundle carries a per-layer-embedder layout the public exporter does not
-  produce, and the runtime's NPU path expects that layout. The regular
-  CPU/GPU export of Gemma 4 completes on the same pin, and a CPU one now has a
+  produce, and the runtime's NPU path expects that layout. `convert litertlm --npu`
+  refuses Gemma 4 E2B and E4B for that reason. The regular
+  CPU/GPU export of Gemma 4 completes, and a CPU one has a
   conversion-cost figure — see [MEASUREMENTS.md](../MEASUREMENTS.md).
 
 ## Limits on the numbers
@@ -167,7 +173,7 @@
   backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`); the reference resolves its own device, and your users run on a
   phone.** On one Snapdragon
   Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
-  scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the cloud
+  scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the host
   CPU run that produced it (run A in [MEASUREMENTS.md](../MEASUREMENTS.md); runs
   B and C scored 0.9016 and 0.8969, both just outside that interval). So the
   reference number predicted the phone to within about 0.03. One device, one
@@ -370,9 +376,10 @@ litetune keeps a LoRA run inside the text tower; `tune` says so in its own
 output. A Gemma 4 checkpoint trained with tool declarations is converted with
 LiteRT-LM's own Gemma 4 template rather than litert-community's, ships merged
 rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
-(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decodes
-it without its tool-call grammar even where an app turns constrained decoding
-on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decoded
+it without its tool-call grammar even where an app turned constrained decoding
+on; from 0.21.0 the runtime builds a grammar for such a bundle
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **Qwen 3.5's tool calls through the runtime** need LiteRT-LM 0.19.0 or later: its
 bundle is typed `generic_model`, whose reader returns calls only from the
@@ -463,7 +470,7 @@ its float twin by 6.67 nats. An app has to score them the same way: the decision
 section `bundle` writes says so (`method` `fresh_engine`). A decision fine-tune of
 LFM2.5-1.2B-Thinking, a checkpoint that thinks before it answers, scored its options
 this way too: the runtime's top option was the reference's on all 100 rows scored, at
-19 s a decision on four threads of a cloud VM's CPU; with 500 calibration rows no
+19 s a decision on four threads of a CPU; with 500 calibration rows no
 abstain threshold was certified, so `verify` stopped at that gate and `bundle` wrote
 nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
@@ -484,9 +491,8 @@ argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 
 **Tool calls through the runtime.** Every LFM bundle is typed `lfm2`, which
 `convert litertlm` checks after the export; LiteRT-LM reads an LFM model's calls only in a bundle
-typed `lfm2`. That type has no grammar: on LiteRT-LM 0.20 a conversation with
-constrained decoding on is refused, so an app that turns it on gets no
-conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
+typed `lfm2`. That type has no grammar: with constrained decoding on, LiteRT-LM
+0.21.0 logs a warning and decodes without one, where 0.20 refused the conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
 measured, and the four checkpoints that ship one of their chat templates byte for
 byte; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
@@ -523,7 +529,7 @@ LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as publ
 each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),
 on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
 `convert litertlm` refuses one of the exporter's flags for these families,
-`--use_short_conv_composite`: LiteRT-LM 0.20.0's GPU does not open a bundle exported
+`--use_short_conv_composite`: LiteRT-LM 0.20.0's and 0.21.0's GPU do not open a bundle exported
 with it alone. `--apply_gpu_composites=True` turns it on with the exporter's other GPU
 flags, and that bundle runs.
 
@@ -648,8 +654,9 @@ flags, and that bundle runs.
   adapter` refuses `--declarations` for the other families on the tool path; they ship
   merged ([LoRA files on one base](formats.md#lora-files-on-one-base)).
 - **`convert litertlm --npu` does not compile a tool-calling model.** It compiles an
-  EmbeddingGemma 2 encoder and a generation bundle for `gemma-3-text`, `qwen-3`,
-  `qwen-2.5` and `minicpm5` ([NPU targets](formats.md#npu-targets)), and
+  EmbeddingGemma 2 encoder, a generation bundle for `gemma-3-text`, `qwen-3`,
+  `qwen-2.5` and `minicpm5` and a SmolVLA policy for QCS8275
+  ([NPU targets](formats.md#npu-targets)), and
   refuses FunctionGemma and any checkpoint `tune` trained with tool declarations. The tool-calling NPU bundle described under
   *Known to be broken* was built by hand: the four functions in litert-torch's
   `generative/export_hf/experimental/npu_export/stages.py` — `npu_export`,

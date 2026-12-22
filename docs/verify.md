@@ -124,7 +124,7 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `nemotron-3.5-bolt-e4b` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`) | `--externalize_embedder`, `--jinja_chat_template_override=litert-community/gemma-4-E4B-it-litert-lm` |
 | `qwen-3` (Qwen3 0.6B, 1.7B and 8B) | `--jinja_chat_template_override=<LiteRT-LM's canonical chat template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `qwen-2.5` (Qwen2.5 0.5B and 1.5B Instruct) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
-| `qwen-3.5` | `--jinja_chat_template_override=<LiteRT-LM's Qwen 3.5 template with four edits if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `qwen-3.5` | `--litert_lm_model_type_override=generic_model`, `--jinja_chat_template_override=<LiteRT-LM's Qwen 3.5 template with four edits if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `minicpm5` (MiniCPM5 1B) | `--jinja_chat_template_override=<LiteRT-LM's MiniCPM5 template with one edit if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `granite-4.1` (granite-4.1 3B) | `--jinja_chat_template_override=<the checkpoint's own chat template behind litetune's text-parts block>` |
 | `lfm2.5` (LFM2.5 230M, 350M, 1.2B Instruct, 1.2B Thinking and 1.2B JP) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
@@ -249,7 +249,7 @@ checkpoint's own template). Every bundle's template, of any family, is checked
 after export to hold a LiteRT-LM conversation past its first message in those contexts,
 and a bundle that does not, or could not be checked, says so in `convert litertlm`'s report. A template you pass yourself with
 `--flag=--jinja_chat_template_override=<file>` is used as given, with no block, so
-on LiteRT-LM 0.18.0 it has to read a list of parts itself, and `convert litertlm` says so in
+from LiteRT-LM 0.18.0 on it has to read a list of parts itself, and `convert litertlm` says so in
 a note. A metadata override (`--litert_lm_llm_metadata_override`) is refused for
 these checkpoints, with your template or litetune's: the exporter puts it in place of
 the metadata it builds, which is the only way a template reaches the bundle. A tool
@@ -334,7 +334,8 @@ refused.
 **`tokenizer.model` is carried back.** `transformers` 5.x stopped writing it and
 the tokenizer classes stopped exposing `vocab_file`, so the exporter's
 SentencePiece branch never fires and the bundle silently gets an HF tokenizer
-section — losing FST-constrained decoding, which is SentencePiece-only. `tune`
+section — which through LiteRT-LM 0.20.0 lost FST-constrained decoding, SentencePiece-only
+there (0.21.0 builds its tool-call grammar from either tokenizer). `tune`
 copies the file back and records in `metrics.json` whether it managed to.
 
 **`metrics.json` records which device trained the checkpoint.** `tune`

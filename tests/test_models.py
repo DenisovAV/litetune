@@ -1691,9 +1691,9 @@ def test_functiongemma_carries_a_template_the_runtime_can_execute():
     It uses `macro` and `dictsort`; LiteRT-LM renders with MiniJinja, which
     supports neither. A bundle built from it exports cleanly, is the right size,
     passes every liveness check and answers the text path `flutter_gemma` uses —
-    and fails the native tool path with an opaque
-    `litert_lm_conversation_send_message_stream failed`, because the wrapper
-    keeps the return code and drops the message under it.
+    and fails the native tool path at `litert_lm_conversation_send_message_stream`,
+    which through LiteRT-LM 0.20.0 said nothing more, because the wrapper kept the
+    return code and dropped the message under it.
 
     Measured, on the same checkpoint: with the override the runtime answers
     `[tool_call] set_alarm{hour:7}`; without it, `INTERNAL: Failed to apply

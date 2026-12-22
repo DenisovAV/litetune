@@ -3372,9 +3372,10 @@ def test_the_sentencepiece_model_is_carried_back_beside_the_checkpoint(tmp_path,
     The exporter's SentencePiece branch tests for that file and for a
     `vocab_file` the tokenizer classes no longer expose, so without the
     carry-back every bundle gets an HF tokenizer section instead of
-    `SP_Tokenizer`. LiteRT-LM's FST-constrained decoding is SentencePiece-only,
-    so the artifact still runs, still scores the same, and still passes every
-    liveness check -- it just cannot do constrained tool-calling. This is the
+    `SP_Tokenizer`. Through LiteRT-LM 0.20.0 its FST-constrained decoding was
+    SentencePiece-only, so the artifact still ran, still scored the same, and still
+    passed every liveness check -- it just could not do constrained tool-calling.
+    This is the
     "a capability is missing while every check passes" shape, and the only way
     to catch it is to assert on the file.
     """

@@ -107,7 +107,7 @@ def test_vla_pins_lerobot_071_with_the_extras_its_stages_use():
     pins = _pins(VLA)
     assert {k: pins[k] for k in ("torch", "onnx", "onnxscript", "onnxruntime")} == {
         "torch": "2.15.0",
-        "onnx": "1.23.2",
+        "onnx": "1.24.0",
         "onnxscript": "0.7.2",
         "onnxruntime": "1.32.0",
     }
@@ -161,9 +161,10 @@ def test_both_are_claimed_in_the_cache_listing(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["linux_x86_64", "macosx_arm64"])
-def test_python_311_passes_the_wheel_table_so_only_the_floor_refuses_it(name):
-    """Without the floor nothing would stop 3.11 before pip: every pinned wheel is there."""
-    assert wheels.gaps(VLA.requirements, machine(name, (3, 11))) == []
+def test_python_311_is_stopped_by_the_floor_and_by_numpy(name):
+    """numpy 2.5.5 has no cp311 wheel; the floor refuses 3.11 first, by name."""
+    gaps = wheels.gaps(VLA.requirements, machine(name, (3, 11)))
+    assert [g.release.requirement for g in gaps] == ["numpy==2.5.5"]
 
 
 @pytest.mark.parametrize("allowed", [False, True], ids=["default", "opted-out"])
@@ -200,12 +201,13 @@ def test_an_environment_without_a_floor_takes_litetunes(monkeypatch):
 
 
 def test_the_pythons_offered_start_at_the_floor(monkeypatch):
-    """numpy 2.2.6 stops VLA at 3.14; the advice names 3.12 and 3.13, never 3.11 below the floor."""
-    host = _host(monkeypatch, "linux_x86_64", (3, 14))
+    """torchcodec 0.17.0 stops VLA at 3.15; the advice names 3.12 to 3.14, never 3.11 below
+    the floor."""
+    host = _host(monkeypatch, "linux_x86_64", (3, 15))
     reason = VLA.unprovisionable(host)
-    assert reason is not None and "numpy==2.2.6" in reason
-    assert "python3.12, python3.13 -- run litetune under one of those" in reason
-    assert "python3.11" not in reason
+    assert reason is not None and "torchcodec==0.17.0" in reason
+    advice = "every pin has its wheel for python3.12, python3.13, python3.14 -- run litetune"
+    assert advice in reason
 
 
 # ---------------------------------------------------------------------------
@@ -284,8 +286,8 @@ def test_the_litert_export_environment_pins_what_the_probe_converted_with():
         "litert-torch": "0.11.1",
         "ai-edge-litert": "2.4.1",
         "litert-quantizer": "0.12.0",
-        "jax": "0.12.1",
-        "jaxlib": "0.12.1",
+        "jax": "0.12.2",
+        "jaxlib": "0.12.2",
     }
     # litert-torch 0.11.1's own ranges (its `requires_dist`, PyPI's JSON API, read 2026-12-20).
     assert pins["torch"] in SpecifierSet(">=2.4.0,<2.16.0")

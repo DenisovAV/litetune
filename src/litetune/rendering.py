@@ -9,11 +9,12 @@ two engines can render the same template differently, and a tokenizer can add
 tokens neither template shows.
 
 So the check compares token ids. For every prompt, a script in `envs.RUNTIME`
-renders it with `Conversation.render_message_to_string`. The 0.20.0 binding
+renders it with `Conversation.render_message_to_string`. The 0.21.0 binding
 calls `litert_lm_conversation_render_message_to_string`
-(`python/litert_lm/conversation.py`, L644-L658; 0.19.1 has the same code at
-L593-L607); at LiteRT-LM v0.20.0
-that C function calls `RenderMessageIntoString` (`c/conversation.cc`, L751-L770),
+(`python/litert_lm/conversation.py`, L716-L730; 0.20.0 has the same code at
+L644-L658 and 0.19.1 at L593-L607); at LiteRT-LM v0.21.0
+that C function calls `RenderMessageIntoString` (`c/conversation.cc`, L796, the call
+at L809; L751-L770 at v0.20.0),
 and turns the result into ids the way a first-turn prefill does. A template renders
 single-turn only when its text contains `is_appending_to_prefill`
 (`minijinja_template.rs`), and none that litetune packages or fetches does (checked
@@ -281,12 +282,14 @@ def main():
                 try:
                     rendered = renderer.render_message_to_string(message)
                 except RuntimeError as exc:
-                    # The 0.20.0 binding, as 0.19.1's, raises from `get_checked`
-                    # (`_ffi.py:1426`, through `check_status`, L1326-L1355) on any
-                    # failed status (`conversation.py`, L644-L658). Only a template that would
+                    # The 0.21.0 binding, as 0.19.1's and 0.20.0's, raises from
+                    # `get_checked` (`_ffi.py:1682`, through `check_status`, L1580-L1612)
+                    # on any failed status (`conversation.py`, L716-L730), a
+                    # `LiteRtLmError`, which is a `RuntimeError`. Only a template that would
                     # not apply is this row's `unrendered` mismatch: its status is
-                    # INTERNAL with "Failed to apply template: " (LiteRT-LM v0.19.0 and
-                    # v0.20.0 `runtime/components/prompt_template.cc`, L144-L146). Any
+                    # INTERNAL with "Failed to apply template: " (LiteRT-LM v0.19.0 to
+                    # v0.21.0 `runtime/components/prompt_template.cc`, L145-L147 at
+                    # v0.21.0). Any
                     # other failure is the harness's and ends the script.
                     if TEMPLATE_FAILURE not in str(exc):
                         raise
@@ -304,8 +307,8 @@ def main():
         for row in rows[: spec["prefill_sample"]]:
             if not row["rendered"]:
                 # Through 0.18 the binding returned "" for a failed render;
-                # 0.19.1 and 0.20.0 raise through `get_checked` (`conversation.py`,
-                # L644-L658 at 0.20.0), and both become an empty rendering above. Sending
+                # 0.19.1 to 0.21.0 raise through `get_checked` (`conversation.py`,
+                # L716-L730 at 0.21.0), and both become an empty rendering above. Sending
                 # the prompt
                 # fails the same way: the comparison reports it as
                 # unrendered, and the parent does not count it as sent.
@@ -536,7 +539,7 @@ class RenderingComparison:
             )
         if self.agrees and self.prefill_skipped and not self.prefill_sent:
             # An empty rendering is either a successful empty result or the
-            # row form used above after the 0.19.1 or 0.20.0 binding raises, so a sample
+            # row form used above after the 0.19.1 to 0.21.0 binding raises, so a sample
             # that was skipped whole is a check that did not run, not one that passed.
             return Check.unchecked(
                 RENDERING_CHECK,

@@ -142,17 +142,47 @@ def test_the_npu_script_compiles_as_python():
     compile(embedding_npu._NPU_SCRIPT, "npu.py", "exec")
 
 
+def test_the_npu_script_packs_with_model_types_the_pinned_builder_knows():
+    # The pack step runs only on the compiler host, so nothing else here reaches it.
+    # litert-lm-builder 0.21.0 has no `TfLiteModelType`; it takes the type as a string.
+    import re
+
+    from litetune.towers import BUILDER_TYPES
+
+    assert "litert-lm-builder==0.21.0" in envs.NPU_QUALCOMM.requirements
+    assert "lb.TfLiteModelType" not in embedding_npu._NPU_SCRIPT
+    calls = re.findall(
+        r"b\.add_tflite_(model|weights)\([^,]+, \"(\w+)\"\)", embedding_npu._NPU_SCRIPT
+    )
+    # Two models and the embedder's weights: weights packed as a model would leave the
+    # bundle with two embedder models and no embedder weights section.
+    assert calls == [("model", "embedder"), ("model", "text_encoder"), ("weights", "embedder")]
+    assert {t for _, t in calls} <= set(BUILDER_TYPES)
+
+
 # ---------------------------------------------------------------------------
 # The environment
 # ---------------------------------------------------------------------------
 
 
-def test_the_qualcomm_sdk_is_a_source_build_on_linux_x86_64_only():
-    sdk = wheels.PUBLISHED["ai-edge-litert-sdk-qualcomm==2.3.0"]
+def _pinned_sdk(env: envs.StageEnv) -> wheels.Release:
+    (pin,) = [r for r in env.requirements if r.startswith("ai-edge-litert-sdk-qualcomm")]
+    return wheels.PUBLISHED[pin]
+
+
+@pytest.mark.parametrize("env", [envs.NPU_QUALCOMM, envs.NPU_LLM], ids=lambda e: e.name)
+def test_the_qualcomm_sdk_is_a_source_build_on_linux_x86_64_only(env):
+    """The SDK the environment pins, not an older record: 2.5.0 for NPU_QUALCOMM, the
+    2026-12-21 nightly for NPU_LLM."""
+    sdk = _pinned_sdk(env)
     assert sdk.sdist and sdk.source_build
     linux = wheels.Host.of(("manylinux_2_27_x86_64", "linux_x86_64"), (3, 12))
-    assert wheels.gaps(envs.NPU_QUALCOMM.requirements, linux) == []
-    for elsewhere in (("macosx_14_0_arm64",), ("manylinux_2_27_aarch64", "linux_aarch64")):
+    assert wheels.gaps(env.requirements, linux) == []
+    for elsewhere in (
+        ("macosx_14_0_arm64",),
+        ("manylinux_2_27_aarch64", "linux_aarch64"),
+        ("win_amd64",),
+    ):
         host = wheels.Host.of(elsewhere, (3, 12))
         assert sdk.requirement in [
             g.release.requirement for g in wheels.gaps([sdk.requirement], host)
@@ -160,7 +190,7 @@ def test_the_qualcomm_sdk_is_a_source_build_on_linux_x86_64_only():
 
 
 def test_a_sdist_only_pin_without_a_reason_is_still_a_gap():
-    sdk = wheels.PUBLISHED["ai-edge-litert-sdk-qualcomm==2.3.0"]
+    sdk = _pinned_sdk(envs.NPU_QUALCOMM)
     table = dict(wheels.PUBLISHED) | {sdk.requirement: replace(sdk, source_build="")}
     linux = wheels.Host.of(("manylinux_2_27_x86_64", "linux_x86_64"), (3, 12))
     found = wheels.gaps([sdk.requirement], linux, table)
@@ -171,17 +201,29 @@ def test_the_sdk_is_installed_from_its_exact_file_and_only_it_from_source():
     env = envs.NPU_QUALCOMM
     (sdk,) = [r for r in env.pip_requirements if r.startswith("ai-edge-litert-sdk-qualcomm")]
     assert sdk.endswith(
-        f"ai_edge_litert_sdk_qualcomm-2.3.0.tar.gz#sha256={envs.NPU_SDK_SDIST_SHA256}"
+        f"ai_edge_litert_sdk_qualcomm-2.5.0.tar.gz#sha256={envs.NPU_SDK_SDIST_SHA256}"
     )
-    assert "ai-edge-litert-sdk-qualcomm==2.3.0" in env.requirements
+    assert "ai-edge-litert-sdk-qualcomm==2.5.0" in env.requirements
     assert {
         "--no-cache-dir",
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-qualcomm",
     } <= set(env.pip_options)
-    assert dict(env.provision_variables) == {"SKIP_SDK_DOWNLOAD": ""}
-    assert any(p.endswith("/libQnnHtp.so") for p in env.installed_files)
-    assert any(p.endswith("/libQnnSystem.so") for p in env.installed_files)
+    # Each variable that skips or redirects one of the SDK's two downloads is cleared.
+    assert dict(env.provision_variables) == {
+        "SKIP_SDK_DOWNLOAD": "",
+        "LITERT_PREBUILTS_URL": "",
+        "LITERT_PREBUILTS_OPTIONAL": "",
+    }
+    # The four QNN libraries the 2.5.0 compiler plugin links (its DT_NEEDED), from QAIRT's
+    # x86-64 Linux directory.
+    for name in ("libQnnHtp.so", "libQnnSystem.so", "libQnnIr.so", "libQnnLpai.so"):
+        assert f"{envs._NPU_SDK_LIBS}/{name}" in env.installed_files, name
+    # From 2.5.0 the compiler plugin comes with the SDK, not with ai-edge-litert's wheel.
+    assert any(
+        p.endswith("/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so")
+        for p in env.installed_files
+    )
 
 
 def test_the_install_fields_change_the_identity_and_leave_others_alone():
@@ -244,7 +286,9 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
     monkeypatch.setattr(
         envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
     )
-    with pytest.raises(RuntimeError, match="lib/x/libQnnHtp.so matched nothing") as raised:
+    with pytest.raises(
+        RuntimeError, match="lib/x/libQnnHtp.so matched no non-empty file"
+    ) as raised:
         env.provision()
     assert not env.ready
     assert "is not ready. pip said:" in str(raised.value), "no reason given, none is invented"
@@ -253,7 +297,7 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
 
 def test_a_failed_provision_names_the_source_build():
     message = envs.NPU_QUALCOMM._provisioning_failed("ERROR: boom", platform="linux")
-    assert "built from source" in message and "QAIRT 2.50.0.260828" in message
+    assert "built from source" in message and "QAIRT 2.53.0.261127" in message
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1137,20 @@ def test_an_installed_file_that_is_a_directory_does_not_count(monkeypatch, tmp_p
     (lib,) = env.path.glob(env.installed_files[0])
     lib.unlink()
     lib.mkdir()
+    assert not env.ready
+    assert env.missing_installed_files() == [env.installed_files[0]]
+
+
+def test_an_installed_file_left_empty_does_not_count(monkeypatch, tmp_path):
+    """An extraction that died after opening its output leaves a library of no bytes."""
+    from conftest import mark_provisioned
+
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.NPU_QUALCOMM
+    mark_provisioned(env)
+    assert env.ready
+    (lib,) = env.path.glob(env.installed_files[0])
+    lib.write_bytes(b"")
     assert not env.ready
     assert env.missing_installed_files() == [env.installed_files[0]]
 
