@@ -209,6 +209,13 @@ _ADVERSARIAL_FILTERS = {
         "{{ [1, none] | map('string') | join(',') }}",
     ],
     "replace": ["{{ 'aXb' | replace('X', true) }}|{{ true | replace('t', 'T') }}"],
+    "safe": [
+        "{{ {'a': none, 'b': [1, 'é']} | tojson | safe }}",
+        "{{ true | safe }}|{{ none | safe }}|[{{ nope | safe }}]",
+        "{{ 1.5 | safe }}|{{ [1, 'a'] | safe }}",
+        "{{ (1 | safe) is string }}|{{ ('<b>' | safe) ~ 'x' }}|{{ ('ab' | safe) | length }}",
+        "{{ 3 | safe + 1 }}",
+    ],
     "rstrip": ["[{{ ' a  ' | rstrip }}]|{{ 'axx' | rstrip('x') }}"],
     "split": [
         "{{ 'a,b,,c' | split(',') | join('|') }}|{{ ' a  b ' | split | join('|') }}",
