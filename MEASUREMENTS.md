@@ -4416,7 +4416,10 @@ rendered identical token ids on all 300 prompts in every run.
 
 The int4 conversion took 91 minutes on the M5 Pro's CPU at a peak of 46.9 GB resident, 84 of
 them GPTQ's step at a peak of 39.9 GB; GPTQ computed all 249 weights and rounded none to
-nearest, and the 4B's bundle holds no block stored with a scale of 0.
+nearest, and the 4B's bundle holds no block stored with a scale of 0. Verified again on
+LiteRT-LM 0.21.0's CPU against the same reference, the int8 bundle scored 0.8600, −0.0067
+±0.0131 *(unresolved, 4 discordant)*, and the int4 one 0.8533, 0.0000 ±0.0160 *(unresolved,
+6 discordant)*; both passed, with identical token ids on all 300 prompts.
 
 **A LoRA file on one base.** The same 2,400 rows trained as an adapter (`--delivery
 adapter`, rank 16, on one A100), written for an int8 base exported with slots of rank 16 on
