@@ -1,0 +1,204 @@
+"""Qwen3.5-4B and larger, trained and measured with thinking off (`ModelRules.enable_thinking`).
+
+Their chat template (Qwen/Qwen3.5-4B at 851bf6e; the 9B's, 27B's and 35B-A3B's are the same
+bytes) opens a think block at the end of the generation prompt when enable_thinking is
+undefined; the 0.8B's and 2B's close an empty one.
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from litetune import evaluate, int4_gptq, models
+from litetune.evaluate import HuggingFaceBackend, LiteRtLmBackend
+from litetune.prepare import DECISION_THINKING, decision_model_refusal
+from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
+from litetune.rendering import RenderingProbe
+from litetune.tune import rule_thinking
+from litetune.verify import VerifyRequest, build_backends
+
+THINKING = ["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-27B", "Qwen/Qwen3.5-35B-A3B"]
+NOT_THINKING = ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3-0.6B"]
+
+
+@pytest.mark.parametrize("model", THINKING)
+def test_the_larger_sizes_are_rendered_with_thinking_off(model):
+    rules = models.identify(model)
+    assert rules is not None and rules.family == "qwen-3.5"
+    assert rules.thinking_for(model) is False
+    assert rule_thinking(model) is False
+    said = rules.as_dict()
+    assert said["enable_thinking"] is False
+    assert "think block" in said["enable_thinking_reason"]
+
+
+@pytest.mark.parametrize("model", NOT_THINKING)
+def test_the_small_sizes_and_other_families_are_handed_nothing(model):
+    assert rule_thinking(model) is None
+
+
+def test_a_local_snapshot_is_claimed_by_its_path():
+    snapshot = "/hf/hub/models--Qwen--Qwen3.5-4B/snapshots/" + "8" * 40
+    assert rule_thinking(snapshot) is False
+
+
+class RecordingTokenizer:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.calls.append(kwargs)
+        return "rendered"
+
+
+@pytest.fixture(scope="module")
+def render_prompt():
+    namespace: dict = {}
+    exec(compile(RENDERING_SOURCE, "rendering.py", "exec"), namespace)  # noqa: S102
+    return namespace["render_prompt"]
+
+
+def test_the_template_is_handed_enable_thinking_where_it_is_set(render_prompt):
+    tok = RecordingTokenizer()
+
+    render_prompt(tok, "p", True, None, False)
+    render_prompt(tok, "p", True, [{"type": "function"}], False)
+
+    assert [c.get("enable_thinking") for c in tok.calls] == [False, False]
+
+
+def test_the_template_is_handed_nothing_where_it_is_not(render_prompt):
+    """Every other family's prompt renders byte for byte as before."""
+    tok = RecordingTokenizer()
+
+    render_prompt(tok, "p", True)
+
+    assert "enable_thinking" not in tok.calls[0]
+
+
+def test_a_decision_on_a_thinking_size_is_refused():
+    refusal = decision_model_refusal("Qwen/Qwen3.5-4B")
+
+    assert refusal == DECISION_THINKING.format(model="Qwen/Qwen3.5-4B", family="qwen-3.5")
+    assert decision_model_refusal("Qwen/Qwen3.5-0.8B") is None
+
+
+def test_gptq_renders_its_rows_as_training_did():
+    assert int4_gptq.rendering_of("Qwen/Qwen3.5-4B", "runtime_rendered")["enable_thinking"] is False
+    assert (
+        int4_gptq.rendering_of("Qwen/Qwen3.5-0.8B", "runtime_rendered")["enable_thinking"] is None
+    )
+
+
+class _Runner:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _Engine:
+    def __init__(self) -> None:
+        self.opened: list[dict] = []
+
+    def create_conversation(self, **kwargs):
+        self.opened.append(kwargs)
+        return _Runner()
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    """The runtime driver script's namespace, with a litert_lm that records its configs."""
+    module = types.ModuleType("litert_lm")
+
+    class ThinkingConfig:
+        def __init__(self, enable_thinking=True, thinking_token_budget=-1):
+            self.enable_thinking = enable_thinking
+
+    module.ThinkingConfig = ThinkingConfig
+    monkeypatch.setitem(sys.modules, "litert_lm", module)
+    ns = evaluate._litertlm_script()
+    monkeypatch.setitem(ns, "text_from_conversation", lambda runner, message: "answer")
+    return ns
+
+
+def test_the_runtime_conversation_is_asked_for_the_same(driver, tmp_path):
+    engine = _Engine()
+    with (tmp_path / "rows.jsonl").open("w") as out:
+        driver["score_one"](
+            engine,
+            True,
+            0,
+            "p",
+            out,
+            thinking=driver["thinking_kwargs"]({"enable_thinking": False}),
+        )
+        driver["score_one"](engine, True, 1, "p", out, thinking=driver["thinking_kwargs"]({}))
+
+    assert engine.opened[0]["thinking_config"].enable_thinking is False
+    assert "thinking_config" not in engine.opened[1]
+
+
+def _pair(tmp_path: Path, reference: str, mode=PromptMode.RUNTIME_RENDERED):
+    request = VerifyRequest(
+        model=tmp_path / "model.litertlm",
+        reference=reference,
+        data=tmp_path / "heldout.jsonl",
+        prompt_mode=mode,
+    )
+    return build_backends(request, None)
+
+
+def test_verify_hands_every_side_the_rules_setting(tmp_path):
+    pair = _pair(tmp_path, "Qwen/Qwen3.5-4B")
+
+    assert isinstance(pair.reference, HuggingFaceBackend)
+    assert pair.reference._spec_inputs(["p"])["enable_thinking"] is False
+    assert isinstance(pair.candidate, LiteRtLmBackend)
+    assert pair.candidate.enable_thinking is False
+    assert isinstance(pair.rendering, RenderingProbe)
+    assert pair.rendering.enable_thinking is False
+
+
+def test_verify_hands_nothing_where_the_rule_sets_nothing(tmp_path):
+    """The reference's spec is its cache key: a family without the setting keeps its key."""
+    pair = _pair(tmp_path, "Qwen/Qwen3.5-0.8B")
+
+    assert "enable_thinking" not in pair.reference._spec_inputs(["p"])
+    assert pair.candidate.enable_thinking is None
+
+
+def test_a_prerendered_prompt_is_handed_nothing(tmp_path):
+    pair = _pair(tmp_path, "Qwen/Qwen3.5-4B", PromptMode.PRERENDERED)
+
+    assert "enable_thinking" not in pair.reference._spec_inputs(["p"])
+    assert pair.candidate.enable_thinking is None
+
+
+class WordTokenizer(RecordingTokenizer):
+    eos_token_id = 9
+
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": [len(word) for word in text.split()]}
+
+    def decode(self, ids):
+        return " ".join(map(str, ids))
+
+
+def test_training_renders_every_row_with_the_rules_setting():
+    from litetune.tune import EXAMPLES_SOURCE
+
+    namespace: dict = {"IGNORE_INDEX": -100, "RunRefused": RuntimeError}
+    exec(compile(RENDERING_SOURCE + EXAMPLES_SOURCE, "train.py", "exec"), namespace)  # noqa: S102
+    tok = WordTokenizer()
+    rows = [{"prompt": "a b", "completion": "x", "source_line": 1}]
+
+    namespace["build_examples"](tok, rows, 64, True, None, None, False)
+
+    prompts = [c for c in tok.calls if c.get("add_generation_prompt")]
+    assert prompts and all(c.get("enable_thinking") is False for c in prompts)

@@ -899,6 +899,8 @@ def test_every_other_familys_rule_reads_as_on_main():
                 tool_keys.add("bundle_stop_tokens")
             if rules.unloadable_recipes:
                 tool_keys.add("unloadable_recipes")
+            if rules.enable_thinking is not None:
+                tool_keys |= {"enable_thinking", "enable_thinking_reason"}
             assert keys == MAIN_RULE_KEYS | tool_keys, rules.family
         elif rules.tool_path_model_type is not None:
             # Qwen 3 and Qwen 2.5: a template of their own, and the type verify holds to.

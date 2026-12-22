@@ -1261,3 +1261,25 @@ def test_an_empty_rendering_without_an_error_is_described_as_only_that():
 
     described = comparison.mismatches[0].describe()
     assert described == "prompt 0: the runtime's rendering is empty and it reported no error"
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_both_scripts_are_handed_the_rules_thinking(monkeypatch, tmp_path, thinking):
+    """`ModelRules.enable_thinking`: both sides render with it, or neither is handed it."""
+    seen: list[dict] = []
+
+    def run(self, args, timeout=3600, **kwargs):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        seen.append(spec)
+        written = rows([[1, 2]], prefill=[2] if "prefill_sample" in spec else None)
+        Path(spec["out"]).write_text(json.dumps(written), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    probe = _probe(monkeypatch, tmp_path, run)
+    probe.enable_thinking = thinking
+    probe.observe(["hi"])
+
+    if thinking is None:
+        assert all("enable_thinking" not in spec for spec in seen)
+    else:
+        assert [spec["enable_thinking"] for spec in seen] == [False, False]

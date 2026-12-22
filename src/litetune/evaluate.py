@@ -3446,7 +3446,8 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora, schema, spec.get("max_output_tokens"), thinking,
+                        clips[index], lora, schema, spec.get("max_output_tokens"),
+                        thinking=thinking,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3466,7 +3467,8 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora, schema, spec.get("max_output_tokens"), thinking,
+                    clips[index], lora, schema, spec.get("max_output_tokens"),
+                    thinking=thinking,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
