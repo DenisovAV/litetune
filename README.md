@@ -57,20 +57,21 @@ Where each stage runs:
 
 | stage | Linux | macOS on Apple Silicon | Windows x64 | Python |
 |---|---|---|---|---|
-| `prepare`, `bundle` | yes | yes | yes | 3.12–3.13; `prepare --tokenizer` or `--base-model` as `tune` |
+| `prepare`, `bundle` | yes | yes | yes | 3.12–3.14 |
 | `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.12–3.14 |
-| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.12–3.13 |
-| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there | 3.12 |
-| `verify` of a `.litertlm` | yes | yes | yes | 3.12 |
+| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.12–3.14 |
+| `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there | 3.12–3.14 |
+| `verify` of a `.litertlm` | yes | yes | yes | 3.12–3.14 |
 | `convert onnx` | yes | yes | yes | 3.12–3.14 |
 | `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*` | 3.12–3.14 |
-| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
-| a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.13; run on 3.12 |
-| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.13; run on 3.12 |
+| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` no | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
+| a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.14; run on 3.12 |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.14; run on 3.12 |
 | a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 
-No stage that builds an environment runs on an Intel Mac, a 32-bit Python, an
-ARM64 Python on Windows or musl Linux (Alpine). Why, the glibc and macOS minimums,
+No stage that builds an environment runs on an Intel Mac, a 32-bit Python or musl
+Linux (Alpine), and on an ARM64 Python on Windows only `towers`, which needs the runtime
+alone, installs. Why, the glibc and macOS minimums,
 Windows and the Python ceilings: [Install in detail][reference/install-in-detail].
 
 On Linux some stages need system packages pip cannot install (Debian/Ubuntu names):
@@ -219,11 +220,11 @@ A robot policy is not a language model: what each path takes is under
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
 - [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, SmolVLA, GR00T N1.7, pictures, audio clips
 - [What the model does][tasks]: text, structured output (JSON by a schema), tool calling, decisions, robot actions
-- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, Gemma 4 towers, a robot policy's LiteRT and ONNX files
-- [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, serving a tool-calling model
+- [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a robot policy's LiteRT and ONNX files
+- [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
-- [Reference][reference]: install in detail, runtime versions, device selection, `--resume`, flags, exit codes
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
+- [Reference][reference]: install in detail, stage environments, where litetune keeps things, runtime versions, device selection, a base held in 4 bits (QLoRA), `--resume`, flags, exit codes
 
 ## Status
 

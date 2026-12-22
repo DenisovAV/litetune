@@ -247,7 +247,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   picture where the checkpoint's own template does not, so a model tuned on the
   checkpoint's template would be trained on a prompt the app never sends. It runs in
   the `train-vision` environment (`train` plus `torchvision==0.29.2` and
-  `pillow==12.3.0`; the Gemma 4 image processor does not load without torchvision).
+  `pillow==13.0.0`; the Gemma 4 image processor does not load without torchvision).
 - **convert litertlm** exports the tuned checkpoint with its vision encoder (litert-torch's
   `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520) in the
   `export-vision` environment (`export` plus `torchvision==0.29.2`), reads the bundle

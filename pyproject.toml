@@ -10,11 +10,10 @@ readme = "README.md"
 # No upper bound, deliberately, and this was tried the other way first.
 #
 # The stage environments are built from the interpreter that runs litetune, and
-# `verify`'s pinned `numpy==2.0.2` publishes no wheel above cp312 -- so `verify` of a
-# `.litertlm` cannot provision on 3.13+ (`convert litertlm` of a language model provisions on
-# 3.13; `tune`, `convert onnx` and `verify` of its folder to 3.14).
-# But `prepare` and `bundle` work there too, and the whole test suite passes on
-# 3.14. Declaring `<3.13` made pip refuse to install a package that still runs.
+# a few pins publish no wheel above cp313 -- LIBERO's simulator's `mujoco==3.3.7`
+# (`envs.VLA_SIM`, `envs.VLA_GROOT_SIM`) and `npu-vla`'s `numpy==2.2.6` -- so those
+# environments cannot provision on 3.14, while every other one does.
+# Declaring `<3.13` once made pip refuse to install a package that still runs.
 #
 # So the ceiling is enforced where it actually bites: `StageEnv.provision`
 # refuses with a message naming the interpreter, the platform and the pin,
@@ -43,6 +42,9 @@ keywords = [
     "qwen",
     "lfm2",
     "nemotron",
+    "granite",
+    "minicpm",
+    "qlora",
     "tflite",
     "android",
     "flutter",
@@ -62,10 +64,10 @@ keywords = [
     "gr00t",
     "lerobot",
 ]
-# The classifiers list the one Python version every stage provisions on (README, Install:
-# the table's Python column); 3.13 installs and runs `prepare`, `bundle` and `convert` of a language
-# model, but not `verify` of a `.litertlm` -- see `requires-python` above. No license classifier: `license` is
-# an SPDX expression, which PEP 639 says replaces them.
+# The classifiers list the Python versions every stage provisions on (README, Install:
+# the table's Python column), which CI's check job tests; 3.14 provisions every stage but
+# LIBERO's simulator and `npu-vla` -- see `requires-python` above. No license classifier:
+# `license` is an SPDX expression, which PEP 639 says replaces them.
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
@@ -76,6 +78,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]

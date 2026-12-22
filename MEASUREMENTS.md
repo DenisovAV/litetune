@@ -4,7 +4,7 @@ Numbers for `litetune`. The first sections are `functiongemma-270m-it`
 LoRA-tuned on `google/mobile-actions`, scored on 640 held-out single-call
 examples; exact match means the tool name **and** every argument value. Each
 section after them is another family: `gemma-3-270m-it` with the second scorer,
-`gemma-4-E2B-it`, converted from its base weights and then fine-tuned,
+`gemma-4-E2B-it`, converted from its base weights and then fine-tuned on text, pictures and sound clips,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
 `Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
@@ -19,7 +19,7 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
 GPUs, LoRA files, ONNX folders, `.litertlm` files with float32 and float16
-weights, and a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
+weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
@@ -140,6 +140,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.11.1 – 0.11.2 | `litert-lm==0.20.0`; a `cpu-*` ONNX folder runs on the 0.11.0 pins, a `webgpu-*` folder on those plus `onnxruntime-ep-webgpu==0.6.0`, and a `cuda-*` folder on `onnxruntime-genai-cuda==0.20.0`, `onnxruntime-gpu==1.32.0`, `numpy==2.4.6` and the CUDA 13 libraries from PyPI at the versions `envs.ONNX_RUNTIME_CUDA` pins | unchanged | unchanged |
 | 0.12.0 – 0.12.2 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1 | unchanged for a language model; a robot policy converts in environments of its own (`envs.VLA_LITERT_EXPORT`, `envs.VLA_GROOT`): `lerobot==0.7.0`, `torch==2.14.1`, `litert-torch==0.10.0`, `ai-edge-litert==2.3.0` | unchanged for a language model; a robot policy trains in `envs.VLA` (`lerobot[smolvla]==0.7.0`, `torch==2.15.0`) or `envs.VLA_GROOT`, and LIBERO runs in `envs.VLA_SIM` / `envs.VLA_GROOT_SIM` |
 | 0.12.3 – 0.12.4 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
+| 0.13.0 | `litert-lm==0.21.0`; ONNX folders on `onnxruntime-genai==0.20.0` (`-cuda` for a `cuda-*` folder), `onnxruntime==1.32.0` (`onnxruntime-gpu==1.32.0` for CUDA, plus `onnxruntime-ep-webgpu==0.6.0` for WebGPU) and `numpy==2.5.5`; a phone's NPU on LiteRT-LM 0.21.0 with QNN 2.53.0, an Intel NPU on `native-v0.21.0` | `litert-torch==0.11.1`, `litert-lm-builder==0.21.0`, `ai-edge-litert==2.4.1`, `litert-quantizer==0.12.0`, `litert-converter==0.6.0`, `transformers==5.27.1`, `numpy==2.5.5`; `convert onnx` on `torch==2.16.0`, `onnx==1.24.0`, `onnx-ir==1.2.0`; `--npu` on QAIRT 2.53.0.261127 for a phone (SDK 2.5.0 for an EmbeddingGemma 2 encoder, `litert-torch-nightly==0.12.0.dev20261221` with SDK nightly 2.6.0.dev20261221 for a language model), QAIRT 2.52 for QCS8275 (SDK 2.4.1), `ai-edge-litert==2.5.0` with `openvino==2026.5.0` for Intel; robot policies on `lerobot==0.7.1` with `torch==2.14.1` | `torch==2.15.0`, `transformers==5.27.1`, `peft==0.22.0`, plus `bitsandbytes==0.51.0` for a base held in 4 bits; robot policies on `lerobot==0.7.1`, LIBERO on `hf-libero==0.1.6` and `mujoco==3.3.7`; Python 3.12 or newer |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -387,8 +388,9 @@ for INT4 tensor ... in XNNPACK delegate"), opens on 0.21.0's CPU and answered on
 on this Mac; its log names the YNNPACK accelerator. One prompt is not a measurement of
 the bundle, and `convert litertlm` still refuses the block-32 int4 recipes for Qwen 3.5.
 
-**On a phone's NPU.** litetune's NPU environments now download the Qualcomm SDK 2.5.0,
-which brings QAIRT 2.53.0.261127, and the phone runner is built on LiteRT-LM 0.21.0 with
+**On a phone's NPU.** litetune's environments for a phone's Qualcomm NPU now bring QAIRT
+2.53.0.261127 -- the Qualcomm SDK 2.5.0 for an EmbeddingGemma encoder, its nightly
+2.6.0.dev20261221 for a language model's compile -- and the phone runner is built on LiteRT-LM 0.21.0 with
 QNN 2.53.0 -- the pair `flutter_edge_ai_litertlm` 1.25.0 ships. An EmbeddingGemma int8
 file compiled with it for SM8750 (310,853,632 bytes) and SM8850 (316,391,424 bytes) put
 the text encoder on the NPU as one dispatch op per signature, as the SDK 2.3.0 build of
@@ -4521,14 +4523,14 @@ rows cannot resolve a two-row difference. The prompts are single-chunk (at most 
 tokens), well inside the calibrated range. Medians over the 100 rows: prefill ~1,860 tokens/s,
 decode ~47 tokens/s, time to first token 52 ms.
 
-**What the bundles above differ in from `convert litertlm --npu` as it is now.** Only the fine-tune
+**What the bundles above differ in from the `convert litertlm --npu` of the sections below.** Only the fine-tune
 above went through `convert --npu`, and through an earlier revision: its calibration
 prompts were wrapped in a chat template a second time by litert-torch's `calibrate`
 (which formats by default), and every bundle above was calibrated with 32 decode steps.
 The gemma-3, Qwen3 and MiniCPM5 bundles above were built by hand: calibrated on needle
 sets rather than the packed training prompts, without `--externalize_embedder`, gemma-3
-without the retype, MiniCPM5 with a template that turns thinking off. The next part is
-bundles of the path as it is now.
+without the retype, MiniCPM5 with a template that turns thinking off. The sections below
+are bundles that path built.
 
 ### Bundles `convert --npu` built, on SM8750 (2026-11-02)
 
@@ -4689,6 +4691,9 @@ Galaxy S25 Ultra (SM8750, Android 15), the reference on a Mac's GPU; its 600 ans
 - **Calibration is slower.** One profiled prefill step on the Mac's CPU took 309–317 ms with
   ai-edge-litert 2.4.1 and 125–128 ms with 2.3.0.dev20260925; the same step without the
   profiler took 82–83 and 73–77 ms.
+- **Stage 4 has moved since.** `convert litertlm --npu` now compiles a language model with
+  litert-torch-nightly 0.12.0.dev20261221 and the Qualcomm SDK nightly 2.6.0.dev20261221, which
+  brings QAIRT 2.53.0.261127; a Gemma 3 270M file compiled on that QAIRT is in *On LiteRT-LM 0.21.0*.
 
 ## The CPU and the GPU on a Mac
 

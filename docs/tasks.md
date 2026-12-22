@@ -318,9 +318,9 @@ and a family whose runtime renders them, it asks the runtime for a structured
 call instead of reading text, twice: with constrained decoding off — the
 runtime's default, and what the reference is compared with — and on, which is
 what an application that enables it gets. How far the two differ, and which way,
-is reported. Where the family's runtime builds no grammar for its calls (Gemma 4's
-and Bolt's on a Hugging Face tokenizer, LFM's, Qwen's and Qwen 3.5's, above), the
-second mode is reported as not measured, with why. A prompt the runtime gives no reply to is scored as a wrong answer
+is reported. Where the family's runtime builds no grammar for its calls (LFM's, Qwen's
+and Qwen 3.5's, and before LiteRT-LM 0.21.0 Gemma 4's and Bolt's on a Hugging Face
+tokenizer, above), the second mode is reported as not measured, with why. A prompt the runtime gives no reply to is scored as a wrong answer
 and counted apart by reason: its call parser rejecting what the model wrote, or
 a prompt reaching the bundle's token limit. Any other reason, on any prompt,
 leaves that mode unmeasured — with the grammar off the run ends as a harness
@@ -671,7 +671,9 @@ litetune tune --model lerobot/smolvla_base --data split/split.json --output-dir 
 
 # 3. Convert: one LiteRT file per recipe (fp32, fp16, int8, int4), or with `convert onnx` one
 #    ONNX graph per recipe. SmolVLA's int4 is computed on frames of the training episodes: tuned
-#    on a GPU where there is one, with some layers at int8 where there is not.
+#    on a GPU where there is one, with some layers at int8 where there is not. With
+#    `--npu QCS8275`, a SmolVLA policy is compiled in float16 for that robot board's NPU;
+#    no stage measures that file.
 litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe int8
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx --recipe fp32 --recipe int8
 
