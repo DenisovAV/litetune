@@ -749,7 +749,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   packing, and refuses a compiled bundle whose KV inputs are not all INT16.
 - **Linux x86-64 only**, with `libc++1`, `libatomic1` and `libvulkan1`; the first run builds two
   environments: `export`, which stages 1–3 run in, and `npu-llm`, which holds the compiler and
-  Qualcomm's SDK (it downloads QAIRT 2.50.0.260828). On 64 vCPUs stages 1–3 took 7–20 min for the
+  Qualcomm's SDK (it downloads QAIRT 2.53.0.261127). On 64 vCPUs stages 1–3 took 7–20 min for the
   four families' fine-tunes, whose calibration replies stop early, and each compile about a
   minute. A model that thinks through all 128 calibration steps takes several times longer. The
   run is stopped after 6 hours; `--timeout-s` sets another limit.
@@ -829,8 +829,8 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
   partitions per signature), and that file did not load on a phone's NPU.
 - **Linux x86-64 only**, with the Debian packages `libc++1` and `libatomic1`. The first
   run builds the `npu-qualcomm` environment, which downloads Qualcomm's QAIRT
-  2.50.0.260828 while it installs ai-edge-litert-sdk-qualcomm 2.3.0. A compile took
-  215–321 s per SoC on 32 vCPUs.
+  2.53.0.261127 while it installs ai-edge-litert-sdk-qualcomm 2.5.0. A compile took
+  16 min for two SoCs, the graft included, on 32 vCPUs.
 - **What it checks:** every signature (128, 256, 512 and 1024 tokens, Google's four)
   compiled to one `DISPATCH_OP`, all of them over one QNN context no larger than twice
   the encoder's weight bytes, stamped for the SoC, its inputs and outputs unchanged; the

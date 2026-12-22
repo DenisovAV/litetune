@@ -42,10 +42,12 @@
   `prefill_lengths = [128]`, `cache_length` 896: about 640 tokens of
   declarations plus request, and about 250 for the reply.
   That boundary is the earlier toolchain's (LiteRT-LM 0.16 runtime, QAIRT 2.47).
-  On the one `convert litertlm --npu` uses (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
+  On the next one (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
   exported with litert-torch-nightly 0.10.0.dev20260926, a Gemma 3 270M bundle at
   `cache_length` 1024 kept two-chunk prompts on an SM8750 phone, and five-chunk prompts
   once it was calibrated on prompts that long ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
+  The prompt lengths have not been measured again on the toolchain `convert litertlm --npu`
+  uses now (QAIRT 2.53, a LiteRT-LM 0.21.0 runtime).
 - **A Qualcomm NPU bundle loads only in an app whose QAIRT is at least as new
   as the compiler's.** The public `ai-edge-litert-sdk-qualcomm` 2.2.0 writes
   QAIRT 2.47 context binaries. An app whose QNN libraries are QAIRT 2.44
