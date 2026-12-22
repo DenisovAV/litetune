@@ -71,7 +71,8 @@ with that checkpoint's conversion cost; the twenty-one are listed under
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
   Qwen3 0.6B, 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
   smaller ones' chat templates byte for byte, and Qwen3.5-0.8B and -2B, whose chat template
-  is the 0.8B's byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
+  is the 0.8B's byte for byte, and -4B, -9B, -27B and -35B-A3B, whose template renders as the
+  0.8B's with thinking off, as they are trained; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
   LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B and Qwen3.5-0.8B are measured. Every other model records no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** is session-level LoRA on a `.litertlm` base, not how `tune --method lora`

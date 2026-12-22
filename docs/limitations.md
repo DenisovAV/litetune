@@ -381,11 +381,20 @@ runtime does not read that field and hands every call back as text. The reader h
 grammar, so an app that turns constrained decoding on gets unconstrained decoding. A
 value comes back as the text the model wrote, trimmed of whitespace at both ends,
 where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
-recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
-0.8B's byte for byte; the other sizes record no call format. The base Qwen3.5-0.8B's
+recorded for Qwen3.5-0.8B, which was measured, -2B, whose chat template is the
+0.8B's byte for byte, and -4B, -9B, -27B and -35B-A3B, whose template differs from it in
+one line and renders as it does with thinking off; the other sizes record no call format. The base Qwen3.5-0.8B's
 block-32 int4 bundle, which LiteRT-LM 0.20.0's CPU refused, opens there once `convert
 litertlm` gives the 448 blocks of its first layer that are stored with a scale of 0, every
 code 0, a positive one ([int4 by GPTQ](formats.md#int4-by-gptq)).
+
+**Qwen3.5-4B, -9B, -27B and -35B-A3B think by default**: with `enable_thinking` undefined
+their chat template ends the prompt by opening a think block, where the 0.8B's and 2B's close
+an empty one. litetune trains, converts and verifies them with thinking off, records that in
+the checkpoint's `litetune.json`, and their bundles carry a template that closes the block
+by default. An app that renders the prompt itself, llama.cpp's chat endpoint among them, has
+to pass `enable_thinking: false`; with it unset, a model tuned here answers inside the open
+block, and the reply comes back empty with the answer as reasoning.
 
 ## NVIDIA Nemotron 3.5 Bolt
 
@@ -628,7 +637,7 @@ flags, and that bundle runs.
   generations.
 - **The runtime's tool path for every family.** It is recorded for FunctionGemma,
   Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B
-  and 1.5B Instruct, Qwen3.5 0.8B and 2B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
+  and 1.5B Instruct, Qwen3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
   and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma
   and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5
