@@ -15,9 +15,10 @@ and `towers` (`litert-lm-api` and `litert-converter` are `manylinux_2_27`), and 
 `macosx_14_0_arm64`). musl Linux, Alpine's, has none of them. Each stage checks, before pip runs, that
 every pin it installs publishes a wheel on PyPI that this interpreter accepts —
 the whole tag, matched as pip matches it — and refuses by naming the one that
-does not: the runtime's native library `litert-lm-api` and `torch==2.15.0`
-publish none for Intel Macs, 32-bit Python or an ARM64 Python on Windows, so no
-stage that builds an environment runs there. The tag is the interpreter's, not
+does not: `torch==2.15.0` publishes none for Intel Macs, 32-bit Python or an ARM64
+Python on Windows, and the runtime's native library `litert-lm-api` none for the first
+two, so no stage that builds an environment runs there, but for `towers` on an ARM64
+Python on Windows, which installs the runtime alone. The tag is the interpreter's, not
 the machine's: an x64 Python on Windows 11 on Arm, which runs x64 programs under
 emulation, is checked as x64 and pip installs `win_amd64` wheels into it, as for
 any x64 install; litetune has not been run there. Installing from another index
@@ -72,20 +73,19 @@ reused in silence. Either way the run records what it got: `device` and
 
 ### Python versions
 
-litetune needs Python 3.12 or newer, and every stage runs on 3.12.
-Python 3.13 runs `bundle`, `prepare` and `tune` everywhere, `convert litertlm` of a language model
-where 3.12 does, and `convert litertlm` of EmbeddingGemma 2 and `verify` of a `.litertlm`
-nowhere. Each stage builds its environment from the interpreter you launched, and
-`numpy==2.0.2`, pinned for those last two, publishes no wheel past 3.12. `tune` runs on
-3.14 too. Past a ceiling the
-command refuses and names the pin that set it. `convert onnx` installs on Python 3.12 to 3.14,
-by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0` and `numpy==2.4.6` publish.
-`verify` of its folder needs that runtime and `tune`'s environment for the float reference, and
-runs on 3.12 to 3.14 too.
+litetune needs Python 3.12 or newer, and every stage runs on 3.12. Each stage builds its
+environment from the interpreter you launched, and every stage's environment installs on 3.13
+as well. On 3.14 all of them install but three: LIBERO's simulator (`vla-sim` and
+`vla-groot-sim`), whose `mujoco==3.3.7` publishes no wheel past 3.13, and `npu-vla`
+(`convert litertlm --npu QCS8275` of a SmolVLA policy), whose `numpy==2.2.6` publishes none
+either. Past a ceiling the command refuses and names the pin that set it. `convert onnx`
+installs on Python 3.12 to 3.14, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0`
+and `numpy==2.5.5` publish. `verify` of its folder needs that runtime and `tune`'s environment
+for the float reference, and runs on 3.12 to 3.14 too.
 
 A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or 3.13: LeRobot 0.7.1 requires 3.12, and
-their `numpy==2.2.6` publishes no wheel for 3.14. They have
+`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
+simulator ones stop at 3.13, for `mujoco`. They have
 been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
 `vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
 
@@ -117,7 +117,7 @@ section in the export environment. Measured on macOS:
 On Linux the training environment is larger: the `torch` wheel pulls its CUDA
 dependencies, several hundred megabytes each.
 
-The table lists the main ones. The others, none of them measured for size: `train-qlora`
+The table lists the main ones. The others: `train-qlora`
 (`tune`'s with bitsandbytes, for a base held in 4 bits), `train-vision`,
 `train-audio` and `export-vision` (pictures and audio clips), `embed-train` and `embed-export`
 (EmbeddingGemma 2), `npu-qualcomm`, `npu-llm`, `npu-vla` and `npu-intel` (`convert litertlm --npu`), and a
@@ -346,8 +346,7 @@ on `mps`. An operation MPS does not implement and a watermark ratio torch reject
 the machine's too, each with
 `LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
 beside a separate CPU baseline with the same 2,400 examples and 300 optimiser
-steps. That is not a general speed claim or a model-quality result: no score,
-CUDA comparison or completed MPS `verify` run has been measured here.
+steps. That is not a general speed claim or a model-quality result.
 
 ### A base too large for the GPU: 4 bits (QLoRA)
 

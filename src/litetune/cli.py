@@ -175,7 +175,10 @@ from litetune.tune import (
     write_report,
 )
 from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
+from litetune.vla_convert import DEFAULT_TIMEOUT_S as VLA_ONNX_TIMEOUT_S
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_groot import DEFAULT_TIMEOUT_S as GROOT_TIMEOUT_S
+from litetune.vla_groot_onnx import DEFAULT_TIMEOUT_S as GROOT_ONNX_TIMEOUT_S
 from litetune.vla_npu import DEFAULT_TIMEOUT_S as VLA_NPU_TIMEOUT_S
 from litetune.vla_npu import NPU_SOCS as VLA_NPU_SOCS
 from litetune.vla_verify import OFFLINE_THREADS
@@ -638,10 +641,11 @@ def _add_verify(sub) -> None:
         help=(
             "a checkpoint trained with tune --delivery adapter: the .lora.tflite convert "
             "litertlm --for-base wrote. --model is then the base convert litertlm --lora-slots "
-            "exported, and every session and conversation the runtime opens attaches this file, "
-            "on LiteRT-LM 0.20.0: for a decision its options are scored, otherwise its answers "
-            "are generated and scored as a merged model's are, text, JSON by a schema (with its "
-            "constrained run), tool calls, pictures or audio clips. Measured on the CPU only: "
+            "exported, and every session and conversation the runtime opens attaches this file "
+            "(LiteRT-LM 0.21.0; the files measured ran on 0.20.0): for a decision its options "
+            "are scored, otherwise its answers are generated and scored as a merged model's "
+            "are, text, JSON by a schema (with its constrained run), tool calls, pictures or "
+            "audio clips. Measured on the CPU only: "
             "--backend gpu and --backend npu are refused with it"
         ),
     )
@@ -1128,9 +1132,12 @@ def _add_convert_onnx(formats) -> None:
         parents=[
             _convert_shared(
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
-                f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}). Provisioning an "
-                f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
-                "do not build the pinned onnx-export environment; use it as it is. Without it the "
+                f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
+                f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
+                f"{GROOT_ONNX_TIMEOUT_S}). Provisioning an environment has its own budget, "
+                f"{PROVISION_TIMEOUT_S} s",
+                "do not build the pinned onnx-export environment (vla for a SmolVLA policy, "
+                "vla-groot for a GR00T N1.7 one); use it as it is. Without it the "
                 "first run installs the toolchain, which takes minutes and needs the network",
                 "the `metrics.json` a `tune` run wrote: the base model it names is the "
                 "checkpoint's identity, checked against its config.json. Pass `--base-model` "
@@ -1182,9 +1189,9 @@ def _add_convert(sub) -> None:
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
-        "do not build the pinned export environment (and, with --npu, the npu-qualcomm one); "
-        "use them as they are. Without it the first run installs the toolchain, which takes "
-        "minutes and needs the network"
+        "do not build the pinned export environment (and, with --npu, the NPU compiler's: "
+        "npu-llm, npu-qualcomm, npu-intel or npu-vla); use them as they are. Without it the "
+        "first run installs the toolchain, which takes minutes and needs the network"
     )
     timeout = (
         f"seconds the conversion may run (default {ExportRequest.timeout_s}, or "
@@ -1193,10 +1200,12 @@ def _add_convert(sub) -> None:
         f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes, "
         "when given, it also bounds the GPTQ step and the bundle check, each; without it they "
         "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
-        "rounded int4 in its place. With --npu it also bounds "
-        f"each SoC's compile (default {NPU_TIMEOUT_S}). A VLA policy's export and its NPU compile: "
-        f"default {VLA_NPU_TIMEOUT_S} each. Provisioning an environment has its "
-        f"own budget, {PROVISION_TIMEOUT_S} s"
+        "rounded int4 in its place. With --npu, for an embedding checkpoint it also bounds "
+        f"each SoC's compile (default {NPU_TIMEOUT_S}); for an LLM checkpoint it bounds the whole "
+        f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
+        f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
+        f"policy's export: default {GROOT_TIMEOUT_S}. Provisioning an "
+        f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
         "the `metrics.json` a `tune` run wrote. `--model` is a directory after training, "
@@ -1245,9 +1254,10 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + ". With --npu, int8 (the default: dynamic_wi8_afp32, then A16W8) or int4 (int4 "
-            "channelwise FULLY_CONNECTED weights under int16 activations; measured to break a "
-            "tuned gemma-3-270m-it, the report says how), one per run. "
+            + ". With --npu, a language model takes int8 (the default: dynamic_wi8_afp32, then "
+            "A16W8) or int4 (int4 channelwise FULLY_CONNECTED weights under int16 activations; "
+            "measured to break a tuned gemma-3-270m-it, the report says how), one per run, and a "
+            "SmolVLA policy only fp16, its default. "
             "With --lora-slots the precision names are not taken: a slotted base takes the "
             "recipe names its own list gives"
         ),

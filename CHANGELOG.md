@@ -3,6 +3,19 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## 0.13.0 — 2026-12-22
+- Install litetune on Python 3.12 or newer: 0.13.0 needs 3.12 at least, as litert-torch 0.11.1 does (#211).
+- Convert again a Gemma 4 checkpoint tuned on pictures: the exporter 0.12.4 used let the vision encoder attend to the patch slots a picture leaves empty, and litert-torch 0.11.1 with litetune's settings masks them (#211).
+- Convert again a SmolVLA policy's `int4`: where a GPU can tune it, it is tuned to the float policy's actions after GPTQ, and otherwise it keeps the vision layers, text layers 0 to 7 and three projections at int8 (#215).
+- A merged LoRA on text rows on CUDA holds its base in 4 bits (QLoRA) when the base's bfloat16 weights do not fit the GPU, `--quantized-base` overrides the choice, and Gemma 4 31B and Qwen3-8B are claimed (#210).
+- `convert litertlm` gives a local checkpoint 300 s a GB of weights to export, never under 1,800 s, and a Hub id 21,600 s (#210).
+- `verify` runs on LiteRT-LM 0.21.0, and the language-model stages on the newest versions that install together: litert-torch 0.11.1, transformers 5.27.1, numpy 2.5.5, torch 2.15.0 for `tune` and 2.16.0 with onnx 1.24.0 for `convert onnx` (#211, #212, #213, #219).
+- Robot policies train, convert and run in LIBERO on LeRobot 0.7.1 and hf-libero 0.1.6 (#214).
+- `convert litertlm --npu` compiles for a phone's Qualcomm NPU on QAIRT 2.53 and moves the Intel compile to OpenVINO 2026.5.0, the versions `flutter_edge_ai_litertlm` 1.25.0 ships, and `verify` on a phone runs LiteRT-LM 0.21.0 (#219).
+- `convert litertlm --npu QCS8275` compiles a SmolVLA policy in float16 for the Qualcomm QCS8275's NPU (#217).
+- `convert litertlm --npu` gives a language model's first half no more than `--timeout-s` (#216).
+- `verify` measures tool calls with the grammar on only for Gemma 3, Gemma 3n, FunctionGemma and Gemma 4 bundles, which LiteRT-LM 0.21.0 constrains, and refuses the others with the reason (#219).
+
 ## 0.12.4 — 2026-12-18
 - Train again any adapter `tune --delivery adapter` recorded without a revision: `tune` now records the revision it loaded (the commit a Hub id resolved to, or the one a Hugging Face cache snapshot directory names), refuses adapter delivery from a directory that names none, and writes `litetune-adapter.json` into the adapter directory (#206).
 - Run `verify` again on a decision whose error-budget threshold sat just under 1: when the certification passes every row that can answer, the threshold is 0 and no in-scope answer abstains on its probability (#206).

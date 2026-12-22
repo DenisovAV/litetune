@@ -227,9 +227,11 @@ which is not a refusal. The recipe's check is `could_not_check`, so is the run (
 exported as usual.
 
 For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and
-`dynamic_wi4b32_emb8_afp32` before exporting anything: such a bundle does not open on
+`dynamic_wi4b32_emb8_afp32` before exporting anything: such a bundle did not open on
 LiteRT-LM 0.20.0's CPU, by GPTQ or rounded to nearest
-([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)). The channelwise
+([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)). On 0.21.0's CPU one
+`dynamic_wi4b32_afp32` bundle of Qwen3.5-0.8B opened and answered one prompt, which does not
+measure it ([On LiteRT-LM 0.21.0](../MEASUREMENTS.md#on-litert-lm-0210)). The channelwise
 `dynamic_wi4_afp32` opens.
 
 `exports[].int4` also records the calibration source (path and sha256), how the rows
@@ -268,7 +270,7 @@ tuned on banking77 compiled for SM8750, and on a Galaxy S25 Ultra 431 of its 600
 held-out generations were degenerate, at about 1 s a row against 70 ms for
 int8; verify stopped at its smoke check, so no accuracy cost was scored, and
 `verify --backend npu` measures each bundle built this way. Block-wise int4 is not built: a block-wise
-stage 1 stopped the pinned toolchain with a reshape error, and it is not
+stage 1 stopped litert-torch-nightly 0.10.0.dev20260926 with a reshape error, and it is not
 expressible without patching it. One precision per run. `fp32` and `fp16` are
 refused: the path is litert-torch's Qualcomm A16W8 one, whose vendor config sets
 `allow_float_operations: False`, and a float stage 1 has not been tried through
@@ -648,7 +650,7 @@ the same form.
   BA to a quantised W. On Gemma 3 270M, over four int8 comparisons, the
   adapter's accuracy was within 2 points of the merged model's; the largest gap
   on any family was Gemma 4 E2B's on banking77, 3.0 points on 100 rows.
-- **Runtime.** The LoRA works in Google's prebuilt builds, the PyPI wheel and
+- **Runtime.** The LoRA works in Google's prebuilt builds, the 0.20.0 PyPI wheel and
   the C API library in LiteRT-LM's v0.20.1 release, and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). The release's
@@ -1120,7 +1122,7 @@ the sampler starts from — and, per recipe, the rules applied, the parity again
 policy on four seeded inputs with the same noise, a dtype audit read from the flatbuffer, and
 the sha256 of every file. The export runs in its own environment, `vla-litert-export`
 (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0, ai-edge-litert 2.4.1), on
-macOS on Apple Silicon or Linux x86-64 with Python 3.12 or 3.13 (run on 3.12). Before export it rewrites
+macOS on Apple Silicon or Linux x86-64 with Python 3.12 to 3.14 (run on 3.12). Before export it rewrites
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
 Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--calibration-data`,
@@ -1280,7 +1282,7 @@ policy downloaded as it is) has no split, its `int4` is rounded to nearest, and 
 line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
 `fp16` and `int4` by GPTQ, tuned or with int8 layers, cost nothing that resolves
 ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)). It runs in the `vla` environment (Python
-3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
+3.12 to 3.14, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
 provider only.
 
 For `int8`, the exporter reads most linear weights through a `Transpose`,

@@ -280,12 +280,13 @@ const Map<String, String> kDocsDescriptions = {
       'How verify compares a converted model with its float twin, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
-      "What is known to be broken, the limits on litetune's numbers, the "
-      'conditions on int4 by GPTQ, Qwen 3.5, Gemma 4, Bolt, LFM and VLAs, '
-      'what is not built.',
+      "What is broken, the limits on litetune's numbers, the conditions on a "
+      '4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Bolt, LFM and VLAs, what '
+      'is not built.',
   'reference':
-      'Install in detail, which runtime each litetune version measures on, '
-      'which device each stage uses, --resume, other flags and exit codes.',
+      'Install in detail, the runtime each litetune version measures on, the '
+      'device each stage uses, a base held in 4 bits, --resume, flags and exit '
+      'codes.',
 };
 
 /// The social card, `web/images/og-image-2.png`, drawn by `tool/og_image.py`.

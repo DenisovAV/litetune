@@ -44,7 +44,7 @@ a tool call whose declarations the runtime renders, in
 [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). `tune`
 tells the two apart by the control tokens in the prompts, and refuses a file
 in which any prompt differs from the rest, naming the first row of each kind,
-unless you declare a mode with `--force-prompt-mode`; `prepare`, which has no such
+unless you declare a mode with `--prompt-mode` and add `--force-prompt-mode`; `prepare`, which has no such
 flag, refuses it too.
 
 `prepare` splits one raw file into `train.jsonl` and `heldout.jsonl`, in an
