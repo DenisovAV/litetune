@@ -19,8 +19,10 @@ where a tensor has none) in the file itself, two bytes in place, and nothing els
 changes: the bundle computes the same weights. Only a weight read as the quantizer
 writes it is mended: float16 scales of shape (rows, cols / 32), no zero points, rows of
 blocks along the input; any other is listed as not read. A block stored with a scale of 0 and
-a code that is not 0 is not given one, and the recipe fails: its bundle would not
-open, and a scale chosen for it would make values the quantizer never wrote.
+a code that is not 0 is not given one, and the recipe fails: a scale chosen for it would
+make values the quantizer never wrote. So does a weight of that representation whose bytes
+are not where and what its shape says. A scale buffer two weights read is edited only when
+both read it that way.
 
 The script reads every TFLite section of the bundle, the decoder's and the encoders',
 through the flatbuffer schema in place (`mmap`), as `vla_groot.vanishing_weights`
@@ -60,16 +62,32 @@ def judge(report: dict[str, Any]) -> Mended:
     tensors = report.get("tensors") or []
     unmendable = report.get("unmendable") or []
     unread = report.get("unread") or []
+    broken = report.get("broken") or []
     read = int(report.get("read") or 0)
-    summary = {"tensors": tensors, "unmendable": unmendable, "unread": unread, "read": read}
+    summary = {
+        "tensors": tensors,
+        "unmendable": unmendable,
+        "unread": unread,
+        "broken": broken,
+        "read": read,
+    }
+    if broken:
+        first = broken[0]
+        return Mended(
+            False,
+            f"{len(broken)} block-32 int4 weights could not be read to check their scales "
+            f"(first: {first.get('tensor')}: {first.get('why')}), so nothing was written",
+            0,
+            summary,
+        )
     if unmendable:
         first = unmendable[0]
         return Mended(
             False,
             f"{sum(int(u.get('blocks') or 0) for u in unmendable)} int4 blocks in "
             f"{len(unmendable)} weights are stored with a scale of 0 and a code that is not 0 "
-            f"(first: {first.get('tensor')}), which LiteRT-LM 0.20.0's CPU refuses to prepare and "
-            "no scale gives back as the quantizer wrote them",
+            f"(first: {first.get('tensor')}), which no scale gives back as the quantizer wrote "
+            "them; LiteRT-LM 0.20.0's CPU refused such a weight in the one bundle measured",
             0,
             summary,
         )
@@ -183,14 +201,16 @@ def main(spec_path, result_path):
         (i, int(s.beginOffset), int(s.endOffset))
         for i, s in enumerate(litertlm_utils.LiteRTLMFile(path).sections)
     ]
-    tensors, unmendable, unread, edits = [], [], [], []
+    tensors, unmendable, unread, broken, edits = [], [], [], [], []
     read = 0
     with open(path, "r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
+        # Every reading of every scale buffer first: a buffer two weights read is edited
+        # only when both read it the same way, as the quantizer writes it.
+        readings = {}
         for section, begin, end in sections:
             if bytes(data[begin + 4:begin + 8]) != b"TFL3":
                 continue
             model = schema.Model.GetRootAs(data, begin)
-            seen = set()
             for g in range(model.SubgraphsLength()):
                 graph = model.Subgraphs(g)
                 for t in range(graph.TensorsLength()):
@@ -205,71 +225,89 @@ def main(spec_path, result_path):
                     details = schema.BlockwiseQuantization()
                     details.Init(q.Details().Bytes, q.Details().Pos)
                     scales_tensor = graph.Tensors(details.Scales())
-                    key = (tensor.Buffer(), scales_tensor.Buffer())
-                    if key in seen:
-                        continue
-                    seen.add(key)
+                    if scales_tensor.Type() == schema.TensorType.FLOAT32:
+                        continue  # the floor, 1e-9, is a float32 above 0
                     raw_name = tensor.Name()
                     name = (raw_name.decode("utf-8", "replace") if raw_name
                             else f"section {section} subgraph {g} tensor {t}")
-                    if scales_tensor.Type() == schema.TensorType.FLOAT32:
-                        continue  # the floor, 1e-9, is a float32 above 0
                     shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+                    scale_shape = ([int(x) for x in scales_tensor.ShapeAsNumpy()]
+                                   if scales_tensor.ShapeLength() else [])
                     block = int(details.BlockSize())
                     s_at, s_len = located(model, begin, scales_tensor.Buffer())
                     w_at, w_len = located(model, begin, tensor.Buffer())
-                    why = None
-                    # Present only where the field is written and names a tensor: the
-                    # quantizer writes -1 for none (`int4_gptq.block_read`).
-                    zero_points = details._tab.Offset(6) != 0 and details.ZeroPoints() >= 0
-                    scale_shape = ([int(x) for x in scales_tensor.ShapeAsNumpy()]
-                                   if scales_tensor.ShapeLength() else [])
+                    # Not decoded here (`unread`): a representation other than the one the
+                    # quantizer writes. The quantizer writes zero_points as -1 for none; a
+                    # field left out reads 0, which is a tensor index (`int4_gptq.block_read`).
+                    unsupported = None
                     if scales_tensor.Type() != schema.TensorType.FLOAT16:
-                        why = f"scales of TensorType {scales_tensor.Type()}"
-                    elif zero_points:
+                        unsupported = f"scales of TensorType {scales_tensor.Type()}"
+                    elif details.ZeroPoints() != -1:
                         # A zero point moves a block of zero codes off 0: no scale is safe.
-                        why = "zero points"
+                        unsupported = "zero points"
                     elif not details.BlockShapeIsNone() or q.QuantizedDimension() != 0:
-                        # Rows of blocks along the input, as the quantizer writes them and
-                        # `int4_gptq` reads them; any other layout is not decoded here.
+                        # Rows of blocks along the input, as `int4_gptq` reads them.
                         shaped = (None if details.BlockShapeIsNone()
                                   else list(details.BlockShapeAsNumpy()))
-                        why = (f"block shape {shaped}, "
-                               f"quantized dimension {q.QuantizedDimension()}")
+                        unsupported = (f"block shape {shaped}, "
+                                       f"quantized dimension {q.QuantizedDimension()}")
                     elif len(shape) != 2 or block != BLOCK or shape[1] % block:
-                        why = f"shape {shape} in blocks of {block}"
-                    elif scale_shape and scale_shape != [shape[0], shape[1] // block]:
-                        why = (f"scales of shape {scale_shape} for shape {shape} "
-                               f"in blocks of {block}")
-                    elif s_at is None or w_at is None:
-                        why = "no data"
-                    elif (s_len, w_len) != (shape[0] * (shape[1] // block) * 2,
-                                           shape[0] * shape[1] // 2):
-                        why = f"{s_len} scale bytes and {w_len} code bytes for shape {shape}"
-                    elif max(s_at + s_len, w_at + w_len) > end:
-                        why = "data past the end of its section"
-                    if why is not None:
-                        unread.append({"section": section, "tensor": name, "why": why})
-                        continue
-                    scales = np.ndarray((shape[0], shape[1] // block), np.float16, data, s_at)
-                    codes = np.ndarray((shape[0], shape[1] // 2), np.uint8, data, w_at)
-                    read += 1
-                    zero, mendable, fill = core.zero_scale_blocks(scales, codes, block)
-                    codes = None
-                    if not zero.any():
-                        scales = None
-                        continue
-                    entry = {"section": section, "tensor": name, "shape": shape,
-                             "rows": int(zero.any(axis=1).sum())}
-                    if (zero & ~mendable).any():
-                        unmendable.append(entry | {"blocks": int((zero & ~mendable).sum())})
-                        scales = None
-                        continue
-                    tensors.append(entry | {"blocks": int(mendable.sum()), "set_to": float(fill)})
-                    edits.append((scales, mendable, fill))
-                    scales = codes = None  # no view of the map outlives it
+                        unsupported = f"shape {shape} in blocks of {block}"
+                    elif scale_shape != [shape[0], shape[1] // block]:
+                        unsupported = (f"scales of shape {scale_shape} for shape {shape} "
+                                       f"in blocks of {block}")
+                    # Not readable (`broken`, which fails the recipe): a weight of that
+                    # representation whose bytes are not where and what its shape says.
+                    failed = None
+                    if unsupported is None:
+                        if s_at is None or w_at is None:
+                            failed = "no data"
+                        elif (s_len, w_len) != (shape[0] * (shape[1] // block) * 2,
+                                               shape[0] * shape[1] // 2):
+                            failed = f"{s_len} scale bytes and {w_len} code bytes for shape {shape}"
+                        elif max(s_at + s_len, w_at + w_len) > end:
+                            failed = "data past the end of its section"
+                    readings.setdefault((section, scales_tensor.Buffer()), []).append({
+                        "section": section, "tensor": name, "shape": shape, "block": block,
+                        "codes": tensor.Buffer(), "s_at": s_at, "w_at": w_at,
+                        "unsupported": unsupported, "failed": failed,
+                    })
+        for (section, _), group in readings.items():
+            first = group[0]
+            said = {"section": section, "tensor": first["tensor"]}
+            if any(r["failed"] for r in group):
+                bad = next(r for r in group if r["failed"])
+                broken.append({"section": section, "tensor": bad["tensor"], "why": bad["failed"]})
+                continue
+            if any(r["unsupported"] for r in group):
+                bad = next(r for r in group if r["unsupported"])
+                unread.append({"section": section, "tensor": bad["tensor"],
+                               "why": bad["unsupported"]})
+                continue
+            if len({(r["codes"], tuple(r["shape"])) for r in group}) > 1:
+                unread.append(said | {"why": "scales shared by weights read differently"})
+                continue
+            shape, block = first["shape"], first["block"]
+            scales = np.ndarray((shape[0], shape[1] // block), np.float16, data, first["s_at"])
+            codes = np.ndarray((shape[0], shape[1] // 2), np.uint8, data, first["w_at"])
+            read += 1
+            zero, mendable, fill = core.zero_scale_blocks(scales, codes, block)
+            codes = None
+            if not zero.any():
+                scales = None
+                continue
+            loud = zero & ~mendable
+            if loud.any():
+                unmendable.append(said | {"shape": shape, "rows": int(loud.any(axis=1).sum()),
+                                          "blocks": int(loud.sum())})
+                scales = None
+                continue
+            tensors.append(said | {"shape": shape, "rows": int(zero.any(axis=1).sum()),
+                                   "blocks": int(mendable.sum()), "set_to": float(fill)})
+            edits.append((scales, mendable, fill))
+            scales = None  # no view of the map outlives it
         written = False
-        if edits and not unmendable:
+        if edits and not unmendable and not broken:
             for scales, mendable, fill in edits:
                 scales[mendable] = fill
             data.flush()
@@ -277,7 +315,7 @@ def main(spec_path, result_path):
         edits.clear()
     Path(result_path).write_text(
         json.dumps({"tensors": tensors, "unmendable": unmendable, "unread": unread,
-                    "read": read, "written": written}),
+                    "broken": broken, "read": read, "written": written}),
         encoding="utf-8",
     )
 

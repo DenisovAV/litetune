@@ -232,7 +232,8 @@ bundle does not open. After the export `convert litertlm` gives each such block 
 are all 0 its weight's least positive scale, or float16's least normal where the weight has
 none, in the file: on the symmetric grid the quantizer writes, the block is still 0, so the
 bundle computes the same weights. A block stored with a scale of 0 and a code that is not 0
-fails its recipe, and a weight laid out otherwise is not read and is named in the report.
+fails its recipe, as does a weight laid out that way whose bytes cannot be read; a weight laid
+out otherwise is not read and is named in the report.
 Where it changed a scale or could not read a weight, `exports[].int4.zero_scales` names the
 weights and counts their rows and blocks. Qwen3.5-0.8B has 448 such blocks, every code 0,
 in its first layer's `linear_attn.in_proj_qkv`, and with them given a scale its bundle opens

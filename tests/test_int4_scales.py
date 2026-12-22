@@ -135,7 +135,9 @@ class BlockwiseQuantization:
         return self.tensor["block"]
 
     def ZeroPoints(self):
-        return self.tensor.get("zero_points", -1) or 0
+        # A field left out of the flatbuffer reads 0, the default (`None` here).
+        zero_points = self.tensor.get("zero_points", -1)
+        return 0 if zero_points is None else zero_points
 
     def BlockShapeIsNone(self):
         return self.tensor.get("block_shape") is None
@@ -256,6 +258,7 @@ class Bundle:
         external=False,
         scales_type=1,
         share=None,
+        scale_shape=None,
         **quantization,
     ):
         """Scales and codes written at `at` (absolute); a tensor of each, the int4 one reading
@@ -279,7 +282,7 @@ class Bundle:
                 "name": None if name is None else name + "/scales",
                 "type": scales_type,
                 "buffer": s_buf,
-                "shape": list(np.asarray(scales).shape),
+                "shape": list(np.asarray(scales).shape) if scale_shape is None else scale_shape,
             }
         )
         rows, half = np.asarray(codes).shape
@@ -422,7 +425,14 @@ def test_a_bundle_with_no_zero_scale_is_left_as_it_was(tmp_path):
     b.weight(sec, 1024, 1500, "w", np.array([[1, 1]], np.float16), silent_codes(1))
     before = bytes(b.data)
     report, after = b.run(tmp_path)
-    assert report == {"tensors": [], "unmendable": [], "unread": [], "read": 1, "written": False}
+    assert report == {
+        "tensors": [],
+        "unmendable": [],
+        "unread": [],
+        "broken": [],
+        "read": 1,
+        "written": False,
+    }
     assert after == before
 
 
@@ -460,6 +470,7 @@ def test_a_mended_bundle_is_left_as_it_is_the_second_time(tmp_path):
     ("quantization", "block", "why"),
     [
         ({"zero_points": 3}, 32, "zero points"),
+        ({"zero_points": None}, 32, "zero points"),
         ({"block_shape": [1, 32]}, 32, "block shape [1, 32], quantized dimension 0"),
         ({"quantized_dimension": 1}, 32, "block shape None, quantized dimension 1"),
         ({}, 64, "shape [1, 128] in blocks of 64"),
@@ -505,6 +516,81 @@ def test_an_empty_inline_vector_reads_the_buffer_after_the_flatbuffer(tmp_path):
     report, after = b.run(tmp_path)
     assert report["unread"] == [] and report["tensors"][0]["blocks"] == 1
     assert np.frombuffer(after, np.float16, 2, 6000).tolist() == [2.0, 2.0]
+
+
+def test_scales_without_a_shape_are_not_read(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 1500, "w", np.array([[0, 1]], np.float16), silent_codes(1), scale_shape=[])
+    report, after = b.run(tmp_path)
+    assert report["unread"][0]["why"].startswith("scales of shape []") and report["read"] == 0
+
+
+@pytest.mark.parametrize("symmetric_first", [True, False])
+def test_scales_two_weights_read_differently_are_not_touched(tmp_path, symmetric_first):
+    """One scale buffer, one reading as the quantizer writes it and one with zero points:
+    in either order the buffer is left alone."""
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    first, second = ({}, {"zero_points": 5}) if symmetric_first else ({"zero_points": 5}, {})
+    shared = b.weight(
+        sec, 1024, 1500, "a", np.array([[0, 1]], np.float16), silent_codes(1), **first
+    )
+    b.weight(
+        sec, 1024, 0, "b", np.array([[0, 1]], np.float16), silent_codes(1), share=shared, **second
+    )
+    before = bytes(b.data)
+    report, after = b.run(tmp_path)
+    assert [u["why"] for u in report["unread"]] == ["zero points"]
+    assert report["tensors"] == [] and report["read"] == 0 and after == before
+
+
+def test_scales_shared_by_weights_of_other_codes_are_not_touched(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    s_buf, _ = b.weight(sec, 1024, 1500, "a", np.array([[0, 1]], np.float16), silent_codes(1))
+    loud = silent_codes(1)
+    loud[0, 0] = 0x01
+    _, c_buf = b.weight(sec, 1024, 2000, "b", np.array([[0, 1]], np.float16), loud)
+    sec["tensors"][-2]["buffer"] = s_buf  # b's scales tensor reads a's scales
+    before = bytes(b.data)
+    report, after = b.run(tmp_path)
+    assert [u["why"] for u in report["unread"]] == ["scales shared by weights read differently"]
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("spoil", "why"),
+    [
+        (lambda sec: sec["buffers"].__setitem__(2, {}), "no data"),
+        (lambda sec: sec["buffers"][2].__setitem__("inline", [1504, 31]), "4 scale bytes and 31"),
+        (lambda sec: sec["buffers"][2].__setitem__("inline", [4080, 32]), "data past the end"),
+    ],
+)
+def test_a_weight_whose_bytes_cannot_be_read_fails_and_nothing_is_written(tmp_path, spoil, why):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 1500, "mendable", np.array([[0, 1]], np.float16), silent_codes(1))
+    b.weight(sec, 1024, 2000, "spoiled", np.array([[1, 1]], np.float16), silent_codes(1))
+    spoil(sec)  # buffer 2 is mendable's codes
+    before = bytes(b.data)
+    report, after = b.run(tmp_path)
+    assert [x["tensor"] for x in report["broken"]] == ["mendable"]
+    assert report["broken"][0]["why"].startswith(why)
+    assert report["written"] is False and after == before
+    verdict = int4_scales.judge(report)
+    assert not verdict.passed and "could not be read" in verdict.detail
+
+
+def test_unmendable_rows_and_blocks_count_the_same_blocks(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    codes = silent_codes(2)
+    codes[1, 0] = 0x01  # row 1's first block has a code
+    b.weight(sec, 1024, 1500, "w", np.array([[0, 1], [0, 1]], np.float16), codes)
+    report, _ = b.run(tmp_path)
+    (entry,) = report["unmendable"]
+    assert entry["rows"] == 1 and entry["blocks"] == 1
 
 
 def test_a_weight_without_a_name_is_named_by_where_it_is(tmp_path):
