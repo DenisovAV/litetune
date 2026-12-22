@@ -429,7 +429,7 @@ text to measure.
   count `tune` recorded (the engine reports none, so the file's count is not
   compared), and a `convert.json` that records another budget. Nothing litetune
   reads shows which device the vision encoder itself ran on; the manifest records
-  the backend it gave the engine. On the CPU, LiteRT-LM 0.18.0 to 0.20.0 set no thread count for the vision encoder, so the
+  the backend it gave the engine. On the CPU, LiteRT-LM 0.18.0 to 0.21.0 set no thread count for the vision encoder, so the
   file and Google's are embedded one after the other, and on a Mac whose CPU
   has SME2, where litetune holds LiteRT-LM to one thread, the file is embedded
   twice and a difference between the two runs fails the harness. GPU image runs

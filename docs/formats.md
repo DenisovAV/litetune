@@ -98,10 +98,10 @@ to the reference's token ids; then it reports the conversion cost with its inter
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
 structured calls, with constrained decoding off, and on where the runtime applies a
-grammar to the bundle: of the families on the tool path, FunctionGemma's alone. For
-the others (no grammar in the runtime's reader for LFM2, Qwen 3, Qwen 2.5 and Qwen 3.5;
-a Hugging Face tokenizer in a Gemma 4 or Bolt bundle, where the grammar needs a
-SentencePiece one) the grammar-on mode is reported as not measured, with why ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+grammar to the bundle: of the families on the tool path, the Gemma readers' (FunctionGemma,
+and from LiteRT-LM 0.21.0 Gemma 4 and Bolt, whatever tokenizer the bundle carries). For
+the others (no grammar in the runtime's reader for LFM2, Qwen 3, Qwen 2.5 and Qwen 3.5)
+the grammar-on mode is reported as not measured, with why ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 The float reference stops at the stop tokens `convert litertlm` adds to a family's
 bundle (Qwen 3.5's `<|im_end|>`), as the bundle does.
 A complete float reference run of an LLM is kept and reused by a later `verify` of
@@ -545,7 +545,7 @@ the same form.
   Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
   behaviour: the comment on the runtime's name check gives layer indices from
-  0 to the layer count (`runtime/util/lora_util.cc`), and whether the larger
+  0 to the layer count (`runtime/util/lora_util.cc`, v0.20.0 and v0.21.0), and whether the larger
   ones are supported is asked as google-ai-edge/LiteRT-LM#4827. So `verify`
   requires `--float-twin` for such a base, and is worth running again on each
   LiteRT-LM an app ships. A runtime that stopped binding them would leave the
@@ -660,8 +660,8 @@ the same form.
   answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
   weight cache beside the model, so a model in a directory the app cannot write
   needed `EngineConfig.cacheDir`. An app
-  whose LiteRT-LM is built from the public v0.20.0 or v0.20.1 source does not
-  get the adapter applied: both answer a text LoRA with "Lora is not
+  whose LiteRT-LM is built from the public v0.20.0, v0.20.1 or v0.21.0 source does
+  not get the adapter applied: each answers a text LoRA with "Lora is not
   supported." (`resource_manager.cc`). How an app or plugin on such a build
   surfaces that error has not been checked. `verify --lora-file` runs on the
   CPU only and refuses the GPU, and a base with slots is not compiled for an
@@ -1035,7 +1035,7 @@ litetune towers --model gemma-4-E2B-it.litertlm --drop vision --drop audio \
 
 A section belongs to a tower by its `section_type` (a TFLite graph or its
 weights) together with a `model_type` litetune assigns to that tower, from the
-names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
+names litert-lm-builder 0.21.0's `get_all_tflite_model_types()` lists; every other section is kept. The new file is read back before it
 is written to `--output`: every section, the metadata included, byte for byte
 against the section it came from. The one change let through: in a bundle that keeps
 TFLiteWeights sections, litert-lm-builder raises the metadata's `min_runtime_version` to

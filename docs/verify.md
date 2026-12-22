@@ -334,7 +334,8 @@ refused.
 **`tokenizer.model` is carried back.** `transformers` 5.x stopped writing it and
 the tokenizer classes stopped exposing `vocab_file`, so the exporter's
 SentencePiece branch never fires and the bundle silently gets an HF tokenizer
-section — losing FST-constrained decoding, which is SentencePiece-only. `tune`
+section — which through LiteRT-LM 0.20.0 lost FST-constrained decoding, SentencePiece-only
+there (0.21.0 builds its tool-call grammar from either tokenizer). `tune`
 copies the file back and records in `metrics.json` whether it managed to.
 
 **`metrics.json` records which device trained the checkpoint.** `tune`

@@ -140,13 +140,11 @@ def _run(
     runtime: FakeRuntime,
     tmp_path: Path,
     monkeypatch,
-    tokenizers: frozenset[str] | Exception = frozenset({"SP_Tokenizer"}),
     model_type: str | None | Exception = None,
     **spec_extra,
 ) -> tuple[int, Path]:
-    """Run the real script against a fake runtime; `tokenizers` is what the
-    bundle's header is read to carry, or what reading it raises; `model_type`
-    the same for its LlmMetadata's model type."""
+    """Run the real script against a fake runtime; `model_type` is the model type
+    the bundle's LlmMetadata is read to carry, or what reading it raises."""
     fake = _fake_litert_lm(runtime)
     monkeypatch.setitem(sys.modules, "litert_lm", fake)
     monkeypatch.setitem(sys.modules, "litert_lm.interfaces", fake.interfaces)
@@ -171,17 +169,11 @@ def _run(
     monkeypatch.setattr(sys, "argv", ["toolpath.py", str(spec_path)])
     script = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")
 
-    def read_header(path):
-        if isinstance(tokenizers, Exception):
-            raise tokenizers
-        return set(tokenizers)
-
     def read_type(path):
         if isinstance(model_type, Exception):
             raise model_type
         return model_type
 
-    script["tokenizer_sections"] = read_header
     script["bundle_model_type"] = read_type
     code = script["main"]()
     return code, out
@@ -241,74 +233,20 @@ def test_the_decoding_mode_reaches_the_runtime(tmp_path, monkeypatch, constraine
     assert args["constrained_decoding_config"] == {"enable": constrained}
 
 
-def test_the_grammar_mode_is_refused_on_a_bundle_with_no_sentencepiece_tokenizer(
-    tmp_path, monkeypatch, capsys
-):
-    """v0.17.1 and v0.18.0 build the grammar only from a SentencePiece tokenizer and, where
-    there is none, logs a warning and decodes without it; v0.16.1 refused. The
-    rows would be grammar-off output reported as grammar on."""
+def test_the_grammar_mode_is_refused_on_a_bundle_typed_lfm2(tmp_path, monkeypatch, capsys):
+    """LiteRT-LM 0.21.0's LFM2 reader logs a warning with constrained decoding on and
+    decodes without a grammar (through 0.20.0 it refused the conversation). Said as
+    that, before any conversation."""
     runtime = FakeRuntime(replies=[_reply("set_colour", {})])
 
-    code, out = _run(
-        runtime,
-        tmp_path,
-        monkeypatch,
-        tokenizers=frozenset({"HF_Tokenizer_Zlib"}),
-        constrained=True,
-    )
-
-    assert code == SCRIPT["CREATE_REFUSED"]
-    assert not out.exists()
-    assert runtime.conversations == [], "refused before any conversation"
-    assert "no SentencePiece tokenizer (HF_Tokenizer_Zlib)" in capsys.readouterr().err
-
-
-def test_the_grammar_off_mode_does_not_need_a_sentencepiece_tokenizer(tmp_path, monkeypatch):
-    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
-
-    code, out = _run(
-        runtime,
-        tmp_path,
-        monkeypatch,
-        tokenizers=frozenset({"HF_Tokenizer_Zlib"}),
-        constrained=False,
-    )
-
-    assert code == 0 and out.exists()
-
-
-def test_a_header_that_cannot_be_read_does_not_pass_as_grammar_on(tmp_path, monkeypatch, capsys):
-    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
-
-    code, _ = _run(
-        runtime, tmp_path, monkeypatch, tokenizers=OSError("truncated"), constrained=True
-    )
-
-    assert code == SCRIPT["CREATE_REFUSED"]
-    assert "OSError: truncated" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    "tokenizers", [frozenset({"SP_Tokenizer"}), frozenset({"HF_Tokenizer_Zlib"})]
-)
-def test_the_grammar_mode_is_refused_on_a_bundle_typed_lfm2(
-    tokenizers, tmp_path, monkeypatch, capsys
-):
-    """LiteRT-LM v0.20's LFM2 reader refuses a conversation with constrained decoding
-    on; later builds decode without a grammar. Said as that, whatever the tokenizer,
-    before any conversation."""
-    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
-
-    code, out = _run(
-        runtime, tmp_path, monkeypatch, tokenizers=tokenizers, model_type="lfm2", constrained=True
-    )
+    code, out = _run(runtime, tmp_path, monkeypatch, model_type="lfm2", constrained=True)
 
     assert code == SCRIPT["CREATE_REFUSED"]
     assert not out.exists()
     assert runtime.conversations == []
     err = capsys.readouterr().err
     assert "the bundle is typed lfm2" in err
-    assert "SentencePiece" not in err
+    assert "0.21.0 logs a warning" in err
 
 
 @pytest.mark.parametrize("carried", ["generic_model", None, OSError("truncated")])
@@ -361,7 +299,6 @@ def _run_needing(runtime, tmp_path, monkeypatch, carried):
             raise carried
         return carried
 
-    script["tokenizer_sections"] = lambda path: {"SP_Tokenizer"}
     script["bundle_model_type"] = read_type
     return script["main"](), out
 
@@ -677,6 +614,25 @@ def test_a_reason_litetune_does_not_read_is_the_runtimes_last_word(log, reason):
     reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
 
     assert reason_of(log) == ("other", reason)
+
+
+@pytest.mark.parametrize("where", ["log", "raised"])
+@pytest.mark.parametrize("quote", [True, False])
+def test_the_grammars_own_refusal_is_named_not_quoted(where, quote):
+    """0.21.0's refusal when a Gemma reader cannot build its tool-call grammar
+    (`llg_constraint_provider.cc:287`) is named as the grammar's on any runtime
+    version, unread as the model's (kind `other`), and its detail is not kept."""
+    reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
+    said = (
+        "E1222 10:00:00.000000 4242 conversation.cc:756] Failed to create the LLGuidance "
+        "tool call constraint provider: detail_from_the_runtime\n"
+    )
+    log, raised = (said, "") if where == "log" else ("", said)
+
+    kind, reason = reason_of(log, quote, raised)
+
+    assert kind == "other"
+    assert reason == "the runtime could not build its tool-call grammar (LLGuidance)"
 
 
 def test_a_conversation_that_cannot_be_created_ends_the_run(tmp_path, monkeypatch):
@@ -1931,7 +1887,10 @@ def test_a_conversation_refused_with_the_grammar_on_is_the_grammars_refusal(
         tmp_path,
         rows_,
         {"unconstrained": _rows(rows_, hits=8), "constrained": _rows(rows_, hits=8)},
-        fail="could not create a conversation with declarations: RuntimeError: SentencePiece",
+        fail=(
+            "could not create a conversation with declarations: RuntimeError: Failed to "
+            "create the LLGuidance tool call constraint provider: x"
+        ),
         fail_modes=("constrained",) if constrained else ("unconstrained",),
         fail_code=4,
     )
@@ -1939,7 +1898,7 @@ def test_a_conversation_refused_with_the_grammar_on_is_the_grammars_refusal(
     if status is not None:
         assert result.status is status
         reason = result.manifest["tool_path"]["modes"]["constrained"]["reason"]
-        assert "SentencePiece" in reason
+        assert "LLGuidance" in reason
         assert any("grammar-on run was not measured" in x for x in result.manifest["limitations"])
     else:
         assert result.status is Status.FAILED_HARNESS
@@ -2356,24 +2315,20 @@ def _fake_builder_with(monkeypatch, sections: list[str]):
 
 
 @pytest.mark.parametrize(
-    ("sections", "refused"),
-    [
-        (["SP_Tokenizer"], False),
-        (["SP_Tokenizer", "HF_Tokenizer_Zlib"], False),
-        (["HF_Tokenizer_Zlib"], True),
-        ([], True),
-    ],
+    "sections",
+    [["SP_Tokenizer"], ["SP_Tokenizer", "HF_Tokenizer_Zlib"], ["HF_Tokenizer_Zlib"], []],
 )
-def test_the_real_header_read_decides_the_grammar_mode(monkeypatch, sections, refused):
-    """Found by mutation: every other test replaces `tokenizer_sections`, so a
-    wrong section name refused every SentencePiece bundle with all green. An
-    unknown section type (99) is skipped, not fatal."""
+def test_the_tokenizer_does_not_decide_the_grammar_mode(monkeypatch, sections):
+    """From LiteRT-LM 0.21.0 the Gemma readers build their tool-call grammar through
+    LLGuidance from whichever tokenizer the bundle carries, so a bundle with no
+    SentencePiece tokenizer is no longer refused the grammar-on mode, read through the
+    real header. An unknown section type (99) is skipped, not fatal."""
     _fake_builder_with(monkeypatch, sections)
     script = _exec(_TOOL_PATH_SCRIPT, "toolpath_header_read")
 
     reason = script["grammar_refusal"]({"constrained": True, "model": "bundle.litertlm"})
 
-    assert (reason is not None) is refused
+    assert reason is None
 
 
 def _fake_builder_with_metadata(monkeypatch, tmp_path, sections: list[tuple[str, bytes]]):

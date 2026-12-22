@@ -514,7 +514,7 @@ def _engine(phone: PhoneGeneration, mode: str) -> dict[str, Any]:
 
 def _no_reply(row: PhoneRow) -> str:
     """Why a row has no reply, without the model's text (`toolpath.reason_of`, unquoted: the
-    sentences it reads were read from litert-lm 0.20.0's source, and this runtime is
+    sentences it reads were read from litert-lm 0.21.0's source, and this runtime is
     `RUNTIME_VERSION`)."""
     if row.conversation_error is not None:
         return f"the runtime did not create the prompt's conversation: {row.conversation_error}"

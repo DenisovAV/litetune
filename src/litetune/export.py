@@ -3501,10 +3501,10 @@ def _audio_carried(
     builder writes them from the tokenizer's `boa_token` and `eoa_token` when it
     exports the audio encoder (`model_ext/gemma4/metadata_builder.py` in
     litert-torch 0.11.1), and LiteRT-LM reads them only when
-    set (`model_data_processor_factory_common.cc:122-129` at v0.20.0), keeping
+    set (`model_data_processor_factory_common.cc:123-130` at v0.21.0), keeping
     its own `<|audio>` and `<audio|>` otherwise (`gemma4_data_processor_config.h:59-62`),
     which are `llm_audio.START_OF_AUDIO` and `END_OF_AUDIO`. Both are read only
-    from a Gemma 4 model type (`model_data_processor_factory_common.cc:107-111`).
+    from a Gemma 4 model type (`model_data_processor_factory_common.cc:108-112`).
     """
     observed: dict[str, Any] = {"artifact": str(artifact)}
     if carried is None or carried.audio is None:

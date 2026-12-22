@@ -3818,12 +3818,13 @@ def _macos_cpu_detail(probe: DeviceProbe) -> str:
 RUNTIME = StageEnv(
     name="runtime",
     requirements=(
-        # 0.20.0, the runtime flutter_edge_ai_litertlm 1.22.0 runs (its CHANGELOG:
-        # `litertlm_dart` 0.20.0+2, `native-v0.20.0`). `verify --lora-file`
-        # attaches a text LoRA per session through its Python API (`LoraRankConfig`,
-        # `LoraConfig`); that works in the 0.20.0 PyPI wheel, while the public
-        # v0.20.0 source stubs it out (`resource_manager.cc`, "Lora is not
-        # supported."). Runtimes are not
+        # 0.21.0, the runtime flutter_edge_ai_litertlm 1.25.0 runs (its CHANGELOG:
+        # `litertlm_dart` 0.21.0, LiteRT-LM 0.21.0; litertlm_dart's: `native-v0.21.0`).
+        # `verify --lora-file` attaches a text LoRA per session through its Python API
+        # (`LoraRankConfig`, `LoraConfig`); that was measured working in the 0.20.0
+        # PyPI wheel, while the public source stubs it out at v0.20.0 and at v0.21.0
+        # (`runtime/framework/resource_management/resource_manager.cc:685` at v0.21.0,
+        # "Lora is not supported."). Runtimes are not
         # assumed to reproduce each other's answers -- 0.17.1 did not reproduce
         # 0.16.1's (MEASUREMENTS.md, "Which runtime a number was taken on") --
         # so every number records the one it ran on.

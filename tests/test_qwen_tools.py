@@ -2,7 +2,7 @@
 
 The facts these hold, and where they were read:
 
-- LiteRT-LM v0.20.0 to v0.20.2 reads a `qwen3`-typed bundle's reply with
+- LiteRT-LM v0.20.0 to v0.21.0 reads a `qwen3`-typed bundle's reply with
   `Qwen3DataProcessor`: the calls between `<tool_call>` and `</tool_call>`, each
   block parsed as JSON by `json_parser.rs` (an object or an array of them, `name`
   and `arguments` or `args`). It has no grammar.

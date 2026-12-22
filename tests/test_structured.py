@@ -761,7 +761,7 @@ class _Runner:
         return False
 
     def send_message_stream(self, prompt, **kwargs):
-        # The binding's own check (`conversation.py:506-516` at 0.20.0).
+        # The binding's own check (`conversation.py:536-546` at 0.21.0).
         if kwargs.get("response_format") is not None:
             assert self.constrained_decoding_config.enable is True
         self.sent.append(kwargs)
@@ -1462,7 +1462,7 @@ def test_agreement_compares_json_values_for_schema_rows(tmp_path, capsys, write_
 # up to the first such reply; `k` of the 4 rows `_run_constrained` writes.
 NOT_ACCEPTED = (
     "{k} of 4 constrained replies are not a JSON value the schema accepts (unterminated JSON "
-    "included: LiteRT-LM 0.20 reports no finish reason, so a reply cut short -- at the cap of "
+    "included: litetune reads no finish reason, so a reply cut short -- at the cap of "
     "256 output tokens or otherwise -- cannot be told apart from one the constraint did not "
     "hold); the first: "
 )
@@ -1705,7 +1705,8 @@ def test_the_section_says_whether_the_constrained_run_applied():
 
 
 # ---------------------------------------------------------------------------
-# which constrained failure is whose: LiteRT-LM 0.20 reports no finish reason
+# which constrained failure is whose: litetune reads no finish reason (LiteRT-LM 0.20
+# reports none; 0.21.0 ends a stream with one, conversation.py:44-67)
 # ---------------------------------------------------------------------------
 
 

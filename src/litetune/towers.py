@@ -1096,7 +1096,7 @@ def drop(spec, work):
 
 def floor_stamped(doc, i):
     """Why a metadata section's bytes changed, when the builder says so itself:
-    litert-lm-builder 0.20.0 rewrites LlmMetadata and EmbeddingMetadata with
+    litert-lm-builder 0.20.0 and 0.21.0 rewrite LlmMetadata and EmbeddingMetadata with
     `min_runtime_version` 0.19.0 whenever the bundle has a TFLiteWeights section
     and the metadata names no version at least that high, whatever
     `weights_in_model_graph` says (`_with_external_weights_min_runtime_version`)."""
