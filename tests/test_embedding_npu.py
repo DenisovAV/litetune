@@ -142,6 +142,20 @@ def test_the_npu_script_compiles_as_python():
     compile(embedding_npu._NPU_SCRIPT, "npu.py", "exec")
 
 
+def test_the_npu_script_packs_with_model_types_the_pinned_builder_knows():
+    # The pack step runs only on the compiler host, so nothing else here reaches it.
+    # litert-lm-builder 0.21.0 has no `TfLiteModelType`; it takes the type as a string.
+    import re
+
+    from litetune.towers import BUILDER_TYPES
+
+    assert "litert-lm-builder==0.21.0" in envs.NPU_QUALCOMM.requirements
+    assert "lb.TfLiteModelType" not in embedding_npu._NPU_SCRIPT
+    calls = re.findall(r"b\.add_tflite_(?:model|weights)\([^,]+, \"(\w+)\"\)", embedding_npu._NPU_SCRIPT)
+    assert calls == ["embedder", "text_encoder", "embedder"]
+    assert set(calls) <= set(BUILDER_TYPES)
+
+
 # ---------------------------------------------------------------------------
 # The environment
 # ---------------------------------------------------------------------------

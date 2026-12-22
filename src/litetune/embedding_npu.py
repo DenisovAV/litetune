@@ -773,9 +773,12 @@ def main(spec):
     b = lb.LitertLmFileBuilder()
     b.add_embedding_metadata(str(parts["meta.pb"]))
     b.add_sentencepiece_tokenizer(str(parts["tok.spm"]))
-    b.add_tflite_model(str(parts["emb.tflite"]), lb.TfLiteModelType.EMBEDDER)
-    b.add_tflite_model(str(compiled), lb.TfLiteModelType.TEXT_ENCODER)
-    b.add_tflite_weights(str(parts["emb.weights"]), lb.TfLiteModelType.EMBEDDER)
+    # Model types go in as strings: litert-lm-builder 0.21.0 dropped its `TfLiteModelType`
+    # enum for capability-scoped proto enums, and takes "embedder" or "text_encoder" as
+    # the same wire values (`_resolve_model_type_str` in litertlm_builder.py).
+    b.add_tflite_model(str(parts["emb.tflite"]), "embedder")
+    b.add_tflite_model(str(compiled), "text_encoder")
+    b.add_tflite_weights(str(parts["emb.weights"]), "embedder")
     packed = work / "packed.litertlm"
     with open(packed, "wb") as f:
         b.build(f)
