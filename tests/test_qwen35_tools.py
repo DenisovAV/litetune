@@ -178,7 +178,21 @@ def _served(messages: list, tools: list, add_generation_prompt: bool) -> str:
     )
 
 
-def _trained(messages: list, tools: list, add_generation_prompt: bool) -> str:
+# The checkpoints' own templates `tune` renders with, and the thinking it hands them
+# (`ModelRules.enable_thinking`): the 0.8B's, which the 2B ships byte for byte, with none,
+# and the 4B's, which the 9B, 27B and 35B-A3B ship byte for byte, with thinking off.
+TRAINED_BY = {
+    "0.8b": (OWN, {}),
+    "4b": (FIXTURES / "qwen3.5-4b-851bf6e.chat_template.jinja", {"enable_thinking": False}),
+}
+
+
+@pytest.fixture(params=sorted(TRAINED_BY))
+def trained_by(request):
+    return TRAINED_BY[request.param]
+
+
+def _trained(trained_by, messages: list, tools: list, add_generation_prompt: bool) -> str:
     """The checkpoint's own template as transformers renders it: content a string."""
     hf = []
     for message in messages:
@@ -186,11 +200,13 @@ def _trained(messages: list, tools: list, add_generation_prompt: bool) -> str:
             hf.append({"role": "tool", "content": json.dumps(message["json"], ensure_ascii=False)})
         else:
             hf.append({k: v for k, v in message.items() if k != "json"})
+    own, thinking = trained_by
     return _transformers(
-        OWN.read_text(encoding="utf-8"),
+        own.read_text(encoding="utf-8"),
         hf,
         tools=tools,
         add_generation_prompt=add_generation_prompt,
+        **thinking,
     )
 
 
@@ -198,12 +214,12 @@ def _trained(messages: list, tools: list, add_generation_prompt: bool) -> str:
 
 
 @pytest.mark.parametrize("name", sorted(ACCEPTED_SHAPES))
-def test_a_prompt_with_declarations_renders_as_training_rendered_it(name, tmp_path):
+def test_a_prompt_with_declarations_renders_as_training_rendered_it(trained_by, name, tmp_path):
     tools = _declared(ACCEPTED_SHAPES[name], tmp_path)
     prompt = "Current date\n\nTurn the flashlight on."
     messages = [{"role": "user", "content": prompt}]
 
-    trained = _trained(messages, tools, add_generation_prompt=True)
+    trained = _trained(trained_by, messages, tools, add_generation_prompt=True)
     served = _served(messages, tools, add_generation_prompt=True)
 
     assert served == trained
@@ -226,7 +242,7 @@ ARGUMENTS = [
 
 
 @pytest.mark.parametrize("args", ARGUMENTS)
-def test_a_call_turn_renders_as_prepare_writes_it(args, tmp_path):
+def test_a_call_turn_renders_as_prepare_writes_it(trained_by, args, tmp_path):
     """The call `prepare` writes is the one both templates write for the same arguments,
     and what follows it in the checkpoint's own template -- the ending `tune` trains a
     call with -- is `<|im_end|>`, the bundle's stop token."""
@@ -239,7 +255,7 @@ def test_a_call_turn_renders_as_prepare_writes_it(args, tmp_path):
         {"role": "assistant", "content": "", "tool_calls": [_turn(ordered)]},
     ]
 
-    trained = _trained(messages, tools, add_generation_prompt=False)
+    trained = _trained(trained_by, messages, tools, add_generation_prompt=False)
     served = _served(messages, tools, add_generation_prompt=False)
 
     assert trained.endswith(
@@ -249,7 +265,7 @@ def test_a_call_turn_renders_as_prepare_writes_it(args, tmp_path):
     assert runtime_calls(written, "qwen35", tools) == [call]
 
 
-def test_the_templates_write_a_boolean_otherwise_and_prepare_writes_json(tmp_path):
+def test_the_templates_write_a_boolean_otherwise_and_prepare_writes_json(trained_by, tmp_path):
     """Why a trained boolean is not the checkpoint's spelling: Jinja2 writes `True`,
     which the runtime hands back as text; MiniJinja, the bundle's renderer, and
     `prepare` write `true`, which it reads as the boolean."""
@@ -260,10 +276,10 @@ def test_the_templates_write_a_boolean_otherwise_and_prepare_writes_json(tmp_pat
         {"role": "assistant", "content": "", "tool_calls": [_turn(call)]},
     ]
 
-    assert "<parameter=on>\nTrue\n</parameter>" in _trained(messages, tools, False)
+    assert "<parameter=on>\nTrue\n</parameter>" in _trained(trained_by, messages, tools, False)
     assert "<parameter=on>\ntrue\n</parameter>" in _served(messages, tools, False)
     assert "<parameter=on>\ntrue\n</parameter>" in render_call(call, "qwen35")
-    reply = _trained(messages, tools, False).split("</think>\n\n")[-1]
+    reply = _trained(trained_by, messages, tools, False).split("</think>\n\n")[-1]
     assert runtime_calls(reply, "qwen35", tools) == [ToolCall("set_timer", {"on": "True"})]
 
 
@@ -284,7 +300,9 @@ def test_a_float_is_written_as_the_bundles_template_writes_it(value, tmp_path):
     assert runtime_calls(written, "qwen35", tools) == [call]
 
 
-def test_what_the_runtime_appends_for_a_tool_response_is_what_training_renders(tmp_path):
+def test_what_the_runtime_appends_for_a_tool_response_is_what_training_renders(
+    trained_by, tmp_path
+):
     """The runtime renders the conversation again and sends what is new: after a
     call, the tool response turn and the next generation prompt, which the
     checkpoint's own template renders there too."""
@@ -298,7 +316,7 @@ def test_what_the_runtime_appends_for_a_tool_response_is_what_training_renders(t
 
     before = _served(history, tools, add_generation_prompt=False)
     after = _served([*history, response], tools, add_generation_prompt=True)
-    trained = _trained([*history, response], tools, add_generation_prompt=True)
+    trained = _trained(trained_by, [*history, response], tools, add_generation_prompt=True)
 
     assert after.startswith(before)
     sent = after[len(before) :]
@@ -309,7 +327,7 @@ def test_what_the_runtime_appends_for_a_tool_response_is_what_training_renders(t
     assert trained.endswith(render_call(call, "qwen35") + "<|im_end|>\n" + sent)
 
 
-def test_two_calls_and_two_responses_render_alike(tmp_path):
+def test_two_calls_and_two_responses_render_alike(trained_by, tmp_path):
     tools = _declared(TIMER, tmp_path)
     first = ToolCall("set_timer", {"label": "tea"})
     second = ToolCall("set_timer", {"label": "eggs"})
@@ -321,7 +339,7 @@ def test_two_calls_and_two_responses_render_alike(tmp_path):
 
     before = _served(history, tools, add_generation_prompt=False)
     after = _served([*history, *responses], tools, add_generation_prompt=True)
-    trained = _trained([*history, *responses], tools, add_generation_prompt=True)
+    trained = _trained(trained_by, [*history, *responses], tools, add_generation_prompt=True)
     both = render_call(first, "qwen35") + "\n" + render_call(second, "qwen35")
 
     sent = after[len(before) :]
@@ -335,7 +353,7 @@ def test_two_calls_and_two_responses_render_alike(tmp_path):
     assert runtime_calls(both, "qwen35", tools) == [first, second]
 
 
-def test_the_next_message_of_a_conversation_is_sent_as_training_renders_it(tmp_path):
+def test_the_next_message_of_a_conversation_is_sent_as_training_renders_it(trained_by, tmp_path):
     tools = _declared(TIMER, tmp_path)
     call = ToolCall("set_timer", {"label": "tea"})
     history = [
@@ -348,7 +366,7 @@ def test_the_next_message_of_a_conversation_is_sent_as_training_renders_it(tmp_p
 
     before = _served(history, tools, add_generation_prompt=False)
     after = _served([*history, nxt], tools, add_generation_prompt=True)
-    trained = _trained([*history, nxt], tools, add_generation_prompt=True)
+    trained = _trained(trained_by, [*history, nxt], tools, add_generation_prompt=True)
 
     sent = after[len(before) :]
     assert after.startswith(before)
@@ -359,7 +377,9 @@ def test_the_next_message_of_a_conversation_is_sent_as_training_renders_it(tmp_p
     assert trained.endswith("It is set.<|im_end|>\n" + sent)
 
 
-def test_text_before_a_call_is_one_newline_in_the_bundles_history_and_two_in_trainings(tmp_path):
+def test_text_before_a_call_is_one_newline_in_the_bundles_history_and_two_in_trainings(
+    trained_by, tmp_path
+):
     """Where the two templates part: a call after text. Training writes no text
     before a call (`tune` holds every call row to the call alone), so this is the
     history's spelling only, and the runtime reads either."""
@@ -371,7 +391,7 @@ def test_text_before_a_call_is_one_newline_in_the_bundles_history_and_two_in_tra
     ]
     written = render_call(call, "qwen35")
 
-    assert "Sure.\n\n" + written in _trained(messages, tools, False)
+    assert "Sure.\n\n" + written in _trained(trained_by, messages, tools, False)
     assert "Sure.\n" + written in _served(messages, tools, False)
     assert "Sure.\n\n" + written not in _served(messages, tools, False)
     assert runtime_calls("Sure.\n\n" + written, "qwen35", tools) == [call]
@@ -693,9 +713,13 @@ def test_prepare_writes_qwen35s_calls_for_qwen35(tmp_path):
         QWEN35,
         "Qwen/Qwen3.5-2B",
         "/hub/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17",
+        "Qwen/Qwen3.5-4B",
+        "Qwen/Qwen3.5-9B",
+        "Qwen/Qwen3.5-27B",
+        "Qwen/Qwen3.5-35B-A3B",
     ],
 )
-def test_the_08b_and_2b_record_the_tool_path(model):
+def test_the_sizes_whose_templates_render_alike_record_the_tool_path(model):
     rules = models.identify(model)
 
     assert rules.family == "qwen-3.5"
@@ -707,8 +731,21 @@ def test_the_08b_and_2b_record_the_tool_path(model):
     assert models.renders_declarations_for(model)[0]
 
 
+def test_the_4bs_template_with_thinking_unset_is_not_what_the_bundle_serves(tmp_path):
+    """What makes the 4B's tool path the 0.8B's is the thinking it is trained with: its
+    template left unset opens a think block the bundle's does not."""
+    tools = _declared(MOBILE_ACTIONS, tmp_path)
+    messages = [{"role": "user", "content": "Turn the flashlight on."}]
+    unset = (TRAINED_BY["4b"][0], {})
+
+    trained = _trained(unset, messages, tools, add_generation_prompt=True)
+
+    assert trained.endswith("<|im_start|>assistant\n<think>\n")
+    assert trained != _served(messages, tools, add_generation_prompt=True)
+
+
 @pytest.mark.parametrize(
-    "model", ["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-0.8B-Base", "Qwen/Qwen3.5-27B"]
+    "model", ["Qwen/Qwen3.5-0.8B-Base", "Qwen/Qwen3.5-4B-Base", "Qwen/Qwen3.5-122B-A10B"]
 )
 def test_another_qwen35_records_no_tool_path(model):
     """Their chat templates are other bytes, or unread; the bundle still carries the config."""

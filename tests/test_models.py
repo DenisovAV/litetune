@@ -1790,7 +1790,7 @@ def test_the_one_family_whose_tool_path_was_measured_carries_it():
     assert renders_declarations_for(FUNCTIONGEMMA) == (True, fg.reason)
 
 
-@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "google/gemma-3-270m-it"])
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B-Base", "google/gemma-3-270m-it"])
 def test_a_family_with_an_entry_and_no_measured_format_says_so(model):
     """Why the answer has three states rather than two.
 

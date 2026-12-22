@@ -1870,7 +1870,9 @@ _QWEN35_TOOL_PATH_REASON = (
     "writes into the bundle, and only on LiteRT-LM 0.19.0 or later. The runtime has no grammar "
     "for it: with constrained decoding on, it decodes unconstrained. Measured on Qwen3.5-0.8B "
     "(MEASUREMENTS.md); recorded too for Qwen3.5-2B, whose chat template is the 0.8B's byte "
-    "for byte; no other Qwen 3.5 checkpoint records one"
+    "for byte, and for Qwen3.5-4B, -9B, -27B and -35B-A3B, whose template differs from it in "
+    "one line, what an unset enable_thinking renders, and renders as it does with thinking "
+    "off, as they are trained; no other Qwen 3.5 checkpoint records one"
 )
 
 # Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` wrote a
@@ -2405,7 +2407,7 @@ RULES: tuple[ModelRules, ...] = (
         wire_format="qwen35",
         tool_path_reason=_QWEN35_TOOL_PATH_REASON,
         tool_path_template=QWEN35_CANONICAL_TEMPLATE,
-        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b)" + _QWEN35_TAIL,),
+        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b|4b|9b|27b|35b-a3b)" + _QWEN35_TAIL,),
         bundle_call_config="qwen35",
         bundle_call_config_reason=_QWEN35_CALL_CONFIG_REASON,
         # The exporter's own case, which LiteRT-LM reads the config in.
