@@ -1113,6 +1113,14 @@ class FakeToolchain:
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "python" and str(args[1]).endswith("litetune_int4_scales.py"):
+            # The int4 block scales script (`int4_scales.SCRIPT`): a bundle with no int4 block
+            # stored with a scale of 0. tests/test_int4_scales.py drives the script itself.
+            Path(args[3]).write_text(
+                json.dumps({"tensors": [], "unmendable": [], "unread": [], "written": False}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and str(args[1]).endswith("repack.py"):
             # This fake has no export environment to run the repack script in:
             # the repack reports that and the export stays a passed, CPU-only one.

@@ -226,11 +226,15 @@ which is not a refusal. The recipe's check is `could_not_check`, so is the run (
 4) unless another recipe failed (exit code 1), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
 
-For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and
-`dynamic_wi4b32_emb8_afp32` before exporting anything: such a bundle does not open on
-LiteRT-LM 0.20.0's CPU, by GPTQ or rounded to nearest
-([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)). The channelwise
-`dynamic_wi4_afp32` opens.
+A block-32 weight's scales are stored as float16, so a block whose largest value is below
+about 2e-7 is stored with a scale of 0, and every code in it is 0. LiteRT-LM 0.20.0's CPU
+refuses to prepare such a weight, and the bundle does not open. After the export
+`convert litertlm` gives each such block its weight's least positive scale, in the file:
+the block is still 0, so the bundle computes the same weights, and it opens.
+`exports[].int4.zero_scales` names the weights and the blocks. A block stored with a scale
+of 0 and a code that is not 0 fails its recipe. Qwen3.5-0.8B has 448 such blocks, in its
+first layer's `linear_attn.in_proj_qkv`
+([measured](../MEASUREMENTS.md#qwen-35-int4-blocks-stored-with-a-scale-of-0)).
 
 `exports[].int4` also records the calibration source (path and sha256), how the rows
 were rendered, the rows and tokens, the GPTQ step's seconds, where they went

@@ -2196,14 +2196,6 @@ _GEMMA3_NO_TOOL_PATH_REASON = (
 )
 
 
-_QWEN35_INT4_BLOCK_REASON = (
-    "a block-32 int4 Qwen 3.5 bundle does not open on LiteRT-LM 0.20.0's CPU: XNNPACK refuses a "
-    "zero scale in one channel of an int4 tensor and the engine fails to allocate tensors, "
-    "rounded to nearest or by GPTQ alike, with the embedding table at int4 or int8. "
-    "dynamic_wi4_afp32 (channelwise int4) opens; int8 is the measured recipe"
-)
-
-
 RULES: tuple[ModelRules, ...] = (
     _gemma4(
         "nemotron-3.5-bolt-e2b",
@@ -2315,8 +2307,6 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="qwen-3.5",
         lora_container_reason=_NO_CONTAINER_NOT_ESTABLISHED,
-        unloadable_recipes=("dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"),
-        unloadable_recipes_reason=_QWEN35_INT4_BLOCK_REASON,
         # Same guard: `Qwen3-5B` would be a Qwen 3, not a Qwen 3.5.
         patterns=(r"qwen-?3-5(?![\db])",),
         min_transformers="5.0.0",
