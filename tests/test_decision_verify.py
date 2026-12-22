@@ -5004,3 +5004,49 @@ def test_a_train_config_without_the_digest_is_a_limitation(split, tmp_path):
 
     (said,) = [t for t in fields["limitations"] if "was not checked" in t]
     assert "records no digest" in said
+
+
+_THINKING_LITERT_LM = (
+    FAKE_LITERT_LM
+    + r"""
+
+import json
+
+
+class ThinkingConfig:
+    def __init__(self, enable_thinking=True, thinking_token_budget=-1):
+        self.enable_thinking = enable_thinking
+
+
+_Plain = Engine
+
+
+class Engine(_Plain):
+    def create_conversation(self, sampler_config=None, max_output_tokens=None, **kwargs):
+        thinking = kwargs.pop("thinking_config", None)
+        assert not kwargs, kwargs
+        with open(os.environ["FAKE_CONVERSATIONS"], "a") as fh:
+            fh.write(json.dumps(None if thinking is None else thinking.enable_thinking) + "\n")
+        return super().create_conversation(sampler_config, max_output_tokens)
+"""
+)
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_scoring_script_opens_every_conversation_as_training_rendered(tmp_path, thinking):
+    """A checkpoint trained with thinking off (`models.trained_thinking`) is asked for it on
+    each conversation; one trained without a setting is handed none."""
+    opened = tmp_path / "conversations.txt"
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    proc, _, _ = _run_engine_script(
+        tmp_path,
+        False,
+        ["text 1 about joy"],
+        OPTIONS,
+        fake_source=_THINKING_LITERT_LM,
+        fake_env={"FAKE_CONVERSATIONS": str(opened)},
+        **extra,
+    )
+    assert proc.returncode == 0, proc.stderr
+    seen = [json.loads(line) for line in opened.read_text().splitlines()]
+    assert seen and all(value == thinking for value in seen)
