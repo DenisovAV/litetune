@@ -349,6 +349,51 @@ September's on both backends, though 4 of 20 GPU rows and 5 of 20 CPU rows retur
 different calls. *First call exact* compares a reply's first call only; comparing every
 call, the `fp32` GPU rows are 13 of 20 exact on 0.18.0 and 14 in September.
 
+### On LiteRT-LM 0.21.0
+
+Measured 2026-12-22 on a Mac mini's CPU (Apple M5 Pro, on which `verify` scores on
+one thread because the CPU has SME2), with the data and flags of *On LiteRT-LM 0.20.0* below: one checkpoint
+per row, tuned once by the change that moves `verify` to litert-lm 0.21.0, then converted
+and verified twice -- by `main` at 290ad40 (`verify` on litert-lm 0.20.0) and by that change
+(`verify` on 0.21.0). Both convert with litert-torch 0.11.1 and litert-lm-builder 0.21.0;
+the change moves the conversion environment's numpy from 2.2.6 to 2.5.5. Every bundle is
+`dynamic_wi8_afp32`, and each pair of bundles has the same size.
+
+| model | 0.20.0 (`main` 290ad40) | 0.21.0 |
+|---|---|---|
+| gemma-3-270m-it | 0.7233 vs 0.7350, +0.0117 | the same |
+| Qwen2.5-0.5B-Instruct | 0.7633 vs 0.7633, 0.0000 | the same |
+| Qwen3-0.6B | 0.7017 vs 0.7017, 0.0000 | 0.7067 vs 0.7017, −0.0050 |
+| Qwen3.5-0.8B | 0.7767 vs 0.7717, −0.0050 | the same |
+| MiniCPM5-1B | 0.7133 vs 0.7150, +0.0017 | 0.7083 vs 0.7150, +0.0067 |
+| functiongemma-270m-it, tool path | 0.9187 vs 0.9234 | 0.9219 vs 0.9234 |
+| gemma-3-270m-it, decision | mode `plain`: agreement 0.9933, mean KL 7.64e-04, twin 3.62e-05 nats | mode `plain`: agreement 0.9900, mean KL 8.51e-04, twin 2.96e-05 nats |
+| Qwen3-0.6B, decision | mode `plain`: agreement 0.9867, mean KL 6.59e-03, twin 1.74e-04 nats | mode `plain`: agreement 0.9767, mean KL 5.58e-03, twin 1.74e-04 nats |
+
+A text cell is candidate vs reference exact match on 600 held-out rows and the cost
+between them; *agreement* is the share of 300 engine rows on which the runtime's top
+option is the reference's. Every run passed on both runtimes, and on both the decision
+self-check said `not dropped` and picked mode `plain`. The gemma-3-270m-it text row is a
+checkpoint of its own, tuned separately from the others. Where a cell differs, the
+difference is inside the interval `verify` printed for it. LiteRT-LM 0.21.0 turns on its
+YNNPACK kernels on the CPU for models other than Gemma by default; these runs left that
+default as it was, and whether it ran in them is not recorded. Text generation, the tool
+path and decisions were re-measured, on the CPU; the GPU, pictures, sound and session
+LoRA were not.
+
+**On a phone's NPU.** litetune's NPU environments now download the Qualcomm SDK 2.5.0,
+which brings QAIRT 2.53.0.261127, and the phone runner is built on LiteRT-LM 0.21.0 with
+QNN 2.53.0 -- the pair `flutter_edge_ai_litertlm` 1.25.0 ships. An EmbeddingGemma int8
+file compiled with it for SM8750 (310,853,632 bytes) and SM8850 (316,391,424 bytes) put
+the text encoder on the NPU as one dispatch op per signature, as the SDK 2.3.0 build of
+the same checkpoint did (311.7 and 316.7 MB). On a Galaxy S25 Ultra's SM8750 NPU its 10-shot
+decider scored a mean 0.9533 over five draws against 0.954 for the reference on 1,350
+vectors; `verify` called it inconclusive, one draw's interval straddling the 0.0100 gate.
+A Gemma 3 270M file compiled for SM8750 (459,163,439 bytes) ran on the same phone: the
+prompt token ids were identical to the reference's on all 30 prompts, every generation
+exited zero with text and no special tokens, and `verify` passed. Its exact match, 0.0000
+against 0.0667 for the reference on 30 rows, is too small a sample to read as a cost.
+
 ### On LiteRT-LM 0.20.0
 
 Measured 2026-11-26 on Linux x86-64 as *On LiteRT-LM 0.19.1* below was, with the same data
