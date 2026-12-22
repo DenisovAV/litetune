@@ -9,10 +9,11 @@ object Llm {
     @JvmStatic external fun create(lib: String, model: String, backend: String, dispatchDir: String,
                                    cacheDir: String, maxNumTokens: Int): Long
     @JvmStatic external fun destroy(handle: Long)
-    /** LiteRT-LM's minimum log severity, numbered as litert_lm/_ffi.py's LogSeverity:
+    /** LiteRT-LM's minimum log severity, numbered as c/engine.h's LiteRtLmLogSeverity:
      * 0 VERBOSE, 1 DEBUG, 2 INFO, 3 WARNING, 4 ERROR, 5 FATAL, 1000 SILENT. */
     @JvmStatic external fun setLogLevel(level: Int)
-    /** The start token's id, or -1. */
+    /** The start token's id; -1 when the engine has none as ids; -2 when the runtime's call
+     * failed (lastError() says why). */
     @JvmStatic external fun startToken(handle: Long): Int
     @JvmStatic external fun tokenize(handle: Long, text: ByteArray): IntArray?
     @JvmStatic external fun detokenize(handle: Long, ids: IntArray): ByteArray?

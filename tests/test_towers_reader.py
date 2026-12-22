@@ -38,7 +38,7 @@ from test_towers import (  # noqa: F401 - toolchain is a fixture
 from litetune.cli import main
 from litetune.towers import BUILDER_TYPES, TowersError, add_towers, drop_towers
 
-# Builder 0.20.0 rewrites metadata that names no min_runtime_version of at least
+# Builders 0.20.0 and 0.21.0 rewrite metadata that names no min_runtime_version of at least
 # 0.19.0 in a bundle with TFLiteWeights sections; this one names it.
 FLOORED_META = GEMMA4_META + 'min_runtime_version: "0.19.0"\n'
 
@@ -235,7 +235,7 @@ def test_externalized_adapter_weights_are_not_read_as_a_graph(tmp_path):
         '\n[[section]]\nmodel_type = "vision_adapter"\nsection_type = "TFLiteWeights"\n'
         'data_path = "Section12_TFLiteWeights_tf_lite_vision_adapter.bin"\n'
     )
-    # Metadata already naming 0.19.0 is what builder 0.20.0 leaves as it is.
+    # Metadata already naming 0.19.0 is what builders 0.20.0 and 0.21.0 leave as it is.
     giver = donor(tmp_path, GEMMA4_E2B_TOML + weights, meta=FLOORED_META)
     result = add_towers(
         sm8850(tmp_path), tmp_path / "o", ["vision"], giver, metadata_from_donor=True
@@ -389,8 +389,10 @@ def test_each_added_towers_settings_are_compared(tmp_path):
 # -- the builder and the host ---------------------------------------------------------
 
 
-def test_builder_types_are_0_19_1s():
-    """The exact result of builder 0.19.1's `get_all_tflite_model_types()`."""
+def test_builder_types_are_0_21_0s():
+    """The exact result of builder 0.21.0's `get_all_tflite_model_types()`
+    (`litertlm_builder.py:490`): 0.19.1's and 0.20.0's plus gen_head, vq_image_decoder
+    and vq_image_embedder."""
     assert BUILDER_TYPES == (
         "acoustic",
         "artisan_text_decoder",
@@ -414,6 +416,7 @@ def test_builder_types_are_0_19_1s():
         "encoder_decoder",
         "end_of_audio",
         "end_of_vision",
+        "gen_head",
         "image_decoder",
         "image_denoiser",
         "image_encoder",
@@ -437,6 +440,8 @@ def test_builder_types_are_0_19_1s():
         "vision_adapter",
         "vision_encoder",
         "vocoder",
+        "vq_image_decoder",
+        "vq_image_embedder",
     )
 
 

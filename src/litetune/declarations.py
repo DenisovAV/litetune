@@ -187,11 +187,11 @@ def _read_as_json(parsed: Any, path: Path) -> tuple[list[Any], str]:
     As given, not sorted. Both renderers print a mapping in the order they are handed it:
     transformers' `tojson` is `json.dumps` without `sort_keys`, and LiteRT-LM's MiniJinja
     `tojson` is `serde_json` built with `preserve_order` (`minijinja_template.rs`,
-    `Cargo.toml`, v0.20.2), with the same `", "` and `": "` separators. So the file a caller
-    writes is the prompt in the order it gives, and the one their application sends has to be
-    that file; sorting it here would train the model on an order the application does not
-    send. Both print every key, so the refusals `_check_renderable` makes where FunctionGemma's
-    two renderers disagree do not apply.
+    `Cargo.toml`, v0.20.2 and v0.21.0), with the same `", "` and `": "` separators. So the
+    file a caller writes is the prompt in the order it gives, and the one their application
+    sends has to be that file; sorting it here would train the model on an order the
+    application does not send. Both print every key, so the refusals `_check_renderable`
+    makes where FunctionGemma's two renderers disagree do not apply.
 
     What is refused: the runtime's own three rules (`_check`) with the name as Qwen's templates
     write it in a call, between quotes unescaped; `QWEN3_DECLARATION_TEXT`; and a number JSON
@@ -450,9 +450,10 @@ _AROUND_THE_TURN = (
 # Text a declaration's strings and keys cannot carry: the model is shown what
 # follows it as something other than this declaration's text -- another
 # declaration, or no declaration at all -- and `tool_names` does not list it.
-# Only `<escape>` of the three escape spellings: the renderers write no other,
-# and FunctionGemma's tokenizer has no token for `<ctrl46>` or `<|"|>`, so in a
-# prompt they are text.
+# Only `<escape>` of the three escape spellings `metrics.ESCAPE_SPELLINGS` reads
+# (`<ctrl46>` among them on the stricter reading it says why it keeps): the renderers
+# write no other, and FunctionGemma's tokenizer has no token for `<ctrl46>` or
+# `<|"|>`, so in a prompt they are text.
 DECLARATION_TEXT = {
     "<escape>": _IN_A_STRING,
     "<start_function_declaration>": _AROUND_A_DECLARATION,

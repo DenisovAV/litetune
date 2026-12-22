@@ -2370,8 +2370,8 @@ def convert_adapter(
     The file is named by its content, `<task>.<8 hex>.lora.tflite`, and never
     rewritten in place: LiteRT-LM caches a loaded adapter by the file's device,
     inode, size and mtime in whole seconds (`GetScopedLoraKey`,
-    resource_manager.cc at v0.20.0) and never unloads one, so a file replaced
-    under the same name within a second could be served stale.
+    resource_manager.cc at v0.20.0 and v0.21.0, L69 at v0.21.0) and never unloads one, so
+    a file replaced under the same name within a second could be served stale.
     """
     from litetune import lora_adapter
 

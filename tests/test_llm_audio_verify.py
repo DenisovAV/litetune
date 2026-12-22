@@ -692,7 +692,7 @@ class _Conversation:
     def __exit__(self, *exc):
         return False
 
-    def send_message_async(self, message):
+    def send_message_stream(self, message):
         self.sent.append(message)
         return iter([{"content": [{"type": "text", "text": "yes"}]}])
 

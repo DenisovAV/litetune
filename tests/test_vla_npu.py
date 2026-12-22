@@ -355,6 +355,16 @@ def test_the_compiler_is_the_boards_litert_and_the_sdk_comes_from_its_exact_file
     assert wheels.gaps(env.requirements, linux) == []
 
 
+def test_the_board_sdk_is_checked_for_its_two_qnn_libraries_only():
+    """2.4.1's compiler plugin ships in ai-edge-litert's wheel, not in its SDK, so no
+    vendors/qualcomm/compiler path is required of the SDK; and only the QAIRT download's
+    skip is cleared, 2.4.1's setup.py reading no other variable for it."""
+    libs = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang"
+    assert envs.NPU_VLA.installed_files == (f"{libs}/libQnnHtp.so", f"{libs}/libQnnSystem.so")
+    assert not any("vendors/qualcomm/compiler" in p for p in envs.NPU_VLA.installed_files)
+    assert dict(envs.NPU_VLA.provision_variables) == {"SKIP_SDK_DOWNLOAD": ""}
+
+
 def test_the_environment_is_claimed_in_the_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
     envs.NPU_VLA.path.mkdir(parents=True)

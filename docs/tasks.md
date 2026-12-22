@@ -73,9 +73,10 @@ for any text task: litetune does not put the schema into it.
   the reference's decode limit; the manifest records it. A reply that is not a JSON value the schema accepts (empty,
   not JSON, unterminated or cut at the cap, or a value the schema rejects) is recorded as
   observed: scored as wrong, counted in `schema_valid` and `not_accepted`, and
-  the first one quoted. LiteRT-LM 0.20 reports no finish reason, so a reply cut
-  short cannot be told apart from one the constraint did not hold, and `verify`
-  does not try. Such replies, and conforming replies that fail a liveness check
+  the first one quoted. LiteRT-LM 0.20 reports no finish reason; 0.21.0 ends a
+  stream with a message that carries one (`conversation.py:44-67`), which `verify`
+  does not read, so a reply cut short is not told apart from one the constraint
+  did not hold. Such replies, and conforming replies that fail a liveness check
   (a leaked special token, a degenerate repetition), fail the check
   `constrained run held the schema`; a run that does not complete, including
   one that exits non-zero or is killed after writing every reply, leaves it
@@ -157,11 +158,11 @@ writes `null`; the rest is as for Gemma 4. Bolt E4B's chat template is E2B's byt
 fp32, int8 and int4, and E4B at int8
 ([MEASUREMENTS.md](../MEASUREMENTS.md#nemotron-35-bolt-e2b-through-the-runtimes-tool-path)).
 Gemma 4's repository ships no `tokenizer.model`, so its bundle carries a Hugging Face
-tokenizer, and LiteRT-LM 0.20.0, as its default build compiles it (the PyPI wheel `verify`
-runs), builds its tool-call grammar from a SentencePiece one only: `verify` reports the
-grammar-on mode as not measured, and on that build an app that turns constrained decoding
-on gets the grammar-off decoding `verify` measured. A build with LiteRT-LM's LLGuidance
-constraints instead builds the grammar from any tokenizer; none was measured here.
+tokenizer. Through LiteRT-LM 0.20.0 the default build (the PyPI wheel `verify` runs)
+built its tool-call grammar from a SentencePiece one only, so `verify` reported the
+grammar-on mode as not measured. From 0.21.0 the Gemma 4 reader builds the grammar
+through LLGuidance from whichever tokenizer the bundle carries
+(`gemma4_data_processor.cc:115-151` at v0.21.0), and `verify` runs that mode too.
 
 LFM2 and LFM2.5's runtime renders the declarations through the bundle's chat
 template too, and reads the calls of a reply as a Python list between
@@ -172,9 +173,10 @@ one that is typed otherwise. A checkpoint trained with
 which renders the declarations as the checkpoint's own does, and ships merged, as
 Gemma 4's does. LFM2.5-1.2B-Instruct and -1.2B-Thinking, and LFM2-2.6B and -2.6B-Exp,
 ship LFM2.5-350M's and LFM2-700M's chat template byte for byte and have not been run on
-this path themselves. LiteRT-LM's LFM2 reader has no grammar: 0.20 refuses a conversation
-with constrained decoding on, so `verify` reports the grammar-on mode as not
-measured, and an app on 0.20 that turns it on gets no conversation. LFM2.5-2.6B, whose prompt opens a think block, is typed `lfm2`
+this path themselves. LiteRT-LM's LFM2 reader has no grammar: with constrained decoding
+on, 0.21.0 logs a warning and decodes without one (`lfm2_data_processor.cc:52-55`), where
+0.20 refused the conversation, so `verify` reports the grammar-on mode as not measured,
+and an app on 0.21.0 that turns it on gets decoding without a grammar. LFM2.5-2.6B, whose prompt opens a think block, is typed `lfm2`
 but records no call format. LFM2.5-350M and LFM2-700M are measured
 ([MEASUREMENTS.md](../MEASUREMENTS.md#lfm2-and-lfm25-through-the-runtimes-tool-path)).
 
@@ -466,8 +468,8 @@ What each stage does differently for a decision:
   replaces, the lowest threshold whose calibration rows erred at most 5 %, sat
   on the budget's edge
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-abstain-threshold-certified)).
-  A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1
-  and 0.20.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
+  A self-check still distinguishes the old #3561 behavior: on LiteRT-LM 0.19.1,
+  0.20.0 and 0.21.0 it says `not dropped` and selects mode `plain`; on 0.18.0 it says `dropped`
   and selects the compatibility mode `once`.
 - **bundle** writes the decision and its calibration into the `.litertlm` as a
   `litetune.decision` section when verify passed or was inconclusive. With any
@@ -539,8 +541,8 @@ What has and has not been measured:
   litert-lm 0.18.0 on both and 0.19.0 on the B390
   ([MEASUREMENTS.md](../MEASUREMENTS.md#why-the-decision-failed-on-intel-arc)). It is measured against
   the float reference on LiteRT-LM 0.18.0, on one unreleased nightly with the #3561
-  fix, and in mode `plain` on 0.19.1 and 0.20.0 only (MEASUREMENTS.md, "On LiteRT-LM
-  0.19.1" and "On LiteRT-LM 0.20.0"). On a Mac CPU with SME2 it scores on one thread
+  fix, and in mode `plain` on 0.19.1, 0.20.0 and 0.21.0 only (MEASUREMENTS.md, "On LiteRT-LM
+  0.19.1", "On LiteRT-LM 0.20.0" and "On LiteRT-LM 0.21.0"). On a Mac CPU with SME2 it scores on one thread
   ([Which runtime each version measures on](reference.md#which-runtime-each-version-measures-on)). On another runtime, `verify` needs `--float-twin` to say more than
   "could not check". One phone, a Galaxy S24, scored three bundles on its CPU
   and GPU with a port of verify's runtime scoring: SST-5's agreed with the

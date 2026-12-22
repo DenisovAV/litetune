@@ -7,7 +7,8 @@ per session or conversation). This module holds what both sides must agree on,
 in plain Python, so the parent process can check it without a stage environment:
 
 - **The slots.** The runtime recognises a LoRA input by name alone
-  (`kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0):
+  (`kLoRAInputNamePattern`, runtime/util/lora_util.cc at v0.20.0 and v0.21.0, L45-L49
+  at v0.21.0):
   `lora_atten_{q,k,v,o}_{a,b}_prime_weight_<layer>`. Attention only. It copies
   each adapter tensor whose name matches an input after checking nothing but
   its byte size (`LoRA::Init`, runtime/components/lora.cc), and zero-fills, with
@@ -26,9 +27,9 @@ in plain Python, so the parent process can check it without a stage environment:
   the same only when there is one group (Gemma 3 270M and 1B).
 - **The rank.** One per base: the engine takes one text rank. An adapter of
   rank r <= R is zero-padded to R -- zero columns in `a_prime`, zero rows in
-  `b_prime`, an exact identity. The 0.20.0 wheel's library carries error
+  `b_prime`, an exact identity. The 0.20.0 and 0.21.0 wheels' libraries carry error
   strings for an adapter whose `lora_rank` metadata differs from the engine's
-  and for a rank that is not a multiple of 4 (strings in liblitert-lm 0.20.0;
+  and for a rank that is not a multiple of 4 (strings in liblitert-lm 0.20.0 and 0.21.0;
   neither refusal has been observed here), so the file says R, not r.
 - **The file.** A TFLite flatbuffer (identifier `TFL3`) with one subgraph of
   tensors named as the slots, each tensor's `Buffer` giving the `offset` and
@@ -105,7 +106,7 @@ SLOT_NAME_RE = re.compile(r"lora_atten_(q|k|v|o)_(a|b)_prime_weight_(\d+)")
 
 ALIGNMENT = 64 * 1024
 # The slot ranks a base may be exported with: multiples of 4, as an error string
-# in the 0.20.0 library asks. Only rank 16 has been measured.
+# in the 0.20.0 and 0.21.0 libraries asks. Only rank 16 has been measured.
 SLOT_RANKS = (4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_SLOT_RANK = 16
 # The JSON litetune writes into an adapter, of which a decision's payload is
@@ -135,7 +136,7 @@ def check_slot_rank(rank: int) -> int:
     if rank not in SLOT_RANKS:
         raise LoraError(
             f"a base's LoRA slot rank must be one of {list(SLOT_RANKS)} (multiples of 4, as "
-            f"LiteRT-LM 0.20.0's library asks), got {rank}"
+            f"LiteRT-LM 0.21.0's library asks), got {rank}"
         )
     return rank
 

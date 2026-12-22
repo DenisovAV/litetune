@@ -1,6 +1,6 @@
 """Parity of MLP LoRA slots on a real LiteRT-LM: a guard on undocumented runtime behaviour.
 
-MLP slots (`lora.MLP_SLOT_OFFSETS`) are bound because LiteRT-LM v0.20.0 matches
+MLP slots (`lora.MLP_SLOT_OFFSETS`) are bound because LiteRT-LM v0.20.0 and v0.21.0 match
 LoRA inputs by name and byte size only. Nothing documents that, so a runtime
 release could stop doing it -- and a slot it stopped binding would be zero-filled
 and the model would still answer, as the attention-only one. This test scores

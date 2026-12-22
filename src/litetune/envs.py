@@ -3027,8 +3027,8 @@ class StageEnv:
     pip_options: tuple[str, ...] = field(default=())
     # Variables set for the `pip install` only, `(name, value)`.
     provision_variables: tuple[tuple[str, str], ...] = field(default=())
-    # Glob patterns, relative to the environment, that must each match a file once pip
-    # has finished: a package whose own build can fail quietly is not ready without them.
+    # Glob patterns, relative to the environment, that must each match a non-empty file once
+    # pip has finished: a package whose own build can fail quietly is not ready without them.
     installed_files: tuple[str, ...] = field(default=())
     # What a missing `installed_files` match usually means, said after pip's own output. Not
     # part of `identity`: it changes no file the environment holds.
@@ -3092,8 +3092,16 @@ class StageEnv:
         return [replaced.get(r, r) for r in self.requirements]
 
     def missing_installed_files(self) -> list[str]:
-        """The `installed_files` patterns that match no regular file in this environment."""
-        return [p for p in self.installed_files if not any(m.is_file() for m in self.path.glob(p))]
+        """The `installed_files` patterns that match no non-empty regular file here.
+
+        Empty counts as missing: an extraction that died after opening its output leaves a
+        file of no bytes, and a library of no bytes loads nothing.
+        """
+        return [
+            p
+            for p in self.installed_files
+            if not any(m.is_file() and m.stat().st_size > 0 for m in self.path.glob(p))
+        ]
 
     @property
     def path(self) -> Path:
@@ -3362,7 +3370,7 @@ class StageEnv:
                     said = redact_text((proc.stdout or "") + (proc.stderr or ""))
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
-                        f"{', '.join(missing)} matched nothing under {self.path}, so the "
+                        f"{', '.join(missing)} matched no non-empty file under {self.path}, so the "
                         f"environment is not ready. {self.installed_files_why}"
                         f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
                     )
@@ -3818,17 +3826,18 @@ def _macos_cpu_detail(probe: DeviceProbe) -> str:
 RUNTIME = StageEnv(
     name="runtime",
     requirements=(
-        # 0.20.0, the runtime flutter_edge_ai_litertlm 1.22.0 runs (its CHANGELOG:
-        # `litertlm_dart` 0.20.0+2, `native-v0.20.0`). `verify --lora-file`
-        # attaches a text LoRA per session through its Python API (`LoraRankConfig`,
-        # `LoraConfig`); that works in the 0.20.0 PyPI wheel, while the public
-        # v0.20.0 source stubs it out (`resource_manager.cc`, "Lora is not
-        # supported."). Runtimes are not
+        # 0.21.0, the runtime flutter_edge_ai_litertlm 1.25.0 runs (its CHANGELOG:
+        # `litertlm_dart` 0.21.0, LiteRT-LM 0.21.0; litertlm_dart's: `native-v0.21.0`).
+        # `verify --lora-file` attaches a text LoRA per session through its Python API
+        # (`LoraRankConfig`, `LoraConfig`); that was measured working in the 0.20.0
+        # PyPI wheel, while the public source stubs it out at v0.20.0 and at v0.21.0
+        # (`runtime/framework/resource_management/resource_manager.cc:685` at v0.21.0,
+        # "Lora is not supported."). Runtimes are not
         # assumed to reproduce each other's answers -- 0.17.1 did not reproduce
         # 0.16.1's (MEASUREMENTS.md, "Which runtime a number was taken on") --
         # so every number records the one it ran on.
-        "litert-lm==0.20.0",
-        "numpy==2.0.2",  # last of the 2.0 line; `<2.1` is a bound, not a pin
+        "litert-lm==0.21.0",
+        "numpy==2.5.5",
     ),
     # litert-lm dlopen()s a native library that links vulkan unconditionally,
     # even for the CPU backend. Without it every invocation -- `--help`
@@ -3861,7 +3870,7 @@ EXPORT = StageEnv(
         # The version `TRAIN` pins, so a checkpoint is exported by the
         # transformers that trained it; unpinned, it resolved to 5.17.0.
         "transformers==5.27.1",
-        "numpy==2.2.6",
+        "numpy==2.5.5",
     ),
     system_requirements=("libvulkan1",),
 )
@@ -3918,7 +3927,7 @@ TRAIN_VISION = StageEnv(
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     ),
 )
 
@@ -3932,7 +3941,7 @@ TRAIN_AUDIO = StageEnv(
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
-        "pillow==12.3.0",
+        "pillow==13.0.0",
     ),
 )
 
@@ -3984,53 +3993,81 @@ EMBED_TRAIN = StageEnv(
     ),
 )
 
-# `convert litertlm --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin. The
-# plugin and `apply_plugin_main` ship in ai-edge-litert's Linux x86-64 wheels only.
+# `convert litertlm --npu` (embedding_npu): LiteRT's AOT compiler with the Qualcomm plugin, on
+# Linux x86-64. `apply_plugin_main` ships in ai-edge-litert's Linux x86-64 wheels; from 2.5.0 the
+# Qualcomm compiler plugin does not ship in the wheel but in ai-edge-litert-sdk-qualcomm, and
+# `ai_edge_litert.aot.core.common.get_resource` finds it there (it looks under the installed
+# `ai_edge_litert_sdk_*` packages before the wheel's own `vendors/`).
 #
-# ai-edge-litert-sdk-qualcomm 2.3.0 is published as a source distribution only. Its
-# setup.py downloads QAIRT 2.50.0.260828 from Qualcomm's software center while it builds
-# -- the QAIRT that flutter_edge_ai's Qualcomm dispatch and its QNN runtime pin are built
-# against. That download is trusted on TLS alone, and the QAIRT libraries it unpacks are
-# loaded by the compiler at compile time. The same setup.py prints an error and carries
-# on when the download or the extraction fails, and skips the download whenever
-# SKIP_SDK_DOWNLOAD is set to anything non-empty. So the variable is cleared for the
-# install, pip keeps no wheel it built from the sdist (`--no-cache-dir`; a cached one
-# would be reused without its download), and the install is followed by a check that the
-# two QNN libraries the compiler loads are there (`installed_files`). The sdist is
-# installed from its exact file, checked against the sha256 PyPI listed for it on
-# 2026-10-31; everything else must come as a wheel (`--only-binary=:all:`).
+# ai-edge-litert-sdk-qualcomm 2.5.0 is published as a source distribution only. Its setup.py
+# downloads two things while it builds: QAIRT 2.53.0.261127 from Qualcomm's software center
+# (`QAIRT_URL`) -- the QAIRT 2.53.0 flutter_edge_ai's Qualcomm NPU runs on (litertlm_dart's
+# CHANGELOG, `## 0.21.0-dev.20261214`: Maven `qnn-runtime` 2.53.0) -- and the compiler plugin from
+# storage.googleapis.com/litert/binaries/2.5.0/litert_prebuilts.zip, each file checked against a
+# sha256 the sdist carries (`_LITERT_PREBUILTS_PIN`). The QAIRT download is trusted on TLS alone,
+# and when it or its extraction fails the setup.py prints an error and carries on; it is skipped
+# whenever SKIP_SDK_DOWNLOAD is non-empty. The plugin download is not checked when
+# LITERT_PREBUILTS_URL names another archive and may be skipped when LITERT_PREBUILTS_OPTIONAL is
+# set. So the three are cleared for the install, pip keeps no wheel it built from the sdist
+# (`--no-cache-dir`; a cached one would be reused without its downloads), and the install is
+# followed by a check that the plugin and the four QNN libraries it links are there and not
+# empty (`installed_files`): libLiteRtCompilerPlugin_Qualcomm.so's DT_NEEDED, in both the 2.5.0
+# and the 2026-12-21 nightly prebuilt (llvm-readelf -d, 2026-12-22), are libQnnHtp.so,
+# libQnnIr.so, libQnnLpai.so and libQnnSystem.so. QAIRT 2.53.0.261127 has no separate HTP
+# prepare library for x86-64 Linux to load (`lib/x86_64-linux-clang` holds libHtpPrepare.so, the
+# same size as libQnnHtp.so, and no libQnnHtpPrepare.so; its zip listing, 2026-12-22), and the
+# plugin names no such file.
+# The sdist is installed from its exact file, checked against the sha256 PyPI lists for it
+# (read 2026-12-22); everything else must come as a wheel (`--only-binary=:all:`).
 #
-# ai-edge-litert's own `npu-sdk` extra asks for the SDK as ~=0.2.0, which is why the SDK
-# is pinned by name here. The plugin dlopen()s libc++ and libatomic; when one is missing
-# it loads no plugin and says only that.
-NPU_SDK_SDIST_SHA256 = "314831893c060a26f76691747d112a5553d45db3752341a07cbf56d0d6dee638"
+# ai-edge-litert's own `npu-qualcomm` extra asks for the SDK of its own version; the SDK is pinned
+# by name here so that its install can be the sdist above. The plugin dlopen()s libc++ and
+# libatomic; when one is missing it loads no plugin and says only that.
+NPU_SDK_SDIST_SHA256 = "5c1ae8dd930c220e9c696b97a4f5389eb23ab4b68511abfa37df37419247fdd8"
 NPU_SDK_SDIST_URL = (
-    "https://files.pythonhosted.org/packages/72/01/"
-    "617db22b6ea29435db882608f6c753a79a1dd4287c01081aa1318144df2e/"
-    "ai_edge_litert_sdk_qualcomm-2.3.0.tar.gz"
+    "https://files.pythonhosted.org/packages/67/cd/"
+    "001e84e54b9a1cfaf2c2e3b9a8d76ac79e56f493b805eaa624b8ea520a04/"
+    "ai_edge_litert_sdk_qualcomm-2.5.0.tar.gz"
 )
 # ai-edge-litert-sdk-qualcomm's setup.py: when its download of QAIRT fails it prints the error
-# and builds the package without QAIRT (2.4.1's `_download_and_extract`, 2026-12-21). On a Linux
-# machine one such install finished without QAIRT; the same command run again there installed it.
+# and builds the package without QAIRT (2.4.1's `_download_and_extract`, 2026-12-21; 2.5.0's is
+# the same). On a Linux machine one such install finished without QAIRT; the same command run
+# again there installed it.
 _QAIRT_DOWNLOAD = (
     "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
     "software center while it builds, and when that download fails it builds without it and "
     "says so only in output pip keeps quiet. Run the command again; it builds the environment "
     "anew."
 )
-_NPU_SDK_LIBS = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang"
+_NPU_SDK_PACKAGE = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm"
+_NPU_SDK_LIBS = f"{_NPU_SDK_PACKAGE}/data/lib/x86_64-linux-clang"
+_NPU_SDK_VARIABLES = (
+    ("SKIP_SDK_DOWNLOAD", ""),
+    ("LITERT_PREBUILTS_URL", ""),
+    ("LITERT_PREBUILTS_OPTIONAL", ""),
+)
+_NPU_SDK_QNN_FILES = (
+    f"{_NPU_SDK_LIBS}/libQnnHtp.so",
+    f"{_NPU_SDK_LIBS}/libQnnSystem.so",
+)
+_NPU_SDK_FILES = (
+    *_NPU_SDK_QNN_FILES,
+    f"{_NPU_SDK_LIBS}/libQnnIr.so",
+    f"{_NPU_SDK_LIBS}/libQnnLpai.so",
+    f"{_NPU_SDK_PACKAGE}/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so",
+)
 NPU_QUALCOMM = StageEnv(
     name="npu-qualcomm",
     requirements=(
-        "ai-edge-litert==2.3.0",
-        "ai-edge-litert-sdk-qualcomm==2.3.0",
-        "litert-lm-builder==0.18.0",
-        "flatbuffers==25.12.19",
+        "ai-edge-litert==2.5.0",
+        "ai-edge-litert-sdk-qualcomm==2.5.0",
+        "litert-lm-builder==0.21.0",
+        "flatbuffers==26.12.11",
     ),
     system_requirements=("libc++1", "libatomic1"),
     install_as=(
         (
-            "ai-edge-litert-sdk-qualcomm==2.3.0",
+            "ai-edge-litert-sdk-qualcomm==2.5.0",
             f"ai-edge-litert-sdk-qualcomm @ {NPU_SDK_SDIST_URL}#sha256={NPU_SDK_SDIST_SHA256}",
         ),
     ),
@@ -4039,47 +4076,67 @@ NPU_QUALCOMM = StageEnv(
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-qualcomm",
     ),
-    provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
-    installed_files=(f"{_NPU_SDK_LIBS}/libQnnHtp.so", f"{_NPU_SDK_LIBS}/libQnnSystem.so"),
+    provision_variables=_NPU_SDK_VARIABLES,
+    installed_files=_NPU_SDK_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu` of an LLM checkpoint (llm_npu): litert-torch's `npu_export` stage 4,
-# the Qualcomm compile; stages 1-3 run in EXPORT. Its own because litert-torch 0.11.1 requires
-# ai-edge-litert 2.4.1, whose Qualcomm SDK (ai-edge-litert-sdk-qualcomm 2.4.1) downloads QAIRT
-# 2.52.0.261104, and a compiled file must match the QAIRT 2.50.0.260828 of the runtime the app
-# loads (NPU_QUALCOMM): the older exporter's compile step, plus that SDK as
-# NPU_QUALCOMM installs it, from its exact sdist. Not `--only-binary=:all:` as there: the
-# export toolchain's dependency closure is not all wheels. The compiler plugin itself comes
-# with ai-edge-litert-nightly's Linux x86-64 wheel.
+# the Qualcomm compile; stages 1-3 run in EXPORT. Its own because litert-torch 0.11.1 (EXPORT)
+# requires ai-edge-litert `<2.5.0`, whose Qualcomm SDK downloads QAIRT 2.52, and the compiled file
+# is for the QAIRT 2.53 of the runtime the app loads (NPU_QUALCOMM). So the compile step is
+# litert-torch-nightly's, on ai-edge-litert-nightly and the Qualcomm SDK nightly of the same day:
+# that SDK downloads the same QAIRT 2.53.0.261127 as NPU_QUALCOMM's, and the compiler plugin of
+# that day's prebuilt archive (`litert_prebuilts_20261221.zip`), checked by sha256 as there. The
+# versions are what `uv pip compile` (uv 0.13.1, 2026-12-22) resolved for Python 3.12 on
+# manylinux_2_28 x86-64 from those three and the toolchain pins; the SDK is installed from its
+# exact sdist. Not `--only-binary=:all:` as NPU_QUALCOMM: the export toolchain's dependency
+# closure is not all wheels. Neither litert-lm nor litert-lm-builder is here:
+# litert-torch-nightly and litert-quantizer-nightly require litert-lm-builder-nightly
+# (`Requires-Dist`), which installs the same top-level `litert_lm_builder/` package, so a
+# second builder distribution would overwrite it file by file; and the compile half imports
+# litert_torch, ai_edge_litert, litert_lm_builder, transformers, flatbuffers and numpy, not the
+# runtime (`_NPU_LLM_SCRIPT`).
+NPU_LLM_SDK_SDIST_SHA256 = "3b77d27609d803a5263236dae7e094202d626005237fcd0a787a4dd23a5a3029"
+NPU_LLM_SDK_SDIST_URL = (
+    "https://files.pythonhosted.org/packages/66/7f/"
+    "53b0caf46a8125486623c173c54d58147ac3177224cf331817fd645fcf89/"
+    "ai_edge_litert_sdk_qualcomm_nightly-2.6.0.dev20261221.tar.gz"
+)
 NPU_LLM = StageEnv(
     name="npu-llm",
-    # flatbuffers pinned as NPU_QUALCOMM pins it.
     requirements=(
-        "litert-torch-nightly==0.10.0.dev20260926",
-        "litert-lm==0.18.0",
-        "litert-lm-builder==0.18.0",
-        "ai-edge-litert-nightly==2.3.0.dev20260925",
-        "ai-edge-quantizer-nightly==0.10.0.dev20260926",
-        "litert-converter==0.4.0",
-        "transformers==5.16.1",
-        "numpy==2.0.2",
-        "ai-edge-litert-sdk-qualcomm==2.3.0",
-        "flatbuffers==25.12.19",
+        "litert-torch-nightly==0.12.0.dev20261221",
+        "litert-lm-builder-nightly==0.22.0.dev20261221",
+        "ai-edge-litert-nightly==2.6.0.dev20261221",
+        "litert-quantizer-nightly==0.14.0.dev20261222",
+        "litert-converter==0.7.0",
+        "transformers==5.27.1",
+        "numpy==2.5.5",
+        "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+        "flatbuffers==26.12.11",
     ),
     system_requirements=("libvulkan1", "libc++1", "libatomic1"),
-    install_as=NPU_QUALCOMM.install_as,
-    pip_options=("--no-cache-dir",),
-    provision_variables=NPU_QUALCOMM.provision_variables,
-    installed_files=NPU_QUALCOMM.installed_files,
+    install_as=(
+        (
+            "ai-edge-litert-sdk-qualcomm-nightly==2.6.0.dev20261221",
+            "ai-edge-litert-sdk-qualcomm-nightly @ "
+            f"{NPU_LLM_SDK_SDIST_URL}#sha256={NPU_LLM_SDK_SDIST_SHA256}",
+        ),
+    ),
+    pip_options=("--no-cache-dir", "--no-binary=ai-edge-litert-sdk-qualcomm-nightly"),
+    provision_variables=_NPU_SDK_VARIABLES,
+    installed_files=_NPU_SDK_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
 # `convert litertlm --npu QCS8275` of a VLA policy (vla_npu): the compiler of the LiteRT the
 # policy's graph is exported with (VLA_LITERT_EXPORT) and a Linux board installs, ai-edge-litert
 # 2.4.1. Its Qualcomm SDK downloads QAIRT 2.52.0.261104, the runtime the board then needs. Its own
-# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.50 of the phone apps. Installed as NPU_QUALCOMM
-# is: the SDK from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
+# because NPU_QUALCOMM and NPU_LLM hold the QAIRT 2.53 of the phone apps, and the board runs
+# 2.4.1's runtime. What ran on the board (2026-12-21) was a hand-edited graph; the
+# file this environment compiles has not run on it. Installed as NPU_QUALCOMM is: the SDK
+# from its exact sdist, checked against the sha256 PyPI lists, everything else a wheel.
 NPU_VLA_SDK_SDIST_SHA256 = "de0ad35575240037b3bc1acec620b89de4808e68a64f49450aac22e2df87dbc3"
 NPU_VLA_SDK_SDIST_URL = (
     "https://files.pythonhosted.org/packages/6f/2c/"
@@ -4102,9 +4159,15 @@ NPU_VLA = StageEnv(
             f"{NPU_VLA_SDK_SDIST_URL}#sha256={NPU_VLA_SDK_SDIST_SHA256}",
         ),
     ),
-    pip_options=NPU_QUALCOMM.pip_options,
-    provision_variables=NPU_QUALCOMM.provision_variables,
-    installed_files=NPU_QUALCOMM.installed_files,
+    pip_options=(
+        "--no-cache-dir",
+        "--only-binary=:all:",
+        "--no-binary=ai-edge-litert-sdk-qualcomm",
+    ),
+    provision_variables=(("SKIP_SDK_DOWNLOAD", ""),),
+    # 2.4.1's compiler plugin ships in ai-edge-litert's wheel, not in its SDK, and what that
+    # plugin links was not read here, so only the two QNN libraries are checked.
+    installed_files=_NPU_SDK_QNN_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
@@ -4123,63 +4186,90 @@ NPU_VLA = StageEnv(
 # banking77 checkpoint tuned that day, five of the six sections of the int8 and int4 files were
 # byte for byte 0.18.0's, the metadata differing in the min_runtime_version 0.21.0 stamps on a
 # bundle with TFLiteWeights sections, and LiteRT-LM 0.20.0 gave bit-identical embeddings of 40
-# texts for both (measurements/2026-12-20-llm-stack-update). numpy 2.0.2 has no wheel for
-# Python 3.13 or later (`wheels`), so this environment installs on 3.12 at the newest. protobuf
+# texts for both (measurements/2026-12-20-llm-stack-update). numpy moved from 2.0.2, which has
+# no wheel for Python 3.13 or later, to 2.5.5 on 2026-12-22, which has them for 3.12 to 3.14 and
+# none below 3.12 (`wheels`). protobuf
 # is pinned because litert_lm_builder serialises the metadata with it. ai-edge-litert 2.3.0
-# rather than EXPORT's version: its schema module is the one the Intel compile environment
-# (`NPU_INTEL`) reads the cut with.
+# rather than EXPORT's version: its schema module, which writes the Intel cut, is byte for byte
+# the one ai-edge-litert 2.5.0 in the Intel compile environment (`NPU_INTEL`) reads it with
+# (`schema_py_generated.py` of both win_amd64 cp312 wheels, compared 2026-12-22).
 EMBED_EXPORT = StageEnv(
     name="embed-export",
     requirements=(
         "litert-lm-builder==0.21.0",
         "absl-py==2.5.1",
-        "numpy==2.0.2",
-        "huggingface-hub==1.33.0",
-        "protobuf==7.36.2",
-        "flatbuffers==25.12.19",
+        "numpy==2.5.5",
+        "huggingface-hub==2.8.0",
+        "protobuf==7.37.1",
+        "flatbuffers==26.12.11",
         "ai-edge-litert==2.3.0",
     ),
 )
 
 # `convert litertlm --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO
-# plugin, on the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
-# environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
-# wheel below Python 3.12 (`wheels`), and EMBED_EXPORT's numpy 2.0.2 none from 3.13: the Intel
-# convert, which needs both, runs on Python 3.12 exactly.
+# plugin, on the Windows x86-64 machine litetune runs on. The versions are what `uv pip compile`
+# (uv 0.13.1, 2026-12-22) resolved for Python 3.12 on x86_64-pc-windows-msvc from
+# ai-edge-litert 2.5.0, ai-edge-litert-sdk-intel 2.5.0 and the other names of the environment
+# unpinned; colorama is tqdm's on Windows (its `platform_system == "Windows"` requirement).
+# backports-strenum stays at 1.2.8 where uv picked 1.3.1: 1.3.1 declares
+# `Requires-Python >=3.8.6,<3.11`, an upper bound uv ignores and pip does not, so pip would find
+# no backports-strenum 1.3.1 for Python 3.12 (PyPI, 2026-12-22); 1.2.8 declares <4.0.0.
+# openvino is 2026.5.0, not PyPI's later 2026.5.1, because the SDK requires exactly that version
+# (`Requires-Dist: openvino==2026.5.0`). numpy 2.5.5 is EMBED_EXPORT's and has no wheel below
+# Python 3.12 (`wheels`): the Intel convert, which needs both environments, installs on Python
+# 3.12 to 3.14. This environment has not compiled for an Intel NPU yet: the compiles measured in
+# MEASUREMENTS.md (2026-11-01) ran on ai-edge-litert 2.3.0, its Intel SDK 2.3.0 and OpenVINO
+# 2026.3.1.
 #
-# ai-edge-litert-sdk-intel 2.3.0 is published as a source distribution only. Its setup.py
-# downloads OpenVINO 2026.3.1's Windows archive while it builds and copies the two NPU compiler
-# DLLs the openvino wheel lacks into its `data` directory; it skips the download when
-# SKIP_SDK_DOWNLOAD is set, and takes another archive when LITERT_OV_OS_ID names one. Both
-# are cleared for the install, pip keeps no wheel it built (`--no-cache-dir`), the two DLLs
-# must be there afterwards (`installed_files`), and the compile compares their sha256 with
-# `npu_intel.NPU_COMPILER_DLLS` before it compiles anything. The sdist is installed from its
-# exact file by sha256; everything else must come as a wheel.
-INTEL_SDK_SDIST_SHA256 = "906b408dfa4942f90ef2fdbb83b7f488f411745b2f748b1a706e1eeff9d7daa7"
+# ai-edge-litert-sdk-intel 2.5.0 is published as a source distribution only. Its setup.py
+# downloads two things while it builds: OpenVINO 2026.5.0.23836's Windows archive
+# (storage.openvinotoolkit.org, trusted on TLS alone), from which it copies the two NPU compiler
+# DLLs the openvino wheel lacks into its `data` directory, and from 2.5.0 the Intel compiler
+# plugin and dispatch library, which ai-edge-litert's Windows wheel no longer carries (2.3.0's
+# held vendors/intel_openvino/compiler/LiteRtCompilerPlugin.dll, 2.5.0's no vendors/ file;
+# their file lists, 2026-12-22), from
+# storage.googleapis.com/litert/binaries/2.5.0/litert_prebuilts.zip, each checked against a
+# sha256 the sdist carries (`_LITERT_PREBUILTS_PIN`). `ai_edge_litert.aot.core.common.get_resource`
+# finds the plugin under the installed `ai_edge_litert_sdk_*` packages before the wheel's own
+# `vendors/`. When the OpenVINO download or its extraction fails the setup.py prints an error and
+# builds without the DLLs; it skips that download when SKIP_SDK_DOWNLOAD is set, and takes
+# another archive when LITERT_OV_OS_ID names one. The plugin download is not checked when
+# LITERT_PREBUILTS_URL names another archive and may be skipped when LITERT_PREBUILTS_OPTIONAL is
+# set. So the four are cleared for the install, pip keeps no wheel it built (`--no-cache-dir`),
+# the two DLLs, the plugin and the dispatch library must be there and not empty afterwards
+# (`installed_files`), and the compile compares the DLLs' sha256 with `npu_intel.NPU_COMPILER_DLLS`
+# before it compiles anything. The plugin links openvino.dll and
+# openvino_tensorflow_lite_frontend.dll, which the openvino wheel holds (its PE import table,
+# 2026-12-22). The sdist is installed from its exact file, checked against the sha256 PyPI lists
+# for it (read 2026-12-22); everything else must come as a wheel.
+INTEL_SDK_SDIST_SHA256 = "c241df9ebe1079426ea00d8b2c6d12d6cb0f93493e5b6382c552af5237b89d30"
 INTEL_SDK_SDIST_URL = (
-    "https://files.pythonhosted.org/packages/0a/0e/"
-    "8fe2dbf979f2be7397739100915577b8dc00a44882a3a1051be07949e9d9/"
-    "ai_edge_litert_sdk_intel-2.3.0.tar.gz"
+    "https://files.pythonhosted.org/packages/87/59/"
+    "7dd2016505972c024258cecb5fcffa4e54085bd389092005c681715f0dcf/"
+    "ai_edge_litert_sdk_intel-2.5.0.tar.gz"
 )
-_INTEL_SDK_DATA = "Lib/site-packages/ai_edge_litert_sdk_intel/data"
+_INTEL_SDK_PACKAGE = "Lib/site-packages/ai_edge_litert_sdk_intel"
+_INTEL_SDK_DATA = f"{_INTEL_SDK_PACKAGE}/data"
+_INTEL_SDK_VENDOR = f"{_INTEL_SDK_PACKAGE}/vendors/intel_openvino"
 NPU_INTEL = StageEnv(
     name="npu-intel",
     requirements=(
-        "ai-edge-litert==2.3.0",
-        "ai-edge-litert-sdk-intel==2.3.0",
-        "openvino==2026.3.1",
-        "openvino-telemetry==2025.2.0",
-        "flatbuffers==25.12.19",
-        "numpy==2.5.4",
-        "ml-dtypes==0.6.0",
-        "protobuf==7.36.2",
+        "ai-edge-litert==2.5.0",
+        "ai-edge-litert-sdk-intel==2.5.0",
+        "openvino==2026.5.0",
+        "openvino-telemetry==2026.5.1",
+        "flatbuffers==26.12.11",
+        "numpy==2.5.5",
+        "ml-dtypes==0.7.0",
+        "protobuf==7.37.1",
         "backports-strenum==1.2.8",
-        "tqdm==4.70.1",
+        "tqdm==4.70.2",
+        "colorama==0.4.6",
         "typing-extensions==4.16.0",
     ),
     install_as=(
         (
-            "ai-edge-litert-sdk-intel==2.3.0",
+            "ai-edge-litert-sdk-intel==2.5.0",
             f"ai-edge-litert-sdk-intel @ {INTEL_SDK_SDIST_URL}#sha256={INTEL_SDK_SDIST_SHA256}",
         ),
     ),
@@ -4188,10 +4278,17 @@ NPU_INTEL = StageEnv(
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-intel",
     ),
-    provision_variables=(("SKIP_SDK_DOWNLOAD", ""), ("LITERT_OV_OS_ID", "")),
+    provision_variables=(
+        ("SKIP_SDK_DOWNLOAD", ""),
+        ("LITERT_OV_OS_ID", ""),
+        ("LITERT_PREBUILTS_URL", ""),
+        ("LITERT_PREBUILTS_OPTIONAL", ""),
+    ),
     installed_files=(
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler.dll",
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler_loader.dll",
+        f"{_INTEL_SDK_VENDOR}/compiler/LiteRtCompilerPlugin_IntelOpenvino.dll",
+        f"{_INTEL_SDK_VENDOR}/dispatch/LiteRtDispatch_IntelOpenvino.dll",
     ),
 )
 
@@ -4207,7 +4304,7 @@ ONNX_RUNTIME = StageEnv(
     requirements=(
         "onnxruntime-genai==0.20.0",
         "onnxruntime==1.32.0",
-        "numpy==2.4.6",
+        "numpy==2.5.5",
     ),
 )
 
@@ -4227,7 +4324,7 @@ ONNX_RUNTIME_CUDA = StageEnv(
     requirements=(
         "onnxruntime-genai-cuda==0.20.0",
         "onnxruntime-gpu==1.32.0",
-        "numpy==2.4.6",
+        "numpy==2.5.5",
         "nvidia-cuda-runtime==13.5.76",
         "nvidia-cuda-nvrtc==13.5.79",
         "nvidia-cublas==13.11.0.59",
@@ -4266,10 +4363,10 @@ ONNX_EXPORT = StageEnv(
     name="onnx-export",
     requirements=(
         *ONNX_RUNTIME.requirements,
-        "torch==2.15.0",
-        "transformers==5.26.0",
-        "onnx==1.23.2",
-        "onnx-ir==1.1.0",
+        "torch==2.16.0",
+        "transformers==5.27.1",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
     ),
 )
@@ -4317,14 +4414,14 @@ VLA = StageEnv(
         "peft==0.22.0",
         "accelerate==1.16.0",
         "num2words==0.5.14",
-        "huggingface-hub==2.6.0",
+        "huggingface-hub==2.8.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
-        "numpy==2.2.6",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
-        "onnx==1.23.2",
+        "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
         "onnxruntime==1.32.0",
@@ -4385,21 +4482,21 @@ VLA_LITERT_EXPORT = StageEnv(
         "safetensors==0.8.0",
         "accelerate==1.16.0",
         "num2words==0.5.14",
-        "huggingface-hub==2.6.0",
-        "numpy==2.2.6",
+        "huggingface-hub==2.8.0",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
         "torchcodec==0.17.0",
         "av==15.1.0",
         "litert-torch==0.11.1",
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.12.1",
-        "jaxlib==0.12.1",
+        "jax==0.12.2",
+        "jaxlib==0.12.2",
     ),
     python_floor=(3, 12),
 )
@@ -4436,9 +4533,9 @@ VLA_GROOT = StageEnv(
         "accelerate==1.16.0",
         "huggingface-hub==1.33.0",
         "datasets==5.2.0",
-        "pyarrow==26.0.1",
-        "pandas==2.3.3",
-        "numpy==2.2.6",
+        "pyarrow==27.0.0",
+        "pandas==3.1.2",
+        "numpy==2.5.5",
         "draccus==0.11.6",
         "pillow==13.0.0",
         "diffusers==0.39.0",
@@ -4447,14 +4544,14 @@ VLA_GROOT = StageEnv(
         "litert-converter==0.6.0",
         "ai-edge-litert==2.4.1",
         "litert-quantizer==0.12.0",
-        "jax==0.12.1",
-        "jaxlib==0.12.1",
+        "jax==0.12.2",
+        "jaxlib==0.12.2",
         # `convert onnx` of a GR00T policy and `verify` of its ONNX folder (`vla_groot_onnx`):
         # the exporter and runtime at VLA's versions. These requirements with them resolved with
         # every pin above held (2026-12-17, Python 3.12: installed by uv on macOS arm64, where the
         # export ran with torch 2.14.1's dynamo exporter; `uv pip compile` for manylinux_2_28
         # x86-64, for these and for VLA_GROOT_SIM's).
-        "onnx==1.23.2",
+        "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
         "onnxruntime==1.32.0",

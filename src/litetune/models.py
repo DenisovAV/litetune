@@ -860,9 +860,11 @@ def functiongemma_template() -> str:
 
     Not the one the checkpoint ships with. That template uses `{% macro %}` and
     `dictsort`, which the MiniJinja engine inside LiteRT-LM does not support, so
-    a bundle built from it fails the native tool path -- the caller sees
-    `litert_lm_conversation_send_message_stream failed` and nothing else,
-    because the wrapper drops the message under it.
+    a bundle built from it fails the native tool path. Through LiteRT-LM 0.20.0
+    the caller saw `litert_lm_conversation_send_message_stream failed` and nothing
+    else, because the wrapper dropped the message under it; from 0.21.0 the
+    exception carries the status and the runtime's last error
+    (`conversation.py:636-638`, `_ffi.py:1580-1612`).
 
     Shipped as a file rather than fetched from a repository the way Gemma 4's
     override is. That one points at `litert-community`, which Google publishes
@@ -1773,7 +1775,7 @@ _LFM2_MLP_SLOTS_REFUSED = (
     "MLP slots have not been exported for this family"
 )
 
-# Sourced: LiteRT-LM e1f86b05 (in v0.20.0), whose message says its zeroing of the
+# Sourced: LiteRT-LM e1f86b05 (in v0.20.0 and v0.21.0), whose message says its zeroing of the
 # state buffers covers a new sequence and a rewind to step 0 and that "Rewinds to a
 # step > 0 ... are not covered here"; and the run in MEASUREMENTS.md, "LiquidAI LFM2.5".
 _LFM2_REWIND_REASON = (
@@ -1797,10 +1799,11 @@ _LFM2_NO_CONTAINER = (
 # (lora_project/measurements/2026-12-20-llm-stack-update/).
 _LFM2_SHORT_CONV_COMPOSITE_REFUSED = (
     "a bundle litert-torch 0.11.1 exports with this flag and none of its other GPU ones was "
-    "refused on LiteRT-LM 0.20.0's GPU at Engine creation ('AllocationPolicy::kPingPong requires "
-    "matching input and output buffer types for state tensor kv_cache_c_0'; LFM2.5-350M, Apple M5 "
-    "Pro). Without it the same export ran on that GPU, and so did one with "
-    "--apply_gpu_composites=True, which turns this flag on with the others"
+    "refused on LiteRT-LM 0.20.0's and 0.21.0's GPU at Engine creation "
+    "('AllocationPolicy::kPingPong requires matching input and output buffer types for state "
+    "tensor kv_cache_c_0'; LFM2.5-350M, Apple M5 Pro). Without it the same export ran on that "
+    "GPU, and so did one with --apply_gpu_composites=True, which turns this flag on with the "
+    "others"
 )
 
 # After a Qwen 3.5 name, what may follow it: a Hub snapshot's folder, and a local
@@ -1808,13 +1811,14 @@ _LFM2_SHORT_CONV_COMPOSITE_REFUSED = (
 # is not the checkpoint whose template was read.
 _QWEN35_TAIL = r"(?:-snapshots-[0-9a-f]{40})?(?:$|-qwen3-5\b)"
 
-# Sourced from LiteRT-LM v0.20.2: a bundle typed `generic_model` gets
+# Sourced from LiteRT-LM v0.20.2 and v0.21.0: a bundle typed `generic_model` gets
 # `GenericDataProcessor`, which returns a reply as text unless the bundle's
 # LlmMetadata carries a `tool_call_config` (`generic_data_processor.cc`,
 # `ToMessageImpl`), and then cuts it at the config's fences and reads each block with
-# its regexes (`parser_utils.cc`, `ParseRegexExpression`); a value whose property is
-# declared `string` is handed over as read, any other read as JSON where it parses
-# (`IsStringParameter`). It does not override `FormatTools`, so the bundle's chat
+# its regexes (`ParseRegexExpression`, `parser_utils.cc` at v0.20.2,
+# `regex_parser_utils.cc:74` at v0.21.0); a value whose property is declared `string` is
+# handed over as read, any other read as JSON where it parses (`IsStringParameter`,
+# `regex_parser_utils.cc:33`). It does not override `FormatTools`, so the bundle's chat
 # template renders the declarations as given, and it has no `CreateConstraint`, so a
 # conversation opened with constrained decoding decodes unconstrained. The field is
 # new in 0.19.0 (`models/qwen3_5/LlmMetadataProto.pbtext`: "Function calling support
@@ -1825,8 +1829,8 @@ _QWEN35_TOOL_PATH_REASON = (
     "between `<tool_call>` and `</tool_call>` with two regexes: "
     "`<tool_call>` `<function=name>` `<parameter=who>` `ann` `</parameter>` `</function>` "
     "`</tool_call>`, one to a line, a value handed over as written where its property is "
-    "declared string and read as JSON otherwise (LiteRT-LM v0.20.2, generic_data_processor.cc, "
-    "parser_utils.cc). "
+    "declared string and read as JSON otherwise (LiteRT-LM v0.21.0, generic_data_processor.cc, "
+    "regex_parser_utils.cc). "
     "It does so only in a bundle whose metadata carries that tool_call_config, which litetune "
     "writes into the bundle, and only on LiteRT-LM 0.19.0 or later. The runtime has no grammar "
     "for it: with constrained decoding on, it decodes unconstrained. Measured on Qwen3.5-0.8B "
@@ -1911,7 +1915,7 @@ def _lfm2_rule(
                 reason=template_reason,
             ),
         ),
-        # On its own LiteRT-LM 0.20.0's GPU does not open the export; under
+        # On its own LiteRT-LM 0.20.0's and 0.21.0's GPU does not open the export; under
         # `--apply_gpu_composites`, which sets it too, it does. litetune's own settings leave
         # both off.
         forbidden_flags=(
@@ -1927,7 +1931,7 @@ def _lfm2_rule(
         # LoRA slots on the attention layers' q, k, v and out_proj, which the
         # runtime's `o` slot carries; the short-convolution layers' in_proj and
         # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
-        # v0.20.0 runtime/util/lora_util.cc, names q, k, v and o only).
+        # v0.20.0 and v0.21.0 runtime/util/lora_util.cc, names q, k, v and o only).
         lora_slots_exporter="export_hf",
         lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
         lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
@@ -1943,23 +1947,26 @@ def _lfm2_rule(
     )
 
 
-# Sourced from LiteRT-LM v0.20.0. `model_data_processor_factory.cc` picks
+# Sourced from LiteRT-LM v0.20.0 and v0.21.0. `model_data_processor_factory.cc` picks
 # `Lfm2DataProcessor` for a bundle typed `lfm2`; it does not override
 # `ModelDataProcessor::FormatTools`, so the bundle's chat template renders the
 # declarations as given (`model_data_processor.h`), and it reads a reply's calls
 # between `<|tool_call_start|>` and `<|tool_call_end|>` with the `python` syntax
-# (`lfm2_data_processor.cc`, `lfm2_data_processor_config.h`). Its `Create` refuses
-# constrained decoding (`FAILED_PRECONDITION`, `lfm2_data_processor.cc`).
+# (`lfm2_data_processor.cc`, `lfm2_data_processor_config.h`). With constrained
+# decoding on, v0.21.0's `Create` logs a warning and builds no constraint
+# (`lfm2_data_processor.cc:52-55`, commit 4630f51c); v0.20.0's refused it
+# (`FAILED_PRECONDITION`).
 _LFM2_TOOL_PATH_REASON = (
     "LFM2's runtime renders tool declarations into the system turn of the prompt through the "
     "bundle's chat template, which LiteRT-LM hands the tools as given, and reads the calls of a "
     "reply as a Python list between `<|tool_call_start|>` and `<|tool_call_end|>`: "
     '`<|tool_call_start|>[name(who="ann", n=3)]<|tool_call_end|>`, a string between quotes and '
     "handed back with its escapes as written, a number without an exponent, True, False and "
-    "None as Python spells them (LiteRT-LM v0.20.0, lfm2_data_processor.cc, "
+    "None as Python spells them (LiteRT-LM v0.21.0, lfm2_data_processor.cc, "
     "AntlrPythonParser.g4). It does so only in a bundle typed lfm2, which litetune writes into "
-    "every LFM bundle. LiteRT-LM's LFM2 reader has no grammar: v0.20 refuses a conversation "
-    "with constrained decoding on. Measured on LFM2.5-350M and LFM2-700M (MEASUREMENTS.md); "
+    "every LFM bundle. LiteRT-LM's LFM2 reader has no grammar: with constrained decoding on, "
+    "0.21.0 logs a warning and decodes without one. Measured on LFM2.5-350M and LFM2-700M "
+    "(MEASUREMENTS.md); "
     "recorded too for LFM2.5-1.2B-Instruct and -1.2B-Thinking, whose chat template is "
     "LFM2.5-350M's byte for byte, and LFM2-2.6B and -2.6B-Exp, whose is LFM2-700M's; no other "
     "LFM checkpoint records one"
@@ -1992,7 +1999,7 @@ _FUNCTION_TEMPLATE_REASON = (
     "FunctionGemma's own chat template uses `macro` and `dictsort`, and LiteRT-LM renders "
     "with MiniJinja, which supports neither. A bundle carrying it exports cleanly, passes "
     "every liveness check, answers the text path that flutter_gemma uses -- and fails the "
-    "native tool path with an opaque `send_message_stream failed`. Measured: with this "
+    "native tool path at `send_message_stream`. Measured: with this "
     "override the same checkpoint answers `[tool_call] set_alarm{hour:7}`; without it, "
     "`INTERNAL: Failed to apply template`"
 )
@@ -2014,7 +2021,7 @@ _TOOL_PATH_REASON = (
     "entry records none rather than a guess"
 )
 
-# Sourced from LiteRT-LM v0.20.0. `Gemma4DataProcessor` does not override
+# Sourced from LiteRT-LM v0.20.0 and v0.21.0. `Gemma4DataProcessor` does not override
 # `ModelDataProcessor::FormatTools`, which hands the tools to the chat template
 # as given (`model_data_processor.h`), so the bundle's template renders the
 # declarations; it reads a reply with the `fc` syntax between `<|tool_call>` and
@@ -2029,7 +2036,7 @@ _GEMMA4_TOOL_PATH_REASON = (
     "bundle's chat template, which LiteRT-LM hands the tools as given, and reads a call between "
     '`<|tool_call>` and `<tool_call|>`, a string between `<|"|>` markers and a number, a '
     'boolean or a null bare: `<|tool_call>call:name{who:<|"|>ann<|"|>,n:3}<tool_call|>`, with '
-    "the parser FunctionGemma's calls are read with (LiteRT-LM v0.20.0, "
+    "the parser FunctionGemma's calls are read with (LiteRT-LM v0.21.0, "
     "gemma4_data_processor.cc). A bundle of a checkpoint trained with declarations carries "
     f"LiteRT-LM v0.20.0's own Gemma 4 template ({GEMMA4_TOOL_TEMPLATE}), which renders the "
     "declarations and a call as the checkpoint's own template does; the litert-community "
@@ -2038,7 +2045,7 @@ _GEMMA4_TOOL_PATH_REASON = (
     "and no E4B run has been made"
 )
 
-# Sourced from LiteRT-LM v0.20.0 to v0.20.2. A bundle typed `qwen3` gets
+# Sourced from LiteRT-LM v0.20.0 to v0.21.0. A bundle typed `qwen3` gets
 # `Qwen3DataProcessor` (`model_data_processor_factory.cc`), which does not override
 # `ModelDataProcessor::FormatTools`, so the bundle's chat template renders the
 # declarations, and which reads a reply's calls between `<tool_call>` and `</tool_call>`
@@ -2053,7 +2060,7 @@ _QWEN3_TOOL_PATH_REASON = (
     "the bundle's chat template, which LiteRT-LM hands the tools as given, each one as JSON "
     "between `<tools>` and `</tools>`, and reads a call as a JSON object between `<tool_call>` "
     'and `</tool_call>`: `<tool_call>\\n{"name": "f", "arguments": {"who": "ann", "n": 3}}'
-    "\\n</tool_call>` (LiteRT-LM v0.20.0, qwen3_data_processor.cc, json_parser.rs). It has no "
+    "\\n</tool_call>` (LiteRT-LM v0.21.0, qwen3_data_processor.cc, json_parser.rs). It has no "
     "grammar for these calls: with constrained decoding enabled it decodes as without. A "
     "bundle of a checkpoint trained with declarations carries LiteRT-LM v0.18.0's own Qwen 3 "
     f"template ({QWEN3_CANONICAL_TEMPLATE}), which renders the declarations and a call as "
@@ -2065,7 +2072,7 @@ _QWEN3_TOOL_PATH_REASON = (
 )
 
 # Sourced as `_QWEN3_TOOL_PATH_REASON`: a bundle typed `qwen2p5` gets the same
-# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0), and the
+# `Qwen3DataProcessor` (`model_data_processor_factory.cc`, LiteRT-LM v0.20.0 and v0.21.0), and the
 # pinned exporter types a checkpoint whose config says `model_type: "qwen2"` `qwen2p5`
 # (`litert_lm_builder.py`, `case 'qwen2' | 'qwen2p5'`). The templates: the fixtures
 # `qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja` and
@@ -2075,7 +2082,7 @@ _QWEN25_TOOL_PATH_REASON = (
     "data processor, so it renders tool declarations into the system turn through the bundle's "
     "chat template, each one as JSON between `<tools>` and `</tools>`, and reads a call as a "
     'JSON object between `<tool_call>` and `</tool_call>`: `<tool_call>\\n{"name": "f", '
-    '"arguments": {"who": "ann"}}\\n</tool_call>` (LiteRT-LM v0.20.0, '
+    '"arguments": {"who": "ann"}}\\n</tool_call>` (LiteRT-LM v0.21.0, '
     "model_data_processor_factory.cc, qwen3_data_processor.cc). It has no grammar for these "
     "calls. A bundle of a checkpoint trained with declarations carries LiteRT-LM v0.18.0's own "
     f"Qwen 2.5 template with one edit ({QWEN25_TOOL_TEMPLATE}): it writes the checkpoint's "
@@ -2170,7 +2177,7 @@ _BOLT_TOOL_PATH_REASON = (
     "Nemotron 3.5 Bolt's runtime is Gemma 4's: it renders tool declarations into the system turn "
     "of the prompt through the bundle's chat template, which LiteRT-LM hands the tools as given, "
     'and reads a call between `<|tool_call>` and `<tool_call|>`, a string between `<|"|>` '
-    "markers and a number, a boolean or a null bare (LiteRT-LM v0.20.0, "
+    "markers and a number, a boolean or a null bare (LiteRT-LM v0.21.0, "
     "gemma4_data_processor.cc); Bolt's own chat template writes its calls the same way. A bundle "
     "of a checkpoint trained with declarations carries LiteRT-LM v0.20.0's own Gemma 4 template "
     f"edited to render as Bolt's own does ({BOLT_TOOL_TEMPLATE}): the declarations, a call, a "
@@ -2631,7 +2638,7 @@ RULES: tuple[ModelRules, ...] = (
         # and `Lfm2ForCausalLM`, which the pinned exporter types `lfm2`
         # (`build_llm_metadata` in `litert_lm_builder.py`, litert-torch 0.11.1) and
         # exports through its own `model_ext/lfm2` (the short-convolution state as cache
-        # inputs). That type carries LiteRT-LM 0.20.0's tool-call parser
+        # inputs). That type carries LiteRT-LM 0.21.0's tool-call parser
         # (`lfm2_data_processor.cc`), and `convert litertlm` holds the bundle to it, writing
         # it after the export where it is missing (`bundle_model_type`,
         # `_LFM2_MODEL_TYPE_REASON`). Text-path verifies on the typed bundles:
@@ -2640,7 +2647,7 @@ RULES: tuple[ModelRules, ...] = (
         # No `engine_per_prompt_reason`, unlike qwen-3.5, though LFM2's short-
         # convolution layers carry state from token to token as Qwen 3.5's
         # gated-delta-net layers do (google-ai-edge/LiteRT-LM#3165; its fix,
-        # e1f86b05, is in LiteRT-LM v0.20.0). Measured 2026-12-10 on litert-lm
+        # e1f86b05, is in LiteRT-LM v0.20.0 and v0.21.0). Measured 2026-12-10 on litert-lm
         # 0.20.0's CPU backend: `verify` of a banking77 fine-tune of LFM2.5-350M at
         # int8, on one Engine for all 600 held-out prompts and on an Engine per
         # prompt, gave the same text on every prompt (MEASUREMENTS.md, "LiquidAI

@@ -589,7 +589,7 @@ def test_an_arm64_python_is_told_what_an_x64_one_would_do(monkeypatch):
     """The tag is the interpreter's build: an x64 Python on an ARM64 machine is `win_amd64`."""
     _host(monkeypatch, "win_arm64", (3, 12))
 
-    refusal = RUNTIME.refusal()
+    refusal = envs.TRAIN.refusal()
 
     assert refusal is not None
     assert (
@@ -597,7 +597,7 @@ def test_an_arm64_python_is_told_what_an_x64_one_would_do(monkeypatch):
         "emulation, installs win_amd64 wheels)"
     ) in refusal
     _host(monkeypatch, "win_amd64", (3, 12))
-    assert RUNTIME.refusal() is None, "and that one is not refused"
+    assert envs.TRAIN.refusal() is None, "and that one is not refused"
 
 
 def test_the_install_does_not_run_a_pip_planted_where_litetune_was_started(monkeypatch, tmp_path):
@@ -968,17 +968,16 @@ def test_what_runs_on_windows_x64_is_not_refused(monkeypatch, tmp_path, env):
 @pytest.mark.parametrize(
     ("platform", "named"),
     [
-        ("win_arm64", ["litert-lm-api==0.20.0 (required by litert-lm==0.20.0)", "numpy==2.0.2"]),
-        ("win32", ["litert-lm-api==0.20.0 (required by litert-lm==0.20.0)"]),
-        ("macosx_x86_64", ["litert-lm-api==0.20.0 (required by litert-lm==0.20.0)"]),
+        ("win32", ["litert-lm-api==0.21.0 (required by litert-lm==0.21.0)"]),
+        ("macosx_x86_64", ["litert-lm-api==0.21.0 (required by litert-lm==0.21.0)"]),
     ],
 )
 def test_an_architecture_with_no_wheel_is_refused_by_the_package(
     monkeypatch, tmp_path, platform, named
 ):
-    """Windows on ARM64, 32-bit Windows and Intel macOS have no `litert-lm-api` wheel.
+    """32-bit Windows and Intel macOS have no `litert-lm-api` wheel.
 
-    It is the runtime's native library, pinned exactly by `litert-lm==0.20.0`,
+    It is the runtime's native library, pinned exactly by `litert-lm==0.21.0`,
     so the environment's own list does not name it -- and a refusal that named
     only what the environment pins would point at the wrong package.
     """
@@ -1010,7 +1009,7 @@ def test_an_architecture_with_no_wheel_is_refused_by_the_package(
 def test_a_wheel_is_matched_by_its_whole_tag_not_its_architecture(
     monkeypatch, tmp_path, name, refused
 ):
-    """`litert-lm-api==0.20.0` is `macosx_12_0_arm64` and `manylinux_2_27_x86_64`.
+    """`litert-lm-api==0.21.0` is `macosx_12_0_arm64` and `manylinux_2_27_x86_64`.
 
     Read down to the architecture, macOS 11 and glibc 2.26 passed the check
     while pip, which reads the whole tag, has no wheel for either; and musl
@@ -1024,7 +1023,7 @@ def test_a_wheel_is_matched_by_its_whole_tag_not_its_architecture(
 
     assert (refusal is not None) is refused
     if refused:
-        assert refusal is not None and "litert-lm-api==0.20.0" in refusal
+        assert refusal is not None and "litert-lm-api==0.21.0" in refusal
 
 
 def test_a_machine_nobody_has_can_be_asked_about(monkeypatch):
@@ -5140,8 +5139,7 @@ def test_the_export_environment_pins_what_litert_torch_leaves_open():
     runtime = dict(r.split("==", 1) for r in envs.RUNTIME.requirements if "==" in r)
     assert pins["litert-torch"] == "0.11.1"
     assert pins["litert-lm-builder"] == "0.21.0"
-    assert runtime["litert-lm"] == "0.20.0"
-    assert pins["litert-lm"] != runtime["litert-lm"]
+    assert runtime["litert-lm"] == pins["litert-lm"] == "0.21.0"
 
 
 @pytest.mark.parametrize(

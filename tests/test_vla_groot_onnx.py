@@ -280,7 +280,7 @@ def test_the_four_recipes_are_the_owner_rule():
 
 def test_the_groot_environment_carries_the_onnx_exporter_and_runtime():
     pins = set(envs.VLA_GROOT.requirements)
-    for pin in ("onnx==1.23.2", "onnx-ir==1.2.0", "onnxscript==0.7.2", "onnxruntime==1.32.0"):
+    for pin in ("onnx==1.24.0", "onnx-ir==1.2.0", "onnxscript==0.7.2", "onnxruntime==1.32.0"):
         assert pin in pins and pin in envs.VLA.requirements
         assert pin in envs.VLA_GROOT_SIM.requirements
 

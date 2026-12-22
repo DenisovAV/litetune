@@ -42,10 +42,12 @@
   `prefill_lengths = [128]`, `cache_length` 896: about 640 tokens of
   declarations plus request, and about 250 for the reply.
   That boundary is the earlier toolchain's (LiteRT-LM 0.16 runtime, QAIRT 2.47).
-  On the one `convert litertlm --npu` uses (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
+  On the next one (QAIRT 2.50, a LiteRT-LM 0.18 runtime),
   exported with litert-torch-nightly 0.10.0.dev20260926, a Gemma 3 270M bundle at
   `cache_length` 1024 kept two-chunk prompts on an SM8750 phone, and five-chunk prompts
   once it was calibrated on prompts that long ([MEASUREMENTS.md](../MEASUREMENTS.md#llms-on-a-qualcomm-npu)).
+  The prompt lengths have not been measured again on the toolchain `convert litertlm --npu`
+  uses now (QAIRT 2.53, a LiteRT-LM 0.21.0 runtime).
 - **A Qualcomm NPU bundle loads only in an app whose QAIRT is at least as new
   as the compiler's.** The public `ai-edge-litert-sdk-qualcomm` 2.2.0 writes
   QAIRT 2.47 context binaries. An app whose QNN libraries are QAIRT 2.44
@@ -371,9 +373,10 @@ litetune keeps a LoRA run inside the text tower; `tune` says so in its own
 output. A Gemma 4 checkpoint trained with tool declarations is converted with
 LiteRT-LM's own Gemma 4 template rather than litert-community's, ships merged
 rather than as a LoRA file, and its bundle carries a Hugging Face tokenizer
-(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decodes
-it without its tool-call grammar even where an app turns constrained decoding
-on ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+(Gemma 4's repository has no `tokenizer.model`), so LiteRT-LM 0.20.0 decoded
+it without its tool-call grammar even where an app turned constrained decoding
+on; from 0.21.0 the runtime builds a grammar for such a bundle
+([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **Qwen 3.5's tool calls through the runtime** need LiteRT-LM 0.19.0 or later: its
 bundle is typed `generic_model`, whose reader returns calls only from the
@@ -479,9 +482,8 @@ argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 
 **Tool calls through the runtime.** Every LFM bundle is typed `lfm2`, which
 `convert litertlm` checks after the export; LiteRT-LM reads an LFM model's calls only in a bundle
-typed `lfm2`. That type has no grammar: on LiteRT-LM 0.20 a conversation with
-constrained decoding on is refused, so an app that turns it on gets no
-conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
+typed `lfm2`. That type has no grammar: with constrained decoding on, LiteRT-LM
+0.21.0 logs a warning and decodes without one, where 0.20 refused the conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
 measured, and the four checkpoints that ship one of their chat templates byte for
 byte; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
@@ -518,7 +520,7 @@ LFM2.5-1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606, LFM2-2.6B and -2.6B-Exp as publ
 each answered one prompt through litert-lm 0.20.0 on an NVIDIA T4 under Linux (Vulkan),
 on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
 `convert litertlm` refuses one of the exporter's flags for these families,
-`--use_short_conv_composite`: LiteRT-LM 0.20.0's GPU does not open a bundle exported
+`--use_short_conv_composite`: LiteRT-LM 0.20.0's and 0.21.0's GPU do not open a bundle exported
 with it alone. `--apply_gpu_composites=True` turns it on with the exporter's other GPU
 flags, and that bundle runs.
 

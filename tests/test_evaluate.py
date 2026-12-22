@@ -235,7 +235,7 @@ class _ScriptedConversation:
     def __init__(self, chunks):
         self._chunks = chunks
 
-    def send_message_async(self, prompt):
+    def send_message_stream(self, prompt):
         return iter(self._chunks)
 
 
@@ -713,7 +713,7 @@ def test_backend_reports_which_engine_produced_the_numbers(tmp_path):
     described = _litertlm(tmp_path).describe()
     assert described["engine"] == "litert-lm"
     assert described["backend"] == "cpu"
-    assert "litert-lm==0.20.0" in described["requirements"]
+    assert "litert-lm==0.21.0" in described["requirements"]
 
 
 @pytest.mark.parametrize(("platform", "debian"), [("linux", ["libvulkan1"]), ("win32", [])])
@@ -2369,12 +2369,12 @@ class _FakeRunner:
     def run_prefill(self, prompts):
         self._prompt = prompts[0]
 
-    def run_decode_async(self):
+    def run_decode_stream(self):
         chunk = type("Chunk", (), {})()
         chunk.texts = [self._answer(self._prompt)]
         return [chunk]
 
-    def send_message_async(self, prompt):
+    def send_message_stream(self, prompt):
         return [{"content": [{"type": "text", "text": self._answer(prompt)}], "channels": {}}]
 
 

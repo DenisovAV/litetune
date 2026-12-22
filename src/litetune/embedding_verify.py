@@ -261,7 +261,7 @@ NO_BASE = (
 # The precision of every GPU run here, text or image.
 GPU_PRECISION = (
     "The Python EmbeddingEngine takes no activation data type: litert-lm "
-    "0.18.0's to 0.20.0's embedding_engine.py deletes the keyword arguments it is given, so "
+    "0.18.0's to 0.21.0's embedding_engine.py deletes the keyword arguments it is given, so "
     "the GPU computes "
     "in the precision the runtime picks -- the file's own prefer_activation_type when it declares "
     "one, F16 otherwise -- which can differ from the application's"
@@ -340,7 +340,7 @@ IMAGE_REFERENCE_ON = (
 )
 VISION_THREADS = (
     "the vision encoder was given the CPU backend with its default thread setting: litert-lm "
-    "0.18.0 to 0.20.0 set a thread "
+    "0.18.0 to 0.21.0 set a thread "
     "count for an EmbeddingEngine's main and audio backends only (its Python embedding_engine.py "
     "and its C API), so {threads} applied to the text tower alone, and the candidate and Google's "
     "file were embedded one after the other. Nothing litetune reads shows which device the "
@@ -3004,10 +3004,12 @@ def verify_embedding(
         shown = evidence.get("npu_signatures") or []
         state.limitation(
             (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")
-            + "the runtime's log shows NPU dispatch for "
+            + "the runtime's log shows a dispatch context for every signature of the file "
+            + f"({', '.join(map(str, evidence.get('expected_signatures') or []))}) and the "
+            + "NPU import of "
             + ", ".join(map(str, shown))
-            + " -- every signature verify required of the run "
-            + f"({', '.join(map(str, evidence.get('expected_signatures') or []))})"
+            + " -- the runtime imports a signature on its first run, so these are the ones the "
+            + "run used"
         )
     elif on_gpu:
         how = GPU_SEEN if gpu_observed("gpu", candidate_report.get("device")) else GPU_ASKED_FOR

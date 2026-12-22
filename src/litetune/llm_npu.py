@@ -1354,11 +1354,13 @@ VERSIONED = {
         "flatbuffers",
         "numpy",
     ),
+    # The distributions envs.NPU_LLM installs: the nightly SDK and builder are their own
+    # distributions, so the stable names find nothing there.
     "compile": (
         "litert-torch-nightly",
         "ai-edge-litert-nightly",
-        "ai-edge-litert-sdk-qualcomm",
-        "litert-lm-builder",
+        "ai-edge-litert-sdk-qualcomm-nightly",
+        "litert-lm-builder-nightly",
         "flatbuffers",
         "numpy",
     ),

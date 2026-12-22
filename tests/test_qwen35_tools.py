@@ -990,7 +990,6 @@ def _run(
 
     script["bundle_call_config"] = read_config
     script["bundle_model_type"] = lambda path: carried_type
-    script["tokenizer_sections"] = lambda path: {"HF_Tokenizer_Zlib"}
     return script["main"](), out, opened
 
 

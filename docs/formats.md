@@ -63,8 +63,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   ends where the checkpoint's template ends it; `convert litertlm` refuses a bundle that
   does not carry any of these;
 - for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
-  tokenizer section rather than an HF one, which would lose FST-constrained
-  decoding: `tune` copies the file back beside the checkpoint and records in
+  tokenizer section rather than an HF one, with which LiteRT-LM through 0.20.0
+  lost FST-constrained decoding: `tune` copies the file back beside the checkpoint and records in
   `metrics.json` whether it managed to;
 - `prefer_activation_type = fp32`, which `convert litertlm` writes into every
   bundle that does not already declare one: without it the GPU text executor
@@ -98,10 +98,10 @@ to the reference's token ids; then it reports the conversion cost with its inter
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
 declarations, for a family whose runtime renders them, it asks the runtime for
 structured calls, with constrained decoding off, and on where the runtime applies a
-grammar to the bundle: of the families on the tool path, FunctionGemma's alone. For
-the others (no grammar in the runtime's reader for LFM2, Qwen 3, Qwen 2.5 and Qwen 3.5;
-a Hugging Face tokenizer in a Gemma 4 or Bolt bundle, where the grammar needs a
-SentencePiece one) the grammar-on mode is reported as not measured, with why ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+grammar to the bundle: of the families on the tool path, the Gemma readers' (FunctionGemma,
+and from LiteRT-LM 0.21.0 Gemma 4 and Bolt, whatever tokenizer the bundle carries). For
+the others (no grammar in the runtime's reader for LFM2, Qwen 3, Qwen 2.5 and Qwen 3.5)
+the grammar-on mode is reported as not measured, with why ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 The float reference stops at the stop tokens `convert litertlm` adds to a family's
 bundle (Qwen 3.5's `<|im_end|>`), as the bundle does.
 A complete float reference run of an LLM is kept and reused by a later `verify` of
@@ -367,7 +367,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
-  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.12–3.14.
+  (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -545,7 +545,7 @@ the same form.
   Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
   behaviour: the comment on the runtime's name check gives layer indices from
-  0 to the layer count (`runtime/util/lora_util.cc`), and whether the larger
+  0 to the layer count (`runtime/util/lora_util.cc`, v0.20.0 and v0.21.0), and whether the larger
   ones are supported is asked as google-ai-edge/LiteRT-LM#4827. So `verify`
   requires `--float-twin` for such a base, and is worth running again on each
   LiteRT-LM an app ships. A runtime that stopped binding them would leave the
@@ -660,8 +660,8 @@ the same form.
   answers on every row. On that phone's GPU litertlm_dart 0.20.1 wrote its
   weight cache beside the model, so a model in a directory the app cannot write
   needed `EngineConfig.cacheDir`. An app
-  whose LiteRT-LM is built from the public v0.20.0 or v0.20.1 source does not
-  get the adapter applied: both answer a text LoRA with "Lora is not
+  whose LiteRT-LM is built from the public v0.20.0, v0.20.1 or v0.21.0 source does
+  not get the adapter applied: each answers a text LoRA with "Lora is not
   supported." (`resource_manager.cc`). How an app or plugin on such a build
   surfaces that error has not been checked. `verify --lora-file` runs on the
   CPU only and refuses the GPU, and a base with slots is not compiled for an
@@ -749,7 +749,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   packing, and refuses a compiled bundle whose KV inputs are not all INT16.
 - **Linux x86-64 only**, with `libc++1`, `libatomic1` and `libvulkan1`; the first run builds two
   environments: `export`, which stages 1–3 run in, and `npu-llm`, which holds the compiler and
-  Qualcomm's SDK (it downloads QAIRT 2.50.0.260828). On 64 vCPUs stages 1–3 took 7–20 min for the
+  Qualcomm's SDK (it downloads QAIRT 2.53.0.261127). On 64 vCPUs stages 1–3 took 7–20 min for the
   four families' fine-tunes, whose calibration replies stop early, and each compile about a
   minute. A model that thinks through all 128 calibration steps takes several times longer. The
   run is stopped after 6 hours; `--timeout-s` sets another limit.
@@ -778,8 +778,8 @@ The phone, the runner build and the clean-up are those of
 [the EmbeddingGemma 2 phone path](#on-a-qualcomm-phone-verify---backend-npu): a phone with
 the file's SoC that `adb` reaches, the runner APK built from `runners/android`, a directory
 of the run's own on the phone and nothing left there afterwards (what could not be removed
-is a limitation of the run). The runner drives LiteRT-LM 0.18.0's Engine and Conversation C
-API from the same `native-v0.18.0-h` archive; the float reference runs here, as it does for
+is a limitation of the run). The runner drives LiteRT-LM 0.21.0's Engine and Conversation C
+API from the same `native-v0.21.0` archive; the float reference runs here, as it does for
 `--backend cpu`, and both are scored the same way, with the same paired interval.
 
 - **Every prompt, twice on the phone:** first rendered through the bundle's template and
@@ -829,8 +829,8 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
   partitions per signature), and that file did not load on a phone's NPU.
 - **Linux x86-64 only**, with the Debian packages `libc++1` and `libatomic1`. The first
   run builds the `npu-qualcomm` environment, which downloads Qualcomm's QAIRT
-  2.50.0.260828 while it installs ai-edge-litert-sdk-qualcomm 2.3.0. A compile took
-  215–321 s per SoC on 32 vCPUs.
+  2.53.0.261127 while it installs ai-edge-litert-sdk-qualcomm 2.5.0. A compile took
+  276–563 s per SoC (`compile_s` in each SoC's `convert.json`, 2026-12-22).
 - **What it checks:** every signature (128, 256, 512 and 1024 tokens, Google's four)
   compiled to one `DISPATCH_OP`, all of them over one QNN context no larger than twice
   the encoder's weight bytes, stamped for the SoC, its inputs and outputs unchanged; the
@@ -840,7 +840,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
 - **What it cannot check here:** LiteRT-LM's CPU and GPU cannot run a `DISPATCH_OP`,
   so `verify` on this machine refuses such a file; `verify --backend npu` runs it on a
   phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu)),
-  with flutter_edge_ai's LiteRT-LM build and the QAIRT 2.50 runtime; an older runtime
+  with flutter_edge_ai's LiteRT-LM 0.21.0 build and the QAIRT 2.53 runtime; an older runtime
   was not tried.
 - **Measured once:** an SM8750 file of the banking77 fine-tune ran on a Galaxy S25
   Ultra's NPU at a median of 9.6–10.3 ms per text over two runs, and its 10-shot centroid decider scored 0.9316
@@ -859,9 +859,9 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The machine:** Windows x86-64; Python 3.12 exactly for `convert litertlm`: its compile
-  environment pins numpy 2.5.4, which has no wheel below 3.12, and its pack environment
-  numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
+- **The machine:** Windows x86-64; Python 3.12 to 3.14 for `convert litertlm`: its compile and
+  pack environments pin numpy 2.5.5, which has no wheel below 3.12 (the measured runs used
+  3.12); network access to PyPI, OpenVINO's archive and LiteRT's prebuilt archive
   (`convert litertlm`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
   needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
   refuses another. litetune started from a session over `ssh` reached the NPU on
@@ -870,11 +870,12 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
 - **convert litertlm** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
   cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
   before squaring (the square overflowed float16 inside OpenVINO), compiles it with
-  ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
+  ai-edge-litert 2.5.0 and ai-edge-litert-sdk-intel 2.5.0 (OpenVINO 2026.5.0; weight
   sharing, `NPUW_ONLINE_PIPELINE=NONE`) in a stage environment of its own (`npu-intel`),
   and packs and reads back the file. The SDK's source distribution is pinned by sha256,
   every other package by version (checked again before the compile), the two NPU compiler
-  DLLs the SDK fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
+  DLLs the SDK fetches by sha256; the SDK checks the compiler plugin it fetches against its
+  own sha256. Checked: every signature one `DISPATCH_OP`, stamped
   `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
   cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
   `tests/test_npu_intel_export_env.py`, which CI runs in the environment the pack runs in.
@@ -882,15 +883,18 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
   file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
   sections.
-- **verify --backend npu** downloads flutter_edge_ai's `native-v0.18.0-h` Windows
-  libraries once into `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set),
-  each file held to a pinned sha256 on every run, and embeds every input through
-  LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the
-  gate and the report are the CPU path's. It fails the run unless the runtime's log shows
-  NPU dispatch for every signature the run uses, the libraries were loaded from that
-  directory with their pinned bytes, and the first input embedded twice gave the same
-  vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
+- **verify --backend npu** downloads flutter_edge_ai's `native-v0.21.0` Windows
+  libraries (LiteRT-LM 0.21.0, OpenVINO 2026.5.0, the OpenVINO the compile uses) once into
+  `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set), each file held to a
+  pinned sha256 on every run, and embeds every input through LiteRT-LM's C API
+  (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the gate and the report
+  are the CPU path's. It fails the run unless the runtime's log shows every signature of the
+  file handed to the NPU dispatch and every signature the run used imported on the NPU, the
+  libraries were loaded from that directory with their pinned bytes, and the first input
+  embedded twice gave the same vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
   same way (PTL only).
+- The runs in this section and in MEASUREMENTS.md used ai-edge-litert 2.3.0, OpenVINO
+  2026.3.1 and `native-v0.18.0-h`.
 - **Measured once**, by an earlier version of these commands that reached the machine over
   `ssh`, on a Core Ultra X7 358H: the beans image
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
@@ -920,9 +924,10 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   a phone `adb` already reaches; it never reserves one.
 - **The runner** is an instrumentation APK built from `runners/android` in litetune's
   package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
-  `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
-  through a JNI shim, and Qualcomm's QNN runtime 2.50.0 from Maven Central. The archive,
-  its three libraries, the QNN runtime and Gradle are each held to a pinned sha256 before
+  `native-v0.21.0` Android archive (LiteRT-LM 0.21.0: `libLiteRtLm.so`,
+  `libLiteRtDispatch_Qualcomm.so`) through a JNI shim, and Qualcomm's QNN runtime 2.53.0
+  from Maven Central, the two flutter_edge_ai's app ships. The archive, its two libraries,
+  the QNN runtime and Gradle are each held to a pinned sha256 before
   the build. It is a port of the harnesses the phone measurements above ran, with their
   calls and settings. The APKs are kept in `~/.cache/litetune/android-runner` (under
   `XDG_CACHE_HOME` when set), keyed by the runner's source and every pin, and built
@@ -1035,7 +1040,7 @@ litetune towers --model gemma-4-E2B-it.litertlm --drop vision --drop audio \
 
 A section belongs to a tower by its `section_type` (a TFLite graph or its
 weights) together with a `model_type` litetune assigns to that tower, from the
-names litert-lm-builder 0.20.0's `get_all_tflite_model_types()` lists (the same as 0.19.1's); every other section is kept. The new file is read back before it
+names litert-lm-builder 0.21.0's `get_all_tflite_model_types()` lists; every other section is kept. The new file is read back before it
 is written to `--output`: every section, the metadata included, byte for byte
 against the section it came from. The one change let through: in a bundle that keeps
 TFLiteWeights sections, litert-lm-builder raises the metadata's `min_runtime_version` to

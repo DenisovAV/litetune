@@ -24,7 +24,7 @@ frozen tensors and sampler handling:
 and copies it into the split byte for byte, named by its sha256, under
 `AUDIO_DIR`. Nothing else is accepted, because nothing else reaches both sides
 as the same samples: LiteRT-LM decodes WAV, MP3 and FLAC with miniaudio
-(`audio_preprocessor_miniaudio.cc:57-72` at LiteRT-LM v0.20.0 builds miniaudio
+(`audio_preprocessor_miniaudio.cc:57-72` at LiteRT-LM v0.20.0 and v0.21.0 builds miniaudio
 with none of its decoders turned off; `miniaudio.h:2504-2512` in miniaudio
 0.11.22, the version LiteRT-LM's WORKSPACE pins, names those three) and silently
 downmixes and resamples whatever it is given to 16 kHz mono
@@ -34,7 +34,8 @@ reference's `Gemma4AudioFeatureExtractor` takes samples, never reads a
 sampling rate, and computes its features as if they were 16 kHz
 (`feature_extraction_gemma4.py:227-295` in transformers 5.16.1). And a longer
 clip is cut by LiteRT-LM into 8.16 s windows encoded on their own
-(`audio_litert_compiled_model_executor.cc:1096-1226`), where the reference
+(`audio_litert_compiled_model_executor.cc:1096-1226` at v0.20.0, from :1198 at
+v0.21.0), where the reference
 encodes it whole; that was not measured.
 
 **`tune`** trains in `envs.TRAIN_AUDIO` with the bundle template
@@ -46,7 +47,7 @@ towers left as the base's (`llm_images.FROZEN_PREFIXES`).
 encoder (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and reads the bundle back:
 it must carry `AUDIO_SECTIONS`, and Gemma 4's audio markers where its metadata
 names them (LiteRT-LM uses its own defaults, the same markers, for one that does
-not: `gemma4_data_processor_config.h:59-62` at v0.20.0).
+not: `gemma4_data_processor_config.h:59-62` at v0.20.0 and v0.21.0).
 
 **`verify`** gives the reference the clip through the processor and the same
 template, and the runtime the clip's bytes in the app's message shape, with a

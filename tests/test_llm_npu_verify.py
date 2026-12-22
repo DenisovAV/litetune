@@ -321,20 +321,93 @@ def test_the_text_candidate_answers_with_the_replys_text_and_its_time(phone, tmp
     assert engine["backend"] == "npu" and engine[BACKEND_OBSERVED] is True
     assert engine["ms_per_row"]["rows"] == 3
     assert engine["ms_per_row"]["median"] == 110.0 and engine["ms_per_row"]["mean"] == 203.3
-    assert engine["soc"] == "SM8750" and engine["runtime_version"] == "0.18.0"
+    assert engine["soc"] == "SM8750" and engine["runtime_version"] == "0.21.0"
     assert backend.prompt_mode is PromptMode.RUNTIME_RENDERED
 
 
 def test_the_runtime_version_is_the_native_archives():
-    assert npu_qualcomm.NATIVE_TAG.startswith(f"native-v{llm_npu_verify.RUNTIME_VERSION}-")
+    assert npu_qualcomm.NATIVE_TAG == f"native-v{llm_npu_verify.RUNTIME_VERSION}"
+    assert llm_npu_verify.RUNTIME_VERSION == "0.21.0"
+
+
+@pytest.mark.parametrize(
+    ("tag", "version"),
+    [("native-v0.21.0", "0.21.0"), ("native-v0.18.0-h", "0.18.0"), ("native-v1.2", "1.2")],
+)
+def test_a_native_tag_names_its_release_with_or_without_a_suffix(tag, version):
+    assert llm_npu_verify.runtime_version(tag) == version
+
+
+@pytest.mark.parametrize("tag", ["v0.21.0", "native-v", "native-v0.21.0-", "native-v0..1"])
+def test_a_tag_that_is_not_a_native_tag_is_refused(tag):
+    with pytest.raises(ValueError, match="not a flutter_edge_ai native tag"):
+        llm_npu_verify.runtime_version(tag)
 
 
 def test_a_prompt_with_no_reply_is_a_harness_error_not_a_wrong_answer(phone, tmp_path):
     phone.reply_for = lambda p, c: None if p == "Card lost" else _answer(p, c)
     out = llm_npu_verify.NpuTextBackend(phone=_generation(phone, tmp_path)).generate(PROMPTS)
     assert out[0].ok and out[2].ok
-    assert not out[1].ran and "send_message returned NULL" in out[1].harness_error
+    assert not out[1].ran and "(send_message failed (status 13))" in out[1].harness_error
     assert "parse" in out[1].harness_error
+
+
+def test_a_send_error_quoting_the_model_is_read_and_not_kept(phone, tmp_path):
+    # From 0.21.0 the runner's error carries the runtime's last message, which for a call the
+    # parser could not read quotes the model's text; the report keeps the call and status.
+    phone.no_reply_log = "I0000 nothing to read here"
+    phone.send_error = (
+        "send_message failed (status 13): Failed to parse tool calls: SECRET-MODEL-TEXT"
+    )
+    phone.reply_for = lambda p, c: None if p == "Card lost" else _answer(p, c)
+    out = llm_npu_verify.NpuTextBackend(phone=_generation(phone, tmp_path)).generate(PROMPTS)
+    assert "SECRET-MODEL-TEXT" not in out[1].harness_error
+    assert "(send_message failed (status 13))" in out[1].harness_error
+    assert "parse" in out[1].harness_error
+
+
+@pytest.mark.parametrize(
+    "error, kept",
+    [
+        ("send_message failed (status 13): any text", "send_message failed (status 13)"),
+        ("send_message failed (status 13)", "send_message failed (status 13)"),
+        ("get_api_version failed (status 3): x", "get_api_version failed (status 3)"),
+        # The runner's own sentences carry no runtime message and pass whole.
+        ("the reply is not valid UTF-8", "the reply is not valid UTF-8"),
+        ("dlopen: libLiteRtLm.so: not found", "dlopen: libLiteRtLm.so: not found"),
+        (
+            "missing symbol litert_lm_get_api_version",
+            "missing symbol litert_lm_get_api_version",
+        ),
+        ("the library's C API is 2.0.0, not 1.x", "the library's C API is 2.0.0, not 1.x"),
+        ("json_response_get_string gave no string", "json_response_get_string gave no string"),
+        # Nothing the shims write: not kept.
+        ("send_message returned NULL", "the runner's error is not kept: it can quote the model"),
+        ("Failed to parse tool calls: x", "the runner's error is not kept: it can quote the model"),
+        (
+            "the reply is not valid UTF-8: x",
+            "the runner's error is not kept: it can quote the model",
+        ),
+        ("dlopen: x\nmodel text", "the runner's error is not kept: it can quote the model"),
+        # The first call and status only, never a later one the runtime's message quotes.
+        (
+            "send_message failed (status 13): Failed to parse: x failed (status 2)",
+            "send_message failed (status 13)",
+        ),
+        # A runner sentence is one line of the runner's, whatever it holds: dlopen's error
+        # is dlerror(), a path and a reason, and carries no runtime message.
+        (
+            "dlopen: y send_message failed (status 1)",
+            "dlopen: y send_message failed (status 1)",
+        ),
+        (
+            "the reply was empty: send_message failed (status 1)",
+            "the runner's error is not kept: it can quote the model",
+        ),
+    ],
+)
+def test_only_the_call_and_status_of_a_runner_error_are_kept(error, kept):
+    assert llm_npu_verify._call_and_status(error) == kept
 
 
 def test_a_prompt_whose_conversation_was_refused_carries_the_runners_reason(phone, tmp_path):
@@ -456,10 +529,25 @@ def test_a_row_whose_conversation_was_refused_leaves_the_mode_unscored(phone, tm
 def test_an_unread_reason_ends_the_grammar_off_run(phone, tmp_path):
     phone.reply_for = lambda p, c: None
     phone.no_reply_log = "E0000 something else went wrong"
+    phone.send_error = "send_message failed (status 13): something else went wrong"
     backend = _tool_backend(phone, tmp_path)
     out = backend.generate(PROMPTS)
     assert all(g.harness_error for g in out)
     assert "the run ended" in backend.unavailable["unconstrained"]
+
+
+def test_a_parse_failure_said_only_in_the_send_error_is_read_and_not_kept(phone, tmp_path):
+    """The kind comes from the runner's error when the log does not repeat it; the error's
+    runtime message, which quotes the model, is in no row."""
+    phone.reply_for = lambda p, c: None
+    phone.no_reply_log = "I0000 nothing"
+    phone.send_error = "send_message failed (status 13): Failed to parse tool calls: MODEL"
+    backend = _tool_backend(phone, tmp_path)
+    backend.generate(PROMPTS)
+    assert "unconstrained" not in backend.unavailable, "scored, not ended"
+    rows = backend.rows["unconstrained"]
+    assert len(rows) == len(PROMPTS) and all(r.kind == "parse" for r in rows)
+    assert not any("MODEL" in (r.error or "") for mode in backend.rows.values() for r in mode)
 
 
 # -- the rendering check ---------------------------------------------------------------------
