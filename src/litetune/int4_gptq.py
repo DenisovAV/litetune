@@ -205,21 +205,24 @@ def calibration_source(
     return CalibrationSource(None, None, f"no {FROM_FLAG}, and {detail}")
 
 
-def _thinking_of(model: str | Path) -> dict[str, Any]:
+def _thinking_of(model: str | Path, base_model: str | None = None) -> dict[str, Any]:
     """The `enable_thinking` the checkpoint's prompts are rendered with, as `tune`
     rendered them (`models.trained_thinking`): absent where nothing sets one, and a
     prompt the template does not render ignores it (`render_prompt`)."""
-    thinking = models.trained_thinking(str(model))
+    thinking = models.trained_thinking(str(model), base_model)
     return {} if thinking is None else {"enable_thinking": thinking}
 
 
-def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
+def rendering_of(
+    model: str, prompt_mode: str | None, base_model: str | None = None
+) -> dict[str, Any]:
     """How training rendered a row, for the GPTQ step to render its rows the same way.
 
     From `tune`'s config beside the checkpoint: the prompt mode, the tool declarations the
     template was given and the call probe (`tune.build_examples`). Without it, the mode the
     checkpoint's `litetune.json` records and no declarations; with no mode at all the step
-    uses the chat template when the tokenizer has one.
+    uses the chat template when the tokenizer has one. `base_model` is `--base-model`, which
+    names the size of a checkpoint whose path may not (`models.trained_thinking`).
     """
     records, _ = _tune_records(Path(model))
     config = next((r for p, r in records if p.name == TRAIN_CONFIG), None)
@@ -230,7 +233,7 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "call_probe": config.get("call_probe"),
             # The checkpoint's own record, not the config beside it, which a copied
             # checkpoint may have outlived (`models.trained_thinking`).
-            **_thinking_of(model),
+            **_thinking_of(model, base_model),
             "source": TRAIN_CONFIG,
         }
     if prompt_mode in [m.value for m in PromptMode]:
@@ -238,14 +241,14 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
             "tools": None,
             "call_probe": None,
-            **_thinking_of(model),
+            **_thinking_of(model, base_model),
             "source": models.PROVENANCE_NAME,
         }
     return {
         "runtime_rendered": None,
         "tools": None,
         "call_probe": None,
-        **_thinking_of(model),
+        **_thinking_of(model, base_model),
         "source": None,
     }
 

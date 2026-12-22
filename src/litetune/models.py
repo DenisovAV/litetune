@@ -424,11 +424,13 @@ class ModelRules:
     # application gets by asking for the same. `convert litertlm` holds the bundle's
     # template to it where it renders with no `enable_thinking` at all. `None` hands
     # the template nothing and leaves its own default. Where
-    # `enable_thinking_patterns` is set, only for the checkpoints they claim
-    # (`thinking_for`).
+    # `enable_thinking_patterns` is set, only for the checkpoints they claim, by name or
+    # by a chat template in `enable_thinking_templates` (sha256 of its bytes): a local
+    # folder's path need not name its size (`thinking_for`).
     enable_thinking: bool | None = None
     enable_thinking_reason: str = ""
     enable_thinking_patterns: tuple[str, ...] = ()
+    enable_thinking_templates: tuple[str, ...] = ()
     # Stop tokens, by their text, a bundle of this family has to name: `convert litertlm`
     # adds each the exporter left out to its LlmMetadata after the export
     # (`export.repack_bundle`) and refuses a bundle without them.
@@ -526,6 +528,10 @@ class ModelRules:
             return self.enable_thinking
         text = hint_for(model).text
         if any(re.search(pattern, text) for pattern in self.enable_thinking_patterns):
+            return self.enable_thinking
+        if self.enable_thinking_templates and own_template_sha256(model) in set(
+            self.enable_thinking_templates
+        ):
             return self.enable_thinking
         return None
 
@@ -1432,6 +1438,8 @@ CANONICAL_HEADER_END = "-#}\n"
 # `chat_template` in tokenizer_config.json, and Qwen/Qwen3.5-0.8B (2fc0636) and
 # -2B (15852e8) ship the same bytes in both places, so the one digest is both
 # sizes'.
+# Qwen/Qwen3.5-4B's chat_template.jinja at 851bf6e, which -9B, -27B and -35B-A3B ship too.
+QWEN35_4B_TEMPLATE_SHA256 = "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
 CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
     QWEN3_CANONICAL_TEMPLATE: {
         "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8": (
@@ -1453,7 +1461,7 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
         # Read from the Hub on 2026-12-22: Qwen/Qwen3.5-9B, -27B and -35B-A3B ship these
         # bytes too. Their single turns render as the canonical template's only as the rule
         # renders them, with thinking off (`ModelRules.enable_thinking`).
-        "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715": (
+        QWEN35_4B_TEMPLATE_SHA256: (
             "Qwen/Qwen3.5-4B's own at 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a "
             "(chat_template.jinja; tests/fixtures/qwen3.5-4b-851bf6e.chat_template.jinja)"
         ),
@@ -2424,6 +2432,9 @@ RULES: tuple[ModelRules, ...] = (
         enable_thinking=False,
         enable_thinking_reason=_QWEN35_THINKING_REASON,
         enable_thinking_patterns=(r"qwen-?3-5-(?:4b|9b|27b|35b-a3b)" + _QWEN35_TAIL,),
+        # The 4B's chat template, which the 9B, 27B and 35B-A3B ship too
+        # (`CANONICAL_UPSTREAM`): a local copy in a folder named otherwise is claimed by it.
+        enable_thinking_templates=(QWEN35_4B_TEMPLATE_SHA256,),
     ),
     ModelRules(
         family="qwen-3",
@@ -2974,14 +2985,36 @@ def _read_regular_file(path: Path) -> bytes:
         return handle.read()
 
 
-def trained_thinking(model: str) -> bool | None:
+def own_template_sha256(model: str) -> str | None:
+    """The sha256 of a local checkpoint's own chat template, as transformers reads it:
+    `chat_template.jinja`, else `tokenizer_config.json`'s `chat_template` string. `None`
+    for a Hub id, a folder without one, or one that cannot be read."""
+    path = Path(model)
+    if not path.is_dir():
+        return None
+    try:
+        jinja = path / "chat_template.jinja"
+        if jinja.is_file():
+            return hashlib.sha256(jinja.read_bytes()).hexdigest()
+        config = path / "tokenizer_config.json"
+        if config.is_file():
+            template = json.loads(config.read_text(encoding="utf-8")).get("chat_template")
+            if isinstance(template, str):
+                return hashlib.sha256(template.encode("utf-8")).hexdigest()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def trained_thinking(model: str, base_model: str | None = None) -> bool | None:
     """The `enable_thinking` `model`'s prompts are rendered with (`ModelRules.enable_thinking`).
 
     For a checkpoint `tune` wrote, what its `litetune.json` records it trained with, and
     `None` where it records nothing: a checkpoint tuned before litetune handed the template
     the setting was trained on the prompt rendered without it. For any other checkpoint --
-    a Hub id, a base -- what the family's rule renders it with. A record that cannot be read
-    is the rule's too; `identify` and `verify` say why it could not be.
+    a Hub id, a base -- what the family's rule renders it with, read from `base_model` where
+    one is given (`--base-model`: a local folder's path need not name its size). A record that
+    cannot be read is the rule's too; `identify` and `verify` say why it could not be.
     """
     try:
         read = read_training_record(model)
@@ -2990,8 +3023,9 @@ def trained_thinking(model: str) -> bool | None:
     if read is not None:
         value = read[0].get("enable_thinking")
         return value if isinstance(value, bool) else None
-    rules = identify(model)
-    return rules.thinking_for(model) if rules is not None else None
+    identity = base_model or model
+    rules = identify(identity)
+    return rules.thinking_for(identity) if rules is not None else None
 
 
 def _provenance(path: Path) -> tuple[str | None, str | None]:

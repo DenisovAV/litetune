@@ -165,8 +165,10 @@ NO_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "conv"})
 # 2 * num_attention_heads * head_dim wide. transformers 5.16.1's Qwen3_5Attention
 # sizes it so unconditionally (modeling_qwen3_5.py, `num_attention_heads *
 # self.head_dim * 2`) and reads no config key for it; Qwen3.5-0.8B's config also
-# says `attn_output_gate: true`, which nothing here relies on.
-QUERY_GATE_MODEL_TYPES = frozenset({"qwen3_5_text"})
+# says `attn_output_gate: true`, which nothing here relies on. transformers 5.27.1's
+# Qwen3_5MoeAttention, Qwen3.5-35B-A3B's (`qwen3_5_moe_text`), sizes it the same way
+# (modeling_qwen3_5_moe.py).
+QUERY_GATE_MODEL_TYPES = frozenset({"qwen3_5_text", "qwen3_5_moe_text"})
 
 
 @dataclass(frozen=True)

@@ -91,6 +91,15 @@ def judge(report: dict[str, Any]) -> Mended:
             0,
             summary,
         )
+    if not (read or tensors or unread):
+        # A block-32 recipe's bundle holds such weights: finding none means the reader no
+        # longer recognises the file, and nothing was checked.
+        return Mended(
+            False,
+            "no block-32 int4 weight was found in the bundle, so no scale was checked",
+            0,
+            summary,
+        )
     if report.get("written") is not True and tensors:
         return Mended(False, "the zero int4 block scales were found and not written", 0, summary)
     blocks = sum(int(t.get("blocks") or 0) for t in tensors)

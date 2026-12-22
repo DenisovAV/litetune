@@ -330,3 +330,69 @@ def test_a_checkpoints_report_says_what_it_renders_with(tmp_path, record, said):
     reported = models.report(checkpoint)
     assert reported["family"] == "qwen-3.5"
     assert reported.get("enable_thinking") is said
+
+
+def test_a_base_whose_path_names_no_size_renders_as_its_base_model_says(tmp_path):
+    """A downloaded Qwen3.5-4B in a folder whose name gives no size, converted with
+    `--base-model Qwen/Qwen3.5-4B`: the template and GPTQ's rows are rendered with the
+    4B's setting, read from the flag, not from the path."""
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    assert models.trained_thinking(str(base)) is None
+    assert models.trained_thinking(str(base), "Qwen/Qwen3.5-4B") is False
+    assert models.trained_thinking(str(base), "Qwen/Qwen3.5-0.8B") is None
+    rendering = int4_gptq.rendering_of(str(base), "runtime_rendered", "Qwen/Qwen3.5-4B")
+    assert rendering["enable_thinking"] is False
+    assert "enable_thinking" not in int4_gptq.rendering_of(str(base), "runtime_rendered")
+
+
+def test_a_record_beats_base_model(tmp_path):
+    """What `tune` recorded is what the checkpoint trained with, whatever the flag says."""
+    checkpoint = _checkpoint(tmp_path, {"base_model": "Qwen/Qwen3.5-4B"})
+    assert models.trained_thinking(checkpoint, "Qwen/Qwen3.5-4B") is None
+
+
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [
+        ("qwen3.5-4b-851bf6e.chat_template.jinja", False),
+        ("qwen3.5-0.8b-2fc0636.chat_template.jinja", None),
+    ],
+)
+def test_a_local_copy_named_otherwise_is_claimed_by_its_template(tmp_path, fixture, expected):
+    """A Qwen3.5-9B downloaded into `/models/qwen-big`: the path names no size, and the 4B's
+    template, which the 9B ships too, says it opens a think block (`enable_thinking_templates`).
+    The 0.8B's template is not claimed."""
+    base = tmp_path / "qwen-big"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    source = Path(__file__).parent / "fixtures" / fixture
+    (base / "chat_template.jinja").write_bytes(source.read_bytes())
+    assert models.identify(str(base)) is not None
+    assert models.trained_thinking(str(base)) is expected
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_text_backend_writes_the_setting_into_its_scripts_spec(tmp_path, thinking):
+    """What verify hands the text candidate reaches the script that opens its conversations."""
+    from test_lora_generation import _CapturingEnv
+
+    env = _CapturingEnv()
+    backend = LiteRtLmBackend(
+        model=tmp_path / "model.litertlm",
+        env=env,
+        auto_provision=False,
+        declared_prompt_mode=PromptMode.RUNTIME_RENDERED,
+        enable_thinking=thinking,
+    )
+    backend.generate(["hi"])
+    assert env.calls
+    for spec, _ in env.calls:
+        assert spec.get("enable_thinking") is thinking

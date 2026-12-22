@@ -624,7 +624,7 @@ def main():
     lora_file = spec.get("lora_file")
     lora_kw = {"lora_config": L.LoraConfig(lora_path=lora_file)} if lora_file else {}
     # The template's `enable_thinking` on every conversation, where the checkpoint was
-    # trained with one (a LoRA file's; a decision is refused for such a checkpoint).
+    # trained with one (`decision_verify._thinking_spec`).
     conversation_kw = dict(lora_kw)
     if spec.get("enable_thinking") is not None:
         conversation_kw["thinking_config"] = L.ThinkingConfig(

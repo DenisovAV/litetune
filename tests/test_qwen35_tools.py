@@ -1516,9 +1516,12 @@ class _GenerationConfig:
         return {}
 
 
-def _run_reference_script(tmp_path, monkeypatch, stop_tokens, vocabulary) -> list:
+def _run_reference_script(
+    tmp_path, monkeypatch, stop_tokens, vocabulary, extra=None, rendered=None
+) -> list:
     """The reference's generation script on fakes of torch and transformers; returns the
-    end-of-sequence ids `generate` was called under."""
+    end-of-sequence ids `generate` was called under. `extra` joins the spec, and `rendered`
+    collects the keywords each prompt's chat template was rendered with."""
     from litetune.evaluate import _HF_GENERATE_SCRIPT
 
     seen: list = []
@@ -1535,6 +1538,8 @@ def _run_reference_script(tmp_path, monkeypatch, stop_tokens, vocabulary) -> lis
         eos_token_id = 248044
 
         def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **k):
+            if rendered is not None:
+                rendered.append(k)
             return messages[-1]["content"]
 
         def __call__(self, text, return_tensors=None, add_special_tokens=True):
@@ -1595,6 +1600,7 @@ def _run_reference_script(tmp_path, monkeypatch, stop_tokens, vocabulary) -> lis
                 "attn_implementation": "eager",
                 "max_tokens": 4,
                 **({"stop_tokens": stop_tokens} if stop_tokens is not None else {}),
+                **(extra or {}),
                 "out": str(tmp_path / "out.jsonl"),
                 "run_report": str(tmp_path / "report.json"),
             }
@@ -1664,3 +1670,59 @@ def test_every_qwen35_recipe_is_planned():
         "Qwen/Qwen3.5-4B",
         recipes=["dynamic_wi8_afp32", "dynamic_wi4_afp32", "dynamic_wi4b32_afp32"],
     )
+
+
+def test_verify_asks_the_4bs_tool_path_conversation_for_thinking_off(tmp_path):
+    """The tool path's candidate is asked what the rendering check asks, and what training
+    rendered: a 4B with thinking off, a 0.8B with nothing."""
+    from litetune.toolpath import ToolPathBackend
+    from litetune.verify import VerifyRequest, build_backends
+
+    def candidate(reference: str):
+        request = VerifyRequest(
+            model=tmp_path / "model.litertlm",
+            reference=reference,
+            data=tmp_path / "heldout.jsonl",
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+        )
+        return build_backends(request, TOOLS).candidate
+
+    four = candidate("Qwen/Qwen3.5-4B")
+    assert isinstance(four, ToolPathBackend) and four.enable_thinking is False
+    small = candidate("Qwen/Qwen3.5-0.8B")
+    assert isinstance(small, ToolPathBackend) and small.enable_thinking is None
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_reference_script_renders_with_the_setting_it_is_handed(
+    tmp_path, monkeypatch, thinking
+):
+    """`HuggingFaceBackend` hands the script the checkpoint's `enable_thinking`; the script
+    hands it to the chat template, or nothing where it was handed none."""
+    rendered: list = []
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    _run_reference_script(tmp_path, monkeypatch, None, {}, extra=extra, rendered=rendered)
+    assert rendered
+    for keywords in rendered:
+        assert keywords.get("enable_thinking") is thinking
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_tool_path_backend_writes_the_setting_into_its_scripts_spec(tmp_path, thinking):
+    """What verify hands the candidate reaches the script that opens the conversations."""
+    from test_lora_generation import _CapturingEnv
+
+    from litetune.toolpath import ToolPathBackend
+
+    env = _CapturingEnv()
+    backend = ToolPathBackend(
+        model=tmp_path / "model.litertlm",
+        declarations=TOOLS,
+        env=env,
+        auto_provision=False,
+        enable_thinking=thinking,
+    )
+    backend.generate(["hi"])
+    assert env.calls
+    for spec, _ in env.calls:
+        assert spec.get("enable_thinking") is thinking

@@ -440,6 +440,7 @@ def _fake_litert_lm(engine: FakeEngine) -> Any:
     module.Tool = Tool
     module.Backend = types.SimpleNamespace(CPU=lambda: "cpu")
     module.SamplerConfig = lambda **kwargs: kwargs
+    module.ThinkingConfig = lambda enable_thinking: {"enable_thinking": enable_thinking}
     module.LogSeverity = types.SimpleNamespace(ERROR="error")
     module.set_min_log_severity = lambda level: None
     return module
@@ -721,13 +722,19 @@ def _fake_transformers() -> Any:
             return {"input_ids": [2, *ids] if add_special_tokens else ids}
 
         def apply_chat_template(
-            self, messages, tokenize=False, add_generation_prompt=False, tools=None
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            tools=None,
+            enable_thinking=None,
         ):
             # Without tools this renders exactly what it rendered before they
             # were an input, word for word, so the test below still pins the
             # same ids.
             declarations = "".join(f"decl:{t['function']['name']} " for t in (tools or []))
-            return "<bos> " + declarations + "user " + messages[0]["content"] + " model"
+            said = "" if enable_thinking is None else f" thinking={enable_thinking}"
+            return "<bos> " + declarations + "user " + messages[0]["content"] + " model" + said
 
     module: Any = types.ModuleType("transformers")
     module.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda model: Tokenizer())
@@ -1283,3 +1290,41 @@ def test_both_scripts_are_handed_the_rules_thinking(monkeypatch, tmp_path, think
         assert all("enable_thinking" not in spec for spec in seen)
     else:
         assert [spec["enable_thinking"] for spec in seen] == [False, False]
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_reference_script_renders_with_the_setting_it_is_handed(
+    tmp_path, monkeypatch, thinking
+):
+    """The rendering check's reference side hands the template `enable_thinking` as training
+    did, or nothing where it was handed none."""
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    written = _run_script(
+        _REFERENCE_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"transformers": _fake_transformers()},
+        {"model": "org/reference", "prompts": ["hi"], **extra},
+    )
+    said = "" if thinking is None else f" thinking={thinking}"
+    assert written[0]["rendered"] == "<bos> user hi model" + said
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_runtime_script_asks_every_conversation_for_the_setting(
+    tmp_path, monkeypatch, thinking
+):
+    """The rendering check's runtime side asks the conversation what the candidate asks."""
+    engine = FakeEngine(bos=2)
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    _run_script(
+        _RUNTIME_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"litert_lm": _fake_litert_lm(engine)},
+        {"model": "m.litertlm", "prompts": ["a"], "prefill_sample": 1, **extra},
+    )
+    assert engine.conversations
+    for kwargs in engine.conversations:
+        expected = None if thinking is None else {"enable_thinking": thinking}
+        assert kwargs.get("thinking_config") == expected

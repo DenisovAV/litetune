@@ -1239,6 +1239,7 @@ def verify_decision(
                 # Bigger batches on the GPU, where they paid: MEASUREMENTS.md,
                 # "The decision reference on MPS".
                 **({"row_batch": MPS_ROW_BATCH} if device == "mps" else {}),
+                **_thinking_spec(job.reference),
             },
             timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * len(prompts),
             auto_provision=False,
@@ -1339,6 +1340,7 @@ def verify_decision(
         "method": method,
         "backend": job.backend,
         **_lora_spec(job),
+        **_thinking_spec(job.reference),
     }
     eng = run_script(
         job.runtime_env,
@@ -2066,6 +2068,7 @@ def _twin_check(
             "mode": mode or "auto",
             "method": method,
             **_lora_spec(job),
+            **_thinking_spec(job.reference),
         },
         timeout=_engine_timeout(n, len(decision.ids), method),
         auto_provision=False,

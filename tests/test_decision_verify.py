@@ -5050,3 +5050,33 @@ def test_the_scoring_script_opens_every_conversation_as_training_rendered(tmp_pa
     assert proc.returncode == 0, proc.stderr
     seen = [json.loads(line) for line in opened.read_text().splitlines()]
     assert seen and all(value == thinking for value in seen)
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_every_script_a_decision_verify_runs_renders_as_training_did(
+    split, tmp_path, monkeypatch, thinking
+):
+    """The reference, the candidate's engine runs and the float twin's are each handed the
+    `enable_thinking` the checkpoint trained with (`models.trained_thinking`), or none where
+    it records none: a Qwen3.5-4B trained with thinking off whose reference opened the think
+    block would score other prompts than its bundle, which closes it."""
+    s = split()
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"float")
+    job = job_for(s, tmp_path, float_twin=twin)
+    asked: list[str] = []
+
+    def trained(model, base_model=None):
+        asked.append(str(model))
+        return thinking
+
+    monkeypatch.setattr("litetune.models.trained_thinking", trained)
+
+    status, fields = run(job, s["record"])
+
+    assert status == "passed", fields["checks"]
+    specs = [*job.train_env.specs, *job.runtime_env.specs]
+    assert len(job.train_env.specs) >= 1 and len(_engine_specs(job)) >= 2
+    for spec in specs:
+        assert spec.get("enable_thinking") == thinking, spec.get("model")
+    assert set(asked) == {job.reference}

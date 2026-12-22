@@ -637,3 +637,13 @@ def test_nothing_to_give_passes_and_says_so():
     )
     assert verdict.passed and verdict.blocks == 0
     assert verdict.detail == "no int4 block of the 370 weights read is stored with a scale of 0"
+
+
+def test_a_bundle_in_which_no_weight_was_found_fails():
+    """`mend` runs on block-32 int4 bundles only, which hold such weights: a report that
+    found none checked nothing, and says so rather than passing."""
+    verdict = int4_scales.judge(
+        {"tensors": [], "unmendable": [], "unread": [], "read": 0, "written": False}
+    )
+    assert not verdict.passed and verdict.blocks == 0
+    assert "no block-32 int4 weight was found" in verdict.detail

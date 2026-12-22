@@ -738,7 +738,9 @@ class FakeToolchain:
             # The int4 block scales script (`int4_scales.SCRIPT`): a bundle with no int4 block
             # stored with a scale of 0. tests/test_int4_scales.py drives the script itself.
             Path(args[3]).write_text(
-                json.dumps({"tensors": [], "unmendable": [], "unread": [], "written": False}),
+                json.dumps(
+                    {"tensors": [], "unmendable": [], "unread": [], "read": 1, "written": False}
+                ),
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(args, 0, "", "")

@@ -571,8 +571,8 @@ the same form.
   `--lora-slot-targets attention` give the q, k, v and o of earlier releases.
   An attention adapter binds on either base; a seven-projection adapter on a
   base with attention slots only is refused by `convert litertlm --for-base`.
-  On Qwen 3.5 an attention adapter reaches q, k, v and o of the six
-  full-attention layers alone. Gemma 4 E2B and Nemotron 3.5 Bolt E2B take attention adapters only: their
+  On Qwen 3.5 an attention adapter reaches q, k, v and o of the full-attention
+  layers alone, six of the 0.8B's 24 and eight of the 4B's 32. Gemma 4 E2B and Nemotron 3.5 Bolt E2B take attention adapters only: their
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
   slots has been exported for either, so their default is attention, and
   `--adapter-targets all` and `--lora-slot-targets all` are refused for them.
@@ -632,10 +632,10 @@ the same form.
 - **What is measured and what is not.** Measured on LiteRT-LM 0.20.0's PyPI wheel
   on a CPU, rank 16, one seed and one dataset per task (MEASUREMENTS.md, "Every
   task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
-  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B, and
-  Qwen3.5-4B on 300 held-out rows ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-4b-with-thinking-off));
+  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
   FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
-  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
+  same models; text on banking77 for Qwen3.5-4B, 300 held-out rows, on LiteRT-LM
+  0.20.0's PyPI wheel ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)); Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
   structured output on MASSIVE for Gemma 3 270M and Qwen2.5-0.5B-Instruct
   ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)); text on
   banking77 for LFM2.5-350M and LFM2-700M, attention only

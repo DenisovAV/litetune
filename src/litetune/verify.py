@@ -1051,6 +1051,7 @@ def _candidate_backend(
             ),
             call_config=rules.bundle_call_config if rules is not None else None,
             engine_per_prompt_reason=rules.engine_per_prompt_reason if rules else "",
+            enable_thinking=_rule_thinking(request),
         )
     return LiteRtLmBackend(
         model=request.model,

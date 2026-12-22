@@ -972,7 +972,9 @@ class ExportRequest:
             # A folder of this run's own (`owned.fresh_dir`): the GPTQ step removes and
             # replaces its checkpoint and reports there, and an earlier run's stay as they are.
             owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "run."),
-            rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
+            rendering=int4_gptq.rendering_of(
+                self.model, mode if isinstance(mode, str) else None, self.base_model
+            ),
             untie_head=self.unties_head,
             timeout=self.gptq_timeout_s,
             environ=_cpu_only_environ(),
@@ -2138,8 +2140,8 @@ def _compose_chat_template(
             "canonical_sha256": hashlib.sha256(canonical_text.encode("utf-8")).hexdigest(),
         }
     # What training rendered every prompt with, where the family's rule sets it.
-    rules = models.identify(request.model)
-    thinking = models.trained_thinking(request.model)
+    rules = models.identify(request.base_model or request.model)
+    thinking = models.trained_thinking(request.model, request.base_model)
     if thinking is not None:
         observed["enable_thinking"] = thinking
     with tempfile.TemporaryDirectory(prefix="litetune-template-") as tmp:
@@ -4416,7 +4418,14 @@ def _export_recipe_staged(
     if refused is None and readback_recipe(recipe) is not None:
         # A block-32 int4 block stored with a scale of 0 is given a positive one where its codes
         # are all 0, in place: LiteRT-LM 0.20.0's CPU refuses a zero scale (`int4_scales`).
-        mended = int4_scales.mend(request.env, artifact, environ=_cpu_only_environ())
+        # It reads every int4 code of the bundle, so its ceiling grows with the file as the
+        # repack's does; how long the scan of a large bundle takes is not measured.
+        mended = int4_scales.mend(
+            request.env,
+            artifact,
+            timeout=max(int4_scales.TIMEOUT_S, repack_timeout_for(artifact)),
+            environ=_cpu_only_environ(),
+        )
     if mended is not None and (not mended.passed or mended.blocks or mended.observed.get("unread")):
         # Recorded where there was something to say: a bundle with no zero scale
         # reports what it always did.

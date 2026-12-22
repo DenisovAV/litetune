@@ -4414,8 +4414,9 @@ rendered identical token ids on all 300 prompts in every run.
 | `dynamic_wi4b32_afp32` (int4 by GPTQ) | 0.8500 ±0.0404 | +0.0033 ±0.0146 *(unresolved, 5 discordant)* | 2,738,426,048 |
 | `dynamic_wi4_afp32` (channelwise int4) | 0.8400 ±0.0415 | +0.0133 ±0.0306 *(unresolved, 22 discordant)* | 2,471,034,864 |
 
-GPTQ took 91 minutes on the M5 Pro's CPU at a peak of 46.9 GB resident; it rounded no layer
-to nearest, and the 4B's weights hold no block stored with a scale of 0.
+The int4 conversion took 91 minutes on the M5 Pro's CPU at a peak of 46.9 GB resident, 84 of
+them GPTQ's step at a peak of 39.9 GB; GPTQ computed all 249 weights and rounded none to
+nearest, and the 4B's bundle holds no block stored with a scale of 0.
 
 **A LoRA file on one base.** The same 2,400 rows trained as an adapter (`--delivery
 adapter`, rank 16, on one A100), written for an int8 base exported with slots of rank 16 on

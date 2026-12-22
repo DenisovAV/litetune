@@ -1126,3 +1126,24 @@ def test_a_tool_path_timeout_names_the_budget_it_had(tmp_path):
     )
     with pytest.raises(toolpath.ToolPathError, match=f"no result after {budget}s"):
         probe.observe(["p"], constrained=False)
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_probe_renders_every_side_as_the_reference_trained(
+    split, tmp_path, adapter, monkeypatch, thinking
+):
+    """The reference, the file's base and the float twin are each handed the
+    `enable_thinking` the checkpoint trained with (`models.trained_thinking`), or none."""
+    lora_file, base = adapter
+    s = split()
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"twin")
+    job = generation_job(s, tmp_path, lora_file, base, float_twin=twin)
+    monkeypatch.setattr("litetune.models.trained_thinking", lambda model, base_model=None: thinking)
+
+    probe(job, {**s["record"], **adapter_record(lora_file)})
+
+    specs = [*job.train_env.specs, *job.runtime_env.specs]
+    assert len(job.train_env.specs) == 1 and len(job.runtime_env.specs) == 2
+    for spec in specs:
+        assert spec.get("enable_thinking") is thinking

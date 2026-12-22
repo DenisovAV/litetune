@@ -222,6 +222,7 @@ class FakeToolchain:
                 "tensors": [],
                 "unmendable": [],
                 "unread": [],
+                "read": 1,
                 "written": False,
             }
             Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
@@ -5561,3 +5562,25 @@ def test_a_family_repack_of_a_large_bundle_gets_the_larger_ceiling(
     run_export(qwen_request(model=_qwen35_4b_trained(tmp_path), recipes=("dynamic_wi8_afp32",)))
 
     assert [r.timeout for r in toolchain.repacks] == [4321]
+
+
+def test_the_scale_check_of_a_large_bundle_gets_the_larger_ceiling(
+    toolchain, request_for, monkeypatch
+):
+    """The check reads every int4 code of the bundle; a 27B's codes do not fit in 300 s
+    the way a 0.8B's do, so its ceiling grows with the file, as the repack's."""
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+    run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (call,) = _scale_calls(toolchain)
+    assert call.timeout == 4321
+
+
+def test_a_plain_repack_of_a_large_bundle_gets_what_is_left_up_to_its_ceiling(
+    toolchain, request_for, monkeypatch
+):
+    """A repack the family does not need is cut short by the export's budget, and otherwise
+    gets the bundle's ceiling rather than 300 s."""
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+    run_export(request_for(("dynamic_wi8_afp32",)))
+    (repack,) = toolchain.repacks
+    assert export_module.REPACK_TIMEOUT_S < repack.timeout <= 4321
