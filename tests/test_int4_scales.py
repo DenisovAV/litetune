@@ -562,9 +562,9 @@ def test_scales_shared_by_weights_of_other_codes_are_not_touched(tmp_path):
 @pytest.mark.parametrize(
     ("spoil", "why"),
     [
-        (lambda sec: sec["buffers"].__setitem__(2, {}), "no data"),
-        (lambda sec: sec["buffers"][2].__setitem__("inline", [1504, 31]), "4 scale bytes and 31"),
-        (lambda sec: sec["buffers"][2].__setitem__("inline", [4080, 32]), "data past the end"),
+        (lambda sec: sec["buffers"].__setitem__(4, {}), "no data"),
+        (lambda sec: sec["buffers"][4].__setitem__("inline", [2004, 15]), "4 scale bytes and 15"),
+        (lambda sec: sec["buffers"][4].__setitem__("inline", [4090, 32]), "data past the end"),
     ],
 )
 def test_a_weight_whose_bytes_cannot_be_read_fails_and_nothing_is_written(tmp_path, spoil, why):
@@ -572,10 +572,10 @@ def test_a_weight_whose_bytes_cannot_be_read_fails_and_nothing_is_written(tmp_pa
     sec = b.section(1024, 4096)
     b.weight(sec, 1024, 1500, "mendable", np.array([[0, 1]], np.float16), silent_codes(1))
     b.weight(sec, 1024, 2000, "spoiled", np.array([[1, 1]], np.float16), silent_codes(1))
-    spoil(sec)  # buffer 2 is mendable's codes
+    spoil(sec)  # buffer 4 is spoiled's codes; mendable alone would be given a scale
     before = bytes(b.data)
     report, after = b.run(tmp_path)
-    assert [x["tensor"] for x in report["broken"]] == ["mendable"]
+    assert [x["tensor"] for x in report["broken"]] == ["spoiled"]
     assert report["broken"][0]["why"].startswith(why)
     assert report["written"] is False and after == before
     verdict = int4_scales.judge(report)
