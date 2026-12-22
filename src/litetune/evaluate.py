@@ -844,6 +844,9 @@ class LiteRtLmBackend:
     # Why each prompt gets an Engine of its own, from the family's rule
     # (`ModelRules.engine_per_prompt_reason`); empty for one Engine per split.
     engine_per_prompt_reason: str = ""
+    # What every conversation asks the bundle's template for as `enable_thinking`,
+    # from the family's rule (`ModelRules.enable_thinking`); `None` asks nothing.
+    enable_thinking: bool | None = None
     # The CPU threads asked for; `None` asks for none and leaves the runtime's
     # default. On a CPU with SME2 the run gets one whatever this says
     # (`devices.runtime_cpu_threads`), and `cpu_threads` records it.
@@ -1023,6 +1026,7 @@ class LiteRtLmBackend:
             + (", one engine per prompt" if self.engine_per_prompt_reason else ""),
             "engine_per_prompt": bool(self.engine_per_prompt_reason),
             "engine_per_prompt_reason": self.engine_per_prompt_reason or None,
+            "enable_thinking": self.enable_thinking if self.uses_template else None,
             "engine_init_seconds": engine_init_of(self.device_report),
             # Rows with a picture: how many, and the backend litetune gave the
             # vision encoder. `None` for text.
@@ -1161,6 +1165,11 @@ class LiteRtLmBackend:
                         "prompts": list(prompts),
                         "runtime_rendered": self.uses_template,
                         "engine_per_prompt": bool(self.engine_per_prompt_reason),
+                        **(
+                            {"enable_thinking": self.enable_thinking}
+                            if self.enable_thinking is not None and self.uses_template
+                            else {}
+                        ),
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, thread_count),
                         **picture_spec(self.images, self.backend_flag),
@@ -2305,6 +2314,20 @@ def lora_kwargs(spec):
     return {"lora_config": LoraConfig(lora_path=spec["lora_file"])}
 
 
+def thinking_kwargs(spec):
+    """What every conversation is opened with for the spec's `enable_thinking`, if any.
+
+    The binding hands it to the bundle's template as `enable_thinking`
+    (`ThinkingConfig`, `Conversation` in LiteRT-LM v0.20.0), as an application
+    asks for it; `None` asks for nothing and leaves the template's own default.
+    """
+    if spec.get("enable_thinking") is None:
+        return {}
+    from litert_lm import ThinkingConfig
+
+    return {"thinking_config": ThinkingConfig(enable_thinking=bool(spec["enable_thinking"]))}
+
+
 # The text the binding probe scores. Its first token is the session's prefill, and every
 # token after it is scored one decode step at a time.
 LORA_PROBE_TEXT = "The quick brown fox jumps over the lazy dog. The answer is"
@@ -3238,12 +3261,14 @@ def constrained_conversation(schema):
 
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None, max_tokens=None,
+    schema=None, max_tokens=None, thinking=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
-    it has one, with `lora` (`lora_kwargs`) on its conversation or session, and constrained to
-    `schema` (`constrained_conversation`) when one is given."""
+    it has one, with `lora` (`lora_kwargs`) on its conversation or session, `thinking`
+    (`thinking_kwargs`) on its conversation, and constrained to `schema`
+    (`constrained_conversation`) when one is given."""
     lora = lora or {}
+    thinking = thinking or {}
     # A runner per prompt, not one per split. A conversation keeps
     # its history, so the second prompt would be answered with the
     # first still in context -- the CLI started a process per
@@ -3271,13 +3296,13 @@ def score_one(
                 capped = {"max_output_tokens": int(max_tokens)} if max_tokens else {}
                 with engine.create_conversation(
                     sampler_config=sampler_for(sampler), constrained_decoding_config=opened,
-                    **capped, **lora
+                    **capped, **lora, **thinking
                 ) as runner:
                     runner.constrained_decoding_config = checked
                     text = text_from_conversation(runner, message, response_format)
             else:
                 with engine.create_conversation(
-                    sampler_config=sampler_for(sampler), **lora
+                    sampler_config=sampler_for(sampler), **lora, **thinking
                 ) as runner:
                     text = text_from_conversation(runner, message)
         elif schema is not None:
@@ -3348,6 +3373,7 @@ def main(spec_path):
         spec["vision_backend"], vision_reason = choose_vision_backend(requested, constraints)
     engine_args = engine_kwargs(spec)
     lora = lora_kwargs(spec)
+    thinking = thinking_kwargs(spec)
     prompts = spec["prompts"]
     pictures = spec.get("images") or [None] * len(prompts)
     clips = spec.get("audio") or [None] * len(prompts)
@@ -3420,7 +3446,7 @@ def main(spec_path):
                     write_report(at_engine, None, init)
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                        clips[index], lora, schema, spec.get("max_output_tokens"),
+                        clips[index], lora, schema, spec.get("max_output_tokens"), thinking,
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3440,7 +3466,7 @@ def main(spec_path):
             for index, prompt in enumerate(prompts):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
-                    clips[index], lora, schema, spec.get("max_output_tokens"),
+                    clips[index], lora, schema, spec.get("max_output_tokens"), thinking,
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
@@ -3796,7 +3822,8 @@ def main() -> int:
                 enc["input_features"] = enc["input_features"].to(torch.float32)
             else:
                 text, add_special = render_prompt(
-                    tok, prompt, spec["runtime_rendered"], spec.get("tools")
+                    tok, prompt, spec["runtime_rendered"], spec.get("tools"),
+                    spec.get("enable_thinking"),
                 )
                 enc = tok(text, return_tensors="pt", add_special_tokens=add_special).to(device)
             with torch.no_grad():
@@ -3856,6 +3883,9 @@ class HuggingFaceBackend:
     # environment, which cannot read the caller's file. `None` renders the bare
     # user turn this rendered before declarations were an input.
     declarations: list | None = None
+    # What the chat template is handed as `enable_thinking`, where the family's
+    # rule sets one (`models.ModelRules.enable_thinking`); `None` hands nothing.
+    enable_thinking: bool | None = None
     # Tokens the reference also stops at, beside the checkpoint's end of sequence: the ones
     # the family's bundle stops at (`models.ModelRules.bundle_stop_tokens`). Empty for every
     # family that sets none, whose spec and cache key stay what they were.
@@ -4216,6 +4246,13 @@ class HuggingFaceBackend:
             "max_tokens": self.decode.max_tokens,
             "runtime_rendered": self.uses_template,
             "tools": self.declarations,
+            # Only where a rule sets it: every other run's spec, and its cache key,
+            # stays what it was.
+            **(
+                {"enable_thinking": self.enable_thinking}
+                if self.enable_thinking is not None
+                else {}
+            ),
             **({"stop_tokens": list(self.stop_tokens)} if self.stop_tokens else {}),
             "attn_implementation": self.attn_implementation,
             **(

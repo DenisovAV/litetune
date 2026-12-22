@@ -1646,6 +1646,15 @@ def main(spec):
     # Bytes, not text: a text-mode write turns each newline into the platform's.
     Path(spec["out"]).write_bytes(composed.encode("utf-8"))
     cases = spec["single_turns"]
+
+    def trained_context(context):
+        # Where the family's rule sets `enable_thinking`, training renders every prompt
+        # with it, so the checkpoint's side of a case that sets none renders with it too:
+        # a bundle's template rendered with nothing has to render what was trained.
+        if spec.get("enable_thinking") is None or "enable_thinking" in context:
+            return context
+        return {**context, "enable_thinking": spec["enable_thinking"]}
+
     candidates = {"composed": composed}
     if spec.get("canonical") is not None:
         candidates["canonical"] = spec["canonical"]
@@ -1668,7 +1677,8 @@ def main(spec):
         characters=len(template),
         renders={
             "reference": [
-                render(tokenizer, template, case["strings"], case["context"]) for case in cases
+                render(tokenizer, template, case["strings"], trained_context(case["context"]))
+                for case in cases
             ],
             "candidates": {
                 name: [
@@ -2110,6 +2120,11 @@ def _compose_chat_template(
             "canonical": canonical,
             "canonical_sha256": hashlib.sha256(canonical_text.encode("utf-8")).hexdigest(),
         }
+    # What training rendered every prompt with, where the family's rule sets it.
+    rules = models.identify(request.model)
+    thinking = rules.thinking_for(request.model) if rules is not None else None
+    if thinking is not None:
+        observed["enable_thinking"] = thinking
     with tempfile.TemporaryDirectory(prefix="litetune-template-") as tmp:
         work = Path(tmp)
         script = work / "compose_template.py"
@@ -2124,6 +2139,7 @@ def _compose_chat_template(
                     "out": str(partial),
                     "canonical": canonical_text,
                     "single_turns": template_checks.single_turn_spec(),
+                    "enable_thinking": thinking,
                 }
             ),
             encoding="utf-8",
@@ -2302,6 +2318,12 @@ def _compose_chat_template(
         f"each of {cases} single-turn renderings -- with and without a system message, the text "
         "in one part and in two, enable_thinking undefined, true and false, with no tools and "
         "with one -- is the same on both sides, "
+        + (
+            f"the checkpoint's side rendering enable_thinking undefined as {thinking}, as "
+            f"{rules.family}'s rule trains it (models.ModelRules.enable_thinking), "
+            if thinking is not None and rules is not None
+            else ""
+        )
         + _RENDERED_HOW.format(env=request.env.name)
         + "; verify's rendering check is what checks the runtime"
     )

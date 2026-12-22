@@ -1062,7 +1062,17 @@ def _candidate_backend(
         audio=audio.clips if audio is not None else None,
         lora_file=request.lora_file,
         lora_rank=request.lora_rank,
+        enable_thinking=_rule_thinking(request),
     )
+
+
+def _rule_thinking(request: VerifyRequest) -> bool | None:
+    """What the family's rule hands the chat template as `enable_thinking`, on both sides,
+    in the prompt mode where a template renders the prompt (`ModelRules.thinking_for`)."""
+    if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
+        return None
+    named, rules = _model_rules(request)
+    return rules.thinking_for(named) if rules is not None else None
 
 
 def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:
@@ -1233,6 +1243,7 @@ def build_backends(
             env=reference_env,
             declared_prompt_mode=request.prompt_mode,
             declarations=rendered,
+            enable_thinking=_rule_thinking(request),
             stop_tokens=rules.bundle_stop_tokens if rules is not None else (),
             images=pictures.images if pictures is not None else None,
             template=template,
@@ -1243,6 +1254,7 @@ def build_backends(
             model=request.model,
             reference=request.reference,
             declarations=rendered,
+            enable_thinking=_rule_thinking(request),
             reference_env=reference_env,
             images=pictures.images if pictures is not None else None,
             template=template,

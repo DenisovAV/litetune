@@ -191,6 +191,11 @@ def main():
     if spec.get("lora_file"):
         # The candidate's file on every conversation, as the generation script has it.
         conversation_args["lora_config"] = litert_lm.LoraConfig(lora_path=spec["lora_file"])
+    if spec.get("enable_thinking") is not None:
+        # The template's `enable_thinking`, as the candidate's conversations ask for it.
+        conversation_args["thinking_config"] = litert_lm.ThinkingConfig(
+            enable_thinking=bool(spec["enable_thinking"])
+        )
     declared = spec.get("tools")
     if declared:
 
@@ -373,7 +378,9 @@ def main():
             )
             add_special = False
         else:
-            text, add_special = render_prompt(tok, prompt, True, spec.get("tools"))
+            text, add_special = render_prompt(
+                tok, prompt, True, spec.get("tools"), spec.get("enable_thinking")
+            )
         ids = tok(text, add_special_tokens=add_special)["input_ids"]
         rows.append({"index": index, "rendered": text, "ids": [int(i) for i in ids]})
     Path(spec["out"]).write_text(json.dumps(rows), encoding="utf-8")
@@ -724,6 +731,9 @@ class RenderingProbe:
     # meaningful when both sides are asked for the same thing, so one field
     # feeds both scripts.
     declarations: list | None = None
+    # The template's `enable_thinking` on both sides, where the family's rule sets
+    # it (`models.ModelRules.enable_thinking`); `None` hands nothing.
+    enable_thinking: bool | None = None
     prefill_sample: int = DEFAULT_PREFILL_SAMPLE
     runtime_env: envs.StageEnv = envs.RUNTIME
     reference_env: envs.StageEnv = envs.TRAIN
@@ -761,6 +771,11 @@ class RenderingProbe:
             "prompts": list(prompts),
             "prefill_sample": 0 if pictures or clips else self.prefill_sample,
             "tools": self.declarations,
+            **(
+                {"enable_thinking": self.enable_thinking}
+                if self.enable_thinking is not None
+                else {}
+            ),
             "thread_count": threads.used,
             **lora_spec(self.lora_file, self.lora_rank),
         }
@@ -794,6 +809,11 @@ class RenderingProbe:
                 "model": self.reference,
                 "prompts": list(prompts),
                 "tools": self.declarations,
+                **(
+                    {"enable_thinking": self.enable_thinking}
+                    if self.enable_thinking is not None
+                    else {}
+                ),
                 **({"template": self.template} if pictures or clips else {}),
                 **({"media": "audio"} if clips and not pictures else {}),
             },

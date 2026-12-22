@@ -321,6 +321,13 @@ DECISION_NO_RULE = (
     "model of a family `litetune` lists"
 )
 
+DECISION_THINKING = (
+    "{model} ({family}) is trained and measured with the chat template's enable_thinking set "
+    "(models.ModelRules.enable_thinking), and the decision paths -- the batched reference, the "
+    "runtime's option scoring and createDecider -- render their prompts without it, so a "
+    "decision would be scored on a prompt the model was not trained on"
+)
+
 DECISION_CONFIG_ONLY = (
     "{model} is identified only by its config.json, as {family}: a gemma3_text checkpoint "
     "whose name does not say which model it is, which `convert litertlm` refuses because the type "
@@ -345,6 +352,8 @@ def decision_model_refusal(model: str) -> str | None:
         return DECISION_NO_RULE.format(model=model)
     if rules.config_only:
         return DECISION_CONFIG_ONLY.format(model=model, family=rules.family)
+    if rules.thinking_for(model) is not None:
+        return DECISION_THINKING.format(model=model, family=rules.family)
     return None
 
 

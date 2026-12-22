@@ -417,6 +417,18 @@ class ModelRules:
     # only with one. `None` where the family's bundle needs none.
     bundle_call_config: str | None = None
     bundle_call_config_reason: str = ""
+    # What the chat template is handed as `enable_thinking` wherever it renders a
+    # prompt -- training, the float reference, the rendering check, GPTQ's
+    # calibration -- and what `verify` asks the runtime's conversation for (its
+    # `ThinkingConfig`), so that what is trained and measured is the prompt an
+    # application gets by asking for the same. `convert litertlm` holds the bundle's
+    # template to it where it renders with no `enable_thinking` at all. `None` hands
+    # the template nothing and leaves its own default. Where
+    # `enable_thinking_patterns` is set, only for the checkpoints they claim
+    # (`thinking_for`).
+    enable_thinking: bool | None = None
+    enable_thinking_reason: str = ""
+    enable_thinking_patterns: tuple[str, ...] = ()
     # Stop tokens, by their text, a bundle of this family has to name: `convert litertlm`
     # adds each the exporter left out to its LlmMetadata after the export
     # (`export.repack_bundle`) and refuses a bundle without them.
@@ -506,6 +518,17 @@ class ModelRules:
         text = hint_for(model).text
         return any(re.search(pattern, text) for pattern in self.tool_path_patterns)
 
+    def thinking_for(self, model: str) -> bool | None:
+        """The `enable_thinking` this checkpoint is rendered with (`enable_thinking`)."""
+        if self.enable_thinking is None:
+            return None
+        if not self.enable_thinking_patterns:
+            return self.enable_thinking
+        text = hint_for(model).text
+        if any(re.search(pattern, text) for pattern in self.enable_thinking_patterns):
+            return self.enable_thinking
+        return None
+
     def matches_hint(self, hint: ModelHint) -> bool:
         if self.config_only:
             # The path is precisely the evidence this rule declares worthless.
@@ -556,6 +579,15 @@ class ModelRules:
                 )
                 if value
             },
+            # False is a setting, not an absence: said wherever a rule sets it.
+            **(
+                {
+                    "enable_thinking": self.enable_thinking,
+                    "enable_thinking_reason": self.enable_thinking_reason,
+                }
+                if self.enable_thinking is not None
+                else {}
+            ),
         }
 
 
@@ -1849,6 +1881,22 @@ _QWEN35_TOOL_PATH_REASON = (
 # LiteRT-LM 0.20.0 that bundle went on past `<|im_end|>` into further turns, which the
 # runtime then read calls from (lora_project/measurements/2026-12-15-qwen35-tools/).
 # LiteRT-LM's own `models/qwen3_5/LlmMetadataProto.pbtext` names `<|im_end|>`.
+# Sourced: Qwen/Qwen3.5-4B's chat_template.jinja at 851bf6e (sha256 a4aee8af...), the
+# 9B's, 27B's and 35B-A3B's the same bytes (read from the Hub 2026-12-22), and the 0.8B's
+# and 2B's (273d8e0e...) other bytes. A model tuned on the 4B's prompt with thinking left
+# on wrote its label inside the open block, never closed it, and LiteRT-LM 0.20.0 and
+# llama.cpp's chat endpoint both returned an empty reply with the label as reasoning
+# (lora_project/measurements/2026-12-22-qwen35-4b-tester-pack).
+_QWEN35_THINKING_REASON = (
+    "Qwen3.5-4B, -9B, -27B and -35B-A3B think by default: with enable_thinking undefined "
+    "their chat template ends the generation prompt by opening a think block, where the "
+    "0.8B's and 2B's close an empty one. litetune trains and measures them with thinking "
+    "off, the prompt ending in the closed block, as the 0.8B's ends, and their bundles carry "
+    "a template that closes it by default; an application that asks for thinking "
+    "(enable_thinking true, LiteRT-LM's ThinkingConfig) is served a prompt the model was not "
+    "trained on"
+)
+
 _QWEN35_STOP_REASON = (
     "the checkpoint ships no generation_config.json and its config.json names <|endoftext|> as "
     "its end, so the exporter litetune pins writes that stop token alone, while every turn its "
@@ -2367,6 +2415,9 @@ RULES: tuple[ModelRules, ...] = (
         tool_path_model_type="generic_model",
         bundle_stop_tokens=("<|im_end|>",),
         bundle_stop_tokens_reason=_QWEN35_STOP_REASON,
+        enable_thinking=False,
+        enable_thinking_reason=_QWEN35_THINKING_REASON,
+        enable_thinking_patterns=(r"qwen-?3-5-(?:4b|9b|27b|35b-a3b)" + _QWEN35_TAIL,),
     ),
     ModelRules(
         family="qwen-3",
