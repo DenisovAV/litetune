@@ -139,6 +139,7 @@ from litetune.models import (
     hint_for,
     identify,
     renders_declarations_for,
+    trained_thinking,
     wire_format_for,
 )
 from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused, output_root
@@ -352,7 +353,7 @@ def decision_model_refusal(model: str) -> str | None:
         return DECISION_NO_RULE.format(model=model)
     if rules.config_only:
         return DECISION_CONFIG_ONLY.format(model=model, family=rules.family)
-    if rules.thinking_for(model) is not None:
+    if trained_thinking(model) is not None:
         return DECISION_THINKING.format(model=model, family=rules.family)
     return None
 
@@ -2971,8 +2972,7 @@ def _token_count_script() -> str:
 
 def _thinking_for(model: str) -> bool | None:
     """The `enable_thinking` the family's rule renders `model` with, or `None`."""
-    rules = identify(model)
-    return rules.thinking_for(model) if rules is not None else None
+    return trained_thinking(model)
 
 
 @dataclass

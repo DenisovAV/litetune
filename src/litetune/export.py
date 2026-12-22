@@ -2122,7 +2122,7 @@ def _compose_chat_template(
         }
     # What training rendered every prompt with, where the family's rule sets it.
     rules = models.identify(request.model)
-    thinking = rules.thinking_for(request.model) if rules is not None else None
+    thinking = models.trained_thinking(request.model)
     if thinking is not None:
         observed["enable_thinking"] = thinking
     with tempfile.TemporaryDirectory(prefix="litetune-template-") as tmp:

@@ -1448,6 +1448,13 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
             "Qwen/Qwen3.5-0.8B's own at 2fc06364715b967f1860aea9cf38778875588b17 "
             "(chat_template.jinja; tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja)"
         ),
+        # Read from the Hub on 2026-12-22: Qwen/Qwen3.5-9B, -27B and -35B-A3B ship these
+        # bytes too. Their single turns render as the canonical template's only as the rule
+        # renders them, with thinking off (`ModelRules.enable_thinking`).
+        "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715": (
+            "Qwen/Qwen3.5-4B's own at 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a "
+            "(chat_template.jinja; tests/fixtures/qwen3.5-4b-851bf6e.chat_template.jinja)"
+        ),
     },
     # Read from the Hub on 2026-12-10: LiquidAI/LFM2.5-350M at 9921cd4d and
     # LiquidAI/LFM2.5-1.2B-Instruct at b9d816ab ship the same chat_template.jinja,
@@ -2966,6 +2973,26 @@ def _read_regular_file(path: Path) -> bytes:
     with os.fdopen(os.open(path, flags), "rb") as handle:
         _refuse_unless_regular(path, os.fstat(handle.fileno()).st_mode)
         return handle.read()
+
+
+def trained_thinking(model: str) -> bool | None:
+    """The `enable_thinking` `model`'s prompts are rendered with (`ModelRules.enable_thinking`).
+
+    For a checkpoint `tune` wrote, what its `litetune.json` records it trained with, and
+    `None` where it records nothing: a checkpoint tuned before litetune handed the template
+    the setting was trained on the prompt rendered without it. For any other checkpoint --
+    a Hub id, a base -- what the family's rule renders it with. A record that cannot be read
+    is the rule's too; `identify` and `verify` say why it could not be.
+    """
+    try:
+        read = read_training_record(model)
+    except (OSError, ValueError):
+        read = None
+    if read is not None:
+        value = read[0].get("enable_thinking")
+        return value if isinstance(value, bool) else None
+    rules = identify(model)
+    return rules.thinking_for(model) if rules is not None else None
 
 
 def _provenance(path: Path) -> tuple[str | None, str | None]:

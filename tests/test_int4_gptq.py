@@ -1020,6 +1020,7 @@ def test_too_few_rows_are_replaced_by_the_model_s_own_where_it_may_write_them(
                 "rows": 256,
                 "seed": 0,
                 "generate": generate,
+                "rendering": {"runtime_rendered": True},
             }
         ),
         encoding="utf-8",
@@ -1052,6 +1053,107 @@ def test_a_bundle_that_carries_encoders_gets_gptq_and_its_encoder_sections_read(
     assert gptq_fake.compares[0]["encoders"] is True
     run_export(gptq_request(request_for, split))
     assert gptq_fake.compares[1]["encoders"] is False
+
+
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_model_writes_its_rows_prompted_as_training_rendered_them(
+    gptq_script_module, tmp_path, monkeypatch, thinking
+):
+    """The reply to each sampled turn is prompted with the setting training rendered with."""
+    import types
+
+    class Model:
+        def eval(self):
+            return self
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Model()
+
+    handed: list = []
+
+    def generated_rows(*args, **kwargs):
+        handed.append(args[6] if len(args) > 6 else kwargs.get("enable_thinking"))
+        raise ValueError("the stand-in writes no rows")
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = Loader
+    transformers.AutoModelForCausalLM = Loader
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setattr(gptq_script_module, "generated_rows", generated_rows)
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "data": None,
+                "min_rows": 16,
+                "rows": 256,
+                "seed": 0,
+                "generate": {"out": str(tmp_path / "generated.jsonl")},
+                "rendering": {"runtime_rendered": True, "enable_thinking": thinking},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        gptq_script_module.main(str(spec), str(tmp_path / "gptq.json"))
+    assert handed == [thinking]
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_generated_replies_are_prompted_with_the_setting(gptq_script_module, tmp_path, thinking):
+    """The sampled user turn is rendered bare; each reply's prompt is handed the setting."""
+    import contextlib
+    import types
+
+    class Tensor(list):
+        def __setitem__(self, key, value):
+            pass
+
+    class Tok:
+        eos_token_id = 9
+        pad_token_id = 0
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            self.calls.append(kwargs)
+            return "<u>" + messages[0]["content"] + "</u>"
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [5]}
+
+        def decode(self, ids, **kwargs):
+            return "said"
+
+    class Model:
+        def generate(self, input_ids, **kwargs):
+            return [[5, 7] for _ in input_ids]
+
+    torch = types.SimpleNamespace(
+        full=lambda shape, value, dtype=None: Tensor([0] * shape[0]),
+        zeros=lambda shape, dtype=None: Tensor([0] * shape[0]),
+        tensor=lambda values: values,
+        long="long",
+        no_grad=contextlib.nullcontext,
+    )
+    tok = Tok()
+    gen = {"batch": 1, "max_new_prompt": 1, "max_new_completion": 1, "temperature": 1.0, "top_k": 0}
+    made = gptq_script_module.generated_rows(
+        tok, Model(), torch, gen, 2, str(tmp_path / "out.jsonl"), thinking
+    )
+    assert made == [{"prompt": "said", "completion": "said"}] * 2
+    assert "enable_thinking" not in tok.calls[0]
+    replies = [c for c in tok.calls if c.get("add_generation_prompt")]
+    assert len(replies) == 2
+    assert all(c["enable_thinking"] is thinking for c in replies)
 
 
 @pytest.mark.parametrize(
@@ -1097,6 +1199,7 @@ def test_rows_the_model_cannot_write_for_want_of_memory_are_unfinished(
                 "rows": 256,
                 "seed": 0,
                 "generate": {"out": str(tmp_path / "generated.jsonl")},
+                "rendering": {"runtime_rendered": True},
             }
         ),
         encoding="utf-8",
@@ -1220,6 +1323,7 @@ def test_a_model_that_writes_too_few_rows_of_its_own_rounds(
                     "max_new_prompt": 64,
                     "max_new_completion": 128,
                 },
+                "rendering": {"runtime_rendered": True},
             }
         ),
         encoding="utf-8",

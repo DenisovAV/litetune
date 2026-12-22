@@ -1071,8 +1071,7 @@ def _rule_thinking(request: VerifyRequest) -> bool | None:
     in the prompt mode where a template renders the prompt (`ModelRules.thinking_for`)."""
     if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
         return None
-    named, rules = _model_rules(request)
-    return rules.thinking_for(named) if rules is not None else None
+    return models.trained_thinking(request.reference)
 
 
 def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:

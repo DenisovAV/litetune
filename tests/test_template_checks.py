@@ -1293,7 +1293,21 @@ def test_an_edited_template_is_litert_lms_with_exactly_its_listed_edits(family):
 def test_a_checkpoints_own_template_is_pinned_as_the_fixture_holds_it(family):
     name, *_, own = EDITED[family]
     digest = hashlib.sha256(own.encode("utf-8")).hexdigest()
-    assert list(models.CANONICAL_UPSTREAM[name]) == [digest]
+    assert list(models.CANONICAL_UPSTREAM[name]) == [digest, *ALSO_ACCEPTED.get(name, [])]
+
+
+def _fixture_digest(name: str) -> str:
+    text = (Path(__file__).parent / "fixtures" / name).read_text(encoding="utf-8")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# Templates a canonical one is offered for besides the one it was edited from, each
+# pinned by the fixture it is read from: Qwen3.5-4B's (the 9B's, 27B's and 35B-A3B's
+# are the same bytes) opens a think block where the 0.8B's closes one, and is offered
+# the canonical template only where the checkpoint renders thinking off.
+ALSO_ACCEPTED = {
+    models.QWEN35_CANONICAL_TEMPLATE: [_fixture_digest("qwen3.5-4b-851bf6e.chat_template.jinja")],
+}
 
 
 def test_litert_lms_minicpm5_template_adds_a_think_block_minicpm5s_does_not(tmp_path):

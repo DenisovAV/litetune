@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import dataclasses
 import hashlib
 import json
 import os
@@ -5359,8 +5358,10 @@ QWEN35_4B_TEMPLATE = (
 ).read_text(encoding="utf-8")
 
 
-def _qwen35_4b_trained(tmp_path: Path) -> str:
-    """A Qwen3.5-4B checkpoint `tune` wrote runtime_rendered, without declarations."""
+def _qwen35_4b_trained(tmp_path: Path, thinking: bool | None = False) -> str:
+    """A Qwen3.5-4B checkpoint `tune` wrote runtime_rendered with `thinking` recorded
+    (none recorded for `None`, as before litetune handed the template it), without
+    declarations."""
     checkpoint = tmp_path / "Qwen3.5-4B-tuned"
     checkpoint.mkdir()
     (checkpoint / "config.json").write_text(
@@ -5373,6 +5374,7 @@ def _qwen35_4b_trained(tmp_path: Path) -> str:
                 "base_model": "Qwen/Qwen3.5-4B",
                 "prompt_mode": "runtime_rendered",
                 "declarations_sha256": None,
+                **({} if thinking is None else {"enable_thinking": thinking}),
             }
         ),
         encoding="utf-8",
@@ -5403,25 +5405,37 @@ def test_a_qwen35_4b_bundle_carries_a_template_that_closes_the_think_block(
     assert result.chat_template.canonical == models.QWEN35_CANONICAL_TEMPLATE
 
 
-def test_without_the_rules_setting_a_qwen35_4b_bundle_carries_its_own_template(
-    toolchain, qwen_request, tmp_path, monkeypatch
+def test_a_qwen35_4b_tuned_before_the_setting_carries_its_own_template(
+    toolchain, qwen_request, tmp_path
 ):
-    """The same checkpoint, the rule's setting taken away: the canonical template renders
-    32 of the single turns otherwise, and the bundle carries the checkpoint's own."""
-    identify = models.identify
-
-    def without_thinking(model, *args, **kwargs):
-        rules = identify(model, *args, **kwargs)
-        return dataclasses.replace(rules, enable_thinking=None) if rules is not None else None
-
-    monkeypatch.setattr(models, "identify", without_thinking)
+    """A checkpoint whose record holds no setting was trained on the prompt rendered without
+    one, a think block open: the canonical template renders 32 of the single turns otherwise,
+    and the bundle carries the checkpoint's own."""
     toolchain.chat_template = QWEN35_4B_TEMPLATE
     toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
     toolchain.metadata_extra = GENERIC_MODEL
     toolchain.repack_metadata_span = (0, 16)
 
-    result = run_export(qwen_request(model=_qwen35_4b_trained(tmp_path)))
+    result = run_export(qwen_request(model=_qwen35_4b_trained(tmp_path, thinking=None)))
 
     check = _chat_template_check(result)
     assert check.observed.get("chosen") != "canonical", check.detail
     assert "enable_thinking" not in check.observed
+
+
+def test_an_untuned_qwen35_4b_bundle_carries_the_canonical_template(
+    toolchain, qwen_request, tmp_path
+):
+    """The base itself, no record: its rule renders it with thinking off, and its own
+    template is one `CANONICAL_UPSTREAM` accepts the canonical template for."""
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+
+    result = run_export(qwen_request(model="Qwen/Qwen3.5-4B"))
+
+    check = _chat_template_check(result)
+    assert check.outcome is Outcome.PASSED, check.detail
+    assert check.observed["chosen"] == "canonical"
+    assert check.observed["enable_thinking"] is False

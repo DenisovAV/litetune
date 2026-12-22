@@ -484,9 +484,8 @@ def _refuse_calls_the_runtime_would_not_read(
 
 
 def rule_thinking(model: str) -> bool | None:
-    """The `enable_thinking` the family's rule renders and serves `model` with, or `None`."""
-    rules = models.identify(model)
-    return rules.thinking_for(model) if rules is not None else None
+    """The `enable_thinking` `model` is rendered and served with (`models.trained_thinking`)."""
+    return models.trained_thinking(model)
 
 
 def bundle_template_repo(model: str) -> str | None:
@@ -3019,6 +3018,14 @@ def main() -> int:
                 "declarations_sha256": spec.get("declarations_sha256"),
                 "structured_output_sha256": spec.get("structured_output_sha256"),
                 "turn_terminator": terminator,
+                # What the chat template was handed as `enable_thinking`, where the
+                # family's rule set one: `convert` and `verify` render with it
+                # (`models.trained_thinking`); a record without it trained on none.
+                **(
+                    {"enable_thinking": spec["enable_thinking"]}
+                    if spec.get("enable_thinking") is not None
+                    else {}
+                ),
                 "sentencepiece": sentencepiece,
                 # The decision this checkpoint answers, whole: `convert`,
                 # `verify` and `bundle` read it from here rather than being

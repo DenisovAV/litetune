@@ -225,8 +225,7 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
         }
     # The rule's, as `tune` would have rendered it (`ModelRules.enable_thinking`); a
     # prompt the template does not render ignores it (`render_prompt`).
-    rules = models.identify(model)
-    thinking = rules.thinking_for(model) if rules is not None else None
+    thinking = models.trained_thinking(model)
     if prompt_mode in [m.value for m in PromptMode]:
         return {
             "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
@@ -987,9 +986,11 @@ def rows_of(path):
     return rows
 
 
-def generated_rows(tok, model, torch, gen, rows, out):
+def generated_rows(tok, model, torch, gen, rows, out, enable_thinking=None):
     "Rows the model writes itself: a user turn sampled where its chat template opens one, then "
-    "its reply to that turn. Written to `out` as JSONL, prompt and completion, as training reads."
+    "its reply to that turn, prompted as training renders it (`enable_thinking`, where the "
+    "family's rule sets one). Written to `out` as JSONL, prompt and completion, as training reads."
+    context = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
     marker = "⁣LITETUNE-CALIBRATION⁣"
     text = tok.apply_chat_template([{"role": "user", "content": marker}], tokenize=False)
     if not isinstance(text, str) or text.count(marker) != 1:
@@ -1030,7 +1031,7 @@ def generated_rows(tok, model, torch, gen, rows, out):
     asked = [a for a in asked if a]
     replies = sample(
         [tok.apply_chat_template([{"role": "user", "content": a}], tokenize=False,
-                                 add_generation_prompt=True) for a in asked],
+                                 add_generation_prompt=True, **context) for a in asked],
         gen["max_new_completion"],
     )
     made = [{"prompt": a, "completion": r} for a, r in zip(asked, replies) if r]
@@ -1123,7 +1124,10 @@ def main(spec_path, result_path):
     if rows is None:
         gen = spec["generate"]
         try:
-            rows = generated_rows(tok, model, torch, gen, spec["rows"], gen["out"])
+            rows = generated_rows(
+                tok, model, torch, gen, spec["rows"], gen["out"],
+                spec["rendering"].get("enable_thinking"),
+            )
         except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
             failed("the model could not write its own calibration rows", exc)
         generated = {"asked": spec["rows"], "kept": len(rows), "file": gen["out"],

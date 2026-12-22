@@ -7,13 +7,14 @@ undefined; the 0.8B's and 2B's close an empty one.
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
 
 import pytest
 
-from litetune import evaluate, int4_gptq, models
+from litetune import decision_verify, evaluate, int4_gptq, models
 from litetune.evaluate import HuggingFaceBackend, LiteRtLmBackend
 from litetune.prepare import DECISION_THINKING, decision_model_refusal
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -39,6 +40,35 @@ def test_the_larger_sizes_are_rendered_with_thinking_off(model):
 @pytest.mark.parametrize("model", NOT_THINKING)
 def test_the_small_sizes_and_other_families_are_handed_nothing(model):
     assert rule_thinking(model) is None
+
+
+def _checkpoint(tmp_path: Path, record: dict) -> str:
+    checkpoint = tmp_path / "tuned"
+    checkpoint.mkdir()
+    (checkpoint / models.PROVENANCE_NAME).write_text(json.dumps(record), encoding="utf-8")
+    return str(checkpoint)
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_a_checkpoint_is_rendered_as_its_record_says_it_trained(tmp_path, recorded):
+    record = {"base_model": "Qwen/Qwen3.5-4B", "enable_thinking": recorded}
+    assert models.trained_thinking(_checkpoint(tmp_path, record)) is recorded
+
+
+def test_a_checkpoint_recording_no_setting_is_rendered_with_none(tmp_path):
+    """Tuned before litetune handed the template the setting: trained on the prompt rendered
+    without one, whatever the rule says now."""
+    record = {"base_model": "Qwen/Qwen3.5-4B", "prompt_mode": "runtime_rendered"}
+    assert models.trained_thinking(_checkpoint(tmp_path, record)) is None
+
+
+def test_a_record_that_cannot_be_read_falls_to_the_rule(tmp_path):
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-4B"
+    checkpoint.mkdir()
+    (checkpoint / models.PROVENANCE_NAME).write_text("{not json", encoding="utf-8")
+    assert models.trained_thinking(str(checkpoint)) is models.identify(
+        "Qwen/Qwen3.5-4B"
+    ).thinking_for("Qwen/Qwen3.5-4B")
 
 
 def test_a_local_snapshot_is_claimed_by_its_path():
@@ -223,3 +253,11 @@ def test_prepare_counts_the_sequences_training_renders(monkeypatch, model, hande
     counter.count_sequences([{"prompt": "p", "completion": "c"}], False)
 
     assert [job["enable_thinking"] for job in seen] == [handed, None]
+
+
+def test_the_lora_probe_hands_both_scripts_the_trained_setting(tmp_path):
+    """`verify --lora-file`'s probe renders and opens conversations as training rendered."""
+    assert decision_verify._thinking_spec("Qwen/Qwen3.5-4B") == {"enable_thinking": False}
+    assert decision_verify._thinking_spec("Qwen/Qwen3.5-0.8B") == {}
+    record = {"base_model": "Qwen/Qwen3.5-4B", "prompt_mode": "runtime_rendered"}
+    assert decision_verify._thinking_spec(_checkpoint(tmp_path, record)) == {}

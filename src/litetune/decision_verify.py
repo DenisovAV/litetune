@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import calibration, devices, envs, jsonfile
+from litetune import calibration, devices, envs, jsonfile, models
 from litetune import evaluate as _evaluate_lora
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_scripts import ENGINE_SCRIPT, REFERENCE_SCRIPT
@@ -899,6 +899,14 @@ class DecisionVerify:
     lora_rank: int | None = None
     # Where the base's section is read: the environment litert-lm-builder is in.
     export_env: envs.StageEnv = envs.EXPORT
+
+
+def _thinking_spec(model: str | Path) -> dict[str, Any]:
+    """The reasoning setting the checkpoint was trained with, for a script that
+    renders its prompts (`models.trained_thinking`): nothing for a family whose
+    template is left to decide."""
+    thinking = models.trained_thinking(str(model))
+    return {} if thinking is None else {"enable_thinking": thinking}
 
 
 def _lora_spec(job: DecisionVerify) -> dict[str, Any]:
@@ -2379,6 +2387,7 @@ def verify_lora_generation(
             "ids_for": list(range(n)),
             "alone_for": list(range(n)),
             "device": "cpu",
+            **_thinking_spec(job.reference),
         },
         timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * n * k,
         auto_provision=job.auto_provision,
@@ -2416,6 +2425,7 @@ def verify_lora_generation(
                 "method": method,
                 "backend": "cpu",
                 **_lora_spec(job),
+                **_thinking_spec(job.reference),
             },
             timeout=_engine_timeout(n, k, method),
             auto_provision=job.auto_provision,
