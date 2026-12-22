@@ -3420,12 +3420,22 @@ def report(model: str) -> dict[str, Any]:
         record["family"] = None
         record["reason"] = UNKNOWN_FAMILY
         return record
-    said = record | rules.as_dict()
-    # The family's setting covers only the sizes its patterns name: Qwen3.5-0.8B is
-    # rendered with none, and its report does not say otherwise.
-    if rules.thinking_for(model) is None:
+    return record | rules_for_model(rules, model)
+
+
+def rules_for_model(rules: ModelRules, model: str) -> dict[str, Any]:
+    """`rules.as_dict()` with the `enable_thinking` this model is rendered with
+    (`trained_thinking`): the family's setting covers only the sizes its patterns name,
+    and a checkpoint renders as its record says it trained, so neither Qwen3.5-0.8B nor
+    a 4B tuned before the setting existed is reported with one."""
+    said = rules.as_dict()
+    thinking = trained_thinking(model)
+    if thinking is None:
         said.pop("enable_thinking", None)
         said.pop("enable_thinking_reason", None)
+    else:
+        said["enable_thinking"] = thinking
+        said.setdefault("enable_thinking_reason", rules.enable_thinking_reason)
     return said
 
 
@@ -3590,7 +3600,7 @@ class ExportPlan:
             "notes": list(self.notes),
             "recommendations": list(self.recommendations),
             "limitations": list(self.limitations),
-            "rules": self.rules.as_dict() if self.rules else None,
+            "rules": rules_for_model(self.rules, self.model) if self.rules else None,
         }
 
 

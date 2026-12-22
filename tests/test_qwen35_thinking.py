@@ -303,3 +303,29 @@ def test_gptq_reads_the_checkpoint_not_a_config_it_outlived(tmp_path):
     rendering = int4_gptq.rendering_of(str(checkpoint), "runtime_rendered")
     assert rendering["source"] == "train_config.json"
     assert rendering["enable_thinking"] is False
+
+
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B"])
+def test_an_export_plan_for_a_small_size_reports_no_setting(model):
+    rules = models.plan_export(model).as_dict()["rules"]
+    assert "enable_thinking" not in rules and "enable_thinking_reason" not in rules
+
+
+def test_an_export_plan_for_a_thinking_size_reports_its_setting():
+    assert models.plan_export("Qwen/Qwen3.5-4B").as_dict()["rules"]["enable_thinking"] is False
+
+
+@pytest.mark.parametrize(("record", "said"), [({}, None), ({"enable_thinking": True}, True)])
+def test_a_checkpoints_report_says_what_it_renders_with(tmp_path, record, said):
+    """A 4B tuned before the setting existed renders with none, one recording true with
+    true: the report says so, not the family's false."""
+    checkpoint = _checkpoint(
+        tmp_path, {"base_model": "Qwen/Qwen3.5-4B", "prompt_mode": "runtime_rendered", **record}
+    )
+    (Path(checkpoint) / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5_text", "architectures": ["Qwen3_5ForCausalLM"]}),
+        encoding="utf-8",
+    )
+    reported = models.report(checkpoint)
+    assert reported["family"] == "qwen-3.5"
+    assert reported.get("enable_thinking") is said
