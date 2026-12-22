@@ -35,7 +35,6 @@ APK_LIBRARIES: dict[str, str] = {
     for name in (
         "libLiteRtLm.so",
         "libLiteRtDispatch_Qualcomm.so",
-        "libGemmaModelConstraintProvider.so",
         "libQnnHtp.so",
         "libQnnSystem.so",
         "libQnnHtpV79Stub.so",

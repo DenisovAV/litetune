@@ -778,8 +778,8 @@ The phone, the runner build and the clean-up are those of
 [the EmbeddingGemma 2 phone path](#on-a-qualcomm-phone-verify---backend-npu): a phone with
 the file's SoC that `adb` reaches, the runner APK built from `runners/android`, a directory
 of the run's own on the phone and nothing left there afterwards (what could not be removed
-is a limitation of the run). The runner drives LiteRT-LM 0.18.0's Engine and Conversation C
-API from the same `native-v0.18.0-h` archive; the float reference runs here, as it does for
+is a limitation of the run). The runner drives LiteRT-LM 0.21.0's Engine and Conversation C
+API from the same `native-v0.21.0` archive; the float reference runs here, as it does for
 `--backend cpu`, and both are scored the same way, with the same paired interval.
 
 - **Every prompt, twice on the phone:** first rendered through the bundle's template and
@@ -840,7 +840,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
 - **What it cannot check here:** LiteRT-LM's CPU and GPU cannot run a `DISPATCH_OP`,
   so `verify` on this machine refuses such a file; `verify --backend npu` runs it on a
   phone with that SoC ([below](#on-a-qualcomm-phone-verify---backend-npu)),
-  with flutter_edge_ai's LiteRT-LM build and the QAIRT 2.50 runtime; an older runtime
+  with flutter_edge_ai's LiteRT-LM 0.21.0 build and the QAIRT 2.53 runtime; an older runtime
   was not tried.
 - **Measured once:** an SM8750 file of the banking77 fine-tune ran on a Galaxy S25
   Ultra's NPU at a median of 9.6–10.3 ms per text over two runs, and its 10-shot centroid decider scored 0.9316
@@ -920,9 +920,10 @@ litetune verify --model ./out/int8-npu-SM8750/model.litertlm --reference ./tuned
   a phone `adb` already reaches; it never reserves one.
 - **The runner** is an instrumentation APK built from `runners/android` in litetune's
   package with Gradle 8.14.3: LiteRT-LM's EmbeddingEngine C API from flutter_edge_ai's
-  `native-v0.18.0-h` Android archive (`libLiteRtLm.so`, `libLiteRtDispatch_Qualcomm.so`)
-  through a JNI shim, and Qualcomm's QNN runtime 2.50.0 from Maven Central. The archive,
-  its three libraries, the QNN runtime and Gradle are each held to a pinned sha256 before
+  `native-v0.21.0` Android archive (LiteRT-LM 0.21.0: `libLiteRtLm.so`,
+  `libLiteRtDispatch_Qualcomm.so`) through a JNI shim, and Qualcomm's QNN runtime 2.53.0
+  from Maven Central, the two flutter_edge_ai's app ships. The archive, its two libraries,
+  the QNN runtime and Gradle are each held to a pinned sha256 before
   the build. It is a port of the harnesses the phone measurements above ran, with their
   calls and settings. The APKs are kept in `~/.cache/litetune/android-runner` (under
   `XDG_CACHE_HOME` when set), keyed by the runner's source and every pin, and built

@@ -4,12 +4,13 @@ on the phone adb reaches (`pick_phone`).
 
 The candidate runs in litetune's Android device runner, an instrumentation APK built here
 from `runners/android` beside this module: LiteRT-LM's EmbeddingEngine C API from
-flutter_edge_ai's native-v0.18.0-h Android archive (`NATIVE`) through a JNI shim, Qualcomm's
-QNN runtime 2.50.0 from Maven Central (`QNN_RUNTIME`), both downloaded here and held to their
-sha256 before Gradle (`GRADLE`, also pinned) sees them. It is a port of the hand-made harnesses
-the Qualcomm measurements ran (measurements/2026-10-31-eg2-npu-aot/harness, text, and
-2026-11-04-eg2-image-npu/harness, pictures; MEASUREMENTS.md), with the same calls, settings
-and libraries, writing `device_runner`'s contract: vectors.bin and run.json.
+flutter_edge_ai's native-v0.21.0 Android archive (`NATIVE`, LiteRT-LM 0.21.0) through a JNI
+shim, Qualcomm's QNN runtime 2.53.0 from Maven Central (`QNN_RUNTIME`), both downloaded here
+and held to their sha256 before Gradle (`GRADLE`, also pinned) sees them. It is a port of the
+hand-made harnesses the Qualcomm measurements ran (measurements/2026-10-31-eg2-npu-aot/harness,
+text, and 2026-11-04-eg2-image-npu/harness, pictures; MEASUREMENTS.md), with the same calls
+and settings in the status-code form LiteRT-LM 0.21.0's C API gives them, writing
+`device_runner`'s contract: vectors.bin and run.json.
 
 `run_sides`, as `npu_intel.run_sides` does for an Intel NPU: find the phone (`pick_phone`),
 read it over adb (`adb -s <serial>`) and refuse one whose `ro.soc.model` is not the file's SoC;
@@ -81,33 +82,33 @@ OUT_DIR = f"/sdcard/Android/data/{PACKAGE}/files/out"
 _RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
 SIDE_FILES = ("run.json", "vectors.bin")
 
-# flutter_edge_ai's Android archive of the release the measurements ran, and the three
-# libraries of it the runner packages, each sha256 as it is in that archive (hashed
-# 2026-11-12; the measured harnesses' jniLibs hash the same). The flutter_edge_ai hook pins the
-# archive by the same sha256 (flutter_edge_ai_litertlm hook/build.dart, 0.18.0-h).
-NATIVE_TAG = "native-v0.18.0-h"
+# flutter_edge_ai's Android archive of the release its app runs (litertlm_dart
+# lib/src/runtime/native_release.dart: LiteRT-LM 0.21.0), and the two libraries of it the
+# runner packages, each sha256 as it is in that archive (hashed 2026-12-22). The archive has
+# no libGemmaModelConstraintProvider.so any more: LiteRT-LM 0.21.0 dropped that provider, and
+# the tool grammar is LLGuidance inside libLiteRtLm. The flutter_edge_ai hook pins the archive
+# by the same sha256 (litertlm_dart hook/build.dart).
+NATIVE_TAG = "native-v0.21.0"
 NATIVE = Pinned(
-    "https://github.com/DenisovAV/flutter_gemma/releases/download/native-v0.18.0-h/"
+    "https://github.com/DenisovAV/flutter_edge_ai/releases/download/native-v0.21.0/"
     "litertlm-android_arm64.tar.gz",
-    "d7ed14f761905cfe50bc06e3693e9abf934a96584c869410a78dfaef26080e62",
-    21_017_298,
+    "f18931335a7ccb45f4e4a39de1e9b49f8b8c4c5ecea06244a61bfb395d9256eb",
+    14_992_835,
 )
 NATIVE_LIBRARIES: dict[str, str] = {
-    "libLiteRtLm.so": "fd02771d267d23337428004696d93e7f6555e229685711656391b4469ccd6580",
+    "libLiteRtLm.so": "cfb1eddbe6a42ac3014f8d179f66aa68a7bcdf89841fd16b14aed0db2d5d9576",
     "libLiteRtDispatch_Qualcomm.so": (
-        "59c95fdc73685a9d9b209d3df2df60b09c1f2b0c513dcb789c10eb8444038105"
-    ),
-    "libGemmaModelConstraintProvider.so": (
-        "f2aa38cecc5c728050652ffdbaed4c6f2d444e098e1ca3ecf8b85be46baae5b9"
+        "9a066d13e527bf07b89dadd0bc8a7d73da86c7a3f70ff2ced4b55cbd800a8ab8"
     ),
 }
-# Qualcomm's QNN runtime the dispatch above is built against (QAIRT 2.50.0), as Maven Central
-# serves it; flutter_edge_ai pins the same sha256 (lib/src/hook/qnn_runtime.dart).
-QNN_VERSION = "2.50.0"
+# Qualcomm's QNN runtime the dispatch above is built against (QAIRT 2.53.0), as Maven Central
+# serves it; flutter_edge_ai pins the same version and sha256 (litertlm_dart
+# lib/src/hook/qnn_runtime.dart).
+QNN_VERSION = "2.53.0"
 QNN_RUNTIME = Pinned(
-    "https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/2.50.0/qnn-runtime-2.50.0.aar",
-    "b507656e4031d8aa6a7ab0fecf725b941096737ad7440ad7ea288f7c9cc9d743",
-    71_270_746,
+    "https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/2.53.0/qnn-runtime-2.53.0.aar",
+    "19145be81c2a0d9d067a8b9570dbda29686946757f482337cff25fd8126bccb7",
+    84_395_958,
 )
 # The Gradle the measured harnesses were built with (their gradle-wrapper.properties); its
 # sha256 as services.gradle.org publishes it.

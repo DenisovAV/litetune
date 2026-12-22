@@ -1,13 +1,17 @@
-// JNI shim over LiteRT-LM's Engine and Conversation C API (c/engine.h) as shipped in
-// flutter_edge_ai's native-v0.18.0-h libLiteRtLm.so: the generation side of litetune's
-// Android device runner, for an LLM bundle `convert --npu` compiled for a Qualcomm SoC.
+// JNI shim over LiteRT-LM's Engine and Conversation C API (c/engine.h, c/conversation.h) as
+// shipped in flutter_edge_ai's native-v0.21.0 libLiteRtLm.so: the generation side of
+// litetune's Android device runner, for an LLM bundle `convert --npu` compiled for a Qualcomm
+// SoC.
 //
 // The calls the November 2026 SM8750 measurements made through a hand-made harness
 // (MEASUREMENTS.md, "LLMs on a Qualcomm NPU"; the harness is not in this repository): engine,
 // conversation, send, benchmark; with the rendering calls litetune's host rendering check
 // makes (rendering.py, `runtime_ids`): render_message_to_string, the start token and
-// tokenize. Every signature below is the one the litert-lm 0.18.0 Python wheel declares for
-// the same C API (litert_lm/_ffi.py).
+// tokenize. Every signature below is the one LiteRT-LM v0.21.0's c/engine.h and
+// c/conversation.h declare: since that release (C API 1.0.0, c/error_reporter.h, "Return
+// Shape") every call that can fail returns a LiteRtLmStatusCode, 0 for OK, and hands its
+// result through a trailing out-parameter; the message of a failure is
+// litert_lm_get_last_error_message() on the same thread. Destructors still return void.
 #include <dlfcn.h>
 #include <jni.h>
 #include <android/log.h>
@@ -25,60 +29,67 @@ struct Settings; struct Engine; struct SessionConfig; struct ConvConfig; struct 
 struct OptionalArgs; struct JsonResponse; struct Benchmark; struct Sampler;
 struct TokenizeResult; struct DetokenizeResult; struct TokenUnion;
 
+// LiteRtLmStatusCode crosses the ABI as a non-negative int (c/error_reporter.h).
+using Status = int;
+constexpr Status kOk = 0;
+constexpr int kTokenUnionTypeIds = 1;  // kLiteRtLmTokenUnionTypeIds
+constexpr int kSamplerTypeTopK = 1;    // kLiteRtLmSamplerTypeTopK
+
 struct Api {
   void* handle = nullptr;
-  void (*set_min_log_level)(int);
-  Settings* (*settings_create)(const char*, const char*, const char*, const char*);
+  const char* (*last_error)();
+  Status (*set_min_log_level)(int);
+  Status (*settings_create)(const char*, const char*, const char*, const char*, Settings**);
   void (*settings_delete)(Settings*);
-  void (*settings_set_max_num_tokens)(Settings*, int);
-  void (*settings_set_cache_dir)(Settings*, const char*);
-  void (*settings_set_dispatch_lib_dir)(Settings*, const char*);
-  void (*settings_enable_benchmark)(Settings*);
-  Engine* (*engine_create)(const Settings*);
+  Status (*settings_set_max_num_tokens)(Settings*, int);
+  Status (*settings_set_cache_dir)(Settings*, const char*);
+  Status (*settings_set_dispatch_lib_dir)(Settings*, const char*);
+  Status (*settings_enable_benchmark)(Settings*);
+  Status (*engine_create)(const Settings*, Engine**);
   void (*engine_delete)(Engine*);
-  TokenUnion* (*start_token)(Engine*);
-  int (*union_type)(const TokenUnion*);
-  int (*union_ids)(const TokenUnion*, int**, size_t*);
+  Status (*start_token)(Engine*, TokenUnion**);
+  Status (*union_type)(const TokenUnion*, int*);
+  Status (*union_ids)(const TokenUnion*, const int**, size_t*);
   void (*union_delete)(TokenUnion*);
-  TokenizeResult* (*tokenize)(Engine*, const char*);
+  Status (*tokenize)(Engine*, const char*, TokenizeResult**);
   void (*tokenize_delete)(TokenizeResult*);
-  const int* (*tokenize_tokens)(const TokenizeResult*);
-  size_t (*tokenize_count)(const TokenizeResult*);
-  DetokenizeResult* (*detokenize)(Engine*, const int*, size_t);
+  Status (*tokenize_tokens)(const TokenizeResult*, const int**);
+  Status (*tokenize_count)(const TokenizeResult*, size_t*);
+  Status (*detokenize)(Engine*, const int*, size_t, DetokenizeResult**);
   void (*detokenize_delete)(DetokenizeResult*);
-  const char* (*detokenize_string)(const DetokenizeResult*);
-  SessionConfig* (*session_config_create)();
-  void (*session_config_set_sampler)(SessionConfig*, const Sampler*);
-  void (*session_config_set_max_output_tokens)(SessionConfig*, int);
+  Status (*detokenize_string)(const DetokenizeResult*, const char**);
+  Status (*session_config_create)(SessionConfig**);
+  Status (*session_config_set_sampler)(SessionConfig*, const Sampler*);
+  Status (*session_config_set_max_output_tokens)(SessionConfig*, int);
   void (*session_config_delete)(SessionConfig*);
-  Sampler* (*sampler_create)(int);
+  Status (*sampler_create)(int, Sampler**);
   void (*sampler_delete)(Sampler*);
-  void (*sampler_set_top_k)(Sampler*, int);
-  void (*sampler_set_top_p)(Sampler*, float);
-  void (*sampler_set_temperature)(Sampler*, float);
-  void (*sampler_set_seed)(Sampler*, int);
-  ConvConfig* (*conv_config_create)();
-  void (*conv_config_set_session_config)(ConvConfig*, const SessionConfig*);
-  void (*conv_config_set_tools)(ConvConfig*, const char*);
-  void (*conv_config_set_constrained)(ConvConfig*, bool);
+  Status (*sampler_set_top_k)(Sampler*, int32_t);
+  Status (*sampler_set_top_p)(Sampler*, float);
+  Status (*sampler_set_temperature)(Sampler*, float);
+  Status (*sampler_set_seed)(Sampler*, int32_t);
+  Status (*conv_config_create)(ConvConfig**);
+  Status (*conv_config_set_session_config)(ConvConfig*, const SessionConfig*);
+  Status (*conv_config_set_tools)(ConvConfig*, const char*);
+  Status (*conv_config_set_constrained)(ConvConfig*, bool);
   void (*conv_config_delete)(ConvConfig*);
-  Conv* (*conv_create)(Engine*, ConvConfig*);
+  Status (*conv_create)(Engine*, ConvConfig*, Conv**);
   void (*conv_delete)(Conv*);
-  const char* (*conv_render)(Conv*, const char*);
-  OptionalArgs* (*optional_args_create)();
+  Status (*conv_render)(Conv*, const char*, const char**);
+  Status (*optional_args_create)(OptionalArgs**);
   void (*optional_args_delete)(OptionalArgs*);
-  JsonResponse* (*conv_send)(Conv*, const char*, const char*, const OptionalArgs*);
-  const char* (*json_get)(const JsonResponse*);
+  Status (*conv_send)(Conv*, const char*, const char*, const OptionalArgs*, JsonResponse**);
+  Status (*json_get)(const JsonResponse*, const char**);
   void (*json_delete)(JsonResponse*);
-  Benchmark* (*conv_benchmark)(Conv*);
+  Status (*conv_benchmark)(Conv*, Benchmark**);
   void (*benchmark_delete)(Benchmark*);
-  int (*bench_num_prefill)(const Benchmark*);
-  int (*bench_num_decode)(const Benchmark*);
-  int (*bench_prefill_tokens_at)(const Benchmark*, int);
-  int (*bench_decode_tokens_at)(const Benchmark*, int);
-  double (*bench_prefill_tps_at)(const Benchmark*, int);
-  double (*bench_decode_tps_at)(const Benchmark*, int);
-  double (*bench_ttft)(const Benchmark*);
+  Status (*bench_num_prefill)(const Benchmark*, size_t*);
+  Status (*bench_num_decode)(const Benchmark*, size_t*);
+  Status (*bench_prefill_tokens_at)(const Benchmark*, size_t, size_t*);
+  Status (*bench_decode_tokens_at)(const Benchmark*, size_t, size_t*);
+  Status (*bench_prefill_tps_at)(const Benchmark*, size_t, double*);
+  Status (*bench_decode_tps_at)(const Benchmark*, size_t, double*);
+  Status (*bench_ttft)(const Benchmark*, double*);
 };
 Api g;
 std::string g_error;
@@ -90,11 +101,23 @@ bool sym(F& f, const char* name) {
   return f != nullptr;
 }
 
+// True when `status` is OK; otherwise g_error names the call, the code and the runtime's
+// message for it.
+bool ok(Status status, const char* call) {
+  if (status == kOk) return true;
+  const char* why = g.last_error ? g.last_error() : nullptr;
+  g_error = std::string(call) + " failed (status " + std::to_string(status) + ")" +
+            (why && *why ? std::string(": ") + why : std::string());
+  LOGE("%s", g_error.c_str());
+  return false;
+}
+
 bool load(const char* path) {
   if (g.handle) return true;
   g.handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
   if (!g.handle) { g_error = std::string("dlopen: ") + dlerror(); LOGE("%s", g_error.c_str()); return false; }
-  return sym(g.set_min_log_level, "litert_lm_set_min_log_level") &&
+  return sym(g.last_error, "litert_lm_get_last_error_message") &&
+         sym(g.set_min_log_level, "litert_lm_set_min_log_level") &&
          sym(g.settings_create, "litert_lm_engine_settings_create") &&
          sym(g.settings_delete, "litert_lm_engine_settings_delete") &&
          sym(g.settings_set_max_num_tokens, "litert_lm_engine_settings_set_max_num_tokens") &&
@@ -185,24 +208,34 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_dev_litetune_runner_Llm_create(JNIEnv* env, jclass, jstring lib, jstring model, jstring backend,
                                     jstring dispatchDir, jstring cacheDir, jint maxNumTokens) {
   if (!load(str(env, lib).c_str())) return 0;
-  g.set_min_log_level(0);
+  if (!ok(g.set_min_log_level(0), "set_min_log_level")) return 0;
   std::string b = str(env, backend);
-  Settings* s = g.settings_create(str(env, model).c_str(), b.c_str(), nullptr, nullptr);
-  if (!s) { g_error = "engine_settings_create returned NULL"; return 0; }
-  if (maxNumTokens > 0) g.settings_set_max_num_tokens(s, maxNumTokens);
-  g.settings_enable_benchmark(s);
-  g.settings_set_cache_dir(s, str(env, cacheDir).c_str());
-  if (b == "npu") g.settings_set_dispatch_lib_dir(s, str(env, dispatchDir).c_str());
-  Engine* e = g.engine_create(s);
+  std::string cache = str(env, cacheDir);
+  std::string dir = str(env, dispatchDir);
+  Settings* s = nullptr;
+  if (!ok(g.settings_create(str(env, model).c_str(), b.c_str(), nullptr, nullptr, &s),
+          "engine_settings_create")) {
+    return 0;
+  }
+  bool set = (maxNumTokens <= 0 ||
+              ok(g.settings_set_max_num_tokens(s, maxNumTokens), "engine_settings_set_max_num_tokens")) &&
+             ok(g.settings_enable_benchmark(s), "engine_settings_enable_benchmark") &&
+             ok(g.settings_set_cache_dir(s, cache.c_str()), "engine_settings_set_cache_dir") &&
+             (b != "npu" || ok(g.settings_set_dispatch_lib_dir(s, dir.c_str()),
+                               "engine_settings_set_litert_dispatch_lib_dir"));
+  if (!set) { g.settings_delete(s); return 0; }
+  Engine* e = nullptr;
+  Status st = g.engine_create(s, &e);
   g.settings_delete(s);
-  if (!e) { g_error = "engine_create returned NULL"; return 0; }
+  if (!ok(st, "engine_create")) return 0;
   return reinterpret_cast<jlong>(new Handle{e});
 }
 
-// LiteRT-LM's minimum log severity, as litert_lm/_ffi.py's LogSeverity numbers it.
+// LiteRT-LM's minimum log severity, as c/engine.h's LiteRtLmLogSeverity numbers it. A refused
+// level leaves the one set before and is logged (lastError()).
 extern "C" JNIEXPORT void JNICALL
 Java_dev_litetune_runner_Llm_setLogLevel(JNIEnv*, jclass, jint level) {
-  if (g.set_min_log_level) g.set_min_log_level(level);
+  if (g.set_min_log_level) ok(g.set_min_log_level(level), "set_min_log_level");
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -213,17 +246,20 @@ Java_dev_litetune_runner_Llm_destroy(JNIEnv*, jclass, jlong h) {
 }
 
 // The start token's id, or -1 when the model has none given as ids (engine.py's
-// `bos_token_id` in the 0.18.0 wheel: the first id of an IDS union, else none).
+// `bos_token_id` in the 0.18.0 wheel: the first id of an IDS union, else none). Since 0.21.0
+// an engine without a start token is a success with a NULL token (c/engine.h); a failing call
+// also gives -1, with lastError() naming it.
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_litetune_runner_Llm_startToken(JNIEnv*, jclass, jlong h) {
-  TokenUnion* u = g.start_token(reinterpret_cast<Handle*>(h)->engine);
+  TokenUnion* u = nullptr;
+  if (!ok(g.start_token(reinterpret_cast<Handle*>(h)->engine, &u), "engine_get_start_token")) return -1;
   if (!u) return -1;
   int id = -1;
-  if (g.union_type(u) == 1) {  // TokenUnionType.IDS
-    int* ids = nullptr;
+  int type = -1;
+  if (ok(g.union_type(u, &type), "token_union_get_type") && type == kTokenUnionTypeIds) {
+    const int* ids = nullptr;
     size_t n = 0;
-    if (g.union_ids(u, &ids, &n) == 0 && n > 0) id = ids[0];
-    else g_error = "token_union_get_ids failed on the start token";
+    if (ok(g.union_ids(u, &ids, &n), "token_union_get_ids") && n > 0 && ids) id = ids[0];
   }
   g.union_delete(u);
   return id;
@@ -233,12 +269,21 @@ Java_dev_litetune_runner_Llm_startToken(JNIEnv*, jclass, jlong h) {
 extern "C" JNIEXPORT jintArray JNICALL
 Java_dev_litetune_runner_Llm_tokenize(JNIEnv* env, jclass, jlong h, jbyteArray text) {
   std::string t = fromBytes(env, text);
-  TokenizeResult* r = g.tokenize(reinterpret_cast<Handle*>(h)->engine, t.c_str());
-  if (!r) { g_error = "tokenize returned NULL"; return nullptr; }
-  size_t n = g.tokenize_count(r);
+  TokenizeResult* r = nullptr;
+  if (!ok(g.tokenize(reinterpret_cast<Handle*>(h)->engine, t.c_str(), &r), "engine_tokenize")) return nullptr;
+  size_t n = 0;
+  const int* tokens = nullptr;
+  if (!ok(g.tokenize_count(r, &n), "tokenize_result_get_num_tokens") ||
+      !ok(g.tokenize_tokens(r, &tokens), "tokenize_result_get_tokens")) {
+    g.tokenize_delete(r);
+    return nullptr;
+  }
   jintArray out = env->NewIntArray(static_cast<jsize>(n));
   if (!out) { g.tokenize_delete(r); return nullptr; }
-  env->SetIntArrayRegion(out, 0, static_cast<jsize>(n), reinterpret_cast<const jint*>(g.tokenize_tokens(r)));
+  // The array may be NULL when the result holds no tokens (c/engine.h).
+  if (n > 0 && tokens) {
+    env->SetIntArrayRegion(out, 0, static_cast<jsize>(n), reinterpret_cast<const jint*>(tokens));
+  }
   g.tokenize_delete(r);
   return out;
 }
@@ -249,9 +294,15 @@ Java_dev_litetune_runner_Llm_detokenize(JNIEnv* env, jclass, jlong h, jintArray 
   jsize n = env->GetArrayLength(ids);
   std::vector<int> v(static_cast<size_t>(n));
   env->GetIntArrayRegion(ids, 0, n, reinterpret_cast<jint*>(v.data()));
-  DetokenizeResult* r = g.detokenize(reinterpret_cast<Handle*>(h)->engine, v.data(), v.size());
-  if (!r) { g_error = "detokenize returned NULL"; return nullptr; }
-  const char* s = g.detokenize_string(r);
+  DetokenizeResult* r = nullptr;
+  if (!ok(g.detokenize(reinterpret_cast<Handle*>(h)->engine, v.data(), v.size(), &r), "engine_detokenize")) {
+    return nullptr;
+  }
+  const char* s = nullptr;
+  if (!ok(g.detokenize_string(r, &s), "detokenize_result_get_string")) {
+    g.detokenize_delete(r);
+    return nullptr;
+  }
   jbyteArray out = bytes(env, s ? s : "");
   g.detokenize_delete(r);
   return out;
@@ -263,27 +314,39 @@ Java_dev_litetune_runner_Llm_detokenize(JNIEnv* env, jclass, jlong h, jintArray 
 extern "C" JNIEXPORT jlong JNICALL
 Java_dev_litetune_runner_Llm_conversation(JNIEnv* env, jclass, jlong h, jbyteArray tools,
                                           jboolean constrained, jint maxOutputTokens) {
-  SessionConfig* sc = g.session_config_create();
-  if (!sc) { g_error = "session_config_create returned NULL"; return 0; }
-  Sampler* sp = g.sampler_create(1);
-  if (!sp) { g.session_config_delete(sc); g_error = "sampler_params_create returned NULL"; return 0; }
-  g.sampler_set_top_k(sp, 1);
-  g.sampler_set_top_p(sp, 1.0f);
-  g.sampler_set_temperature(sp, 1.0f);
-  g.sampler_set_seed(sp, 0);
-  g.session_config_set_sampler(sc, sp);
+  SessionConfig* sc = nullptr;
+  if (!ok(g.session_config_create(&sc), "session_config_create")) return 0;
+  Sampler* sp = nullptr;
+  if (!ok(g.sampler_create(kSamplerTypeTopK, &sp), "sampler_params_create")) {
+    g.session_config_delete(sc);
+    return 0;
+  }
+  bool set = ok(g.sampler_set_top_k(sp, 1), "sampler_params_set_top_k") &&
+             ok(g.sampler_set_top_p(sp, 1.0f), "sampler_params_set_top_p") &&
+             ok(g.sampler_set_temperature(sp, 1.0f), "sampler_params_set_temperature") &&
+             ok(g.sampler_set_seed(sp, 0), "sampler_params_set_seed") &&
+             ok(g.session_config_set_sampler(sc, sp), "session_config_set_sampler_params");
   g.sampler_delete(sp);
-  if (maxOutputTokens > 0) g.session_config_set_max_output_tokens(sc, maxOutputTokens);
-  ConvConfig* cc = g.conv_config_create();
-  if (!cc) { g.session_config_delete(sc); g_error = "conversation_config_create returned NULL"; return 0; }
-  g.conv_config_set_session_config(cc, sc);
+  set = set && (maxOutputTokens <= 0 ||
+                ok(g.session_config_set_max_output_tokens(sc, maxOutputTokens),
+                   "session_config_set_max_output_tokens"));
+  if (!set) { g.session_config_delete(sc); return 0; }
+  ConvConfig* cc = nullptr;
+  if (!ok(g.conv_config_create(&cc), "conversation_config_create")) {
+    g.session_config_delete(sc);
+    return 0;
+  }
   std::string t = tools ? fromBytes(env, tools) : "";
-  if (!t.empty()) g.conv_config_set_tools(cc, t.c_str());
-  if (constrained) g.conv_config_set_constrained(cc, true);
-  Conv* c = g.conv_create(reinterpret_cast<Handle*>(h)->engine, cc);
+  set = ok(g.conv_config_set_session_config(cc, sc), "conversation_config_set_session_config") &&
+        (t.empty() || ok(g.conv_config_set_tools(cc, t.c_str()), "conversation_config_set_tools")) &&
+        (!constrained || ok(g.conv_config_set_constrained(cc, true),
+                            "conversation_config_set_enable_constrained_decoding"));
+  Conv* c = nullptr;
+  bool created = set && ok(g.conv_create(reinterpret_cast<Handle*>(h)->engine, cc, &c),
+                           "conversation_create");
   g.conv_config_delete(cc);
   g.session_config_delete(sc);
-  if (!c) { g_error = "conversation_create returned NULL"; return 0; }
+  if (!created) return 0;
   return reinterpret_cast<jlong>(c);
 }
 
@@ -293,26 +356,36 @@ Java_dev_litetune_runner_Llm_closeConversation(JNIEnv*, jclass, jlong c) {
 }
 
 // The message JSON rendered through the bundle's template as a first turn, or null when the
-// runtime returned NULL. The string is the conversation's, valid until the next render (the
-// v0.18.0 c/engine.h comment on render_message_to_string), so it is copied at once.
+// runtime refused it. The string is the conversation's, valid until the next render or until
+// the conversation is deleted (the v0.21.0 c/conversation.h comment on
+// render_message_to_string), so it is copied at once.
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_dev_litetune_runner_Llm_render(JNIEnv* env, jclass, jlong c, jbyteArray message) {
   std::string m = fromBytes(env, message);
-  const char* s = g.conv_render(reinterpret_cast<Conv*>(c), m.c_str());
-  if (!s) { g_error = "render_message_to_string returned NULL"; return nullptr; }
+  const char* s = nullptr;
+  if (!ok(g.conv_render(reinterpret_cast<Conv*>(c), m.c_str(), &s), "render_message_to_string")) {
+    return nullptr;
+  }
+  if (!s) { g_error = "render_message_to_string gave no string"; return nullptr; }
   return bytes(env, s);
 }
 
 // Blocking send: the runtime's JSON of the reply message (UTF-8), or null when it gave no
-// reply (its reason is in the log).
+// reply (lastError() carries the runtime's message; the rest is in the log).
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_dev_litetune_runner_Llm_send(JNIEnv* env, jclass, jlong c, jbyteArray message) {
   std::string m = fromBytes(env, message);
-  OptionalArgs* oa = g.optional_args_create();
-  JsonResponse* r = g.conv_send(reinterpret_cast<Conv*>(c), m.c_str(), nullptr, oa);
-  if (oa) g.optional_args_delete(oa);
-  if (!r) { g_error = "send_message returned NULL"; return nullptr; }
-  const char* s = g.json_get(r);
+  OptionalArgs* oa = nullptr;
+  if (!ok(g.optional_args_create(&oa), "conversation_optional_args_create")) return nullptr;
+  JsonResponse* r = nullptr;
+  Status st = g.conv_send(reinterpret_cast<Conv*>(c), m.c_str(), nullptr, oa, &r);
+  g.optional_args_delete(oa);
+  if (!ok(st, "send_message")) return nullptr;
+  const char* s = nullptr;
+  if (!ok(g.json_get(r, &s), "json_response_get_string")) {
+    g.json_delete(r);
+    return nullptr;
+  }
   jbyteArray out = bytes(env, s ? s : "");
   g.json_delete(r);
   return out;
@@ -324,25 +397,38 @@ std::string num(double v) { return std::isfinite(v) ? std::to_string(v) : "null"
 }  // namespace
 
 // The conversation's benchmark counters: {ttft_s, prefill: [{tokens, tps}], decode: [...]},
-// or null when the runtime gave none (lastError() says so).
+// or null when the runtime gave none or a counter failed (lastError() says which).
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_litetune_runner_Llm_benchmark(JNIEnv* env, jclass, jlong c) {
-  Benchmark* bi = g.conv_benchmark(reinterpret_cast<Conv*>(c));
-  if (!bi) { g_error = "conversation_get_benchmark_info returned NULL"; return nullptr; }
-  int np = g.bench_num_prefill(bi), nd = g.bench_num_decode(bi);
-  std::string j = "{\"ttft_s\":" + num(g.bench_ttft(bi)) + ",\"prefill\":[";
-  for (int i = 0; i < np; ++i) {
+  Benchmark* bi = nullptr;
+  if (!ok(g.conv_benchmark(reinterpret_cast<Conv*>(c), &bi), "conversation_get_benchmark_info")) {
+    return nullptr;
+  }
+  size_t np = 0, nd = 0;
+  double ttft = 0;
+  bool good = ok(g.bench_num_prefill(bi, &np), "benchmark_info_get_num_prefill_turns") &&
+              ok(g.bench_num_decode(bi, &nd), "benchmark_info_get_num_decode_turns") &&
+              ok(g.bench_ttft(bi, &ttft), "benchmark_info_get_time_to_first_token");
+  std::string j = "{\"ttft_s\":" + num(ttft) + ",\"prefill\":[";
+  for (size_t i = 0; good && i < np; ++i) {
+    size_t tokens = 0;
+    double tps = 0;
+    good = ok(g.bench_prefill_tokens_at(bi, i, &tokens), "benchmark_info_get_prefill_token_count_at") &&
+           ok(g.bench_prefill_tps_at(bi, i, &tps), "benchmark_info_get_prefill_tokens_per_sec_at");
     if (i) j += ",";
-    j += "{\"tokens\":" + std::to_string(g.bench_prefill_tokens_at(bi, i)) +
-         ",\"tps\":" + num(g.bench_prefill_tps_at(bi, i)) + "}";
+    j += "{\"tokens\":" + std::to_string(tokens) + ",\"tps\":" + num(tps) + "}";
   }
   j += "],\"decode\":[";
-  for (int i = 0; i < nd; ++i) {
+  for (size_t i = 0; good && i < nd; ++i) {
+    size_t tokens = 0;
+    double tps = 0;
+    good = ok(g.bench_decode_tokens_at(bi, i, &tokens), "benchmark_info_get_decode_token_count_at") &&
+           ok(g.bench_decode_tps_at(bi, i, &tps), "benchmark_info_get_decode_tokens_per_sec_at");
     if (i) j += ",";
-    j += "{\"tokens\":" + std::to_string(g.bench_decode_tokens_at(bi, i)) +
-         ",\"tps\":" + num(g.bench_decode_tps_at(bi, i)) + "}";
+    j += "{\"tokens\":" + std::to_string(tokens) + ",\"tps\":" + num(tps) + "}";
   }
   j += "]}";
   g.benchmark_delete(bi);
+  if (!good) return nullptr;
   return env->NewStringUTF(j.c_str());
 }

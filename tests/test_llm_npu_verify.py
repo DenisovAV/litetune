@@ -321,12 +321,27 @@ def test_the_text_candidate_answers_with_the_replys_text_and_its_time(phone, tmp
     assert engine["backend"] == "npu" and engine[BACKEND_OBSERVED] is True
     assert engine["ms_per_row"]["rows"] == 3
     assert engine["ms_per_row"]["median"] == 110.0 and engine["ms_per_row"]["mean"] == 203.3
-    assert engine["soc"] == "SM8750" and engine["runtime_version"] == "0.18.0"
+    assert engine["soc"] == "SM8750" and engine["runtime_version"] == "0.21.0"
     assert backend.prompt_mode is PromptMode.RUNTIME_RENDERED
 
 
 def test_the_runtime_version_is_the_native_archives():
-    assert npu_qualcomm.NATIVE_TAG.startswith(f"native-v{llm_npu_verify.RUNTIME_VERSION}-")
+    assert npu_qualcomm.NATIVE_TAG == f"native-v{llm_npu_verify.RUNTIME_VERSION}"
+    assert llm_npu_verify.RUNTIME_VERSION == "0.21.0"
+
+
+@pytest.mark.parametrize(
+    ("tag", "version"),
+    [("native-v0.21.0", "0.21.0"), ("native-v0.18.0-h", "0.18.0"), ("native-v1.2", "1.2")],
+)
+def test_a_native_tag_names_its_release_with_or_without_a_suffix(tag, version):
+    assert llm_npu_verify.runtime_version(tag) == version
+
+
+@pytest.mark.parametrize("tag", ["v0.21.0", "native-v", "native-v0.21.0-", "native-v0..1"])
+def test_a_tag_that_is_not_a_native_tag_is_refused(tag):
+    with pytest.raises(ValueError, match="not a flutter_edge_ai native tag"):
+        llm_npu_verify.runtime_version(tag)
 
 
 def test_a_prompt_with_no_reply_is_a_harness_error_not_a_wrong_answer(phone, tmp_path):

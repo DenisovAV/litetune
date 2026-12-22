@@ -248,6 +248,15 @@ def test_the_shipped_source_is_in_the_key():
     assert len(npu_qualcomm.runner_key()) == 64
 
 
+def test_the_runner_build_takes_the_pinned_qnn_runtime_by_its_file_name():
+    # build_runner copies the AAR into libs/ under QNN_RUNTIME.name; a Gradle file naming
+    # another version fails only when Gradle runs.
+    gradle = (npu_qualcomm.RUNNER_SOURCE / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+    assert f'implementation(files("libs/{npu_qualcomm.QNN_RUNTIME.name}"))' in gradle
+    assert npu_qualcomm.QNN_RUNTIME.name == f"qnn-runtime-{npu_qualcomm.QNN_VERSION}.aar"
+    assert npu_qualcomm.NATIVE_TAG in npu_qualcomm.NATIVE.url
+
+
 def _pinned(data: bytes, name: str = "f.bin") -> npu_qualcomm.Pinned:
     return npu_qualcomm.Pinned(f"https://x/{name}", hashlib.sha256(data).hexdigest(), len(data))
 
@@ -414,7 +423,7 @@ def buildable(tmp_path, monkeypatch):
     }
     pins = {
         "native": npu_qualcomm.Pinned("https://n/native.tar.gz", "", 0),
-        "qnn": npu_qualcomm.Pinned("https://q/qnn-runtime-2.50.0.aar", "", 0),
+        "qnn": npu_qualcomm.Pinned("https://q/qnn-runtime-2.53.0.aar", "", 0),
         "gradle": npu_qualcomm.Pinned("https://g/gradle-bin.zip", "", 0),
     }
     for key, attr in (("native", "NATIVE"), ("qnn", "QNN_RUNTIME"), ("gradle", "GRADLE")):
@@ -485,7 +494,7 @@ def test_the_runner_is_built_with_the_pinned_parts_and_then_reused(buildable):
         b["sdk"]
     )
     assert call["jni"] == sorted(npu_qualcomm.NATIVE_LIBRARIES)
-    assert call["libs"] == ["qnn-runtime-2.50.0.aar"]
+    assert call["libs"] == ["qnn-runtime-2.53.0.aar"]
     assert call["source"] == "x"
     assert apks.app.is_file() and apks.test.is_file() and apks.info["built_now"]
     assert apks.libraries == {n: hashlib.sha256(d).hexdigest() for n, d in b["apk_libs"].items()}

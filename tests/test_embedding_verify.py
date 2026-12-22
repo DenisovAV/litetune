@@ -4544,7 +4544,7 @@ def test_a_qualcomm_npu_file_is_measured_on_the_phone_and_passes(fake, npu_phone
         notes
     )
     assert "ran on the SM8750 NPU of R5CX0001 (SM-S938U1, Android API 35)" in notes
-    assert "native-v0.18.0-h" in notes and "QNN runtime 2.50.0" in notes
+    assert "native-v0.21.0" in notes and "QNN runtime 2.53.0" in notes
     assert "the runner's logcat shows a QNN context for encoder_1x1024" in notes
     assert "CPU backend" not in notes and "PsExec" not in notes
 

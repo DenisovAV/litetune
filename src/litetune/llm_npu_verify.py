@@ -8,9 +8,8 @@ device, or the one `ANDROID_SERIAL` names), the same runner APKs built from
 same proof that the run was on the NPU (`checked_side`): every signature the Qualcomm compile
 turned into a DISPATCH_OP (`NPU_SIGNATURES`) initialised with a QNN context, the dispatch, QNN
 and DSP session from the APK's own libraries. The runner's `generate` kind drives LiteRT-LM's
-Engine and Conversation C API from flutter_edge_ai's native-v0.18.0-h archive
-(`npu_qualcomm.NATIVE_TAG`): the runtime version that matches the litert-lm-builder 0.18.0
-`convert litertlm --npu` packs with.
+Engine and Conversation C API from flutter_edge_ai's native-v0.21.0 archive
+(`npu_qualcomm.NATIVE_TAG`): LiteRT-LM 0.21.0, the runtime flutter_edge_ai's app loads.
 
 What it measures, per prompt, all on the phone:
 
@@ -83,9 +82,20 @@ NPU_SIGNATURES: tuple[str, ...] = (
 )
 GENERATIONS = "generations.jsonl"
 SIDE_FILES = ("run.json", GENERATIONS)
+
+
+def runtime_version(tag: str) -> str:
+    """The LiteRT-LM release a flutter_edge_ai native tag is named for: `native-v<version>`,
+    or `native-v<version>-<suffix>` as native-v0.18.0-h was."""
+    match = re.fullmatch(r"native-v([0-9]+(?:\.[0-9]+)*)(?:-[0-9A-Za-z.]+)?", tag)
+    if match is None:
+        raise ValueError(f"{tag!r} is not a flutter_edge_ai native tag")
+    return match.group(1)
+
+
 # The runtime the runner drives: the LiteRT-LM release flutter_edge_ai's archive is named
-# for (`npu_qualcomm.NATIVE_TAG`, native-v<version>-<build>).
-RUNTIME_VERSION = re.sub(r"^native-v([0-9.]+)-.*$", r"\1", npu_qualcomm.NATIVE_TAG)
+# for (`npu_qualcomm.NATIVE_TAG`).
+RUNTIME_VERSION = runtime_version(npu_qualcomm.NATIVE_TAG)
 ENGINE = "litert-lm C API on a Qualcomm NPU"
 TEXT_MODE = "text"
 TOOL_MODES: tuple[tuple[str, bool], ...] = (("unconstrained", False), ("constrained", True))

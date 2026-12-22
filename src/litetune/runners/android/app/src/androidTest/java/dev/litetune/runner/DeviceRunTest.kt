@@ -21,7 +21,7 @@ import java.security.MessageDigest
 /**
  * litetune's Android device runner (litetune.device_runner's contract, schema
  * `litetune.device-run/1`): one EmbeddingGemma 2 file, the inputs a spec names, LiteRT-LM's
- * EmbeddingEngine C API from flutter_edge_ai's native-v0.18.0-h libLiteRtLm.so on the phone's
+ * EmbeddingEngine C API from flutter_edge_ai's native-v0.21.0 libLiteRtLm.so on the phone's
  * CPU or Qualcomm NPU; or, with spec kind "generate", an LLM file `convert --npu` wrote, through
  * the same library's Engine and Conversation C API (`generate`, below).
  *
