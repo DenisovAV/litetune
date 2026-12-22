@@ -110,10 +110,11 @@ PROBE_ROWS = 4
 AGREEMENT_FLOOR = 0.95
 TWIN_TOLERANCE = 1e-3
 # The runtime the method was measured correct on, against PyTorch, on a float32
-# bundle: mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1 and 0.20.0
-# (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"). On another, only a float twin shows
-# it still is.
-MEASURED_RUNTIME = "0.20.0"
+# bundle: mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1, 0.20.0 and
+# 0.21.0 (MEASUREMENTS.md, "On LiteRT-LM 0.21.0": gemma-3-270m-it and Qwen3-0.6B,
+# self-check `not dropped`, float twin within 1.74e-04 nats). On another, only a
+# float twin shows it still is.
+MEASURED_RUNTIME = "0.21.0"
 
 # Seconds: a start-up allowance, then a budget per row. At 151 options the
 # runtime took 7.2 s a decision on a server CPU; a phone-class CPU is slower.
