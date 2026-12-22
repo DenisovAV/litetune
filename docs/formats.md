@@ -226,14 +226,17 @@ which is not a refusal. The recipe's check is `could_not_check`, so is the run (
 4) unless another recipe failed (exit code 1), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
 
-A block-32 weight's scales are stored as float16, so a block whose largest value is below
-about 2e-7 is stored with a scale of 0, and every code in it is 0. LiteRT-LM 0.20.0's CPU
-refuses to prepare such a weight, and the bundle does not open. After the export
-`convert litertlm` gives each such block its weight's least positive scale, in the file:
-the block is still 0, so the bundle computes the same weights, and it opens.
-`exports[].int4.zero_scales` names the weights and the blocks. A block stored with a scale
-of 0 and a code that is not 0 fails its recipe. Qwen3.5-0.8B has 448 such blocks, in its
-first layer's `linear_attn.in_proj_qkv`
+A block-32 weight's scales are stored as float16, so a block of very small values can be
+stored with a scale of 0. LiteRT-LM 0.20.0's CPU refuses to prepare such a weight, and the
+bundle does not open. After the export `convert litertlm` gives each such block whose codes
+are all 0 its weight's least positive scale, or float16's least normal where the weight has
+none, in the file: on the symmetric grid the quantizer writes, the block is still 0, so the
+bundle computes the same weights. A block stored with a scale of 0 and a code that is not 0
+fails its recipe, and a weight laid out otherwise is not read and is named in the report.
+Where it changed a scale or could not read a weight, `exports[].int4.zero_scales` names the
+weights and counts their rows and blocks. Qwen3.5-0.8B has 448 such blocks, every code 0,
+in its first layer's `linear_attn.in_proj_qkv`, and with them given a scale its bundle opens
+on LiteRT-LM 0.20.0's CPU
 ([measured](../MEASUREMENTS.md#qwen-35-int4-blocks-stored-with-a-scale-of-0)).
 
 `exports[].int4` also records the calibration source (path and sha256), how the rows

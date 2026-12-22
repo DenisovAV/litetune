@@ -382,10 +382,10 @@ grammar, so an app that turns constrained decoding on gets unconstrained decodin
 value comes back as the text the model wrote, trimmed of whitespace at both ends,
 where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
 recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
-0.8B's byte for byte; the other sizes record no call format. A block-32 int4 Qwen3.5-0.8B
-bundle opens on LiteRT-LM 0.20.0's CPU because `convert litertlm` gives the 448 blocks of
-its first layer that are stored with a scale of 0 a positive one
-([int4 by GPTQ](formats.md#int4-by-gptq)).
+0.8B's byte for byte; the other sizes record no call format. The base Qwen3.5-0.8B's
+block-32 int4 bundle, which LiteRT-LM 0.20.0's CPU refused, opens there once `convert
+litertlm` gives the 448 blocks of its first layer that are stored with a scale of 0, every
+code 0, a positive one ([int4 by GPTQ](formats.md#int4-by-gptq)).
 
 ## NVIDIA Nemotron 3.5 Bolt
 

@@ -9,12 +9,16 @@ delegate`, and the engine is not made. Qwen/Qwen3.5-0.8B @ 2fc0636 has 14 rows o
 layer 0's `linear_attn.in_proj_qkv` whose every value is 1.2e-37, 448 blocks; its
 `dynamic_wi4b32_afp32` bundle did not open on LiteRT-LM 0.20.0 and opened on 0.21.0,
 and with those 448 scales set to the tensor's least positive one it opened on 0.20.0
-and answered as before (measured 2026-12-22).
+and gave the answer the original gave on 0.21.0 to the one prompt tried (measured
+2026-12-22). That is the measurement: other checkpoints, the GPU and other runtimes
+were not run on a mended bundle.
 
-A block whose codes are all 0 is 0 at any scale, so after the export `convert` gives
+A block whose codes are all 0 is 0 at any scale on a symmetric grid, so after export `convert` gives
 each such block the least positive scale of its own tensor (float16's least normal
 where a tensor has none) in the file itself, two bytes in place, and nothing else
-changes: the bundle computes the same weights. A block stored with a scale of 0 and
+changes: the bundle computes the same weights. Only a weight read as the quantizer
+writes it is mended: float16 scales of shape (rows, cols / 32), no zero points, rows of
+blocks along the input; any other is listed as not read. A block stored with a scale of 0 and
 a code that is not 0 is not given one, and the recipe fails: its bundle would not
 open, and a scale chosen for it would make values the quantizer never wrote.
 
@@ -56,7 +60,8 @@ def judge(report: dict[str, Any]) -> Mended:
     tensors = report.get("tensors") or []
     unmendable = report.get("unmendable") or []
     unread = report.get("unread") or []
-    summary = {"tensors": tensors, "unmendable": unmendable, "unread": unread}
+    read = int(report.get("read") or 0)
+    summary = {"tensors": tensors, "unmendable": unmendable, "unread": unread, "read": read}
     if unmendable:
         first = unmendable[0]
         return Mended(
@@ -78,14 +83,19 @@ def judge(report: dict[str, Any]) -> Mended:
         else ""
     )
     if not blocks:
-        return Mended(True, "no int4 block is stored with a scale of 0" + unread_said, 0, summary)
+        return Mended(
+            True,
+            f"no int4 block of the {read} weights read is stored with a scale of 0" + unread_said,
+            0,
+            summary,
+        )
     first = tensors[0]
     return Mended(
         True,
         f"{blocks} int4 blocks in {len(tensors)} weights were stored with a scale of 0 and "
         f"every code 0, which LiteRT-LM 0.20.0's CPU refuses to prepare; each was given its "
-        f"weight's least positive scale ({first.get('set_to')} for {first.get('tensor')}), "
-        "so it is still 0" + unread_said,
+        f"weight's least positive scale, or float16's least normal where it has none "
+        f"({first.get('set_to')} for {first.get('tensor')}), so it is still 0" + unread_said,
         blocks,
         summary,
     )
@@ -147,13 +157,16 @@ import numpy as np  # noqa: E402
 
 import gptq_core as core  # noqa: E402
 
+# The block the `*_wi4b32_*` recipes write; another is not decoded here.
+BLOCK = 32
+
 
 def located(model, begin, index):
     """Where buffer `index`'s bytes are in the file, and how many: inside the flatbuffer, or
     after it at an offset from the section's start."""
     buffer = model.Buffers(index)
     at = buffer._tab.Offset(4)  # field 0, `data`
-    if at:
+    if at and buffer._tab.VectorLen(at) > 0:
         return buffer._tab.Vector(at), buffer._tab.VectorLen(at)
     if buffer.Offset() > 1:
         return begin + buffer.Offset(), buffer.Size()
@@ -171,6 +184,7 @@ def main(spec_path, result_path):
         for i, s in enumerate(litertlm_utils.LiteRTLMFile(path).sections)
     ]
     tensors, unmendable, unread, edits = [], [], [], []
+    read = 0
     with open(path, "r+b") as handle, mmap.mmap(handle.fileno(), 0) as data:
         for section, begin, end in sections:
             if bytes(data[begin + 4:begin + 8]) != b"TFL3":
@@ -195,7 +209,9 @@ def main(spec_path, result_path):
                     if key in seen:
                         continue
                     seen.add(key)
-                    name = tensor.Name().decode("utf-8", "replace")
+                    raw_name = tensor.Name()
+                    name = (raw_name.decode("utf-8", "replace") if raw_name
+                            else f"section {section} subgraph {g} tensor {t}")
                     if scales_tensor.Type() == schema.TensorType.FLOAT32:
                         continue  # the floor, 1e-9, is a float32 above 0
                     shape = [int(x) for x in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
@@ -203,10 +219,28 @@ def main(spec_path, result_path):
                     s_at, s_len = located(model, begin, scales_tensor.Buffer())
                     w_at, w_len = located(model, begin, tensor.Buffer())
                     why = None
+                    # Present only where the field is written and names a tensor: the
+                    # quantizer writes -1 for none (`int4_gptq.block_read`).
+                    zero_points = details._tab.Offset(6) != 0 and details.ZeroPoints() >= 0
+                    scale_shape = ([int(x) for x in scales_tensor.ShapeAsNumpy()]
+                                   if scales_tensor.ShapeLength() else [])
                     if scales_tensor.Type() != schema.TensorType.FLOAT16:
                         why = f"scales of TensorType {scales_tensor.Type()}"
-                    elif len(shape) != 2 or block <= 0 or block % 2 or shape[1] % block:
+                    elif zero_points:
+                        # A zero point moves a block of zero codes off 0: no scale is safe.
+                        why = "zero points"
+                    elif not details.BlockShapeIsNone() or q.QuantizedDimension() != 0:
+                        # Rows of blocks along the input, as the quantizer writes them and
+                        # `int4_gptq` reads them; any other layout is not decoded here.
+                        shaped = (None if details.BlockShapeIsNone()
+                                  else list(details.BlockShapeAsNumpy()))
+                        why = (f"block shape {shaped}, "
+                               f"quantized dimension {q.QuantizedDimension()}")
+                    elif len(shape) != 2 or block != BLOCK or shape[1] % block:
                         why = f"shape {shape} in blocks of {block}"
+                    elif scale_shape and scale_shape != [shape[0], shape[1] // block]:
+                        why = (f"scales of shape {scale_shape} for shape {shape} "
+                               f"in blocks of {block}")
                     elif s_at is None or w_at is None:
                         why = "no data"
                     elif (s_len, w_len) != (shape[0] * (shape[1] // block) * 2,
@@ -219,6 +253,7 @@ def main(spec_path, result_path):
                         continue
                     scales = np.ndarray((shape[0], shape[1] // block), np.float16, data, s_at)
                     codes = np.ndarray((shape[0], shape[1] // 2), np.uint8, data, w_at)
+                    read += 1
                     zero, mendable, fill = core.zero_scale_blocks(scales, codes, block)
                     codes = None
                     if not zero.any():
@@ -242,7 +277,7 @@ def main(spec_path, result_path):
         edits.clear()
     Path(result_path).write_text(
         json.dumps({"tensors": tensors, "unmendable": unmendable, "unread": unread,
-                    "written": written}),
+                    "read": read, "written": written}),
         encoding="utf-8",
     )
 

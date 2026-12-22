@@ -4348,8 +4348,11 @@ Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32
 - **The edit.** Each of the 448 scales set to the weight's least positive scale, in the
   file, changes 896 bytes. The blocks still dequantize to 0, so the weights the bundle
   computes with are the same. LiteRT-LM 0.20.0 then opens the bundle and answers "Paris".
-  `convert litertlm` now makes this edit after every block-32 int4 export and records it in
-  `exports[].int4.zero_scales`; run again on the edited bundle, it finds nothing.
+- **In `convert`.** `convert litertlm` now makes this edit after every block-32 int4 export,
+  and records it in `exports[].int4.zero_scales` where it changed a scale or could not read
+  a weight. On a copy of the unedited bundle it read 188 weights, none left unread, gave
+  the 448 blocks the scale 0.00115966796875, and wrote a file byte for byte the edited one
+  above; run again on its own output, it finds nothing.
 - Qwen3.5-4B's weights (revision 851bf6e) have no such block.
 
 ## EmbeddingGemma 2 on images: several questions

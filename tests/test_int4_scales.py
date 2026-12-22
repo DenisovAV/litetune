@@ -112,15 +112,36 @@ class _Details:
         self.Pos = pos
 
 
+class _DetailsTab:
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+    def Offset(self, slot):
+        assert slot == 6  # zero_points
+        return 0 if self.tensor.get("zero_points", -1) is None else 6
+
+
 class BlockwiseQuantization:
+    # As the quantizer writes them (a Qwen3.5-0.8B bundle's 370 int4 weights, every one):
+    # zero_points written as -1, no block shape, quantized dimension 0.
     def Init(self, data, pos):
         self.tensor = pos
+        self._tab = _DetailsTab(pos)
 
     def Scales(self):
         return self.tensor["scales"]
 
     def BlockSize(self):
         return self.tensor["block"]
+
+    def ZeroPoints(self):
+        return self.tensor.get("zero_points", -1) or 0
+
+    def BlockShapeIsNone(self):
+        return self.tensor.get("block_shape") is None
+
+    def BlockShapeAsNumpy(self):
+        return list(self.tensor.get("block_shape") or [])
 
 
 class _Quantization:
@@ -132,6 +153,9 @@ class _Quantization:
 
     def Details(self):
         return _Details(self.tensor)
+
+    def QuantizedDimension(self):
+        return self.tensor.get("quantized_dimension", 0)
 
 
 class _Tensor:
@@ -145,7 +169,8 @@ class _Tensor:
         return _Quantization(self.tensor) if "scales" in self.tensor else None
 
     def Name(self):
-        return self.tensor["name"].encode()
+        name = self.tensor.get("name")
+        return None if name is None else name.encode()
 
     def ShapeLength(self):
         return len(self.tensor.get("shape", []))
@@ -231,6 +256,7 @@ class Bundle:
         external=False,
         scales_type=1,
         share=None,
+        **quantization,
     ):
         """Scales and codes written at `at` (absolute); a tensor of each, the int4 one reading
         the scales tensor. `share`: reuse that weight's buffers (two signatures, one buffer)."""
@@ -248,7 +274,14 @@ class Bundle:
             s_buf, c_buf = len(sec["buffers"]) - 2, len(sec["buffers"]) - 1
         else:
             s_buf, c_buf = share
-        sec["tensors"].append({"name": name + "/scales", "type": scales_type, "buffer": s_buf})
+        sec["tensors"].append(
+            {
+                "name": None if name is None else name + "/scales",
+                "type": scales_type,
+                "buffer": s_buf,
+                "shape": list(np.asarray(scales).shape),
+            }
+        )
         rows, half = np.asarray(codes).shape
         sec["tensors"].append(
             {
@@ -258,6 +291,7 @@ class Bundle:
                 "shape": [rows, half * 2],
                 "scales": len(sec["tensors"]) - 1,
                 "block": block,
+                **quantization,
             }
         )
         return s_buf, c_buf
@@ -388,8 +422,97 @@ def test_a_bundle_with_no_zero_scale_is_left_as_it_was(tmp_path):
     b.weight(sec, 1024, 1500, "w", np.array([[1, 1]], np.float16), silent_codes(1))
     before = bytes(b.data)
     report, after = b.run(tmp_path)
-    assert report == {"tensors": [], "unmendable": [], "unread": [], "written": False}
+    assert report == {"tensors": [], "unmendable": [], "unread": [], "read": 1, "written": False}
     assert after == before
+
+
+def test_only_the_zero_blocks_are_given_a_scale_wherever_they_sit(tmp_path):
+    """Three blocks a row, zeros off the diagonal: a mask read transposed or by column
+    would give the wrong blocks a scale."""
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    scales = np.array([[0.5, 0.25, 0], [0, 1, 2]], np.float16)
+    codes = np.full((2, 48), 0x11, np.uint8)
+    codes[0, 32:48] = 0  # row 0's third block
+    codes[1, 0:16] = 0  # row 1's first block
+    b.weight(sec, 1024, 1500, "w", scales, codes)
+    before = bytes(b.data)
+    report, after = b.run(tmp_path)
+    assert report["tensors"][0]["blocks"] == 2
+    got = np.frombuffer(after, np.float16, 6, 1500).reshape(2, 3)
+    assert got.tolist() == [[0.5, 0.25, 0.25], [0.25, 1, 2]]
+    assert after[1512:] == before[1512:] and after[:1500] == before[:1500]
+
+
+def test_a_mended_bundle_is_left_as_it_is_the_second_time(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 1500, "w", np.array([[0, 1]], np.float16), silent_codes(1))
+    (tmp_path / "1").mkdir()
+    (tmp_path / "2").mkdir()
+    _, once = b.run(tmp_path / "1")
+    b.data = bytearray(once)
+    report, twice = b.run(tmp_path / "2")
+    assert report["tensors"] == [] and report["written"] is False and twice == once
+
+
+@pytest.mark.parametrize(
+    ("quantization", "block", "why"),
+    [
+        ({"zero_points": 3}, 32, "zero points"),
+        ({"block_shape": [1, 32]}, 32, "block shape [1, 32], quantized dimension 0"),
+        ({"quantized_dimension": 1}, 32, "block shape None, quantized dimension 1"),
+        ({}, 64, "shape [1, 128] in blocks of 64"),
+    ],
+)
+def test_a_weight_not_laid_out_as_the_quantizer_writes_it_is_not_touched(
+    tmp_path, quantization, block, why
+):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(
+        sec,
+        1024,
+        1500,
+        "w",
+        np.array([[0, 1]], np.float16),
+        silent_codes(1, 4),
+        block=block,
+        **quantization,
+    )
+    before = bytes(b.data)
+    report, after = b.run(tmp_path)
+    assert [(u["tensor"], u["why"]) for u in report["unread"]] == [("w", why)]
+    assert report["tensors"] == [] and after == before
+
+
+def test_scales_of_another_shape_are_not_read(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 1500, "w", np.array([[0], [1]], np.float16), silent_codes(1))
+    report, _ = b.run(tmp_path)
+    assert report["unread"][0]["why"].startswith("scales of shape [2, 1]")
+
+
+def test_an_empty_inline_vector_reads_the_buffer_after_the_flatbuffer(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 8192)
+    s_buf, c_buf = b.weight(
+        sec, 1024, 6000, "w", np.array([[0, 2]], np.float16), silent_codes(1), external=True
+    )
+    for i in (s_buf, c_buf):
+        sec["buffers"][i]["inline"] = [0, 0]
+    report, after = b.run(tmp_path)
+    assert report["unread"] == [] and report["tensors"][0]["blocks"] == 1
+    assert np.frombuffer(after, np.float16, 2, 6000).tolist() == [2.0, 2.0]
+
+
+def test_a_weight_without_a_name_is_named_by_where_it_is(tmp_path):
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 1500, None, np.array([[0, 1]], np.float16), silent_codes(1))
+    report, _ = b.run(tmp_path)
+    assert report["tensors"][0]["tensor"] == "section 0 subgraph 0 tensor 1"
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +546,8 @@ def test_scales_found_and_not_written_fail():
 
 
 def test_nothing_to_give_passes_and_says_so():
-    verdict = int4_scales.judge({"tensors": [], "unmendable": [], "unread": [], "written": False})
+    verdict = int4_scales.judge(
+        {"tensors": [], "unmendable": [], "unread": [], "read": 370, "written": False}
+    )
     assert verdict.passed and verdict.blocks == 0
-    assert verdict.detail == "no int4 block is stored with a scale of 0"
+    assert verdict.detail == "no int4 block of the 370 weights read is stored with a scale of 0"
