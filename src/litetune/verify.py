@@ -1072,7 +1072,21 @@ def _rule_thinking(request: VerifyRequest) -> bool | None:
     in the prompt mode where a template renders the prompt (`ModelRules.thinking_for`)."""
     if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
         return None
-    return models.trained_thinking(request.reference)
+    thinking = models.trained_thinking(request.reference)
+    rules = models.identify(request.reference)
+    if thinking is not None or rules is None or rules.enable_thinking is None:
+        return thinking
+    try:
+        recorded = models.read_training_record(request.reference)
+    except (OSError, ValueError):
+        recorded = None
+    if recorded is not None:
+        return thinking
+    # A local base whose path names no size: the `--base-model` the candidate was converted
+    # with names it, as it did for the bundle's template (`_conversion_identity`, which
+    # digests the bundle, so it is read only here).
+    given, _ = _conversion_identity(request)
+    return models.trained_thinking(request.reference, given) if given else None
 
 
 def _limit_gpu_reading(run: Any, engine: dict[str, Any]) -> None:

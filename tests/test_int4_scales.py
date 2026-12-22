@@ -410,6 +410,7 @@ def test_float32_scales_are_left_alone_and_an_odd_layout_is_named_unread(tmp_pat
     sec = b.section(1024, 4096)
     b.weight(sec, 1024, 1500, "f32", np.array([[0, 1]], np.float32), silent_codes(1), scales_type=0)
     b.weight(sec, 1024, 2000, "odd", np.array([[0, 1]], np.float16), silent_codes(1), block=24)
+    b.weight(sec, 1024, 2500, "w", np.array([[1, 1]], np.float16), silent_codes(1))
     report, after = b.run(tmp_path)
     assert report["tensors"] == [] and report["written"] is False
     assert [(u["tensor"], u["why"]) for u in report["unread"]] == [
@@ -417,6 +418,18 @@ def test_float32_scales_are_left_alone_and_an_odd_layout_is_named_unread(tmp_pat
     ]
     verdict = int4_scales.judge(report)
     assert verdict.passed and verdict.blocks == 0 and "not read" in verdict.detail
+
+
+def test_a_bundle_whose_every_block_weight_is_unread_fails(tmp_path):
+    """Weights only in a layout the reader does not decode: no scale was checked, so the
+    check does not pass on them."""
+    b = Bundle()
+    sec = b.section(1024, 4096)
+    b.weight(sec, 1024, 2000, "odd", np.array([[0, 1]], np.float16), silent_codes(1), block=24)
+    report, _ = b.run(tmp_path)
+    assert report["read"] == 0 and report["unread"]
+    verdict = int4_scales.judge(report)
+    assert not verdict.passed and "no block-32 int4 weight was found" in verdict.detail
 
 
 def test_a_bundle_with_no_zero_scale_is_left_as_it_was(tmp_path):

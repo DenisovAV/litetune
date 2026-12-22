@@ -396,3 +396,41 @@ def test_the_text_backend_writes_the_setting_into_its_scripts_spec(tmp_path, thi
     assert env.calls
     for spec, _ in env.calls:
         assert spec.get("enable_thinking") is thinking
+
+
+def test_verify_reads_the_size_from_the_base_model_convert_was_given(tmp_path):
+    """A local Qwen3.5-4B in a folder whose name gives no size and whose template is not one
+    the rule names, converted with `--base-model Qwen/Qwen3.5-4B`: verify renders its prompts
+    with thinking off, as the bundle's template was composed."""
+    import hashlib
+
+    from litetune import litertlm_source
+
+    base = tmp_path / "qwen-big"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    (base / "model.safetensors").write_bytes(b"weights")
+    model = tmp_path / "convert" / "model.litertlm"
+    model.parent.mkdir()
+    model.write_bytes(b"converted")
+    sha = hashlib.sha256(b"converted").hexdigest()
+
+    def pair():
+        request = VerifyRequest(
+            model=model,
+            reference=str(base),
+            data=tmp_path / "heldout.jsonl",
+            prompt_mode=PromptMode.RUNTIME_RENDERED,
+        )
+        return build_backends(request, None)
+
+    assert pair().candidate.enable_thinking is None
+    litertlm_source.write(
+        model, sha, litertlm_source.describe(str(base)) | {"base_model": "Qwen/Qwen3.5-4B"}
+    )
+    built = pair()
+    assert built.candidate.enable_thinking is False
+    assert built.reference._spec_inputs(["p"])["enable_thinking"] is False

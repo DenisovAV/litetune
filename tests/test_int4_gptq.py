@@ -2697,3 +2697,39 @@ def test_a_calibration_row_holding_a_line_separator_is_read_whole(tmp_path):
     rows = namespace["rows_of"](path)
 
     assert [(r["prompt"], r["completion"]) for r in rows] == [("a b", "c\u0085d")]
+
+
+def test_a_base_named_by_base_model_alone_is_converted_with_its_thinking(
+    gptq_fake, split, tmp_path
+):  # noqa: F811
+    """A local Qwen3.5-4B in a folder whose name gives no size, converted with `--base-model
+    Qwen/Qwen3.5-4B`: GPTQ's rows and the bundle's template are both rendered with thinking
+    off, read from the flag (`models.trained_thinking`)."""
+    from test_export import GENERIC_MODEL, QWEN35_4B_TEMPLATE, _chat_template_check
+
+    base = tmp_path / "qwen-big"
+    base.mkdir()
+    (base / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    fake = gptq_fake.toolchain
+    fake.chat_template = QWEN35_4B_TEMPLATE
+    fake.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    fake.metadata_extra = GENERIC_MODEL
+    fake.repack_metadata_span = (0, 16)
+
+    result = run_export(
+        ExportRequest(
+            model=str(base),
+            base_model="Qwen/Qwen3.5-4B",
+            output_dir=tmp_path / "out",
+            recipes=("int4",),
+            gptq=True,
+            calibration_data=split,
+        )
+    )
+
+    assert gptq_fake.gptq_runs, result.checks
+    assert gptq_fake.gptq_runs[0]["rendering"]["enable_thinking"] is False
+    assert _chat_template_check(result).observed.get("enable_thinking") is False
