@@ -57,11 +57,8 @@ with that checkpoint's conversion cost; the twenty-one are listed under
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
   block-32 weights computed by GPTQ and the embedding table at int4 too
-  ([int4 by GPTQ](formats.md#int4-by-gptq)). Qwen 3.5's block-32 int4 recipes are
-  refused, since such a bundle does not open on LiteRT-LM 0.20.0's CPU, and the
-  channelwise `dynamic_wi4_afp32` opens; LFM2.5-2.6B's int4 bundle is written and does not
-  load ([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4),
-  [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). LFM2.5-2.6B's int4 bundle is written and does
+  not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
   a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
   checkpoint and a LoRA adapter, whatever its family: train with bare prompts

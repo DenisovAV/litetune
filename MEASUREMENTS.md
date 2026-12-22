@@ -3155,8 +3155,9 @@ tuned reply.
   engine creation ("Failed to allocate tensors"): XNNPACK reports a quantization scale of
   0 in two int4 weights and does not prepare the node. The same holds rounded to nearest
   rather than by GPTQ, and with the embedding table at int8; the channelwise
-  `dynamic_wi4_afp32` opens and answers. Which weights those are was not established.
-  `convert litertlm` refuses both block-32 int4 recipes for Qwen 3.5, with this reason.
+  `dynamic_wi4_afp32` opens and answers. `convert litertlm` refused both block-32 int4
+  recipes for Qwen 3.5 with this reason, until the weights were found
+  ([below](#qwen-35-int4-blocks-stored-with-a-scale-of-0)).
 
 ### Limitations carried by these numbers
 
@@ -4330,6 +4331,29 @@ litert-lm 0.18.0, 0.19.1 and 0.20.0, as `verify` runs it (one thread for the tex
 - Not measured here: which resize is closer to the processor the fine-tune trained with
   (on 60 pictures resized with PIL's bicubic filter, the mean cosine to float32 was 0.9569,
   against 0.9585 through 0.18.0's resize and 0.9549 through 0.20.0's: too few rows to rank).
+
+## Qwen 3.5 int4 blocks stored with a scale of 0
+
+Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32`, GPTQ on
+256 rows of banking77's training split, the refusal of block-32 int4 for Qwen 3.5 removed.
+
+- **The weight.** The first layer's `linear_attn.in_proj_qkv` (6144×1024) has 14 rows
+  whose every value is 1.1754943508222875e-37. Block-32 int4 stores a block's scale as
+  float16, so each of those 14 × 32 = 448 blocks is stored with a scale of 0 and every
+  code 0. The first of them is at scale index 12704, the channel XNNPACK names.
+- **The runtimes.** LiteRT-LM 0.20.0's CPU refuses the bundle at engine creation:
+  "unsupported scale value (0.000000) in channel 12704 for INT4 tensor 249", and the same
+  for tensor 255. LiteRT-LM 0.21.0 opens it and answers "What is the capital of France?
+  Answer in one word." with "Paris".
+- **The edit.** Each of the 448 scales set to the weight's least positive scale, in the
+  file, changes 896 bytes. The blocks still dequantize to 0, so the weights the bundle
+  computes with are the same. LiteRT-LM 0.20.0 then opens the bundle and answers "Paris".
+- **In `convert`.** `convert litertlm` now makes this edit after every block-32 int4 export,
+  and records it in `exports[].int4.zero_scales` where it changed a scale or could not read
+  a weight. On a copy of the unedited bundle it read 188 weights, none left unread, gave
+  the 448 blocks the scale 0.00115966796875, and wrote a file byte for byte the edited one
+  above; run again on its own output, it finds nothing.
+- Qwen3.5-4B's weights (revision 851bf6e) have no such block.
 
 ## EmbeddingGemma 2 on images: several questions
 

@@ -42,6 +42,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from litetune import (
     envs,
     int4_gptq,
+    int4_scales,
     litertlm_source,
     llm_audio,
     llm_images,
@@ -4395,6 +4396,28 @@ def _export_recipe_staged(
                 f"{artifact.name} does not hold the int4 weights GPTQ wrote: {held.detail}",
                 observed=observed | {"artifact": str(artifact)},
             )
+    mended = None
+    if refused is None and readback_recipe(recipe) is not None:
+        # A block-32 int4 block stored with a scale of 0 is given a positive one where its codes
+        # are all 0, in place: LiteRT-LM 0.20.0's CPU refuses a zero scale (`int4_scales`).
+        mended = int4_scales.mend(request.env, artifact, environ=_cpu_only_environ())
+    if mended is not None and (not mended.passed or mended.blocks or mended.observed.get("unread")):
+        # Recorded where there was something to say: a bundle with no zero scale
+        # reports what it always did.
+        base["int4"] = (base["int4"] or {}) | {
+            "zero_scales": {
+                "passed": mended.passed,
+                "detail": mended.detail,
+                "blocks": mended.blocks,
+            }
+            | mended.observed
+        }
+    if mended is not None and not mended.passed:
+        refused = Check.failed(
+            name,
+            f"{artifact.name}: {mended.detail}",
+            observed=observed | {"artifact": str(artifact)},
+        )
     if refused is not None:
         # Not handed on as an artifact, and not left where one would be.
         return RecipeExport(**base, check=_set_aside(refused, artifact))
@@ -4455,6 +4478,11 @@ def _export_recipe_staged(
                 else ""
             )
             + (f"; {_int4_said(weights)}" if weights is not None else "")
+            + (
+                f"; {mended.detail}"
+                if mended is not None and (mended.blocks or mended.observed.get("unread"))
+                else ""
+            )
             + " — produced, not verified",
             observed=observed
             | {

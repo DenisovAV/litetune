@@ -32,7 +32,7 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs, metrics, models, onnx_convert, onnx_verify, template_checks
+from litetune import envs, int4_scales, metrics, models, onnx_convert, onnx_verify, template_checks
 from litetune import export as export_module
 from litetune.checks import Check, Outcome
 from litetune.cli import summarise_convert
@@ -195,6 +195,10 @@ class FakeToolchain:
     # of running it.
     conversation_returncode: int | None = None
     conversation_result: str | None = None
+    # The int4 block scales script's report (`int4_scales.SCRIPT`), and its exit code: by
+    # default a bundle with no int4 block stored with a scale of 0.
+    scales_report: dict | None = None
+    scales_returncode: int = 0
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         self.calls.append(Call(argv=list(args), timeout=timeout, kwargs=dict(kwargs)))
@@ -213,6 +217,15 @@ class FakeToolchain:
             return self._compose(args, timeout)
         if args[0] == "python" and str(args[1]).endswith("conversation_template.py"):
             return self._conversation(args, timeout)
+        if args[0] == "python" and str(args[1]).endswith(int4_scales.SCRIPT_NAME):
+            report = self.scales_report or {
+                "tensors": [],
+                "unmendable": [],
+                "unread": [],
+                "written": False,
+            }
+            Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
+            return subprocess.CompletedProcess(args, self.scales_returncode, "", "")
         assert args[:2] == ["litert-torch", "export_hf"], args
         flags = dict(a.removeprefix("--").split("=", 1) for a in args[2:] if "=" in a)
         run = self.runs.get(flags["quantization_recipe"], self.default)
@@ -5441,3 +5454,76 @@ def test_an_untuned_qwen35_4b_bundle_carries_the_canonical_template(
     assert check.outcome is Outcome.PASSED, check.detail
     assert check.observed["chosen"] == "canonical"
     assert check.observed["enable_thinking"] is False
+
+
+# ---------------------------------------------------------------------------
+# int4 blocks stored with a scale of 0 (`int4_scales`)
+# ---------------------------------------------------------------------------
+
+
+def _scale_calls(toolchain):
+    return [
+        c
+        for c in toolchain.calls
+        if c.argv[0] == "python" and c.argv[1].endswith(int4_scales.SCRIPT_NAME)
+    ]
+
+
+def test_a_block_int4_bundle_has_its_zero_scales_given_and_says_so(toolchain, request_for):
+    toolchain.scales_report = {
+        "tensors": [{"tensor": "layer0/in_proj_qkv", "blocks": 448, "rows": 14, "set_to": 0.00116}],
+        "unmendable": [],
+        "unread": [],
+        "written": True,
+    }
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.PASSED, export.check.detail
+    assert len(_scale_calls(toolchain)) == 1
+    assert "448 int4 blocks in 1 weights were stored with a scale of 0" in export.check.detail
+    recorded = export.as_dict()["int4"]["zero_scales"]
+    assert recorded["passed"] is True and recorded["blocks"] == 448
+
+
+def test_a_block_int4_bundle_with_no_zero_scale_says_nothing_of_it(toolchain, request_for):
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.PASSED
+    assert len(_scale_calls(toolchain)) == 1
+    assert "scale of 0" not in export.check.detail
+
+
+@pytest.mark.parametrize(
+    ("report", "returncode", "said"),
+    [
+        (
+            {
+                "tensors": [],
+                "unread": [],
+                "written": False,
+                "unmendable": [{"tensor": "w", "blocks": 2, "rows": 1}],
+            },
+            0,
+            "a code that is not 0",
+        ),
+        (None, 1, "could not be read (exit 1)"),
+    ],
+)
+def test_a_zero_scale_that_cannot_be_given_one_fails_the_recipe(
+    toolchain, request_for, report, returncode, said
+):
+    toolchain.scales_report = report
+    toolchain.scales_returncode = returncode
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.FAILED
+    assert said in export.check.detail
+    assert export.artifact is None
+
+
+@pytest.mark.parametrize("recipe", ["dynamic_wi8_afp32", "dynamic_wi4_afp32"])
+def test_a_recipe_without_int4_blocks_is_not_read_for_zero_scales(toolchain, request_for, recipe):
+    result = run_export(request_for((recipe,)))
+    assert result.exports[0].check.outcome is Outcome.PASSED
+    assert _scale_calls(toolchain) == []

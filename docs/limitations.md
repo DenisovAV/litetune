@@ -356,8 +356,7 @@
 Qwen3.5's rule hands the exporter LiteRT-LM's Qwen 3.5 chat template, edited
 so that it renders a single turn as the checkpoint's own does, needs a
 `transformers` floor, and gives every prompt `verify` scores an Engine of its
-own (google-ai-edge/LiteRT-LM#3165). `convert litertlm` refuses its block-32 int4 recipes,
-`dynamic_wi4b32_afp32` and `dynamic_wi4b32_emb8_afp32`, before exporting anything (below).
+own (google-ai-edge/LiteRT-LM#3165).
 Gemma 4 exports once you name the variant
 — `E2B`, `E4B` or `31B` — because the chat template override is per-variant; a bare
 `gemma-4` is refused rather than guessed at, and the refusal names the flag
@@ -383,13 +382,10 @@ grammar, so an app that turns constrained decoding on gets unconstrained decodin
 value comes back as the text the model wrote, trimmed of whitespace at both ends,
 where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
 recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
-0.8B's byte for byte; the other sizes record no call format. The tuned 0.8B's
-`int4` bundle (`dynamic_wi4b32_afp32`) does not open on LiteRT-LM 0.20.0's CPU: XNNPACK
-refuses a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
-nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
-opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)). So
-`convert litertlm` refuses both block-32 recipes for every Qwen 3.5 checkpoint, and int8 is
-the recipe measured.
+0.8B's byte for byte; the other sizes record no call format. The base Qwen3.5-0.8B's
+block-32 int4 bundle, which LiteRT-LM 0.20.0's CPU refused, opens there once `convert
+litertlm` gives the 448 blocks of its first layer that are stored with a scale of 0, every
+code 0, a positive one ([int4 by GPTQ](formats.md#int4-by-gptq)).
 
 ## NVIDIA Nemotron 3.5 Bolt
 
