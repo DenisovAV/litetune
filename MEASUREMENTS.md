@@ -381,6 +381,12 @@ default as it was, and whether it ran in them is not recorded. Text generation, 
 path and decisions were re-measured, on the CPU; the GPU, pictures, sound and session
 LoRA were not.
 
+The tuned Qwen3.5-0.8B `dynamic_wi4b32_afp32` bundle of *Qwen 3.5 through the runtime's
+tool path*, which LiteRT-LM 0.20.0's CPU refuses ("unsupported scale value (0.000000) ...
+for INT4 tensor ... in XNNPACK delegate"), opens on 0.21.0's CPU and answered one prompt
+on this Mac; its log names the YNNPACK accelerator. One prompt is not a measurement of
+the bundle, and `convert litertlm` still refuses the block-32 int4 recipes for Qwen 3.5.
+
 **On a phone's NPU.** litetune's NPU environments now download the Qualcomm SDK 2.5.0,
 which brings QAIRT 2.53.0.261127, and the phone runner is built on LiteRT-LM 0.21.0 with
 QNN 2.53.0 -- the pair `flutter_edge_ai_litertlm` 1.25.0 ships. An EmbeddingGemma int8
