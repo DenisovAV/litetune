@@ -381,8 +381,8 @@ default as it was, and whether it ran in them is not recorded. Text generation, 
 path and decisions were re-measured, on the CPU; the GPU, pictures, sound and session
 LoRA were not.
 
-The tuned Qwen3.5-0.8B `dynamic_wi4b32_afp32` bundle of *Qwen 3.5 through the runtime's
-tool path*, which LiteRT-LM 0.20.0's CPU refuses ("unsupported scale value (0.000000) ...
+A tuned Qwen3.5-0.8B `dynamic_wi4b32_afp32` bundle, which LiteRT-LM 0.20.0's CPU
+refuses ("unsupported scale value (0.000000) ...
 for INT4 tensor ... in XNNPACK delegate"), opens on 0.21.0's CPU and answered one prompt
 on this Mac; its log names the YNNPACK accelerator. One prompt is not a measurement of
 the bundle, and `convert litertlm` still refuses the block-32 int4 recipes for Qwen 3.5.
