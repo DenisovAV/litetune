@@ -424,13 +424,114 @@ def test_the_runner_gives_pictures_as_bytes_and_holds_them_to_their_sha256(tmp_p
         (FakeLib(_vec, refuse={3}), "refused input 1"),
         (FakeLib(lambda d, k: [0.0, 0.0]), "zero norm"),
         (FakeLib(lambda d, k: [math.nan, 1.0]), "non-finite"),
-        (FakeLib(_vec, create_fails=True), "engine_create returned NULL"),
+        (
+            FakeLib(_vec, create_fails=True),
+            "embedding_engine_create failed (status 13): the fake builds no engine",
+        ),
+        (
+            FakeLib(lambda d, k: []),
+            "the engine refused input 0: embedding_response_get_size gave 0",
+        ),
     ],
 )
 def test_the_runner_refuses_what_the_engine_did_not_give(tmp_path, lib, says):
     spec = _texts_spec(tmp_path, ["a", "b"])
     assert runner_namespace()["main"](["r", str(spec)], load=lambda _n: lib) == 3
     assert says in json.loads((tmp_path / "out" / "run.json").read_text())["error"]
+    assert not (tmp_path / "out" / "vectors.bin").exists()
+
+
+# Every call of the C API 1.x the runner makes that returns a status (c/embedding_engine.h,
+# c/engine.h of LiteRT-LM v0.21.0); a texts run on the NPU makes all of these but the thread
+# count and the two vision settings.
+_STATUS_CALLS = [
+    "litert_lm_set_min_log_level",
+    "litert_lm_embedding_engine_settings_create",
+    "litert_lm_embedding_engine_settings_set_cache_dir",
+    "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir",
+    "litert_lm_embedding_engine_settings_set_max_input_length",
+    "litert_lm_embedding_engine_create",
+    "litert_lm_embedding_options_create",
+    "litert_lm_embedding_options_set_normalize",
+    "litert_lm_embedding_options_set_insert_special_tokens",
+    "litert_lm_embedding_options_set_input_overflow_strategy",
+    "litert_lm_input_data_create",
+    "litert_lm_embedding_engine_compute_embedding",
+    "litert_lm_embedding_response_get_size",
+    "litert_lm_embedding_response_get_values",
+]
+
+
+@pytest.mark.parametrize("call", _STATUS_CALLS)
+def test_a_call_that_fails_is_refused_by_its_name_status_and_message(tmp_path, call):
+    """C API 1.0.0 returns a status from every call that can fail (c/error_reporter.h); the
+    0.18.0 runner read only NULL handles, so a failed setter went unseen."""
+    lib = FakeLib(_vec, fail_call=call)
+    spec = _texts_spec(tmp_path, ["a", "b"])
+    assert runner_namespace()["main"](["r", str(spec)], load=lambda _n: lib) == 3
+    error = json.loads((tmp_path / "out" / "run.json").read_text())["error"]
+    short = call.removeprefix("litert_lm_").removeprefix("embedding_engine_")
+    assert f"{short} failed (status 13): {call} refused by the fake" in error
+    assert not (tmp_path / "out" / "vectors.bin").exists()
+
+
+@pytest.mark.parametrize("call", _STATUS_CALLS)
+def test_every_handle_the_runner_was_given_is_deleted(tmp_path, call):
+    """Whichever call fails, and when none does, the settings, engine, options, inputs and
+    responses it got are deleted again."""
+    for lib in (FakeLib(_vec), FakeLib(_vec, fail_call=call)):
+        spec = _texts_spec(tmp_path, ["a", "b"])
+        runner_namespace()["main"](["r", str(spec)], load=lambda _n, lib=lib: lib)
+        assert {k: v for k, v in lib.live.items() if v} == {}, lib.fail_call
+
+
+def test_a_texts_run_makes_every_status_call_the_table_names(tmp_path):
+    lib = FakeLib(_vec)
+    spec = _texts_spec(tmp_path, ["a"])
+    assert runner_namespace()["main"](["r", str(spec)], load=lambda _n: lib) == 0
+    assert set(_STATUS_CALLS) <= set(lib.calls)
+    assert set(_STATUS_CALLS) | {
+        "litert_lm_embedding_engine_settings_set_num_threads",
+        "litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir",
+        "litert_lm_embedding_engine_settings_set_vision_tokens_per_image",
+    } == {n for n, (res, _) in runner_namespace()["SIGNATURES"].items() if res is not None} - {
+        "litert_lm_get_last_error_message"
+    }
+
+
+@pytest.mark.parametrize(
+    ("api", "says"),
+    [
+        ((2, 0, 0), "the library's C API is 2.0.0, not 1.x"),
+        ((0, 2, 0), "the library's C API is 0.2.0, not 1.x"),
+    ],
+)
+def test_a_library_of_another_c_api_major_runs_nothing(tmp_path, api, says):
+    lib = FakeLib(_vec, api=api)
+    spec = _texts_spec(tmp_path, ["a"])
+    assert runner_namespace()["main"](["r", str(spec)], load=lambda _n: lib) == 3
+    assert json.loads((tmp_path / "out" / "run.json").read_text())["error"] == says
+    assert lib.calls == ["litert_lm_get_api_version"]
+
+
+def test_the_run_records_the_c_api_version(tmp_path):
+    lib = FakeLib(_vec, api=(1, 7, 3))
+    spec = _texts_spec(tmp_path, ["a"])
+    assert runner_namespace()["main"](["r", str(spec)], load=lambda _n: lib) == 0
+    assert json.loads((tmp_path / "out" / "run.json").read_text())["c_api_version"] == "1.7.3"
+    assert lib.calls[0] == "litert_lm_get_api_version"
+
+
+def test_a_library_without_a_version_is_older_than_c_api_1():
+    """LiteRT-LM 0.18.0's library exports no litert_lm_get_api_version (c/engine.h: libraries
+    older than 1.0.0 do not)."""
+
+    class Old:
+        pass
+
+    ns = runner_namespace()
+    with pytest.raises(ns["Refused"], match="missing symbol litert_lm_get_api_version"):
+        ns["api_version"](Old())
 
 
 def test_read_output_writes_a_npy_numpy_reads_and_the_engine_scripts_keys(tmp_path):
@@ -461,21 +562,110 @@ def test_read_output_refuses_rows_that_are_not_what_was_asked(tmp_path):
     assert not (tmp_path / "x.npy").exists()
 
 
+# The four dispatch lines of LiteRT e12b78b3 (native-v0.21.0's LiteRT), with their format
+# strings' text: dispatch_delegate.cc:132, invocation_context.cc:221, :500 and :661.
+_INIT = "INFO: [dispatch_delegate.cc:132] DispatchDelegate::Initialize {}\n"
+_CREATED = (
+    "INFO: [invocation_context.cc:221] Openvino InvocationContext created, import deferred "
+    "('{}')\n"
+)
+_DEVICE = "INFO: [invocation_context.cc:500] OpenVINO partition '{}' using device: {}\n"
+_IMPORTED = "INFO: [invocation_context.cc:661] Openvino InvocationContext import SUCCESS ('{}')\n"
+
+
 def test_npu_evidence_counts_what_the_dispatch_said():
     log = (
-        "INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize encoder_1x128\n"
-        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
-        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
-        "INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize vision_70\n"
-        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        _INIT.format("encoder_1x128")
+        + _CREATED.format("Partition_0")
+        + _INIT.format("encoder_1x256")
+        + _CREATED.format("Partition_1")
+        + _INIT.format("vision_70")
+        + _CREATED.format("<unnamed>")
+        + _DEVICE.format("Partition_0", "NPU")
+        + _IMPORTED.format("Partition_0")
+        + _DEVICE.format("(unnamed)", "NPU")
     )
-    # vision_70's context never reported success: it is not counted as on the NPU.
+    # vision_70's partition never reported its import: it is not counted as on the NPU, and
+    # encoder_1x256 was never run, so never imported.
     assert device_runner.npu_evidence(log) == {
         "intel_npu_contexts": 2,
-        "dispatch_signatures": ["encoder_1x128", "vision_70"],
+        "dispatch_signatures": ["encoder_1x128", "encoder_1x256", "vision_70"],
+        "created_signatures": ["encoder_1x128", "encoder_1x256", "vision_70"],
         "npu_signatures": ["encoder_1x128"],
+        "off_npu": [],
+        "shared_partitions": [],
     }
+    e = device_runner.npu_evidence(log + _IMPORTED.format("<unnamed>"))
+    assert e["npu_signatures"] == ["encoder_1x128", "vision_70"], "(unnamed) is <unnamed>"
     assert device_runner.npu_evidence(None)["intel_npu_contexts"] == 0
+
+
+def test_an_import_counts_only_after_its_partition_was_put_on_the_npu():
+    log = (
+        _INIT.format("encoder_1x128")
+        + _CREATED.format("Partition_0")
+        + _IMPORTED.format("Partition_0")
+        + _DEVICE.format("Partition_0", "NPU")
+    )
+    assert device_runner.npu_evidence(log)["npu_signatures"] == []
+
+
+def test_a_partition_on_another_device_is_named_and_not_counted():
+    log = (
+        _INIT.format("encoder_1x128")
+        + _CREATED.format("Partition_0")
+        + _DEVICE.format("Partition_0", "CPU")
+        + _IMPORTED.format("Partition_0")
+    )
+    e = device_runner.npu_evidence(log)
+    assert e["npu_signatures"] == [] and e["intel_npu_contexts"] == 0
+    assert e["off_npu"] == [{"partition": "Partition_0", "device": "CPU"}]
+
+
+def test_a_partition_name_two_signatures_share_counts_for_neither():
+    """Which of the two ran cannot be told from the import line."""
+    log = (
+        _INIT.format("encoder_1x128")
+        + _CREATED.format("Partition_0")
+        + _INIT.format("vision_70")
+        + _CREATED.format("Partition_0")
+        + _DEVICE.format("Partition_0", "NPU")
+        + _IMPORTED.format("Partition_0")
+    )
+    e = device_runner.npu_evidence(log)
+    assert e["npu_signatures"] == [] and e["shared_partitions"] == ["Partition_0"]
+    assert e["created_signatures"] == ["encoder_1x128", "vision_70"]
+
+
+def test_a_context_counts_for_the_signature_it_follows_only():
+    """A context line before any Initialize, or a second one after a signature's first, is
+    no signature's."""
+    log = (
+        _CREATED.format("Partition_9")
+        + _INIT.format("encoder_1x128")
+        + _CREATED.format("Partition_0")
+        + _CREATED.format("Partition_1")
+        + _DEVICE.format("Partition_9", "NPU")
+        + _IMPORTED.format("Partition_9")
+        + _DEVICE.format("Partition_1", "NPU")
+        + _IMPORTED.format("Partition_1")
+    )
+    e = device_runner.npu_evidence(log)
+    assert e["created_signatures"] == ["encoder_1x128"] and e["npu_signatures"] == []
+
+
+def test_the_measured_runtimes_lines_are_no_evidence_on_this_one():
+    """native-v0.18.0-h's dispatch lines, which this build does not log (its
+    LiteRtDispatch.dll holds neither string)."""
+    old = (
+        _INIT.format("encoder_1x128")
+        + "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
+        + "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
+    )
+    e = device_runner.npu_evidence(old)
+    assert e["dispatch_signatures"] == ["encoder_1x128"]
+    assert e["created_signatures"] == [] and e["npu_signatures"] == []
+    assert e["intel_npu_contexts"] == 0
 
 
 def test_the_runner_lists_archive_named_libraries_wherever_they_were_loaded(tmp_path):
@@ -536,33 +726,28 @@ def test_a_library_whose_bytes_could_not_be_read_fails():
     assert "access denied" in (npu_intel.library_problem(libs, native) or "")
 
 
-# The file list of the pinned native archive (`npu_intel.NATIVE`, sha256 9b550ad4...), read
-# with `tar tzvf` on 2026-11-12: every file at the top level, name and size.
+# The file list of the pinned native archive (`npu_intel.NATIVE`, sha256 9c43703f...), read
+# with `tar tzvf` on 2026-12-22: every file at the top level, name and size.
 NATIVE_ARCHIVE_FILES = {
-    "libwebgpu_dawn.dll": 11906048,
     "dxil.dll": 1503304,
-    "libGemmaModelConstraintProvider.dll": 12997120,
-    "LiteRtWebGpuAccelerator.dll": 10115584,
-    "webgpu_dawn.dll": 11906048,
-    "StreamProxy.dll": 115712,
-    "LiteRtTopKWebGpuSampler.dll": 9698816,
-    "openvino.dll": 16485640,
+    "LiteRtWebGpuAccelerator.dll": 8193536,
+    "webgpu_dawn.dll": 13160448,
+    "StreamProxy.dll": 149504,
+    "openvino.dll": 16975624,
     "dxcompiler.dll": 17951808,
-    "openvino_intel_npu_compiler.dll": 100343560,
-    "LiteRt.dll": 12177408,
-    "libLiteRtWebGpuAccelerator.dll": 10115584,
-    "tbbbind_2_5.dll": 209168,
-    "libLiteRtTopKWebGpuSampler.dll": 9698816,
-    "LiteRtLm.dll": 19565056,
-    "LiteRtDispatch.dll": 208896,
-    "GemmaModelConstraintProvider.dll": 12997120,
-    "openvino_tensorflow_lite_frontend.dll": 1263368,
+    "openvino_intel_npu_compiler.dll": 100582664,
+    "LiteRt.dll": 7513088,
+    "libLiteRtWebGpuAccelerator.dll": 8193536,
+    "tbbbind_2_5.dll": 209160,
+    "LiteRtLm.dll": 19433984,
+    "LiteRtDispatch.dll": 367104,
+    "openvino_tensorflow_lite_frontend.dll": 1266440,
     "tbb12.dll": 337160,
     "tbbmalloc.dll": 119056,
-    "libLiteRt.dll": 12177408,
+    "libLiteRt.dll": 7513088,
     "openvino_intel_npu_vm_runtime.dll": 561928,
-    "openvino_intel_npu_plugin.dll": 7635208,
-    "openvino_intel_npu_compiler_loader.dll": 529672,
+    "openvino_intel_npu_plugin.dll": 8748304,
+    "openvino_intel_npu_compiler_loader.dll": 576784,
     "tbbmalloc_proxy.dll": 41744,
 }
 
@@ -571,7 +756,7 @@ def test_the_runner_and_the_library_check_fit_the_pinned_archive():
     """The runner loads `<native>/LiteRtLm.dll` and gives `<native>` as the dispatch
     directory; the check wants `NATIVE_LIBRARIES` there. All of them are top-level files of
     the archive as pinned."""
-    assert npu_intel.NATIVE.sha256.startswith("9b550ad4")
+    assert npu_intel.NATIVE.sha256.startswith("9c43703f")
     sizes = {n: size for n, (size, _) in npu_intel.NATIVE_FILES.items()}
     assert sizes == NATIVE_ARCHIVE_FILES
     assert all(len(sha) == 64 for _, sha in npu_intel.NATIVE_FILES.values())
@@ -670,8 +855,9 @@ def test_a_run_writes_each_sides_vectors_and_what_ran_where(tmp_path):
     }
     assert run.result.device["native"]["dir"] == str(tmp_path / "native")
     report = run.result.sides["candidate"].report
-    assert report["device"]["npu"]["intel_npu_contexts"] == 4
+    assert report["device"]["npu"]["intel_npu_contexts"] == 1
     assert report["device"]["npu"]["dispatch_signatures"] == sorted(NPU_SIGNATURES)
+    assert report["device"]["npu"]["created_signatures"] == sorted(NPU_SIGNATURES)
 
 
 def test_the_runner_is_started_with_this_python_isolated_and_a_temp_of_its_own(tmp_path):
@@ -713,7 +899,8 @@ def test_a_failed_candidate_stops_the_base_and_says_what_the_runtime_said(tmp_pa
     run = _run_sides(tmp_path, runner, sides=[("candidate", _model(tmp_path)), ("base", base)])
     assert runner.ran == ["candidate"] and "base" not in run.result.sides
     failure = run.failure()
-    assert "engine_create returned NULL" in failure and "unresolved custom op" in failure
+    assert "embedding_engine_create failed (status 13)" in failure
+    assert "unresolved custom op" in failure
     assert not (run.work / "candidate.npy").exists()
 
 
@@ -776,35 +963,79 @@ def test_a_run_missing_one_signature_on_the_npu_fails(tmp_path):
     assert "dispatch of ['encoder_1x512']" in _run_sides(tmp_path, runner).failure()
 
 
-def test_every_signature_needs_its_own_npu_context(tmp_path):
-    # Every signature initialised, one OpenVINO NPU context short.
-    log = npu_log({"kind": "texts"}).replace("Using Intel OpenVINO device: NPU\n", "", 1)
+def test_a_run_whose_signatures_were_all_delegated_and_one_imported_passes(tmp_path):
+    """The dispatch imports a signature on its first run only (LiteRT e12b78b3,
+    invocation_context.cc `AttachInput`): short texts use encoder_1x128 alone."""
+    runner = FakeRunner(lambda: FakeLib(_vec))
+    run = _run_sides(tmp_path, runner)
+    assert run.failure() == ""
+    npu = run.result.sides["candidate"].report["device"]["npu"]
+    assert npu["created_signatures"] == sorted(NPU_SIGNATURES)
+    assert npu["npu_signatures"] == ["encoder_1x128"]
+
+
+def test_a_run_with_no_import_on_the_npu_fails(tmp_path):
+    log = npu_log({"kind": "texts"}, used=())
     runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
     failure = _run_sides(tmp_path, runner).failure()
-    assert "no NPU context initialised after the dispatch of ['encoder_1x128']" in failure
+    assert "shows no NPU import of any signature" in failure
+    assert "not shown to come from the NPU" in failure
 
 
-def test_an_extra_context_of_one_signature_does_not_cover_another(tmp_path):
-    # encoder_1x512 initialised but not on the NPU; encoder_1x256 opened two NPU contexts:
-    # the count matches, the signatures do not.
-    log = npu_log({"kind": "texts"})
-    blocks = log.split("INFO: [dispatch_delegate.cc:128] ")
-    fallback = "DispatchDelegate::Initialize encoder_1x512\nINFO: XNNPACK CPU\n"
-    extra = (
-        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
-        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
-    )
-    rebuilt = []
-    for block in blocks[1:]:
-        if block.startswith("DispatchDelegate::Initialize encoder_1x512"):
-            block = fallback
-        elif block.startswith("DispatchDelegate::Initialize encoder_1x256"):
-            block = block + extra
-        rebuilt.append("INFO: [dispatch_delegate.cc:128] " + block)
-    log = "".join(rebuilt)
-    assert log.count("Using Intel OpenVINO device: NPU") == 4
+def test_a_partition_imported_on_another_device_fails(tmp_path):
+    log = npu_log({"kind": "texts"}, device="CPU")
     runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
-    assert "['encoder_1x512']" in _run_sides(tmp_path, runner).failure()
+    assert "imported Partition_0 on CPU, not on the Intel NPU" in (
+        _run_sides(tmp_path, runner).failure()
+    )
+
+
+def test_one_partition_off_the_npu_fails_beside_one_on_it(tmp_path):
+    log = (
+        npu_log({"kind": "texts"})
+        + _DEVICE.format("Partition_1", "GPU")
+        + _IMPORTED.format("Partition_1")
+    )
+    runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
+    assert "imported Partition_1 on GPU" in _run_sides(tmp_path, runner).failure()
+
+
+def test_an_import_without_its_success_is_not_on_the_npu(tmp_path):
+    log = "".join(
+        line + "\n"
+        for line in npu_log({"kind": "texts"}).splitlines()
+        if "import SUCCESS" not in line
+    )
+    runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
+    assert "shows no NPU import" in _run_sides(tmp_path, runner).failure()
+
+
+def test_a_picture_run_needs_its_vision_signature_imported_on_the_npu(tmp_path):
+    images = tmp_path / "pictures"
+    images.mkdir()
+    (images / "a.png").write_bytes(b"A")
+    digest = hashlib.sha256(b"A").hexdigest()
+    paths = tmp_path / "paths.json"
+    paths.write_text(json.dumps([str(images / "a.png")]))
+    common = {"images": str(paths), "image_sha256": [digest], "vision_tokens": 70}
+    log = npu_log({"kind": "images", "vision_tokens": 70}, used=("encoder_1x128",))
+    runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
+    failure = _run_sides(tmp_path, runner, common=common).failure()
+    assert "shows no NPU import of ['vision_70']" in failure
+    (tmp_path / "again").mkdir()
+    run = _run_sides(tmp_path / "again", FakeRunner(lambda: FakeLib(_vec)), common=common)
+    assert run.failure() == ""
+    assert run.result.sides["candidate"].report["device"]["npu"]["npu_signatures"] == [
+        "encoder_1x128",
+        "vision_70",
+    ]
+
+
+def test_a_shared_partition_name_is_said_when_nothing_else_was_imported(tmp_path):
+    log = npu_log({"kind": "texts"}).replace("('Partition_1')", "('Partition_0')")
+    runner = FakeRunner(lambda: FakeLib(_vec), runtime_log={"candidate": log})
+    failure = _run_sides(tmp_path, runner).failure()
+    assert "partitions ['Partition_0'] were created for more than one signature" in failure
 
 
 @pytest.mark.parametrize(
@@ -1041,7 +1272,15 @@ def test_the_npu_result_of_an_intel_compile_reads_as_intel():
 
 
 def test_the_pins_are_what_the_measurements_ran():
-    assert npu_intel.NATIVE.sha256.startswith("9b550ad4")
+    """The compile options and the Google files are the measured ones; the native archive is
+    native-v0.21.0's, not the measured native-v0.18.0-h (sha256 9b550ad4...)."""
+    assert npu_intel.NATIVE_TAG == "native-v0.21.0"
+    assert npu_intel.NATIVE == npu_intel.Pinned(
+        "https://github.com/DenisovAV/flutter_edge_ai/releases/download/native-v0.21.0/"
+        "litertlm-windows_x86_64.tar.gz",
+        "9c43703f0a2c6d85717c70488ba69917aa1c11eacea476fb438d779554e0e30b",
+        82_418_765,
+    )
     assert npu_intel.COMPILE_OPTIONS == {
         "intel_openvino_enable_weight_sharing": True,
         "intel_openvino_configs_map": "NPUW_ONLINE_PIPELINE=NONE",
@@ -1052,16 +1291,94 @@ def test_the_pins_are_what_the_measurements_ran():
     assert npu_intel.GOOGLE_INTEL_FILES[("image", "PTL")].sha256.startswith("7f4c104b")
 
 
+def test_the_compile_environment_is_the_pinned_one_whole():
+    assert envs.NPU_INTEL.requirements == (
+        "ai-edge-litert==2.5.0",
+        "ai-edge-litert-sdk-intel==2.5.0",
+        "openvino==2026.5.0",
+        "openvino-telemetry==2026.5.1",
+        "flatbuffers==26.12.11",
+        "numpy==2.5.5",
+        "ml-dtypes==0.7.0",
+        "protobuf==7.37.1",
+        "backports-strenum==1.2.8",
+        "tqdm==4.70.2",
+        "colorama==0.4.6",
+        "typing-extensions==4.16.0",
+    )
+    assert envs.NPU_INTEL.install_as == (
+        (
+            "ai-edge-litert-sdk-intel==2.5.0",
+            "ai-edge-litert-sdk-intel @ https://files.pythonhosted.org/packages/87/59/"
+            "7dd2016505972c024258cecb5fcffa4e54085bd389092005c681715f0dcf/"
+            "ai_edge_litert_sdk_intel-2.5.0.tar.gz"
+            "#sha256=c241df9ebe1079426ea00d8b2c6d12d6cb0f93493e5b6382c552af5237b89d30",
+        ),
+    )
+
+
+def test_the_sdk_install_clears_every_variable_its_setup_reads():
+    """ai-edge-litert-sdk-intel 2.5.0's setup.py: SKIP_SDK_DOWNLOAD skips OpenVINO,
+    LITERT_OV_OS_ID picks another archive, LITERT_PREBUILTS_URL takes an unchecked plugin
+    archive and LITERT_PREBUILTS_OPTIONAL lets the plugin download fail."""
+    assert dict(envs.NPU_INTEL.provision_variables) == {
+        "SKIP_SDK_DOWNLOAD": "",
+        "LITERT_OV_OS_ID": "",
+        "LITERT_PREBUILTS_URL": "",
+        "LITERT_PREBUILTS_OPTIONAL": "",
+    }
+    assert "--no-cache-dir" in envs.NPU_INTEL.pip_options
+
+
+def test_the_sdk_install_must_leave_the_compiler_dlls_the_plugin_and_the_dispatch():
+    """From 2.5.0 the plugin and the dispatch library come with the SDK, not the wheel."""
+    data = "Lib/site-packages/ai_edge_litert_sdk_intel/data"
+    vendor = "Lib/site-packages/ai_edge_litert_sdk_intel/vendors/intel_openvino"
+    assert envs.NPU_INTEL.installed_files == (
+        f"{data}/openvino_intel_npu_compiler.dll",
+        f"{data}/openvino_intel_npu_compiler_loader.dll",
+        f"{vendor}/compiler/LiteRtCompilerPlugin_IntelOpenvino.dll",
+        f"{vendor}/dispatch/LiteRtDispatch_IntelOpenvino.dll",
+    )
+    assert {name.rsplit("/", 1)[1] for name in envs.NPU_INTEL.installed_files[:2]} == set(
+        npu_intel.NPU_COMPILER_DLLS
+    )
+
+
+def test_the_installed_files_must_be_there_and_not_empty(tmp_path, monkeypatch):
+    env = envs.NPU_INTEL
+    monkeypatch.setattr(type(env), "path", property(lambda self: tmp_path))
+    assert env.missing_installed_files() == list(env.installed_files)
+    for name in env.installed_files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"")
+    assert env.missing_installed_files() == list(env.installed_files)
+    for name in env.installed_files:
+        (tmp_path / name).write_bytes(b"MZ")
+    assert env.missing_installed_files() == []
+
+
+def test_the_compile_dlls_are_the_runtimes():
+    """The SDK's OpenVINO 2026.5.0.23836 compiler DLLs are the bytes of the same files in the
+    native archive the compiled file runs on."""
+    for name, sha in npu_intel.NPU_COMPILER_DLLS.items():
+        assert npu_intel.NATIVE_FILES[name][1] == sha
+
+
 def test_the_compile_versions_are_the_compile_environments_pins():
     assert npu_intel.COMPILE_VERSIONS == {
         r.split("==")[0]: r.split("==")[1] for r in envs.NPU_INTEL.requirements
     }
-    assert npu_intel.COMPILE_VERSIONS["openvino"] == "2026.3.1"
-    assert npu_intel.COMPILE_VERSIONS["numpy"] == "2.5.4"
-    assert npu_intel.COMPILE_VERSIONS["ai-edge-litert-sdk-intel"] == "2.3.0"
-    assert set(npu_intel.NPU_COMPILER_DLLS) == {
-        "openvino_intel_npu_compiler.dll",
-        "openvino_intel_npu_compiler_loader.dll",
+    assert npu_intel.COMPILE_VERSIONS["openvino"] == "2026.5.0"
+    assert npu_intel.COMPILE_VERSIONS["numpy"] == "2.5.5"
+    assert npu_intel.COMPILE_VERSIONS["ai-edge-litert-sdk-intel"] == "2.5.0"
+    assert npu_intel.NPU_COMPILER_DLLS == {
+        "openvino_intel_npu_compiler.dll": (
+            "37c07a47e877c74fdf6b6f173e989fefb6b49b0bd1ca66eaacd2efad17041268"
+        ),
+        "openvino_intel_npu_compiler_loader.dll": (
+            "854df3d1ba8fcf1bd5d2f04298b93f8ef6d62545d127c3eab49e7451d2c7aa59"
+        ),
     }
 
 

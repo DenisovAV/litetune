@@ -4304,13 +4304,17 @@ def test_an_intel_npu_file_is_measured_on_this_machine_and_passes(fake, npu_box,
     assert npu_box.ran == ["candidate"]
     engine = m["measurements"]["candidate"]["engine"]
     assert engine["backend"] == "npu" and engine["npu"]["soc"] == "PTL"
-    assert engine["npu"]["intel_npu_contexts"] == 4 and engine["npu"]["repeat"]["identical"]
-    assert engine["npu"]["npu_signatures"] == sorted(engine["npu"]["expected_signatures"])
+    # The runtime imports a signature on its first run only: the short texts use one.
+    assert engine["npu"]["intel_npu_contexts"] == 1 and engine["npu"]["repeat"]["identical"]
+    assert engine["npu"]["created_signatures"] == sorted(engine["npu"]["expected_signatures"])
+    assert engine["npu"]["npu_signatures"] == ["encoder_1x128"]
     assert engine["threads"] is None and engine["ms_per_text_median"] is not None
     assert m["embedding"]["weights"] == "int8" and _not_tied(m) == []
     assert m["embedding"]["device"]["machine"]["npu_pci_ids"] == ["B03E"]
     notes = " ".join(m["limitations"])
-    assert "ran on the PTL NPU of " in notes and "native-v0.18.0-h" in notes
+    assert "ran on the PTL NPU of " in notes and "native-v0.21.0" in notes
+    assert "a dispatch context for every signature of the file (encoder_1x128" in notes
+    assert "and the NPU import of encoder_1x128 -- " in notes
     assert "PsExec" not in notes
     assert "CPU backend" not in notes
 
@@ -4342,7 +4346,8 @@ def test_an_intel_npu_image_file_is_measured_with_both_towers_on_the_npu(fake, n
     assert npu_box.ran == ["candidate"]
     assert m["measurements"]["candidate"]["engine"]["ms_per_image_median"] is not None
     notes = " ".join(m["limitations"])
-    assert "given at 70 vision tokens; the runtime's log shows NPU dispatch for" in notes
+    assert "given at 70 vision tokens; the runtime's log shows a dispatch context for" in notes
+    assert "the NPU import of encoder_1x128, vision_70 -- " in notes
     assert "vision_70" in m["measurements"]["candidate"]["engine"]["npu"]["dispatch_signatures"]
     assert not m["embedding"]["candidate_repeated"]
 

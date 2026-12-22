@@ -16,14 +16,15 @@ local child process of litetune's:
      composite itself, so the decomposition must be inlined to be seen. For a checkpoint tuned
      on images and compiled for LNL, the vision encoder the same way (`VISION_SIGNATURES`,
      the CPU file's order: LiteRT-LM 0.18.0 refused every picture with `vision_70` first);
-  2. in `envs.NPU_INTEL` (ai-edge-litert 2.3.0, ai-edge-litert-sdk-intel 2.3.0 from its sdist
-     by sha256, OpenVINO 2026.3.1 and the rest of the measured compile environment by version):
-     the installed versions compared with `COMPILE_VERSIONS` and the two NPU compiler DLLs the
+  2. in `envs.NPU_INTEL` (ai-edge-litert 2.5.0, ai-edge-litert-sdk-intel 2.5.0 from its sdist
+     by sha256, OpenVINO 2026.5.0 and the rest of the compile environment by version): the
+     installed versions compared with `COMPILE_VERSIONS` and the two NPU compiler DLLs the
      SDK's build downloads with `NPU_COMPILER_DLLS` before anything compiles; a mismatch
      compiles nothing. Then LiteRT's `aot_compile` for the SoC with weight sharing and
      `NPUW_ONLINE_PIPELINE=NONE` (`COMPILE_OPTIONS`) -- without the latter NPUW split each
      signature into ~30 compiled pieces, the file 911.9 MB and 20.6 ms per text on PTL
-     against 635.2 MB and 12.3 ms;
+     against 635.2 MB and 12.3 ms (measured with ai-edge-litert 2.3.0, OpenVINO 2026.3.1
+     and native-v0.18.0-h; both option names are flags of 2.5.0's apply_plugin_main.exe);
   3. the compiled file read in `envs.NPU_INTEL` (the compile script's `describe`) and checked
      in litetune's own process (`check_compiled`): every signature one DISPATCH_OP, the stamp
      `IntelOpenVINO`/<SoC>, every signature's inputs and outputs as cut; then, in
@@ -46,7 +47,10 @@ the vectors as
 `embedding_verify`'s engine scripts write them. Google's Intel file for the SoC
 (`GOOGLE_INTEL_FILES`) is the base for `--with-base`. litetune started from an ssh
 session ran every signature on the NPU on a Panther Lake and a Lunar Lake laptop (MEASUREMENTS.md,
-"`convert litertlm --npu` and `verify --backend npu` with no device flags").
+"`convert litertlm --npu` and `verify --backend npu` with no device flags"), on the stack before
+this one: files compiled with ai-edge-litert 2.3.0 and OpenVINO 2026.3.1, run on
+native-v0.18.0-h. The pins here -- ai-edge-litert 2.5.0, OpenVINO 2026.5.0, native-v0.21.0 --
+have not yet run on an Intel NPU.
 
 The machine's NPU generation is read from the PCI device id of its compute accelerator
 (`NPU_PCI_IDS`): an Intel NPU file runs on the generation it was compiled for only (Google's
@@ -123,29 +127,35 @@ class Pinned:
         return {"url": self.url, "sha256": self.sha256, "bytes": self.bytes}
 
 
-# flutter_edge_ai's Windows native archive the Intel NPU measurements ran:
-# LiteRtLm.dll (LiteRT-LM v0.18.0's C API), LiteRtDispatch.dll and OpenVINO's NPU stack.
-NATIVE_TAG = "native-v0.18.0-h"
+# flutter_edge_ai's Windows native archive of litertlm_dart 0.21.0: LiteRtLm.dll (LiteRT-LM
+# v0.21.0's C API, 1.2.0 in its c/engine.h), LiteRtDispatch.dll and OpenVINO 2026.5.0's NPU
+# stack (the DLLs' version resources: 2026.5.0.23836). Its sha256 and size are what GitHub
+# lists for the release asset and its checksums_litertlm.txt (read 2026-12-22). The Intel NPU
+# measurements ran native-v0.18.0-h (sha256 9b550ad4...); this archive has not run on an Intel
+# NPU with litetune.
+NATIVE_TAG = "native-v0.21.0"
 NATIVE = Pinned(
-    "https://github.com/DenisovAV/flutter_gemma/releases/download/native-v0.18.0-h/"
+    "https://github.com/DenisovAV/flutter_edge_ai/releases/download/native-v0.21.0/"
     "litertlm-windows_x86_64.tar.gz",
-    "9b550ad40c5ef33346596d21df9498217eb96662a7bd457272b6c5e6742d5d59",
-    104_948_433,
+    "9c43703f0a2c6d85717c70488ba69917aa1c11eacea476fb438d779554e0e30b",
+    82_418_765,
 )
 # What the compile environment must hold before it compiles, checked by the compile itself
 # (`_COMPILE_SCRIPT`'s `pins_problem`): `envs.NPU_INTEL`'s pins, and the sha256 of the two NPU
-# compiler DLLs the SDK's setup.py extracts from OpenVINO 2026.3.1's Windows archive
-# (`runtime/bin/intel64/Release/`, hashed from that archive 2026-11-12) into its `data`
-# directory.
+# compiler DLLs the SDK's setup.py extracts from OpenVINO 2026.5.0.23836's Windows archive
+# (`runtime/bin/intel64/Release/`, hashed from that archive 2026-12-22) into its `data`
+# directory. They are the bytes of the same two files in `NATIVE`, and every OpenVINO and TBB
+# library of `NATIVE` is that archive's (compared 2026-12-22): the runtime the file runs on
+# is the OpenVINO it is compiled with.
 COMPILE_VERSIONS: dict[str, str] = {
     name: version for name, _, version in (r.partition("==") for r in envs.NPU_INTEL.requirements)
 }
 NPU_COMPILER_DLLS: dict[str, str] = {
     "openvino_intel_npu_compiler.dll": (
-        "b34404e27ab935d178706160cfe789658e8a6398ee8343143692beb150514a89"
+        "37c07a47e877c74fdf6b6f173e989fefb6b49b0bd1ca66eaacd2efad17041268"
     ),
     "openvino_intel_npu_compiler_loader.dll": (
-        "c854b0eba42e10389f9b2612c335d34564167654cb543500df6e352a493c29bf"
+        "854df3d1ba8fcf1bd5d2f04298b93f8ef6d62545d127c3eab49e7451d2c7aa59"
     ),
 }
 
@@ -203,25 +213,32 @@ GOOGLE_INTEL_FILES: dict[tuple[str, str], GoogleIntelFile] = {
 DEVICE_RUNS: dict[str, str] = {
     "PTL": (
         "an int8 graft's text encoder compiled this way for PTL (RMSNorm rewritten, "
-        "NPUW_ONLINE_PIPELINE=NONE) ran on one Panther Lake NPU on 2026-11-01, by hand: k=10 "
-        "decider 0.9311 against 0.9312 for float32 on banking77, 11.4 ms per text"
+        "NPUW_ONLINE_PIPELINE=NONE) with ai-edge-litert 2.3.0 and OpenVINO 2026.3.1 ran on one "
+        "Panther Lake NPU on flutter_edge_ai native-v0.18.0-h on 2026-11-01, by hand: k=10 "
+        "decider 0.9311 against 0.9312 for float32 on banking77, 11.4 ms per text; no file "
+        "compiled with ai-edge-litert 2.5.0 and OpenVINO 2026.5.0 has run on an Intel NPU"
     ),
     "LNL": (
-        "an int8 graft's text encoder compiled this way for LNL ran on one Lunar Lake NPU on "
+        "an int8 graft's text encoder compiled this way for LNL with ai-edge-litert 2.3.0 and "
+        "OpenVINO 2026.3.1 ran on one Lunar Lake NPU on flutter_edge_ai native-v0.18.0-h on "
         "2026-11-01, by hand: k=10 decider 0.9310 against 0.9312 for float32 on banking77, "
-        "13.6 ms per text"
+        "13.6 ms per text; no file compiled with ai-edge-litert 2.5.0 and OpenVINO 2026.5.0 "
+        "has run on an Intel NPU"
     ),
 }
 IMAGE_DEVICE_RUNS: dict[str, str] = {
     "PTL": (
-        "a text-vision file made this way (Google's PTL file, our compiled text encoder) ran "
-        "on one Panther Lake NPU on 2026-11-05, by hand: beans k=10 decider 0.9347 against "
-        "0.9380 on that machine's CPU, 52.7 ms per picture"
+        "a text-vision file made this way (Google's PTL file, our text encoder compiled with "
+        "ai-edge-litert 2.3.0 and OpenVINO 2026.3.1) ran on one Panther Lake NPU on 2026-11-05, "
+        "by hand: beans k=10 decider 0.9347 against 0.9380 on that machine's CPU, 52.7 ms per "
+        "picture; no file compiled with ai-edge-litert 2.5.0 and OpenVINO 2026.5.0 has run on "
+        "an Intel NPU"
     ),
     "LNL": (
-        "a text-vision file made this way (both encoders compiled for LNL) ran on one Lunar "
-        "Lake NPU on 2026-11-05, by hand: beans k=10 decider 0.9347 against 0.9380 on that "
-        "machine's CPU, 298.6 ms per picture"
+        "a text-vision file made this way (both encoders compiled for LNL with ai-edge-litert "
+        "2.3.0 and OpenVINO 2026.3.1) ran on one Lunar Lake NPU on 2026-11-05, by hand: beans "
+        "k=10 decider 0.9347 against 0.9380 on that machine's CPU, 298.6 ms per picture; no "
+        "file compiled with ai-edge-litert 2.5.0 and OpenVINO 2026.5.0 has run on an Intel NPU"
     ),
 }
 
@@ -364,84 +381,63 @@ def npu_problem(facts: NpuFacts, soc: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 # The pinned archive's files (`NATIVE`), all at its top level, with their sizes and sha256:
-# read from the archive of that sha256 on 2026-12-04. A library of one of these names loaded
+# read from the archive of that sha256 on 2026-12-22. A library of one of these names loaded
 # from anywhere but the cache's copy of the archive, or with other bytes, fails the run.
+# native-v0.21.0 has 20 files where native-v0.18.0-h had 25: no GemmaModelConstraintProvider,
+# no LiteRtTopKWebGpuSampler, no libwebgpu_dawn.dll.
 NATIVE_FILES: dict[str, tuple[int, str]] = {
-    "GemmaModelConstraintProvider.dll": (
-        12997120,
-        "373d666c3afb9541763b49b193e867c997b53844763d3fb51cddf1b884661f1a",
-    ),
-    "LiteRt.dll": (12177408, "d027bceb59db9402abe3b20f61e3e6eab329b4f7c5665e7228b64871e7164c8a"),
+    "LiteRt.dll": (7513088, "4abcf216a45e021a5a6b3e8cb68202155d1604dcdb87b80cf748c6dd6736e8f5"),
     "LiteRtDispatch.dll": (
-        208896,
-        "e97826e1523e9ff4a5fad85f766d4a0e2d70592b84fdcf8a428757fa14b1fa13",
+        367104,
+        "f10875537758d8ba74f157ea318d1f7e117153e89bdad00f17ab68a484164624",
     ),
-    "LiteRtLm.dll": (19565056, "938ec7575dea5f3146e04a6c15200720343576b67723f179dc8243f01426b423"),
-    "LiteRtTopKWebGpuSampler.dll": (
-        9698816,
-        "aa00fe38deb625aa984eab8c7e5ae1d1de752130e4809f6abe02b2dc0210092f",
-    ),
+    "LiteRtLm.dll": (19433984, "ac0c8c152e9520540c693560130ca67f0dc06e7ad964a6599e9619ede401697a"),
     "LiteRtWebGpuAccelerator.dll": (
-        10115584,
-        "2fb3583681ffb28d2fa8c08803445839e579a8e67417bde480415a4360e18ed0",
+        8193536,
+        "1104b7eb89ff67494bd0f728ef2b8361d3b23052db48a3ef1b919421986f791c",
     ),
-    "StreamProxy.dll": (115712, "8432f6853059ccfe8d60e0b195333df63e1914fe01cab329f5c478131f7dd965"),
+    "StreamProxy.dll": (149504, "fa883d3c04c5df8cca6c9549db67cc33aa796068f8df4f218ce1be2a7a17ba60"),
     "dxcompiler.dll": (
         17951808,
         "b86a738ece4c05dbe2d9bbb29668a2ccb28a0740773c9b027cdc61e8d07b4d75",
     ),
     "dxil.dll": (1503304, "058f2f52a680c38b223a5615b7df969def21f77e577562e5099d971dede992de"),
-    "libGemmaModelConstraintProvider.dll": (
-        12997120,
-        "373d666c3afb9541763b49b193e867c997b53844763d3fb51cddf1b884661f1a",
-    ),
-    "libLiteRt.dll": (
-        12177408,
-        "d027bceb59db9402abe3b20f61e3e6eab329b4f7c5665e7228b64871e7164c8a",
-    ),
-    "libLiteRtTopKWebGpuSampler.dll": (
-        9698816,
-        "aa00fe38deb625aa984eab8c7e5ae1d1de752130e4809f6abe02b2dc0210092f",
-    ),
+    "libLiteRt.dll": (7513088, "4abcf216a45e021a5a6b3e8cb68202155d1604dcdb87b80cf748c6dd6736e8f5"),
     "libLiteRtWebGpuAccelerator.dll": (
-        10115584,
-        "2fb3583681ffb28d2fa8c08803445839e579a8e67417bde480415a4360e18ed0",
+        8193536,
+        "1104b7eb89ff67494bd0f728ef2b8361d3b23052db48a3ef1b919421986f791c",
     ),
-    "libwebgpu_dawn.dll": (
-        11906048,
-        "3b16ef13395e1b1885384f21f09f5f338089cb0465c17313842152d413a1bb8d",
-    ),
-    "openvino.dll": (16485640, "a4ea3aa9dc4dc5136aa9d2abd94edafa67d7e0798829a0b93e5f289b9ee36892"),
+    "openvino.dll": (16975624, "42d47ad41020dab7cff4193693087ecc1dcd5e3f59e31cf2628223d87e275f35"),
     "openvino_intel_npu_compiler.dll": (
-        100343560,
-        "ac888208cf84081acf6e88edabcc32b56f6b0d5840f1ea6db17d1bd2b7112ce7",
+        100582664,
+        "37c07a47e877c74fdf6b6f173e989fefb6b49b0bd1ca66eaacd2efad17041268",
     ),
     "openvino_intel_npu_compiler_loader.dll": (
-        529672,
-        "8a6523265e229f53531e68ddbbb631763445c7d61e64284247c9e2940e8c1002",
+        576784,
+        "854df3d1ba8fcf1bd5d2f04298b93f8ef6d62545d127c3eab49e7451d2c7aa59",
     ),
     "openvino_intel_npu_plugin.dll": (
-        7635208,
-        "6155f114669572df0ff6650f216b2c040a8569769dfa1a9888f6d15add08ecb5",
+        8748304,
+        "947de71398b9e4216a4e95b87a45cc65f4a90a452e0bd46dc2fea43aedc0e3fd",
     ),
     "openvino_intel_npu_vm_runtime.dll": (
         561928,
-        "05c9b2d2c7d17bdaec45b37da84ec880a084f9470f87ea6ee9146e4ae25f82b1",
+        "a79b794c73d66311ce7888c8ac7da63720f5e3978d647c04ecbfbd3893acb9bf",
     ),
     "openvino_tensorflow_lite_frontend.dll": (
-        1263368,
-        "e35d9dbe1b621d373140ee1cd5635f88ae78a8d89566a0c6790a31d34369b1f8",
+        1266440,
+        "449e848a297e56d28d83d4394601fe225ae7a7e02e73a45333629b5811b2a9bb",
     ),
-    "tbb12.dll": (337160, "d7603904d45426c05db2d5cb5541aaa861ad36dc481c7fbf3befd11acd596343"),
-    "tbbbind_2_5.dll": (209168, "9a54a33b5c33866c3846e7b8939609dd08449f9037cff568d92dae88baad01dc"),
-    "tbbmalloc.dll": (119056, "ef627edf5b1c19ead180f8fdf027b5800c4ffdfbfcc00d67c7e66df7d62b4f92"),
+    "tbb12.dll": (337160, "6f3bfbd21b5893310c9221cca65cd4aad531f0d20b44f406300f4b9b1b2239a1"),
+    "tbbbind_2_5.dll": (209160, "46c18251e2bf22da017cbecc66eb6b08ccf57fb8a9379772079bae54ef340d23"),
+    "tbbmalloc.dll": (119056, "22bc723ed825056e9d1584c2eaadcf32e5b62ca6869a6a56318080f6f627b0be"),
     "tbbmalloc_proxy.dll": (
         41744,
-        "eeb7a129d60a9b700cf4236dfc198bf596b391f6151db126749a6fb4bcf819d8",
+        "ed9103b32a62b50173b9ab5c97759e5370827f065f225789a2ae72f6cb031245",
     ),
     "webgpu_dawn.dll": (
-        11906048,
-        "3b16ef13395e1b1885384f21f09f5f338089cb0465c17313842152d413a1bb8d",
+        13160448,
+        "8b694074db202ecc19a68a7e683f3d296b6ccdc75130fb42d6e2b03f6588070f",
     ),
 }
 # The libraries the NPU run must load, each from the cache's copy of the archive: the C API,
@@ -781,19 +777,48 @@ def _side(
             report,
             f"the runner read a model of sha256 {read}, not the {model['sha256']} it was given",
         )
-    absent = [s for s in expected if s not in evidence["npu_signatures"]]
-    if absent:
-        return SideRun(
-            report,
-            f"the runtime's log does not show every signature of the run on the Intel NPU: "
-            f"no NPU context initialised after the dispatch of {absent} (dispatch initialised "
-            f"for {evidence['dispatch_signatures'] or 'none'}, on the NPU "
-            f"{evidence['npu_signatures'] or 'none'}): the vectors are not shown to come from "
-            "the NPU",
-        )
+    if problem := evidence_problem(evidence, expected):
+        return SideRun(report, problem)
     if problem := library_problem(ran.get("libraries"), native):
         return SideRun(report, problem)
     return SideRun(report, None)
+
+
+def evidence_problem(evidence: Mapping[str, Any], expected: Sequence[str]) -> str | None:
+    """Why the runtime's log (`device_runner.npu_evidence`) does not show the run on the Intel
+    NPU, or None. The dispatch of `NATIVE` imports a signature's partition on its first run
+    only, so every signature of `expected` must have its dispatch context created, every
+    partition imported must be imported on the NPU, at least one signature must have been
+    imported there, and a vision signature, which every picture runs, must be one of them."""
+    created, on_npu = evidence["created_signatures"], evidence["npu_signatures"]
+    summary = (
+        f"(dispatch initialised for {evidence['dispatch_signatures'] or 'none'}, a context "
+        f"created for {created or 'none'}, imported on the NPU {on_npu or 'none'})"
+    )
+    absent = [s for s in expected if s not in created]
+    if absent:
+        return (
+            "the runtime's log does not show every signature of the file delegated to the Intel "
+            f"NPU dispatch: no invocation context created after the dispatch of {absent} "
+            f"{summary}: the vectors are not shown to come from the NPU"
+        )
+    if off := evidence["off_npu"]:
+        where = ", ".join(f"{o['partition']} on {o['device']}" for o in off)
+        return f"the runtime imported {where}, not on the Intel NPU {summary}"
+    unseen = [s for s in expected if s.startswith("vision_") and s not in on_npu]
+    if not on_npu or unseen:
+        return (
+            "the runtime's log shows no NPU import of "
+            f"{unseen or 'any signature'} {summary}: the vectors are not shown to come from the "
+            "NPU"
+            + (
+                f"; partitions {evidence['shared_partitions']} were created for more than one "
+                "signature, and their imports count for none"
+                if evidence["shared_partitions"]
+                else ""
+            )
+        )
+    return None
 
 
 def library_problem(libraries: Any, native: str) -> str | None:
@@ -1221,7 +1246,7 @@ def pins_problem(pins):
 
     Importing the SDK copies the two DLLs from its `data` directory into openvino/libs, where
     OpenVINO's NPU plugin loads them from, and skips a file already there at the same size
-    (ai_edge_litert_sdk_intel 2.3.0, `_ensure_compiler_in_openvino_libs`); so both copies
+    (ai_edge_litert_sdk_intel 2.3.0 and 2.5.0, `_ensure_compiler_in_openvino_libs`); so both copies
     are held to the pins."""
     found = {"versions": {}, "dlls": {}, "openvino_libs_dlls": {}}
     wrong = []

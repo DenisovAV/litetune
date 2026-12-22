@@ -4190,8 +4190,9 @@ NPU_VLA = StageEnv(
 # no wheel for Python 3.13 or later, to 2.5.5 on 2026-12-22, which has them for 3.12 to 3.14 and
 # none below 3.12 (`wheels`). protobuf
 # is pinned because litert_lm_builder serialises the metadata with it. ai-edge-litert 2.3.0
-# rather than EXPORT's version: its schema module is the one the Intel compile environment
-# (`NPU_INTEL`) reads the cut with.
+# rather than EXPORT's version: its schema module, which writes the Intel cut, is byte for byte
+# the one ai-edge-litert 2.5.0 in the Intel compile environment (`NPU_INTEL`) reads it with
+# (`schema_py_generated.py` of both win_amd64 cp312 wheels, compared 2026-12-22).
 EMBED_EXPORT = StageEnv(
     name="embed-export",
     requirements=(
@@ -4206,45 +4207,69 @@ EMBED_EXPORT = StageEnv(
 )
 
 # `convert litertlm --npu PTL|LNL` (npu_intel): LiteRT's AOT compiler with the Intel OpenVINO
-# plugin, on the Windows x86-64 machine litetune runs on. The versions are the `pip freeze` of the
-# environment the 2026-11-01 compiles measured in MEASUREMENTS.md ran in. numpy 2.5.4 has no
-# wheel below Python 3.12 (`wheels`), nor has EMBED_EXPORT's numpy 2.5.5, and both have them
-# through 3.14: the Intel convert, which needs both, installs on Python 3.12 to 3.14. It was
-# run on 3.12.
+# plugin, on the Windows x86-64 machine litetune runs on. The versions are what `uv pip compile`
+# (uv 0.13.1, 2026-12-22) resolved for Python 3.12 on x86_64-pc-windows-msvc from
+# ai-edge-litert 2.5.0, ai-edge-litert-sdk-intel 2.5.0 and the other names of the environment
+# unpinned; colorama is tqdm's on Windows (its `platform_system == "Windows"` requirement).
+# backports-strenum stays at 1.2.8 where uv picked 1.3.1: 1.3.1 declares
+# `Requires-Python >=3.8.6,<3.11`, an upper bound uv ignores and pip does not, so pip would find
+# no backports-strenum 1.3.1 for Python 3.12 (PyPI, 2026-12-22); 1.2.8 declares <4.0.0.
+# openvino is 2026.5.0, not PyPI's later 2026.5.1, because the SDK requires exactly that version
+# (`Requires-Dist: openvino==2026.5.0`). numpy 2.5.5 is EMBED_EXPORT's and has no wheel below
+# Python 3.12 (`wheels`): the Intel convert, which needs both environments, installs on Python
+# 3.12 to 3.14. This environment has not compiled for an Intel NPU yet: the compiles measured in
+# MEASUREMENTS.md (2026-11-01) ran on ai-edge-litert 2.3.0, its Intel SDK 2.3.0 and OpenVINO
+# 2026.3.1.
 #
-# ai-edge-litert-sdk-intel 2.3.0 is published as a source distribution only. Its setup.py
-# downloads OpenVINO 2026.3.1's Windows archive while it builds and copies the two NPU compiler
-# DLLs the openvino wheel lacks into its `data` directory; it skips the download when
-# SKIP_SDK_DOWNLOAD is set, and takes another archive when LITERT_OV_OS_ID names one. Both
-# are cleared for the install, pip keeps no wheel it built (`--no-cache-dir`), the two DLLs
-# must be there afterwards (`installed_files`), and the compile compares their sha256 with
-# `npu_intel.NPU_COMPILER_DLLS` before it compiles anything. The sdist is installed from its
-# exact file by sha256; everything else must come as a wheel.
-INTEL_SDK_SDIST_SHA256 = "906b408dfa4942f90ef2fdbb83b7f488f411745b2f748b1a706e1eeff9d7daa7"
+# ai-edge-litert-sdk-intel 2.5.0 is published as a source distribution only. Its setup.py
+# downloads two things while it builds: OpenVINO 2026.5.0.23836's Windows archive
+# (storage.openvinotoolkit.org, trusted on TLS alone), from which it copies the two NPU compiler
+# DLLs the openvino wheel lacks into its `data` directory, and from 2.5.0 the Intel compiler
+# plugin and dispatch library, which ai-edge-litert's Windows wheel no longer carries (2.3.0's
+# held vendors/intel_openvino/compiler/LiteRtCompilerPlugin.dll, 2.5.0's no vendors/ file;
+# their file lists, 2026-12-22), from
+# storage.googleapis.com/litert/binaries/2.5.0/litert_prebuilts.zip, each checked against a
+# sha256 the sdist carries (`_LITERT_PREBUILTS_PIN`). `ai_edge_litert.aot.core.common.get_resource`
+# finds the plugin under the installed `ai_edge_litert_sdk_*` packages before the wheel's own
+# `vendors/`. When the OpenVINO download or its extraction fails the setup.py prints an error and
+# builds without the DLLs; it skips that download when SKIP_SDK_DOWNLOAD is set, and takes
+# another archive when LITERT_OV_OS_ID names one. The plugin download is not checked when
+# LITERT_PREBUILTS_URL names another archive and may be skipped when LITERT_PREBUILTS_OPTIONAL is
+# set. So the four are cleared for the install, pip keeps no wheel it built (`--no-cache-dir`),
+# the two DLLs, the plugin and the dispatch library must be there and not empty afterwards
+# (`installed_files`), and the compile compares the DLLs' sha256 with `npu_intel.NPU_COMPILER_DLLS`
+# before it compiles anything. The plugin links openvino.dll and
+# openvino_tensorflow_lite_frontend.dll, which the openvino wheel holds (its PE import table,
+# 2026-12-22). The sdist is installed from its exact file, checked against the sha256 PyPI lists
+# for it (read 2026-12-22); everything else must come as a wheel.
+INTEL_SDK_SDIST_SHA256 = "c241df9ebe1079426ea00d8b2c6d12d6cb0f93493e5b6382c552af5237b89d30"
 INTEL_SDK_SDIST_URL = (
-    "https://files.pythonhosted.org/packages/0a/0e/"
-    "8fe2dbf979f2be7397739100915577b8dc00a44882a3a1051be07949e9d9/"
-    "ai_edge_litert_sdk_intel-2.3.0.tar.gz"
+    "https://files.pythonhosted.org/packages/87/59/"
+    "7dd2016505972c024258cecb5fcffa4e54085bd389092005c681715f0dcf/"
+    "ai_edge_litert_sdk_intel-2.5.0.tar.gz"
 )
-_INTEL_SDK_DATA = "Lib/site-packages/ai_edge_litert_sdk_intel/data"
+_INTEL_SDK_PACKAGE = "Lib/site-packages/ai_edge_litert_sdk_intel"
+_INTEL_SDK_DATA = f"{_INTEL_SDK_PACKAGE}/data"
+_INTEL_SDK_VENDOR = f"{_INTEL_SDK_PACKAGE}/vendors/intel_openvino"
 NPU_INTEL = StageEnv(
     name="npu-intel",
     requirements=(
-        "ai-edge-litert==2.3.0",
-        "ai-edge-litert-sdk-intel==2.3.0",
-        "openvino==2026.3.1",
-        "openvino-telemetry==2025.2.0",
-        "flatbuffers==25.12.19",
-        "numpy==2.5.4",
-        "ml-dtypes==0.6.0",
-        "protobuf==7.36.2",
+        "ai-edge-litert==2.5.0",
+        "ai-edge-litert-sdk-intel==2.5.0",
+        "openvino==2026.5.0",
+        "openvino-telemetry==2026.5.1",
+        "flatbuffers==26.12.11",
+        "numpy==2.5.5",
+        "ml-dtypes==0.7.0",
+        "protobuf==7.37.1",
         "backports-strenum==1.2.8",
-        "tqdm==4.70.1",
+        "tqdm==4.70.2",
+        "colorama==0.4.6",
         "typing-extensions==4.16.0",
     ),
     install_as=(
         (
-            "ai-edge-litert-sdk-intel==2.3.0",
+            "ai-edge-litert-sdk-intel==2.5.0",
             f"ai-edge-litert-sdk-intel @ {INTEL_SDK_SDIST_URL}#sha256={INTEL_SDK_SDIST_SHA256}",
         ),
     ),
@@ -4253,10 +4278,17 @@ NPU_INTEL = StageEnv(
         "--only-binary=:all:",
         "--no-binary=ai-edge-litert-sdk-intel",
     ),
-    provision_variables=(("SKIP_SDK_DOWNLOAD", ""), ("LITERT_OV_OS_ID", "")),
+    provision_variables=(
+        ("SKIP_SDK_DOWNLOAD", ""),
+        ("LITERT_OV_OS_ID", ""),
+        ("LITERT_PREBUILTS_URL", ""),
+        ("LITERT_PREBUILTS_OPTIONAL", ""),
+    ),
     installed_files=(
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler.dll",
         f"{_INTEL_SDK_DATA}/openvino_intel_npu_compiler_loader.dll",
+        f"{_INTEL_SDK_VENDOR}/compiler/LiteRtCompilerPlugin_IntelOpenvino.dll",
+        f"{_INTEL_SDK_VENDOR}/dispatch/LiteRtDispatch_IntelOpenvino.dll",
     ),
 )
 

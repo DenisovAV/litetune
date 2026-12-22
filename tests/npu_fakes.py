@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from ctypes import c_float
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,20 +36,41 @@ def npu_answer(facts: NpuFacts) -> str:
     return "".join(f"{i}\t{n}\r\n" for i, n in zip(facts.pci_ids, facts.names, strict=True))
 
 
-class _Values(list):
-    """What `get_values(r)` returns: sliceable like a ctypes float pointer."""
+# What a refused call's status is in the fake: kLiteRtLmStatusInternal (c/error_reporter.h).
+FAKE_FAILURE = 13
+
+
+def _handle_of(value: Any) -> int:
+    """A handle the runner passes back: a c_void_p (its value) or an int."""
+    return int(getattr(value, "value", value) or 0)
+
+
+def _set_out(out: Any, value: Any) -> None:
+    """Write `value` through the runner's `byref(...)` out-parameter."""
+    out._obj.value = value
 
 
 @dataclass
 class FakeLib:
+    """LiteRT-LM's C API 1.x as the runner calls it: every call that can fail returns a
+    status, 0 for OK, and its result through the trailing `byref` out-parameter; a failure's
+    message is `litert_lm_get_last_error_message()`."""
+
     vectors_for: Callable[[bytes, int], list[float]]
-    # Inputs (by index of the call) the engine refuses; None as a vector.
+    # Inputs (by index of the call) the engine refuses with FAKE_FAILURE.
     refuse: set[int] = field(default_factory=set)
     create_fails: bool = False
+    # The version `litert_lm_get_api_version` reports.
+    api: tuple[int, int, int] = (1, 2, 0)
+    # The name of a call that fails with FAKE_FAILURE, whichever it is.
+    fail_call: str | None = None
     calls: list[str] = field(default_factory=list)
     settings: dict[str, Any] = field(default_factory=dict)
+    # Handles given out and not deleted yet, by kind.
+    live: dict[str, set[int]] = field(default_factory=dict)
+    last_error: bytes | None = None
     _inputs: dict[int, tuple[int, bytes]] = field(default_factory=dict)
-    _responses: dict[int, list[float]] = field(default_factory=dict)
+    _responses: dict[int, Any] = field(default_factory=dict)
     _next: int = 100
     _computed: int = 0
 
@@ -62,44 +84,81 @@ class FakeLib:
 
         return call
 
-    def _handle(self) -> int:
+    def _handle(self, kind: str) -> int:
         self._next += 1
+        self.live.setdefault(kind, set()).add(self._next)
         return self._next
 
+    def _fail(self, why: str) -> int:
+        self.last_error = why.encode()
+        return FAKE_FAILURE
+
+    def _delete(self, kind: str, handle: Any) -> None:
+        self.live.setdefault(kind, set()).discard(_handle_of(handle))
+
     def _call(self, name: str, args: tuple[Any, ...]) -> Any:
+        if name == "litert_lm_get_last_error_message":
+            return self.last_error
+        if name == "litert_lm_get_api_version":
+            for out, part in zip(args, self.api, strict=True):
+                _set_out(out, part)
+            return 0
+        if name.endswith("_delete"):
+            self._delete(name.removeprefix("litert_lm_").removesuffix("_delete"), args[0])
+            return None
+        if name == self.fail_call:
+            return self._fail(f"{name} refused by the fake")
         if name == "litert_lm_embedding_engine_settings_create":
-            self.settings["create"] = [a.decode() if isinstance(a, bytes) else a for a in args]
-            return self._handle()
+            self.settings["create"] = [a.decode() if isinstance(a, bytes) else a for a in args[:-1]]
+            _set_out(args[-1], self._handle("embedding_engine_settings"))
+            return 0
         if name.startswith("litert_lm_embedding_engine_settings_set_"):
             value = args[1]
             self.settings[name.rsplit("set_", 1)[1]] = (
                 value.decode() if isinstance(value, bytes) else value
             )
-            return None
+            return 0
         if name == "litert_lm_embedding_engine_create":
-            return 0 if self.create_fails else self._handle()
+            if self.create_fails:
+                return self._fail("the fake builds no engine")
+            _set_out(args[-1], self._handle("embedding_engine"))
+            return 0
         if name == "litert_lm_embedding_options_create":
-            return self._handle()
+            _set_out(args[-1], self._handle("embedding_options"))
+            return 0
+        if name.startswith("litert_lm_embedding_options_set_"):
+            return 0
         if name == "litert_lm_input_data_create":
-            h = self._handle()
-            kind, data, _n = args
+            kind, data, _n, out = args
+            h = self._handle("input_data")
             self._inputs[h] = (kind, bytes(data))
-            return h
+            _set_out(out, h)
+            return 0
         if name == "litert_lm_embedding_engine_compute_embedding":
-            _engine, arr, _n, _opt = args
-            kind, data = self._inputs[int(arr[0])]
+            _engine, arr, _n, _opt, out = args
+            kind, data = self._inputs[_handle_of(arr[0])]
             index = self._computed
             self._computed += 1
             if index in self.refuse:
-                return 0
-            h = self._handle()
-            self._responses[h] = self.vectors_for(data, kind)
-            return h
+                return self._fail(f"input {index} refused by the fake")
+            h = self._handle("embedding_response")
+            values = self.vectors_for(data, kind)
+            self._responses[h] = (c_float * max(len(values), 1))(*values), len(values)
+            _set_out(out, h)
+            return 0
         if name == "litert_lm_embedding_response_get_size":
-            return len(self._responses[args[0]])
+            response, out = args
+            _set_out(out, self._responses[_handle_of(response)][1])
+            return 0
         if name == "litert_lm_embedding_response_get_values":
-            return _Values(self._responses[args[0]])
-        return None
+            response, out = args
+            array, n = self._responses[_handle_of(response)]
+            if n:
+                out._obj.contents = c_float.from_buffer(array)
+            return 0
+        if name == "litert_lm_set_min_log_level":
+            return 0
+        raise AssertionError(f"the runner called {name}, which the fake does not know")
 
 
 def runner_namespace() -> dict[str, Any]:
@@ -120,19 +179,40 @@ def pinned_sha256(name: str) -> str:
     return pins.get(name.lower(), "00")
 
 
-def npu_log(spec: dict[str, Any], skip: tuple[str, ...] = ()) -> str:
-    """The runtime's stderr for a run of `spec` on the NPU, as the measured logs have it: per
-    signature it uses, its Initialize, its OpenVINO NPU context, and that context's success."""
+def npu_log(
+    spec: dict[str, Any],
+    skip: tuple[str, ...] = (),
+    used: tuple[str, ...] | None = None,
+    device: str = "NPU",
+) -> str:
+    """The runtime's stderr for a run of `spec` on the NPU, in the shape LiteRT e12b78b3's
+    OpenVINO dispatch logs it (`device_runner.npu_evidence`): per signature of the file its
+    Initialize and its invocation context, created with the import deferred; then, for each
+    signature the run `used` (default: the shortest text signature, and the vision signature
+    of a picture run), its partition's device line and the import's success. A signature in
+    `skip` has no line at all."""
     signatures = ["encoder_1x128", "encoder_1x256", "encoder_1x512", "encoder_1x1024"]
     if spec["kind"] == "images":
         signatures.append(f"vision_{spec['vision_tokens']}")
-    return "".join(
-        f"INFO: [dispatch_delegate.cc:128] DispatchDelegate::Initialize {s}\n"
-        "INFO: [invocation_context.cc:293] Using Intel OpenVINO device: NPU\n"
-        "INFO: [invocation_context.cc:402] Openvino InvocationContext Initialize SUCCESS\n"
+    if used is None:
+        used = ("encoder_1x128",) + ((signatures[-1],) if spec["kind"] == "images" else ())
+    partition = {s: f"Partition_{i}" for i, s in enumerate(signatures)}
+    head = "".join(
+        f"INFO: [dispatch_delegate.cc:132] DispatchDelegate::Initialize {s}\n"
+        "INFO: [invocation_context.cc:221] Openvino InvocationContext created, import deferred "
+        f"('{partition[s]}')\n"
         for s in signatures
         if s not in skip
     )
+    imports = "".join(
+        f"INFO: [invocation_context.cc:500] OpenVINO partition '{partition[s]}' using device: "
+        f"{device}\n"
+        f"INFO: [invocation_context.cc:661] Openvino InvocationContext import SUCCESS "
+        f"('{partition[s]}')\n"
+        for s in used
+        if s not in skip
+    )
+    return head + imports
 
 
 @dataclass

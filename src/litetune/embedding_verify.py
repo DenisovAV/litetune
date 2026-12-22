@@ -3004,10 +3004,12 @@ def verify_embedding(
         shown = evidence.get("npu_signatures") or []
         state.limitation(
             (f"each picture was given at {record.vision_tokens} vision tokens; " if images else "")
-            + "the runtime's log shows NPU dispatch for "
+            + "the runtime's log shows a dispatch context for every signature of the file "
+            + f"({', '.join(map(str, evidence.get('expected_signatures') or []))}) and the "
+            + "NPU import of "
             + ", ".join(map(str, shown))
-            + " -- every signature verify required of the run "
-            + f"({', '.join(map(str, evidence.get('expected_signatures') or []))})"
+            + " -- the runtime imports a signature on its first run, so these are the ones the "
+            + "run used"
         )
     elif on_gpu:
         how = GPU_SEEN if gpu_observed("gpu", candidate_report.get("device")) else GPU_ASKED_FOR

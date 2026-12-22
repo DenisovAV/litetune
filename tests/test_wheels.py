@@ -180,10 +180,11 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         # distribution built for Windows.
         (envs.EMBED_EXPORT, "win_amd64", 12, []),
         (envs.EMBED_EXPORT, "win_amd64", 13, []),
-        (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.4"]),
+        (envs.NPU_INTEL, "win_amd64", 11, ["numpy==2.5.5"]),
         (envs.NPU_INTEL, "win_amd64", 12, []),
         (envs.NPU_INTEL, "win_amd64", 13, []),
-        (envs.NPU_INTEL, "linux_x86_64", 12, ["ai-edge-litert-sdk-intel==2.3.0"]),
+        (envs.NPU_INTEL, "win_amd64", 14, []),
+        (envs.NPU_INTEL, "linux_x86_64", 12, ["ai-edge-litert-sdk-intel==2.5.0"]),
     ],
 )
 def test_which_pins_stop_which_stage_where(env, name, minor, blocking):

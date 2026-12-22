@@ -18,7 +18,9 @@ the backend (`npu`, or `cpu` as a control), and writes two files into its output
   written then.
 
 `RUNNER_SCRIPT` is the Windows runner: standard-library Python 3.10+, ctypes over the C API of
-flutter_edge_ai's `LiteRtLm.dll` (LiteRT-LM's EmbeddingEngine), the calls and settings the
+flutter_edge_ai's `LiteRtLm.dll` (LiteRT-LM's EmbeddingEngine; C API 1.x, whose major is
+checked before any other call and every call's status after it, a failure reported with the
+runtime's last error message, as the Android shims do), the calls and settings the
 hand-made harnesses of MEASUREMENTS.md, "The same fine-tune on Intel Panther Lake and Lunar
 Lake", made: settings_create(model, backend, vision backend), the dispatch directory set on
 the main settings whenever either tower is on the NPU and on the vision settings when vision
@@ -49,36 +51,75 @@ RUN_JSON = "run.json"
 REFUSED_EXIT = 3
 
 # What the runtime's log says when a signature runs on the Intel NPU: LiteRT's OpenVINO
-# dispatch (`dispatch_delegate.cc`, `invocation_context.cc`). In every NPU log of the hand-made
-# runs each signature's lines come together, in this order: "DispatchDelegate::Initialize
-# <signature>", "Using Intel OpenVINO device: NPU", "Openvino InvocationContext Initialize
-# SUCCESS", before the next signature's Initialize.
-INTEL_NPU_LINE = re.compile(r"Using Intel OpenVINO device: NPU")
+# dispatch at LiteRT e12b78b3, the build native-v0.21.0's release notes name
+# (litert/vendors/intel_openvino/dispatch/invocation_context.cc there). A dispatched
+# signature's "DispatchDelegate::Initialize <signature>" (runtime/dispatch/dispatch_delegate.cc)
+# is followed, while its kernel is initialised and before the next signature's Initialize, by
+# "Openvino InvocationContext created, import deferred ('<partition>')". The partition is
+# imported on the signature's first run only -- "a signature that is never run is never
+# attached either, and so never imports" (`AttachInput`) -- which logs "OpenVINO partition
+# '<partition>' using device: <device>" and then "Openvino InvocationContext import SUCCESS
+# ('<partition>')". An unnamed partition is "<unnamed>" in the first and last and "(unnamed)"
+# in the second. This is read from that source: no log of this build from an Intel NPU has
+# been read here. The build of the measured runs (native-v0.18.0-h) imported every signature at
+# load and logged "Using Intel OpenVINO device: NPU" and "Openvino InvocationContext Initialize
+# SUCCESS" instead; this build has neither line in its dispatch.
 DISPATCH_INIT = re.compile(r"DispatchDelegate::Initialize (\S+)")
-CONTEXT_OK = re.compile(r"Openvino InvocationContext Initialize SUCCESS")
+CONTEXT_CREATED = re.compile(r"Openvino InvocationContext created, import deferred \('([^']*)'\)")
+PARTITION_DEVICE = re.compile(r"OpenVINO partition '([^']*)' using device: (\S+)")
+IMPORT_OK = re.compile(r"Openvino InvocationContext import SUCCESS \('([^']*)'\)")
+INTEL_NPU_DEVICE = "NPU"
+
+
+def _partition(name: str) -> str:
+    return "<unnamed>" if name == "(unnamed)" else name
 
 
 def npu_evidence(log: str | None) -> dict[str, Any]:
-    """What the runtime's stderr says about the NPU: how many contexts it opened on the Intel
-    NPU, the signatures the dispatch initialised, and `npu_signatures`, those whose own
-    Initialize was followed -- before the next signature's -- by an NPU context and its
-    successful initialisation. A context is counted for the signature it follows only."""
+    """What the runtime's stderr says about the Intel NPU: `dispatch_signatures`, those the
+    dispatch initialised; `created_signatures`, those whose Initialize was followed, before the
+    next signature's, by an invocation context created for a partition; `npu_signatures`, those
+    whose partition the runtime then imported on the NPU, the import's success after the
+    device line; `off_npu`, every partition imported on another device; `shared_partitions`,
+    partition names created for more than one signature, whose imports count for none of them;
+    and `intel_npu_contexts`, how many partitions were imported on the NPU."""
     text = log or ""
     current: str | None = None
-    on_npu: dict[str, bool] = {}
-    done: set[str] = set()
+    seen: set[str] = set()
+    created: dict[str, list[str]] = {}
+    on_npu: set[str] = set()
+    imported: set[str] = set()
+    off_npu: list[dict[str, str]] = []
+    contexts = 0
     for line in text.splitlines():
         if (m := DISPATCH_INIT.search(line)) is not None:
             current = m.group(1)
-            on_npu.setdefault(current, False)
-        elif current is not None and INTEL_NPU_LINE.search(line):
-            on_npu[current] = True
-        elif current is not None and CONTEXT_OK.search(line) and on_npu.get(current):
-            done.add(current)
+            seen.add(current)
+        elif (m := CONTEXT_CREATED.search(line)) is not None:
+            if current is not None:
+                created.setdefault(_partition(m.group(1)), []).append(current)
+                current = None
+        elif (m := PARTITION_DEVICE.search(line)) is not None:
+            name, device = _partition(m.group(1)), m.group(2)
+            if device == INTEL_NPU_DEVICE:
+                contexts += 1
+                on_npu.add(name)
+            else:
+                off_npu.append({"partition": name, "device": device})
+        elif (m := IMPORT_OK.search(line)) is not None:
+            name = _partition(m.group(1))
+            if name in on_npu:
+                imported.add(name)
+    shared = sorted(name for name, sigs in created.items() if len(sigs) > 1)
     return {
-        "intel_npu_contexts": len(INTEL_NPU_LINE.findall(text)),
-        "dispatch_signatures": sorted(on_npu),
-        "npu_signatures": sorted(done),
+        "intel_npu_contexts": contexts,
+        "dispatch_signatures": sorted(seen),
+        "created_signatures": sorted({s for sigs in created.values() for s in sigs}),
+        "npu_signatures": sorted(
+            sigs[0] for name, sigs in created.items() if len(sigs) == 1 and name in imported
+        ),
+        "off_npu": off_npu,
+        "shared_partitions": shared,
     }
 
 
@@ -303,7 +344,7 @@ import struct
 import sys
 import time
 import traceback
-from ctypes import POINTER, c_bool, c_char_p, c_float, c_int, c_size_t, c_void_p
+from ctypes import POINTER, byref, c_bool, c_char_p, c_float, c_int, c_size_t, c_void_p
 
 SCHEMA = "litetune.device-run/1"
 REFUSED_EXIT = 3
@@ -315,47 +356,99 @@ class Refused(Exception):
     pass
 
 
+# LiteRT-LM's C API 1.x (c/engine.h, c/embedding_engine.h, c/error_reporter.h of v0.21.0, C API
+# 1.2.0): every call that can fail returns a LiteRtLmStatusCode, 0 for OK, and hands its result
+# through a trailing out-parameter; the message of a failure is litert_lm_get_last_error_message()
+# on the same thread. Destructors return void. C API 1.0.0 first came with LiteRT-LM 0.19.0;
+# the 0.18.0 library returned handles, NULL on failure, and exported no version.
+STATUS = c_int
 SIGNATURES = {
-    "litert_lm_set_min_log_level": (None, [c_int]),
-    "litert_lm_embedding_engine_settings_create": (c_void_p, [c_char_p] * 4),
+    "litert_lm_get_last_error_message": (c_char_p, []),
+    "litert_lm_set_min_log_level": (STATUS, [c_int]),
+    "litert_lm_embedding_engine_settings_create": (
+        STATUS, [c_char_p] * 4 + [POINTER(c_void_p)]),
     "litert_lm_embedding_engine_settings_delete": (None, [c_void_p]),
-    "litert_lm_embedding_engine_settings_set_num_threads": (None, [c_void_p, c_int]),
-    "litert_lm_embedding_engine_settings_set_cache_dir": (None, [c_void_p, c_char_p]),
-    "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir": (None, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_num_threads": (STATUS, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_settings_set_cache_dir": (STATUS, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir": (
+        STATUS, [c_void_p, c_char_p]),
     "litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir": (
-        None, [c_void_p, c_char_p]),
-    "litert_lm_embedding_engine_settings_set_vision_tokens_per_image": (None, [c_void_p, c_int]),
-    "litert_lm_embedding_engine_settings_set_max_input_length": (None, [c_void_p, c_int]),
-    "litert_lm_embedding_engine_create": (c_void_p, [c_void_p]),
+        STATUS, [c_void_p, c_char_p]),
+    "litert_lm_embedding_engine_settings_set_vision_tokens_per_image": (
+        STATUS, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_settings_set_max_input_length": (STATUS, [c_void_p, c_int]),
+    "litert_lm_embedding_engine_create": (STATUS, [c_void_p, POINTER(c_void_p)]),
     "litert_lm_embedding_engine_delete": (None, [c_void_p]),
-    "litert_lm_embedding_options_create": (c_void_p, []),
+    "litert_lm_embedding_options_create": (STATUS, [POINTER(c_void_p)]),
     "litert_lm_embedding_options_delete": (None, [c_void_p]),
-    "litert_lm_embedding_options_set_normalize": (None, [c_void_p, c_bool]),
-    "litert_lm_embedding_options_set_insert_special_tokens": (None, [c_void_p, c_bool]),
-    "litert_lm_embedding_options_set_input_overflow_strategy": (None, [c_void_p, c_int]),
-    "litert_lm_input_data_create": (c_void_p, [c_int, c_void_p, c_size_t]),
+    "litert_lm_embedding_options_set_normalize": (STATUS, [c_void_p, c_bool]),
+    "litert_lm_embedding_options_set_insert_special_tokens": (STATUS, [c_void_p, c_bool]),
+    "litert_lm_embedding_options_set_input_overflow_strategy": (STATUS, [c_void_p, c_int]),
+    "litert_lm_input_data_create": (
+        STATUS, [c_int, c_void_p, c_size_t, POINTER(c_void_p)]),
     "litert_lm_input_data_delete": (None, [c_void_p]),
     "litert_lm_embedding_engine_compute_embedding": (
-        c_void_p, [c_void_p, POINTER(c_void_p), c_size_t, c_void_p]),
+        STATUS, [c_void_p, POINTER(c_void_p), c_size_t, c_void_p, POINTER(c_void_p)]),
     "litert_lm_embedding_response_delete": (None, [c_void_p]),
-    "litert_lm_embedding_response_get_size": (c_size_t, [c_void_p]),
-    "litert_lm_embedding_response_get_values": (POINTER(c_float), [c_void_p]),
-    "litert_lm_embedding_response_get_input_length": (c_int, [c_void_p]),
-    "litert_lm_embedding_response_get_truncated_length": (c_int, [c_void_p]),
+    "litert_lm_embedding_response_get_size": (STATUS, [c_void_p, POINTER(c_size_t)]),
+    "litert_lm_embedding_response_get_values": (
+        STATUS, [c_void_p, POINTER(POINTER(c_float))]),
 }
-# EmbeddingOptions.input_overflow_strategy: 2 is ERROR, as the harnesses set it.
+OK = 0
+# The C API major every signature above is written for. A library of another major is
+# ABI-incompatible, and one older than 1.0.0 does not export litert_lm_get_api_version at all
+# (c/engine.h). As the Android shims, the minor is not checked: every call here is of 1.0.0.
+API_MAJOR = 1
+# EmbeddingOptions.input_overflow_strategy: 2 is kLiteRtLmInputOverflowStrategyError, as the
+# harnesses set it.
 OVERFLOW_ERROR = 2
+# kLiteRtLmInputDataTypeText and kLiteRtLmInputDataTypeImage.
 INPUT_TEXT, INPUT_IMAGE = 0, 1
+# kLiteRtLmLogSeverityVerbose: the dispatch's INFO lines are the NPU evidence.
+LOG_VERBOSE = 0
+
+
+def api_version(lib):
+    """The library's C API version as "major.minor.patch", checked before any other call.
+    Raises Refused for a library without one, or of another major."""
+    try:
+        f = lib.litert_lm_get_api_version
+    except AttributeError:
+        raise Refused("missing symbol litert_lm_get_api_version: the library's C API "
+                      "predates 1.0.0") from None
+    f.restype, f.argtypes = STATUS, [POINTER(c_int)] * 3
+    major, minor, patch = c_int(-1), c_int(-1), c_int(-1)
+    status = f(byref(major), byref(minor), byref(patch))
+    if status != OK:
+        raise Refused(f"get_api_version failed (status {status})")
+    found = f"{major.value}.{minor.value}.{patch.value}"
+    if major.value != API_MAJOR:
+        raise Refused(f"the library's C API is {found}, not {API_MAJOR}.x")
+    return found
 
 
 def load_api(native):
     os.add_dll_directory(native)
     os.environ["PATH"] = native + os.pathsep + os.environ.get("PATH", "")
     lib = ctypes.CDLL(os.path.join(native, "LiteRtLm.dll"))
+    api_version(lib)
     for name, (res, args) in SIGNATURES.items():
-        f = getattr(lib, name)
+        try:
+            f = getattr(lib, name)
+        except AttributeError:
+            raise Refused(f"missing symbol {name}") from None
         f.restype, f.argtypes = res, args
     return lib
+
+
+def check(lib, status, call):
+    """Nothing when `status` is OK; otherwise Refused, naming the call, the status and the
+    runtime's message for it."""
+    if status == OK:
+        return
+    why = lib.litert_lm_get_last_error_message()
+    why = why.decode("utf-8", "replace") if isinstance(why, bytes) else ""
+    raise Refused(f"{call} failed (status {status})" + (f": {why}" if why else ""))
 
 
 def sha256_file(path):
@@ -428,6 +521,81 @@ def picture(images_dir, item):
     return data
 
 
+def embed_one(lib, engine, opt, i, kind_code, data):
+    """Input `i`'s embedding as a list of floats. Raises Refused when the engine refuses it or
+    gives no values."""
+    inp = c_void_p()
+    try:
+        check(lib, lib.litert_lm_input_data_create(kind_code, data, len(data), byref(inp)),
+              "input_data_create")
+    except Refused as exc:
+        raise Refused(f"the engine refused input {i}: {exc}") from None
+    r = c_void_p()
+    try:
+        arr = (c_void_p * 1)(inp)
+        status = lib.litert_lm_embedding_engine_compute_embedding(engine, arr, 1, opt, byref(r))
+    finally:
+        lib.litert_lm_input_data_delete(inp)
+    try:
+        check(lib, status, "compute_embedding")
+        n, values = c_size_t(0), POINTER(c_float)()
+        check(lib, lib.litert_lm_embedding_response_get_size(r, byref(n)),
+              "embedding_response_get_size")
+        check(lib, lib.litert_lm_embedding_response_get_values(r, byref(values)),
+              "embedding_response_get_values")
+        # A successful response with no values is not an embedding (as the Android shim).
+        if n.value == 0:
+            raise Refused("embedding_response_get_size gave 0 values")
+        if not values:
+            raise Refused("embedding_response_get_values gave no array")
+        return list(values[:n.value])
+    except Refused as exc:
+        raise Refused(f"the engine refused input {i}: {exc}") from None
+    finally:
+        lib.litert_lm_embedding_response_delete(r)
+
+
+def embed_all(spec, lib, engine, opt, report):
+    """Every input embedded, the first one twice before the run (`repeat`): the rows as
+    float32 bytes, their dimension and each input's milliseconds."""
+    if spec["kind"] == "images":
+        items = spec["images"]
+
+        def given(i):
+            return INPUT_IMAGE, picture(spec["images_dir"], items[i])
+    else:
+        items = spec["texts"]
+
+        def given(i):
+            return INPUT_TEXT, (spec["prefix"] + items[i]).encode("utf-8")
+
+    times, rows, dim = [], [], None
+    if items:
+        code, data = given(0)
+        t = time.perf_counter()
+        first = embed_one(lib, engine, opt, 0, code, data)
+        first_ms = (time.perf_counter() - t) * 1000
+        t = time.perf_counter()
+        second = embed_one(lib, engine, opt, 0, code, data)
+        report["repeat"] = {"first_ms": round(first_ms, 3),
+                            "second_ms": round((time.perf_counter() - t) * 1000, 3),
+                            "identical": first == second}
+    for i in range(len(items)):
+        code, data = given(i)
+        t = time.perf_counter()
+        values = embed_one(lib, engine, opt, i, code, data)
+        times.append(round((time.perf_counter() - t) * 1000, 3))
+        unit = normalised(values)
+        if unit is None:
+            raise Refused(f"input {i}'s vector has a non-finite value or a zero norm")
+        if dim is None:
+            dim = len(unit)
+        elif len(unit) != dim:
+            raise Refused(f"input {i}'s vector has {len(unit)} values, not {dim}")
+        rows.append(struct.pack(f"<{dim}f", *unit))
+    return rows, dim, times
+
+
 def run(spec, lib, out_dir, report):
     kind, backend = spec["kind"], spec["backend"]
     if kind not in ("texts", "images"):
@@ -449,90 +617,55 @@ def run(spec, lib, out_dir, report):
     settings = {"max_input_length": spec["max_input_length"], "normalize": True,
                 "insert_special_tokens": True, "input_overflow_strategy": "ERROR",
                 "cache_dir": spec["cache_dir"]}
-    lib.litert_lm_set_min_log_level(0)
+    report["c_api_version"] = api_version(lib)
+    check(lib, lib.litert_lm_set_min_log_level(LOG_VERBOSE), "set_min_log_level")
     started = time.perf_counter()
-    st = lib.litert_lm_embedding_engine_settings_create(
-        model.encode(), backend.encode(), vision.encode() if kind == "images" else None, None)
-    if not st:
-        raise Refused("settings_create returned NULL")
-    if backend == "cpu":
-        lib.litert_lm_embedding_engine_settings_set_num_threads(st, spec["threads"])
-    lib.litert_lm_embedding_engine_settings_set_cache_dir(st, spec["cache_dir"].encode())
-    if "npu" in (backend, vision if kind == "images" else backend):
-        lib.litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir(st, native.encode())
-    if kind == "images":
-        if vision == "npu":
-            lib.litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir(
-                st, native.encode())
-        lib.litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
-            st, spec["vision_tokens"])
-        settings["vision_tokens_per_image"] = spec["vision_tokens"]
-    lib.litert_lm_embedding_engine_settings_set_max_input_length(st, spec["max_input_length"])
-    engine = lib.litert_lm_embedding_engine_create(st)
-    lib.litert_lm_embedding_engine_settings_delete(st)
+    st = c_void_p()
+    check(lib, lib.litert_lm_embedding_engine_settings_create(
+        model.encode(), backend.encode(), vision.encode() if kind == "images" else None, None,
+        byref(st)), "embedding_engine_settings_create")
+    engine = c_void_p()
+    try:
+        if backend == "cpu":
+            check(lib, lib.litert_lm_embedding_engine_settings_set_num_threads(
+                st, spec["threads"]), "settings_set_num_threads")
+        check(lib, lib.litert_lm_embedding_engine_settings_set_cache_dir(
+            st, spec["cache_dir"].encode()), "settings_set_cache_dir")
+        if "npu" in (backend, vision if kind == "images" else backend):
+            check(lib, lib.litert_lm_embedding_engine_settings_set_litert_dispatch_lib_dir(
+                st, native.encode()), "settings_set_litert_dispatch_lib_dir")
+        if kind == "images":
+            if vision == "npu":
+                check(lib,
+                      lib.litert_lm_embedding_engine_settings_set_vision_litert_dispatch_lib_dir(
+                          st, native.encode()), "settings_set_vision_litert_dispatch_lib_dir")
+            check(lib, lib.litert_lm_embedding_engine_settings_set_vision_tokens_per_image(
+                st, spec["vision_tokens"]), "settings_set_vision_tokens_per_image")
+            settings["vision_tokens_per_image"] = spec["vision_tokens"]
+        check(lib, lib.litert_lm_embedding_engine_settings_set_max_input_length(
+            st, spec["max_input_length"]), "settings_set_max_input_length")
+        status = lib.litert_lm_embedding_engine_create(st, byref(engine))
+    finally:
+        lib.litert_lm_embedding_engine_settings_delete(st)
     report["load_ms"] = round((time.perf_counter() - started) * 1000, 1)
     report["settings"] = settings
-    if not engine:
-        raise Refused("engine_create returned NULL: the runtime did not build the engine")
-    opt = lib.litert_lm_embedding_options_create()
-    lib.litert_lm_embedding_options_set_normalize(opt, True)
-    lib.litert_lm_embedding_options_set_insert_special_tokens(opt, True)
-    lib.litert_lm_embedding_options_set_input_overflow_strategy(opt, OVERFLOW_ERROR)
-
-    def embed(kind_code, data):
-        inp = lib.litert_lm_input_data_create(kind_code, data, len(data))
-        arr = (c_void_p * 1)(inp)
-        r = lib.litert_lm_embedding_engine_compute_embedding(engine, arr, 1, opt)
-        lib.litert_lm_input_data_delete(inp)
-        if not r:
-            return None
-        n = lib.litert_lm_embedding_response_get_size(r)
-        values = list(lib.litert_lm_embedding_response_get_values(r)[:n])
-        lib.litert_lm_embedding_response_delete(r)
-        return values
-
-    if kind == "images":
-        items = spec["images"]
-
-        def given(i):
-            return INPUT_IMAGE, picture(spec["images_dir"], items[i])
-    else:
-        items = spec["texts"]
-
-        def given(i):
-            return INPUT_TEXT, (spec["prefix"] + items[i]).encode("utf-8")
-
+    check(lib, status, "embedding_engine_create")
+    opt = c_void_p()
     try:
-        times, rows, dim = [], [], None
-        if items:
-            code, data = given(0)
-            t = time.perf_counter()
-            first = embed(code, data)
-            first_ms = (time.perf_counter() - t) * 1000
-            t = time.perf_counter()
-            second = embed(code, data)
-            report["repeat"] = {"first_ms": round(first_ms, 3),
-                                "second_ms": round((time.perf_counter() - t) * 1000, 3),
-                                "identical": first is not None and first == second}
-        for i in range(len(items)):
-            code, data = given(i)
-            t = time.perf_counter()
-            values = embed(code, data)
-            times.append(round((time.perf_counter() - t) * 1000, 3))
-            if values is None:
-                raise Refused(f"the engine refused input {i}")
-            unit = normalised(values)
-            if unit is None:
-                raise Refused(f"input {i}'s vector has a non-finite value or a zero norm")
-            if dim is None:
-                dim = len(unit)
-            elif len(unit) != dim:
-                raise Refused(f"input {i}'s vector has {len(unit)} values, not {dim}")
-            rows.append(struct.pack(f"<{dim}f", *unit))
+        check(lib, lib.litert_lm_embedding_options_create(byref(opt)),
+              "embedding_options_create")
+        check(lib, lib.litert_lm_embedding_options_set_normalize(opt, True),
+              "embedding_options_set_normalize")
+        check(lib, lib.litert_lm_embedding_options_set_insert_special_tokens(opt, True),
+              "embedding_options_set_insert_special_tokens")
+        check(lib, lib.litert_lm_embedding_options_set_input_overflow_strategy(
+            opt, OVERFLOW_ERROR), "embedding_options_set_input_overflow_strategy")
+        rows, dim, times = embed_all(spec, lib, engine, opt, report)
         # While the engine is alive, as the Android runner lists them: deleting it may
         # unload the dispatch and the NPU stack it loaded.
         report["libraries"] = loaded_libraries(native, spec.get("native_files") or ())
     finally:
+        # Both destructors take NULL (c/error_reporter.h: the *_delete functions).
         lib.litert_lm_embedding_options_delete(opt)
         lib.litert_lm_embedding_engine_delete(engine)
     with open(os.path.join(out_dir, "vectors.bin"), "wb") as f:

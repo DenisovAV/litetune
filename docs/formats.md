@@ -859,9 +859,9 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The machine:** Windows x86-64; Python 3.12 to 3.14 for `convert litertlm`: its compile
-  environment pins numpy 2.5.4 and its pack environment numpy 2.5.5, neither of which has a
-  wheel below 3.12 (the measured runs used 3.12); network access to PyPI and OpenVINO's archive
+- **The machine:** Windows x86-64; Python 3.12 to 3.14 for `convert litertlm`: its compile and
+  pack environments pin numpy 2.5.5, which has no wheel below 3.12 (the measured runs used
+  3.12); network access to PyPI, OpenVINO's archive and LiteRT's prebuilt archive
   (`convert litertlm`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
   needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
   refuses another. litetune started from a session over `ssh` reached the NPU on
@@ -870,11 +870,12 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
 - **convert litertlm** writes `out/int8-npu-<SOC>/model.litertlm` with its own `convert.json`. It
   cuts the int8 graft's text encoder, rewrites every RMSNorm to scale its input by 1/16
   before squaring (the square overflowed float16 inside OpenVINO), compiles it with
-  ai-edge-litert 2.3.0 and ai-edge-litert-sdk-intel 2.3.0 (OpenVINO 2026.3.1; weight
+  ai-edge-litert 2.5.0 and ai-edge-litert-sdk-intel 2.5.0 (OpenVINO 2026.5.0; weight
   sharing, `NPUW_ONLINE_PIPELINE=NONE`) in a stage environment of its own (`npu-intel`),
   and packs and reads back the file. The SDK's source distribution is pinned by sha256,
   every other package by version (checked again before the compile), the two NPU compiler
-  DLLs the SDK fetches by sha256. Checked: every signature one `DISPATCH_OP`, stamped
+  DLLs the SDK fetches by sha256; the SDK checks the compiler plugin it fetches against its
+  own sha256. Checked: every signature one `DISPATCH_OP`, stamped
   `IntelOpenVINO/<SOC>`, inputs and outputs unchanged. int8 only. The local half (the
   cut, the RMSNorm rewrite, the pack) is tested on a synthetic file by
   `tests/test_npu_intel_export_env.py`, which CI runs in the environment the pack runs in.
@@ -882,15 +883,18 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   `embeddinggemma-2-text-vision-440m_Intel_PTL.litertlm`; Google publishes no Lunar Lake
   file, so `LNL` compiles the vision encoder too and packs both with the CPU file's other
   sections.
-- **verify --backend npu** downloads flutter_edge_ai's `native-v0.18.0-h` Windows
-  libraries once into `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set),
-  each file held to a pinned sha256 on every run, and embeds every input through
-  LiteRT-LM's C API (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the
-  gate and the report are the CPU path's. It fails the run unless the runtime's log shows
-  NPU dispatch for every signature the run uses, the libraries were loaded from that
-  directory with their pinned bytes, and the first input embedded twice gave the same
-  vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
+- **verify --backend npu** downloads flutter_edge_ai's `native-v0.21.0` Windows
+  libraries (LiteRT-LM 0.21.0, OpenVINO 2026.5.0, the OpenVINO the compile uses) once into
+  `~/.cache/litetune/intel-native` (under `XDG_CACHE_HOME` when set), each file held to a
+  pinned sha256 on every run, and embeds every input through LiteRT-LM's C API
+  (`LiteRtLm.dll`) on the NPU, in a process of its own; the decider, the gate and the report
+  are the CPU path's. It fails the run unless the runtime's log shows every signature of the
+  file handed to the NPU dispatch and every signature the run used imported on the NPU, the
+  libraries were loaded from that directory with their pinned bytes, and the first input
+  embedded twice gave the same vector. With `--with-base`, Google's Intel file for the SoC is downloaded and run the
   same way (PTL only).
+- **These versions have not yet run on an Intel NPU.** The runs in this section and in
+  MEASUREMENTS.md used ai-edge-litert 2.3.0, OpenVINO 2026.3.1 and `native-v0.18.0-h`.
 - **Measured once**, by an earlier version of these commands that reached the machine over
   `ssh`, on a Core Ultra X7 358H: the beans image
   checkpoint's PTL file scored 0.9347 on the 10-shot decider against 0.9287 for the float32
