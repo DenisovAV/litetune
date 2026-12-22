@@ -5527,3 +5527,37 @@ def test_a_recipe_without_int4_blocks_is_not_read_for_zero_scales(toolchain, req
     result = run_export(request_for((recipe,)))
     assert result.exports[0].check.outcome is Outcome.PASSED
     assert _scale_calls(toolchain) == []
+
+
+def test_the_repack_ceiling_grows_with_the_bundle(tmp_path):
+    """A 16 GB float bundle's repack outlasted 300 s (Qwen3.5-4B, 2026-12-22): the ceiling
+    is 300 s and 120 s more per GiB, and 300 s where the file cannot be read."""
+    from litetune.export import REPACK_TIMEOUT_S, repack_timeout_for
+
+    small = tmp_path / "small.litertlm"
+    small.write_bytes(b"x" * 1024)
+    big = tmp_path / "big.litertlm"
+    with big.open("wb") as handle:
+        handle.truncate(16 * 2**30)
+
+    assert repack_timeout_for(small) == REPACK_TIMEOUT_S
+    assert repack_timeout_for(big) == REPACK_TIMEOUT_S + 16 * 120
+    assert repack_timeout_for(tmp_path / "missing.litertlm") == REPACK_TIMEOUT_S
+
+
+def test_a_family_repack_of_a_large_bundle_gets_the_larger_ceiling(
+    toolchain, qwen_request, tmp_path, monkeypatch
+):
+    """The repack a family needs (Qwen 3.5's tool_call_config) is handed the bundle's ceiling,
+    not 300 s and not what the export left of its budget."""
+    from litetune import export as export_module
+
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+
+    run_export(qwen_request(model=_qwen35_4b_trained(tmp_path), recipes=("dynamic_wi8_afp32",)))
+
+    assert [r.timeout for r in toolchain.repacks] == [4321]

@@ -1238,7 +1238,9 @@ def export_lora_base(request: LoraBaseRequest, events: EventStream | None = None
     )
 
     if exported.gpu_activation is None:
-        repack = export.repack_bundle(artifact, request.env)
+        repack = export.repack_bundle(
+            artifact, request.env, timeout=export.repack_timeout_for(artifact)
+        )
         result.record["gpu_activation"] = {"declared": repack.declared, "note": repack.note}
         if repack.broken:
             checks.add(

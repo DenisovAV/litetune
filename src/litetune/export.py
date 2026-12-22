@@ -252,6 +252,20 @@ def describe_gpu_activation(value: str | None) -> str:
 # seconds. Charged against the recipe's export timeout at the call site so a
 # `--timeout-s` bound holds for export and repack together.
 REPACK_TIMEOUT_S = 300
+# The repack reads and writes the whole bundle several times, so its ceiling grows with
+# the file: the repack of Qwen3.5-4B's float bundle, about 16 GB, did not finish within
+# 300 s (2026-12-22, lora_project/measurements/2026-12-22-qwen35-4b-tools).
+REPACK_SECONDS_PER_GIB = 120
+
+
+def repack_timeout_for(artifact: Path) -> int:
+    """The repack's ceiling for `artifact`: `REPACK_TIMEOUT_S`, and more for a larger file."""
+    try:
+        size = artifact.stat().st_size
+    except OSError:
+        return REPACK_TIMEOUT_S
+    return REPACK_TIMEOUT_S + int(REPACK_SECONDS_PER_GIB * size / 2**30)
+
 
 # Measured: a 285,577,392-byte artifact in 122 s on CPU for a 270M checkpoint.
 # The ceiling is an order of magnitude above that so a larger checkpoint is not
@@ -4287,9 +4301,9 @@ def _export_recipe_staged(
         # A type, a config or a stop token the family needs is not cut short by what the
         # export used.
         timeout=(
-            REPACK_TIMEOUT_S
+            repack_timeout_for(artifact)
             if wanted_type or wanted_config is not None or wanted_stops
-            else min(REPACK_TIMEOUT_S, remaining)
+            else min(repack_timeout_for(artifact), remaining)
         ),
         read_template=True,
         # A picture bundle keeps the vision constraints the exporter wrote.
