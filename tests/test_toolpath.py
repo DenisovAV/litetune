@@ -140,11 +140,16 @@ def _run(
     runtime: FakeRuntime,
     tmp_path: Path,
     monkeypatch,
-    model_type: str | None | Exception = None,
+    model_type: str | None | Exception = "gemma3",
+    tokenizers: frozenset[str] | Exception = frozenset({"SP_Tokenizer"}),
+    litert_lm: str | None = None,
     **spec_extra,
 ) -> tuple[int, Path]:
     """Run the real script against a fake runtime; `model_type` is the model type
-    the bundle's LlmMetadata is read to carry, or what reading it raises."""
+    the bundle's LlmMetadata is read to carry, or what reading it raises;
+    `tokenizers` the same for the tokenizer sections its header lists. `litert_lm`,
+    when given, is the version `runtime_version()` reports; otherwise it reports
+    what is installed here, which is none."""
     fake = _fake_litert_lm(runtime)
     monkeypatch.setitem(sys.modules, "litert_lm", fake)
     monkeypatch.setitem(sys.modules, "litert_lm.interfaces", fake.interfaces)
@@ -174,7 +179,15 @@ def _run(
             raise model_type
         return model_type
 
+    def read_header(path):
+        if isinstance(tokenizers, Exception):
+            raise tokenizers
+        return set(tokenizers)
+
     script["bundle_model_type"] = read_type
+    script["tokenizer_sections"] = read_header
+    if litert_lm is not None:
+        script["runtime_version"] = lambda: litert_lm
     code = script["main"]()
     return code, out
 
@@ -339,13 +352,127 @@ def test_the_grammar_off_mode_runs_on_a_bundle_typed_lfm2(tmp_path, monkeypatch)
     assert code == 0 and out.exists()
 
 
-@pytest.mark.parametrize("model_type", ["function_gemma", "gemma4", None])
-def test_another_model_type_leaves_the_grammar_to_the_tokenizer(model_type, tmp_path, monkeypatch):
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma3n", "function_gemma", "gemma4"])
+@pytest.mark.parametrize("litert_lm", ["0.21.0", "0.20.0"])
+def test_a_type_whose_reader_builds_the_grammar_is_measured_grammar_on(
+    model_type, litert_lm, tmp_path, monkeypatch
+):
+    """The readers of LiteRT-LM 0.21.0 that override CreateConstraint, with a
+    SentencePiece tokenizer on a runtime that needs one."""
     runtime = FakeRuntime(replies=[_reply("set_colour", {})])
 
-    code, out = _run(runtime, tmp_path, monkeypatch, model_type=model_type, constrained=True)
+    code, out = _run(
+        runtime,
+        tmp_path,
+        monkeypatch,
+        model_type=model_type,
+        litert_lm=litert_lm,
+        constrained=True,
+    )
 
     assert code == 0 and out.exists()
+
+
+@pytest.mark.parametrize(
+    ("model_type", "said"),
+    [
+        ("qwen4", "typed qwen4, and LiteRT-LM 0.21.0's reader for that type builds no"),
+        ("minicpm5", "typed minicpm5, and LiteRT-LM 0.21.0's reader for that type builds no"),
+        ("fast_vlm", "typed fast_vlm, and LiteRT-LM 0.21.0's reader for that type builds no"),
+        ("generic_model", "typed generic_model, and LiteRT-LM's generic reader has no grammar"),
+        ("qwen3", "typed qwen3, and LiteRT-LM's Qwen reader"),
+        (None, "typed nothing, and LiteRT-LM 0.21.0's reader for that type builds no"),
+    ],
+)
+def test_any_other_type_is_refused_the_grammar_on_mode_by_name(
+    model_type, said, tmp_path, monkeypatch, capsys
+):
+    """An allowlist: a reader that does not override CreateConstraint answers
+    UNIMPLEMENTED, which 0.21.0's conversation takes as no constraint, so the rows
+    would be the grammar-off run reported as grammar on."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(
+        runtime, tmp_path, monkeypatch, model_type=model_type, litert_lm="0.21.0", constrained=True
+    )
+
+    assert code == SCRIPT["CREATE_REFUSED"]
+    assert not out.exists() and runtime.conversations == []
+    assert said in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("litert_lm", ["0.20.0", "0.17.1", None])
+def test_before_0_21_a_bundle_with_no_sentencepiece_tokenizer_is_refused_grammar_on(
+    litert_lm, tmp_path, monkeypatch, capsys
+):
+    """v0.17.1 through v0.20.0 build the grammar only from a SentencePiece tokenizer and,
+    where there is none, log a warning and decode without it. On a runtime whose version
+    was not read, the same."""
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(
+        runtime,
+        tmp_path,
+        monkeypatch,
+        tokenizers=frozenset({"HF_Tokenizer_Zlib"}),
+        litert_lm=litert_lm,
+        constrained=True,
+    )
+
+    assert code == SCRIPT["CREATE_REFUSED"]
+    assert not out.exists() and runtime.conversations == []
+    err = capsys.readouterr().err
+    assert "no SentencePiece tokenizer (HF_Tokenizer_Zlib)" in err
+    assert (f"litert-lm {litert_lm}, older than 0.21.0" if litert_lm else "not read") in err
+
+
+@pytest.mark.parametrize("litert_lm", ["0.21.0", "0.22.0.dev20261221"])
+def test_from_0_21_the_tokenizer_does_not_decide_the_grammar_on_mode(
+    litert_lm, tmp_path, monkeypatch
+):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(
+        runtime,
+        tmp_path,
+        monkeypatch,
+        tokenizers=OSError("never read"),
+        litert_lm=litert_lm,
+        constrained=True,
+    )
+
+    assert code == 0 and out.exists()
+
+
+def test_the_grammar_off_mode_does_not_need_a_sentencepiece_tokenizer(tmp_path, monkeypatch):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, out = _run(
+        runtime,
+        tmp_path,
+        monkeypatch,
+        tokenizers=frozenset({"HF_Tokenizer_Zlib"}),
+        litert_lm="0.20.0",
+        constrained=False,
+    )
+
+    assert code == 0 and out.exists()
+
+
+def test_a_header_that_cannot_be_read_does_not_pass_as_grammar_on(tmp_path, monkeypatch, capsys):
+    runtime = FakeRuntime(replies=[_reply("set_colour", {})])
+
+    code, _ = _run(
+        runtime,
+        tmp_path,
+        monkeypatch,
+        tokenizers=OSError("truncated"),
+        litert_lm="0.20.0",
+        constrained=True,
+    )
+
+    assert code == SCRIPT["CREATE_REFUSED"]
+    assert "OSError: truncated" in capsys.readouterr().err
 
 
 def test_a_model_type_that_cannot_be_read_does_not_pass_as_grammar_on(
@@ -619,20 +746,21 @@ def test_a_reason_litetune_does_not_read_is_the_runtimes_last_word(log, reason):
 @pytest.mark.parametrize("where", ["log", "raised"])
 @pytest.mark.parametrize("quote", [True, False])
 def test_the_grammars_own_refusal_is_named_not_quoted(where, quote):
-    """0.21.0's refusal when a Gemma reader cannot build its tool-call grammar
-    (`llg_constraint_provider.cc:287`) is named as the grammar's on any runtime
-    version, unread as the model's (kind `other`), and its detail is not kept."""
+    """0.21.0's sentence when the LLGuidance provider cannot build one message's
+    tool-call constraint (`llg_constraint_provider.cc:252-254`, returned through
+    `conversation.cc:733-737`) is named as the grammar's on any runtime version,
+    unread as the model's (kind `other`), and its detail is not kept."""
     reason_of = _exec(_TOOL_PATH_SCRIPT, "toolpath_script_under_test")["reason_of"]
     said = (
-        "E1222 10:00:00.000000 4242 conversation.cc:756] Failed to create the LLGuidance "
-        "tool call constraint provider: detail_from_the_runtime\n"
+        "E1222 10:00:00.000000 4242 conversation.cc:737] INTERNAL: Failed to create "
+        "LLGuidance constraint: detail_from_the_runtime\n"
     )
     log, raised = (said, "") if where == "log" else ("", said)
 
     kind, reason = reason_of(log, quote, raised)
 
     assert kind == "other"
-    assert reason == "the runtime could not build its tool-call grammar (LLGuidance)"
+    assert reason == "the runtime could not build this reply's tool-call grammar (LLGuidance)"
 
 
 def test_a_conversation_that_cannot_be_created_ends_the_run(tmp_path, monkeypatch):
@@ -2315,20 +2443,26 @@ def _fake_builder_with(monkeypatch, sections: list[str]):
 
 
 @pytest.mark.parametrize(
-    "sections",
-    [["SP_Tokenizer"], ["SP_Tokenizer", "HF_Tokenizer_Zlib"], ["HF_Tokenizer_Zlib"], []],
+    ("sections", "refused"),
+    [
+        (["SP_Tokenizer"], False),
+        (["SP_Tokenizer", "HF_Tokenizer_Zlib"], False),
+        (["HF_Tokenizer_Zlib"], True),
+        ([], True),
+    ],
 )
-def test_the_tokenizer_does_not_decide_the_grammar_mode(monkeypatch, sections):
-    """From LiteRT-LM 0.21.0 the Gemma readers build their tool-call grammar through
-    LLGuidance from whichever tokenizer the bundle carries, so a bundle with no
-    SentencePiece tokenizer is no longer refused the grammar-on mode, read through the
-    real header. An unknown section type (99) is skipped, not fatal."""
+def test_the_real_header_read_decides_the_grammar_mode_before_0_21(monkeypatch, sections, refused):
+    """Found by mutation: every other test replaces `tokenizer_sections`, so a
+    wrong section name refused every SentencePiece bundle with all green. An
+    unknown section type (99) is skipped, not fatal. From 0.21.0 the tokenizer
+    is not read."""
     _fake_builder_with(monkeypatch, sections)
     script = _exec(_TOOL_PATH_SCRIPT, "toolpath_header_read")
+    script["bundle_model_type"] = lambda path: "gemma3"
+    spec = {"constrained": True, "model": "bundle.litertlm"}
 
-    reason = script["grammar_refusal"]({"constrained": True, "model": "bundle.litertlm"})
-
-    assert reason is None
+    assert (script["grammar_refusal"](spec, "0.20.0") is not None) is refused
+    assert script["grammar_refusal"](spec, "0.21.0") is None
 
 
 def _fake_builder_with_metadata(monkeypatch, tmp_path, sections: list[tuple[str, bytes]]):
@@ -2432,8 +2566,9 @@ def test_the_real_header_read_finds_the_model_type(monkeypatch, tmp_path, metada
     script = _exec(_TOOL_PATH_SCRIPT, "toolpath_type_read")
 
     assert script["bundle_model_type"](str(path)) == case
-    refused = script["grammar_refusal"]({"constrained": True, "model": str(path)})
-    assert (refused is not None and "typed lfm2" in refused) is (case == "lfm2")
+    refused = script["grammar_refusal"]({"constrained": True, "model": str(path)}, "0.21.0")
+    assert refused is not None
+    assert ("typed lfm2" in refused) is (case == "lfm2")
 
 
 def test_a_metadata_section_past_the_end_of_the_file_is_not_read(monkeypatch, tmp_path):
