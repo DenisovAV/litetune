@@ -63,8 +63,8 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   ends where the checkpoint's template ends it; `convert litertlm` refuses a bundle that
   does not carry any of these;
 - for a checkpoint with a SentencePiece `tokenizer.model`, a SentencePiece
-  tokenizer section rather than an HF one, which would lose FST-constrained
-  decoding: `tune` copies the file back beside the checkpoint and records in
+  tokenizer section rather than an HF one, with which LiteRT-LM through 0.20.0
+  lost FST-constrained decoding: `tune` copies the file back beside the checkpoint and records in
   `metrics.json` whether it managed to;
 - `prefer_activation_type = fp32`, which `convert litertlm` writes into every
   bundle that does not already declare one: without it the GPU text executor
@@ -367,7 +367,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
-  (`onnx-export`: torch 2.15.0, transformers 5.26.0, onnxruntime 1.32.0); Python 3.12–3.14.
+  (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -830,7 +830,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --weights int
 - **Linux x86-64 only**, with the Debian packages `libc++1` and `libatomic1`. The first
   run builds the `npu-qualcomm` environment, which downloads Qualcomm's QAIRT
   2.53.0.261127 while it installs ai-edge-litert-sdk-qualcomm 2.5.0. A compile took
-  16 min for two SoCs, the graft included, on 32 vCPUs.
+  276–563 s per SoC (`compile_s` in each SoC's `convert.json`, 2026-12-22).
 - **What it checks:** every signature (128, 256, 512 and 1024 tokens, Google's four)
   compiled to one `DISPATCH_OP`, all of them over one QNN context no larger than twice
   the encoder's weight bytes, stamped for the SoC, its inputs and outputs unchanged; the
@@ -859,9 +859,9 @@ litetune verify --model ./out/int8-npu-PTL/model.litertlm --reference ./tuned/mo
   --data ./split/heldout.jsonl --backend npu --with-base
 ```
 
-- **The machine:** Windows x86-64; Python 3.12 exactly for `convert litertlm`: its compile
-  environment pins numpy 2.5.4, which has no wheel below 3.12, and its pack environment
-  numpy 2.0.2, which has none from 3.13; network access to PyPI and OpenVINO's archive
+- **The machine:** Windows x86-64; Python 3.12 to 3.14 for `convert litertlm`: its compile
+  environment pins numpy 2.5.4 and its pack environment numpy 2.5.5, neither of which has a
+  wheel below 3.12 (the measured runs used 3.12); network access to PyPI and OpenVINO's archive
   (`convert litertlm`) and to GitHub and Hugging Face (`verify`). Elsewhere both are refused. The run
   needs the NPU generation the file was compiled for, read from the NPU's PCI id, and
   refuses another. litetune started from a session over `ssh` reached the NPU on

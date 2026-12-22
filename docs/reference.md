@@ -31,7 +31,7 @@ and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
 `litert-lm-api` included, and `py3-none-any` for the rest. So does `convert litertlm` for an
-EmbeddingGemma 2 checkpoint, `--npu PTL|LNL` included (Python 3.12 exactly there),
+EmbeddingGemma 2 checkpoint, `--npu PTL|LNL` included (Python 3.12 to 3.14 there),
 because its environment does not install `litert-torch`: on a Panther Lake and a
 Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights int8 --npu`
 wrote a text checkpoint's file

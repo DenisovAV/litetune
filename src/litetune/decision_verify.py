@@ -146,10 +146,11 @@ THIN_OUT_OF_SCOPE = 10
 
 NO_TWIN = (
     "no --float-twin was given, so the runtime's per-token scores were not compared with the "
-    "reference's on a float32 export of this checkpoint. The method the self-check picked was "
-    "measured within 4.2e-5 nats of PyTorch on a Gemma 3 checkpoint's float32 export on "
-    'LiteRT-LM {runtime} (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"); convert litertlm with '
-    "--recipe none as well and pass that file to check it on this checkpoint"
+    "reference's on a float32 export of this checkpoint. On LiteRT-LM 0.21.0 the method the "
+    "self-check picked was measured within 2.96e-05 nats of PyTorch on gemma-3-270m-it's "
+    "float32 export and within 1.74e-04 on Qwen3-0.6B's (MEASUREMENTS.md, \"On LiteRT-LM "
+    '0.21.0"); convert litertlm with --recipe none as well and pass that file to check it on '
+    "this checkpoint"
 )
 TEMPERATURE_CARRIED = (
     "the temperature and the threshold were fitted on the reference's calibration scores and "
@@ -1053,8 +1054,8 @@ def verify_decision(
             "(2026-10-16); this family's load time is not measured"
         )
     # The rewind method was measured against PyTorch on Gemma 3's caches:
-    # mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1 and 0.20.0
-    # (MEASUREMENTS.md, "On LiteRT-LM 0.20.0"). On another family only its own
+    # mode `once` on 0.18.0 (2026-10-16), mode `plain` on 0.19.1, 0.20.0 and 0.21.0
+    # (MEASUREMENTS.md, "On LiteRT-LM 0.21.0"). On another family only its own
     # float twin shows it holds.
     if job.family != DECISION_FAMILY:
         if job.float_twin is None:
@@ -1734,7 +1735,7 @@ def verify_decision(
     runtime_version = (eng.report.get("runtime") or {}).get("litert-lm")
     if job.float_twin is None:
         if runtime_version == MEASURED_RUNTIME and mode == "plain":
-            state.limitations.append(NO_TWIN.format(runtime=MEASURED_RUNTIME))
+            state.limitations.append(NO_TWIN)
         elif runtime_version == MEASURED_RUNTIME:
             state.add(
                 Check.unchecked(

@@ -1325,7 +1325,7 @@ def _add_convert(sub) -> None:
             f"One of {', '.join(NPU_SOCS)}. {', '.join(VLA_NPU_SOCS)} (a SmolVLA policy, on Linux "
             "x86-64): the policy compiled in float16 for that robot board's NPU, into "
             "<output-dir>/npu-<SOC>/model.tflite with its own convert.json. PTL or LNL (an "
-            "embedding checkpoint, on Windows x86-64 with Python 3.12 exactly): the int8 graft's "
+            "embedding checkpoint, on Windows x86-64 with Python 3.12 to 3.14): the int8 graft's "
             "text encoder compiled for that Intel NPU -- RMSNorm rewritten to stay inside "
             "float16, ai-edge-litert 2.3.0 and "
             "ai-edge-litert-sdk-intel 2.3.0 in a stage environment of their own, weight "

@@ -925,7 +925,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --for-base's naming the record the adapter carries, and --lora-slots' taking a Hugging Face
     cache snapshot directory, and --timeout-s's default growing with a local checkpoint's
     weights, and --train-metrics' naming the type the exporter gives FunctionGemma now, and
-    --npu's taking a SmolVLA policy for QCS8275, and --timeout-s' default for one."""
+    --npu's taking a SmolVLA policy for QCS8275, and --timeout-s' default for one, and
+    --npu's Intel compile on Python 3.12 to 3.14 once the pack environment's numpy moved
+    to 2.5.5."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

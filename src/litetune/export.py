@@ -1367,7 +1367,9 @@ def vocab_file_repair(model_dir: Path) -> tuple[bool, str | None, dict[str, Any]
     exporter's SentencePiece branch fires at all: transformers 5.x stopped
     writing `tokenizer.model` and the tokenizer classes stopped exposing
     `vocab_file`, so without it every bundle silently gets an HF tokenizer
-    section and loses FST-constrained decoding.
+    section, which through LiteRT-LM 0.20.0 lost FST-constrained decoding (from
+    0.21.0 the Gemma readers build the grammar through LLGuidance from either
+    tokenizer, `toolpath.grammar_refusal`).
 
     An absolute path is correct exactly where it was written and wrong
     everywhere else. Train on one machine and convert on another -- or in a
