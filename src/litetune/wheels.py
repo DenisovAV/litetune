@@ -2628,8 +2628,8 @@ _RELEASES = (
         source_build_on=linux_x86_64,
         source_build=(
             "it is published as a source distribution only, and its setup.py downloads QAIRT "
-            "2.53.0.261127 from Qualcomm's software center and LiteRT's 2026-12-21 nightly compiler plugin "
-            "while it builds"
+            "2.53.0.261127 from Qualcomm's software center and LiteRT's 2026-12-21 nightly "
+            "compiler plugin while it builds"
         ),
     ),
     Release(

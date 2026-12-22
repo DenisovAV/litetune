@@ -177,7 +177,7 @@ def test_every_escape_the_runtime_reads_delimits_a_string(escape, value):
     first of either. Reading only one would score as correct a string the
     runtime cuts short."""
     assert parse_call(f"call:set{{s:{escape}a,b{escape}}}").raw == {"s": value}
-    assert parse_call("call:set{s:<escape>a<|\"|>b<escape>}") is None
+    assert parse_call('call:set{s:<escape>a<|"|>b<escape>}') is None
 
 
 def test_ctrl46_is_text_inside_a_string():

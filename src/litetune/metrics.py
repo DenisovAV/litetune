@@ -76,7 +76,8 @@ def rows_to_resolve(threshold: float) -> int | None:
 # one of the words its earlier rules take (`call`, `true`, `false`, `null`, or an
 # exponent like `e5` or `e-3`, which lexes as a number); an escape is either of two
 # spellings, `<escape>` and `<|"|>` (v0.21.0; v0.17.1 to v0.20.2 read `<ctrl46>` as a third,
-# which commit 7ee9bdb7 removed, so inside a string it is now text); and a number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
+# which commit 7ee9bdb7 removed, so inside a string it is now text); and a number is
+# `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
 # `INT : '0' | [1-9][0-9]*` -- no leading zero, ASCII digits only where Python's
 # `\d` takes any script's, and a fraction and an exponent never together. After
 # a value comes a comma and another pair, or the closing brace; a key given twice
