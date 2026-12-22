@@ -1134,6 +1134,48 @@ def test_only_the_measured_context_lines_count(line):
     assert e["qnn_contexts"] == 0
 
 
+def test_the_runner_packages_the_two_libraries_of_the_native_archive():
+    """LiteRT-LM and its Qualcomm dispatch: native-v0.21.0 has no constraint provider library
+    any more, and every library the runner packages is one the APK is checked for."""
+    assert set(npu_qualcomm.NATIVE_LIBRARIES) == {"libLiteRtLm.so", "libLiteRtDispatch_Qualcomm.so"}
+    assert set(npu_qualcomm.NATIVE_LIBRARIES) <= set(APK_LIBRARIES)
+
+
+@pytest.mark.parametrize("tag", ["litetune-runner", "tflite", "dev.litetune.runner"])
+def test_a_signature_only_litert_logged_is_evidence(tag):
+    """Found in review: the runner logs the runtime's errors, which can quote the model, and
+    a rejected reply naming a signature, followed by a QNN context line, read as that
+    signature dispatched to the NPU. Only LiteRT's own tag counts for the dispatch."""
+    text = (
+        f"10-31 04:43:15.342 16591 16606 E {tag}: send_message failed (status 13): "
+        "DispatchDelegate::Initialize PRIVATE_MODEL_TEXT\n"
+        f"10-31 04:43:15.343 16591 16606 E {tag}: Creating new QNN context for bytecode 0x1\n"
+        f"10-31 04:43:15.344 16591 16606 E {tag}: Loaded qnn shared library\n"
+        f"10-31 04:43:15.345 16591 16606 E {tag}: Loading shared library: "
+        "/x/libLiteRtDispatch_Qualcomm.so\n"
+    )
+    e = qualcomm_npu_evidence(text, 16591)
+    assert e["dispatch_signatures"] == [] and e["npu_signatures"] == []
+    assert e["qnn_contexts"] == 0 and e["qnn_loaded"] is False
+    assert e["dispatch_library"] is None
+    assert e["log_lines"] == 4, "the lines are the process's; they are not evidence"
+    litert = text.replace(f" E {tag}: ", " I litert  : ")
+    e = qualcomm_npu_evidence(litert, 16591)
+    assert e["npu_signatures"] == ["PRIVATE_MODEL_TEXT"] and e["qnn_loaded"] is True
+    assert e["dispatch_library"] == "/x/libLiteRtDispatch_Qualcomm.so"
+
+
+def test_the_runners_own_lines_open_no_dsp_session():
+    line = (
+        "11-04 16:21:29.433 14721 14735 {level} {tag}: vendor/qcom/proprietary/adsprpc/src/"
+        "fastrpc_apps_user.c:3948: Created user PD on domain 3, dbg_trace 0x0\n"
+    )
+    own = line.format(level="E", tag="litetune-runner")
+    app = line.format(level="I", tag="dev.litetune.runner")
+    assert qualcomm_npu_evidence(own, 14721)["dsp_session"] is False
+    assert qualcomm_npu_evidence(app, 14721)["dsp_session"] is True
+
+
 def test_a_failed_install_is_kept_even_when_adb_exits_0(phone, tmp_path, monkeypatch):
     real = phone._answer
 

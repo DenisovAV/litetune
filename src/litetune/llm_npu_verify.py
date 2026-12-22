@@ -533,14 +533,26 @@ def _no_reply(row: PhoneRow) -> str:
     return f"the runtime gave no reply{said}: {kind}, {reason}"
 
 
-# The runner's error for a failed call: `<call> failed (status <code>)`, then, from LiteRT-LM
-# 0.21.0, ": " and the runtime's last error message (c/error_reporter.h), which can quote the
-# model's own text -- a tool call the parser could not read. Only the call and the status are
-# kept; the whole of it goes to `reason_of` as `raised`, which reads it and keeps none of it.
-_CALL_AND_STATUS = re.compile(r"^\w+ (?:failed \(status -?\d+\)|returned NULL)")
+# The runner's error for a failed call: `<call> failed (status <code>)` -- the status code
+# of C API 1.0.0, first released in LiteRT-LM 0.19.0 (c/error_reporter.h) -- then ": " and
+# the runtime's last error message, which can quote the model's own text: a tool call the
+# parser could not read. Only the call and the status are kept; the whole of it goes to
+# `reason_of` as `raised`, which reads it and keeps none of it.
+_CALL_AND_STATUS = re.compile(r"^\w+ failed \(status -?\d+\)")
+# The sentences the runner writes itself (DeviceRunTest.kt, llm_shim.cpp), which carry no
+# runtime message and so no model text, kept whole.
+_RUNNER_SAID = re.compile(
+    r"the reply is not valid UTF-8"
+    r"|dlopen: [^\n]*"
+    r"|missing symbol \w+"
+    r"|the library's C API is -?\d+\.-?\d+\.-?\d+, not \d+\.x"
+    r"|\w+ gave no string"
+)
 
 
 def _call_and_status(error: str) -> str:
+    if _RUNNER_SAID.fullmatch(error):
+        return error
     found = _CALL_AND_STATUS.match(error)
     return found.group(0) if found else "the runner's error is not kept: it can quote the model"
 

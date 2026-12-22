@@ -324,6 +324,9 @@ class DeviceRunTest {
         Llm.setLogLevel(3)
         try {
             val bos = Llm.startToken(h)
+            // -2 is a failed call, not an absent start token: read as absent, every rendering
+            // comparison would run on a session prefix the runtime may not use.
+            if (bos == -2) throw Refused("the runtime did not give its start token: " + Llm.lastError())
             val bosText = if (bos >= 0) {
                 Llm.detokenize(h, intArrayOf(bos))
                     ?: throw Refused("the runtime did not detokenize its start token: " + Llm.lastError())

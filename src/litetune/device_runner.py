@@ -110,6 +110,23 @@ SKEL_OPENED = re.compile(
 RAW_NORM_TOLERANCE = 1e-4
 # One line of `logcat -v threadtime`: date, time, pid, tid, level, tag.
 LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFS]\s")
+# The same line's tag: what follows the level, up to the padded " : " logcat ends it with.
+LOGCAT_TAG = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+[VDIWEFS]\s+(.*?)\s*: ")
+# The tag LiteRT's own lines carry: every dispatch, QNN-context, dispatch-library and QNN-load
+# line of the measured logcats (tests/fixtures/qualcomm-npu-logcat) is under it. Those four
+# kinds of evidence are read from its lines alone. FastRPC's lines are under the process's
+# own name instead, so they are read from any tag but the runner's.
+RUNTIME_TAG = "litert"
+# The tag the runner writes its own lines under (DeviceRunTest.kt's TAG, the shims' TAG). The
+# runner reports the runtime's errors, which can quote the model's text, so no line of it is
+# evidence: a reply naming a signature would otherwise read as that signature dispatched.
+RUNNER_TAG = "litetune-runner"
+
+
+def logcat_tag(line: str) -> str | None:
+    """The tag of one `logcat -v threadtime` line, or None for a line not in that shape."""
+    m = LOGCAT_TAG.match(line)
+    return m.group(1) if m is not None else None
 
 
 def logcat_lines_of(log: str | None, pid: int) -> list[str]:
@@ -127,7 +144,9 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
     signatures the dispatch initialised, `npu_signatures` -- those whose own Initialize was
     followed, before the next signature's, by a QNN context -- how many QNN contexts were
     created or reused, the dispatch library it loaded, and whether QNN was loaded and a DSP
-    session opened. Nothing for a `pid` that is not an int."""
+    session opened. The dispatch, QNN and dispatch-library lines count under LiteRT's tag
+    only (`RUNTIME_TAG`), and no line under the runner's own (`RUNNER_TAG`) counts at all.
+    Nothing for a `pid` that is not an int."""
     lines = logcat_lines_of(log, pid) if isinstance(pid, int) else []
     current: str | None = None
     seen: set[str] = set()
@@ -136,16 +155,25 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
     dispatch: str | None = None
     skel_files: list[str] = []
     skel_opened: set[str] = set()
+    qnn_loaded = dsp_session = False
     for line in lines:
-        if (m := DISPATCH_INIT.search(line)) is not None:
+        tag = logcat_tag(line)
+        if tag is None or tag == RUNNER_TAG:
+            continue
+        runtime = tag == RUNTIME_TAG
+        if runtime and (m := DISPATCH_INIT.search(line)) is not None:
             current = m.group(1)
             seen.add(current)
-        elif QNN_CONTEXT.search(line):
+        elif runtime and QNN_CONTEXT.search(line):
             contexts += 1
             if current is not None:
                 done.add(current)
-        elif dispatch is None and (m := QUALCOMM_DISPATCH_LOAD.search(line)) is not None:
+        elif runtime and dispatch is None and (m := QUALCOMM_DISPATCH_LOAD.search(line)):
             dispatch = m.group(1)
+        elif runtime and QNN_LOADED.search(line):
+            qnn_loaded = True
+        elif DSP_SESSION.search(line):
+            dsp_session = True
         elif (m := SKEL_FILE.search(line)) is not None:
             if (path := str(PurePosixPath(m.group(1)))) not in skel_files:
                 skel_files.append(path)
@@ -157,8 +185,8 @@ def qualcomm_npu_evidence(log: str | None, pid: object) -> dict[str, Any]:
         "dispatch_signatures": sorted(seen),
         "npu_signatures": sorted(done),
         "dispatch_library": dispatch,
-        "qnn_loaded": any(QNN_LOADED.search(line) for line in lines),
-        "dsp_session": any(DSP_SESSION.search(line) for line in lines),
+        "qnn_loaded": qnn_loaded,
+        "dsp_session": dsp_session,
         "skel_files": skel_files,
         "skel_opened": sorted(skel_opened),
     }

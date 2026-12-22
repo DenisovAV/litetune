@@ -8,10 +8,12 @@
 // conversation, send, benchmark; with the rendering calls litetune's host rendering check
 // makes (rendering.py, `runtime_ids`): render_message_to_string, the start token and
 // tokenize. Every signature below is the one LiteRT-LM v0.21.0's c/engine.h and
-// c/conversation.h declare: since that release (C API 1.0.0, c/error_reporter.h, "Return
-// Shape") every call that can fail returns a LiteRtLmStatusCode, 0 for OK, and hands its
-// result through a trailing out-parameter; the message of a failure is
-// litert_lm_get_last_error_message() on the same thread. Destructors still return void.
+// c/conversation.h declare. Since C API 1.0.0 (c/error_reporter.h, "Return Shape"), first
+// released in LiteRT-LM 0.19.0 (version.bzl's C_API_VERSION; 0.21.0's is 1.2.0), every call
+// that can fail returns a LiteRtLmStatusCode, 0 for OK, and hands its result through a
+// trailing out-parameter; the message of a failure is litert_lm_get_last_error_message() on
+// the same thread. Destructors still return void. The runner moved to it from
+// native-v0.18.0-h, whose library predates that C API.
 #include <dlfcn.h>
 #include <jni.h>
 #include <android/log.h>
@@ -32,11 +34,20 @@ struct TokenizeResult; struct DetokenizeResult; struct TokenUnion;
 // LiteRtLmStatusCode crosses the ABI as a non-negative int (c/error_reporter.h).
 using Status = int;
 constexpr Status kOk = 0;
-constexpr int kTokenUnionTypeIds = 1;  // kLiteRtLmTokenUnionTypeIds
-constexpr int kSamplerTypeTopK = 1;    // kLiteRtLmSamplerTypeTopK
+constexpr int kTokenUnionTypeString = 0;  // kLiteRtLmTokenUnionTypeString
+constexpr int kTokenUnionTypeIds = 1;     // kLiteRtLmTokenUnionTypeIds
+constexpr int kSamplerTypeTopK = 1;       // kLiteRtLmSamplerTypeTopK
+// The C API major version every signature below is written for. A library of another major
+// is ABI-incompatible (c/engine.h, litert_lm_get_api_version), and one older than 1.0.0 does
+// not export litert_lm_get_api_version at all.
+constexpr int kApiMajor = 1;
 
 struct Api {
   void* handle = nullptr;
+  // Set only once every symbol below has resolved: a load that failed part-way is retried,
+  // not taken for a loaded library.
+  bool loaded = false;
+  Status (*api_version)(int*, int*, int*);
   const char* (*last_error)();
   Status (*set_min_log_level)(int);
   Status (*settings_create)(const char*, const char*, const char*, const char*, Settings**);
@@ -102,21 +113,36 @@ bool sym(F& f, const char* name) {
 }
 
 // True when `status` is OK; otherwise g_error names the call, the code and the runtime's
-// message for it.
+// message for it. Only the call and the code are logged: the runtime's message can quote
+// the model's own text (a reply its parser rejected), and the host reads this process's
+// logcat lines for its NPU evidence and for each prompt's log.
 bool ok(Status status, const char* call) {
   if (status == kOk) return true;
+  std::string head = std::string(call) + " failed (status " + std::to_string(status) + ")";
+  LOGE("%s", head.c_str());
   const char* why = g.last_error ? g.last_error() : nullptr;
-  g_error = std::string(call) + " failed (status " + std::to_string(status) + ")" +
-            (why && *why ? std::string(": ") + why : std::string());
+  g_error = head + (why && *why ? std::string(": ") + why : std::string());
+  return false;
+}
+
+// The library's C API version, checked before any other call (c/engine.h).
+bool compatible() {
+  if (!sym(g.api_version, "litert_lm_get_api_version")) return false;
+  int major = -1, minor = -1, patch = -1;
+  if (!ok(g.api_version(&major, &minor, &patch), "get_api_version")) return false;
+  if (major == kApiMajor) return true;
+  g_error = "the library's C API is " + std::to_string(major) + "." + std::to_string(minor) +
+            "." + std::to_string(patch) + ", not " + std::to_string(kApiMajor) + ".x";
   LOGE("%s", g_error.c_str());
   return false;
 }
 
 bool load(const char* path) {
-  if (g.handle) return true;
-  g.handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+  if (g.loaded) return true;
+  if (!g.handle) g.handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
   if (!g.handle) { g_error = std::string("dlopen: ") + dlerror(); LOGE("%s", g_error.c_str()); return false; }
-  return sym(g.last_error, "litert_lm_get_last_error_message") &&
+  g.loaded = compatible() &&
+         sym(g.last_error, "litert_lm_get_last_error_message") &&
          sym(g.set_min_log_level, "litert_lm_set_min_log_level") &&
          sym(g.settings_create, "litert_lm_engine_settings_create") &&
          sym(g.settings_delete, "litert_lm_engine_settings_delete") &&
@@ -169,6 +195,7 @@ bool load(const char* path) {
          sym(g.bench_prefill_tps_at, "litert_lm_benchmark_info_get_prefill_tokens_per_sec_at") &&
          sym(g.bench_decode_tps_at, "litert_lm_benchmark_info_get_decode_tokens_per_sec_at") &&
          sym(g.bench_ttft, "litert_lm_benchmark_info_get_time_to_first_token");
+  return g.loaded;
 }
 
 std::string str(JNIEnv* env, jstring s) {
@@ -245,21 +272,31 @@ Java_dev_litetune_runner_Llm_destroy(JNIEnv*, jclass, jlong h) {
   delete hd;
 }
 
-// The start token's id, or -1 when the model has none given as ids (engine.py's
-// `bos_token_id` in the 0.18.0 wheel: the first id of an IDS union, else none). Since 0.21.0
-// an engine without a start token is a success with a NULL token (c/engine.h); a failing call
-// also gives -1, with lastError() naming it.
+// The start token's id; -1 when the engine has none given as ids, which is a successful call
+// that gives no token (c/engine.h: NULL when no start token is configured) or a STRING one
+// (engine.py's `bos_token_id` in the 0.18.0 wheel: the first id of an IDS union, else none);
+// -2 when a call failed or gave what c/engine.h does not describe, with lastError() naming it.
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_litetune_runner_Llm_startToken(JNIEnv*, jclass, jlong h) {
   TokenUnion* u = nullptr;
-  if (!ok(g.start_token(reinterpret_cast<Handle*>(h)->engine, &u), "engine_get_start_token")) return -1;
+  if (!ok(g.start_token(reinterpret_cast<Handle*>(h)->engine, &u), "engine_get_start_token")) return -2;
   if (!u) return -1;
-  int id = -1;
+  int id = -2;
   int type = -1;
-  if (ok(g.union_type(u, &type), "token_union_get_type") && type == kTokenUnionTypeIds) {
-    const int* ids = nullptr;
-    size_t n = 0;
-    if (ok(g.union_ids(u, &ids, &n), "token_union_get_ids") && n > 0 && ids) id = ids[0];
+  if (ok(g.union_type(u, &type), "token_union_get_type")) {
+    if (type == kTokenUnionTypeString) {
+      id = -1;
+    } else if (type != kTokenUnionTypeIds) {
+      g_error = "token_union_get_type gave type " + std::to_string(type);
+    } else {
+      const int* ids = nullptr;
+      size_t n = 0;
+      if (ok(g.union_ids(u, &ids, &n), "token_union_get_ids")) {
+        if (n == 0 || !ids) g_error = "token_union_get_ids gave no ids";
+        else if (ids[0] < 0) g_error = "token_union_get_ids gave a negative id";
+        else id = ids[0];
+      }
+    }
   }
   g.union_delete(u);
   return id;
@@ -371,7 +408,9 @@ Java_dev_litetune_runner_Llm_render(JNIEnv* env, jclass, jlong c, jbyteArray mes
 }
 
 // Blocking send: the runtime's JSON of the reply message (UTF-8), or null when it gave no
-// reply (lastError() carries the runtime's message; the rest is in the log).
+// reply (lastError() carries the runtime's message; the rest is in the log). A successful
+// call that hands back no string is no reply either: c/conversation.h sets the string on
+// success, so a NULL one is not an empty reply.
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_dev_litetune_runner_Llm_send(JNIEnv* env, jclass, jlong c, jbyteArray message) {
   std::string m = fromBytes(env, message);
@@ -386,7 +425,13 @@ Java_dev_litetune_runner_Llm_send(JNIEnv* env, jclass, jlong c, jbyteArray messa
     g.json_delete(r);
     return nullptr;
   }
-  jbyteArray out = bytes(env, s ? s : "");
+  if (!s) {
+    g_error = "json_response_get_string gave no string";
+    LOGE("%s", g_error.c_str());
+    g.json_delete(r);
+    return nullptr;
+  }
+  jbyteArray out = bytes(env, s);
   g.json_delete(r);
   return out;
 }

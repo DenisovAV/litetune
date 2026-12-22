@@ -2,10 +2,12 @@
 // shipped in flutter_edge_ai's native-v0.21.0 libLiteRtLm.so. Ported from the hand-made
 // harnesses of the Qualcomm NPU measurements (measurements/2026-10-31-eg2-npu-aot/harness and
 // 2026-11-04-eg2-image-npu/harness, capi_shim.cpp): the same calls and settings, the GPU path
-// left out. Since LiteRT-LM 0.21.0 (C API 1.0.0, c/error_reporter.h, "Return Shape") every call
-// that can fail returns a LiteRtLmStatusCode, 0 for OK, and hands its result through a
-// trailing out-parameter; the message of a failure is litert_lm_get_last_error_message() on
-// the same thread. Destructors still return void.
+// left out. Since C API 1.0.0 (c/error_reporter.h, "Return Shape"), first released in LiteRT-LM
+// 0.19.0 (version.bzl's C_API_VERSION; 0.21.0's is 1.2.0), every call that can fail returns a
+// LiteRtLmStatusCode, 0 for OK, and hands its result through a trailing out-parameter; the
+// message of a failure is litert_lm_get_last_error_message() on the same thread. Destructors
+// still return void. The runner moved to it from native-v0.18.0-h, whose library predates
+// that C API.
 #include <dlfcn.h>
 #include <jni.h>
 #include <android/log.h>
@@ -23,9 +25,17 @@ struct Settings; struct Engine; struct Options; struct Response; struct InputDat
 // LiteRtLmStatusCode crosses the ABI as a non-negative int (c/error_reporter.h).
 using Status = int;
 constexpr Status kOk = 0;
+// The C API major version every signature below is written for. A library of another major
+// is ABI-incompatible (c/engine.h, litert_lm_get_api_version), and one older than 1.0.0 does
+// not export litert_lm_get_api_version at all.
+constexpr int kApiMajor = 1;
 
 struct Api {
   void* handle = nullptr;
+  // Set only once every symbol below has resolved: a load that failed part-way is retried,
+  // not taken for a loaded library.
+  bool loaded = false;
+  Status (*api_version)(int*, int*, int*);
   const char* (*last_error)();
   Status (*set_min_log_level)(int);
   Status (*settings_create)(const char*, const char*, const char*, const char*, Settings**);
@@ -61,21 +71,35 @@ bool sym(F& f, const char* name) {
 }
 
 // True when `status` is OK; otherwise g_error names the call, the code and the runtime's
-// message for it.
+// message for it. Only the call and the code are logged, as llm_shim.cpp does: the host
+// reads this process's logcat lines for its NPU evidence.
 bool ok(Status status, const char* call) {
   if (status == kOk) return true;
+  std::string head = std::string(call) + " failed (status " + std::to_string(status) + ")";
+  LOGE("%s", head.c_str());
   const char* why = g.last_error ? g.last_error() : nullptr;
-  g_error = std::string(call) + " failed (status " + std::to_string(status) + ")" +
-            (why && *why ? std::string(": ") + why : std::string());
+  g_error = head + (why && *why ? std::string(": ") + why : std::string());
+  return false;
+}
+
+// The library's C API version, checked before any other call (c/engine.h).
+bool compatible() {
+  if (!sym(g.api_version, "litert_lm_get_api_version")) return false;
+  int major = -1, minor = -1, patch = -1;
+  if (!ok(g.api_version(&major, &minor, &patch), "get_api_version")) return false;
+  if (major == kApiMajor) return true;
+  g_error = "the library's C API is " + std::to_string(major) + "." + std::to_string(minor) +
+            "." + std::to_string(patch) + ", not " + std::to_string(kApiMajor) + ".x";
   LOGE("%s", g_error.c_str());
   return false;
 }
 
 bool load(const char* path) {
-  if (g.handle) return true;
-  g.handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+  if (g.loaded) return true;
+  if (!g.handle) g.handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
   if (!g.handle) { g_error = std::string("dlopen: ") + dlerror(); LOGE("%s", g_error.c_str()); return false; }
-  return sym(g.last_error, "litert_lm_get_last_error_message") &&
+  g.loaded = compatible() &&
+         sym(g.last_error, "litert_lm_get_last_error_message") &&
          sym(g.set_min_log_level, "litert_lm_set_min_log_level") &&
          sym(g.settings_create, "litert_lm_embedding_engine_settings_create") &&
          sym(g.settings_delete, "litert_lm_embedding_engine_settings_delete") &&
@@ -98,6 +122,7 @@ bool load(const char* path) {
          sym(g.response_delete, "litert_lm_embedding_response_delete") &&
          sym(g.response_size, "litert_lm_embedding_response_get_size") &&
          sym(g.response_values, "litert_lm_embedding_response_get_values");
+  return g.loaded;
 }
 
 struct Handle { Engine* engine; Options* options; };
@@ -122,6 +147,15 @@ jfloatArray embedOne(JNIEnv* env, Handle* hd, int type, const void* data, size_t
   const float* values = nullptr;
   if (!ok(g.response_size(r, &n), "embedding_response_get_size") ||
       !ok(g.response_values(r, &values), "embedding_response_get_values")) {
+    g.response_delete(r);
+    return nullptr;
+  }
+  // A successful response with no values is not an embedding: refused by name rather than
+  // handed back as an empty vector.
+  if (n == 0 || values == nullptr) {
+    g_error = n == 0 ? "embedding_response_get_size gave 0 values"
+                     : "embedding_response_get_values gave no array";
+    LOGE("%s", g_error.c_str());
     g.response_delete(r);
     return nullptr;
   }

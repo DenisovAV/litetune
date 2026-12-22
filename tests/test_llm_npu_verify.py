@@ -370,8 +370,40 @@ def test_a_send_error_quoting_the_model_is_read_and_not_kept(phone, tmp_path):
     "error, kept",
     [
         ("send_message failed (status 13): any text", "send_message failed (status 13)"),
-        ("send_message returned NULL", "send_message returned NULL"),
-        ("dlopen: x", "the runner's error is not kept: it can quote the model"),
+        ("send_message failed (status 13)", "send_message failed (status 13)"),
+        ("get_api_version failed (status 3): x", "get_api_version failed (status 3)"),
+        # The runner's own sentences carry no runtime message and pass whole.
+        ("the reply is not valid UTF-8", "the reply is not valid UTF-8"),
+        ("dlopen: libLiteRtLm.so: not found", "dlopen: libLiteRtLm.so: not found"),
+        (
+            "missing symbol litert_lm_get_api_version",
+            "missing symbol litert_lm_get_api_version",
+        ),
+        ("the library's C API is 2.0.0, not 1.x", "the library's C API is 2.0.0, not 1.x"),
+        ("json_response_get_string gave no string", "json_response_get_string gave no string"),
+        # Nothing the shims write: not kept.
+        ("send_message returned NULL", "the runner's error is not kept: it can quote the model"),
+        ("Failed to parse tool calls: x", "the runner's error is not kept: it can quote the model"),
+        (
+            "the reply is not valid UTF-8: x",
+            "the runner's error is not kept: it can quote the model",
+        ),
+        ("dlopen: x\nmodel text", "the runner's error is not kept: it can quote the model"),
+        # The first call and status only, never a later one the runtime's message quotes.
+        (
+            "send_message failed (status 13): Failed to parse: x failed (status 2)",
+            "send_message failed (status 13)",
+        ),
+        # A runner sentence is one line of the runner's, whatever it holds: dlopen's error
+        # is dlerror(), a path and a reason, and carries no runtime message.
+        (
+            "dlopen: y send_message failed (status 1)",
+            "dlopen: y send_message failed (status 1)",
+        ),
+        (
+            "the reply was empty: send_message failed (status 1)",
+            "the runner's error is not kept: it can quote the model",
+        ),
     ],
 )
 def test_only_the_call_and_status_of_a_runner_error_are_kept(error, kept):
@@ -502,6 +534,20 @@ def test_an_unread_reason_ends_the_grammar_off_run(phone, tmp_path):
     out = backend.generate(PROMPTS)
     assert all(g.harness_error for g in out)
     assert "the run ended" in backend.unavailable["unconstrained"]
+
+
+def test_a_parse_failure_said_only_in_the_send_error_is_read_and_not_kept(phone, tmp_path):
+    """The kind comes from the runner's error when the log does not repeat it; the error's
+    runtime message, which quotes the model, is in no row."""
+    phone.reply_for = lambda p, c: None
+    phone.no_reply_log = "I0000 nothing"
+    phone.send_error = "send_message failed (status 13): Failed to parse tool calls: MODEL"
+    backend = _tool_backend(phone, tmp_path)
+    backend.generate(PROMPTS)
+    assert "unconstrained" not in backend.unavailable, "scored, not ended"
+    rows = backend.rows["unconstrained"]
+    assert len(rows) == len(PROMPTS) and all(r.kind == "parse" for r in rows)
+    assert not any("MODEL" in (r.error or "") for mode in backend.rows.values() for r in mode)
 
 
 # -- the rendering check ---------------------------------------------------------------------
