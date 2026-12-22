@@ -4319,7 +4319,9 @@ def test_that_refusal_does_not_fire_on_a_family_with_no_tool_channel(
     )
 
     result = run_tune(
-        request_for(model="Qwen/Qwen3.5-4B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
+        request_for(
+            model="Qwen/Qwen3.5-0.8B-Base", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
     )
 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
@@ -4543,12 +4545,13 @@ def test_declarations_for_a_family_litetune_records_no_tool_channel_for_are_refu
     """Found in review: a Qwen split trained with --declarations carried a
     declaration turn in every training prompt, rendered in a way nothing here
     had measured Qwen's runtime to render -- so the candidate would be measured
-    on a prompt it was not trained on. Qwen 3.5 records none still."""
+    on a prompt it was not trained on. A Qwen 3.5 checkpoint whose template is unread, the
+    -Base builds among them, records none still."""
     data, declarations = _functiongemma_split(tmp_path, lambda i: f"answer {i}")
 
     result = run_tune(
         request_for(
-            model="Qwen/Qwen3.5-4B",
+            model="Qwen/Qwen3.5-0.8B-Base",
             data=data,
             prompt_mode=PromptMode.RUNTIME_RENDERED,
             declarations=declarations,
