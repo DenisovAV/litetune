@@ -206,6 +206,9 @@ class FakeAdb:
     # mode's constrained flag; and what the runtime logs while it fails to reply.
     reply_for: Callable[[str, bool], dict[str, Any] | None] | None = None
     no_reply_log: str = "E0000 00:00:00.000000 1 conversation.cc:1] Failed to parse tool calls"
+    # What the runner writes for a send that got no reply: the call, its status and, from
+    # LiteRT-LM 0.21.0, the runtime's last error message (llm_shim.cpp `ok`).
+    send_error: str = "send_message failed (status 13): Failed to parse tool calls"
     # Per side: the runtime refuses to create any conversation, with this reason (the runner
     # then refuses the run); per (side, prompt): it refuses that prompt's conversation only.
     conversation_refused: dict[str, str] = field(default_factory=dict)
@@ -539,9 +542,7 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
                 "render_error": None,
                 "reply": None if reply is None else json.dumps(reply),
                 "conversation_error": refused,
-                "send_error": None
-                if refused or reply is not None
-                else "send_message returned NULL",
+                "send_error": None if refused or reply is not None else phone.send_error,
                 "ms": 100.0 + i,
                 "benchmark": None
                 if refused

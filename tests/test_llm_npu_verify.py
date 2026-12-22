@@ -348,8 +348,34 @@ def test_a_prompt_with_no_reply_is_a_harness_error_not_a_wrong_answer(phone, tmp
     phone.reply_for = lambda p, c: None if p == "Card lost" else _answer(p, c)
     out = llm_npu_verify.NpuTextBackend(phone=_generation(phone, tmp_path)).generate(PROMPTS)
     assert out[0].ok and out[2].ok
-    assert not out[1].ran and "send_message returned NULL" in out[1].harness_error
+    assert not out[1].ran and "(send_message failed (status 13))" in out[1].harness_error
     assert "parse" in out[1].harness_error
+
+
+def test_a_send_error_quoting_the_model_is_read_and_not_kept(phone, tmp_path):
+    # From 0.21.0 the runner's error carries the runtime's last message, which for a call the
+    # parser could not read quotes the model's text; the report keeps the call and status.
+    phone.no_reply_log = "I0000 nothing to read here"
+    phone.send_error = (
+        "send_message failed (status 13): Failed to parse tool calls: SECRET-MODEL-TEXT"
+    )
+    phone.reply_for = lambda p, c: None if p == "Card lost" else _answer(p, c)
+    out = llm_npu_verify.NpuTextBackend(phone=_generation(phone, tmp_path)).generate(PROMPTS)
+    assert "SECRET-MODEL-TEXT" not in out[1].harness_error
+    assert "(send_message failed (status 13))" in out[1].harness_error
+    assert "parse" in out[1].harness_error
+
+
+@pytest.mark.parametrize(
+    "error, kept",
+    [
+        ("send_message failed (status 13): any text", "send_message failed (status 13)"),
+        ("send_message returned NULL", "send_message returned NULL"),
+        ("dlopen: x", "the runner's error is not kept: it can quote the model"),
+    ],
+)
+def test_only_the_call_and_status_of_a_runner_error_are_kept(error, kept):
+    assert llm_npu_verify._call_and_status(error) == kept
 
 
 def test_a_prompt_whose_conversation_was_refused_carries_the_runners_reason(phone, tmp_path):
@@ -471,6 +497,7 @@ def test_a_row_whose_conversation_was_refused_leaves_the_mode_unscored(phone, tm
 def test_an_unread_reason_ends_the_grammar_off_run(phone, tmp_path):
     phone.reply_for = lambda p, c: None
     phone.no_reply_log = "E0000 something else went wrong"
+    phone.send_error = "send_message failed (status 13): something else went wrong"
     backend = _tool_backend(phone, tmp_path)
     out = backend.generate(PROMPTS)
     assert all(g.harness_error for g in out)

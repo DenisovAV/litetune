@@ -528,9 +528,21 @@ def _no_reply(row: PhoneRow) -> str:
     `RUNTIME_VERSION`)."""
     if row.conversation_error is not None:
         return f"the runtime did not create the prompt's conversation: {row.conversation_error}"
-    kind, reason = _script()["reason_of"](row.log, False)
-    said = f" ({row.send_error})" if row.send_error else ""
+    kind, reason = _script()["reason_of"](row.log, False, raised=row.send_error or "")
+    said = f" ({_call_and_status(row.send_error)})" if row.send_error else ""
     return f"the runtime gave no reply{said}: {kind}, {reason}"
+
+
+# The runner's error for a failed call: `<call> failed (status <code>)`, then, from LiteRT-LM
+# 0.21.0, ": " and the runtime's last error message (c/error_reporter.h), which can quote the
+# model's own text -- a tool call the parser could not read. Only the call and the status are
+# kept; the whole of it goes to `reason_of` as `raised`, which reads it and keeps none of it.
+_CALL_AND_STATUS = re.compile(r"^\w+ (?:failed \(status -?\d+\)|returned NULL)")
+
+
+def _call_and_status(error: str) -> str:
+    found = _CALL_AND_STATUS.match(error)
+    return found.group(0) if found else "the runner's error is not kept: it can quote the model"
 
 
 @dataclass
@@ -649,7 +661,7 @@ class NpuToolPathBackend(ToolPathBackend):
                     )
                 )
             else:
-                kind, reason = _script()["reason_of"](r.log, False)
+                kind, reason = _script()["reason_of"](r.log, False, raised=r.send_error or "")
                 rows.append(ToolPathRow(index=r.index, error=reason, kind=kind))
         _refuse_a_mode_with_unread_reasons(rows)
         return rows
