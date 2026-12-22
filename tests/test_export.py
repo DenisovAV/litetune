@@ -5419,8 +5419,10 @@ def test_a_qwen35_4b_tuned_before_the_setting_carries_its_own_template(
     result = run_export(qwen_request(model=_qwen35_4b_trained(tmp_path, thinking=None)))
 
     check = _chat_template_check(result)
-    assert check.observed.get("chosen") != "canonical", check.detail
+    assert check.outcome is Outcome.PASSED, check.detail
+    assert check.observed["chosen"] not in (None, "canonical"), check.detail
     assert "enable_thinking" not in check.observed
+    assert result.exports and all(e.ok for e in result.exports)
 
 
 def test_an_untuned_qwen35_4b_bundle_carries_the_canonical_template(

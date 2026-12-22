@@ -119,9 +119,6 @@ def test_a_decision_on_a_thinking_size_is_refused():
 
 def test_gptq_renders_its_rows_as_training_did():
     assert int4_gptq.rendering_of("Qwen/Qwen3.5-4B", "runtime_rendered")["enable_thinking"] is False
-    assert (
-        int4_gptq.rendering_of("Qwen/Qwen3.5-0.8B", "runtime_rendered")["enable_thinking"] is None
-    )
 
 
 class _Runner:
@@ -201,6 +198,12 @@ def test_verify_hands_nothing_where_the_rule_sets_nothing(tmp_path):
 
     assert "enable_thinking" not in pair.reference._spec_inputs(["p"])
     assert pair.candidate.enable_thinking is None
+    assert "enable_thinking" not in pair.candidate.describe()
+
+
+def test_verify_describes_the_setting_where_the_rule_sets_one(tmp_path):
+    pair = _pair(tmp_path, "Qwen/Qwen3.5-4B")
+    assert pair.candidate.describe()["enable_thinking"] is False
 
 
 def test_a_prerendered_prompt_is_handed_nothing(tmp_path):
@@ -261,3 +264,42 @@ def test_the_lora_probe_hands_both_scripts_the_trained_setting(tmp_path):
     assert decision_verify._thinking_spec("Qwen/Qwen3.5-0.8B") == {}
     record = {"base_model": "Qwen/Qwen3.5-4B", "prompt_mode": "runtime_rendered"}
     assert decision_verify._thinking_spec(_checkpoint(tmp_path, record)) == {}
+
+
+@pytest.mark.parametrize("model", NOT_THINKING)
+def test_a_size_rendered_with_none_reports_none(model):
+    said = models.report(model)
+    assert "enable_thinking" not in said and "enable_thinking_reason" not in said
+
+
+def test_a_thinking_size_reports_its_setting():
+    said = models.report("Qwen/Qwen3.5-4B")
+    assert said["enable_thinking"] is False
+    assert said["enable_thinking_reason"]
+
+
+@pytest.mark.parametrize("model", NOT_THINKING)
+def test_gptq_hands_no_setting_where_none_is_set(model):
+    assert "enable_thinking" not in int4_gptq.rendering_of(model, "runtime_rendered")
+
+
+def test_gptq_reads_the_checkpoint_not_a_config_it_outlived(tmp_path):
+    """A checkpoint recording thinking off, beside a train_config.json that names it and
+    records nothing: the checkpoint's record decides."""
+    checkpoint = Path(
+        _checkpoint(
+            tmp_path,
+            {
+                "base_model": "Qwen/Qwen3.5-4B",
+                "prompt_mode": "runtime_rendered",
+                "enable_thinking": False,
+            },
+        )
+    )
+    (tmp_path / "train_config.json").write_text(
+        json.dumps({"model_dir": str(checkpoint), "prompt_mode": "runtime_rendered"}),
+        encoding="utf-8",
+    )
+    rendering = int4_gptq.rendering_of(str(checkpoint), "runtime_rendered")
+    assert rendering["source"] == "train_config.json"
+    assert rendering["enable_thinking"] is False
