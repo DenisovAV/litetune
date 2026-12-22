@@ -3420,7 +3420,13 @@ def report(model: str) -> dict[str, Any]:
         record["family"] = None
         record["reason"] = UNKNOWN_FAMILY
         return record
-    return record | rules.as_dict()
+    said = record | rules.as_dict()
+    # The family's setting covers only the sizes its patterns name: Qwen3.5-0.8B is
+    # rendered with none, and its report does not say otherwise.
+    if rules.thinking_for(model) is None:
+        said.pop("enable_thinking", None)
+        said.pop("enable_thinking_reason", None)
+    return said
 
 
 def limitations_for(model: str) -> list[str]:

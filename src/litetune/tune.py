@@ -3771,10 +3771,15 @@ class TuneRequest:
             # a prompt, where the family's rule sets one (`ModelRules.enable_thinking`):
             # the serving runtime is asked for the same. Only in `runtime_rendered`,
             # where the template renders the prompt at all.
-            "enable_thinking": (
-                rule_thinking(self.model)
-                if decision is not None and decision.mode is PromptMode.RUNTIME_RENDERED
-                else None
+            # Absent for every other family, whose config is as it was.
+            **(
+                {"enable_thinking": thinking}
+                if (
+                    decision is not None
+                    and decision.mode is PromptMode.RUNTIME_RENDERED
+                    and (thinking := rule_thinking(self.model)) is not None
+                )
+                else {}
             ),
             "model_dir": str(self.model_dir),
             "adapter_dir": str(self.adapter_dir) if self.adapter_dir else None,

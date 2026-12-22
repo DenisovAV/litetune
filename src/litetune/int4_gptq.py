@@ -205,6 +205,14 @@ def calibration_source(
     return CalibrationSource(None, None, f"no {FROM_FLAG}, and {detail}")
 
 
+def _thinking_of(model: str | Path) -> dict[str, Any]:
+    """The `enable_thinking` the checkpoint's prompts are rendered with, as `tune`
+    rendered them (`models.trained_thinking`): absent where nothing sets one, and a
+    prompt the template does not render ignores it (`render_prompt`)."""
+    thinking = models.trained_thinking(str(model))
+    return {} if thinking is None else {"enable_thinking": thinking}
+
+
 def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
     """How training rendered a row, for the GPTQ step to render its rows the same way.
 
@@ -220,25 +228,24 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "runtime_rendered": config["prompt_mode"] == PromptMode.RUNTIME_RENDERED.value,
             "tools": config.get("tools"),
             "call_probe": config.get("call_probe"),
-            "enable_thinking": config.get("enable_thinking"),
+            # The checkpoint's own record, not the config beside it, which a copied
+            # checkpoint may have outlived (`models.trained_thinking`).
+            **_thinking_of(model),
             "source": TRAIN_CONFIG,
         }
-    # The rule's, as `tune` would have rendered it (`ModelRules.enable_thinking`); a
-    # prompt the template does not render ignores it (`render_prompt`).
-    thinking = models.trained_thinking(model)
     if prompt_mode in [m.value for m in PromptMode]:
         return {
             "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
             "tools": None,
             "call_probe": None,
-            "enable_thinking": thinking,
+            **_thinking_of(model),
             "source": models.PROVENANCE_NAME,
         }
     return {
         "runtime_rendered": None,
         "tools": None,
         "call_probe": None,
-        "enable_thinking": thinking,
+        **_thinking_of(model),
         "source": None,
     }
 

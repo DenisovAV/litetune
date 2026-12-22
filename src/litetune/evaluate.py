@@ -1026,7 +1026,12 @@ class LiteRtLmBackend:
             + (", one engine per prompt" if self.engine_per_prompt_reason else ""),
             "engine_per_prompt": bool(self.engine_per_prompt_reason),
             "engine_per_prompt_reason": self.engine_per_prompt_reason or None,
-            "enable_thinking": self.enable_thinking if self.uses_template else None,
+            # Only where a rule set it: every other family's description is as it was.
+            **(
+                {"enable_thinking": self.enable_thinking}
+                if self.uses_template and self.enable_thinking is not None
+                else {}
+            ),
             "engine_init_seconds": engine_init_of(self.device_report),
             # Rows with a picture: how many, and the backend litetune gave the
             # vision encoder. `None` for text.
