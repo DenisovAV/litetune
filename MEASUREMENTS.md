@@ -4389,7 +4389,7 @@ litert-lm 0.18.0, 0.19.1 and 0.20.0, as `verify` runs it (one thread for the tex
 
 ## Qwen3.5-4B, with thinking off
 
-`Qwen/Qwen3.5-4B` at `851bf6e`, 4,205,751,296 parameters, run on 2026-12-22 with the code
+`Qwen/Qwen3.5-4B` at `851bf6e8`, 4,205,751,296 parameters, run on 2026-12-22 with the code
 that trains it with thinking off. Its chat template differs from the 0.8B's in one line:
 with `enable_thinking` undefined it ends the generation prompt by opening a think block,
 where the 0.8B's closes an empty one. A first tune on that prompt learned to write its

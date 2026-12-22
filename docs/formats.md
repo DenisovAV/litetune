@@ -553,7 +553,7 @@ the same form.
   for all of them: LiteRT-LM names LoRA inputs for attention only, so the MLP's
   gate, up and down get attention names with indices past the last layer.
   Measured on real checkpoints for FunctionGemma 270M, Gemma 3 270M and 1B,
-  Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B.
+  Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Qwen3.5-4B.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
   behaviour: the comment on the runtime's name check gives layer indices from
   0 to the layer count (`runtime/util/lora_util.cc`, v0.20.0 and v0.21.0), and whether the larger
@@ -632,7 +632,8 @@ the same form.
 - **What is measured and what is not.** Measured on LiteRT-LM 0.20.0's PyPI wheel
   on a CPU, rank 16, one seed and one dataset per task (MEASUREMENTS.md, "Every
   task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
-  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
+  1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B, and
+  Qwen3.5-4B on 300 held-out rows ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-4b-with-thinking-off));
   FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
   same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
   structured output on MASSIVE for Gemma 3 270M and Qwen2.5-0.5B-Instruct
