@@ -175,7 +175,10 @@ from litetune.tune import (
     write_report,
 )
 from litetune.verify import BY_FLAG, EXIT_CODES, ReferenceRole, Status, VerifyRequest, run_verify
+from litetune.vla_convert import DEFAULT_TIMEOUT_S as VLA_ONNX_TIMEOUT_S
 from litetune.vla_dataset import VlaError, is_vla_policy, is_vla_split, looks_like_lerobot_dataset
+from litetune.vla_groot import DEFAULT_TIMEOUT_S as GROOT_TIMEOUT_S
+from litetune.vla_groot_onnx import DEFAULT_TIMEOUT_S as GROOT_ONNX_TIMEOUT_S
 from litetune.vla_npu import DEFAULT_TIMEOUT_S as VLA_NPU_TIMEOUT_S
 from litetune.vla_npu import NPU_SOCS as VLA_NPU_SOCS
 from litetune.vla_verify import OFFLINE_THREADS
@@ -1129,8 +1132,10 @@ def _add_convert_onnx(formats) -> None:
         parents=[
             _convert_shared(
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
-                f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}). Provisioning an "
-                f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
+                f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
+                f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
+                f"{GROOT_ONNX_TIMEOUT_S}). Provisioning an environment has its own budget, "
+                f"{PROVISION_TIMEOUT_S} s",
                 "do not build the pinned onnx-export environment (vla for a SmolVLA policy, "
                 "vla-groot for a GR00T N1.7 one); use it as it is. Without it the "
                 "first run installs the toolchain, which takes minutes and needs the network",
@@ -1197,8 +1202,9 @@ def _add_convert(sub) -> None:
         "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
         "rounded int4 in its place. With --npu, for an embedding checkpoint it also bounds "
         f"each SoC's compile (default {NPU_TIMEOUT_S}); for an LLM checkpoint it bounds the whole "
-        f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A VLA policy's "
-        f"export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each. Provisioning an "
+        f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
+        f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
+        f"policy's export: default {GROOT_TIMEOUT_S}. Provisioning an "
         f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1248,9 +1254,10 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + ". With --npu, int8 (the default: dynamic_wi8_afp32, then A16W8) or int4 (int4 "
-            "channelwise FULLY_CONNECTED weights under int16 activations; measured to break a "
-            "tuned gemma-3-270m-it, the report says how), one per run. "
+            + ". With --npu, a language model takes int8 (the default: dynamic_wi8_afp32, then "
+            "A16W8) or int4 (int4 channelwise FULLY_CONNECTED weights under int16 activations; "
+            "measured to break a tuned gemma-3-270m-it, the report says how), one per run, and a "
+            "SmolVLA policy only fp16, its default. "
             "With --lora-slots the precision names are not taken: a slotted base takes the "
             "recipe names its own list gives"
         ),

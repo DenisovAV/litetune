@@ -1122,7 +1122,7 @@ the sampler starts from — and, per recipe, the rules applied, the parity again
 policy on four seeded inputs with the same noise, a dtype audit read from the flatbuffer, and
 the sha256 of every file. The export runs in its own environment, `vla-litert-export`
 (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0, ai-edge-litert 2.4.1), on
-macOS on Apple Silicon or Linux x86-64 with Python 3.12 or 3.13 (run on 3.12). Before export it rewrites
+macOS on Apple Silicon or Linux x86-64 with Python 3.12 to 3.14 (run on 3.12). Before export it rewrites
 parts of the policy in its own process only — each rewrite is in `convert.json` with its reason
 and its measured effect on the torch policy's actions — so that LiteRT lowers the graph and its
 Metal GPU delegate runs all of it. It reads `--recipe`, `--output-dir`, `--calibration-data`,
@@ -1282,7 +1282,7 @@ policy downloaded as it is) has no split, its `int4` is rounded to nearest, and 
 line reads `!` with the reason, as on the LiteRT path. In LIBERO, on `lerobot/smolvla_libero`,
 `fp16` and `int4` by GPTQ, tuned or with int8 layers, cost nothing that resolves
 ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-a-gpu)). It runs in the `vla` environment (Python
-3.12 or 3.13, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
+3.12 to 3.14, run on 3.12), and `verify` runs such a folder on ONNX Runtime's CPU execution
 provider only.
 
 For `int8`, the exporter reads most linear weights through a `Transpose`,
