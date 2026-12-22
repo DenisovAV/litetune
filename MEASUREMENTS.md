@@ -4332,6 +4332,69 @@ litert-lm 0.18.0, 0.19.1 and 0.20.0, as `verify` runs it (one thread for the tex
   (on 60 pictures resized with PIL's bicubic filter, the mean cosine to float32 was 0.9569,
   against 0.9585 through 0.18.0's resize and 0.9549 through 0.20.0's: too few rows to rank).
 
+## Qwen3.5-4B, with thinking off
+
+`Qwen/Qwen3.5-4B` at `851bf6e`, 4,205,751,296 parameters, run on 2026-12-22 with the code
+that trains it with thinking off. Its chat template differs from the 0.8B's in one line:
+with `enable_thinking` undefined it ends the generation prompt by opening a think block,
+where the 0.8B's closes an empty one. A first tune on that prompt learned to write its
+answer inside the open block and never close it, and LiteRT-LM 0.20.0 returned an empty
+reply with the answer as reasoning. litetune now renders the 4B's prompts with
+`enable_thinking` false in training, in the reference and in GPTQ's calibration rows,
+records that in the checkpoint's `litetune.json`, and the bundle carries LiteRT-LM's Qwen 3.5
+template with litetune's edits, which closes the block by default; every result below is
+from that code. LoRA on the seven projections, 21,233,664 trained parameters.
+
+**banking77.** The task and recipe of [Three more families](#three-more-families-granite-41-minicpm5-and-qwen-35),
+prepared with the 4B's tokenizer: 2,400 training and 600 held-out rows of split
+`fb6afdbca3767b64`, the first 300 held-out rows scored, `--scorer exact-text`,
+`runtime_rendered`, LiteRT-LM 0.20.0's CPU backend against the float checkpoint. Tuned in
+float32 on an Apple M5 Pro's GPU, final loss 0.3026. The runtime and the reference
+rendered identical token ids on all 300 prompts in every run.
+
+| | exact match | cost of conversion | size |
+|---|---|---|---|
+| float, fine-tuned | **0.8533** ±0.0400 | — | |
+| `dynamic_wi8_afp32` | 0.8600 ±0.0393 | −0.0067 ±0.0100 *(unresolved, 2 discordant)* | 4,891,279,344 |
+| `dynamic_wi4b32_afp32` (int4 by GPTQ) | 0.8500 ±0.0404 | +0.0033 ±0.0146 *(unresolved, 5 discordant)* | 2,738,426,048 |
+| `dynamic_wi4_afp32` (channelwise int4) | 0.8400 ±0.0415 | +0.0133 ±0.0306 *(unresolved, 22 discordant)* | 2,471,034,864 |
+
+GPTQ took 91 minutes on the M5 Pro's CPU at a peak of 46.9 GB resident; it rounded no layer
+to nearest, and the 4B's weights hold no block stored with a scale of 0.
+
+**A LoRA file on one base.** The same 2,400 rows trained as an adapter (`--delivery
+adapter`, rank 16, on one A100), written for an int8 base exported with slots of rank 16 on
+the seven projections, and verified through the file against the adapter's merged model, on
+the same 300 rows:
+
+| | exact match | cost |
+|---|---|---|
+| merged adapter, float | **0.8700** ±0.0381 | — |
+| int8 base with slots + LoRA file | 0.8733 ±0.0376 | −0.0033 ±0.0100 *(unresolved)* |
+
+The file is 85,000,192 bytes, the base 4,891,476,925.
+
+**Tool calls through the runtime.** The task, split and settings of
+[Qwen3.5 through the runtime's tool path](#qwen35-through-the-runtimes-tool-path): 5,794 rows of
+`google/mobile-actions` trained, 640 held out (split `26e32222f3acc2f4`), the seven
+declarations, `tune --method lora --dtype bfloat16 --max-seq-length 1280` (one epoch, 725
+steps, final loss 0.0055, on one A100, 56 minutes). Verified as the 0.8B was, on a 64-vCPU
+CPU in six shards, LiteRT-LM 0.20.0, against the float checkpoint in transformers.
+
+| candidate | exact match | tool name | cost against its reference |
+|---|---|---|---|
+| Float reference, tuned | 0.9266 ±0.0202 | 1.0000 | |
+| `dynamic_wi8_afp32` | 0.9266 ±0.0202 | 1.0000 | 0.0000 ±0.0047 *(unresolved, 2 discordant)* |
+| `dynamic_wi4b32_afp32` (int4 by GPTQ) | TOOL_INT4_EM | TOOL_INT4_NAME | TOOL_INT4_COST |
+| Float reference, untuned base | 0.9234 ±0.0206 | 1.0000 | |
+| base `dynamic_wi8_afp32` | 0.9188 ±0.0212 | 1.0000 | +0.0047 ±0.0053 *(unresolved, 3 discordant)* |
+
+The runtime read one call from every reply. On the tuned int8 bundle, 40 held-out prompts,
+the calls with constrained decoding off and on were identical on 40 of 40; the round trip
+on prompt 0 parsed the call, rendered the tool response as a user turn, and the model
+answered it with a second call. Unlike the 0.8B, the untuned 4B already scores within noise
+of the tuned model on this task; the two references are separate models and are not paired.
+
 ## Qwen 3.5 int4 blocks stored with a scale of 0
 
 Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32`, GPTQ on
