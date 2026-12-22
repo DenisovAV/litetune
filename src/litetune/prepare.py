@@ -2901,9 +2901,10 @@ def sequences(tok, job):
     if runtime_rendered and not getattr(tok, "chat_template", None):
         return {"template": False, "counts": None}
     tools, probe, note = job.get("tools"), job.get("call_probe"), None
+    thinking = job.get("enable_thinking")
     try:
         examples, _, _, ending = build_examples(
-            tok, job["rows"], 1 << 62, runtime_rendered, tools, probe
+            tok, job["rows"], 1 << 62, runtime_rendered, tools, probe, thinking
         )
     except ValueError as exc:
         if probe is None:
@@ -2912,7 +2913,9 @@ def sequences(tok, job):
         # family's calls are written. `tune` stops there; the rows are still
         # measured, each call row with the text turn's ending.
         note = str(exc)[:400]
-        examples, _, _, ending = build_examples(tok, job["rows"], 1 << 62, runtime_rendered, tools)
+        examples, _, _, ending = build_examples(
+            tok, job["rows"], 1 << 62, runtime_rendered, tools, None, thinking
+        )
     counts = [
         [sum(1 for label in labels if label == IGNORE_INDEX),
          sum(1 for label in labels if label != IGNORE_INDEX)]
@@ -2964,6 +2967,12 @@ def _token_count_script() -> str:
     from litetune.tune import EXAMPLES_SOURCE
 
     return "\nIGNORE_INDEX = -100\n" + RENDERING_SOURCE + EXAMPLES_SOURCE + _TOKEN_COUNT_SCRIPT
+
+
+def _thinking_for(model: str) -> bool | None:
+    """The `enable_thinking` the family's rule renders `model` with, or `None`."""
+    rules = identify(model)
+    return rules.thinking_for(model) if rules is not None else None
 
 
 @dataclass
@@ -3038,6 +3047,8 @@ class HuggingFaceTokenCounter:
                 "runtime_rendered": runtime_rendered,
                 "tools": tools,
                 "call_probe": dict(call_probe) if call_probe is not None else None,
+                # As `tune` renders the prompt (`ModelRules.enable_thinking`).
+                "enable_thinking": _thinking_for(self.model) if runtime_rendered else None,
             },
         )
         if payload.get("template") is not True:

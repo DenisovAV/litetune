@@ -202,3 +202,24 @@ def test_training_renders_every_row_with_the_rules_setting():
 
     prompts = [c for c in tok.calls if c.get("add_generation_prompt")]
     assert prompts and all(c.get("enable_thinking") is False for c in prompts)
+
+
+@pytest.mark.parametrize(
+    ("model", "handed"), [("Qwen/Qwen3.5-4B", False), ("Qwen/Qwen3.5-0.8B", None)]
+)
+def test_prepare_counts_the_sequences_training_renders(monkeypatch, model, handed):
+    from litetune.prepare import HuggingFaceTokenCounter
+
+    seen: list[dict] = []
+
+    def run(self, texts, specials=False, sequences=None):
+        seen.append(sequences)
+        return {"template": True, "counts": [[1, 1]]}
+
+    monkeypatch.setattr(HuggingFaceTokenCounter, "_run", run)
+    counter = HuggingFaceTokenCounter(model=model, auto_provision=False)
+
+    counter.count_sequences([{"prompt": "p", "completion": "c"}], True)
+    counter.count_sequences([{"prompt": "p", "completion": "c"}], False)
+
+    assert [job["enable_thinking"] for job in seen] == [handed, None]
