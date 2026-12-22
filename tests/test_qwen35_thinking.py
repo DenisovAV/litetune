@@ -16,7 +16,7 @@ import pytest
 
 from litetune import decision_verify, evaluate, int4_gptq, models
 from litetune.evaluate import HuggingFaceBackend, LiteRtLmBackend
-from litetune.prepare import DECISION_THINKING, decision_model_refusal
+from litetune.prepare import decision_model_refusal
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 from litetune.rendering import RenderingProbe
 from litetune.tune import rule_thinking
@@ -110,11 +110,12 @@ def test_the_template_is_handed_nothing_where_it_is_not(render_prompt):
     assert "enable_thinking" not in tok.calls[0]
 
 
-def test_a_decision_on_a_thinking_size_is_refused():
-    refusal = decision_model_refusal("Qwen/Qwen3.5-4B")
-
-    assert refusal == DECISION_THINKING.format(model="Qwen/Qwen3.5-4B", family="qwen-3.5")
-    assert decision_model_refusal("Qwen/Qwen3.5-0.8B") is None
+@pytest.mark.parametrize("model", [*THINKING, "Qwen/Qwen3.5-0.8B"])
+def test_a_decision_on_any_qwen35_size_is_accepted(model):
+    """Every decision path renders with the setting: training's rows, the batched reference
+    and the runtime's option scoring (`decision_verify._thinking_spec`), and the bundle's
+    template closes the block by default for createDecider."""
+    assert decision_model_refusal(model) is None
 
 
 def test_gptq_renders_its_rows_as_training_did():
