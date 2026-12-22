@@ -760,7 +760,7 @@ class _Runner:
     def __exit__(self, *exc):
         return False
 
-    def send_message_async(self, prompt, **kwargs):
+    def send_message_stream(self, prompt, **kwargs):
         # The binding's own check (`conversation.py:506-516` at 0.20.0).
         if kwargs.get("response_format") is not None:
             assert self.constrained_decoding_config.enable is True

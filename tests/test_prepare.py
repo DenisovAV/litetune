@@ -771,7 +771,6 @@ def test_each_type_is_rendered_the_way_the_runtime_writes_it():
     [
         ({"s": "a<escape>b"}, "which does not survive inside a string"),
         ({"s": 'a<|"|>b'}, "which does not survive inside a string"),
-        ({"s": "a<ctrl46>b"}, "which does not survive inside a string"),
         ({"n": float("nan")}, "has no spelling for it"),
         ({"n": float("inf")}, "has no spelling for it"),
         # Inside an i64, so a native binding hands it back exact; the web
@@ -807,7 +806,6 @@ def test_what_the_runtime_cannot_read_back_is_refused_not_trained(args, expected
     [
         ("<escape>", "ends a string"),
         ('<|"|>', "ends a string"),
-        ("<ctrl46>", "ends a string"),
         ("<end_function_call>", "ends a call at the first end-of-call marker"),
         ("<end_of_turn>", "names it a stop token"),
         ("<start_function_response>", "names it a stop token"),

@@ -169,17 +169,20 @@ def test_a_number_the_runtimes_lexer_reads_is_a_call():
 
 @pytest.mark.parametrize(
     "escape, value",
-    # `fc_parser.rs` strips `<escape>` and `<|"|>` from a string's ends and
-    # leaves `<ctrl46>` in it, so a value delimited by it comes back delimited.
-    [("<escape>", "a,b"), ('<|"|>', "a,b"), ("<ctrl46>", "<ctrl46>a,b<ctrl46>")],
+    # `fc_parser.rs` strips `<escape>` and `<|"|>` from a string's ends.
+    [("<escape>", "a,b"), ('<|"|>', "a,b")],
 )
 def test_every_escape_the_runtime_reads_delimits_a_string(escape, value):
-    """The lexer's `ESCAPE` is three spellings, and `ESCAPED_STRING` ends at the
-    first of any of them. Reading only one would score as correct a string the
-    runtime cuts short; stripping all three would score as correct a string the
-    runtime returns with its delimiters on."""
+    """The lexer's `ESCAPE` is two spellings, and `ESCAPED_STRING` ends at the
+    first of either. Reading only one would score as correct a string the
+    runtime cuts short."""
     assert parse_call(f"call:set{{s:{escape}a,b{escape}}}").raw == {"s": value}
-    assert parse_call("call:set{s:<escape>a<ctrl46>b<escape>}") is None
+    assert parse_call("call:set{s:<escape>a<|\"|>b<escape>}") is None
+
+
+def test_ctrl46_is_text_inside_a_string():
+    """LiteRT-LM 0.21.0's lexer has no `<ctrl46>` escape (7ee9bdb7): it is part of the string."""
+    assert parse_call("call:set{s:<escape>a<ctrl46>b<escape>}").raw == {"s": "a<ctrl46>b"}
 
 
 @pytest.mark.parametrize("word", ["call", "true", "false", "null", "e5", "E10", "e-3", "E+5"])

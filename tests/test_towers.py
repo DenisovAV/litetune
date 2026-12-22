@@ -1343,23 +1343,23 @@ def test_no_tower_or_an_unknown_one_is_refused(toolchain, tmp_path):
 
 
 def test_a_builder_without_a_tower_type_is_refused(toolchain, tmp_path):
-    """The tower lists were read from 0.19.1's type list; a builder that
+    """The tower lists were read from 0.21.0's type list; a builder that
     renamed one would leave half a tower behind."""
     toolchain.known_types = [t for t in BUILDER_TYPES if t != "end_of_vision"]
     with pytest.raises(TowersError, match=r"\(0.20.0\) has no model type end_of_vision"):
         drop_towers(gemma4(tmp_path), tmp_path / "out.litertlm", ["vision"])
 
 
-def test_a_builder_with_a_type_0_19_1_lacks_is_refused(toolchain, tmp_path):
+def test_a_builder_with_a_type_0_21_0_lacks_is_refused(toolchain, tmp_path):
     """One the lists do not name could be part of a tower."""
     toolchain.known_types = [*BUILDER_TYPES, "vision_projector"]
     toolchain.builder_version = "0.20.0"
-    with pytest.raises(TowersError, match=r"\(0.20.0\) has model types 0.19.1 does not: vision_p"):
+    with pytest.raises(TowersError, match=r"\(0.20.0\) has model types 0.21.0 does not: vision_p"):
         drop_towers(gemma4(tmp_path), tmp_path / "out.litertlm", ["vision"])
 
 
-def test_the_tower_lists_are_builder_0_19_1s_types():
-    """`BUILDER_TYPES` pins 0.19.1's `get_all_tflite_model_types()` result;
+def test_the_tower_lists_are_builder_0_21_0s_types():
+    """`BUILDER_TYPES` pins 0.21.0's `get_all_tflite_model_types()` result;
     re-read it when the builder pin moves. The
     script refuses a builder whose list differs."""
     named = {t for types_ in TOWER_SECTIONS.values() for t in types_}

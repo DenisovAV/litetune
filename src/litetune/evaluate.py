@@ -3052,7 +3052,8 @@ def text_from_session(session, prompt):
     """
     session.run_prefill([prompt])
     parts = []
-    for chunk in session.run_decode_async():
+    # `run_decode_stream`, the name from 0.21.0; `run_decode_async` warns there.
+    for chunk in session.run_decode_stream():
         if chunk.texts:
             parts.append(chunk.texts[0])
     return "".join(parts)
@@ -3102,11 +3103,12 @@ def text_from_conversation(conversation, prompt, response_format=None):
     # Only a structured-output row's constrained pass names a response format
     # (`constrained_conversation`); every other send is the call it always was.
     # A chunk is a `Message` the runtime buffered and transformed
-    # (`runtime/conversation/internal_callback_util.cc` at v0.20.0), not a
+    # (`runtime/conversation/internal_callback_util.cc` at v0.21.0), not a
     # decoder token, so nothing here counts them. An output-token cap is the
     # conversation's (`score_one`), set for the constrained pass alone.
     sent = {"response_format": response_format} if response_format is not None else {}
-    for chunk in conversation.send_message_async(prompt, **sent):
+    # `send_message_stream`, the name from 0.21.0; `send_message_async` warns there.
+    for chunk in conversation.send_message_stream(prompt, **sent):
         content = chunk.get("content", []) or []
         if isinstance(content, str):
             text = content

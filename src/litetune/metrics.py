@@ -71,16 +71,17 @@ def rows_to_resolve(threshold: float) -> int | None:
 # took only the new shape would fail to read both ends of the very comparison it
 # exists to make.
 #
-# The tokens follow the runtime's. LiteRT-LM v0.18.0 (as v0.17.1) reads a call with the ANTLR
-# lexer `AntlrFcLexer.g4`: an identifier is `[a-zA-Z_][a-zA-Z0-9_.-]*` but never
+# The tokens follow the runtime's. LiteRT-LM reads a call with the ANTLR lexer
+# `AntlrFcLexer.g4` (v0.17.1 to v0.21.0): an identifier is `[a-zA-Z_][a-zA-Z0-9_.-]*` but never
 # one of the words its earlier rules take (`call`, `true`, `false`, `null`, or an
-# exponent like `e5` or `e-3`, which lexes as a number); an escape is any of three
-# spellings; and a number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
+# exponent like `e5` or `e-3`, which lexes as a number); an escape is either of two
+# spellings, `<escape>` and `<|"|>` (v0.21.0; v0.17.1 to v0.20.2 read `<ctrl46>` as a third,
+# which commit 7ee9bdb7 removed, so inside a string it is now text); and a number is `'-'? INT (FRAC | EXP)? | '-'? FRAC | '-'? EXP` with
 # `INT : '0' | [1-9][0-9]*` -- no leading zero, ASCII digits only where Python's
 # `\d` takes any script's, and a fraction and an exponent never together. After
 # a value comes a comma and another pair, or the closing brace; a key given twice
 # keeps its first value; `fc_parser.rs` strips `<escape>` and `<|"|>` from a
-# string's ends and leaves `<ctrl46>` in it. (`-'? EXP` alone lexes but
+# string's ends. (`-'? EXP` alone lexes but
 # `fc_parser.rs` then fails to read it as a number, so it is left out.)
 #
 # Two readers are built on these tokens. `parse_call` is the scorer's on the
@@ -108,7 +109,7 @@ NAME_RULE = (
 # runtime cuts a reply into calls at them before its lexer runs (`parser_utils.cc`).
 START_CALL = "<start_function_call>"
 END_CALL = "<end_function_call>"
-ESCAPE_SPELLINGS = ("<escape>", "<ctrl46>", '<|"|>')
+ESCAPE_SPELLINGS = ("<escape>", '<|"|>')
 
 
 @dataclass(frozen=True)
@@ -636,7 +637,7 @@ class _CallReader:
     """`AntlrFcParser.g4` over `_runtime_tokens`, with `fc_parser.rs`'s values.
 
     Bails on the first error, as the runtime's `BailErrorStrategy` does. A
-    string loses `<escape>` and `<|"|>` at its ends and keeps `<ctrl46>`; a
+    string loses `<escape>` and `<|"|>` at its ends; a
     number is an integer where `text.parse::<i64>()` takes it and otherwise a
     double (`fc_parser.rs`, v0.17.1 and v0.18.0 -- v0.16.1 read every number as a double),
     `null` where the double is not finite (`json!` of an infinite `f64`), and a

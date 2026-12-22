@@ -12,8 +12,8 @@ only sends text ships the difference for nothing.
 **Sections are chosen by type, from an allowlist, and nothing else.** A section
 belongs to a tower when its `section_type` is `TFLiteModel` or `TFLiteWeights` (a
 graph and its externalized weights) *and* its `model_type` is one this module
-names for that tower -- values from litert-lm-builder 0.19.1's
-`get_all_tflite_model_types()`, which 0.20.0 returns unchanged; the script refuses a
+names for that tower -- values from litert-lm-builder 0.21.0's
+`get_all_tflite_model_types()`; the script refuses a
 builder whose list differs from that one in either direction. A `section_type` alone
 would match the text model too. Any other section is kept.
 
@@ -67,8 +67,8 @@ field the builder's proto does not declare (Google's E2B metadata carries one,
 `gemma4` field 13). Not checked: other strings in the metadata, the template
 included.
 
-**It runs in the runtime environment**, not the export one: `litert-lm==0.20.0`
-requires `litert-lm-builder==0.20.0`, so `envs.RUNTIME` already carries the
+**It runs in the runtime environment**, not the export one: `litert-lm==0.21.0`
+requires `litert-lm-builder==0.21.0`, so `envs.RUNTIME` already carries the
 builder, and the export environment would add a converter this never calls. The
 scratch directory beside the output holds, at its fullest, the unpacked bundle
 and the result for a drop -- about the bundle's size plus the result's -- and the
@@ -100,8 +100,9 @@ logger = logging.getLogger(__name__)
 
 TOWERS_SCHEMA = "litetune.towers/1"
 
-# `get_all_tflite_model_types()` in litert-lm-builder 0.19.1 (0.20.0's is the same),
-# which returns the TF-free names across its per-capability proto enums. The script refuses a
+# `get_all_tflite_model_types()` in litert-lm-builder 0.21.0, which returns the TF-free names
+# across its per-capability proto enums: 0.19.1's and 0.20.0's list plus gen_head,
+# vq_image_decoder and vq_image_embedder, none a vision or audio tower's. The script refuses a
 # builder whose list is not exactly this one.
 BUILDER_TYPES: tuple[str, ...] = (
     "acoustic", "artisan_text_decoder", "audio_adapter", "audio_encoder",
@@ -111,12 +112,12 @@ BUILDER_TYPES: tuple[str, ...] = (
     "diffusion_transformer_initial", "diffusion_transformer_single_block_0",
     "diffusion_transformer_single_block_1", "diffusion_transformer_single_block_2",
     "diffusion_transformer_single_block_3", "embedder", "encoder_decoder",
-    "end_of_audio", "end_of_vision", "image_decoder", "image_denoiser",
+    "end_of_audio", "end_of_vision", "gen_head", "image_decoder", "image_denoiser",
     "image_encoder", "llm_backbone", "mtp_aux", "mtp_drafter", "mtp_embedding",
     "per_layer_embedder", "prefill_decode", "talker", "text_decoder", "text_embedder",
     "text_embedding", "text_encoder", "text_encoder_0", "text_encoder_1",
     "text_encoder_2", "text_projection", "tts_decoder", "tts_projector",
-    "vision_adapter", "vision_encoder", "vocoder",
+    "vision_adapter", "vision_encoder", "vocoder", "vq_image_decoder", "vq_image_embedder",
 )  # fmt: skip
 
 TOWER_SECTIONS: dict[str, tuple[str, ...]] = {
@@ -1207,7 +1208,7 @@ def main(spec):
     work = Path(spec["work"])
     builder = importlib.metadata.version("litert-lm-builder")
     try:
-        # The type lists were read from builder 0.19.1; 0.20.0's are the same. A
+        # The type lists were read from builder 0.21.0. A
         # builder without one of its types would leave part of a tower behind; one
         # with a type it lacks may have one these lists do not name.
         known = set(lb.get_all_tflite_model_types())
@@ -1216,11 +1217,11 @@ def main(spec):
         if expected - known:
             differences.append("has no model type " + ", ".join(sorted(expected - known)))
         if known - expected:
-            differences.append("has model types 0.19.1 does not: "
+            differences.append("has model types 0.21.0 does not: "
                                + ", ".join(sorted(known - expected)))
         if differences:
             raise Refused(f"this litert-lm-builder ({builder}) " + " and ".join(differences)
-                          + "; the tower lists were read from 0.19.1's")
+                          + "; the tower lists were read from 0.21.0's")
         result = (add if spec["mode"] == "add" else drop)(spec, work)
     except Refused as exc:
         result = report(reason=str(exc))
