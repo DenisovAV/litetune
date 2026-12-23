@@ -643,7 +643,7 @@ def test_an_unread_stop_token_still_shows_an_eos_id_the_folder_lacks(tmp_path):
     folder = _folder(tmp_path, eos=(248046,), family="qwen-3.5")
     ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT]))
     problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
-    assert said is None and problem is not None and "lacks [248044]" in problem
+    assert said is None and problem is not None and "cannot be the same set" in problem
 
 
 @pytest.mark.parametrize("bad", ["248046", -1, None, True])
@@ -652,6 +652,38 @@ def test_a_malformed_added_token_id_is_not_read(tmp_path, bad):
     ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT, {**IM_END, "id": bad}]))
     problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
     assert problem is None and said is not None and "'<|im_end|>'" in said
+
+
+def test_a_folder_with_more_ids_than_an_unread_token_can_add_does_not_compare(tmp_path):
+    folder = _folder(tmp_path, eos=(248044, 248046, 248047), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT]))
+    problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
+    assert said is None and problem is not None and "cannot be the same set" in problem
+
+
+def test_a_reference_with_no_eos_ids_still_stops_on_its_stop_tokens(tmp_path):
+    folder = _folder(tmp_path, eos=(248044,), family="qwen-3.5")
+    ref = _qwen35_reference(tmp_path, [ENDOFTEXT, IM_END])
+    (ref / "config.json").write_text(json.dumps({"model_type": "qwen3_5_text"}), encoding="utf-8")
+    problem, said = onnx_verify.eos_comparison(folder, str(ref), ("<|im_end|>",))
+    assert said is None and problem is not None and "[248046]" in problem
+    folder = _folder(tmp_path / "b", eos=(248046,), family="qwen-3.5")
+    assert onnx_verify.eos_comparison(folder, str(ref), ("<|im_end|>",)) == (None, None)
+
+
+def test_a_qwen35_verify_records_an_unread_stop_token_as_a_limitation(tmp_path, monkeypatch):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = _qwen35_reference(tmp_path, [ENDOFTEXT])
+    request = _request(
+        tmp_path, model=folder, reference=ref, prompt_mode=PromptMode.RUNTIME_RENDERED
+    )
+    monkeypatch.setattr(
+        verify_module,
+        "device_setting",
+        lambda env: (_ for _ in ()).throw(verify_module.DeviceSettingError("stop here")),
+    )
+    result = run_verify(request, EventStream())
+    assert any("'<|im_end|>'" in t for t in result.manifest["limitations"])
 
 
 def test_verify_says_when_a_qwen35_references_stop_token_is_unread(tmp_path):

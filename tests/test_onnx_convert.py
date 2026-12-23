@@ -1765,6 +1765,60 @@ def test_a_template_with_the_4bs_sha_but_not_its_block_is_not_rewritten(monkeypa
     assert onnx_convert.thinking_off_template(other) is None
 
 
+def test_a_template_cut_before_the_4bs_block_is_not_rewritten():
+    cut = QWEN35_4B_TEMPLATE.removesuffix(onnx_convert.QWEN35_THINKING_BLOCK)
+    assert cut + onnx_convert.QWEN35_CLOSED_BLOCK == QWEN35_08B_TEMPLATE
+    assert onnx_convert.thinking_off_template(cut) is None
+
+
+@pytest.mark.parametrize(
+    "content, named",
+    [
+        (b'{"vocab": {"/root": 13685}}', False),
+        (b"\x1a>/model/layers.3/attn/q_rotary/MRotaryEmbedding/root_input/Cast/output_0", False),
+        (b'{"path": "/root/w/q08/tuned/model"}', True),
+        (b'{"path": "/root\\\\cache"}', True),
+    ],
+)
+def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, content, named):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    _, found = onnx_convert.digest_and_search(f, [b"/root"])
+    assert (found == [b"/root"]) is named
+
+
+@pytest.mark.parametrize(
+    "content, named",
+    [
+        (b'"/home/me"', True),
+        (b"/home/me/x", True),
+        (b"/home/me2", False),
+        (b"/home/me_x", False),
+        (b"/home/me", True),
+    ],
+)
+def test_a_longer_path_is_named_unless_a_name_continues_it(tmp_path, content, named):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    _, found = onnx_convert.digest_and_search(f, [b"/home/me"])
+    assert bool(found) is named
+
+
+@pytest.mark.parametrize("cut, named", [(0, True), (1, False)])
+def test_a_path_split_across_chunks_is_decided_by_the_byte_after_it(
+    tmp_path, monkeypatch, cut, named
+):
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    needle = b"/home/me"
+    pad = b"x" * (16 - len(needle))
+    after = b"/" if named else b"2"
+    f = tmp_path / "f"
+    f.write_bytes(pad + needle + after + b"y" * 20)
+    digest, found = onnx_convert.digest_and_search(f, [needle])
+    assert bool(found) is named
+    assert digest.bytes == len(pad) + len(needle) + 1 + 20
+
+
 def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):
     monkeypatch.setattr(onnx_convert, "QWEN35_SMALL_TEMPLATE_SHA256", "0" * 64)
     assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) is None

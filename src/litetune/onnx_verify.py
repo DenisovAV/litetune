@@ -674,28 +674,29 @@ def eos_comparison(
         theirs = _eos_ids(read.get("eos_token_id")) if isinstance(read, dict) else None
         if theirs is not None:
             break
-    if theirs is None:
+    stops, missing = _special_ids(ref, stop_tokens) if stop_tokens else (frozenset(), [])
+    if theirs is None and not stops:
         return None, (
             "the reference names no eos ids in generation_config.json or config.json, so they "
             "were not compared with the folder's"
         )
-    if stop_tokens:
-        stops, missing = _special_ids(ref, stop_tokens)
-        if missing and not (theirs | stops) <= ours:
-            # The reference stops on these whatever the unread token's id is.
+    theirs = (theirs or frozenset()) | stops
+    if missing:
+        # Each unread token adds at most one id to the reference's: whatever those ids are, the
+        # two sets cannot be equal when the folder lacks one the reference stops on, or has
+        # more beyond them than the unread tokens could add.
+        if not theirs <= ours or len(ours - theirs) > len(missing):
             return (
-                f"the reference stops on eos ids {sorted(theirs | stops)}, and the folder "
-                f"(genai_config.json) on {sorted(ours)}, which lacks "
-                f"{sorted((theirs | stops) - ours)}, so a reply can end at a different token on "
-                "each side for a reason that is not the conversion",
+                f"the reference stops on eos ids {sorted(theirs)} and on {missing!r}, which its "
+                f"tokenizer.json does not name, and the folder (genai_config.json) on "
+                f"{sorted(ours)}: the two cannot be the same set, so a reply can end at a "
+                "different token on each side for a reason that is not the conversion",
                 None,
             )
-        if missing:
-            return None, (
-                f"the reference's tokenizer.json names no special token {missing!r}, which its "
-                "generate stops on beside its eos ids, so they were not compared with the folder's"
-            )
-        theirs = theirs | stops
+        return None, (
+            f"the reference's tokenizer.json names no special token {missing!r}, which its "
+            "generate stops on beside its eos ids, so they were not compared with the folder's"
+        )
     if ours != theirs:
         return (
             f"the folder stops on eos ids {sorted(ours)} (genai_config.json) and the reference "

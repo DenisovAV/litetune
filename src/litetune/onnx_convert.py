@@ -403,10 +403,11 @@ NOT_VERIFIED: Final = (
     "Run `litetune verify --model <folder> --reference <checkpoint> --data <held-out>`"
 )
 QWEN35_LATER_TURNS: Final = (
-    "a later turn: Qwen 3.5's template renders an assistant reply before the last user message "
-    "without the empty think block it closes the generation prompt with, so an app that keeps "
-    "the ids it has fed and appends only each new turn feeds a history that a rendering of the "
-    "whole conversation does not produce; verify measures single-turn prompts"
+    "a later turn: Qwen 3.5's template renders an earlier assistant reply without the think "
+    "block its generation prompt began that reply with (an empty one, closed, when thinking is "
+    "off), so an app that keeps the ids it has fed and appends only each new turn feeds a "
+    "history that a rendering of the whole conversation does not produce; verify measures "
+    "single-turn prompts"
 )
 GEMMA3_LATER_TURNS: Final = (
     "a later turn: onnxruntime-genai 0.20.0's apply_chat_template of one Gemma 3 user message "
@@ -633,20 +634,44 @@ def local_paths(*paths: str | Path | None) -> list[bytes]:
 _CHUNK = 1 << 20
 
 
+def _path_pattern(needle: bytes) -> re.Pattern[bytes]:
+    """Where `needle` names that path and not a longer name that starts with it: followed by
+    a separator, or, for a path of two names or more, by anything that cannot continue a file
+    name. A path of one name, `/root` (the home folder of root on Linux), must be followed by a
+    separator: Qwen 3.5's vocabulary has the token `/root`, and the builder's fp16 graph names
+    nodes `.../MRotaryEmbedding/root_input/Cast` (2026-12-23)."""
+    separators = needle.count(b"/") + needle.count(b"\\")
+    after = rb"(?=[/\\])" if separators < 2 else rb"(?![A-Za-z0-9_.\-])"
+    return re.compile(re.escape(needle) + after)
+
+
 def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest, list[bytes]]:
-    """The file's digest, and which of `needles` it contains, in one read."""
+    """The file's digest, and which of `needles` it names as a path (`_path_pattern`), in one
+    read."""
     digest = hashlib.sha256()
     found: list[bytes] = []
-    overlap = max((len(n) for n in needles), default=1) - 1
+    patterns = [(n, _path_pattern(n)) for n in needles]
+    # A needle and the byte after it, which decides whether it is a path, both fit the overlap.
+    overlap = max((len(n) for n in needles), default=0)
     tail = b""
     size = 0
     with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK):
+        chunk = handle.read(_CHUNK)
+        while chunk:
+            following = handle.read(_CHUNK)
             digest.update(chunk)
             size += len(chunk)
             window = tail + chunk
-            found.extend(n for n in needles if n not in found and n in window)
+            last = not following
+            for needle, pattern in patterns:
+                if needle in found:
+                    continue
+                # A match that ends at the window's end is decided in the next window, where the
+                # byte after it is read, unless the file ends there.
+                if any(last or m.end() < len(window) for m in pattern.finditer(window)):
+                    found.append(needle)
             tail = window[-overlap:] if overlap else b""
+            chunk = following
     return FileDigest(size, digest.hexdigest()), found
 
 
