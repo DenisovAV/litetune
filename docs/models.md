@@ -49,7 +49,7 @@ with that checkpoint's conversion cost; the twenty-two are listed under
 | LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
-| LFM2.5 VL 450M | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
+| LFM2.5 VL 450M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,

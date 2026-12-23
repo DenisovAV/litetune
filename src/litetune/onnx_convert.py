@@ -127,8 +127,14 @@ RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 # the builder then stops on it (`No 'mtp.*' weights found`, builder 0.20.0, 2026-12-23).
 # Without the option the builder writes mtp.onnx and turns it on in genai_config.json (`mtp`,
 # `enabled: true`) for a checkpoint that has the head (Qwen/Qwen3.5-0.8B at 2fc0636).
+# LFM2.5-VL's `exclude_embeds=true` routes `Lfm2VlForConditionalGeneration` to the builder's
+# `LFM2VLModel`, which writes the vision and embedding graphs and genai_config.json's `vision`
+# and `embedding` sections (onnxruntime-genai 0.20.0 builder.py:803-806,
+# builders/lfm2_vl.py:621-662); without it the folder is the decoder alone (builder.py:807-810).
+# The builder reads one `--extra_options` list (`nargs="+"`, builder.py:1009-1012), so a
+# family's and a recipe's go in one.
 FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"qwen-3.5": ("exclude_mtp=true",)}
+    {"qwen-3.5": ("exclude_mtp=true",), "lfm2.5-vl": ("exclude_embeds=true",)}
 )
 
 # Fully connected weights the builder keeps in float whatever the precision, by the end of their
@@ -265,6 +271,10 @@ class Size:
     model_type: str
     hidden_size: int
     num_hidden_layers: int
+    # Where config.json holds `hidden_size` and `num_hidden_layers`, for a checkpoint that
+    # nests its decoder's under a key (a vision-language one's `text_config`); `None` for the
+    # top level.
+    text_config: str | None = None
 
 
 # Each claimed by `models.RULES`'s patterns for its family. The shapes are from config.json of:
@@ -300,13 +310,16 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("qwen-3.5", "Qwen3.5-0.8B", r"qwen-?3-5-0-8b", "qwen3_5_text", 1024, 24),
     Size("qwen-3.5", "Qwen3.5-2B", r"qwen-?3-5-2b", "qwen3_5_text", 2048, 24),
     Size("qwen-3.5", "Qwen3.5-4B", r"qwen-?3-5-4b", "qwen3_5_text", 2560, 32),
+    # LiquidAI/LFM2.5-VL-450M at fc6221ca: `model_type` lfm2_vl, its LFM2 decoder's shape
+    # under `text_config` (LFM2.5-350M's).
+    Size("lfm2.5-vl", "LFM2.5-VL-450M", r"lfm-?2-5-vl-450m", "lfm2_vl", 1024, 16, "text_config"),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B"
+    "Qwen3.5-4B, and LFM2.5-VL-450M"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -354,6 +367,14 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "LFM2.5-2.6B tuned on banking77, 600 held-out rows, fp32 the same answer as the "
             "float reference on every row, int8 cost +0.0017 ±0.0033, unresolved, and int4 "
             "+0.0183 ±0.0150, resolved"
+        ),
+        "lfm2.5-vl": (
+            "measured through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): "
+            "an LFM2.5-VL-450M tuned on 40 beans pictures, 20 held-out pictures, fp32 on the CPU "
+            "and on WebGPU and int8 on the CPU each 0.75 against the float reference's 0.70, the "
+            "same answer on 19 of 20, the one row that differs the same in each, and with its "
+            "JPEG decoded by PIL it gave the reference's answer; int4 0.70, the same answer on "
+            "12 of 20; fp16 was built, not measured, on this path"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
@@ -412,6 +433,7 @@ BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
+PICTURE_CHECK: Final = "onnx pictures {recipe}"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
 NOT_VERIFIED: Final = (
@@ -1167,12 +1189,22 @@ def config_refusal(model: Path, size: Size) -> str | None:
         return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
     if not isinstance(config, dict):
         return "the checkpoint's config.json is not an object"
-    # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
-    # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other
-    # family's config is read there.
-    text = config.get("text_config") if size.family == "qwen-3.5" else None
-    shapes = text if isinstance(text, dict) else config
-    seen = (shapes.get("model_type"), shapes.get("hidden_size"), shapes.get("num_hidden_layers"))
+    if size.family == "qwen-3.5":
+        # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
+        # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other
+        # family's config is read there.
+        text = config.get("text_config")
+        shapes = text if isinstance(text, dict) else config
+        seen = (
+            shapes.get("model_type"),
+            shapes.get("hidden_size"),
+            shapes.get("num_hidden_layers"),
+        )
+    else:
+        shape = config.get(size.text_config) if size.text_config is not None else config
+        if not isinstance(shape, dict):
+            shape = {}
+        seen = (config.get("model_type"), shape.get("hidden_size"), shape.get("num_hidden_layers"))
     wanted = (size.model_type, size.hidden_size, size.num_hidden_layers)
     if seen != wanted:
         return (
@@ -1435,7 +1467,8 @@ def _build_one(
                     int4_tune.tuned_limitation(result.tuned_reason or "no tuned weights"),
                 ),
             )
-        _build(request, export, events, staging)
+        _build(request, export, events, staging, result.family)
+        _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
@@ -1619,7 +1652,11 @@ def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
 
 
 def _build(
-    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    family: str | None = None,
 ) -> None:
     name = BUILD_CHECK.format(recipe=export.variant)
     argv = builder_argv(
@@ -1744,6 +1781,116 @@ def _close_thinking(
     )
 
 
+# -- a folder that takes a picture -----------------------------------------------------------------
+
+PROCESSOR_CONFIG: Final = "processor_config.json"
+PICTURE_GRAPHS: Final = ("vision.onnx", "embeddings.onnx")
+# The size a family's picture is resized to, straight, as `tune` and the LiteRT bundle give it
+# (`llm_images.LFM25_VL_450M`'s `image_tensor_height`/`width`).
+PICTURE_SIZES: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({"lfm2.5-vl": (512, 512)})
+# The builder writes the checkpoint's processor as onnxruntime-extensions' `Resize` with
+# `smart_resize` 1 (builders/lfm2_vl.py:568-603), which keeps a picture's aspect and snaps it to
+# the patch grid; with 0 it resizes to `height` x `width` (onnxruntime-extensions 172c72d,
+# shared/api/image_transforms.hpp:178-192, read 2026-12-23). An 800 x 400 picture took 242
+# image tokens as built and 256 with 0, and with 0 its pixels, sent as a PNG, matched the trained
+# processor's to 1.2e-7 (onnxruntime-genai 0.20.0, the lora_project tree's
+# measurements/2026-12-23-vlm-tune-spike/part1b/onnx/resize-and-pixels.log).
+STRAIGHT_RESIZE: Final = {"smart_resize": 0}
+
+
+def picture_size_of(folder: Path) -> tuple[int, int] | None:
+    """The size the folder's processor resizes a picture to, straight, or None where it does not
+    resize every picture to one size. Raises `OSError`/`ValueError` for a file not readable."""
+    data = json.loads((folder / PROCESSOR_CONFIG).read_text(encoding="utf-8"))
+    transforms = data.get("processor", {}).get("transforms") if isinstance(data, dict) else None
+    if not isinstance(transforms, list):
+        raise ValueError(f"{PROCESSOR_CONFIG} lists no transforms")
+    resizes = [
+        t["operation"].get("attrs") or {}
+        for t in transforms
+        if isinstance(t, dict)
+        and isinstance(t.get("operation"), dict)
+        and t["operation"].get("type") == "Resize"
+    ]
+    if len(resizes) != 1:
+        raise ValueError(f"{PROCESSOR_CONFIG} has {len(resizes)} Resize steps, not one")
+    attrs = resizes[0]
+    # With `smart_resize` 0 the target is `height` x `width` and `keep_aspect_ratio`'s scale
+    # comes to 1 (image_transforms.hpp:184-192 above), so it does not change the size.
+    if attrs.get("smart_resize", 0) != 0:
+        return None
+    height, width = attrs.get("height"), attrs.get("width")
+    if not (isinstance(height, int) and isinstance(width, int)):
+        raise ValueError(f"{PROCESSOR_CONFIG}'s Resize names no height and width")
+    return height, width
+
+
+def resize_straight(folder: Path, size: tuple[int, int]) -> None:
+    """Rewrite the folder's processor to resize every picture to `size`, straight."""
+    path = folder / PROCESSOR_CONFIG
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for step in data["processor"]["transforms"]:
+        operation = step["operation"]
+        if operation.get("type") == "Resize":
+            operation.setdefault("attrs", {}).update(
+                {"height": size[0], "width": size[1], **STRAIGHT_RESIZE}
+            )
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _picture_folder(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """For a family that takes a picture: the folder has the graphs and processor the runtime
+    reads one with, and its processor gives a picture as `tune` trained on it."""
+    size = PICTURE_SIZES.get(family or "")
+    if size is None:
+        return
+    name = PICTURE_CHECK.format(recipe=export.variant)
+    missing = [n for n in (*PICTURE_GRAPHS, PROCESSOR_CONFIG) if not (staging.out / n).is_file()]
+    if missing:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the builder wrote no {', '.join(missing)}; a picture cannot run"),
+        )
+    try:
+        vision = json.loads((staging.out / GENAI_CONFIG).read_text(encoding="utf-8"))["model"].get(
+            "vision"
+        )
+        if not isinstance(vision, dict) or vision.get("config_filename") != PROCESSOR_CONFIG:
+            _stop(
+                export.checks,
+                events,
+                Check.failed(
+                    name, f"{GENAI_CONFIG} names no vision model reading {PROCESSOR_CONFIG}"
+                ),
+            )
+        resize_straight(staging.out, size)
+        resized = picture_size_of(staging.out)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the builder's {PROCESSOR_CONFIG} could not be read: {exc}"),
+        )
+    if resized != size:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{PROCESSOR_CONFIG} resizes to {resized}, not {size} straight"),
+        )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{', '.join(PICTURE_GRAPHS)} written; {PROCESSOR_CONFIG} resizes every picture to "
+            f"{size[0]} x {size[1]}, straight, as tune trained on it",
+        ),
+    )
+
+
 def scrub_vocab_file(folder: Path) -> dict[str, list[str]]:
     """Remove `vocab_file` from the folder's tokenizer_config.json. Returns what was removed,
     by file and key name; never the value, which is a local path.
@@ -1808,7 +1955,7 @@ class ProbeSpec(TypedDict):
 
 
 # Where a probe stopped, and which of those are statements about the folder.
-PROBE_PHASES: Final = ("import", "hf_tokenizer", "og_load", "og_render", "compare")
+PROBE_PHASES: Final = ("import", "hf_tokenizer", "cpu_twin", "og_load", "og_render", "compare")
 FOLDER_PHASES: Final = frozenset({"og_load", "og_render", "compare"})
 
 
@@ -2260,11 +2407,84 @@ def summarise(result: OnnxExportResult) -> list[str]:
 # Runs inside envs.ONNX_EXPORT. Spec: `ProbeSpec`. Writes the answer:
 #   {"ok": true, "versions", "same_text", "same_ids", "og_ids", "hf_ids", "og_tail", "hf_tail"}
 #   or {"ok": false, "phase": one of PROBE_PHASES, "reason"}; exits 0 once it is written.
+# The scripts' `cpu_config`: the folder's config with every execution provider cleared, so a
+# folder built for CUDA or WebGPU loads on the CPU. onnxruntime-genai 0.20.0's
+# `Config.clear_providers` clears the decoder's alone (src/config.cpp:3800-3802 at v0.20.0), and
+# a picture folder's vision and embedding models open their sessions on the decoder's providers
+# (builders/lfm2_vl.py:625-660): a webgpu-fp32 LFM2.5-VL folder stopped at load with "WebGPU
+# execution provider is not supported in this build" on the CPU environment (2026-12-23, the
+# lora_project tree's measurements/2026-12-23-vlm-tune-spike/part1b/onnx/
+# convert-before-twin.log). Such a folder is loaded from a twin, a temporary folder whose
+# genai_config.json names no provider for any model and whose other files are links to the
+# folder's; any other folder as it is.
+CPU_CONFIG_SOURCE: Final = r'''
+import atexit as _atexit
+import shutil as _shutil
+import tempfile as _tempfile
+
+_OTHER_MODELS = ("vision", "embedding", "speech")
+
+
+def _named_elsewhere(model):
+    named = []
+    for name in _OTHER_MODELS:
+        section = model.get(name)
+        options = ((section or {}).get("session_options") or {}).get("provider_options")
+        if isinstance(section, dict) and options:
+            named.append(name)
+    return named
+
+
+def _remove_twin(twin):
+    try:
+        _shutil.rmtree(twin)
+    except OSError as exc:
+        sys.stderr.write("the CPU twin %s was not removed: %s\n" % (twin, exc))
+
+
+def cpu_folder(folder):
+    """`folder`, or a twin of it that names no provider for any model."""
+    source = os.path.abspath(folder)
+    try:
+        with open(os.path.join(source, "genai_config.json"), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        # Not this function's to judge: the runtime's own load reads the file and says why.
+        return folder
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        return folder
+    named = _named_elsewhere(model)
+    if not named:
+        return folder
+    twin = _tempfile.mkdtemp(prefix="litetune-cpu-twin-")
+    _atexit.register(_remove_twin, twin)
+    for name in os.listdir(source):
+        if name == "genai_config.json":
+            continue
+        try:
+            os.symlink(os.path.join(source, name), os.path.join(twin, name))
+        except OSError:
+            os.link(os.path.join(source, name), os.path.join(twin, name))
+    for name in named:
+        model[name]["session_options"]["provider_options"] = []
+    with open(os.path.join(twin, "genai_config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    return twin
+
+
+def cpu_config(og, folder):
+    config = og.Config(cpu_folder(folder))
+    config.clear_providers()
+    return config
+'''
+
 _PROBE_SCRIPT = (
     r'''
 """Load an onnxruntime-genai folder as an app does and render one message through it."""
 import importlib.metadata
 import json
+import os
 import sys
 import traceback
 
@@ -2302,11 +2522,9 @@ def phase(name, fn):
 # loads on the CPU, which is all the rendering needs (a gemma-3-270m cuda-fp16 and webgpu-int4
 # folder and a Qwen2.5-0.5B webgpu-fp16 one, Mac, 2026-12-08, the lora_project tree's
 # measurements/2026-12-08-onnx-accel/mac/cpu_load_probe.log). Nothing runs on the CPU here.
-def cpu_config(og, folder):
-    config = og.Config(folder)
-    config.clear_providers()
-    return config
-
+"""
+    + CPU_CONFIG_SOURCE
+    + r"""
 
 def main(spec):
     og = phase("import", lambda: __import__("onnxruntime_genai"))
@@ -2317,7 +2535,8 @@ def main(spec):
         hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
-    tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, spec["folder"]))))
+    folder = phase("cpu_twin", lambda: cpu_folder(spec["folder"]))
+    tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, folder))))
     messages = json.dumps([{"role": "user", "content": SENTINEL}])
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))

@@ -1239,7 +1239,7 @@ def build_backends(
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
-        return _onnx_backends(request)
+        return _onnx_backends(request, pictures)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1373,27 +1373,42 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
     )
 
 
-def _onnx_backends(request: VerifyRequest) -> BackendPair:
+def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
-    (`onnx_verify`); the reference as on every path."""
+    (`onnx_verify`); the reference as on every path. Rows with a picture: the reference and the
+    rendering check's tokenizer in the environment with the image processor, given the pictures
+    and the template `tune` trained with, as for a bundle; the candidate the pictures' files."""
     provider = onnx_convert.provider_of(Path(request.model))
     if provider is None:
         # `_onnx_refusal` refuses such a folder before any backend is built.
         raise ValueError(f"{request.model}: its genai_config.json names no provider verify runs")
+    images = pictures.images if pictures is not None else None
+    template = pictures.template if pictures is not None else None
+    reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
     return BackendPair(
         candidate=onnx_verify.OnnxTextBackend(
             folder=Path(request.model),
             decode=request.decode,
             provider=provider,
             env=onnx_verify.RUNTIME_ENVS[provider],
+            images=images,
+            image_token=(
+                llm_images.checkpoint_spec(request.reference).image_token
+                if pictures is not None
+                else None
+            ),
+            vision_tokens=pictures.vision_tokens if pictures is not None else None,
         ),
         reference=HuggingFaceBackend(
             model=request.reference,
             decode=request.decode,
-            env=envs.TRAIN,
+            env=reference_env,
             declared_prompt_mode=request.prompt_mode,
             enable_thinking=_rule_thinking(request),
             stop_tokens=_reference_stop_tokens(request),
+            images=images,
+            template=template,
+            vision_tokens=pictures.vision_tokens if pictures is not None else None,
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
@@ -1404,6 +1419,9 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
             model=Path(request.model),
             reference=request.reference,
             enable_thinking=_rule_thinking(request),
+            reference_env=reference_env,
+            images=images,
+            template=template,
         ),
     )
 
@@ -2485,9 +2503,10 @@ def _run_verify(
             "family": npu_bundle.family,
         }
 
-    # -- a folder onnxruntime-genai loads runs there, on the CPU, as text ---------
+    # -- a folder onnxruntime-genai loads runs there ------------------------------
     # Before the routing by reference too, for the same reason: `convert onnx` wrote
-    # it (or something with its layout did), and only the text path has an ONNX runtime side.
+    # it (or something with its layout did), and only generation, on text or with a
+    # picture, has an ONNX runtime side.
     recipes_inside = onnx_convert.onnx_subfolders(Path(request.model))
     if recipes_inside:
         run.record(
@@ -2657,8 +2676,16 @@ def _run_verify(
         run.record(Check.failed("candidate", NPU_PICTURES))
         return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.images:
-        run.record(Check.failed("candidate", onnx_verify.PICTURES_REFUSAL))
-        return run.finish(Status.FAILED_HARNESS)
+        # A folder without its convert.json is taken for the reference's family, which the
+        # comparability check above has held it to where convert.json names one.
+        reference_rules = models.identify(request.reference)
+        refused = onnx_verify.picture_refusal(
+            onnx.path,
+            onnx.family or (reference_rules.family if reference_rules is not None else None),
+        )
+        if refused is not None:
+            run.record(Check.failed("candidate", refused))
+            return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.audio_clips:
         run.record(Check.failed("candidate", ONNX_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
@@ -2865,8 +2892,11 @@ def _run_verify(
         )
         run.record(accepted)
         run.manifest["harness"]["pictures"] = pictures.as_dict()
-        run.limitation(PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
-        run.limitation(PICTURE_PREFILL_UNCHECKED)
+        if onnx is not None:
+            run.limitation(onnx_verify.PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
+        else:
+            run.limitation(PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
+            run.limitation(PICTURE_PREFILL_UNCHECKED)
 
     # -- rows with an audio clip -----------------------------------------------
     # The same, for clips: the record, the processor and the template `tune`

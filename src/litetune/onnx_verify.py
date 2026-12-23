@@ -46,7 +46,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal, TypedDict, get_args
+from typing import Any, Final, Literal, NotRequired, TypedDict, get_args
 
 from litetune import envs
 from litetune.evaluate import (
@@ -65,9 +65,13 @@ from litetune.evaluate import (
 )
 from litetune.events import EventStream
 from litetune.onnx_convert import (
+    CPU_CONFIG_SOURCE,
     GENAI_CONFIG,
     GREEDY_SEARCH,
+    PICTURE_SIZES,
+    PROCESSOR_CONFIG,
     backend_for_provider,
+    picture_size_of,
     provider_options,
     read_search,
     sampling_limitation,
@@ -140,8 +144,26 @@ TOOLS_REFUSAL: Final = (
     "is measured on ONNX"
 )
 PICTURES_REFUSAL: Final = (
-    "an ONNX folder is measured on text: the held-out rows carry pictures, and "
-    "`convert onnx` builds no vision encoder"
+    "the held-out rows carry pictures, and this ONNX folder has no vision model "
+    f"(its {GENAI_CONFIG} names none): `convert onnx` builds one for a family that takes "
+    "pictures only"
+)
+PICTURE_SIZE_REFUSAL: Final = (
+    "the held-out rows carry pictures, and the folder's {file} {how}, where `tune` trained on "
+    "each resized to {height} x {width}, straight: the runtime would send the model pictures it "
+    "was not trained on. Convert the checkpoint again with this litetune"
+)
+# What the two sides do with a picture, beside the score.
+PICTURES_COMPARED: Final = (
+    "the held-out rows carry pictures. The reference reads each through the checkpoint's own "
+    "processor at {tokens} soft tokens and the template `tune` trained with; the candidate opens "
+    "the picture's file with og.Images.open and runs it through the folder's own processor "
+    f"({PROCESSOR_CONFIG}, onnxruntime-extensions), which resizes it straight as `tune` did. The "
+    "two sides do not decode and resize a picture with the same code, so a difference here holds "
+    "that as well as the conversion. The vision model runs on the provider the folder was built "
+    "for. The rendering check compares the text around each picture's placeholder as token ids; "
+    "the soft tokens the processor gave each picture are counted from the ids the generator was "
+    "given"
 )
 PROMPT_MODE_REFUSAL: Final = (
     "an ONNX folder renders every prompt through its chat template, as an app's "
@@ -159,6 +181,9 @@ class RenderSpec(TypedDict):
     folder: str
     prompts: list[str]
     out: str
+    # Rows with a picture: each prompt's `{"path", "sha256"}`, rendered as one image part
+    # and then the text.
+    images: NotRequired[list[dict[str, str]]]
 
 
 class GenerateSpec(TypedDict):
@@ -171,6 +196,10 @@ class GenerateSpec(TypedDict):
     search: dict[str, Any]
     out: str
     report: str
+    # Rows with a picture: each prompt's `{"path", "sha256"}`, and the placeholder whose ids
+    # the processor's are counted by.
+    images: NotRequired[list[dict[str, str]]]
+    image_token: NotRequired[str]
 
 
 class DecodeSpec(TypedDict):
@@ -185,6 +214,9 @@ class GeneratedRow:
     ids: tuple[int, ...]
     stop: Stop
     prompt_tokens: int
+    # A row with a picture: the placeholder's ids among the ones the generator was given, as the
+    # folder's processor expanded it; `None` for text.
+    image_tokens: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +225,7 @@ class GeneratedRow:
             "prompt_tokens": self.prompt_tokens,
             "generated_tokens": len(self.ids),
             "ids": list(self.ids),
+            **({"image_tokens": self.image_tokens} if self.image_tokens is not None else {}),
         }
 
 
@@ -242,8 +275,16 @@ def parse_rows(path: Path) -> tuple[dict[int, GeneratedRow], dict[int, str]]:
                 "token cap, so what it produced is not the model's whole answer"
             )
             continue
+        pictured = raw.get("image_tokens")
+        if pictured is not None and not _count(pictured):
+            faults[index] = "the runtime's row for this prompt counts its picture's ids unreadably"
+            continue
         rows[index] = GeneratedRow(
-            index, tuple(ids), stop, prompt if isinstance(prompt, int) else 0
+            index,
+            tuple(ids),
+            stop,
+            prompt if isinstance(prompt, int) else 0,
+            pictured if isinstance(pictured, int) else None,
         )
     return rows, faults
 
@@ -384,6 +425,11 @@ class OnnxTextBackend:
     auto_provision: bool = True
     # The budget one prompt gets; the split gets the sum, as `LiteRtLmBackend`'s does.
     timeout_s: int = 300
+    # Rows with a picture: each prompt's `{"path", "sha256"}`, the template's placeholder for
+    # one, and the soft tokens `tune` gave each; `None` for text.
+    images: tuple[Mapping[str, str], ...] | None = None
+    image_token: str | None = None
+    vision_tokens: int | None = None
     report: OnnxRunReport | None = field(default=None, init=False)
     rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
 
@@ -410,6 +456,8 @@ class OnnxTextBackend:
             raise ValueError(
                 f"an ONNX candidate is measured greedily only; {self.decode.as_dict()} is not"
             )
+        if self.images is not None and (self.image_token is None or self.vision_tokens is None):
+            raise ValueError("rows with a picture need the placeholder and the soft tokens")
 
     @property
     def prompt_mode(self) -> PromptMode:
@@ -465,6 +513,17 @@ class OnnxTextBackend:
             "prompt_tokens": sum(r.prompt_tokens for r in rows),
             "generated_tokens": sum(len(r.ids) for r in rows),
             "per_row": [r.as_dict() for r in rows],
+            **(
+                {
+                    "vision_backend": self.backend,
+                    "vision_tokens": self.vision_tokens,
+                    "image_tokens_unlike_training": [
+                        r.index for r in rows if r.image_tokens != self.vision_tokens
+                    ],
+                }
+                if self.images is not None
+                else {}
+            ),
             "prompt_mode": self.prompt_mode.value,
             "prompt_mode_declared": True,
             "decode_declared": self.decode.as_dict(),
@@ -506,6 +565,11 @@ class OnnxTextBackend:
                 "out": str(results),
                 "report": str(report),
             }
+            if self.images is not None:
+                spec["images"] = [
+                    {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
+                ]
+                spec["image_token"] = str(self.image_token)
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             if events:
                 events.note(
@@ -590,8 +654,10 @@ class OnnxRenderingProbe(RenderingProbe):
     runtime_env: envs.StageEnv = envs.ONNX_RUNTIME
 
     def __post_init__(self) -> None:
-        if self.declarations is not None or self.images is not None or self.template is not None:
-            raise ValueError("an ONNX folder's rendering check renders text without tools")
+        if self.declarations is not None or self.audio is not None:
+            raise ValueError("an ONNX folder's rendering check renders no tools and no audio")
+        if (self.images is None) != (self.template is None):
+            raise ValueError("rows with a picture are rendered with the template `tune` used")
 
     def observe(
         self, prompts: Sequence[str], events: EventStream | None = None
@@ -602,6 +668,10 @@ class OnnxRenderingProbe(RenderingProbe):
             "prompts": list(prompts),
             "out": "",
         }
+        if self.images is not None:
+            spec["images"] = [
+                {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
+            ]
         runtime_rows, _ = self._run(self.runtime_env, RUNTIME_SCRIPT, dict(spec), events)
         reference_rows, _ = self._run(
             self.reference_env,
@@ -611,6 +681,7 @@ class OnnxRenderingProbe(RenderingProbe):
                 "prompts": list(prompts),
                 "tools": None,
                 "enable_thinking": self.enable_thinking,
+                **({"template": self.template} if self.template is not None else {}),
             },
             events,
         )
@@ -707,9 +778,55 @@ def eos_comparison(
     return None, None
 
 
+def picture_refusal(folder: Path, family: str | None) -> str | None:
+    """Why the folder cannot be sent the held-out rows' pictures as `tune` trained on them, or
+    None: it has a vision model, and its processor resizes every picture to the size the
+    family's were trained at (`onnx_convert.PICTURE_SIZES`)."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+        model = config.get("model") if isinstance(config, dict) else None
+        vision = model.get("vision") if isinstance(model, dict) else None
+    except (OSError, ValueError) as exc:
+        return f"the folder's {GENAI_CONFIG} could not be read: {type(exc).__name__}"
+    if not isinstance(vision, dict):
+        return PICTURES_REFUSAL
+    size = PICTURE_SIZES.get(family or "")
+    if size is None:
+        return (
+            f"the held-out rows carry pictures, and the folder's convert.json names "
+            f"{family or 'no family'}, which `convert onnx` builds no picture path for"
+        )
+    try:
+        resized = picture_size_of(folder)
+    except (OSError, ValueError) as exc:
+        how = f"could not be read ({type(exc).__name__}: {exc})"
+    else:
+        if resized == size:
+            return None
+        how = (
+            "keeps each picture's aspect and size (smart_resize)"
+            if resized is None
+            else f"resizes each to {resized[0]} x {resized[1]}"
+        )
+    return PICTURE_SIZE_REFUSAL.format(
+        file=PROCESSOR_CONFIG, how=how, height=size[0], width=size[1]
+    )
+
+
 def limitations(backend: OnnxTextBackend) -> list[str]:
     """What an ONNX candidate's number holds that its score does not show."""
     out: list[str] = []
+    rows = sorted((backend.rows or {}).values(), key=lambda r: r.index)
+    unlike = [
+        r for r in rows if backend.images is not None and r.image_tokens != backend.vision_tokens
+    ]
+    if unlike:
+        shown = ", ".join(f"row {r.index}: {r.image_tokens}" for r in unlike[:5])
+        out.append(
+            f"the folder's processor gave {len(unlike)} of {len(rows)} pictures another number "
+            f"of soft tokens than the {backend.vision_tokens} `tune` trained with ({shown}), so "
+            "those rows hold that as well as the conversion"
+        )
     ran = backend.runtime_version
     if ran is None:
         out.append(
@@ -781,6 +898,7 @@ if __name__ == "__main__":
 RUNTIME_SCRIPT: Final = (
     r'''
 """onnxruntime-genai on an ONNX folder: render, or render and generate, each prompt."""
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -807,11 +925,24 @@ def versions():
     return out
 
 
-def render(tok, prompt):
-    """The app's path: one user message through the folder's template, then encode."""
-    messages = [{"role": "user", "content": prompt}]
+def render(tok, prompt, picture=None):
+    """The app's path: one user message through the folder's template, then encode. A row with
+    a picture is one image part and then the text, as `tune` rendered it."""
+    content = prompt
+    if picture is not None:
+        content = [{"type": "image"}, {"type": "text", "text": prompt}]
+    messages = [{"role": "user", "content": content}]
     text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True)
     return text, [int(i) for i in tok.encode(text)]
+
+
+def checked_picture(picture):
+    """The picture's path, once its bytes are the ones the split names."""
+    data = Path(picture["path"]).read_bytes()
+    if hashlib.sha256(data).hexdigest() != picture["sha256"]:
+        raise ValueError("the picture %s is not the one the split names (sha256 %s)"
+                         % (picture["path"], picture["sha256"]))
+    return picture["path"]
 
 
 def eos_ids(config):
@@ -841,11 +972,10 @@ def stop_of(ids, eos, cap):
 
 
 # The folder's config with its execution providers cleared: rendering needs the tokenizer only,
-# and a folder built for CUDA or WebGPU loads on the CPU (`onnx_convert.cpu_config`'s source).
-def cpu_config(og, folder):
-    config = og.Config(folder)
-    config.clear_providers()
-    return config
+# and a folder built for CUDA or WebGPU loads on the CPU (`onnx_convert.CPU_CONFIG_SOURCE`).
+'''
+    + CPU_CONFIG_SOURCE
+    + r'''
 
 
 # Vulkan's physical devices, [(name, type)], or why they were not read. Linux only: Dawn, under
@@ -938,9 +1068,10 @@ def prepare(provider, og, report):
 def run_render(spec, og):
     tok = og.Tokenizer(og.Model(cpu_config(og, spec["folder"])))
     rows = []
+    pictures = spec.get("images")
     for index, prompt in enumerate(spec["prompts"]):
         try:
-            text, ids = render(tok, prompt)
+            text, ids = render(tok, prompt, pictures[index] if pictures else None)
             rows.append({"index": index, "rendered": text, "ids": ids})
         except Exception as exc:
             rows.append({"index": index, "rendered": "", "ids": [],
@@ -974,19 +1105,38 @@ def run_generate(spec, og):
         return
     model = og.Model(str(folder))
     tok = og.Tokenizer(model)
+    pictures = spec.get("images")
+    processor = model.create_multimodal_processor() if pictures else None
+    if pictures:
+        placeholder = [int(i) for i in tok.encode(spec["image_token"])]
+        if len(placeholder) != 1:
+            raise ValueError("the folder encodes %r as %s, not one id"
+                             % (spec["image_token"], placeholder))
     if provider != "cpu":
         report["device"] = {"at_engine": device_report()}
         write_report()
     with open(spec["out"], "w", encoding="utf-8") as sink:
         for index, prompt in enumerate(spec["prompts"]):
             try:
-                _, ids = render(tok, prompt)
+                picture = pictures[index] if pictures else None
+                text, ids = render(tok, prompt, picture)
+                inputs = None
+                if picture is not None:
+                    # The processor expands the placeholder into the picture's soft tokens
+                    # and markers; those ids, not the rendering's, are what the model is given.
+                    inputs = processor(text, images=og.Images.open(checked_picture(picture)))
+                    given = inputs["input_ids"]
+                    given = given.as_numpy() if hasattr(given, "as_numpy") else np.asarray(given)
+                    ids = [int(i) for i in given.reshape(-1)]
                 params = og.GeneratorParams(model)
                 params.set_search_options(
                     **spec["search"], max_length=max_length(len(ids), cap, floor), batch_size=1
                 )
                 generator = og.Generator(model, params)
-                generator.append_tokens(np.array(ids, dtype=np.int32))
+                if inputs is not None:
+                    generator.set_inputs(inputs)
+                else:
+                    generator.append_tokens(np.array(ids, dtype=np.int32))
                 out = []
                 while not generator.is_done() and len(out) < cap:
                     generator.generate_next_token()
@@ -994,6 +1144,8 @@ def run_generate(spec, og):
                 del generator
                 row = {"index": index, "ids": out, "stop": stop_of(out, eos, cap),
                        "prompt_tokens": len(ids)}
+                if picture is not None:
+                    row["image_tokens"] = ids.count(placeholder[0])
             except Exception as exc:
                 row = {"index": index, "error": f"{type(exc).__name__}: {exc}"}
             sink.write(json.dumps(row) + "\n")

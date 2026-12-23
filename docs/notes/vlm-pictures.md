@@ -120,11 +120,66 @@ calibration rows on the CPU. The runtime scored an Engine per option, as for
 every LFM bundle. It agreed with the reference on 0.95 of rows, the float twin
 was within 1.65e-4 nats, and accuracy was 0.65 against the reference's 0.70.
 
+### ONNX
+
+`convert onnx` builds the checkpoint with onnxruntime-genai 0.20.0's builder
+and `--extra_options exclude_embeds=true` (`onnx_convert.FAMILY_OPTIONS`). That
+option routes `Lfm2VlForConditionalGeneration` to the builder's `LFM2VLModel`,
+which writes `vision.onnx`, `embeddings.onnx` and `model.onnx`, and the
+`vision` and `embedding` sections of `genai_config.json`. Without it the
+builder writes the decoder alone. The int4 recipe's option joins it in one
+`--extra_options` list, which is how the builder reads them. Other families'
+command lines are unchanged.
+
+The checkpoint's own processor files stay in the tuned checkpoint, which is
+where the builder reads them. The folder's `processor_config.json` is
+onnxruntime-extensions' form, which the builder writes in their place.
+
+The builder writes the processor's resize with `smart_resize` 1, which keeps a
+picture's aspect and snaps it to the patch grid. `tune` and the LiteRT bundle
+resize straight to 512 x 512. So `convert` rewrites the step to `smart_resize`
+0 at 512 x 512, and a recipe whose folder lacks a graph, the vision section or
+that resize is not published (`onnx pictures <recipe>`). An 800 x 400 picture
+took 242 image tokens as built and 256 after the rewrite. After the rewrite,
+that picture as a PNG gave the trained processor's pixel values to 1.2e-7; as a
+JPEG they differed by up to 0.125, since the two sides decode a JPEG with
+different code.
+
+`verify` sends a picture row's file through `og.Images.open` and the folder's
+multimodal processor, and gives the generator the processor's ids. It refuses
+a folder whose processor does not resize to 512 x 512 straight. It counts each
+row's soft tokens from those ids and says so if any is not 256. The rendering
+check renders the turn with its image part on both sides.
+
+onnxruntime-genai's `clear_providers` clears the decoder's providers alone,
+and the builder gives the vision and embedding models the decoder's. So a
+WebGPU or CUDA folder failed the convert probe's CPU load. The probe and the
+rendering check now load such a folder from a temporary twin whose
+`genai_config.json` names no provider for any model. Every other folder loads
+as before.
+
+All ten folders of the four recipes were built and published. Measured on
+2026-12-23 on the beans smoke checkpoint (40 training pictures), on 20 held-out
+pictures:
+
+| folder | backend | candidate | reference | same answer |
+|---|---|---|---|---|
+| `cpu-fp32` | CPU | 0.75 | 0.70 | 19 of 20 |
+| `webgpu-fp32` | GPU (Apple M5 Pro) | 0.75 | 0.70 | 19 of 20 |
+| `cpu-int8` | CPU | 0.75 | 0.70 | 19 of 20 |
+| `cpu-int4` | CPU | 0.70 | 0.70 | 12 of 20 |
+
+Each row got 256 soft tokens and 294 prompt ids, and the rendering check
+compared 20 rows with no mismatch. At fp32 and int8 the row that differs is the
+same row. Its JPEG decoded by PIL and sent as a PNG, the fp32 folder gave the
+reference's answer, so the difference comes from the two sides' JPEG decoders.
+The int4 folder is the builder's k_quant: seven of its eight changed answers
+became `bean_rust`. The fp16 folders were built and not measured.
+
 ### What stays refused
 
 - Rows with a picture and declarations, or a picture and a decision, are
   refused, as they are for Gemma 4 E2B.
-- `convert onnx` refuses the family by name.
 - GPTQ for an int4 recipe has not been taught the family. Its script loads
   with `AutoModelForCausalLM` (`int4_gptq.py`), and transformers 5.27.1 maps
   `lfm2_vl` to `AutoModelForImageTextToText` alone. No int4 recipe has been run
