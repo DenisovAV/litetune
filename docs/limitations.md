@@ -313,9 +313,12 @@
   machine, and no `--calibration-data` (or fewer than 16 usable rows in it): the model writes
   up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
   on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A checkpoint trained on pictures or audio calibrates its language model on
-  the text of its rows, without the pictures or clips (measured on one Gemma 4 E2B tuned on
-  pictures; a checkpoint tuned on audio has not been converted this way). Where GPTQ cannot
+  been measured. A Gemma 4 E2B checkpoint trained on pictures or audio calibrates its
+  language model on the text of its rows, without the pictures or clips (measured on one
+  tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
+  LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
+  their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one LFM2.5-VL on
+  300 held-out pictures and on 20-row smoke checkpoints of the other two). Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
   divide, a readback the exporter refuses, no stack of decoder layers, rows the model could not
   write), int4 is rounded to nearest and the export's line reads `!` instead of ✓.

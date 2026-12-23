@@ -183,8 +183,29 @@ became `bean_rust`. The fp16 folders were built and not measured.
   refused, as they are for Gemma 4 E2B.
 - GPTQ for an int4 recipe loads the checkpoint with the rule's `auto_model`
   (`int4_gptq.py`), since transformers 5.27.1 maps `lfm2_vl` to
-  `AutoModelForImageTextToText` alone. No int4 LiteRT recipe has been run on this
-  checkpoint.
+  `AutoModelForImageTextToText` alone.
+
+### int4 on LiteRT
+
+`--recipe int4` runs GPTQ on the training rows with their pictures: each row
+rendered as `tune` trained it (`build_image_examples`, the bundle template kept
+beside the checkpoint, the checkpoint's processor), and the language model given
+`inputs_embeds` with the picture spliced in by the checkpoint's own vision tower and
+projector, computed once in float (`int4_gptq.picture_rows`). Only the language
+model's weights go on the grid; the vision encoder and projector are the exporter's.
+The parent first holds the rows file to what `tune` holds a split to
+(`llm_images.split_media`).
+
+Measured on 2026-12-23 on a beans checkpoint (865 training pictures, LoRA, 2 epochs on
+MPS; 300 held out): GPTQ on 256 of the training rows (76,528 tokens, 256 soft tokens a
+picture), 1,161 s on the Mac's CPU, no layer rounded to nearest; the bundle check found
+its 93 int4 weights to be the 93 GPTQ wrote.
+On the 300 held-out pictures, exact text, against the float reference's 0.8267:
+
+| bundle | bytes | backend | int4 | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|---|
+| int4 | 340,084,928 | CPU | 0.8233 | +0.0033 ±0.0196, unresolved, 9 of 300 discordant | 0.9700 |
+| int4 | 340,084,928 | GPU (Apple M5 Pro) | 0.8100 | +0.0167 ±0.0173, unresolved, 7 of 300 discordant | 0.9767 |
 
 ## SmolVLM2-500M
 
@@ -249,11 +270,11 @@ LiteRT-LM's MiniJinja does.
 
 ### int4
 
-`--recipe int4` runs GPTQ, which loads the checkpoint with the rule's `auto_model`.
-Its calibration rows are the training rows' prompts and completions as text
-(`int4_gptq.rows_of`): a picture row is read without its picture. The vision graphs
-are quantized by the exporter. On the smoke checkpoint GPTQ ran on 40 rows and
-rounded no layer to nearest.
+`--recipe int4` runs GPTQ, which loads the checkpoint with the rule's `auto_model`,
+on the training rows with their pictures, as for LFM2.5-VL ([int4 on
+LiteRT](#int4-on-litert)). The vision graphs are quantized by the exporter. On the
+smoke checkpoint GPTQ ran on 40 rows of 64 soft tokens a picture and rounded no layer
+to nearest.
 
 ### Text rows: tool calls and decisions
 
@@ -317,7 +338,7 @@ MPS), on 20 held-out pictures, against the float reference's 0.65:
 | LiteRT fp16 | CPU | 0.65 | 0 |
 | LiteRT int8 | CPU | 0.55 | 2 |
 | LiteRT int8 | GPU (Apple M5 Pro) | 0.70 | 1 |
-| LiteRT int4 | CPU | 0.35 | 6 |
+| LiteRT int4 | CPU | 0.55 | 10 |
 | ONNX `cpu-fp32` | CPU | 0.65 | 0 |
 | ONNX `webgpu-fp32` | WebGPU | 0.65 | 0 |
 | ONNX `webgpu-fp16` | WebGPU | 0.60 | 1 |
@@ -329,7 +350,9 @@ MPS), on 20 held-out pictures, against the float reference's 0.65:
 A discordant row is one that only one side answers correctly. No cost resolves at
 20 rows. On every run the rendering check found the same ids on both sides for all
 20 rows, and the GPU runs observed the candidate's process working on the GPU. All
-ten ONNX folders of the four recipes were built and published.
+ten ONNX folders of the four recipes were built and published. The LiteRT int4 row
+is GPTQ on the rows with their pictures; calibrated on the rows' text, the same
+checkpoint's int4 bundle scored 0.35 with 6 rows discordant.
 
 ## InternVL3-1B
 
@@ -386,8 +409,8 @@ MiniJinja, so the bundles carry no conversation-check limitation.
 ### int4
 
 As for SmolVLM2: GPTQ loads the checkpoint with the rule's `auto_model` and
-calibrates on the training rows as text; the vision graphs are quantized by the
-exporter.
+calibrates on the training rows with their pictures (256 soft tokens a picture); the
+vision graphs are quantized by the exporter.
 
 GPTQ takes the longest stack of layers in the checkpoint as the decoder's. InternViT's
 stack is as long as the Qwen2 decoder's, 24, and comes first, so GPTQ put the vision
@@ -451,7 +474,7 @@ MPS, 303 s; loss 1.39 to 0.20), on 20 held-out pictures, against the float refer
 | LiteRT fp16 | 1,580,715,840 | CPU | 0.55 | 1 |
 | LiteRT int8 | 961,662,784 | CPU | 0.55 | 1 |
 | LiteRT int8 | 961,662,784 | GPU (Apple M5 Pro) | 0.55 | 1 |
-| LiteRT int4 | 675,630,912 | CPU | 0.50 | 4 |
+| LiteRT int4 | 675,630,912 | CPU | 0.60 | 0 |
 | ONNX `cpu-fp32` | 3,767,397,594 | CPU | 0.55 | 1 |
 | ONNX `webgpu-fp32` | 3,767,398,290 | WebGPU | 0.55 | 1 |
 | ONNX `webgpu-fp16` | 2,503,808,051 | WebGPU | 0.55 | 1 |
@@ -461,7 +484,8 @@ MPS, 303 s; loss 1.39 to 0.20), on 20 held-out pictures, against the float refer
 | ONNX `webgpu-int4` | 1,871,923,458 | WebGPU | 0.55 | 1 |
 
 The seven ONNX folders, int4 among them, generated the same ids on every row; the
-LiteRT int4 bundle agreed with the reference on 0.60 of rows. No cost resolves at 20
-rows. On every run the rendering check found the same ids on both sides for all 20
+LiteRT int4 bundle, GPTQ on the rows with their pictures, agreed with the reference
+on every row. Calibrated on the rows' text, it scored 0.50 with 4 rows discordant and
+agreed on 0.60 of rows. No cost resolves at 20 rows. On every run the rendering check found the same ids on both sides for all 20
 rows, and the GPU runs observed the candidate's process working on the GPU. All ten
 ONNX folders of the four recipes were built and published.
