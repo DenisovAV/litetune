@@ -4444,11 +4444,13 @@ CPU in six shards, LiteRT-LM 0.20.0, against the float checkpoint in transformer
 |---|---|---|---|
 | Float reference, tuned | 0.9266 ±0.0202 | 1.0000 | |
 | `dynamic_wi8_afp32` | 0.9266 ±0.0202 | 1.0000 | 0.0000 ±0.0047 *(unresolved, 2 discordant)* |
-| `dynamic_wi4b32_afp32` (int4 by GPTQ) | TOOL_INT4_EM | TOOL_INT4_NAME | TOOL_INT4_COST |
+| `dynamic_wi4b32_afp32` (int4 by GPTQ) | 0.9250 ±0.0204 | 1.0000 | +0.0016 ±0.0053 *(unresolved, 3 discordant)* |
 | Float reference, untuned base | 0.9234 ±0.0206 | 1.0000 | |
 | base `dynamic_wi8_afp32` | 0.9188 ±0.0212 | 1.0000 | +0.0047 ±0.0053 *(unresolved, 3 discordant)* |
 
-The runtime read one call from every reply. On the tuned int8 bundle, 40 held-out prompts,
+The int4 bundle is 2,738,426,048 bytes; GPTQ calibrated on the task's training split and
+computed all 249 weights, in 7,006 s at a peak of 66.9 GB on that CPU. The runtime read one
+call from every reply. On the tuned int8 bundle, 40 held-out prompts,
 the calls with constrained decoding off and on were identical on 40 of 40; the round trip
 on prompt 0 parsed the call, rendered the tool response as a user turn, and the model
 answered it with a second call. Unlike the 0.8B, the untuned 4B already scores within noise
