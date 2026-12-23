@@ -3964,9 +3964,14 @@ TRAIN_AUDIO = StageEnv(
 # nothing else changed, the same command exported. 0.29.2 requires torch>=2.14.0
 # (https://pypi.org/pypi/torchvision/0.29.2/json), which EXPORT leaves to
 # litert-torch; that spike's EXPORT resolved torch 2.14.1.
+#
+# num2words for the GPTQ step of `--recipe int4`, which runs in this environment and renders
+# the rows of a checkpoint `tune` trained on pictures with the checkpoint's own processor
+# (`int4_gptq.picture_rows`): SmolVLM2's raises the ImportError above without it, as in
+# TRAIN_VISION. At TRAIN_VISION's version.
 EXPORT_VISION = StageEnv(
     name="export-vision",
-    requirements=(*EXPORT.requirements, "torchvision==0.29.2"),
+    requirements=(*EXPORT.requirements, "torchvision==0.29.2", "num2words==0.5.14"),
     system_requirements=EXPORT.system_requirements,
 )
 
