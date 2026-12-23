@@ -131,12 +131,38 @@ const String kRobotsTitle =
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
+///
+/// Shortened so that the list of `/models` fits a results page: two versions
+/// of one family are one entry (`Gemma 3 and 4`), a version between two words
+/// is left out (`Nemotron Bolt`), and a name whose first word is already an
+/// entry is one entry with it (`LFM2.5 VL` is under `LFM2.5`).
 List<String> _families(List<MeasuredRun> runs) {
   final size = RegExp(r'^(\d+(\.\d+)?[BM]|E\dB|Instruct)$');
-  return {
-    for (final run in runs)
-      run.name.split(' ').where((word) => !size.hasMatch(word)).join(' '),
-  }.toList();
+  final version = RegExp(r'^\d+(\.\d+)?$');
+  final names = <String>[];
+  final seen = <String>{};
+  for (final run in runs) {
+    final words = [
+      for (final word in run.name.split(' '))
+        if (!size.hasMatch(word)) word,
+    ];
+    if (words.length > 2 && version.hasMatch(words[1])) words.removeAt(1);
+    final name = words.join(' ');
+    if (!seen.add(name) || names.contains(words.first)) continue;
+    final same = names.indexWhere(
+      (n) =>
+          words.length == 2 &&
+          version.hasMatch(words[1]) &&
+          n.startsWith('${words.first} ') &&
+          version.hasMatch(n.split(' ')[1]),
+    );
+    if (same >= 0) {
+      names[same] = '${names[same]} and ${words[1]}';
+    } else {
+      names.add(name);
+    }
+  }
+  return names;
 }
 
 String _list(List<String> items) => items.length < 2
@@ -145,10 +171,10 @@ String _list(List<String> items) => items.length < 2
 
 /// Read from the cards, so a card added to `/models` is named here too. The
 /// formats are left to the title: with Nemotron 3.5 Bolt's card, naming them
-/// here as well takes the description past 155 characters.
+/// here as well takes the description past 155 characters, and with the three
+/// picture models' cards "tuned and" went too.
 final String kModelsDescription =
-    '${_list(_families(LlmModels.measured))}, tuned and checked against '
-    'float.';
+    '${_list(_families(LlmModels.measured))}, checked against float.';
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
@@ -191,9 +217,10 @@ String modelPageTitle(ModelPageEntry entry) =>
 /// A model page's description: the task its run measured, the formats
 /// litetune converts it to, the held-out count, and no score.
 ///
-/// The task is read off the card's scorer: every exact-text card is a
-/// banking77 fine-tune and FunctionGemma's tool-call card a tool-call one
-/// (`model_pages_test.dart` holds each page's section to the word); the
+/// The task is read off the card's scorer: every exact-text card of pictures
+/// is a beans fine-tune, every other exact-text card a banking77 one and
+/// FunctionGemma's tool-call card a tool-call one (`model_pages_test.dart`
+/// holds each page's section to the word); the
 /// count is the card's own (`how`).
 String modelPageDescription(ModelPageEntry entry) {
   final run = entry.run;
@@ -216,6 +243,8 @@ String modelPageDescription(ModelPageEntry entry) {
 /// What a language model's measured run was fine-tuned for, from its scorer.
 String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
     ? 'for tool calls'
+    : run.how.startsWith('exact-text scoring of pictures')
+    ? 'to label pictures of bean leaves'
     : run.how.startsWith('exact-text')
     ? 'as a banking77 intent classifier'
     : throw StateError('${run.name}: no task for the scorer "${run.how}"');

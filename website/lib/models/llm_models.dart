@@ -554,5 +554,79 @@ class LlmModels extends StatelessComponent {
       anchor: _bolt,
       runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
     ),
+    (
+      name: 'LFM2.5 VL 450M',
+      slug: 'lfm2-5-vl-450m',
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text, ModelInput.images],
+      how: 'exact-text scoring of pictures, 300 held-out rows',
+      what:
+          '450M parameters, from Liquid AI: a SigLIP2 vision tower and a '
+          'projector in front of an LFM2 text decoder. litetune fine-tunes it '
+          'on rows with a picture, LoRA on the text decoder and the vision '
+          'tower frozen, and converts it with its vision encoder; every '
+          'picture is resized to 512 x 512 and read as 256 soft tokens. Its '
+          'model card gives its licence as the LFM Open License v1.0.',
+      hubId: 'LiquidAI/LFM2.5-VL-450M',
+      revision: null,
+      anchor: _lfmVl,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _lfmVl),
+        (target: RunTarget.macGpu, anchor: _lfmVl),
+      ],
+    ),
+    (
+      name: 'SmolVLM2 500M',
+      slug: 'smolvlm2-500m',
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text, ModelInput.images],
+      how: 'exact-text scoring of pictures, 300 held-out rows',
+      what:
+          '500M parameters, from Hugging Face: a SigLIP vision tower and a '
+          'connector in front of a Llama text decoder. litetune fine-tunes it '
+          'on rows with a picture, LoRA on the text decoder, and converts it to '
+          'a fast_vlm bundle and to an ONNX folder in its own layout; every '
+          'picture is resized to 512 x 512 and read as 64 soft tokens. Its '
+          'model card gives its licence as Apache 2.0.',
+      hubId: 'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
+      revision: '4cde9d20',
+      anchor: _smolVlm,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _smolVlm),
+        (target: RunTarget.onnxCpu, anchor: _smolVlm),
+        (target: RunTarget.macGpu, anchor: _smolVlm),
+      ],
+    ),
+    (
+      name: 'InternVL3 1B',
+      slug: 'internvl3-1b',
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text, ModelInput.images],
+      how: 'exact-text scoring of pictures, 300 held-out rows',
+      what:
+          'About 1B parameters, from OpenGVLab: an InternViT vision tower and '
+          'a projector in front of a Qwen2 text decoder. litetune fine-tunes it '
+          'on rows with a picture, LoRA on the text decoder, and converts it to '
+          'a fast_vlm bundle and to an ONNX folder in its own layout; every '
+          'picture is resized to 448 x 448 and read as 256 soft tokens. Its '
+          'model card names its licence "other" (qwen) in its metadata, and '
+          'its text says MIT, with Qwen2.5 under the Qwen License.',
+      hubId: 'OpenGVLab/InternVL3-1B-hf',
+      revision: '014c0583',
+      anchor: _internVl,
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _internVl),
+        (target: RunTarget.onnxCpu, anchor: _internVl),
+        (target: RunTarget.macGpu, anchor: _internVl),
+      ],
+    ),
   ];
+
+  /// The three picture models' own sections, under *Three picture models:
+  /// LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B*: each tuned on the beans
+  /// pictures and run on a Mac's CPU and GPU, SmolVLM2 and InternVL3 also as
+  /// ONNX folders on its CPU.
+  static const _lfmVl = 'lfm25-vl-450m-on-beans-pictures';
+  static const _smolVlm = 'smolvlm2-500m-on-beans-pictures';
+  static const _internVl = 'internvl3-1b-on-beans-pictures';
 }

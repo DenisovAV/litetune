@@ -241,7 +241,9 @@ void main() {
       for (final entry in kModelPages.where((e) => e.tab == ModelsTab.llm)) {
         final text = _text(ModelPage.section(entry.run, measurements).body);
         final description = modelPageDescription(entry);
-        if (modelTask(entry.run).contains('banking77')) {
+        if (modelTask(entry.run).contains('bean leaves')) {
+          expect(text, contains('beans'), reason: entry.run.name);
+        } else if (modelTask(entry.run).contains('banking77')) {
           // By name, or by the split the second family's banking77 run made.
           expect(
             text,

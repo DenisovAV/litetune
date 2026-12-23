@@ -143,7 +143,9 @@ Component modelTags(MeasuredRun run, {bool hidden = false}) =>
 /// A label is text, coloured by [Brand.familyColors] under the label's CSS
 /// name; no vendor's logo. EmbeddingGemma and FunctionGemma are Gemmas;
 /// Nemotron 3.5 Bolt, though NVIDIA post-trained it from Gemma 4, is labelled
-/// by its own name, which is the one the card shows.
+/// by its own name, which is the one the card shows, and so are SmolVLM2 and
+/// InternVL3, whose text decoders are a Llama's and a Qwen2's; LFM2.5-VL is an
+/// LFM.
 enum ModelFamily {
   gemma('Gemma'),
   qwen('Qwen'),
@@ -151,6 +153,8 @@ enum ModelFamily {
   nemotron('Nemotron'),
   granite('Granite'),
   minicpm('MiniCPM'),
+  smolvlm('SmolVLM'),
+  internvl('InternVL'),
   smolvla('SmolVLA'),
   groot('GR00T');
 
@@ -172,6 +176,8 @@ enum ModelFamily {
       ('Nemotron', nemotron),
       ('Granite', granite),
       ('MiniCPM', minicpm),
+      ('SmolVLM', smolvlm),
+      ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
     ]) {

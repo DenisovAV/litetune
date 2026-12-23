@@ -209,7 +209,7 @@ void main() {
       for (final run in EmbeddingModels.measured) {
         expect(kEmbeddingsDescription, contains(run.name));
       }
-      expect(kModelsDescription, contains('Gemma 3,'));
+      expect(kModelsDescription, contains('Gemma 3 and 4,'));
       expect(kModelsDescription, isNot(contains('270M')));
     });
   });
