@@ -296,6 +296,13 @@ class PictureSpec:
     bundle_markers: bool = True
     # The tokens around a picture's soft tokens, which `picture_tokens` counts.
     marker_tokens: int = 2
+    # Whether `convert`'s int4 GPTQ step calibrates the language model on the rows with their
+    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds` alone, the
+    # picture spliced in by the model's own code). Gemma 4 E2B's language model also takes
+    # `per_layer_inputs`, computed from the token ids (`Gemma4TextModel.forward`,
+    # transformers 5.27.1), which that seam does not carry: its GPTQ calibrates on its rows'
+    # text, as measured (MEASUREMENTS.md, "int4 by GPTQ").
+    gptq_pictures: bool = False
 
     @property
     def max_num_patches(self) -> int:
@@ -390,6 +397,7 @@ LFM25_VL_450M = PictureSpec(
         "picture_size": [512, 512],
         "image_token": "<image>",
     },
+    gptq_pictures=True,
 )
 
 # The checkpoint's own chat template (`chat_template.json` of
@@ -461,6 +469,7 @@ SMOLVLM2_500M = PictureSpec(
     template_source="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
     bundle_markers=False,
     marker_tokens=3,
+    gptq_pictures=True,
 )
 
 # The checkpoint's own chat template (`chat_template.jinja` of OpenGVLab/InternVL3-1B-hf at
@@ -526,6 +535,7 @@ INTERNVL3_1B = PictureSpec(
     template_source="OpenGVLab/InternVL3-1B-hf",
     bundle_markers=False,
     marker_tokens=2,
+    gptq_pictures=True,
 )
 
 PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M, INTERNVL3_1B)

@@ -219,6 +219,25 @@ def recorded_paths(model: str) -> list[Path]:
     return named
 
 
+def recorded_images(model: str) -> dict[str, Any] | None:
+    """The picture spec `tune` trained the checkpoint at `model` with (its `train_config.json`'s
+    `images`: the budget, the bundle template, the processor settings), for a model whose GPTQ
+    calibrates on pictures (`llm_images.PictureSpec.gptq_pictures`); None for any other, which
+    calibrates on its rows' text. The GPTQ step renders rows with a picture by it, as training
+    did (`tune.build_image_examples`)."""
+    from litetune import llm_images
+
+    spec = llm_images.picture_spec_for(model)
+    if spec is None or not spec.gptq_pictures:
+        return None
+    records, _ = _tune_records(Path(model))
+    for _, record in records:
+        images = record.get("images")
+        if isinstance(images, dict) and images:
+            return images
+    return None
+
+
 def calibration_source(
     model: str, given: Path | None, *, self_generated: bool = False
 ) -> CalibrationSource:
@@ -346,6 +365,9 @@ class Int4Weights:
             "repaired_blocks": report.get("repaired_blocks"),
             # Rows the model wrote itself: how many were asked and kept, and where they are.
             "generated": report.get("generated"),
+            # Rows with a picture: how many, their soft tokens, the template and processor
+            # settings they were rendered with (`build_image_examples`). Absent for text.
+            "pictures": report.get("pictures"),
             "weighted_error": report.get("weighted_error"),
             # `int4-tuned` (`int4_tune`): what the tuning after GPTQ did, or why it made nothing.
             "tuning": report.get("tuning"),
@@ -449,8 +471,9 @@ def exhausted(stderr: str) -> bool:
 
 
 def gptq_script() -> str:
-    """`GPTQ_SCRIPT` with training's own rendering and tokenization pasted in ahead of it."""
-    from litetune.tune import EXAMPLES_SOURCE
+    """`GPTQ_SCRIPT` with training's own rendering and tokenization pasted in ahead of it: text
+    rows (`EXAMPLES_SOURCE`) and rows with a picture (`PICTURE_EXAMPLES_SOURCE`)."""
+    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
 
     return (
         GPTQ_HEADER
@@ -458,6 +481,7 @@ def gptq_script() -> str:
         + "\nIGNORE_INDEX = -100\n"
         + RENDERING_SOURCE
         + EXAMPLES_SOURCE
+        + PICTURE_EXAMPLES_SOURCE
         + GPTQ_SCRIPT
         + GPTQ_MAIN
     )
@@ -585,6 +609,7 @@ def _write_spec(
     # otherwise what it was.
     rules = models.identify(str(model))
     auto_model = rules.auto_model if rules is not None else None
+    images = recorded_images(str(model))
     spec.write_text(
         json.dumps(
             {
@@ -602,6 +627,14 @@ def _write_spec(
                 "max_tokens": MAX_TOKENS,
                 "batch": BATCH,
                 "rendering": rendering,
+                # Rows with a picture: the spec they were trained with, and the directory their
+                # `image` paths are relative to (the split's, as `tune` reads it). Only for a
+                # checkpoint `tune` trained on pictures; a text one's spec is what it was.
+                **(
+                    {"images": images, "data_dir": str(source.path.parent)}
+                    if images is not None and source.path is not None
+                    else {}
+                ),
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
                 "progress_out": str(progress_out) if progress_out is not None else None,
@@ -1050,7 +1083,8 @@ class Stop(Exception):
 
 
 def rows_of(path):
-    "The rows training reads: a prompt and a completion, both text."
+    "The rows training reads: a prompt and a completion, both text, each row whole (its picture "
+    "with it, where it gives one)."
     rows = []
     # On `\n` alone: splitlines() also cuts at U+2028, U+2029 and U+0085,
     # which a row may hold inside a string, and the cut row was passed over.
@@ -1132,6 +1166,85 @@ def calibration_ids(tok, rows, rendering, max_tokens):
     return [list(ids)[:max_tokens] for ids, _ in examples], terminator
 
 
+def picture_template(model_dir, images):
+    "The bundle's template the rows with a picture were trained with: the copy `tune` kept beside "
+    "the checkpoint (`template_file`), held to the sha256 it trained with; fetched as training "
+    "fetched it (`bundle_template`) where there is no copy."
+    kept = Path(model_dir) / str(images.get("template_file") or "")
+    if images.get("template_file") and kept.is_file():
+        raw = kept.read_bytes()
+        if sha256_of(raw) != images["template_sha256"]:
+            raise RunRefused(
+                "%s hashes to %s, not the %s the checkpoint was trained with"
+                % (kept, sha256_of(raw), images["template_sha256"])
+            )
+        return raw.decode("utf-8")
+    return bundle_template(images)[0].decode("utf-8")
+
+
+def picture_rows(model, torch, language_model, examples):
+    "Each row with a picture as the language model is given it: `inputs_embeds`, the picture's "
+    "soft tokens spliced in by the model's own vision tower and projector, taken on the way into "
+    "the module that holds the decoder stack. Computed once, in float: GPTQ puts no weight of the "
+    "tower or the projector on the grid."
+    grab = {}
+
+    def take(mod, args, kwargs):
+        grab["embeds"] = kwargs.get("inputs_embeds")
+        raise Stop()
+
+    rows = []
+    hook = language_model.register_forward_pre_hook(take, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            for example in examples:
+                ids = list(example[0])
+                grab.clear()
+                try:
+                    model(
+                        input_ids=torch.tensor([ids]),
+                        attention_mask=torch.ones((1, len(ids)), dtype=torch.long),
+                        use_cache=False,
+                        **image_inputs([example], len(ids), torch, torch.float32),
+                    )
+                except Stop:
+                    pass
+                embeds = grab.get("embeds")
+                if embeds is None or tuple(embeds.shape[:2]) != (1, len(ids)):
+                    raise ValueError(
+                        "the language model was not given inputs_embeds for a row with a picture"
+                    )
+                rows.append({"ids": ids, "embeds": embeds.detach().float()})
+    finally:
+        hook.remove()
+    return rows
+
+
+def row_length(row):
+    return len(row["ids"]) if isinstance(row, dict) else len(row)
+
+
+def model_inputs(torch, chunk, pad):
+    "A batch of calibration rows as the model's keyword arguments, and the mask of its tokens. "
+    "Text rows (token ids) give `input_ids`, padded with `pad` after each row; rows with a "
+    "picture (`picture_rows`) give `inputs_embeds`, padded with zeros. The one place every step "
+    "that runs the model on calibration rows takes its inputs from."
+    width = max(row_length(c) for c in chunk)
+    mask = torch.zeros((len(chunk), width), dtype=torch.long)
+    if isinstance(chunk[0], dict):
+        hidden = chunk[0]["embeds"].shape[-1]
+        embeds = torch.zeros((len(chunk), width, hidden), dtype=chunk[0]["embeds"].dtype)
+        for j, c in enumerate(chunk):
+            embeds[j, : len(c["ids"])] = c["embeds"][0]
+            mask[j, : len(c["ids"])] = 1
+        return {"inputs_embeds": embeds, "attention_mask": mask}, mask
+    ids = torch.full((len(chunk), width), pad, dtype=torch.long)
+    for j, c in enumerate(chunk):
+        ids[j, : len(c)] = torch.tensor(c)
+        mask[j, : len(c)] = 1
+    return {"input_ids": ids, "attention_mask": mask}, mask
+
+
 def decoder_layers(model, torch):
     stacks = []
     for module in model.modules():
@@ -1206,8 +1319,26 @@ def main(spec_path, result_path):
     # transformers 5.27.1 maps `lfm2_vl` to no causal LM); its vision tower and projector are
     # outside the module that holds the decoder stack, so GPTQ leaves them to the exporter.
     loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
+    # Rows with a picture, of a checkpoint `tune` trained on pictures: rendered and expanded as
+    # training did (`build_image_examples`, with the spec `tune` recorded), by the checkpoint's
+    # own processor and its tokenizer.
+    images = spec.get("images")
+    pictures = bool(images) and rows is not None and any(
+        row.get("image") is not None for row in rows
+    )
+    processor = None
     try:
-        tok = AutoTokenizer.from_pretrained(spec["model"])
+        if pictures:
+            from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(spec["model"])
+            set_processor(
+                processor,
+                images.get("processor_settings") or {"max_soft_tokens": images["vision_tokens"]},
+            )
+            tok = processor.tokenizer
+        else:
+            tok = AutoTokenizer.from_pretrained(spec["model"])
         model = loader.from_pretrained(spec["model"], dtype=torch.float32)
     except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
         failed("the checkpoint did not load as a causal LM", exc)
@@ -1241,26 +1372,30 @@ def main(spec_path, result_path):
         # calibrated as the template renders them, whatever prompt mode the checkpoint records.
         rendering["runtime_rendered"] = True
         rendering["source"] = "chat template (rows the model wrote)"
+    soft = examples = None
     try:
-        # Training's own: prompt rendered and tokenized, completion tokenized on its own and
-        # closed by the template's terminator; no length limit there, rows cut here instead.
-        calib, terminator = calibration_ids(tok, rows, rendering, spec["max_tokens"])
+        if pictures:
+            # The picture with its prompt in one user turn of the bundle's template, expanded by
+            # the processor, the answer and the template's terminator after it: each row whole,
+            # as a cut inside the picture's soft tokens would leave them without their picture.
+            template = picture_template(spec["model"], images)
+            examples, _, _, terminator, soft = build_image_examples(
+                tok, processor, rows, spec["data_dir"], 1 << 30, template,
+                images["vision_tokens"], images,
+            )
+            rendering["source"] = "bundle template (rows with a picture)"
+            rendering["runtime_rendered"] = True
+        else:
+            # Training's own: prompt rendered and tokenized, completion tokenized on its own and
+            # closed by the template's terminator; no length limit there, rows cut here instead.
+            calib, terminator = calibration_ids(tok, rows, rendering, spec["max_tokens"])
     except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
         failed("the calibration rows could not be rendered as training renders them", exc)
-    calib = sorted(calib, key=len)
-    tokens = sum(len(c) for c in calib)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
 
     def batches():
         for i in range(0, len(calib), spec["batch"]):
-            chunk = calib[i : i + spec["batch"]]
-            width = max(len(c) for c in chunk)
-            ids = torch.full((len(chunk), width), pad, dtype=torch.long)
-            mask = torch.zeros((len(chunk), width), dtype=torch.long)
-            for j, c in enumerate(chunk):
-                ids[j, : len(c)] = torch.tensor(c)
-                mask[j, : len(c)] = 1
-            yield ids, mask
+            yield model_inputs(torch, calib[i : i + spec["batch"]], pad)
 
     layers = decoder_layers(model, torch)
     if layers is None:
@@ -1277,6 +1412,15 @@ def main(spec_path, result_path):
         [n for n, _ in every], owner, next((n for n, m in every if m is head), None)
     )
     linears = {n: m for n, m in every if n in kept}
+    if pictures:
+        try:
+            calib = picture_rows(model, torch, model.get_submodule(owner), examples)
+        except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
+            failed("the rows with a picture could not be run through the model", exc)
+        examples = None
+        mark = timed("pictures", mark)
+    calib = sorted(calib, key=row_length)
+    tokens = sum(row_length(c) for c in calib)
     narrow = [n for n, m in linears.items() if m.in_features % core.GROUP]
     if narrow:
         rounded(
@@ -1309,6 +1453,17 @@ def main(spec_path, result_path):
               "weighted_error": {"gptq": 0.0, "round_to_nearest": 0.0}, "on_grid": []}
     if generated is not None:
         report["generated"] = generated
+    if pictures:
+        report["pictures"] = {
+            "rows": len(calib),
+            "soft_tokens": [min(soft), max(soft)],
+            "template": images.get("template_file"),
+            "template_sha256": images["template_sha256"],
+            "picture_size": images.get("picture_size"),
+            "processor_settings": images.get("processor_settings"),
+            "inputs": "inputs_embeds from the model's own vision tower and projector, in float",
+            "cut": "none: rows with a picture are taken whole",
+        }
     grid = {}  # module name -> digest of the on-grid weight
     onnx_grid = spec.get("grid", "litert") == "onnx"
     codes = {}  # ONNX_GRID: module name -> (codes, scales, zero points)
@@ -1369,10 +1524,10 @@ def main(spec_path, result_path):
                     raise Stop()
                 hooks.append(stop_at.register_forward_hook(stop))
             try:
-                for ids, mask in batches():
+                for inputs, mask in batches():
                     state["mask"] = mask
                     try:
-                        model(input_ids=ids, attention_mask=mask, use_cache=False)
+                        model(**inputs, use_cache=False)
                     except Stop:
                         pass
                     if only_first:
@@ -1412,10 +1567,10 @@ def main(spec_path, result_path):
         hooks.append(layers[len(layers) - 1].register_forward_hook(stop))
         try:
             with torch.no_grad():
-                for ids, mask in batches():
+                for inputs, mask in batches():
                     masks.append(mask)
                     try:
-                        model(input_ids=ids, attention_mask=mask, use_cache=False)
+                        model(**inputs, use_cache=False)
                     except Stop:
                         pass
         finally:
