@@ -288,6 +288,7 @@ class LlmModels extends StatelessComponent {
         ),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
         (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
@@ -310,6 +311,7 @@ class LlmModels extends StatelessComponent {
         ),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
         (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
@@ -329,6 +331,7 @@ class LlmModels extends StatelessComponent {
         (target: RunTarget.cpu, anchor: 'qwen35-4b-with-thinking-off'),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
         (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (

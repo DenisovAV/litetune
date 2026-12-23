@@ -476,8 +476,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   0.02 to 0.03
   ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
   Banking77 fine-tunes of Qwen3.5-0.8B, -2B and -4B, 300 held-out rows, on a Mac's CPU and
-  WebGPU: fp32 gave the reference's text on every row, and no fp16, int8 or int4 cost resolved
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
+  WebGPU and, tuned again, on CUDA on an NVIDIA A100: fp32 on the Mac and fp16 on CUDA gave the
+  reference's text on every row, and the one cost that resolved is int4's on the A100's 0.8B,
+  +0.0267 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
   are not refused on Windows, and none has been run there. On a Panther Lake

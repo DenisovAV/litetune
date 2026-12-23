@@ -4522,6 +4522,46 @@ Cells are exact match, then the cost of conversion with its paired interval.
 size. **No cost resolves**, at any precision, size or provider: the largest is int4's +0.0100 on
 the 0.8B's CPU, with an interval of ±0.0236. int4 changes the text of 10 to 17 rows in 300.
 
+### CUDA on an NVIDIA A100
+
+The same three sizes, tuned again, converted and verified on one Linux x86-64 host with an NVIDIA
+A100-SXM4-40GB, by litetune at commit 1f5918ee of this branch (its later commits change only how
+a local path in a folder is matched, and these folders pass that check): `prepare` of the same
+data and seed gave the same 300 held-out rows, and `tune` trained in bfloat16 on CUDA, the default
+there, with the Mac's other settings. `convert onnx --recipe fp16 --recipe int8 --recipe int4` built
+every folder, and the `cuda-*` folders ran with `--backend gpu` in `onnx-runtime-cuda`
+(onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0), the reference on the same GPU. Every run
+reports `backend_observed`, and every rendering check passed.
+
+| | trained parameters | final loss | training |
+|---|---|---|---|
+| 0.8B | 6,389,760 | 0.4115 | 182 s |
+| 2B | 10,911,744 | 0.3502 | 221 s |
+| 4B | 21,233,664 | 0.3066 | 334 s |
+
+| | float reference | cuda-fp16 | cuda-int8 | cuda-int4 |
+|---|---|---|---|---|
+| Qwen3.5-0.8B | **0.8300** | 0.8300, 0.0000 ±0.0100 | 0.8267, +0.0033 ±0.0100 | 0.8033, +0.0267 ±0.0244 *(resolved)* |
+| same text as the reference | — | 300/300 | 299/300 | 278/300 |
+| folder bytes | — | 1,592,384,594 | 1,158,249,676 | 655,306,668 |
+| Qwen3.5-2B | **0.8400** | 0.8400, 0.0000 ±0.0100 | 0.8400, 0.0000 ±0.0100 | 0.8333, +0.0067 ±0.0185 |
+| same text as the reference | — | 300/300 | 300/300 | 289/300 |
+| folder bytes | — | 3,851,248,946 | 2,629,043,778 | 1,440,282,770 |
+| Qwen3.5-4B, thinking off | **0.8700** | 0.8700, 0.0000 ±0.0100 | 0.8700, 0.0000 ±0.0100 | 0.8567, +0.0133 ±0.0160 |
+| same text as the reference | — | 300/300 | 300/300 | 288/300 |
+| folder bytes | — | 8,499,363,514 | 5,236,544,963 | 2,854,145,952 |
+
+Every 4B folder's template was rewritten to the 0.8B's, as on the Mac. The run took 4.7
+A100-hours, with a spot preemption during the 4B's int4 build, which was built again; the
+builder's int4 runs on one CPU core, and on this host the 4B's took about 2 hours.
+
+**fp16 on CUDA is the float model**: the reference's text on all 300 rows for each size, and the
+4B's int8 too.
+
+**int4 costs the 0.8B, resolved**: +0.0267 ±0.0244 on this checkpoint, where the Mac's 0.8B,
+another checkpoint, lost nothing that resolves on the CPU or on WebGPU. Every other cost does not
+resolve.
+
 **What the 4B needed.** Its folder's template is the 0.8B's (sha256 273d8e0e683b), written by
 convert because onnxruntime-genai cannot pass `enable_thinking`; with the builder's own template
 the folder would open a think block the checkpoint was not trained to close. The reference stops

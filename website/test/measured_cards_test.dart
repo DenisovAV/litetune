@@ -261,29 +261,33 @@ void main() {
     }
   });
 
-  test(
-    'Windows and Linux GPU runs stay scoped to the embedding picture run and '
-    'LFM2.5 230M',
-    () {
-      // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
-      // gpu` on an NVIDIA T4 under Linux; no other language model card has a
-      // checkpoint-named Windows or Linux GPU run.
-      for (final model in LlmModels.measured) {
-        expect(
-          model.runtimes.map((run) => run.target),
-          isNot(
-            contains(
-              model.hubId == 'LiquidAI/LFM2.5-230M'
-                  ? RunTarget.windowsGpu
-                  : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
-            ),
+  test('Windows and Linux GPU runs stay scoped to the embedding picture run, '
+      'LFM2.5 230M and the Qwen 3.5 ONNX folders', () {
+    // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
+    // gpu` on an NVIDIA T4 under Linux, and *Qwen 3.5 as ONNX folders* the
+    // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux; no
+    // other language model card has a checkpoint-named Windows or Linux GPU
+    // run.
+    for (final model in LlmModels.measured) {
+      expect(
+        model.runtimes.map((run) => run.target),
+        isNot(
+          contains(
+            const {
+                  'LiquidAI/LFM2.5-230M',
+                  'Qwen/Qwen3.5-0.8B',
+                  'Qwen/Qwen3.5-2B',
+                  'Qwen/Qwen3.5-4B',
+                }.contains(model.hubId)
+                ? RunTarget.windowsGpu
+                : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
           ),
-          reason:
-              '${model.name} has no checkpoint-named Windows or Linux GPU run',
-        );
-      }
-    },
-  );
+        ),
+        reason:
+            '${model.name} has no checkpoint-named Windows or Linux GPU run',
+      );
+    }
+  });
 
   test('ONNX runs stay scoped to the checkpoints run as folders', () {
     // *The same checkpoints as ONNX folders* trained and converted two
