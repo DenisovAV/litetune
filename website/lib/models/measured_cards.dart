@@ -26,11 +26,14 @@ import '../theme/brand.dart';
 /// suffix it was not told of, and writes one it was told of to a file of that
 /// name rather than to `index.html` (jaspr 0.23.4 `server_handler.dart:83-92`,
 /// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
-/// page's title says litetune converts the checkpoint to ([ModelFormat]).
+/// page's title says litetune converts the checkpoint to ([ModelFormat]);
+/// `inputs` is what litetune tunes and converts it for ([ModelInput]), in
+/// [ModelInput] order.
 typedef MeasuredRun = ({
   String name,
   String slug,
   List<ModelFormat> formats,
+  List<ModelInput> inputs,
   String what,
   String how,
   String hubId,
@@ -56,6 +59,84 @@ enum ModelFormat {
   /// The name a title gives it.
   final String label;
 }
+
+/// What litetune tunes and converts a checkpoint for, as the badges on its
+/// card and its page name it.
+///
+/// What the code takes, not what the model can do elsewhere
+/// (`model_inputs_test.dart` reads each from the code): [text] for every
+/// language model, and for EmbeddingGemma 2 (`embedding_tune.MODALITIES`);
+/// [images] for a language model `llm_images.PICTURE_SPECS` names by its id,
+/// for EmbeddingGemma 2 (`"image"` in `embedding_tune.MODALITIES`), and for a
+/// robot policy, whose converted graph takes camera images; [audio] for
+/// `llm_audio.AUDIO_MODEL`; [actions] for a robot policy, whose graph takes the
+/// robot's state and gives a chunk of actions. A robot policy is also [text]:
+/// its graph takes the instruction as token ids (`vla_convert.interface_block`
+/// `lang_tokens`, `vla_groot` `input_ids`).
+enum ModelInput {
+  text('Text'),
+  images('Images'),
+  audio('Audio'),
+  actions('Actions');
+
+  const ModelInput(this.label);
+
+  /// The badge's text.
+  final String label;
+
+  /// [inputs] as badges, in the order given.
+  ///
+  /// [hidden] keeps them out of the accessible name of the card link they sit
+  /// in, as the family label is; on a page they are a list named for what it
+  /// is.
+  static Component badges(List<ModelInput> inputs, {bool hidden = false}) {
+    final items = [
+      for (final input in inputs)
+        hidden
+            ? span(classes: 'input', [Component.text(input.label)])
+            : li(classes: 'input', [Component.text(input.label)]),
+    ];
+    return hidden
+        ? span(
+            classes: 'inputs',
+            attributes: const {'aria-hidden': 'true'},
+            items,
+          )
+        : ul(
+            classes: 'inputs',
+            attributes: const {'aria-label': 'Works with'},
+            items,
+          );
+  }
+
+  /// The badges' rules besides the pill they share with the family label
+  /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so they
+  /// do not read as a second family.
+  static List<StyleRule> get styles => [
+    css('.inputs').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      gap: Gap.all(0.35.rem),
+      margin: Margin.zero,
+      padding: Padding.zero,
+      raw: const {'list-style': 'none'},
+    ),
+    css('.input').styles(color: Brand.muted),
+    css('.model-tags').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      alignItems: AlignItems.center,
+      gap: Gap.all(0.35.rem),
+    ),
+  ];
+}
+
+/// A card's or a page's family label and its input badges, on one line.
+Component modelTags(MeasuredRun run, {bool hidden = false}) =>
+    div(classes: 'model-tags', [
+      ModelFamily.of(run).tag(hidden: hidden),
+      ModelInput.badges(run.inputs, hidden: hidden),
+    ]);
 
 /// The family a card's label names, read off the card's name.
 ///
@@ -112,7 +193,9 @@ enum ModelFamily {
   /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
   /// the cards and the model pages.
   static List<StyleRule> get styles => [
-    css('.family').styles(
+    // The pill, shared with the input badges ([ModelInput.styles]), which
+    // take the muted ink where a label takes its family's hue.
+    css('.family, .input').styles(
       fontFamily: Brand.fontMono,
       fontSize: 0.72.rem,
       letterSpacing: 0.04.em,
@@ -252,7 +335,7 @@ class MeasuredCards extends StatelessComponent {
 
   Component _card(MeasuredRun model) =>
       a(classes: 'measured-card', href: pagePath(page, model), [
-        ModelFamily.of(model).tag(hidden: true),
+        modelTags(model, hidden: true),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
@@ -354,6 +437,7 @@ class MeasuredCards extends StatelessComponent {
   @css
   static List<StyleRule> get styles => [
     ...ModelFamily.styles,
+    ...ModelInput.styles,
     // The page's `<h2>`, drawn as the plain line it was as a `<div>`.
     css('.measured-label').styles(
       color: Brand.muted,

@@ -22,7 +22,9 @@ import 'measured_cards.dart';
 /// that one run's verdict should not be quoted as the answer. A card is the
 /// shortest place there is to quote a verdict, so it quotes none.
 ///
-/// A card carries the model, the scorer and the sample size, and stops there.
+/// A card carries the model, the scorer and the sample size, and stops there,
+/// besides its family label and what litetune tunes and converts it for
+/// ([ModelInput]).
 /// It used to carry a third line apiece -- a phone run, a refused base, an
 /// export that needed no flag -- and four cards' worth of those read as
 /// footnotes rather than as one fact each, with nothing shared to compare
@@ -118,6 +120,7 @@ class LlmModels extends StatelessComponent {
       name: 'FunctionGemma 270M',
       slug: 'functiongemma-270m',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'tool-call scoring, 640 held-out rows',
       what:
           '270M parameters, text only. Google built it for tool calls: '
@@ -138,6 +141,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 3 270M',
       slug: 'gemma-3-270m',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, 600 held-out rows',
       what:
           '270M parameters, text only. In the banking77 run it was '
@@ -160,6 +164,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 3 1B',
       slug: 'gemma-3-1b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '1B parameters, text only. It was measured on the same banking77 '
@@ -177,6 +182,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3 0.6B',
       slug: 'qwen3-0-6b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '0.6B parameters, text only. It was measured before litetune had a '
@@ -199,6 +205,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3 1.7B',
       slug: 'qwen3-1-7b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '1.7B parameters, text only, and the same chat template as the '
@@ -215,6 +222,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3 8B',
       slug: 'qwen3-8b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '8.2B parameters, text only, with the same chat template as the '
@@ -229,6 +237,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen2.5 0.5B Instruct',
       slug: 'qwen2-5-0-5b-instruct',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '0.5B parameters, text only: the smallest Qwen checkpoint measured '
@@ -253,6 +262,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen2.5 1.5B Instruct',
       slug: 'qwen2-5-1-5b-instruct',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '1.5B parameters, text only, and the same chat template as the '
@@ -270,6 +280,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 0.8B',
       slug: 'qwen3-5-0-8b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
@@ -295,6 +306,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 2B',
       slug: 'qwen3-5-2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
@@ -318,6 +330,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 4B',
       slug: 'qwen3-5-4b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, 300 held-out rows',
       what:
           '4B parameters, text only. Its own chat template opens a think '
@@ -338,6 +351,7 @@ class LlmModels extends StatelessComponent {
       name: 'MiniCPM5 1B',
       slug: 'minicpm5-1b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           "1B parameters, text only. It takes LiteRT-LM's own MiniCPM5 "
@@ -359,6 +373,7 @@ class LlmModels extends StatelessComponent {
       name: 'Granite 4.1 3B',
       slug: 'granite-4-1-3b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '3.4B parameters, text only, and the one IBM model measured here. '
@@ -378,6 +393,7 @@ class LlmModels extends StatelessComponent {
       name: 'LFM2.5 350M',
       slug: 'lfm2-5-350m',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '350M parameters, text only, from Liquid AI: 6 attention layers '
@@ -397,6 +413,7 @@ class LlmModels extends StatelessComponent {
       name: 'LFM2.5 230M',
       slug: 'lfm2-5-230m',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '230M parameters, text only, from Liquid AI: 6 attention layers '
@@ -415,6 +432,7 @@ class LlmModels extends StatelessComponent {
       name: 'LFM2 700M',
       slug: 'lfm2-700m',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '742M parameters, text only, from Liquid AI\'s LFM2 line: 6 '
@@ -433,6 +451,7 @@ class LlmModels extends StatelessComponent {
       name: 'LFM2.5 2.6B',
       slug: 'lfm2-5-2-6b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           '2.6B parameters, text only, 8 attention layers between 22 short '
@@ -450,6 +469,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 E2B',
       slug: 'gemma-4-e2b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           'About 5B parameters, and multimodal — a text tower with '
@@ -473,6 +493,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 E4B',
       slug: 'gemma-4-e4b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           "About 8B parameters, the larger size of Gemma 4 E2B's family. It "
@@ -488,6 +509,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 31B',
       slug: 'gemma-4-31b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, 50 held-out rows',
       what:
           'About 31B parameters, the largest base measured here. tune holds '
@@ -502,6 +524,7 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E2B',
       slug: 'nemotron-3-5-bolt-e2b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           "About 5B parameters: NVIDIA's post-train of Gemma 4 E2B, with the "
@@ -519,6 +542,7 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E4B',
       slug: 'nemotron-3-5-bolt-e4b',
       formats: [ModelFormat.litertLm],
+      inputs: [ModelInput.text],
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
           "About 8B parameters: NVIDIA's post-train of Gemma 4 E4B, with the "
