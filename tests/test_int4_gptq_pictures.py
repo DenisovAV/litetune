@@ -355,3 +355,64 @@ def test_the_record_says_the_rows_had_pictures():
     )
     assert weights.as_dict()["pictures"] == {"rows": 40, "soft_tokens": [64, 64]}
     assert int4_gptq.Int4Weights(method=int4_gptq.GPTQ, report={}).as_dict()["pictures"] is None
+
+
+class _ScriptMustNotRun:
+    name = "export-vision"
+
+    def run(self, *args, **kwargs):
+        raise AssertionError("the GPTQ script ran")
+
+
+def _rows_file(tmp_path, image):
+    picture = tmp_path / "x.png"
+    picture.write_bytes(b"picture")
+    data = tmp_path / "elsewhere" / "rows.jsonl"
+    data.parent.mkdir(exist_ok=True)
+    (data.parent / "images").mkdir(exist_ok=True)
+    (data.parent / "images" / "a.png").write_bytes(b"picture")
+    row = {
+        "prompt": "p",
+        "completion": "c",
+        "image": image,
+        "image_sha256": hashlib.sha256(b"picture").hexdigest(),
+    }
+    data.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    return data
+
+
+@pytest.mark.parametrize(
+    "image", ["../x.png", str(Path("/tmp/x.png")), "images\\a.png", "C:/x.png", "images/none.png"]
+)
+def test_a_picture_the_split_does_not_hold_is_refused_before_the_script_runs(tmp_path, image):
+    # `--calibration-data` is a file `tune` never read: its pictures are held to what a
+    # split's are (`llm_images.split_media`) before the script reads any.
+    model, _ = _tuned(tmp_path, IMAGES)
+    source = int4_gptq.calibration_source(str(model), _rows_file(tmp_path, image))
+    weights = int4_gptq.run_gptq(
+        _ScriptMustNotRun(),
+        str(model),
+        source,
+        tmp_path / "work",
+        rendering={},
+        untie_head=False,
+        timeout=None,
+    )
+    assert weights.unfinished
+    assert weights.reason.startswith("the calibration rows' pictures were refused: ")
+    assert not (tmp_path / "work").exists()
+
+
+def test_rows_whose_pictures_the_split_holds_go_to_the_script(tmp_path):
+    model, _ = _tuned(tmp_path, IMAGES)
+    source = int4_gptq.calibration_source(str(model), _rows_file(tmp_path, "images/a.png"))
+    with pytest.raises(AssertionError, match="the GPTQ script ran"):
+        int4_gptq.run_gptq(
+            _ScriptMustNotRun(),
+            str(model),
+            source,
+            tmp_path / "work",
+            rendering={},
+            untie_head=False,
+            timeout=None,
+        )

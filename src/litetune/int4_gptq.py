@@ -527,6 +527,17 @@ def run_gptq(
     """
     if source.path is None and source.origin != SELF_GENERATED:
         return rounded(f"no calibration rows: {source.detail}", source)
+    if source.path is not None and recorded_images(str(model)) is not None:
+        # The script reads each row's picture under the file's directory. The file may be one
+        # `tune` never read (`--calibration-data`), so its rows are held here to what `tune`
+        # holds a split to (`llm_images.split_media`): every picture a relative path inside the
+        # file's directory, there, and with its row's sha256.
+        from litetune import llm_images
+
+        try:
+            llm_images.split_media(source.path)
+        except (llm_images.ImageRowError, OSError) as exc:
+            return unfinished(f"the calibration rows' pictures were refused: {exc}", source)
     checkpoint = work / CHECKPOINT_DIR_NAME
     script = work / "litetune_gptq.py"
     spec = work / "gptq_spec.json"
