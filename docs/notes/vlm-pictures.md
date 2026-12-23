@@ -3,7 +3,8 @@
 Until this change `litetune` trained, converted and verified pictures for one
 checkpoint, `google/gemma-4-E2B-it`, and its constants sat at the top of
 `src/litetune/llm_images.py`. This note describes how a second model,
-`LiquidAI/LFM2.5-VL-450M`, was added without changing Gemma 4 E2B's path.
+`LiquidAI/LFM2.5-VL-450M`, and a third, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`,
+were added without changing Gemma 4 E2B's path.
 
 ## The spec
 
@@ -180,7 +181,152 @@ became `bean_rust`. The fp16 folders were built and not measured.
 
 - Rows with a picture and declarations, or a picture and a decision, are
   refused, as they are for Gemma 4 E2B.
-- GPTQ for an int4 recipe has not been taught the family. Its script loads
-  with `AutoModelForCausalLM` (`int4_gptq.py`), and transformers 5.27.1 maps
-  `lfm2_vl` to `AutoModelForImageTextToText` alone. No int4 recipe has been run
-  on this checkpoint.
+- GPTQ for an int4 recipe loads the checkpoint with the rule's `auto_model`
+  (`int4_gptq.py`), since transformers 5.27.1 maps `lfm2_vl` to
+  `AutoModelForImageTextToText` alone. No int4 LiteRT recipe has been run on this
+  checkpoint.
+
+## SmolVLM2-500M
+
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20` is a Llama text decoder
+behind a SigLIP vision tower (`SmolVLMForConditionalGeneration`). Its spec is
+`llm_images.SMOLVLM2_500M`, and its rule loads it with `AutoModelForImageTextToText`.
+
+### Training
+
+- The processor runs with `do_image_splitting=False` and `do_resize=False`. Every
+  picture is resized straight to 512 x 512 first, as LiteRT-LM v0.21.0's FastVLM
+  processor resizes it for a bundle whose metadata sets `image_tensor_height` and
+  `image_tensor_width` 512.
+- Each picture becomes 64 `<image>` tokens: 1,024 patches of 16 x 16, merged 4 x 4.
+- The rows are rendered with the template the bundle carries,
+  `src/litetune/templates/smolvlm2-500m-fast-vlm.jinja`. It is the checkpoint's
+  own, from `chat_template.json` at `4cde9d20`
+  (`tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja`), with one edit: an
+  image part is written
+  `<fake_token_around_image><global-img><image_soft_token><fake_token_around_image>`,
+  the processor's markers around `<image_soft_token>`, where the FastVLM processor
+  puts a picture's soft tokens. For training, `<image_soft_token>` is replaced with
+  `<image>`, so the processor gets the prompt the checkpoint's own template gives.
+  A text turn renders as the checkpoint's own template renders it
+  (`tests/test_smolvlm2.py`).
+- LoRA covers the seven projections, scoped to `text_model`: the vision tower uses
+  `q_proj`, `k_proj` and `v_proj` too. The vision tower, the connector and the token
+  embeddings are frozen and checked unchanged after the merge.
+
+litert-community's `SmolVLM2-500M.litertlm` carries a template of its own. That
+template drops the newline after `<end_of_utterance>` and adds a space before the
+text after a picture, so it renders a text turn otherwise than the checkpoint's own.
+litetune does not use it.
+
+### Conversion
+
+litert-torch 0.11.1 has no extension for the `smolvlm` model type.
+`src/litetune/fast_vlm_export.py` is litetune's, and `convert` names it with
+`--extension_modules`, as for LFM2.5-VL:
+
+- The encoder is the vision tower with the processor's normalisation in front and
+  the connector's pixel shuffle behind it: `[1, 512, 512, 3]` in [0, 1] to
+  `[1, 64, 12288]`.
+- The adapter is the connector's projection, `[1, 64, 12288]` to `[1, 64, 960]`. The
+  encoder thus gives as many rows as the adapter gives tokens
+  (google-ai-edge/LiteRT-LM#3246).
+- The bundle is typed `fast_vlm` at 512 x 512 and carries no start token. The
+  template prints `<|im_start|>`, and LiteRT-LM v0.21.0 also sends the start
+  token's text ahead of a session's first turn, so a bundle with both reads the
+  prompt with two.
+
+`convert` reads the bundle back for the `fast_vlm` type, its two image fields and
+the rows of its two vision graphs, and refuses one that differs.
+
+Text rows export through the same module, which names
+`AutoModelForImageTextToText` for the exporter. Their bundle is a text bundle with
+no vision graph.
+
+Every bundle carries the limitation that its conversation check was skipped: the
+template uses the filter `capitalize`, which litetune's renderer does not render as
+LiteRT-LM's MiniJinja does.
+
+### int4
+
+`--recipe int4` runs GPTQ, which loads the checkpoint with the rule's `auto_model`.
+Its calibration rows are the training rows' prompts and completions as text
+(`int4_gptq.rows_of`): a picture row is read without its picture. The vision graphs
+are quantized by the exporter. On the smoke checkpoint GPTQ ran on 40 rows and
+rounded no layer to nearest.
+
+### Text rows: tool calls and decisions
+
+No tool path is recorded (`_SMOLVLM2_NO_TOOL_PATH_REASON`). Neither the
+checkpoint's template nor the bundle's reads `tools`: given declarations, each
+renders the prompt it renders without them, and neither writes a tool call or a
+tool's response (`test_neither_template_reads_tools`).
+
+A decision smoke ran on 2026-12-23: a banking77 `noul` question ("Is the customer
+asking about a bank card?"), 40 rows trained on MPS, converted at int8 and at fp32,
+then verified on 20 held-out and 16 calibration rows on the CPU. The runtime scored
+by `rewind` in mode `plain`, picked by its self-check. The float twin was within
+1.91e-4 nats of the reference.
+
+- The fp32 bundle as the candidate agreed with the reference on every row (mean KL
+  1.06e-10), and verify passed.
+- The int8 bundle agreed on 0.70 of rows (mean KL 4.74e-2), and verify refused it
+  at the 0.95 gate. Its accuracy equalled the reference's, 0.45, which is below the
+  0.65 share of the majority answer: this smoke's tuned model is not a usable
+  decider.
+
+### ONNX: litetune's own layout
+
+onnxruntime-genai 0.20.0's builder has no SmolVLM2 model. A SmolVLM2 folder is
+built in litetune's own layout (`src/litetune/onnx_own_layout.py`) and typed
+`lfm2_vl`, whose runtime takes a vision model, an embeddings model and a decoder:
+
+- `vision.onnx` is the same encoder and connector, exported by `torch.onnx`'s dynamo
+  exporter at opset 21, in fp32 in every folder. Its node metadata is cleared,
+  since it holds the exporting machine's paths.
+- `embeddings.onnx` puts the picture's rows in place of its image tokens, in the
+  decoder's `inputs_embeds` type.
+- `model.onnx` is the builder's decoder from the text tower saved as a Llama
+  checkpoint, with `exclude_embeds=true`.
+- `<global-img>` is renamed `<|image_start|>` and `<fake_token_around_image>`
+  `<|image_end|>` in the folder's tokenizer, which is where the `lfm2_vl` runtime
+  reads them.
+- `chat_template.jinja` is the bundle's template with the image part written
+  `<|image_end|><image>`. onnxruntime-genai 0.20.0's template engine has no
+  `capitalize`, so the role names are written out.
+- The processor resizes straight to 512 x 512 and normalises with mean and std 0.5,
+  as `tune` trained.
+
+Each graph is checked against the checkpoint before the folder is written: text
+logits, the vision rows against `get_image_features`, and `vision.onnx` under
+onnxruntime against the module it was exported from, each within 1e-5 of the largest
+value. On the smoke checkpoint, on one random picture and one prompt, the largest
+difference was 2e-6 of the largest value.
+
+The rendering check's reference side renders the picture's part as the folder's
+template writes it (`OwnLayout.reference_image_form`).
+
+### Measured
+
+On 2026-12-23 on the beans smoke checkpoint (40 training pictures, LoRA, 2 epochs on
+MPS), on 20 held-out pictures, against the float reference's 0.65:
+
+| file | backend | candidate | discordant rows |
+|---|---|---|---|
+| LiteRT fp32 | CPU | 0.65 | 0 |
+| LiteRT fp16 | CPU | 0.65 | 0 |
+| LiteRT int8 | CPU | 0.55 | 2 |
+| LiteRT int8 | GPU (Apple M5 Pro) | 0.70 | 1 |
+| LiteRT int4 | CPU | 0.35 | 6 |
+| ONNX `cpu-fp32` | CPU | 0.65 | 0 |
+| ONNX `webgpu-fp32` | WebGPU | 0.65 | 0 |
+| ONNX `webgpu-fp16` | WebGPU | 0.60 | 1 |
+| ONNX `cpu-int8` | CPU | 0.65 | 2 |
+| ONNX `webgpu-int8` | WebGPU | 0.65 | 0 |
+| ONNX `cpu-int4` | CPU | 0.40 | 7 |
+| ONNX `webgpu-int4` | WebGPU | 0.40 | 7 |
+
+A discordant row is one that only one side answers correctly. No cost resolves at
+20 rows. On every run the rendering check found the same ids on both sides for all
+20 rows, and the GPU runs observed the candidate's process working on the GPU. All
+ten ONNX folders of the four recipes were built and published.
