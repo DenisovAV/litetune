@@ -51,6 +51,7 @@ with that checkpoint's conversion cost; the twenty-two are listed under
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
 | LFM2.5 VL 450M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
 | SmolVLM2 500M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
+| InternVL3 1B | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -240,7 +241,8 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   given: pictures are used for `google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-VL-450M`
   ([below](#lfm25-vl-450m-tuned-on-pictures)),
   `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
-  ([below](#smolvlm2-500m-tuned-on-pictures)) and EmbeddingGemma 2 only.
+  ([below](#smolvlm2-500m-tuned-on-pictures)), `OpenGVLab/InternVL3-1B-hf`
+  ([below](#internvl3-1b-tuned-on-pictures)) and EmbeddingGemma 2 only.
   For any other model an `image` field is left out and the report says so.
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
@@ -331,6 +333,31 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
   vision model, an embeddings model and the builder's decoder, with a processor
   that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
+- Rows with a picture and a tool call, declarations or a decision are refused, as
+  for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
+  templates do not read declarations.
+
+### InternVL3-1B tuned on pictures
+
+`OpenGVLab/InternVL3-1B-hf` takes the same rows and the same four commands, with its
+id as `--base-model` and `--model`. What differs is the model's:
+
+- **tune** renders each row with the checkpoint's own chat template, pinned at
+  `014c0583`, with its image part written as LiteRT-LM's FastVLM processor reads
+  it. It resizes every picture straight to 448 x 448 and turns off the
+  processor's tiling, so each picture is 256 soft tokens between `<img>` and
+  `</img>`. LoRA covers the Qwen2 text decoder's seven projections. The vision
+  tower, the projector and the token embeddings are frozen and checked unchanged
+  after the merge.
+- **convert litertlm** exports the vision tower through litetune's own litert-torch
+  extension into a `fast_vlm` bundle at 448 x 448, with the processor's
+  normalisation and the projector's pixel shuffle in the encoder, so the encoder
+  gives the adapter all 256 rows of a picture. The bundle is read back for its type,
+  its image fields and the rows of its two vision graphs, and refused when any
+  differs.
+- **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
+  processor that resizes every picture to 448 x 448
+  ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)).
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
   templates do not read declarations.

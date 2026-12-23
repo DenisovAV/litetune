@@ -456,12 +456,14 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M, -1.2B-Instruct,
   -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and -2.6B-Exp, and
-  Qwen3.5-0.8B, -2B and -4B, LFM2.5-VL-450M and SmolVLM2-500M, from a local directory, each checked
+  Qwen3.5-0.8B, -2B and -4B, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, from a local
+  directory, each checked
   against its own `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
   models and a processor that resizes every picture to 512 x 512, as `tune` trained on it
   ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
   litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
-  ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)). Refused with the reason: MiniCPM5 (onnxruntime-genai's
+  ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
+  folder likewise, with a processor at 448 x 448. Refused with the reason: MiniCPM5 (onnxruntime-genai's
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
   declarations (onnxruntime-genai's template engine fails on tools), Qwen3.5-9B, -27B and
   -35B-A3B (not built at those sizes), Gemma 4
