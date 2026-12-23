@@ -1908,9 +1908,12 @@ _LFM2_VL_TEXT_EXTENSION_REASON = (
     "without it; this module reads it, and does nothing else"
 )
 
-# The packaged chat template every SmolVLM2-500M bundle carries: the one litert-community's
-# `SmolVLM2-500M.litertlm` at 0243cfa30742 carries, byte for byte (`llm_images.SMOLVLM2_TEMPLATE`).
-SMOLVLM2_TEMPLATE_FILE = "litert-community-smolvlm2-500m.jinja"
+# The packaged chat template every SmolVLM2-500M bundle carries: the checkpoint's own, from
+# `chat_template.json` at 4cde9d20 (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja),
+# with one edit: an image part is written as the processor writes a picture around its soft
+# tokens, `<image_soft_token>` where LiteRT-LM's FastVLM processor puts them, in place of
+# `<image>` (`llm_images.SMOLVLM2_TEMPLATE`).
+SMOLVLM2_TEMPLATE_FILE = "smolvlm2-500m-fast-vlm.jinja"
 
 # Sourced: the checkpoint's `model.safetensors` at 4cde9d20 read 2026-12-23 (32 of each of the
 # seven names under `model.text_model`; q_proj, k_proj and v_proj 12 each under
@@ -1926,20 +1929,19 @@ _SMOLVLM2_LORA_CONTAINER_REASON = (
 )
 
 # Sourced: the template's text, `llm_images.SMOLVLM2_TEMPLATE`, and the checkpoint's own
-# (`chat_template.json` at 4cde9d20, tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja),
-# both rendered in tests/test_smolvlm2.py.
+# (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja), both rendered in
+# tests/test_smolvlm2.py.
 _SMOLVLM2_TEMPLATE_REASON = (
-    "the checkpoint's repository publishes its template as chat_template.json, not "
-    "chat_template.jinja, so its bundles carry the template litert-community's "
-    "SmolVLM2-500M bundle carries, packaged with litetune: it renders a text turn as the "
-    "checkpoint's own does (`User: <text><end_of_utterance>\\n`, a reply `Assistant: <text>`), "
-    "and an image part as the processor writes a picture, with `<image_soft_token>` where "
-    "LiteRT-LM's FastVLM processor puts its soft tokens. Like the checkpoint's own it prints "
-    "the BOS, `<|im_start|>`"
+    "the checkpoint's repository publishes its template as chat_template.json, and its "
+    "template writes an image part as `<image>`, which LiteRT-LM's FastVLM processor does not "
+    "read; its bundles carry the checkpoint's template packaged with litetune, with an image "
+    "part written as the processor writes a picture, `<image_soft_token>` where the runtime "
+    "puts its soft tokens. A text turn renders as the checkpoint's own renders it, and like "
+    "the checkpoint's own the template prints the BOS, `<|im_start|>`"
 )
 
-# Sourced: both templates rendered with seven declarations in tests/test_smolvlm2.py, which
-# render the same text as without them.
+# Sourced: both templates rendered with `template_checks.TOOLS` and without in
+# tests/test_smolvlm2.py (`test_neither_template_reads_tools`), the same text either way.
 _SMOLVLM2_NO_TOOL_PATH_REASON = (
     "SmolVLM2-500M's templates -- the checkpoint's own and the one its bundle carries -- never "
     "read `tools`: given declarations they render the prompt they render without them, and "

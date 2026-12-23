@@ -637,6 +637,7 @@ _FAMILY_TEMPLATES = {
     "lfm2": "lfm2-700m-86f49fc.chat_template.jinja",
     "lfm2.5-2.6b": "lfm2.5-2.6b-7141b56.chat_template.jinja",
     "lfm2.5-vl": "lfm2.5-vl-450m-fc6221c.chat_template.jinja",
+    "smolvlm2": "smolvlm2-500m-4cde9d2.chat_template.jinja",
 }
 
 

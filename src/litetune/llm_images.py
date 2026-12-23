@@ -280,8 +280,8 @@ class PictureSpec:
     # for pictures.
     script: Mapping[str, Any] = field(default_factory=dict)
     # The bundle template's text, where it is no repository's `chat_template.jinja` and
-    # `tune` writes it as given (`SMOLVLM2_500M`'s is the one litert-community's bundle
-    # carries); `None` where `tune` fetches it. `template_source` then names where it is
+    # `tune` writes it as given (`SMOLVLM2_500M`'s is packaged, the checkpoint's own
+    # edited); `None` where `tune` fetches it. `template_source` then names where it is
     # from, for the record, in place of the rule's repository.
     template_text: str | None = None
     template_source: str | None = None
@@ -387,14 +387,14 @@ LFM25_VL_450M = PictureSpec(
     },
 )
 
-# The chat template litert-community's `SmolVLM2-500M.litertlm` carries
-# (litert-community/SmolVLM2-500M at 0243cfa30742, its LlmMetadata's
-# `jinja_prompt_template`, read 2026-12-23 from the file's header), which is
-# `JINJA` in john-rocky/hf-to-litertlm `scripts/build_smolvlm_bundle.py` at
-# d6ff19973fa5 byte for byte. An image part is written as the checkpoint's
-# processor writes a picture around its soft tokens, with `<image_soft_token>`
-# where LiteRT-LM's FastVLM processor puts them. Packaged as
-# `models.SMOLVLM2_TEMPLATE_FILE`, which the family's text bundles carry too.
+# The checkpoint's own chat template (`chat_template.json` of
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20) with an image part written as
+# its processor writes a picture around its soft tokens, `<image_soft_token>` where
+# LiteRT-LM's FastVLM processor puts them, in place of `<image>`. litert-community's
+# `SmolVLM2-500M.litertlm` (0243cfa30742) writes a picture the same way, and its template
+# otherwise differs from the checkpoint's: no newline after `<end_of_utterance>`, a space
+# before the text after a picture. Packaged as `models.SMOLVLM2_TEMPLATE_FILE`, which the
+# family's text bundles carry too, so a text row renders as `tune` trains it.
 SMOLVLM2_TEMPLATE = (
     Path(models.packaged_template(models.SMOLVLM2_TEMPLATE_FILE)).read_bytes().decode("utf-8")
 )
@@ -432,8 +432,8 @@ SMOLVLM2_500M = PictureSpec(
         "model.connector.",
         "model.text_model.embed_tokens.",
     ),
-    template_revision="0243cfa30742de1eb0d43e143199439b32e99260",
-    template_sha256="9ce496acd9e30891bcb34a2fb225cdcfe786e4331628f5c4c0e6e146662eb0d5",
+    template_revision="4cde9d208e19519c36917aa170fffc7e381aa0ad",
+    template_sha256="14a2ec7e516f1486774641f628062aeee7de7943867ce7858fa8b7027d8bbd00",
     export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
     refused_families=("smolvlm2",),
     vision_sections=("vision_encoder", "vision_adapter"),
@@ -453,7 +453,7 @@ SMOLVLM2_500M = PictureSpec(
         "vision_module": "vision_model",
     },
     template_text=SMOLVLM2_TEMPLATE,
-    template_source="litert-community/SmolVLM2-500M",
+    template_source="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
     bundle_markers=False,
     marker_tokens=3,
 )

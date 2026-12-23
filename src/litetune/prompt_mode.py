@@ -130,7 +130,9 @@ class PromptModeDecision:
 TURN_OPENINGS: dict[str, re.Pattern[str]] = {
     "<start_of_turn>": re.compile(r"(?:user|model|developer)\n"),
     "<|turn>": re.compile(r"(?:system|user|model|developer)\n"),
-    "<|im_start|>": re.compile(r"(?:system|user|assistant|tool)\n"),
+    # ChatML's, and SmolVLM2's, whose template writes the role capitalised and a colon after
+    # it (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja).
+    "<|im_start|>": re.compile(r"(?:system|user|assistant|tool)\n|(?:System|User|Assistant):"),
     "<|start_of_role|>": re.compile(r"(?:system|user|assistant)<\|end_of_role\|>"),
     "<|start_header_id|>": re.compile(r"[a-z]+<\|end_header_id\|>"),
 }

@@ -912,6 +912,9 @@ def test_every_other_familys_rule_reads_as_on_main():
         elif rules.tool_path_template is not None:
             # Gemma 4 E2B and E4B, whose tool path carries a template of its own.
             assert keys == MAIN_RULE_KEYS | {"tool_path_template"}, rules.family
+        elif rules.family == "smolvlm2":
+            # Not on main: the class it loads with and the export module it is given.
+            assert keys == MAIN_RULE_KEYS | {"auto_model", "export_extension"}, rules.family
         else:
             assert keys == MAIN_RULE_KEYS, rules.family
 

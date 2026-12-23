@@ -44,6 +44,12 @@ byte for byte at the revision its name abbreviates:
 2026-12-23 byte for byte (sha256 `309e586e2eda3d7f2db1e2a045bfb07f4c83798b23f7ac587954426302d508e9`);
 `test_lfm_vl.py` checks it.
 
+`smolvlm2-500m-4cde9d2.chat_template.jinja` is the `chat_template` string of
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`'s `chat_template.json` at
+`4cde9d208e19519c36917aa170fffc7e381aa0ad` (Apache-2.0), read 2026-12-23 (sha256
+`af80b984f1e7c2dff1bb2dc3ecbf83fe385ab1cf84118b810e4bf64e73b414b8`); the repository has no
+`chat_template.jinja`. `test_smolvlm2.py` checks it.
+
 `LiquidAI/LFM2.5-1.2B-Thinking` at `fa4681e33c27d2861d1eacc9d29ccb68840344a0` ships
 the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
 `36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at
