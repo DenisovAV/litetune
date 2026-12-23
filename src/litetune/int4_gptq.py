@@ -1133,14 +1133,22 @@ def calibration_ids(tok, rows, rendering, max_tokens):
 
 
 def decoder_layers(model, torch):
-    best = None
+    stacks = []
     for module in model.modules():
         if isinstance(module, torch.nn.ModuleList) and len(module) > 1:
             linear = torch.nn.Linear
             if all(any(isinstance(m, linear) for m in child.modules()) for child in module):
-                if best is None or len(module) > len(best):
-                    best = module
-    return best
+                stacks.append(module)
+    if not stacks:
+        return None
+    longest = [s for s in stacks if len(s) == max(len(s) for s in stacks)]
+    # A tie is a tower as deep as the decoder: InternVL3-1B's InternViT has 24 layers, as its
+    # Qwen2 decoder has, and comes first; taken, GPTQ put the tower on the grid and left the
+    # decoder float (2026-12-23). The decoder is the stack transformers' `get_decoder` holds.
+    if len(longest) > 1 and hasattr(model, "get_decoder"):
+        inside = {id(m) for m in model.get_decoder().modules()}
+        longest = [s for s in longest if id(s) in inside] or longest
+    return longest[0]
 
 
 def digest(array):
