@@ -415,11 +415,17 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   checkpoint's files are not changed. Every Qwen 3.5 folder is built without the
   multi-token-prediction head (`exclude_mtp=true`), which a tuned checkpoint does not carry.
   onnxruntime-genai's `apply_chat_template` takes no template variables, so a folder cannot be
-  told `enable_thinking: false`. For a 4B that `tune` trained with thinking off, convert writes
-  the 0.8B's template into the folder: it differs from the 4B's only in the generation prompt,
-  which it ends with a closed think block, and it renders the 4B's prompts as they were trained.
-  `convert.json` records that as a check. A 4B with thinking left on keeps the template the
-  builder wrote. verify stops the reference at `<|im_end|>`, where the folder stops.
+  told `enable_thinking: false`. For a 4B that `tune` trained with thinking off, where the
+  builder copied the 4B's published template byte for byte, convert writes the 0.8B's template
+  into the folder: it differs from the 4B's only in the generation prompt, which it ends with a
+  closed think block, and it renders the 4B's prompts as they were trained. `convert.json`
+  records that as a check. Any other template, and a 4B with thinking left on, keeps the
+  template the builder wrote, and the probe then says whether it renders as training did.
+  verify stops the reference at `<|im_end|>`, where the folder stops. The template renders an
+  assistant reply before the last user message without the empty think block it closes the
+  generation prompt with, so an app that appends each new turn to the ids it has already fed
+  feeds a history that rendering the whole conversation does not produce; `convert.json` says
+  so, and verify measures single-turn prompts.
 - **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
   builder's folder with the absolute path of its tokenizer model (`vocab_file`); convert
   removes that key, and refuses to publish a folder in which any file names a local path it

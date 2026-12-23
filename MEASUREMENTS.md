@@ -4496,7 +4496,7 @@ the split's 2,400 training rows, trained on the Mac's GPU (MPS), merged:
 | 2B | `Qwen/Qwen3.5-2B` at `15852e8c` | 10,911,744 | 0.3461 | 657 s |
 | 4B | `Qwen/Qwen3.5-4B` at `851bf6e8`, thinking off | 21,233,664 | 0.3026 | 2,117 s |
 
-The 4B is the checkpoint of the previous section. `convert onnx --recipe fp32 --recipe fp16
+The 4B is the checkpoint of [Qwen3.5-4B, with thinking off](#qwen35-4b-with-thinking-off). `convert onnx --recipe fp32 --recipe fp16
 --recipe int8 --recipe int4` wrote the ten folders per checkpoint it writes for every family;
 int4 is k_quant with the lm_head at int8. The CPU folders ran with `--backend cpu`, the WebGPU
 folders with `--backend gpu`; in both the reference ran on the Mac's GPU (MPS), which verify chose

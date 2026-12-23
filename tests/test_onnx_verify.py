@@ -632,6 +632,42 @@ def test_a_stop_token_the_reference_tokenizer_does_not_name_is_said(tmp_path):
     assert problem is None and said is not None and "'<|im_end|>'" in said[:200]
 
 
+def test_a_folder_missing_an_id_the_reference_stops_on_does_not_compare(tmp_path):
+    folder = _folder(tmp_path, eos=(248044,), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT, IM_END]))
+    problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
+    assert said is None and problem is not None and "[248044, 248046]" in problem
+
+
+def test_an_unread_stop_token_still_shows_an_eos_id_the_folder_lacks(tmp_path):
+    folder = _folder(tmp_path, eos=(248046,), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT]))
+    problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
+    assert said is None and problem is not None and "lacks [248044]" in problem
+
+
+@pytest.mark.parametrize("bad", ["248046", -1, None, True])
+def test_a_malformed_added_token_id_is_not_read(tmp_path, bad):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT, {**IM_END, "id": bad}]))
+    problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
+    assert problem is None and said is not None and "'<|im_end|>'" in said
+
+
+def test_verify_says_when_a_qwen35_references_stop_token_is_unread(tmp_path):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = _qwen35_reference(tmp_path, [ENDOFTEXT])
+    request = _request(
+        tmp_path, model=folder, reference=ref, prompt_mode=PromptMode.RUNTIME_RENDERED
+    )
+    said = verify_module._onnx_eos_unread(folder, request)
+    assert said is not None and "'<|im_end|>'" in said
+    (ref / "tokenizer.json").write_text(
+        json.dumps({"added_tokens": [ENDOFTEXT, IM_END]}), encoding="utf-8"
+    )
+    assert verify_module._onnx_eos_unread(folder, request) is None
+
+
 def test_a_qwen35_folders_reference_stops_where_its_bundle_does_and_renders_thinking_off(
     tmp_path,
 ):

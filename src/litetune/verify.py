@@ -1407,6 +1407,15 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
     )
 
 
+def _onnx_eos_unread(folder: Path, request: VerifyRequest) -> str | None:
+    """Why the folder's eos ids and the reference's were not compared, or None; a difference
+    between them is `_onnx_comparable`'s to refuse."""
+    _, unread = onnx_verify.eos_comparison(
+        folder, request.reference, _reference_stop_tokens(request)
+    )
+    return unread
+
+
 def _reference_stop_tokens(request: VerifyRequest) -> tuple[str, ...]:
     """What the reference stops on beside its own eos ids, as on the LiteRT-LM path: the
     family's `bundle_stop_tokens` (Qwen 3.5's turn end, which its config.json does not name and
@@ -2509,9 +2518,7 @@ def _run_verify(
         if not_comparable is not None:
             run.record(Check.failed("comparable measurement", not_comparable))
             return run.finish(Status.FAILED_HARNESS)
-        _, eos_unread = onnx_verify.eos_comparison(
-            onnx.path, request.reference, _reference_stop_tokens(request)
-        )
+        eos_unread = _onnx_eos_unread(onnx.path, request)
         if eos_unread is not None:
             run.limitation(eos_unread)
         if onnx.report_problem is not None:

@@ -681,6 +681,15 @@ def eos_comparison(
         )
     if stop_tokens:
         stops, missing = _special_ids(ref, stop_tokens)
+        if missing and not (theirs | stops) <= ours:
+            # The reference stops on these whatever the unread token's id is.
+            return (
+                f"the reference stops on eos ids {sorted(theirs | stops)}, and the folder "
+                f"(genai_config.json) on {sorted(ours)}, which lacks "
+                f"{sorted((theirs | stops) - ours)}, so a reply can end at a different token on "
+                "each side for a reason that is not the conversion",
+                None,
+            )
         if missing:
             return None, (
                 f"the reference's tokenizer.json names no special token {missing!r}, which its "

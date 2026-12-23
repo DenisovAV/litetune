@@ -869,6 +869,7 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
         ("google/functiongemma-270m-it", "Trying to access property 'name' on null!"),
         ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
+        ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
         ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
@@ -1676,22 +1677,31 @@ def test_every_other_family_is_built_by_the_module_as_before():
         assert "--extra_options" not in argv
 
 
-def _launch(code: str, architectures: list[str]) -> list[str]:
+def _launch(code: str, architectures: list[str] | None) -> list[str] | None:
     """Run `ALIAS_LAUNCHER` against a stand-in transformers and runpy: what the builder module,
-    loading its config, sees as the class."""
+    loading its config, sees as the class (None where the config names none)."""
     import sys
     import types
 
-    seen: list[str] = []
+    seen: list[list[str] | None] = []
+    loaded: list[tuple[Any, ...]] = []
 
     class AutoConfig:
-        @staticmethod
-        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
-            return types.SimpleNamespace(architectures=list(architectures))
+        @classmethod
+        def from_pretrained(cls, *args: Any, **kwargs: Any) -> Any:
+            loaded.append((args, kwargs))
+            return types.SimpleNamespace(
+                architectures=None if architectures is None else list(architectures)
+            )
 
     def run_module(name: str, **kwargs: Any) -> None:
-        assert name == BUILDER_MODULE and kwargs["run_name"] == "__main__"
-        seen.extend(sys.modules["transformers"].AutoConfig.from_pretrained("/m").architectures)
+        assert name == BUILDER_MODULE
+        assert kwargs == {"run_name": "__main__", "alter_sys": True}
+        config = sys.modules["transformers"].AutoConfig.from_pretrained(
+            "/m", trust_remote_code=False
+        )
+        assert loaded[-1] == (("/m",), {"trust_remote_code": False})
+        seen.append(config.architectures)
 
     fake_transformers = types.SimpleNamespace(AutoConfig=AutoConfig)
     fake_runpy = types.SimpleNamespace(run_module=run_module)
@@ -1706,7 +1716,7 @@ def _launch(code: str, architectures: list[str]) -> list[str]:
                 sys.modules.pop(key, None)
             else:
                 sys.modules[key] = value
-    return seen
+    return seen[0]
 
 
 @pytest.mark.parametrize(
@@ -1715,6 +1725,9 @@ def _launch(code: str, architectures: list[str]) -> list[str]:
         (["Qwen3_5ForCausalLM"], ["Qwen3_5ForConditionalGeneration"]),
         (["Qwen3_5ForConditionalGeneration"], ["Qwen3_5ForConditionalGeneration"]),
         (["SomethingElse", "Qwen3_5ForCausalLM"], ["SomethingElse", "Qwen3_5ForCausalLM"]),
+        (["Qwen3_5ForCausalLM", "Extra"], ["Qwen3_5ForConditionalGeneration", "Extra"]),
+        ([], []),
+        (None, None),
     ],
 )
 def test_the_launcher_renames_only_the_tuned_class_and_runs_the_builder(given, seen):
@@ -1739,6 +1752,24 @@ def test_any_other_template_is_not_rewritten(text):
     assert onnx_convert.thinking_off_template(text) is None
 
 
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_a_template_with_the_4bs_sha_but_not_its_block_is_not_rewritten(monkeypatch):
+    other = QWEN35_4B_TEMPLATE.replace(onnx_convert.QWEN35_THINKING_BLOCK, "{# other #}")
+    assert other != QWEN35_4B_TEMPLATE
+    monkeypatch.setattr(onnx_convert.models, "QWEN35_4B_TEMPLATE_SHA256", _sha(other))
+    assert onnx_convert.thinking_off_template(other) is None
+
+
+def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):
+    monkeypatch.setattr(onnx_convert, "QWEN35_SMALL_TEMPLATE_SHA256", "0" * 64)
+    assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) is None
+
+
 def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder(run, tmp_path):
     run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
     result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
@@ -1751,8 +1782,46 @@ def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder
         )
         report, _ = _report(tmp_path, variant)
         assert report["builder"]["options"] == ["--extra_options", "exclude_mtp=true"]
+        assert report["builder"]["argv"][:2] == ["python", "-c"]
+        assert report["builder"]["argv"][-2:] == ["--extra_options", "exclude_mtp=true"]
         assert report["family"] == "qwen-3.5"
+        assert onnx_convert.QWEN35_LATER_TURNS in report["limitations"]
+        assert "exclude_mtp=true" in _detail_of(result, f"onnx build {variant}")
     assert all(b["argv"][:2] == ["python", "-c"] for b in run.builds)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        QWEN35_4B_TEMPLATE.replace("\n", "\r\n").encode("utf-8"),
+        QWEN35_4B_TEMPLATE.encode("utf-8") + b"\n",
+    ],
+)
+def test_a_template_not_the_4bs_bytes_is_left_to_the_probe(run, tmp_path, written):
+    run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(written)
+    result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == written
+    assert "onnx template cpu-fp32" not in _checks(result)
+
+
+def test_a_template_that_is_not_utf8_fails_its_check(run, tmp_path):
+    run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(b"\xff\xfe{{")
+    result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert _checks(result)["onnx template cpu-fp32"] == "failed"
+    assert "could not be read" in _detail_of(result, "onnx template cpu-fp32")
+
+
+def test_a_4b_trained_with_thinking_on_keeps_the_builders_template(run, tmp_path):
+    run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
+    model = _checkpoint(
+        tmp_path,
+        _record(base_model="Qwen/Qwen3.5-4B", enable_thinking=True),
+        config=QWEN35_4B_TUNED_CONFIG,
+    )
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    folder = tmp_path / "out" / "cpu-fp32"
+    assert (folder / "chat_template.jinja").read_bytes() == QWEN35_4B_TEMPLATE.encode()
+    assert "onnx template cpu-fp32" not in _checks(result)
 
 
 def test_the_probe_renders_the_reference_with_the_trained_setting(run, tmp_path):
@@ -1776,6 +1845,33 @@ def test_a_base_qwen35_is_sized_from_its_text_config(run, tmp_path):
     model = _checkpoint(tmp_path, None, name="Qwen3.5-0.8B", config=QWEN35_08B_BASE_CONFIG)
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
     assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_tuned_2b_is_taken(run, tmp_path):
+    config = {**QWEN35_4B_TUNED_CONFIG, "hidden_size": 2048, "num_hidden_layers": 24}
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3.5-2B"), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert onnx_convert.size_of("Qwen/Qwen3.5-2B").name == "Qwen3.5-2B"
+
+
+def test_another_familys_text_config_is_not_read(run, tmp_path):
+    config = {**GEMMA_CONFIG, "text_config": {"hidden_size": 1, "num_hidden_layers": 1}}
+    model = _checkpoint(tmp_path, _record(), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_tuned_qwen35_whose_text_config_is_not_an_object_is_sized_from_the_top(run, tmp_path):
+    config = {**QWEN35_4B_TUNED_CONFIG, "text_config": "not an object"}
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3.5-4B"), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_qwen35_name_no_rule_claims_is_refused_for_its_size():
+    said = onnx_convert.family_refusal(None, "someone/my-qwen3.5-omni")
+    assert said is not None and "has not been built for this size" in said
 
 
 def test_a_qwen35_whose_text_config_is_another_size_is_refused(run, tmp_path):

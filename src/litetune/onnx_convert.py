@@ -207,9 +207,9 @@ def thinking_off_template(text: str) -> str | None:
     template byte for byte or the result is not the 0.8B's."""
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != models.QWEN35_4B_TEMPLATE_SHA256:
         return None
-    if not text.endswith(QWEN35_THINKING_BLOCK):
-        return None
-    closed = text[: -len(QWEN35_THINKING_BLOCK)] + QWEN35_CLOSED_BLOCK
+    # The result's own sha256 is what makes the swap safe: a text that does not end in the
+    # block gives some other string, which is refused below.
+    closed = text.removesuffix(QWEN35_THINKING_BLOCK) + QWEN35_CLOSED_BLOCK
     if hashlib.sha256(closed.encode("utf-8")).hexdigest() != QWEN35_SMALL_TEMPLATE_SHA256:
         return None
     return closed
@@ -301,7 +301,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-2.5": r"qwen-?2-5",
         "lfm2.5": r"lfm-?2-5",
         "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
-        "qwen-3.5": r"qwen-?3-5(?![\db])",
+        "qwen-3.5": r"qwen-?3-5(?![\d])",
     }
 )
 
@@ -401,6 +401,12 @@ PUBLISH_CHECK: Final = "onnx publish {recipe}"
 NOT_VERIFIED: Final = (
     "not verified: a folder the builder wrote and the runtime loaded is not a measured model. "
     "Run `litetune verify --model <folder> --reference <checkpoint> --data <held-out>`"
+)
+QWEN35_LATER_TURNS: Final = (
+    "a later turn: Qwen 3.5's template renders an assistant reply before the last user message "
+    "without the empty think block it closes the generation prompt with, so an app that keeps "
+    "the ids it has fed and appends only each new turn feeds a history that a rendering of the "
+    "whole conversation does not produce; verify measures single-turn prompts"
 )
 GEMMA3_LATER_TURNS: Final = (
     "a later turn: onnxruntime-genai 0.20.0's apply_chat_template of one Gemma 3 user message "
@@ -1096,8 +1102,10 @@ def config_refusal(model: Path, size: Size) -> str | None:
         return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
     if not isinstance(config, dict):
         return "the checkpoint's config.json is not an object"
-    # A multimodal checkpoint's text shapes are under `text_config` (Qwen/Qwen3.5-0.8B's are).
-    text = config.get("text_config")
+    # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
+    # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other
+    # family's config is read there.
+    text = config.get("text_config") if size.family == "qwen-3.5" else None
     shapes = text if isinstance(text, dict) else config
     seen = (shapes.get("model_type"), shapes.get("hidden_size"), shapes.get("num_hidden_layers"))
     wanted = (size.model_type, size.hidden_size, size.num_hidden_layers)
@@ -1492,7 +1500,8 @@ def _close_thinking(
     name = TEMPLATE_CHECK.format(recipe=export.variant)
     path = staging.out / CHAT_TEMPLATE
     try:
-        text = path.read_text(encoding="utf-8") if path.is_file() else None
+        # Bytes, decoded strictly: read_text would turn CRLF into LF before the sha256 check.
+        text = path.read_bytes().decode("utf-8") if path.is_file() else None
     except (OSError, ValueError) as exc:
         _stop(
             export.checks,
@@ -1736,6 +1745,8 @@ def _folder_report(
         )
     if result.family == "gemma-3-text":
         limitations.append(GEMMA3_LATER_TURNS)
+    if result.family == "qwen-3.5":
+        limitations.append(QWEN35_LATER_TURNS)
     checks = [*result.checks.checks, *export.checks.checks]
     so_far = CheckSet(name="so far", checks=list(checks))
     toolchain = result.toolchain

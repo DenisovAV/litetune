@@ -270,7 +270,8 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 0.8B',
       slug: 'qwen3-5-0-8b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '0.8B parameters, text only, and most of its layers are not '
           'attention: 18 of its 24 are linear attention. It takes '
@@ -293,7 +294,8 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 2B',
       slug: 'qwen3-5-2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '2B parameters, text only, under the same rule as the 0.8B: its '
           'bundle carries the same edited template, byte for byte, and verify '
