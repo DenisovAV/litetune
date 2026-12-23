@@ -939,7 +939,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --npu's Intel compile on Python 3.12 to 3.14 once the pack environment's numpy moved
     to 2.5.5, and on ai-edge-litert 2.5.0 and its Intel SDK 2.5.0, and --timeout-s' default for
     a GR00T N1.7 policy's export beside a SmolVLA one's, and --recipe's saying that with --npu
-    the int8 and int4 choice is a language model's and a SmolVLA policy takes fp16."""
+    the int8 and int4 choice is a language model's and a SmolVLA policy takes fp16, and
+    --recipe's naming int4-tuned among the precision names and saying what it is."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -3582,3 +3583,56 @@ def test_the_decision_summary_prints_a_threshold_just_under_one_as_such():
     }
     (line,) = [t for t in summarise_decision(manifest) if "abstain below" in t]
     assert "abstain below 0.999954 (error_budget)" in line
+
+
+@pytest.mark.parametrize(
+    ("extra", "said"),
+    [
+        (["--lora-slots", "4"], "a LoRA base is shared by adapters of other tasks"),
+        (["--for-base", "google/gemma-3-270m-it"], "a LoRA base is shared by adapters"),
+        (["--npu", "SM8750"], "which --npu does not build"),
+        ([], None),
+    ],
+)
+def test_convert_litertlm_refuses_int4_tuned_where_it_cannot_be_made(tmp_path, extra, said):
+    from litetune.cli import _tuned_int4_problem
+
+    model = tmp_path / "model"
+    model.mkdir()
+    args = build_parser().parse_args(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(model),
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--recipe",
+            "int4-tuned",
+            *extra,
+        ]
+    )
+    problem = _tuned_int4_problem(args)
+    assert (problem is None) if said is None else (said in problem)
+
+
+def test_convert_litertlm_refuses_int4_tuned_for_a_vla_policy(tmp_path):
+    from litetune.cli import _tuned_int4_problem
+    from litetune.vla_dataset import POLICY_TYPES
+
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / "config.json").write_text(json.dumps({"type": sorted(POLICY_TYPES)[0]}))
+    args = build_parser().parse_args(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(policy),
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--recipe",
+            "int4-tuned",
+        ]
+    )
+    assert "is for language models" in _tuned_int4_problem(args)

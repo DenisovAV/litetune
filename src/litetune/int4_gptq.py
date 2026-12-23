@@ -82,6 +82,17 @@ GPTQ_UNFINISHED = "gptq_unfinished"
 WORK_DIR_NAME = "_litetune-int4-gptq"
 CHECKPOINT_DIR_NAME = "checkpoint"
 REPORT_NAME = "gptq.json"
+# Which grid GPTQ puts the weights on. LITERT_GRID: symmetric blocks of `gptq_core.GROUP`, one
+# bf16-mantissa scale each, the grid litert-quantizer's blockwise int4 stores. ONNX_GRID: codes
+# 0..15 with one float32 scale and one zero point per row and `ONNX_BLOCK` columns, the grid the
+# onnxruntime-genai builder's int4 MatMulNBits holds (k_quant: 4 bits, block_size 32, a
+# zero_points input; read from a gemma-3-270m-it folder `convert onnx` built, 2026-12-23).
+LITERT_GRID = "litert"
+ONNX_GRID = "onnx"
+ONNX_BLOCK = 32
+# ONNX_GRID's result: one safetensors file of `<module>.codes` (uint8), `<module>.scales`
+# (float32) and `<module>.zeros` (uint8), for the decoder layers' linear weights only.
+CODES_NAME = "codes.safetensors"
 CORE_FILE = Path(__file__).with_name("gptq_core.py")
 
 # Calibration: how many rows, drawn how, and the fewest worth calibrating on. 256 rows of
@@ -177,8 +188,35 @@ def _recorded_split(model: Path) -> tuple[Path | None, str]:
         candidate = Path(data) if Path(data).is_absolute() else path.parent / data
         if candidate.is_file():
             return candidate, f"the training split {path} records"
-        return None, f"{path} records the training split {data}, which is not on this machine"
+        return None, f"{path} records the training split {candidate}, which is not on this machine"
     return None, f"{records[0][0]} records no training data"
+
+
+def recorded_paths(model: str) -> list[Path]:
+    """Every path the records beside `model` could put in a reason: the record files, the
+    folder they are in, the checkpoint each names and the training split, found on this
+    machine or not, and whether or not the record belongs to this checkpoint.
+
+    A report that says why there are no rows quotes these, so the caller keeps them out of
+    anything it publishes.
+    """
+    folder = Path(model).parent
+    named: list[Path] = [folder]
+    for name in (TRAIN_CONFIG, TUNE_REPORT):
+        path = folder / name
+        named.append(path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        record = data.get("request") if name == TUNE_REPORT and isinstance(data, dict) else data
+        if not isinstance(record, dict):
+            continue
+        for key in ("model_dir", "data"):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                named.append(Path(value) if Path(value).is_absolute() else folder / value)
+    return named
 
 
 def calibration_source(
@@ -309,6 +347,8 @@ class Int4Weights:
             # Rows the model wrote itself: how many were asked and kept, and where they are.
             "generated": report.get("generated"),
             "weighted_error": report.get("weighted_error"),
+            # `int4-tuned` (`int4_tune`): what the tuning after GPTQ did, or why it made nothing.
+            "tuning": report.get("tuning"),
             "returncode": self.returncode,
             "stderr_tail": self.stderr_tail or None,
         }
@@ -419,6 +459,7 @@ def gptq_script() -> str:
         + RENDERING_SOURCE
         + EXAMPLES_SOURCE
         + GPTQ_SCRIPT
+        + GPTQ_MAIN
     )
 
 
@@ -435,8 +476,16 @@ def run_gptq(
     keep_tied_head: bool = False,
     events: EventStream | None = None,
     may_generate: bool = False,
+    grid: str = LITERT_GRID,
+    block: int = ONNX_BLOCK,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
+
+    `grid`: `LITERT_GRID`, the on-grid float checkpoint `convert litertlm` exports; or
+    `ONNX_GRID`, the decoder layers' codes, scales and zero points in blocks of `block` (the
+    builder's `ONNX_BLOCK` unless a caller's graph uses another; `CODES_NAME` in
+    `work/checkpoint`) for `convert onnx --recipe int4-tuned` to write into the
+    builder's graph, every other weight left in float.
 
     `timeout` None: no time limit, the step runs to its answer. A step that gives none is
     `GPTQ_UNFINISHED`, never rounded to nearest in its place. With `events`, each decoder layer
@@ -472,6 +521,8 @@ def run_gptq(
             keep_tied_head=keep_tied_head,
             progress_out=progress_out,
             may_generate=may_generate,
+            grid=grid,
+            block=block,
         )
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be set up: {exc}", source)
@@ -489,7 +540,7 @@ def run_gptq(
             else contextlib.nullcontext()
         )
         with watcher:
-            weights = _run(env, script, spec, result, checkpoint, source, timeout, environ)
+            weights = _run(env, script, spec, result, checkpoint, source, timeout, environ, grid)
     finally:
         if (weights is None or not weights.gptq) and checkpoint.exists():
             shutil.rmtree(checkpoint, ignore_errors=True)
@@ -522,6 +573,8 @@ def _write_spec(
     keep_tied_head: bool,
     progress_out: Path | None,
     may_generate: bool = False,
+    grid: str = LITERT_GRID,
+    block: int = ONNX_BLOCK,
 ) -> None:
     spec.write_text(
         json.dumps(
@@ -543,6 +596,8 @@ def _write_spec(
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
                 "progress_out": str(progress_out) if progress_out is not None else None,
+                "grid": grid,
+                "block": block,
             }
         ),
         encoding="utf-8",
@@ -558,6 +613,7 @@ def _run(
     source: CalibrationSource,
     timeout: int | None,
     environ: dict[str, str] | None,
+    grid: str = LITERT_GRID,
 ) -> Int4Weights:
     """The step's answer. Rounded to nearest only where the step itself found GPTQ does not
     apply and said why; every way of not answering is `GPTQ_UNFINISHED`."""
@@ -603,7 +659,7 @@ def _run(
             f"the GPTQ step's report {result} names no method it knows: {report.get('method')!r}",
             source,
         )
-    if not (checkpoint / "config.json").is_file():
+    if not (checkpoint / (CODES_NAME if grid == ONNX_GRID else "config.json")).is_file():
         return unfinished(
             f"the GPTQ step reported success and wrote no checkpoint in {checkpoint}", source
         )
@@ -693,12 +749,13 @@ class BundleCheck:
     observed: dict[str, Any] = field(default_factory=dict)
 
 
-def judge(report: dict[str, Any]) -> BundleCheck:
+def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
     """The verdict on `COMPARE_SCRIPT`'s report.
 
     Passes only when the bundle's fully connected weights and the GPTQ step's are the same
     set: every fully connected weight int4 in blocks of 32, each equal to a different weight
-    GPTQ wrote, and every weight GPTQ wrote among them.
+    GPTQ wrote, and every weight GPTQ wrote among them. `writer` names who wrote the checkpoint
+    in what the verdict says: the tuning, for `int4-tuned`.
     """
     shipped = int(report.get("shipped") or 0)
     equal = int(report.get("equal") or 0)
@@ -722,7 +779,7 @@ def judge(report: dict[str, Any]) -> BundleCheck:
         return BundleCheck(
             False,
             f"{len(unmatched)} of {shipped} int4 fully connected weights in the bundle equal no "
-            f"weight the GPTQ step wrote that another has not already matched (first: "
+            f"weight {writer} wrote that another has not already matched (first: "
             f"{first.get('tensor')}, closest {first.get('closest')}, max |diff| "
             f"{first.get('max_abs_diff')})",
             summary,
@@ -730,8 +787,7 @@ def judge(report: dict[str, Any]) -> BundleCheck:
     if absent:
         return BundleCheck(
             False,
-            f"{len(absent)} weights the GPTQ step wrote are not in the bundle (first: "
-            f"{absent[0]})",
+            f"{len(absent)} weights {writer} wrote are not in the bundle (first: " f"{absent[0]})",
             summary,
         )
     differ = report.get("readings_differ") or []
@@ -764,10 +820,10 @@ def judge(report: dict[str, Any]) -> BundleCheck:
     )
     written = int(report.get("written_matched") or equal)
     held = (
-        f"the bundle's {equal} int4 fully connected weights are the {equal} the GPTQ step wrote"
+        f"the bundle's {equal} int4 fully connected weights are the {equal} {writer} wrote"
         if written == equal
-        else f"the bundle's {equal} int4 fully connected weights hold the {written} the GPTQ "
-        f"step wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
+        else f"the bundle's {equal} int4 fully connected weights hold the {written} {writer} "
+        f"wrote ({len(report.get('fused') or [])} of them fused by the exporter)"
     )
     scaled = report.get("scaled") or []
     if scaled:
@@ -873,7 +929,12 @@ def check_bundle(
     try:
         report = json.loads(result.read_text(encoding="utf-8"))
         # A report that is not the comparison's object fails in `judge` (AttributeError).
-        verdict = judge(report)
+        verdict = judge(
+            report,
+            "the tuning"
+            if ((weights.report or {}).get("tuning") or {}).get("tuned")
+            else "the GPTQ step",
+        )
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         return BundleCheck(False, f"the comparison's report {result} could not be read: {exc}")
     return BundleCheck(verdict.passed, verdict.detail, verdict.observed | {"report": str(result)})
@@ -1226,6 +1287,14 @@ def main(spec_path, result_path):
     if generated is not None:
         report["generated"] = generated
     grid = {}  # module name -> digest of the on-grid weight
+    onnx_grid = spec.get("grid", "litert") == "onnx"
+    codes = {}  # ONNX_GRID: module name -> (codes, scales, zero points)
+    if onnx_grid:
+        report["grid"] = {"name": "onnx", "block": spec["block"], "zero_points": True}
+        narrow = [n for n, m in linears.items() if m.in_features % spec["block"]]
+        if narrow:
+            rounded(f"{len(narrow)} fully connected weights have an input width that is not a "
+                    f"multiple of {spec['block']} (first: {narrow[0]})")
 
     def put(name, module, q, scales, w):
         q, changed = core.make_recoverable(q, scales, w)
@@ -1357,6 +1426,9 @@ def main(spec_path, result_path):
         for name in names:
             module = linears[name]
             w = module.weight.detach().float().numpy().copy()
+            if onnx_grid:
+                solve_affine(name, module, w, h, hinv)
+                continue
             if hinv is None:
                 report["layers_rounded"].append(name)
                 q, s = core.rtn(w)
@@ -1372,6 +1444,24 @@ def main(spec_path, result_path):
                 # Part of the solve's time, and said apart: the report's comparison, not GPTQ.
                 timed(state["section"] + "_error_report", started)
             put(name, module, q, s, w)
+
+    def solve_affine(name, module, w, h, hinv):
+        "ONNX_GRID: codes, scales and zero points; no readback to make them readable for."
+        block = spec["block"]
+        rq, rs, rz = core.rtn_affine(w, block)
+        if hinv is None:
+            report["layers_rounded"].append(name)
+            q, s, z = rq, rs, rz
+        else:
+            q, s, z = core.gptq_affine(w, h, block, hinv=hinv)
+            report["layers_gptq"] += 1
+            report["weighted_error"]["gptq"] += core.weighted_error(
+                w, core.dequantize_affine(q, s, z), h)
+            report["weighted_error"]["round_to_nearest"] += core.weighted_error(
+                w, core.dequantize_affine(rq, rs, rz), h)
+        values = core.dequantize_affine(q, s, z)
+        module.weight.data.copy_(torch.from_numpy(values))
+        codes[name] = (q, s, z)
 
     def groups_in(targets, run_first):
         "The layer's weights in the order its forward reaches them, grouped by shared input."
@@ -1449,8 +1539,31 @@ def main(spec_path, result_path):
     calls = hidden = None
 
     for name in [n for n in linears if n not in in_layers and n != head_name]:
+        if onnx_grid:
+            # The builder quantizes what is not a decoder layer's itself, as its int4 does.
+            report["linears_outside_it"] = list(report["linears_outside_it"]) + [name]
+            continue
         quantise_group([name], None)
     mark = timed("layers", mark)
+    if onnx_grid:
+        # The output projection and the table stay the builder's (int8 for k_quant_last); only
+        # the decoder layers' codes are written, beside the report.
+        from safetensors.numpy import save_file
+
+        progress(stage="saving")
+        out = Path(spec["out"])
+        out.mkdir(parents=True, exist_ok=True)
+        tensors = {}
+        for name, (q, s, z) in codes.items():
+            tensors[name + ".codes"] = np.ascontiguousarray(q, dtype=np.uint8)
+            tensors[name + ".scales"] = np.ascontiguousarray(s, dtype=np.float32)
+            tensors[name + ".zeros"] = np.ascontiguousarray(z, dtype=np.uint8)
+        save_file(tensors, str(out / "codes.safetensors"))
+        report["grid_keys"] = {name: name for name in codes}
+        report["head"] = {"name": head_name, "tied": tied, "method": "the builder's"}
+        timed("save", mark)
+        report["phase_seconds"] = dict(PHASES)
+        finish(result_path, **report)
 
     state["section"] = "head"
     table = None
@@ -1508,6 +1621,11 @@ def main(spec_path, result_path):
         if value.ndim == 2 and value.dtype.kind == "f"
     ]
     report["on_grid"], missing = core.keys_by_value(grid, saved)
+    # Which key each module's weight was saved under, for the tuning step (`int4_tune`), which
+    # rewrites those tensors at new scales.
+    # Weights with equal values whose names do not tell their keys apart are left out here and
+    # listed, and the tuning, which would write each one's own scales, refuses them.
+    report["grid_keys"], report["grid_keys_unplaced"] = core.key_of_each(grid, saved)
     if missing:
         shutil.rmtree(out, ignore_errors=True)
         unfinished(
@@ -1537,6 +1655,11 @@ def main(spec_path, result_path):
     report["phase_seconds"] = dict(PHASES)
     finish(result_path, **report)
 
+"""
+
+# `GPTQ_SCRIPT`'s entry point, apart from it: the tuning step's script (`int4_tune`) is built on
+# the same helpers and has its own.
+GPTQ_MAIN = """
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])

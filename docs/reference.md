@@ -251,10 +251,14 @@ and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's C
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
 `convert onnx` builds one folder per execution provider, CPU, CUDA and WebGPU, and
-needs no GPU to build any of them.
+needs no GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
+tuning step runs on CUDA or a Mac's GPU, with free memory for the float language model (and
+memory on the machine for the whole float model); without one the recipe is refused before
+anything runs
+([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)).
 Set `LITETUNE_DEVICE=cpu` in the shell
 you launch from to put `tune` and the reference on the CPU whatever the
-machine has. Unset, or `auto`, is the order above; any other value is refused
+machine has; `int4-tuned` is then refused. Unset, or `auto`, is the order above; any other value is refused
 before anything runs, and when the device came from the variable the report
 says so among its limitations, beside what the probe found. The converted model's backend is chosen separately, by `verify
 --backend` (`cpu` unless you say `gpu`; `npu` for an EmbeddingGemma 2 file compiled for

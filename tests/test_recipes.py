@@ -133,12 +133,14 @@ def test_both_defined_recipes_are_in_the_package_the_wheel_ships():
 # ---------------------------------------------------------------------------
 
 
-def test_the_four_precision_names_stand_for_these_recipes():
+def test_the_precision_names_stand_for_these_recipes():
     assert ALIASES == {
         "fp32": "none",
         "fp16": FP16,
         "int8": "dynamic_wi8_afp32",
         "int4": "dynamic_wi4b32_afp32",
+        # The same layout, its scales and norms tuned on a GPU (`int4_tune`); told apart by name.
+        "int4-tuned": "dynamic_wi4b32_afp32",
     }
 
 

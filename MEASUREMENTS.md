@@ -2696,6 +2696,90 @@ Both bundles are 3,013,053,776 bytes.
   passed on each. The final build has not converted them, and Qwen 3.5's block-32 int4,
   which LiteRT-LM 0.20.0 did not open, is in *Qwen 3.5 int4 blocks stored with a scale of 0*.
 
+## int4-tuned on language models
+
+`--recipe int4-tuned` starts from GPTQ's integers and, on a GPU, trains what is not an
+integer -- a gain on every block's scale, the norms' weights, the biases where a layer has
+them -- toward its float checkpoint's answers
+([Recipes](docs/formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). This section pairs it with
+`int4` on the same checkpoints and rows, on 2026-12-23.
+
+Every checkpoint is a banking77 fine-tune scored on 600 held-out rows, `--scorer exact-text`,
+against the float checkpoint. As a `.litertlm`, `int4` and `int4-tuned` of one checkpoint come
+from one GPTQ run, and the pair differs by the tuning alone. As an ONNX folder, `int4` is the
+builder's k_quant and only `int4-tuned` is GPTQ's, so there the pair measures GPTQ and the
+tuning together.
+"Tuned against int4" pairs the two files on the same rows (`metrics.paired_difference` on the
+rows `verify --dump-rows` wrote). "Held-back KL" is the tuning's own record: the KL to the
+float model on the 96 rows it held back, at the start and at the step it kept.
+
+### As a `.litertlm`
+
+The Gemma 4 and Bolt checkpoints of *NVIDIA Nemotron 3.5 Bolt E2B and E4B*. GPTQ, the exports
+and the verifies ran on 64-vCPU Intel Xeon machines; the tuning ran on an NVIDIA A100 40GB. The
+verifies ran on LiteRT-LM 0.21.0's CPU backend.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 E2B | 0.7700 | 0.7467 | **+0.0233** ±0.0131 *(resolved, 16 discordant)* | 0.7750 | −0.0050 ±0.0135 *(17)* | **+0.0283** ±0.0150 *(resolved, 21)* | 0.1099 → 0.0229 |
+| Nemotron 3.5 Bolt E2B | 0.7900 | 0.7800 | +0.0100 ±0.0185 *(32)* | 0.7883 | +0.0017 ±0.0135 *(17)* | +0.0083 ±0.0193 *(35)* | 0.1559 → 0.0222 |
+| Gemma 4 E4B | 0.8050 | 0.8000 | +0.0050 ±0.0127 *(15)* | 0.7933 | **+0.0117** ±0.0108 *(resolved, 11)* | −0.0067 ±0.0113 *(12)* | 0.0878 → 0.0197 |
+| Nemotron 3.5 Bolt E4B | 0.8233 | 0.8167 | +0.0067 ±0.0122 *(14)* | 0.8233 | +0.0000 ±0.0065 *(4)* | +0.0067 ±0.0113 *(12)* | 0.1167 → 0.0191 |
+
+Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
+[Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
+GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the text of its rows, and the tuning fits on the same text,
+without the pictures:
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 E2B, beans | 0.9600 | 0.9467 | +0.0133 ±0.0160 *(6)* | 0.9400 | **+0.0200** ±0.0185 *(resolved, 8)* | −0.0067 ±0.0160 *(6)* | 0.1039 → 0.0108 |
+
+Tuning helped where int4 cost something: on Gemma 4 E2B int4's cost resolved and
+int4-tuned's did not, and the tuned file beat int4 on the same rows. Where int4 already cost
+nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), tuning gained nothing
+that resolves. On Gemma 4 E4B and on the beans checkpoint the tuned file's own cost resolved,
+by 0.0117 on 11 discordant rows and by 0.0200 on 8, though the held-back KL fell to a quarter
+and to a tenth; against int4 on the same rows neither pair separates.
+
+The E2B bundles, int4 and int4-tuned, are 2,840,468,400 bytes each. On both E4B checkpoints int4's
+is 4,588,444,592 bytes and int4-tuned's 4,588,460,976; where the 16,384 bytes come from was not
+looked into. The beans bundles are 3,012,972,288 bytes each.
+Each bundle check found the bundle's int4 weights to be the ones the tuning wrote: 277 on the
+E2B checkpoints and 344 on E4B. The tuning trained every such weight's block scales and 227
+norms on E2B, 278 on E4B, in 400 steps. The step kept was 400 on Gemma 4 E2B and E4B, 360 on
+Bolt E4B and the beans checkpoint, and 320 on Bolt E2B. The tuning step took 36 to 52 min on
+the A100 per checkpoint.
+
+### As an ONNX folder
+
+`convert onnx` builds neither Gemma 4 nor Bolt, so its int4-tuned was measured on
+gemma-3-270m-it and Qwen2.5-0.5B-Instruct. Both were tuned again here on the same rows as
+*ONNX folders per execution provider* (LoRA, one epoch, float32). One `convert onnx --recipe
+int4 --recipe int4-tuned` each ran on a Mac (Apple M-series, the tuning on its GPU through
+MPS), and the `cpu-*` folders were verified there on onnxruntime's CPU provider. Here `int4`
+is the builder's k_quant graph.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it | 0.6683 | 0.5867 | **+0.0817** ±0.0325 *(resolved, 99)* | 0.6667 | +0.0017 ±0.0150 *(21)* | **+0.0800** ±0.0330 *(resolved, 102)* | 0.0773 → 0.0167 |
+| Qwen2.5-0.5B-Instruct | 0.7633 | 0.7350 | **+0.0283** ±0.0193 *(resolved, 35)* | 0.7683 | −0.0050 ±0.0098 *(9)* | **+0.0333** ±0.0185 *(resolved, 32)* | 0.0164 → 0.0059 |
+
+The tuned values were written into 72 of 72 4-bit nodes on gemma-3-270m-it (126 weights, 109
+norms, no biases) and 96 of 96 on Qwen2.5-0.5B-Instruct (168 weights, 49 norms, 72 biases), and
+read back exactly. Only the `cpu-*` folders were verified; the tuning modelled the CPU
+provider's int8 inputs, which the CUDA and WebGPU folders do not compute. The two folders
+of each model hold a `model.onnx` and a `model.onnx.data` of the same sizes (325,554,688 and
+395,313,152 bytes of weights).
+
+### Limitations carried by these numbers
+
+- One tuning run of each checkpoint, one draw of rows, one task. The tuning's rows are the
+  task's training rows, never the held-out ones.
+- The `.litertlm` numbers come from LiteRT-LM's CPU backend on one machine type, and the ONNX
+  ones from onnxruntime's CPU provider on one Mac, whose MatMulNBits kernels are Arm's. These
+  are the arithmetic the tuning models.
+
 ## int4 embeddings
 
 `int4` used to keep the embedding table at int8 (`dynamic_wi4b32_emb8_afp32`); from the release

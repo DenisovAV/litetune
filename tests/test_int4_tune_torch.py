@@ -1,0 +1,284 @@
+"""`int4_tune`'s script on small random models, with torch on the CPU.
+
+`test_int4_tune` fakes the script's answer and runs its torch-free parts. Here the parts that
+compute run: the int4 student's arithmetic against a reference written out apart from it, the
+gradient of its scales, how a norm is told apart and written back, and a whole tuning, whose
+returned weights must give the KL it reports. They skip without torch and transformers; the CI
+job `int4-tuning-on-small-models` runs them, and a skip there fails it.
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import Any
+
+import pytest
+
+from litetune import int4_gptq, int4_tune
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+np = pytest.importorskip("numpy")
+
+
+@pytest.fixture
+def script(tmp_path, monkeypatch):
+    folder = tmp_path / "script"
+    folder.mkdir()
+    path = folder / "litetune_int4_tune.py"
+    path.write_text(int4_tune.tune_script(), encoding="utf-8")
+    (folder / int4_gptq.CORE_FILE.name).write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
+    namespace: dict[str, Any] = {"__name__": "litetune_int4_tune", "__file__": str(path)}
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)  # noqa: S102
+    yield namespace
+    namespace["Mode"].student = False
+
+
+# -- the student's arithmetic ---------------------------------------------------------------------
+
+
+def _xnnpack_int8(x: Any) -> Any:
+    """XNNPACK's dynamic int8 of a row (`xnn_qd8_asymmetric_quantization_params`): the range
+    with 0 in it over 255 levels, the zero point rounded and clamped."""
+    lo = np.minimum(x.min(-1, keepdims=True), 0)
+    hi = np.maximum(x.max(-1, keepdims=True), 0)
+    scale = (hi - lo) / 255
+    zero = np.clip(np.rint(-128 - lo / scale), -128, 127)
+    return (np.clip(np.rint(x / scale) + zero, -128, 127) - zero) * scale
+
+
+def _ort_cpu_int8(x: Any, block: int) -> Any:
+    """onnxruntime's CPU MatMulNBits input at accuracy_level 4: symmetric int8 per block."""
+    b = x.reshape(x.shape[0], -1, block)
+    scale = np.abs(b).max(-1, keepdims=True) / 127
+    return (np.rint(b / scale) * scale).reshape(x.shape)
+
+
+def _linear(rows: int = 8, cols: int = 64, bias: bool = True) -> Any:
+    torch.manual_seed(0)
+    layer = torch.nn.Linear(cols, rows, bias=bias)
+    with torch.no_grad():
+        layer.weight.add_(0.05)  # off centre, both signs: an ONNX zero point neither 0 nor 8
+    return layer
+
+
+def test_the_litert_student_computes_as_xnnpack_and_the_stored_scales(script):
+    core = script["core"]
+    layer = _linear()
+    w = layer.weight.detach().numpy()
+    q, s = core.rtn(w)
+    s = core.stored_scale(s)
+    dual = script["dual_linear"](
+        torch, layer, q, s, "litert", "cpu", script["grid_function"](torch)
+    )
+    x = np.random.default_rng(1).standard_normal((5, 64)).astype(np.float32)
+    script["Mode"].student = True
+    got = dual(torch.from_numpy(x)).detach().numpy()
+    want = _xnnpack_int8(x) @ core.dequantize(q, s).T + layer.bias.detach().numpy()
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    script["Mode"].student = False
+    np.testing.assert_allclose(
+        dual(torch.from_numpy(x)).detach().numpy(),
+        layer(torch.from_numpy(x)).detach().numpy(),
+        rtol=1e-6,
+    )
+
+
+def test_the_onnx_student_computes_as_the_cpu_provider_with_its_zero_points(script):
+    core = script["core"]
+    layer = _linear(bias=False)
+    w = layer.weight.detach().numpy()
+    codes, s, z = core.rtn_affine(w, int4_gptq.ONNX_BLOCK)
+    assert z.min() > 0 and (z != 8).any()
+    dual = script["dual_linear"](
+        torch, layer, codes, s, "onnx", "cpu", script["grid_function"](torch), z
+    )
+    x = np.random.default_rng(2).standard_normal((5, 64)).astype(np.float32)
+    script["Mode"].student = True
+    got = dual(torch.from_numpy(x)).detach().numpy()
+    want = _ort_cpu_int8(x, int4_gptq.ONNX_BLOCK) @ core.dequantize_affine(codes, s, z).T
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_the_gradient_reaches_each_blocks_scale_and_the_input(script):
+    grid = script["grid_function"](torch)
+    rng = np.random.default_rng(3)
+    q = torch.from_numpy(rng.integers(-8, 8, (6, 64)).astype(np.int8))
+    s = torch.from_numpy(rng.random((6, 2)) + 0.1).requires_grad_()
+    x = torch.from_numpy(rng.standard_normal((4, 64))).requires_grad_()
+    assert torch.autograd.gradcheck(lambda a, b: grid.apply(a, q, b), (x, s))
+
+
+# -- norms ----------------------------------------------------------------------------------------
+
+
+def _norms() -> dict[str, Any]:
+    gemma3 = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
+    qwen2 = pytest.importorskip("transformers.models.qwen2.modeling_qwen2")
+    found = {"plain": qwen2.Qwen2RMSNorm(64), "offset": gemma3.Gemma3RMSNorm(64)}
+    with torch.no_grad():
+        for norm in found.values():
+            norm.weight.copy_(torch.linspace(-0.5, 0.7, 64))
+    return found
+
+
+@pytest.mark.parametrize("form", ["plain", "offset"])
+def test_a_norm_is_told_by_its_form_and_written_back_in_it(script, form):
+    norm = _norms()[form]
+    assert script["norm_form"](torch, norm, "cpu") == form
+    x = torch.randn(3, 64)
+    gain = torch.linspace(-0.2, 0.3, 64)
+    with torch.no_grad():
+        wanted = norm(x) * (1 + gain)
+        norm.weight.copy_(script["written_norm"](norm.weight.detach().clone(), gain, form))
+        torch.testing.assert_close(norm(x), wanted)
+
+
+def test_a_norm_that_takes_more_than_its_input_is_left_as_it_is(script):
+    qwen3_5 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    norm = qwen3_5.Qwen3_5RMSNormGated(64)
+    before = norm.weight.detach().clone()
+    assert script["norm_form"](torch, norm, "cpu") is None
+    torch.testing.assert_close(norm.weight.detach(), before)
+
+
+def test_a_norm_with_a_bias_is_left_as_it_is(script):
+    assert script["norm_form"](torch, torch.nn.LayerNorm(64), "cpu") is None
+
+
+# -- a whole tuning -------------------------------------------------------------------------------
+
+
+def _model(family: str) -> Any:
+    torch.manual_seed(0)
+    common = dict(
+        vocab_size=96,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        max_position_embeddings=64,
+    )
+    if family == "qwen2":  # biases on q, k and v; norms x * w
+        config = transformers.Qwen2Config(**common, tie_word_embeddings=False)
+        model = transformers.Qwen2ForCausalLM(config)
+    else:  # norms x * (1 + w), q and k normed too
+        config = transformers.Gemma3TextConfig(
+            **common, tie_word_embeddings=False, sliding_window=16, query_pre_attn_scalar=32
+        )
+        model = transformers.Gemma3ForCausalLM(config)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() == 1:
+                p.copy_(torch.randn_like(p) * 0.2)  # norms and biases away from their initial
+        model.lm_head.weight.mul_(30)  # a peaked next-token distribution, as a trained model's
+    return model.eval()
+
+
+def _rows() -> Any:
+    g = torch.Generator().manual_seed(4)
+
+    def row() -> dict[str, Any]:
+        t = torch.randint(0, 96, (1, 12), generator=g)
+        positions = torch.ones_like(t, dtype=torch.bool)
+        positions[0, -1] = False
+        return {"input_ids": t, "attention_mask": torch.ones_like(t), "positions": positions}
+
+    # The rows held back are the ones fitted: what is tested is that the weights returned are
+    # those of the step whose KL is reported, and a step that gains nothing would write no
+    # tuned value to tell apart from the float one.
+    fitted = [row() for _ in range(3)]
+    return lambda part: fitted
+
+
+def _student_kl(script, family, scales, normed, biases, rows) -> float:
+    """The held-back KL of a fresh model given the tuned values, as the file would hold them."""
+    teacher, student = _model(family), _model(family)
+    grid = script["grid_function"](torch)
+    with torch.no_grad():
+        for name, value in {**normed}.items():
+            student.get_submodule(name).weight.copy_(torch.from_numpy(value))
+        for name, value in biases.items():
+            student.get_submodule(name).bias.copy_(torch.from_numpy(value))
+    for name, (q, s) in scales.items():
+        dual = script["dual_linear"](
+            torch, student.get_submodule(name), q, s, "litert", "cpu", grid
+        )
+        student.set_submodule(name, dual)
+    total = 0.0
+    with torch.no_grad():
+        for r in rows("choose"):
+            inputs = {k: v for k, v in r.items() if k != "positions"}
+            t = torch.log_softmax(
+                teacher(**inputs, use_cache=False).logits[0][r["positions"][0]], -1
+            )
+            script["Mode"].student = True
+            s_ = torch.log_softmax(
+                student(**inputs, use_cache=False).logits[0][r["positions"][0]], -1
+            )
+            script["Mode"].student = False
+            total += float((t.exp() * (t - s_)).sum(-1).mean())
+    return total / len(rows("choose"))
+
+
+@pytest.mark.parametrize("family", ["qwen2", "gemma3"])
+def test_a_tuning_returns_the_weights_of_the_step_it_reports(script, family):
+    core = script["core"]
+    model = _model(family)
+    weights = {}
+    for name, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and name.startswith("model.layers."):
+            q, s = core.rtn(m.weight.detach().numpy())
+            weights[name] = (q, core.stored_scale(s))
+    norms = script["norms_in"](torch, model, "model")
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        # The second phase's rate is far too large: it starts from the best step and makes
+        # every step after it worse, so the step kept is not the last.
+        "phases": [[8, 0.02], [4, 3.0]],
+        "check_every": 1,
+        "batch": 3,
+        "min_gain": 0.0,
+    }
+    rows = _rows()
+    record: dict[str, Any] = {}
+    scales, normed, biases, said = script["tune_int4"](
+        torch, np, core, model, rows, weights, norms, settings, "litert", record
+    )
+    assert said is record and record["tuned"] is True
+    assert record["kl_after"] < record["kl_before"]
+    # The step kept is not the last one, so the weights returned must be the kept step's.
+    assert record["best_step"] != record["steps"], record["checks"]
+    assert set(normed) == set(norms) and len(norms) >= 5
+    assert (family == "qwen2") == bool(biases)
+    assert _student_kl(script, family, scales, normed, biases, rows) == pytest.approx(
+        record["kl_after"], rel=1e-4, abs=1e-7
+    )
+
+
+def test_a_tuning_that_gains_nothing_keeps_its_record(script):
+    core = script["core"]
+    model = _model("qwen2")
+    weights = {}
+    for name, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and name.startswith("model.layers."):
+            q, s = core.rtn(m.weight.detach().numpy())
+            weights[name] = (q, core.stored_scale(s))
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        "phases": [[2, 1e-9]],
+        "check_every": 1,
+        "batch": 2,
+        "min_gain": 0.5,
+    }
+    record: dict[str, Any] = {"settings": {}}
+    with pytest.raises(script["NotTuned"], match="less than 50% nearer"):
+        script["tune_int4"](
+            torch, np, core, model, _rows(), weights, [], settings, "litert", record
+        )
+    assert record["kl_before"] > 0 and len(record["checks"]) == 3 and "settings" in record

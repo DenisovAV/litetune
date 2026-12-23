@@ -3796,7 +3796,8 @@ def plan_export(
 
     recommendations: list[str] = []
     if rules.recommended_recipes and recipes:
-        overlap = [r for r in recipes if r in rules.recommended_recipes]
+        # By the recipe a name stands for, as above: `int4` is `dynamic_wi4b32_afp32`.
+        overlap = [r for r in recipes if _resolve_recipe(r) in rules.recommended_recipes]
         if not overlap:
             recommendations.append(
                 f"{rules.family}: none of the requested recipes {list(recipes)} is one of the "

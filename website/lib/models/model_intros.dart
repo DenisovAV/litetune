@@ -34,7 +34,7 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "gemma-3-270m": (
     text:
-        "Gemma 3 270M is a Gemma 3 text model of 268M parameters, 168M of them in embeddings for a 262,144-token vocabulary. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification (77 labels), it scored 0.6717 ±0.0376 exact match in float on 600 held-out rows. On LiteRT-LM 0.17.1 int8 cost −0.0067 ±0.0179 with `dynamic_wi8_afp32` and −0.0033 ±0.0113 with `weight_only_wi8_afp32`, neither resolved, and LiteRT-LM 0.18.0 gave the same costs on the same bundles. Four bits rounded to nearest in blocks of 32 cost it +0.3650 ±0.0518 (`dynamic_wi4b32_afp32`) on 0.17.1; on another banking77 fine-tune measured on LiteRT-LM 0.20.0, int4 cost +0.4700 ±0.0554 rounded to nearest and +0.0217 ±0.0259 by GPTQ. litetune converts it to LiteRT-LM and to ONNX, and fine-tunes of this revision have run on a CPU through LiteRT-LM, as an int8 ONNX folder on a Mac's CPU, and on a Galaxy S25 Ultra's Qualcomm SM8750 NPU, where the converted file cost +0.0117 ±0.0238 against its float32 model, not resolved.",
+        "Gemma 3 270M is a Gemma 3 text model of 268M parameters, 168M of them in embeddings for a 262,144-token vocabulary. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification (77 labels), it scored 0.6717 ±0.0376 exact match in float on 600 held-out rows. On LiteRT-LM 0.17.1 int8 cost −0.0067 ±0.0179 with `dynamic_wi8_afp32` and −0.0033 ±0.0113 with `weight_only_wi8_afp32`, neither resolved, and LiteRT-LM 0.18.0 gave the same costs on the same bundles. Four bits rounded to nearest in blocks of 32 cost it +0.3650 ±0.0518 (`dynamic_wi4b32_afp32`) on 0.17.1; on another banking77 fine-tune measured on LiteRT-LM 0.20.0, int4 cost +0.4700 ±0.0554 rounded to nearest and +0.0217 ±0.0259 by GPTQ; as an ONNX folder of a third fine-tune, on a Mac's CPU, int4 cost +0.0817 ±0.0325, resolved, and int4-tuned +0.0017 ±0.0150. litetune converts it to LiteRT-LM and to ONNX, and fine-tunes of this revision have run on a CPU through LiteRT-LM, as an int8 ONNX folder on a Mac's CPU, and on a Galaxy S25 Ultra's Qualcomm SM8750 NPU, where the converted file cost +0.0117 ±0.0238 against its float32 model, not resolved.",
     sources: [
       "what-four-bits-cost",
       "a-second-family-and-the-second-scorer",
@@ -42,6 +42,7 @@ const Map<String, ModelIntro> kModelIntros = {
       "the-0171-re-measurements-again-on-litert-lm-0180",
       "four-bits-on-litert-lm-0171",
       "int4-by-gptq",
+      "int4-tuned-on-language-models",
       "the-same-checkpoints-as-onnx-folders",
       "verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05",
     ],
@@ -88,13 +89,14 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "qwen2-5-0-5b-instruct": (
     text:
-        "Qwen2.5 0.5B Instruct is the instruction-tuned 0.5B model of the Qwen 2.5 family, 494,032,768 parameters, text only. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7700 exact match on 600 held-out rows. On LiteRT-LM 0.17.1, int8 cost +0.0000 ±0.0092 with `dynamic_wi8_afp32` and −0.0017 ±0.0057 with `weight_only_wi8_afp32`, neither resolved, and bundles converted again gave the same costs on LiteRT-LM 0.18.0. On a second banking77 fine-tune on LiteRT-LM 0.20.0, int4 rounded to nearest cost +0.0783 ±0.0267 and int4 by GPTQ +0.0133 ±0.0153. litetune converts it to LiteRT-LM and ONNX: its LiteRT-LM bundles have run on an Intel Xeon CPU and on a Galaxy S25 Ultra's NPU (Qualcomm SM8750), and ONNX folders of separate fine-tunes on CPUs, with CUDA and WebGPU on an NVIDIA Tesla T4, and with WebGPU on an Apple M5 Pro.",
+        "Qwen2.5 0.5B Instruct is the instruction-tuned 0.5B model of the Qwen 2.5 family, 494,032,768 parameters, text only. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7700 exact match on 600 held-out rows. On LiteRT-LM 0.17.1, int8 cost +0.0000 ±0.0092 with `dynamic_wi8_afp32` and −0.0017 ±0.0057 with `weight_only_wi8_afp32`, neither resolved, and bundles converted again gave the same costs on LiteRT-LM 0.18.0. On a second banking77 fine-tune on LiteRT-LM 0.20.0, int4 rounded to nearest cost +0.0783 ±0.0267 and int4 by GPTQ +0.0133 ±0.0153; as an ONNX folder of another fine-tune, on a Mac's CPU, int4 cost +0.0283 ±0.0193, resolved, and int4-tuned −0.0050 ±0.0098. litetune converts it to LiteRT-LM and ONNX: its LiteRT-LM bundles have run on an Intel Xeon CPU and on a Galaxy S25 Ultra's NPU (Qualcomm SM8750), and ONNX folders of separate fine-tunes on CPUs, with CUDA and WebGPU on an NVIDIA Tesla T4, and with WebGPU on an Apple M5 Pro.",
     sources: [
       "a-fifth-family-and-the-first-where-channelwise-four-bits-answered",
       "qwen25-05b-on-litert-lm-0171",
       "the-banking77-sections-on-litert-lm-0171",
       "the-0171-re-measurements-again-on-litert-lm-0180",
       "int4-by-gptq",
+      "int4-tuned-on-language-models",
       "verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05",
       "the-same-checkpoints-as-onnx-folders",
       "webgpu-on-a-mac",
@@ -176,11 +178,12 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "gemma-4-e2b": (
     text:
-        "Gemma 4 E2B is Google's Gemma 4 model of 5.1 billion parameters, a language model with audio and vision towers beside it. Fine-tuned with LoRA on 205 modules of its language model over 2,400 rows of banking77 intent classification, it scored 0.7700 ±0.0337 exact match in float on 600 held-out rows. On another Gemma 4 E2B banking77 fine-tune (revision 3e22461f), on LiteRT-LM 0.17.1, int8 cost +0.0083 ±0.0108 with `dynamic_wi8_afp32` and +0.0050 ±0.0057 with `weight_only_wi8_afp32`, neither resolved, and the same on 0.18.0. On LiteRT-LM 0.20.0 this checkpoint's float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 cost +0.0583 ±0.0255 rounded to nearest and +0.0200 ±0.0160 by GPTQ, both resolved. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
+        "Gemma 4 E2B is Google's Gemma 4 model of 5.1 billion parameters, a language model with audio and vision towers beside it. Fine-tuned with LoRA on 205 modules of its language model over 2,400 rows of banking77 intent classification, it scored 0.7700 ±0.0337 exact match in float on 600 held-out rows. On another Gemma 4 E2B banking77 fine-tune (revision 3e22461f), on LiteRT-LM 0.17.1, int8 cost +0.0083 ±0.0108 with `dynamic_wi8_afp32` and +0.0050 ±0.0057 with `weight_only_wi8_afp32`, neither resolved, and the same on 0.18.0. On LiteRT-LM 0.20.0 this checkpoint's float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 cost +0.0583 ±0.0255 rounded to nearest and +0.0200 ±0.0160 by GPTQ, both resolved; on LiteRT-LM 0.21.0, from one more GPTQ run, int4 cost +0.0233 ±0.0131, resolved, and int4-tuned −0.0050 ±0.0135. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
     sources: [
       "what-the-projection-set-is-worth-on-this-family",
       "nvidia-nemotron-35-bolt-e2b-and-e4b",
       "gemma-4-e2b",
+      "int4-tuned-on-language-models",
       "gemma-4-e2b-on-litert-lm-0171",
       "the-0171-re-measurements-again-on-litert-lm-0180",
     ],
@@ -188,8 +191,8 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "gemma-4-e4b": (
     text:
-        "Gemma 4 E4B is the larger of the two Gemma 4 E sizes litetune measures: LoRA on its language model reaches 258 modules (34,881,536 parameters) where E2B's reaches 205, and its float32 `.litertlm` is 32,547,133,536 bytes against E2B's 20,134,074,464. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, it scored 0.8050 ±0.0317 exact match in float on 600 held-out rows. On LiteRT-LM 0.20.0 its float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 rounded to nearest cost +0.0367 ±0.0196, resolved. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b"],
+        "Gemma 4 E4B is the larger of the two Gemma 4 E sizes litetune measures: LoRA on its language model reaches 258 modules (34,881,536 parameters) where E2B's reaches 205, and its float32 `.litertlm` is 32,547,133,536 bytes against E2B's 20,134,074,464. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, it scored 0.8050 ±0.0317 exact match in float on 600 held-out rows. On LiteRT-LM 0.20.0 its float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 rounded to nearest cost +0.0367 ±0.0196, resolved; on LiteRT-LM 0.21.0 int4 by GPTQ cost +0.0050 ±0.0127, and int4-tuned +0.0117 ±0.0108, resolved, which on the same rows does not separate from int4. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
+    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
     headline: "int4 (rounded to nearest): +0.0367 ±0.0196",
   ),
   "gemma-4-31b": (
@@ -200,14 +203,14 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "nemotron-3-5-bolt-e2b": (
     text:
-        "Nemotron 3.5 Bolt E2B is NVIDIA's post-train of Gemma 4 E2B: a text model with audio and vision towers beside it. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.7900 ±0.0326 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, int4 rounded to nearest +0.0483 ±0.0229 and int4 by GPTQ +0.0167 ±0.0153, both resolved; the GPTQ figure is from a bundle `convert` refused at the time and verified as written. litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b"],
+        "Nemotron 3.5 Bolt E2B is NVIDIA's post-train of Gemma 4 E2B: a text model with audio and vision towers beside it. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.7900 ±0.0326 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, int4 rounded to nearest +0.0483 ±0.0229 and int4 by GPTQ +0.0167 ±0.0153, both resolved; the GPTQ figure is from a bundle `convert` refused at the time and verified as written. On litert-lm 0.21.0 a new GPTQ run's int4 cost +0.0100 ±0.0185 and int4-tuned +0.0017 ±0.0135, neither resolved; litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
+    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
     headline: "int4 (GPTQ): +0.0167 ±0.0153",
   ),
   "nemotron-3-5-bolt-e4b": (
     text:
-        "Nemotron 3.5 Bolt E4B is NVIDIA's post-train of Gemma 4 E4B, the larger size beside Bolt E2B. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.8233 ±0.0305 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, and int4 rounded to nearest cost +0.0267 ±0.0185, which is resolved. litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b"],
+        "Nemotron 3.5 Bolt E4B is NVIDIA's post-train of Gemma 4 E4B, the larger size beside Bolt E2B. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.8233 ±0.0305 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, and int4 rounded to nearest cost +0.0267 ±0.0185, which is resolved; on litert-lm 0.21.0 int4 by GPTQ cost +0.0067 ±0.0122 and int4-tuned +0.0000 ±0.0065, neither resolved. litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
+    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
     headline: "int4 (rounded to nearest): +0.0267 ±0.0185",
   ),
   "embeddinggemma-2": (

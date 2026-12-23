@@ -139,7 +139,9 @@ differ in runtime, transport and possibly CPU; see
 Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 `weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
 `dynamic_wi4b32_afp32` (up to 0.11.2 for `dynamic_wi4b32_emb8_afp32`, the same weights with an
-int8 embedding table; [int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two). The output directory carries the name given, and
+int8 embedding table; [int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two). `int4-tuned` is
+`dynamic_wi4b32_afp32` too, its weights tuned on a GPU after GPTQ
+([below](#int4-tuned-gptqs-int4-tuned-on-a-gpu)). The output directory carries the name given, and
 the report records it beside the recipe it stood for (`exports[].recipe` and
 `exports[].toolchain_recipe`). Two names for one recipe in one sweep, `fp32`
 and `none` say, export it once, under the name given first, and the report
@@ -267,6 +269,47 @@ trained on pictures does. `int4` in the base's
 JSON records how its weights were made. The measurements are in
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-bases-by-gptq).
 
+#### int4-tuned: GPTQ's int4, tuned on a GPU
+
+`--recipe int4-tuned` makes `int4`'s file: the same recipe (`dynamic_wi4b32_afp32`), the same
+layout, the same runtime. What it changes are the scales, the norms and the biases, trained
+toward the float model's answers:
+
+- **GPTQ first.** The integers are GPTQ's, from the same calibration rows as `int4` (above),
+  and they are kept.
+- **Then the tuning.** On a GPU, the parts that are not integers are trained: one gain on
+  every block's scale, the norms' weights, and the bias of a layer that has one. The teacher
+  is the float checkpoint itself, on rows of the same split, drawn apart from GPTQ's: up to
+  768 to fit and 96 held back (an eighth of the rows, for a smaller split; fewer than 64 and 8
+  is no tuning). The rows are held back from the tuning, not from GPTQ. The loss is
+  KL(float || int4) of the next-token distribution over the whole vocabulary, at every token of
+  a row but the last, so no label is read. The schedule is 160 steps at 2e-4, then 240 at
+  1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
+  LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
+  format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
+  left as it is, and the record lists it.
+- **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
+  exported for the recipe, and the report says why: `int4` is that file already. The recipe's
+  check is then unchecked, and the run exits as for any recipe that made no file.
+- **Check.** The tuned weights are still on the grid -- the same integers at other scales --
+  so the export reads them back, and the bundle check holds the bundle's fully connected
+  weights to the tuned checkpoint value for value, as it holds `int4` to GPTQ's. The norms and
+  biases are written into the checkpoint the exporter reads, each under the key whose values
+  and name are its own; one that no key is its own of stops the recipe. The bundle check does
+  not read them.
+
+It needs a GPU, CUDA or a Mac's through MPS, with free memory for the float language model,
+and memory on the machine for the whole float model besides, which loads on the CPU first.
+Without a GPU, `int4-tuned` is refused with the reason before anything runs, and so is every
+recipe of that run; `--recipe int4` makes the GPTQ file without one. It is for a language
+model's checkpoint. A LoRA base, `--npu`, an embedding checkpoint and a VLA policy are refused
+(a SmolVLA policy's `int4` is tuned already where there is a GPU), and so is
+`--no-externalize-embedder`, whose output projection shares the table every lookup reads. Like
+GPTQ, the tuning has no time limit unless `--timeout-s` is given, and `convert` reports its
+progress. `exports[].int4.tuning` records the device, the steps, the step kept, the KL before
+and after, and what was trained, whether or not the tuning was kept. The measurements are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models).
+
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
 the same. `--recipe int4` asks for w4a16: stage 1 exports int4 channelwise
@@ -387,12 +430,24 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   was tried. The providers are onnxruntime's CPU, CUDA and
   WebGPU. DirectML, TensorRT-RTX, QNN and OpenVINO are not built: the builder has no QNN or
   OpenVINO target, and litetune has not run the other two.
-- **Recipes:** `fp32`, `fp16`, `int8` and `int4`, and no default; every recipe is built for
+- **Recipes:** `fp32`, `fp16`, `int8`, `int4` and `int4-tuned`, and no default; every recipe is built for
   every provider it works on, and no flag builds fewer: `--recipe fp32` writes `cpu-fp32` and
   `webgpu-fp32` (LFM2.5-2.6B's `cpu-fp32` alone is 10,840,506,669 bytes). `int4` is k_quant with the lm_head at int8
   (`--extra_options algo_config=k_quant_last`). In a research run outside litetune it cost
   gemma-3-270m-it less than the builder's default int4, resolved, on the CPU, CUDA and WebGPU, and
-  Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. Two pairs are not built, each with its reason in the report:
+  Qwen2.5-0.5B-Instruct no difference that 600 rows resolve. `int4-tuned` is the same graph
+  with its integers by GPTQ on the builder's grid (4 bits, blocks of 32, a zero point each),
+  tuned on a GPU as for a `.litertlm` ([above](#int4-tuned-gptqs-int4-tuned-on-a-gpu)), the
+  student's inputs int8 in blocks of 32 as onnxruntime's CPU provider computes MatMulNBits.
+  The CUDA and WebGPU folders hold the same tuned values, and compute their inputs otherwise
+  (CUDA in float16; WebGPU in float, or in int8 per 128 values); their checks say so. The
+  builder builds `int4`'s graph, and convert writes the tuned codes, scales, zero points, norms
+  and biases into it. Each tuned weight goes to the 4-bit node whose weights it is, found by
+  value, and each norm and bias to the initializer holding its float value; convert then loads
+  the folder again and reads every one back exactly. A tensor it cannot place, or a decoder
+  layer's 4-bit node with no tuned weight, stops the folder. The lm_head
+  and the embedding table stay the builder's int8. One GPTQ run and one tuning serve every
+  provider. Two pairs are not built, each with its reason in the report:
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
   decodes. What a recipe costs is verify's to say; none is refused for it.
@@ -479,6 +534,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   WebGPU and, tuned again, on CUDA on an NVIDIA A100: fp32 on the Mac and fp16 on CUDA gave the
   reference's text on every row, and the one cost that resolved is int4's on the A100's 0.8B,
   +0.0267 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
+  `int4-tuned`, on banking77 fine-tunes of
+  gemma-3-270m-it and Qwen2.5-0.5B-Instruct on a Mac's CPU, cost neither anything that 600
+  rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
   are not refused on Windows, and none has been run there. On a Panther Lake

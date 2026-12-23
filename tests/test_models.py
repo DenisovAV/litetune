@@ -983,8 +983,10 @@ def test_a_recipe_recommendation_does_not_change_the_recipe():
     assert "recommendation and not a substitution" in text
 
 
-def test_no_recommendation_when_a_recommended_recipe_was_asked_for():
-    assert plan_export(GEMMA4_E2B, (), ("dynamic_wi4b32_afp32",)).recommendations == ()
+@pytest.mark.parametrize("recipe", ["dynamic_wi4b32_afp32", "int4", "int4-tuned"])
+def test_no_recommendation_when_a_recommended_recipe_was_asked_for(recipe):
+    # A name stands for its recipe: int4 and int4-tuned are dynamic_wi4b32_afp32.
+    assert plan_export(GEMMA4_E2B, (), (recipe,)).recommendations == ()
 
 
 def test_the_ceiling_is_recorded_as_a_limitation():

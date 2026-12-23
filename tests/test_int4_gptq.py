@@ -2733,3 +2733,54 @@ def test_a_base_named_by_base_model_alone_is_converted_with_its_thinking(
     assert gptq_fake.gptq_runs, result.checks
     assert gptq_fake.gptq_runs[0]["rendering"]["enable_thinking"] is False
     assert _chat_template_check(result).observed.get("enable_thinking") is False
+
+
+# -- which key holds which module's values (`key_of_each`) ----------------------------------------
+
+
+def test_equal_values_go_to_the_key_their_name_ends_as():
+    # Gemma 4's q_norm of seventeen layers hold one value; each is its own layer's.
+    wanted = {f"model.language_model.layers.{i}.self_attn.q_norm": "d" for i in (13, 15, 16)}
+    saved = [
+        (f"model.language_model.layers.{i}.self_attn.q_norm.weight", "d") for i in (16, 13, 15)
+    ]
+    found, left = gptq_core.key_of_each(wanted, saved)
+    assert left == []
+    assert all(key == f"{name}.weight" for name, key in found.items())
+
+
+def test_a_name_saved_under_another_prefix_is_found_by_its_end():
+    found, left = gptq_core.key_of_each(
+        {"model.layers.1.input_layernorm": "a", "model.layers.2.input_layernorm": "a"},
+        [
+            ("model.language_model.layers.2.input_layernorm.weight", "a"),
+            ("model.language_model.layers.1.input_layernorm.weight", "a"),
+        ],
+    )
+    assert left == [] and found["model.layers.1.input_layernorm"].endswith(
+        "layers.1.input_layernorm.weight"
+    )
+
+
+def test_equal_values_whose_names_do_not_tell_them_apart_are_not_placed():
+    found, left = gptq_core.key_of_each(
+        {"a.x": "d", "b.x": "d"}, [("p.x.weight", "d"), ("q.x.weight", "d")]
+    )
+    assert found == {} and left == ["a.x", "b.x"]
+
+
+def test_two_modules_never_take_one_key():
+    found, left = gptq_core.key_of_each({"a.norm": "d", "b.norm": "d"}, [("c.norm.weight", "d")])
+    assert found == {} and left == ["a.norm", "b.norm"]
+
+
+def test_a_module_with_values_of_its_own_takes_its_key_whatever_its_name():
+    found, left = gptq_core.key_of_each(
+        {"m.q_proj": "1", "m.k_proj": "2"}, [("x", "2"), ("y", "1")]
+    )
+    assert found == {"m.q_proj": "y", "m.k_proj": "x"} and left == []
+
+
+def test_one_module_whose_values_two_keys_hold_alike_is_not_placed():
+    found, left = gptq_core.key_of_each({"a.x": "d"}, [("p.x.weight", "d"), ("q.x.weight", "d")])
+    assert found == {} and left == ["a.x"]
