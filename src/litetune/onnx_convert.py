@@ -75,6 +75,18 @@ from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.onnx_own_layout import (
+    EMBED_WEIGHT,
+    EMBEDDINGS_GRAPH,
+    PARTS_META,
+    PARTS_SCRIPT_NAME,
+    PARTS_SOURCE,
+    TEXT_DIR,
+    VISION_GRAPH,
+    OwnLayout,
+    finish_folder,
+    layout_for,
+)
 from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
@@ -133,8 +145,14 @@ RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 # builders/lfm2_vl.py:621-662); without it the folder is the decoder alone (builder.py:807-810).
 # The builder reads one `--extra_options` list (`nargs="+"`, builder.py:1009-1012), so a
 # family's and a recipe's go in one.
+# SmolVLM2's decoder is built from its text decoder saved as a Llama (`onnx_own_layout`), and
+# `exclude_embeds=true` makes it take `inputs_embeds`, which litetune's embeddings graph gives.
 FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"qwen-3.5": ("exclude_mtp=true",), "lfm2.5-vl": ("exclude_embeds=true",)}
+    {
+        "qwen-3.5": ("exclude_mtp=true",),
+        "lfm2.5-vl": ("exclude_embeds=true",),
+        "smolvlm2": ("exclude_embeds=true",),
+    }
 )
 
 # Fully connected weights the builder keeps in float whatever the precision, by the end of their
@@ -313,13 +331,16 @@ SIZES: Final[tuple[Size, ...]] = (
     # LiquidAI/LFM2.5-VL-450M at fc6221ca: `model_type` lfm2_vl, its LFM2 decoder's shape
     # under `text_config` (LFM2.5-350M's).
     Size("lfm2.5-vl", "LFM2.5-VL-450M", r"lfm-?2-5-vl-450m", "lfm2_vl", 1024, 16, "text_config"),
+    # HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20: `model_type` smolvlm, its Llama
+    # decoder's shape under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
+    Size("smolvlm2", "SmolVLM2-500M", r"smolvlm-?2-500m-video", "smolvlm", 960, 32, "text_config"),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B, and LFM2.5-VL-450M"
+    "Qwen3.5-4B, LFM2.5-VL-450M, and SmolVLM2-500M-Video-Instruct"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -330,6 +351,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "lfm2.5": r"lfm-?2-5",
         "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
         "qwen-3.5": r"qwen-?3-5(?![\d])",
+        "smolvlm2": r"smolvlm-?2",
     }
 )
 
@@ -375,6 +397,13 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "same answer on 19 of 20, the one row that differs the same in each, and with its "
             "JPEG decoded by PIL it gave the reference's answer; int4 0.70, the same answer on "
             "12 of 20; fp16 was built, not measured, on this path"
+        ),
+        "smolvlm2": (
+            "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
+            "through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): a "
+            "SmolVLM2-500M tuned on 40 beans pictures, 20 held-out pictures, against the float "
+            "reference's 0.65: fp32 on the CPU and on WebGPU and int8 on the CPU and on WebGPU "
+            "each 0.65, fp16 on WebGPU 0.60, int4 0.40 on both, every cost unresolved"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
@@ -434,6 +463,7 @@ PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
+PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
 NOT_VERIFIED: Final = (
@@ -1353,6 +1383,8 @@ def run_onnx_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
     work: Path | None = None
+    layout = layout_for(result.family)
+    parts = request.output_dir / f".parts.partial-{os.getpid()}" if layout is not None else None
     try:
         if TUNED_RECIPE in request.recipes:
             # A folder of this run's own (`owned.fresh_dir`: never through a link, never one an
@@ -1381,6 +1413,14 @@ def run_onnx_export(
                 result.limitations.append(int4_tune.tuned_limitation(refused))
                 events.stage_finished(result.outcome.value, attempted=0)
                 return result
+        if (
+            layout is not None
+            and parts is not None
+            and not _own_parts(request, result, events, layout, parts)
+        ):
+            result.not_attempted = tuple(request.recipes)
+            events.stage_finished(result.outcome.value, attempted=0)
+            return result
         for provider, recipe in request.variants:
             export = OnnxExport(
                 recipe=recipe,
@@ -1389,8 +1429,10 @@ def run_onnx_export(
                 family=result.family,
             )
             result.exports.append(export)
-            _build_one(request, result, export, events)
+            _build_one(request, result, export, events, parts)
     finally:
+        if parts is not None:
+            _remove_staging(result, _Staging(parts))
         # GPTQ's codes and the tuned file are inputs of the folders, not part of them.
         if work is not None and work.exists():
             shutil.rmtree(work, ignore_errors=True)
@@ -1398,6 +1440,104 @@ def run_onnx_export(
                 work.parent.rmdir()
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
+
+
+def _run_parts_script(
+    request: OnnxExportRequest, work: Path, spec: dict[str, Any], name: str
+) -> tuple[dict[str, Any] | None, str]:
+    """`onnx_own_layout.PARTS_SOURCE` in the build environment: (its answer, or None, and
+    what to say when there is none)."""
+    script, spec_path = work / PARTS_SCRIPT_NAME, work / f"{name}_spec.json"
+    answer = work / f"{name}_answer.json"
+    script.write_text(PARTS_SOURCE, encoding="utf-8")
+    spec_path.write_text(json.dumps({**spec, "answer": str(answer)}), encoding="utf-8")
+    try:
+        proc = request.build_env.run(
+            ["python", str(script), str(spec_path)],
+            timeout=request.timeout_s,
+            env={"HF_HUB_OFFLINE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"no result within {request.timeout_s}s"
+    except OSError as exc:
+        return None, f"the script could not be started: {type(exc).__name__}: {exc}"
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        return None, f"{reading.describe('the script')}: {said}"
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"the script exited {proc.returncode} with no readable answer ({exc}): {said}"
+    if not isinstance(got, dict):
+        return None, f"the script's answer is not an object: {got!r:.200}"
+    return got, said
+
+
+def _own_parts(
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    events: EventStream,
+    layout: OwnLayout,
+    parts: Path,
+) -> bool:
+    """Write, once for every recipe, what the builder does not for `layout`'s family: the text
+    decoder as a checkpoint the builder takes, the vision graph and the embedding table
+    (`onnx_own_layout`). Whether they were written; a check either way."""
+    try:
+        parts.mkdir()
+    except OSError as exc:
+        _add(
+            result.checks, events, Check.unchecked(PARTS_CHECK, f"{parts} could not be made: {exc}")
+        )
+        return False
+    events.note(f"writing the vision graph and text decoder of {layout.family}")
+    spec = {
+        "mode": "parts",
+        "family": layout.family,
+        "model": str(Path(request.model).absolute()),
+        "out": str(parts),
+    }
+    got, said = _run_parts_script(request, parts, spec, "parts")
+    if got is None:
+        _add(result.checks, events, Check.unchecked(PARTS_CHECK, said))
+        return False
+    if got.get("ok") is not True:
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK, f"the parts were not written: {str(got.get('reason'))[-600:]}"
+            ),
+        )
+        return False
+    rows = got.get("tokens_per_picture")
+    if rows != layout.tokens_per_picture:
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK,
+                f"{VISION_GRAPH} gives {rows!r} rows for a picture, where {layout.family} is "
+                f"trained at {layout.tokens_per_picture}",
+            ),
+        )
+        return False
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            PARTS_CHECK,
+            f"{VISION_GRAPH} (fp32 at every recipe) gives {rows} rows for a picture, at most "
+            f"{got['wrapper_vs_transformers']:.2g} of their largest value from transformers' "
+            f"get_image_features and {got['graph_vs_wrapper']:.2g} from the module it was "
+            "exported from, on one random picture; the text decoder saved for the builder "
+            f"gives logits {got['text_decoder_vs_checkpoint']:.2g} of their largest from the "
+            "checkpoint's on one prompt",
+            observed={k: got.get(k) for k in ("wrapper_vs_transformers", "graph_vs_wrapper")},
+        ),
+    )
+    return True
 
 
 def _env_failed(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxExportResult:
@@ -1441,9 +1581,14 @@ def _needles(
 
 
 def _build_one(
-    request: OnnxExportRequest, result: OnnxExportResult, export: OnnxExport, events: EventStream
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    export: OnnxExport,
+    events: EventStream,
+    parts: Path | None = None,
 ) -> None:
-    """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`."""
+    """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`.
+    `parts` is what `_own_parts` wrote, for a family in litetune's own layout."""
     recipe = export.variant
     staging = _Staging(request.output_dir / f".{recipe}.partial-{os.getpid()}")
     try:
@@ -1467,7 +1612,9 @@ def _build_one(
                     int4_tune.tuned_limitation(result.tuned_reason or "no tuned weights"),
                 ),
             )
-        _build(request, export, events, staging, result.family)
+        _build(request, export, events, staging, result.family, parts)
+        if parts is not None:
+            _own_folder(request, export, events, staging, result.family, parts)
         _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
@@ -1657,10 +1804,11 @@ def _build(
     events: EventStream,
     staging: _Staging,
     family: str | None = None,
+    parts: Path | None = None,
 ) -> None:
     name = BUILD_CHECK.format(recipe=export.variant)
     argv = builder_argv(
-        Path(request.model).absolute(),
+        (parts / TEXT_DIR) if parts is not None else Path(request.model).absolute(),
         staging.out,
         staging.cache,
         export.execution_provider,
@@ -1731,6 +1879,50 @@ def _build(
     )
 
 
+def _own_folder(
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    family: str | None,
+    parts: Path,
+) -> None:
+    """The builder's decoder folder made one in litetune's own layout: the embeddings graph at
+    the decoder's dtype, the vision graph, the processor, the renamed tokens and the folder's
+    template (`onnx_own_layout.finish_folder`)."""
+    layout = layout_for(family)
+    assert layout is not None
+    name = PICTURE_CHECK.format(recipe=export.variant)
+    meta = json.loads((parts / PARTS_META).read_text(encoding="utf-8"))
+    spec = {
+        "mode": "embeddings",
+        "decoder": str(staging.out / "model.onnx"),
+        "weight": str(parts / EMBED_WEIGHT),
+        "out": str(staging.out / EMBEDDINGS_GRAPH),
+        "image_token_id": meta["image_token_id"],
+    }
+    got, said = _run_parts_script(request, staging.root, spec, "embeddings")
+    if got is None:
+        _stop(export.checks, events, Check.unchecked(name, f"{EMBEDDINGS_GRAPH}: {said}"))
+    if got.get("ok") is not True:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name, f"{EMBEDDINGS_GRAPH} was not written: {str(got.get('reason'))[-600:]}"
+            ),
+        )
+    try:
+        shutil.copyfile(parts / VISION_GRAPH, staging.out / VISION_GRAPH)
+        finish_folder(staging.out, layout)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the folder could not be laid out for pictures: {exc}"),
+        )
+
+
 def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[str, list[str]]:
     try:
         return scrub_vocab_file(staging.out)
@@ -1787,7 +1979,9 @@ PROCESSOR_CONFIG: Final = "processor_config.json"
 PICTURE_GRAPHS: Final = ("vision.onnx", "embeddings.onnx")
 # The size a family's picture is resized to, straight, as `tune` and the LiteRT bundle give it
 # (`llm_images.LFM25_VL_450M`'s `image_tensor_height`/`width`).
-PICTURE_SIZES: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({"lfm2.5-vl": (512, 512)})
+PICTURE_SIZES: Final[Mapping[str, tuple[int, int]]] = MappingProxyType(
+    {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512)}
+)
 # The builder writes the checkpoint's processor as onnxruntime-extensions' `Resize` with
 # `smart_resize` 1 (builders/lfm2_vl.py:568-603), which keeps a picture's aspect and snaps it to
 # the patch grid; with 0 it resizes to `height` x `width` (onnxruntime-extensions 172c72d,

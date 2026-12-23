@@ -652,6 +652,11 @@ class OnnxRenderingProbe(RenderingProbe):
     taken: the ids compared are the ones the generator is given, with nothing added after."""
 
     runtime_env: envs.StageEnv = envs.ONNX_RUNTIME
+    # For a folder in litetune's own layout, whose template writes an image part otherwise
+    # than the bundle template `tune` trained with: (that template's part, the folder's as
+    # the checkpoint's tokenizer spells it), which the reference side writes in place of the
+    # one (`onnx_own_layout.OwnLayout.reference_image_form`). `None` for any other folder.
+    image_form: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.declarations is not None or self.audio is not None:
@@ -682,6 +687,7 @@ class OnnxRenderingProbe(RenderingProbe):
                 "tools": None,
                 "enable_thinking": self.enable_thinking,
                 **({"template": self.template} if self.template is not None else {}),
+                **({"image_form": list(self.image_form)} if self.image_form is not None else {}),
             },
             events,
         )

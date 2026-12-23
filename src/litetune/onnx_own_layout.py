@@ -1,0 +1,468 @@
+"""The ONNX folder `convert onnx` writes itself for a model the builder has no class for.
+
+onnxruntime-genai 0.20.0's builder writes a picture folder for LFM2-VL alone
+(`builders/lfm2_vl.py`). For SmolVLM2-500M litetune writes one in that folder's layout and
+declares it `model.type: "lfm2_vl"`, so that the runtime's shipped LFM2-VL processor and
+pipeline run it, and nothing upstream changes:
+
+- `vision.onnx`: the checkpoint's vision tower and connector by `torch.onnx` (dynamo, opset 21,
+  fp32 at every recipe). It takes the patches the runtime's processor writes,
+  `[pictures, 1024, 768]`, rebuilds the picture from them and gives 64 rows of 960 for each;
+- `embeddings.onnx`: the token embedding table and a masked scatter of those rows into the
+  placeholder's positions, the graph the builder writes for LFM2-VL
+  (`builders/lfm2_vl.py:481-525`), at the dtype the decoder takes its `inputs_embeds` in;
+- the decoder: the builder's, built from the checkpoint's text decoder saved as a
+  `LlamaForCausalLM` with `exclude_embeds=true`;
+- the processor (`processor_config.json`): one straight resize to 512 x 512, bilinear, then
+  the checkpoint's normalisation, the same picture `tune` trains on and the LiteRT bundle is
+  given;
+- three tokens renamed in the folder's own tokenizer, so that the strings the LFM2-VL
+  processor writes around a picture land on SmolVLM2's ids (`OwnLayout.renames`): it writes
+  each `<image>` of a prompt as `<|image_start|>`, the soft tokens and `<|image_end|>`
+  (`lfm2_vl_image_processor.h:14-16` at v0.20.0), and the folder's template writes an image
+  part as `<|image_end|><image>`, so a picture reaches the model as
+  `<fake_token_around_image><global-img><image>` x 64 `<fake_token_around_image>`, the
+  checkpoint's processor's layout;
+- the folder's chat template: the bundle template with that image part, and its
+  `capitalize` filter written out for the three roles, which onnxruntime-genai 0.20.0's
+  template engine does not have ("Value is not callable: null", 2026-12-23).
+
+Measured before this module (2026-12-23, lora_project/measurements/2026-12-23-vlm-tune-spike/
+notes/onnx-ortgenai-own-layout.md): the prompt ids the runtime's processor gave equalled the
+checkpoint's processor's, 102 of 102, and on 128 beans pictures a tuned SmolVLM2-500M's greedy
+answers were transformers' on all 128 with each picture handed over as a PNG, 127 with the
+JPEG, the one row a near-tie that the runtime's JPEG decoder tips. Nothing in this layout
+depends on the decoder's family beyond the token names; the risk is the runtime's: a release
+that gives `lfm2_vl` logic of LFM2's own would break these folders, which verify would show.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final
+
+from litetune.llm_images import SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+
+PARTS_SCRIPT_NAME: Final = "onnx_own_layout.py"
+PARTS_DIR: Final = "parts"
+TEXT_DIR: Final = "text"
+PARTS_META: Final = "parts.json"
+VISION_GRAPH: Final = "vision.onnx"
+EMBEDDINGS_GRAPH: Final = "embeddings.onnx"
+EMBED_WEIGHT: Final = "embed_weight.npy"
+CHAT_TEMPLATE_FILE: Final = "chat_template.jinja"
+# The most a wrapper's rows may differ from transformers' `get_image_features`, and the
+# exported graph's from the wrapper's, on one random picture, as a share of the largest value
+# in the rows: the wrapper's were 0.0 in the spike, and onnxruntime's rows of a tuned
+# SmolVLM2-500M 1.2e-4 from torch's where the largest was 72 (1.7e-6 of it, 2026-12-23).
+PARITY_TOLERANCE: Final = 1e-5
+
+# The roles a template written out of `capitalize` names, the three this path renders.
+_ROLES: Final = (("user", "User"), ("assistant", "Assistant"), ("system", "System"))
+
+
+def _without_capitalize(template: str) -> str:
+    """`template` with its one `message['role'] | capitalize` written out for `_ROLES`."""
+    capitalized = "{{message['role'] | capitalize}}"
+    if template.count(capitalized) != 1:
+        raise ValueError(f"the template does not write {capitalized} once")
+    chain = "".join(
+        f"{{% {'if' if i == 0 else 'elif'} message['role'] == '{role}' %}}{shown}"
+        for i, (role, shown) in enumerate(_ROLES)
+    )
+    return template.replace(capitalized, chain + "{% else %}{{ message['role'] }}{% endif %}")
+
+
+@dataclass(frozen=True)
+class OwnLayout:
+    """One family's folder in LFM2-VL's layout: what the folder renames, writes and checks."""
+
+    family: str
+    # The checkpoint's token -> the name the runtime's LFM2-VL processor writes it by.
+    renames: Mapping[str, str]
+    # What the folder's template writes for an image part, in the folder's names.
+    image_part: str
+    # The bundle template's image part (`llm_images.PictureSpec.script["template_image"]`).
+    trained_image_part: str
+    # The folder's chat template.
+    template: str
+    patch_size: int
+    spatial_merge_size: int
+    side: int
+    mean: tuple[float, float, float]
+    std: tuple[float, float, float]
+    # The rows one picture becomes.
+    tokens_per_picture: int
+
+    @property
+    def image_part_as_checkpoint_spells_it(self) -> str:
+        """`image_part` in the checkpoint's own token names, as its tokenizer reads them."""
+        text = self.image_part
+        for theirs, ours in self.renames.items():
+            text = text.replace(ours, theirs)
+        return text
+
+    @property
+    def reference_image_form(self) -> tuple[str, str]:
+        """(the bundle template's image part, `image_part` as the checkpoint spells it): what
+        the rendering check's reference side writes in place of the one to give the ids the
+        folder's template gives."""
+        return self.trained_image_part, self.image_part_as_checkpoint_spells_it
+
+    @property
+    def max_num_patches(self) -> int:
+        return (self.side // self.patch_size) ** 2
+
+
+SMOLVLM2_LAYOUT: Final = OwnLayout(
+    family="smolvlm2",
+    renames=MappingProxyType(
+        {"<global-img>": "<|image_start|>", "<fake_token_around_image>": "<|image_end|>"}
+    ),
+    image_part="<|image_end|><image>",
+    trained_image_part=SMOLVLM2_500M.script["template_image"],
+    template=_without_capitalize(SMOLVLM2_TEMPLATE).replace(
+        SMOLVLM2_500M.script["template_image"], "<|image_end|><image>"
+    ),
+    patch_size=16,
+    spatial_merge_size=4,
+    side=512,
+    mean=(0.5, 0.5, 0.5),
+    std=(0.5, 0.5, 0.5),
+    tokens_per_picture=SMOLVLM2_500M.vision_tokens,
+)
+
+OWN_LAYOUTS: Final[Mapping[str, OwnLayout]] = MappingProxyType({"smolvlm2": SMOLVLM2_LAYOUT})
+
+
+def layout_for(family: str | None) -> OwnLayout | None:
+    return OWN_LAYOUTS.get(family or "")
+
+
+# -- the host's part: the folder's files, once the graphs are written -----------------------------
+
+
+def _step(name: str, kind: str, **attrs: Any) -> dict[str, Any]:
+    return {"operation": {"name": name, "type": kind, **({"attrs": attrs} if attrs else {})}}
+
+
+def processor_config(layout: OwnLayout) -> dict[str, Any]:
+    """The processor the runtime runs a picture through: decoded to RGB, resized straight to
+    `side` x `side`, bilinear (onnxruntime-extensions' `Resize` with `smart_resize` 0, which a
+    builder LFM2.5-VL folder gave the trained processor's pixels with to 1.2e-7,
+    `onnx_convert.STRAIGHT_RESIZE`), rescaled, normalised, channels first."""
+    return {
+        "processor": {
+            "name": f"{layout.family}_as_lfm2_vl",
+            "transforms": [
+                _step("decode_image", "DecodeImage", color_space="RGB"),
+                _step(
+                    "resize",
+                    "Resize",
+                    height=layout.side,
+                    width=layout.side,
+                    interpolation="LINEAR",
+                    smart_resize=0,
+                ),
+                _step("rescale", "Rescale", rescale_factor=1 / 255),
+                _step("normalize", "Normalize", mean=list(layout.mean), std=list(layout.std)),
+                _step("to_channel_first", "Permute3D", dims=[2, 0, 1]),
+                _step("image_sizes", "PixtralImageSizes"),
+            ],
+        }
+    }
+
+
+def rename_tokens(folder: Path, renames: Mapping[str, str]) -> None:
+    """Rename `renames` in the folder's tokenizer.json and tokenizer_config.json. Raises
+    `ValueError` where a token is not there once, or a new name is taken already."""
+    path = folder / "tokenizer.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    added = data.get("added_tokens") if isinstance(data, dict) else None
+    if not isinstance(added, list):
+        raise ValueError("tokenizer.json lists no added tokens")
+    contents = [a.get("content") for a in added if isinstance(a, dict)]
+    for theirs, ours in renames.items():
+        if contents.count(theirs) != 1:
+            raise ValueError(f"tokenizer.json holds {theirs!r} {contents.count(theirs)} times")
+        if ours in contents:
+            raise ValueError(f"tokenizer.json holds {ours!r} already")
+    for entry in added:
+        if isinstance(entry, dict) and entry.get("content") in renames:
+            entry["content"] = renames[entry["content"]]
+    vocab = (data.get("model") or {}).get("vocab")
+    if isinstance(vocab, dict):
+        for theirs, ours in renames.items():
+            if theirs in vocab:
+                vocab[ours] = vocab.pop(theirs)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    config_path = folder / "tokenizer_config.json"
+    if not config_path.is_file():
+        return
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for entry in (config.get("added_tokens_decoder") or {}).values():
+        if isinstance(entry, dict) and entry.get("content") in renames:
+            entry["content"] = renames[entry["content"]]
+    for key in ("extra_special_tokens", "additional_special_tokens"):
+        if isinstance(config.get(key), list):
+            config[key] = [renames.get(t, t) for t in config[key]]
+    # The template is the folder's own file (`CHAT_TEMPLATE_FILE`); none here competes with it.
+    config.pop("chat_template", None)
+    config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def finish_folder(folder: Path, layout: OwnLayout) -> None:
+    """Make the builder's decoder folder, with `vision.onnx` and `embeddings.onnx` already in
+    it, the LFM2-VL-typed folder the runtime runs a picture through."""
+    config_path = folder / "genai_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config["model"]
+    session = {
+        "log_id": "onnxruntime-genai",
+        "provider_options": model["decoder"]["session_options"].get("provider_options", []),
+    }
+    model["type"] = "lfm2_vl"
+    model["embedding"] = {
+        "filename": EMBEDDINGS_GRAPH,
+        "inputs": {"input_ids": "input_ids", "image_features": "image_features"},
+        "outputs": {"inputs_embeds": "inputs_embeds"},
+        "session_options": dict(session),
+    }
+    model["vision"] = {
+        "filename": VISION_GRAPH,
+        "config_filename": "processor_config.json",
+        "patch_size": layout.patch_size,
+        "spatial_merge_size": layout.spatial_merge_size,
+        "max_num_patches": layout.max_num_patches,
+        "inputs": {
+            "pixel_values": "pixel_values",
+            "attention_mask": "pixel_attention_mask",
+            "image_sizes": "spatial_shapes",
+        },
+        "outputs": {"image_features": "image_features"},
+        "session_options": dict(session),
+    }
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    (folder / "processor_config.json").write_text(
+        json.dumps(processor_config(layout), indent=2) + "\n", encoding="utf-8"
+    )
+    rename_tokens(folder, layout.renames)
+    (folder / CHAT_TEMPLATE_FILE).write_text(layout.template, encoding="utf-8")
+
+
+# -- the environment's part: the graphs and the text checkpoint, in envs.ONNX_EXPORT -------------
+
+# Spec: {"mode": "parts", "family", "model", "out", "answer"} writes into `out` the text
+# checkpoint the builder is given (`text/`), `vision.onnx`, the embedding table
+# (`embed_weight.npy`) and `parts.json`; {"mode": "embeddings", "decoder", "weight", "out",
+# "image_token_id", "answer"} writes `embeddings.onnx` at the dtype the decoder takes
+# `inputs_embeds` in. Each writes {"ok": true, ...} or {"ok": false, "reason"} to `answer`.
+PARTS_SOURCE: Final = (
+    r'''
+"""litetune's own ONNX layout: the parts the builder does not write. See onnx_own_layout."""
+import json
+import os
+import sys
+import traceback
+
+PARITY_TOLERANCE = '''
+    + repr(PARITY_TOLERANCE)
+    + r"""
+
+
+# `model` without the exporter's metadata: torch.onnx writes each node's stack trace, which
+# names this script's path and the environment's, and the folder carries no local path
+# (`onnx_convert.local_paths`).
+def stripped(model):
+    def clear(message):
+        if hasattr(message, "metadata_props"):
+            del message.metadata_props[:]
+        if hasattr(message, "doc_string"):
+            message.doc_string = ""
+
+    clear(model)
+    graphs = [model.graph] + [f for f in model.functions]
+    for graph in graphs:
+        clear(graph)
+        for group in ("node", "input", "output", "value_info", "initializer"):
+            for item in getattr(graph, group, ()):
+                clear(item)
+    return model
+
+
+def smolvlm2_parts(spec):
+    import numpy as np
+    import onnx
+    import onnxruntime
+    import torch
+    import transformers
+    from onnx import TensorProto, helper
+
+    out = spec["out"]
+    model = transformers.AutoModelForImageTextToText.from_pretrained(
+        spec["model"], dtype=torch.float32, attn_implementation="eager").eval()
+    cfg = model.config
+    tc, vc = cfg.text_config, cfg.vision_config
+    patch = vc.patch_size
+    grid = vc.image_size // patch
+    hidden = tc.hidden_size
+
+    # The text decoder as the Llama it is, for the builder.
+    text_dir = os.path.join(out, "text")
+    os.makedirs(text_dir, exist_ok=True)
+    keep = {k: v for k, v in tc.to_dict().items() if k not in (
+        "architectures", "model_type", "transformers_version", "_name_or_path")}
+    lcfg = transformers.LlamaConfig(**keep)
+    lcfg.architectures = ["LlamaForCausalLM"]
+    lcfg.tie_word_embeddings = cfg.tie_word_embeddings
+    llama = transformers.LlamaForCausalLM(lcfg).eval()
+    llama.model.load_state_dict(model.model.text_model.state_dict(), strict=True)
+    llama.lm_head.weight.data.copy_(model.lm_head.weight.data)
+    llama.generation_config = model.generation_config
+    llama.save_pretrained(text_dir, safe_serialization=True)
+    transformers.AutoTokenizer.from_pretrained(spec["model"]).save_pretrained(text_dir)
+    with torch.no_grad():
+        ids = torch.tensor([[1, 11126, 42, 15876, 49279, 198, 9519, 9531, 42]])
+        theirs = model.lm_head(model.model.text_model(input_ids=ids).last_hidden_state)
+        ours = llama(input_ids=ids).logits
+    text_gap = float((theirs - ours).abs().max()) / (float(theirs.abs().max()) or 1.0)
+
+    vision, connector = model.model.vision_model, model.model.connector
+    positions = torch.arange(grid * grid)
+
+    class Vision(torch.nn.Module):
+        # The runtime's processor gives each picture as its patches, row by row, each patch's
+        # pixels (y, x, channel); every patch of a 512 x 512 picture is real, so the positions
+        # are 0 to 1023, which SmolVLMVisionEmbeddings' bucketize gives such a picture.
+        def forward(self, pixel_values, pixel_attention_mask, spatial_shapes):
+            n = pixel_values.shape[0]
+            img = pixel_values.reshape(n, grid, grid, patch, patch, 3).permute(
+                0, 5, 1, 3, 2, 4).reshape(n, 3, grid * patch, grid * patch)
+            embedded = vision.embeddings.patch_embedding(img).flatten(2).transpose(1, 2)
+            embedded = embedded + vision.embeddings.position_embedding(positions)[None]
+            hidden_states = vision.encoder(inputs_embeds=embedded).last_hidden_state
+            return connector(vision.post_layernorm(hidden_states)).reshape(-1, hidden)
+
+    wrapper = Vision().eval()
+    torch.manual_seed(0)
+    picture = torch.rand(1, 3, grid * patch, grid * patch) * 2 - 1
+    patches = picture.reshape(1, 3, grid, patch, grid, patch).permute(
+        0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
+    mask = torch.ones(1, grid * grid, dtype=torch.int64)
+    shapes = torch.tensor([[grid, grid]])
+    with torch.no_grad():
+        # transformers 5.27.1 gives one tensor per picture.
+        pooled = model.model.get_image_features(picture[:, None]).pooler_output
+        if isinstance(pooled, (list, tuple)):
+            pooled = torch.cat(list(pooled))
+        reference = pooled.reshape(-1, hidden)
+        wrapped = wrapper(patches, mask, shapes)
+    scale = float(wrapped.abs().max()) or 1.0
+    wrapper_gap = float((reference - wrapped).abs().max()) / scale
+    if wrapper_gap > PARITY_TOLERANCE:
+        raise ValueError("the vision wrapper gives rows %.3g from get_image_features"
+                         % wrapper_gap)
+    path = os.path.join(out, "vision.onnx")
+    pictures = torch.export.Dim("num_images", max=16)
+    torch.onnx.export(
+        wrapper, (patches, mask, shapes), path,
+        input_names=["pixel_values", "pixel_attention_mask", "spatial_shapes"],
+        output_names=["image_features"],
+        dynamic_shapes=({0: pictures}, {0: pictures}, {0: pictures}),
+        dynamo=True, opset_version=21, external_data=False)
+    graph = onnx.load(path)
+    names = [i.name for i in graph.graph.input]
+    # The runtime's LFM2-VL processor hands these two whatever the picture; the graph takes
+    # them unused (lfm2_vl_image_processor.cpp:65-85 at v0.20.0).
+    for name, shape in (("pixel_attention_mask", ["num_images", grid * grid]),
+                        ("spatial_shapes", ["num_images", 2])):
+        if name not in names:
+            graph.graph.input.append(helper.make_tensor_value_info(name, TensorProto.INT64, shape))
+    stripped(graph)
+    onnx.save(graph, path)
+    session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
+    feeds = {"pixel_values": patches.numpy(), "pixel_attention_mask": mask.numpy(),
+             "spatial_shapes": shapes.numpy()}
+    graph_rows = session.run(None, feeds)[0]
+    graph_gap = float(np.abs(graph_rows - wrapped.numpy()).max()) / scale
+    if graph_gap > PARITY_TOLERANCE:
+        raise ValueError("vision.onnx gives rows %.3g from the wrapper's" % graph_gap)
+    weight = model.model.text_model.get_input_embeddings().weight.detach().numpy()
+    np.save(os.path.join(out, "embed_weight.npy"), weight.astype(np.float32))
+    meta = {
+        "image_token_id": int(cfg.image_token_id),
+        "patch_size": int(patch),
+        "grid": int(grid),
+        "hidden_size": int(hidden),
+        "tokens_per_picture": int(graph_rows.shape[0]),
+        "wrapper_vs_transformers": wrapper_gap,
+        "graph_vs_wrapper": graph_gap,
+        "text_decoder_vs_checkpoint": text_gap,
+    }
+    with open(os.path.join(out, "parts.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    return meta
+
+
+def embeddings(spec):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    decoder = onnx.load(spec["decoder"], load_external_data=False)
+    (embeds,) = [i for i in decoder.graph.input if i.name == "inputs_embeds"]
+    elem = embeds.type.tensor_type.elem_type
+    dtype = {TensorProto.FLOAT: np.float32, TensorProto.FLOAT16: np.float16}[elem]
+    weight = np.load(spec["weight"]).astype(dtype)
+    hidden = int(weight.shape[1])
+    nodes = [
+        helper.make_node("Gather", ["embed_weight", "input_ids"], ["emb"], axis=0),
+        helper.make_node("Shape", ["emb"], ["emb_shape"]),
+        helper.make_node("Reshape", ["emb", "flat_shape"], ["flat"]),
+        helper.make_node("Equal", ["input_ids", "image_token_id"], ["is_image"]),
+        helper.make_node("Reshape", ["is_image", "minus_one"], ["is_image_flat"]),
+        helper.make_node("NonZero", ["is_image_flat"], ["nonzero"]),
+        helper.make_node("Transpose", ["nonzero"], ["index"], perm=[1, 0]),
+        helper.make_node("Cast", ["image_features"], ["features"], to=elem),
+        helper.make_node("ScatterND", ["flat", "index", "features"], ["scattered"]),
+        helper.make_node("Reshape", ["scattered", "emb_shape"], ["inputs_embeds"]),
+    ]
+    graph = helper.make_graph(
+        nodes, "litetune_embeddings",
+        [helper.make_tensor_value_info("input_ids", TensorProto.INT64,
+                                       ["batch_size", "sequence_length"]),
+         helper.make_tensor_value_info("image_features", TensorProto.FLOAT,
+                                       ["num_image_tokens", hidden])],
+        [helper.make_tensor_value_info("inputs_embeds", elem,
+                                       ["batch_size", "sequence_length", hidden])],
+        [numpy_helper.from_array(weight, "embed_weight"),
+         numpy_helper.from_array(np.array([-1, hidden], np.int64), "flat_shape"),
+         numpy_helper.from_array(np.array([-1], np.int64), "minus_one"),
+         numpy_helper.from_array(np.array(spec["image_token_id"], np.int64), "image_token_id")])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10)
+    onnx.checker.check_model(model)
+    onnx.save(model, spec["out"])
+    return {"dtype": {np.float32: "float32", np.float16: "float16"}[dtype]}
+
+
+def main(spec):
+    if spec["mode"] == "parts":
+        return {"smolvlm2": smolvlm2_parts}[spec["family"]](spec)
+    return embeddings(spec)
+
+
+if __name__ == "__main__":
+    spec = json.load(open(sys.argv[1], encoding="utf-8"))
+    try:
+        answer = {"ok": True, **main(spec)}
+    except Exception as exc:
+        answer = {"ok": False, "reason": "%s: %s\n%s" % (
+            type(exc).__name__, exc, traceback.format_exc()[-1500:])}
+    with open(spec["answer"], "w", encoding="utf-8") as f:
+        json.dump(answer, f)
+"""
+)

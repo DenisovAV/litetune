@@ -1,0 +1,365 @@
+"""litetune's own ONNX layout (`onnx_own_layout`): SmolVLM2-500M's folder, typed lfm2_vl.
+
+The host's part runs here on files shaped as the builder writes them; the environment's
+script (`PARTS_SOURCE`) runs on `FakeOwnRun`, which writes what it would. Nothing is fetched,
+and no graph is built.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_onnx_convert import (  # noqa: F401 -- the fixtures are used by name
+    FakeRun,
+    _checks,
+    _detail_of,
+    _home_elsewhere,
+    _record,
+    _report,
+    _request,
+    provisions,
+)
+from test_template_checks import _fixture, _render
+
+from litetune import onnx_convert
+from litetune.checks import Outcome
+from litetune.llm_images import SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+from litetune.onnx_convert import GENAI_CONFIG, run_onnx_export
+from litetune.onnx_own_layout import (
+    CHAT_TEMPLATE_FILE,
+    EMBEDDINGS_GRAPH,
+    PARTS_META,
+    PARTS_SCRIPT_NAME,
+    PARTS_SOURCE,
+    SMOLVLM2_LAYOUT,
+    TEXT_DIR,
+    VISION_GRAPH,
+    finish_folder,
+    layout_for,
+    processor_config,
+    rename_tokens,
+)
+
+SMOL = SMOLVLM2_500M.model
+CHECKPOINT_TEMPLATE = _fixture("smolvlm2-500m-4cde9d2.chat_template.jinja")
+# SmolVLM2's ids for the tokens the layout renames and the placeholder (its tokenizer.json).
+ADDED = [
+    {"id": 1, "content": "<|im_start|>"},
+    {"id": 49152, "content": "<global-img>"},
+    {"id": 49189, "content": "<fake_token_around_image>"},
+    {"id": 49190, "content": "<image>"},
+    {"id": 49279, "content": "<end_of_utterance>"},
+]
+SMOL_CONFIG = {
+    "model_type": "smolvlm",
+    "text_config": {"hidden_size": 960, "num_hidden_layers": 32},
+}
+
+
+def _tokenizer(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "tokenizer.json").write_text(
+        json.dumps({"added_tokens": [dict(a) for a in ADDED], "model": {"vocab": {}}}),
+        encoding="utf-8",
+    )
+    decoder = {str(a["id"]): {"content": a["content"]} for a in ADDED}
+    (folder / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "added_tokens_decoder": decoder,
+                "extra_special_tokens": ["<global-img>", "<fake_token_around_image>"],
+                "chat_template": "the checkpoint's",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+# ---------------------------------------------------------------------------
+# The layout
+# ---------------------------------------------------------------------------
+
+
+def test_only_smolvlm2_is_laid_out_by_litetune():
+    assert layout_for("smolvlm2") is SMOLVLM2_LAYOUT
+    assert layout_for("lfm2.5-vl") is None and layout_for(None) is None
+
+
+def test_verify_gives_the_rendering_check_the_layouts_form_for_pictures_alone():
+    """The reference side of the rendering check writes the folder's image part for a
+    SmolVLM2 checkpoint's picture rows, and nothing for its text rows or another family's."""
+    from types import SimpleNamespace
+
+    from litetune import verify
+
+    pictures: Any = object()
+    smol: Any = SimpleNamespace(reference=SMOL)
+    lfm: Any = SimpleNamespace(reference="LiquidAI/LFM2.5-VL-450M")
+    assert verify._own_image_form(smol, pictures) == SMOLVLM2_LAYOUT.reference_image_form
+    assert verify._own_image_form(smol, None) is None
+    assert verify._own_image_form(lfm, pictures) is None
+    trained, folder = SMOLVLM2_LAYOUT.reference_image_form
+    assert trained == SMOLVLM2_500M.script["template_image"]
+    assert folder == "<fake_token_around_image><image>"
+
+
+def test_the_onnx_rendering_probe_sends_the_form_to_the_reference_side_only(monkeypatch):
+    from litetune import onnx_verify
+
+    seen: list[dict[str, Any]] = []
+
+    def run(self, env, source, spec, events, sections=False):
+        seen.append(spec)
+        return [{"index": 0, "rendered": "r", "ids": [1]}], None
+
+    monkeypatch.setattr(onnx_verify.OnnxRenderingProbe, "_run", run)
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=Path("f"),
+        reference=SMOL,
+        images=({"path": "p.png", "sha256": "s"},),
+        template="t",
+        image_form=("<a>", "<b>"),
+    )
+    probe.observe(["q"])
+    runtime, reference = seen
+    assert "image_form" not in runtime
+    assert reference["image_form"] == ["<a>", "<b>"] and reference["template"] == "t"
+
+
+def test_the_layout_is_the_spec_s_picture():
+    layout = SMOLVLM2_LAYOUT
+    assert layout.tokens_per_picture == SMOLVLM2_500M.vision_tokens == 64
+    assert (layout.side, layout.side) == onnx_convert.PICTURE_SIZES["smolvlm2"]
+    assert layout.max_num_patches == 1024
+    # patch 16, merged 4 x 4: the runtime's count, ceil(512/16)/4 squared, is the spec's.
+    assert (layout.side // layout.patch_size // layout.spatial_merge_size) ** 2 == 64
+    assert layout.trained_image_part == SMOLVLM2_500M.script["template_image"]
+
+
+def test_the_runtime_writes_a_picture_where_the_checkpoints_processor_does():
+    """`<|image_end|><image>`, expanded by the runtime into `<|image_start|>`, the soft
+    tokens and `<|image_end|>`, is in the checkpoint's names its processor's layout."""
+    layout = SMOLVLM2_LAYOUT
+    soft = "<image>" * 3
+    expanded = layout.image_part.replace("<image>", "<|image_start|>" + soft + "<|image_end|>")
+    for theirs, ours in layout.renames.items():
+        expanded = expanded.replace(ours, theirs)
+    trained = layout.trained_image_part.replace("<image_soft_token>", soft)
+    assert expanded == trained
+    assert layout.image_part_as_checkpoint_spells_it == "<fake_token_around_image><image>"
+    assert layout.reference_image_form == (
+        trained.replace(soft, "<image_soft_token>"),
+        ("<fake_token_around_image><image>"),
+    )
+
+
+@pytest.mark.parametrize(
+    "messages, gen",
+    [
+        ([{"role": "user", "content": "hi"}], True),
+        ([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}], True),
+        ([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}], False),
+        ([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], True),
+    ],
+)
+def test_the_folder_template_renders_text_as_the_checkpoints(messages, gen):
+    ours = _render(SMOLVLM2_LAYOUT.template, messages, gen)["text"]
+    assert ours == _render(CHECKPOINT_TEMPLATE, messages, gen)["text"]
+    assert ours == _render(SMOLVLM2_TEMPLATE, messages, gen)["text"]
+
+
+def test_the_folder_template_writes_a_picture_as_the_rendering_check_reads_it():
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]}]
+    ours = _render(SMOLVLM2_LAYOUT.template, messages, True)["text"]
+    trained = _render(SMOLVLM2_TEMPLATE, messages, True)["text"]
+    assert ours == "<|im_start|>User:<|image_end|><image>q<end_of_utterance>\nAssistant:"
+    old, new = SMOLVLM2_LAYOUT.reference_image_form
+    assert trained.replace(old, new) == ours.replace("<|image_end|>", "<fake_token_around_image>")
+
+
+def test_the_folder_template_has_no_capitalize():
+    assert "capitalize" not in SMOLVLM2_LAYOUT.template
+    assert "capitalize" in SMOLVLM2_TEMPLATE
+
+
+def test_the_processor_resizes_straight_and_normalises_as_trained(tmp_path):
+    config = processor_config(SMOLVLM2_LAYOUT)
+    (tmp_path / "processor_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert onnx_convert.picture_size_of(tmp_path) == (512, 512)
+    steps = {
+        t["operation"]["type"]: t["operation"].get("attrs")
+        for t in config["processor"]["transforms"]
+    }
+    assert steps["Normalize"] == {"mean": [0.5] * 3, "std": [0.5] * 3}
+    assert steps["Resize"]["interpolation"] == "LINEAR"
+    assert list(steps) == [
+        "DecodeImage",
+        "Resize",
+        "Rescale",
+        "Normalize",
+        "Permute3D",
+        "PixtralImageSizes",
+    ]
+
+
+def test_the_tokens_are_renamed_where_the_runtime_reads_them(tmp_path):
+    _tokenizer(tmp_path)
+    rename_tokens(tmp_path, SMOLVLM2_LAYOUT.renames)
+    added = json.loads((tmp_path / "tokenizer.json").read_text())["added_tokens"]
+    by_id = {a["id"]: a["content"] for a in added}
+    assert by_id[49152] == "<|image_start|>" and by_id[49189] == "<|image_end|>"
+    assert by_id[49190] == "<image>"
+    config = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert config["added_tokens_decoder"]["49189"]["content"] == "<|image_end|>"
+    assert config["extra_special_tokens"] == ["<|image_start|>", "<|image_end|>"]
+    assert "chat_template" not in config
+
+
+def test_a_tokenizer_without_a_token_or_with_its_new_name_taken_is_refused(tmp_path):
+    _tokenizer(tmp_path)
+    with pytest.raises(ValueError, match="holds '<absent>' 0 times"):
+        rename_tokens(tmp_path, {"<absent>": "<y>"})
+    with pytest.raises(ValueError, match="holds '<image>' already"):
+        rename_tokens(tmp_path, {"<global-img>": "<image>"})
+
+
+def _builder_folder(folder: Path, provider_options: Any = ()) -> None:
+    _tokenizer(folder)
+    config = {
+        "model": {
+            "type": "llama",
+            "decoder": {"session_options": {"provider_options": list(provider_options)}},
+        }
+    }
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_the_finished_folder_is_typed_lfm2_vl_with_both_models(tmp_path):
+    _builder_folder(tmp_path, [{"webgpu": {}}])
+    finish_folder(tmp_path, SMOLVLM2_LAYOUT)
+    model = json.loads((tmp_path / GENAI_CONFIG).read_text())["model"]
+    assert model["type"] == "lfm2_vl"
+    assert model["vision"]["filename"] == VISION_GRAPH
+    assert model["vision"]["config_filename"] == "processor_config.json"
+    assert (model["vision"]["patch_size"], model["vision"]["spatial_merge_size"]) == (16, 4)
+    assert model["embedding"]["filename"] == EMBEDDINGS_GRAPH
+    # Both open their sessions where the decoder does.
+    for section in ("vision", "embedding"):
+        assert model[section]["session_options"]["provider_options"] == [{"webgpu": {}}]
+    assert (tmp_path / CHAT_TEMPLATE_FILE).read_text() == SMOLVLM2_LAYOUT.template
+    assert onnx_convert.picture_size_of(tmp_path) == (512, 512)
+
+
+def test_the_parts_script_is_python():
+    compile(PARTS_SOURCE, PARTS_SCRIPT_NAME, "exec")
+    assert "PARITY_TOLERANCE = 1e-05" in PARTS_SOURCE
+
+
+# ---------------------------------------------------------------------------
+# convert onnx, on fakes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeOwnRun(FakeRun):
+    """`FakeRun`, taught the parts script: it writes what the real one would."""
+
+    parts_fail: bool = False
+    rows: int = 64
+    modes: list[str] = field(default_factory=list)
+
+    def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
+        if args[0] == "python" and Path(args[1]).name == PARTS_SCRIPT_NAME:
+            self.calls.append({"argv": list(args), "timeout": timeout, "env": env})
+            import subprocess
+
+            spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            self.modes.append(spec["mode"])
+            if spec["mode"] == "parts":
+                out = Path(spec["out"])
+                _tokenizer(out / TEXT_DIR)
+                (out / VISION_GRAPH).write_bytes(b"vision")
+                (out / "embed_weight.npy").write_bytes(b"weight")
+                meta = {
+                    "image_token_id": 49190,
+                    "tokens_per_picture": self.rows,
+                    "wrapper_vs_transformers": 0.0,
+                    "graph_vs_wrapper": 1e-6,
+                    "text_decoder_vs_checkpoint": 0.0,
+                }
+                (out / PARTS_META).write_text(json.dumps(meta), encoding="utf-8")
+                answer: dict[str, Any] = (
+                    {"ok": False, "reason": "boom"} if self.parts_fail else {"ok": True, **meta}
+                )
+            else:
+                Path(spec["out"]).write_bytes(b"embeddings")
+                answer = {"ok": True, "dtype": "float32"}
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return super().__call__(args, timeout=timeout, env=env, **kwargs)
+
+
+@pytest.fixture
+def own_run(provisions, monkeypatch):  # noqa: F811 -- the fixture of that name
+    from litetune import envs
+
+    fake = FakeOwnRun()
+    fake.on_build = lambda out: _tokenizer(out)
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    return fake
+
+
+def _smol_checkpoint(tmp_path: Path) -> Path:
+    from test_onnx_convert import _checkpoint
+
+    return _checkpoint(tmp_path, _record(base_model=SMOL), config=SMOL_CONFIG)
+
+
+@pytest.mark.parametrize("recipe", ["fp32", "int4"])
+def test_a_smolvlm2_checkpoint_is_built_in_litetunes_own_layout(own_run, tmp_path, recipe):
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path, recipes=(recipe,)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert result.family == "smolvlm2"
+    modes = own_run.modes
+    # The parts once, the embeddings once per folder.
+    assert modes.count("parts") == 1
+    assert modes.count("embeddings") == len(result.exports)
+    for build in own_run.builds:
+        model = Path(build["argv"][build["argv"].index("-i") + 1])
+        assert model.name == TEXT_DIR
+        assert "exclude_embeds=true" in build["argv"]
+    folder = tmp_path / "out" / f"cpu-{recipe}"
+    model = json.loads((folder / GENAI_CONFIG).read_text())["model"]
+    assert model["type"] == "lfm2_vl"
+    for name in (VISION_GRAPH, EMBEDDINGS_GRAPH, CHAT_TEMPLATE_FILE, "processor_config.json"):
+        assert (folder / name).is_file(), name
+    assert _checks(result)["onnx own layout"] == "passed"
+    assert "gives 64 rows" in _detail_of(result, "onnx own layout")
+    assert _checks(result)[f"onnx pictures cpu-{recipe}"] == "passed"
+    report, _ = _report(tmp_path, f"cpu-{recipe}")
+    assert report["family"] == "smolvlm2"
+    # The staging of the parts is gone, and nothing of it was published.
+    assert not any(p.name.startswith(".parts") for p in (tmp_path / "out").iterdir())
+
+
+def test_parts_that_failed_build_nothing(own_run, tmp_path):
+    own_run.parts_fail = True
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert "the parts were not written: boom" in _detail_of(result, "onnx own layout")
+    assert own_run.builds == [] and result.exports == []
+    assert not any(p.name.startswith(".parts") for p in (tmp_path / "out").iterdir())
+
+
+def test_a_vision_graph_at_other_rows_builds_nothing(own_run, tmp_path):
+    own_run.rows = 1024
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert "gives 1024 rows for a picture, where smolvlm2 is trained at 64" in _detail_of(
+        result, "onnx own layout"
+    )
+    assert own_run.builds == []

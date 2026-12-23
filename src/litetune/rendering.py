@@ -379,6 +379,14 @@ def main():
             text = tok.apply_chat_template(
                 messages, chat_template=template, tokenize=False, add_generation_prompt=True
             )
+            # A folder whose template writes an image part otherwise than the bundle
+            # template (`onnx_own_layout`): its part, as this tokenizer spells it.
+            form = spec.get("image_form")
+            if form is not None:
+                if text.count(form[0]) != 1:
+                    raise ValueError("the template wrote the image part %d times as %r"
+                                     % (text.count(form[0]), form[0]))
+                text = text.replace(form[0], form[1])
             add_special = False
         else:
             text, add_special = render_prompt(

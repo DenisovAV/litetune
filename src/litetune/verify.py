@@ -53,6 +53,7 @@ from litetune import (
     metrics,
     models,
     onnx_convert,
+    onnx_own_layout,
     onnx_verify,
     structured,
     verify_rows,
@@ -1422,6 +1423,7 @@ def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None
             reference_env=reference_env,
             images=images,
             template=template,
+            image_form=_own_image_form(request, pictures),
         ),
     )
 
@@ -1441,6 +1443,17 @@ def _reference_stop_tokens(request: VerifyRequest) -> tuple[str, ...]:
     onnxruntime-genai's builder adds to the folder's eos ids itself)."""
     rules = models.identify(request.reference)
     return rules.bundle_stop_tokens if rules is not None else ()
+
+def _own_image_form(
+    request: VerifyRequest, pictures: PictureInputs | None
+) -> tuple[str, str] | None:
+    """For rows with a picture and a checkpoint whose folders are in litetune's own layout:
+    how the rendering check's reference writes the folder's image part
+    (`onnx_own_layout.OwnLayout.reference_image_form`); `None` otherwise."""
+    if pictures is None:
+        return None
+    layout = onnx_own_layout.layout_for(llm_images.checkpoint_spec(request.reference).family)
+    return layout.reference_image_form if layout is not None else None
 
 
 def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:

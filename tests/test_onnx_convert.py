@@ -2113,9 +2113,12 @@ def test_a_family_s_builder_options_go_in_one_list_with_the_recipes():
         assert onnx_convert.builder_options("int4", family) == onnx_convert.RECIPE_OPTIONS["int4"]
 
 
-def test_only_lfm2_5_vl_has_options_of_its_own_and_a_picture_size():
-    assert dict(onnx_convert.FAMILY_OPTIONS) == {"lfm2.5-vl": ("exclude_embeds=true",)}
-    assert dict(onnx_convert.PICTURE_SIZES) == {"lfm2.5-vl": (512, 512)}
+def test_only_the_picture_families_have_options_of_their_own_and_a_picture_size():
+    assert dict(onnx_convert.FAMILY_OPTIONS) == {
+        "lfm2.5-vl": ("exclude_embeds=true",),
+        "smolvlm2": ("exclude_embeds=true",),
+    }
+    assert dict(onnx_convert.PICTURE_SIZES) == {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512)}
 
 
 def test_the_picture_size_is_the_one_tune_and_the_bundle_use():
