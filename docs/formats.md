@@ -425,9 +425,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   earlier assistant reply without the think block its generation prompt began that reply with
   (an empty one when thinking is off), so an app that appends each new turn to the ids it has
   already fed feeds a history that rendering the whole conversation does not produce;
-  `convert.json` says so, and verify measures single-turn prompts. A local path in a folder is
-  matched where it ends at a path boundary: Qwen 3.5's vocabulary has the token `/root`, the
-  home folder of root on Linux.
+  `convert.json` says so, and verify measures single-turn prompts. A home folder of one name,
+  `/root` on Linux, counts as named in a folder only where a path below it follows: Qwen 3.5's
+  vocabulary has the token `/root`.
 - **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
   builder's folder with the absolute path of its tokenizer model (`vocab_file`); convert
   removes that key, and refuses to publish a folder in which any file names a local path it

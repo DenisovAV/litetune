@@ -635,14 +635,13 @@ _CHUNK = 1 << 20
 
 
 def _path_pattern(needle: bytes) -> re.Pattern[bytes]:
-    """Where `needle` names that path and not a longer name that starts with it: followed by
-    a separator, or, for a path of two names or more, by anything that cannot continue a file
-    name. A path of one name, `/root` (the home folder of root on Linux), must be followed by a
-    separator: Qwen 3.5's vocabulary has the token `/root`, and the builder's fp16 graph names
-    nodes `.../MRotaryEmbedding/root_input/Cast` (2026-12-23)."""
+    """Where a file holds `needle`: anywhere, for a path of two names or more, because a binary
+    format stores a string with no end mark and any byte may follow it. A path of one name,
+    `/root` (the home folder of root on Linux), counts only where a separator follows it, a
+    path below it: Qwen 3.5's vocabulary has the token `/root`, and the builder's fp16 graph
+    names nodes `.../MRotaryEmbedding/root_input/Cast` (2026-12-23)."""
     separators = needle.count(b"/") + needle.count(b"\\")
-    after = rb"(?=[/\\])" if separators < 2 else rb"(?![A-Za-z0-9_.\-])"
-    return re.compile(re.escape(needle) + after)
+    return re.compile(re.escape(needle) + (rb"(?=[/\\])" if separators < 2 else b""))
 
 
 def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest, list[bytes]]:

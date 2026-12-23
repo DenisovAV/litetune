@@ -1792,12 +1792,12 @@ def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, content, nam
     [
         (b'"/home/me"', True),
         (b"/home/me/x", True),
-        (b"/home/me2", False),
-        (b"/home/me_x", False),
+        (b"\x0a\x08/home/meB\x12", True),
         (b"/home/me", True),
+        (b"/home/m", False),
     ],
 )
-def test_a_longer_path_is_named_unless_a_name_continues_it(tmp_path, content, named):
+def test_a_longer_path_is_named_wherever_it_is(tmp_path, content, named):
     f = tmp_path / "f"
     f.write_bytes(content)
     _, found = onnx_convert.digest_and_search(f, [b"/home/me"])
@@ -1809,9 +1809,9 @@ def test_a_path_split_across_chunks_is_decided_by_the_byte_after_it(
     tmp_path, monkeypatch, cut, named
 ):
     monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
-    needle = b"/home/me"
+    needle = b"/root"
     pad = b"x" * (16 - len(needle))
-    after = b"/" if named else b"2"
+    after = b"/" if named else b"_"
     f = tmp_path / "f"
     f.write_bytes(pad + needle + after + b"y" * 20)
     digest, found = onnx_convert.digest_and_search(f, [needle])
