@@ -261,34 +261,50 @@ void main() {
     }
   });
 
-  test(
-    'Windows and Linux GPU runs stay scoped to the embedding picture run and '
-    'LFM2.5 230M',
-    () {
-      // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
-      // gpu` on an NVIDIA T4 under Linux; no other language model card has a
-      // checkpoint-named Windows or Linux GPU run.
-      for (final model in LlmModels.measured) {
-        expect(
-          model.runtimes.map((run) => run.target),
-          isNot(
-            contains(
-              model.hubId == 'LiquidAI/LFM2.5-230M'
-                  ? RunTarget.windowsGpu
-                  : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
-            ),
+  test('Windows and Linux GPU runs stay scoped to the embedding picture run, '
+      'LFM2.5 230M and the Qwen 3.5 ONNX folders', () {
+    // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
+    // gpu` on an NVIDIA T4 under Linux, and *Qwen 3.5 as ONNX folders* the
+    // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux; no
+    // other language model card has a checkpoint-named Windows or Linux GPU
+    // run.
+    for (final model in LlmModels.measured) {
+      expect(
+        model.runtimes.map((run) => run.target),
+        isNot(
+          contains(
+            const {
+                  'LiquidAI/LFM2.5-230M',
+                  'Qwen/Qwen3.5-0.8B',
+                  'Qwen/Qwen3.5-2B',
+                  'Qwen/Qwen3.5-4B',
+                }.contains(model.hubId)
+                ? RunTarget.windowsGpu
+                : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
           ),
-          reason:
-              '${model.name} has no checkpoint-named Windows or Linux GPU run',
-        );
-      }
-    },
-  );
+        ),
+        reason:
+            '${model.name} has no checkpoint-named Windows or Linux GPU run',
+      );
+    }
+    for (final hubId in const [
+      'Qwen/Qwen3.5-0.8B',
+      'Qwen/Qwen3.5-2B',
+      'Qwen/Qwen3.5-4B',
+    ]) {
+      final model = LlmModels.measured.singleWhere((m) => m.hubId == hubId);
+      expect(
+        model.runtimes.map((run) => run.target),
+        contains(RunTarget.linuxGpu),
+        reason: '${model.name} ran its CUDA folders on an NVIDIA A100',
+      );
+    }
+  });
 
-  test('ONNX runs stay scoped to the three checkpoints run as folders', () {
+  test('ONNX runs stay scoped to the checkpoints run as folders', () {
     // *The same checkpoints as ONNX folders* trained and converted two
-    // checkpoints, *LiquidAI LFM2.5* a third and *More LiquidAI checkpoints*
-    // three more; docs/formats.md says the other sizes `convert onnx` takes
+    // checkpoints, *LiquidAI LFM2.5* a third, *More LiquidAI checkpoints*
+    // three more and *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes; docs/formats.md says the other sizes `convert onnx` takes
     // were not measured on that path, so no other card may claim it.
     final withOnnx = [
       for (final model in allCards)
@@ -298,6 +314,9 @@ void main() {
     expect(withOnnx, [
       'google/gemma-3-270m-it',
       'Qwen/Qwen2.5-0.5B-Instruct',
+      'Qwen/Qwen3.5-0.8B',
+      'Qwen/Qwen3.5-2B',
+      'Qwen/Qwen3.5-4B',
       'LiquidAI/LFM2.5-350M',
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
@@ -311,6 +330,9 @@ void main() {
       for (final run in model.runtimes) {
         if (run.target == RunTarget.onnxCpu) {
           expect(run.anchor, switch (model.hubId) {
+            'Qwen/Qwen3.5-0.8B' ||
+            'Qwen/Qwen3.5-2B' ||
+            'Qwen/Qwen3.5-4B' => anchorFor('Qwen 3.5 as ONNX folders'),
             'LiquidAI/LFM2.5-350M' => anchorFor('LiquidAI LFM2.5'),
             'LiquidAI/LFM2.5-230M' ||
             'LiquidAI/LFM2-700M' ||

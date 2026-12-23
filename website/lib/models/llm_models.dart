@@ -109,6 +109,9 @@ class LlmModels extends StatelessComponent {
   /// by `convert onnx` and verified on onnxruntime-genai on a Mac's CPU.
   static const onnxFolders = 'the-same-checkpoints-as-onnx-folders';
 
+  /// MEASUREMENTS.md's section on Qwen3.5 0.8B, 2B and 4B as ONNX folders.
+  static const _qwen35Onnx = 'qwen-35-as-onnx-folders';
+
   /// The runs, in the order the cards show them.
   static const measured = <MeasuredRun>[
     (
@@ -266,8 +269,9 @@ class LlmModels extends StatelessComponent {
     (
       name: 'Qwen3.5 0.8B',
       slug: 'qwen3-5-0-8b',
-      formats: [ModelFormat.litertLm],
-      how: 'exact-text scoring, the same 600 held-out rows',
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '0.8B parameters, text only, and most of its layers are not '
           'attention: 18 of its 24 are linear attention. It takes '
@@ -282,13 +286,17 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
+        (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
+        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
       name: 'Qwen3.5 2B',
       slug: 'qwen3-5-2b',
-      formats: [ModelFormat.litertLm],
-      how: 'exact-text scoring, the same 600 held-out rows',
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '2B parameters, text only, under the same rule as the 0.8B: its '
           'bundle carries the same edited template, byte for byte, and verify '
@@ -301,12 +309,15 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
+        (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
+        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
       name: 'Qwen3.5 4B',
       slug: 'qwen3-5-4b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       how: 'exact-text scoring, 300 held-out rows',
       what:
           '4B parameters, text only. Its own chat template opens a think '
@@ -318,6 +329,9 @@ class LlmModels extends StatelessComponent {
       anchor: 'qwen35-4b-with-thinking-off',
       runtimes: [
         (target: RunTarget.cpu, anchor: 'qwen35-4b-with-thinking-off'),
+        (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
+        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (

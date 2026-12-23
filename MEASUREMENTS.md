@@ -4479,6 +4479,96 @@ Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32
   above; run again on its own output, it finds nothing.
 - Qwen3.5-4B's weights (revision 851bf6e) have no such block.
 
+## Qwen 3.5 as ONNX folders
+
+`convert onnx` and `verify` at commit 57cc3efb of the branch that takes Qwen 3.5, on 2026-12-23,
+on an Apple M5 Pro: onnxruntime-genai 0.20.0, onnxruntime 1.32.0, and for WebGPU the
+`onnxruntime-ep-webgpu` 0.6.0 plugin. Every number is `litetune verify --scorer exact-text
+--dump-rows` on the same 300 held-out rows, the first 300 of the banking77 split
+`fb6afdbca3767b64` (the 4B's [section](#qwen35-4b-with-thinking-off) uses the same rows).
+
+Three checkpoints, each a LoRA (rank 16, α 32, lr 2e-4, one epoch, batch 8, float32, seed 0) on
+the split's 2,400 training rows, trained on the Mac's GPU (MPS), merged:
+
+| | base | trained parameters | final loss | training |
+|---|---|---|---|---|
+| 0.8B | `Qwen/Qwen3.5-0.8B` at `2fc06364` | 6,389,760 | 0.4150 | 999 s |
+| 2B | `Qwen/Qwen3.5-2B` at `15852e8c` | 10,911,744 | 0.3461 | 657 s |
+| 4B | `Qwen/Qwen3.5-4B` at `851bf6e8`, thinking off | 21,233,664 | 0.3026 | 2,117 s |
+
+The 4B is the checkpoint of [Qwen3.5-4B, with thinking off](#qwen35-4b-with-thinking-off). `convert onnx --recipe fp32 --recipe fp16
+--recipe int8 --recipe int4` wrote the ten folders per checkpoint it writes for every family;
+int4 is k_quant with the lm_head at int8. The CPU folders ran with `--backend cpu`, the WebGPU
+folders with `--backend gpu`; in both the reference ran on the Mac's GPU (MPS), which verify chose
+and records as a hardware difference beside the conversion. Every WebGPU run reports
+`backend_observed`. Every run's rendering check passed: the folder's own template and tokenizer
+gave transformers' token ids on all 300 prompts, the 4B's with thinking off.
+
+| | float reference | cpu-fp32 | cpu-int8 | cpu-int4 | webgpu-fp32 | webgpu-fp16 | webgpu-int8 | webgpu-int4 |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | **0.8300** | 0.8300, 0.0000 ±0.0100 | 0.8300, 0.0000 ±0.0100 | 0.8200, +0.0100 ±0.0236 | 0.8300, 0.0000 ±0.0100 | 0.8267, +0.0033 ±0.0113 | 0.8200, +0.0100 ±0.0146 | 0.8333, −0.0033 ±0.0217 |
+| same text as the reference | — | 300/300 | 300/300 | 283/300 | 300/300 | 296/300 | 294/300 | 285/300 |
+| folder bytes | — | 3,097,430,781 | 1,223,537,944 | 704,702,466 | 3,097,382,503 | 1,592,384,623 | 1,158,252,350 | 655,309,342 |
+| Qwen3.5-2B | **0.8167** | 0.8167, 0.0000 ±0.0100 | 0.8200, −0.0033 ±0.0100 | 0.8100, +0.0067 ±0.0131 | 0.8167, 0.0000 ±0.0100 | 0.8200, −0.0033 ±0.0100 | 0.8200, −0.0033 ±0.0100 | 0.8133, +0.0033 ±0.0146 |
+| same text as the reference | — | 300/300 | 298/300 | 288/300 | 300/300 | 299/300 | 298/300 | 290/300 |
+| folder bytes | — | 7,615,159,256 | 2,782,054,122 | 1,561,508,165 | 7,615,110,978 | 3,851,248,975 | 2,629,046,452 | 1,440,285,444 |
+| Qwen3.5-4B | **0.8533** | 0.8533, 0.0000 ±0.0100 | 0.8533, 0.0000 ±0.0100 | 0.8533, 0.0000 ±0.0207 | 0.8533, 0.0000 ±0.0100 | 0.8567, −0.0033 ±0.0146 | 0.8567, −0.0033 ±0.0146 | 0.8533, 0.0000 ±0.0207 |
+| same text as the reference | — | 300/300 | 300/300 | 287/300 | 300/300 | 294/300 | 295/300 | 288/300 |
+| folder bytes | — | 16,911,309,846 | 5,549,064,276 | 3,126,934,105 | 16,911,245,382 | 8,499,363,543 | 5,236,548,511 | 2,854,149,500 |
+
+Cells are exact match, then the cost of conversion with its paired interval.
+
+**fp32 gives the float model's text on both providers**: the reference's text on all 300 rows, for each
+size. **No cost resolves**, at any precision, size or provider: the largest is int4's +0.0100 on
+the 0.8B's CPU, with an interval of ±0.0236. int4 changes the text of 10 to 17 rows in 300.
+
+### CUDA on an NVIDIA A100
+
+The same three sizes, tuned again, converted and verified on one Linux x86-64 host with an NVIDIA
+A100-SXM4-40GB. `prepare` of the same data and seed gave the same 300 held-out rows, and `tune`
+trained in bfloat16 on CUDA, the default there, with the Mac's other settings and its effective
+batch (8 rows by 1 step there, 1 by 8 on the Mac), by an earlier build of this branch (from 57cc3efb
+to 1f5918ee only convert, verify and the family text change). At 1f5918ee, `convert onnx --recipe
+<precision>` built each folder, and the `cuda-*` folders ran with `--backend gpu` in
+`onnx-runtime-cuda` (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0), the reference on the
+same GPU. Every run reports `backend_observed`, and every rendering check passed.
+
+| | trained parameters | final loss | training |
+|---|---|---|---|
+| 0.8B | 6,389,760 | 0.4115 | 182 s |
+| 2B | 10,911,744 | 0.3502 | 221 s |
+| 4B | 21,233,664 | 0.3066 | 334 s |
+
+| | float reference | cuda-fp16 | cuda-int8 | cuda-int4 |
+|---|---|---|---|---|
+| Qwen3.5-0.8B | **0.8300** | 0.8300, 0.0000 ±0.0100 | 0.8267, +0.0033 ±0.0100 | 0.8033, +0.0267 ±0.0244 *(resolved)* |
+| same text as the reference | — | 300/300 | 299/300 | 278/300 |
+| folder bytes | — | 1,592,384,594 | 1,158,249,676 | 655,306,668 |
+| Qwen3.5-2B | **0.8400** | 0.8400, 0.0000 ±0.0100 | 0.8400, 0.0000 ±0.0100 | 0.8333, +0.0067 ±0.0185 |
+| same text as the reference | — | 300/300 | 300/300 | 289/300 |
+| folder bytes | — | 3,851,248,946 | 2,629,043,778 | 1,440,282,770 |
+| Qwen3.5-4B, thinking off | **0.8700** | 0.8700, 0.0000 ±0.0100 | 0.8700, 0.0000 ±0.0100 | 0.8567, +0.0133 ±0.0160 |
+| same text as the reference | — | 300/300 | 300/300 | 288/300 |
+| folder bytes | — | 8,499,363,514 | 5,236,544,963 | 2,854,145,952 |
+
+Every 4B folder's template was rewritten to the 0.8B's, as on the Mac. The host ran for 4.7
+hours, with one preemption during the 4B's int4 build, which was built again and took 1 h 54 min
+on this host.
+
+**fp16 on CUDA gives the float model's text**: the reference's text on all 300 rows for each size, and the
+2B's and 4B's int8 too.
+
+**int4 costs the 0.8B, resolved**: +0.0267 ±0.0244 on this checkpoint, where the Mac's 0.8B,
+another checkpoint, lost nothing that resolves on the CPU or on WebGPU. Every other cost does not
+resolve.
+
+**What the 4B needed.** Its folder's template is the 0.8B's (sha256 273d8e0e683b), written by
+convert because onnxruntime-genai cannot pass `enable_thinking`; with the builder's own template
+the folder would open a think block the checkpoint was not trained to close. The reference stops
+at `<|im_end|>` as the folder does: the first verify of the 4B's `cpu-fp32`, before that, failed
+its harness check because the folder stopped on ids 248044 and 248046 and the reference on 248044
+only.
+
 ## EmbeddingGemma 2 on images: several questions
 
 Measured 2026-11-11, once: three questions about one game's frames trained into one

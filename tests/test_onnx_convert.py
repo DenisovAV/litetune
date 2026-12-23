@@ -15,7 +15,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -102,6 +102,13 @@ OK_PROBE = {
 }
 
 
+def _is_build(args: list[str]) -> bool:
+    """The builder, started as a module or by `ALIAS_LAUNCHER` (which runs that module)."""
+    return args[:3] == ["python", "-m", BUILDER_MODULE] or (
+        args[:2] == ["python", "-c"] and f'"{BUILDER_MODULE}"' in args[2]
+    )
+
+
 @dataclass
 class FakeRun:
     """Stands in for `StageEnv.run`: the builder, the probe and pip."""
@@ -120,6 +127,8 @@ class FakeRun:
     # provider_options written for a given `-e` instead of the builder's own, to plant a folder
     # that opens its session elsewhere than asked.
     written_options: dict[str, Any] = field(default_factory=dict)
+    # Every spec the probe was handed, read before the staging folder goes.
+    probe_specs: list[dict[str, Any]] = field(default_factory=list)
 
     def __call__(
         self, args, timeout: int = 3600, env=None, **kwargs
@@ -127,7 +136,7 @@ class FakeRun:
         self.calls.append({"argv": list(args), "timeout": timeout, "env": env})
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, "onnxruntime-genai==0.20.0\n", "")
-        if args[:3] == ["python", "-m", BUILDER_MODULE]:
+        if _is_build(args):
             return self._build(args)
         if args[0] == "python" and Path(args[1]).name == PROBE_SCRIPT_NAME:
             return self._probe(args)
@@ -174,6 +183,7 @@ class FakeRun:
 
     def _probe(self, args) -> subprocess.CompletedProcess:
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        self.probe_specs.append(spec)
         answer = OK_PROBE if self.probe_answer is None else self.probe_answer
         if self.probe_writes and self.probe_returncode >= 0:
             Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
@@ -181,7 +191,7 @@ class FakeRun:
 
     @property
     def builds(self) -> list[dict[str, Any]]:
-        return [c for c in self.calls if c["argv"][:3] == ["python", "-m", BUILDER_MODULE]]
+        return [c for c in self.calls if _is_build(c["argv"])]
 
     @property
     def probes(self) -> list[dict[str, Any]]:
@@ -857,7 +867,9 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
     [
         ("openbmb/MiniCPM5-1B", "Invalid regex"),
         ("google/functiongemma-270m-it", "Trying to access property 'name' on null!"),
-        ("Qwen/Qwen3.5-0.8B", "empty <think> block"),
+        ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
+        ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
+        ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
         ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
@@ -1240,20 +1252,29 @@ class AutoTokenizer:
 """
 
 
-def _run_probe(tmp_path: Path, folder: str = "f", checkpoint: str = "c", suffix: str = "|"):
+def _run_probe(
+    tmp_path: Path,
+    folder: str = "f",
+    checkpoint: str = "c",
+    suffix: str = "|",
+    transformers: str = _FAKE_TRANSFORMERS,
+    **spec_extra: Any,
+):
     shim = tmp_path / "shim"
     (shim / "onnxruntime_genai").mkdir(parents=True, exist_ok=True)
     (shim / "onnxruntime_genai" / "__init__.py").write_text(
         f"RENDER_SUFFIX = {suffix!r}\n" + _FAKE_OG, encoding="utf-8"
     )
     (shim / "transformers").mkdir(exist_ok=True)
-    (shim / "transformers" / "__init__.py").write_text(_FAKE_TRANSFORMERS, encoding="utf-8")
+    (shim / "transformers" / "__init__.py").write_text(transformers, encoding="utf-8")
     script = tmp_path / PROBE_SCRIPT_NAME
     script.write_text(onnx_convert._PROBE_SCRIPT, encoding="utf-8")
     answer = tmp_path / "answer.json"
     spec = tmp_path / "spec.json"
     spec.write_text(
-        json.dumps({"folder": folder, "checkpoint": checkpoint, "answer": str(answer)}),
+        json.dumps(
+            {"folder": folder, "checkpoint": checkpoint, "answer": str(answer), **spec_extra}
+        ),
         encoding="utf-8",
     )
     proc = subprocess.run(
@@ -1272,6 +1293,30 @@ def _og_calls(tmp_path: Path) -> list[dict[str, Any]]:
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+# A tokenizer whose template, like Qwen3.5-4B's, renders otherwise with thinking off.
+_THINKING_TRANSFORMERS = _FAKE_TRANSFORMERS.replace(
+    """    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        return "<bos>" + messages[0]["content"] + "|"
+""",
+    """    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False,
+                            enable_thinking=None):
+        return "<bos>" + messages[0]["content"] + ("|off" if enable_thinking is False else "|")
+""",
+)
+
+
+@pytest.mark.parametrize("thinking, same", [(False, True), (None, False)])
+def test_the_probe_script_renders_the_reference_with_the_setting_it_is_handed(
+    tmp_path, thinking, same
+):
+    assert _THINKING_TRANSFORMERS != _FAKE_TRANSFORMERS
+    got = _run_probe(
+        tmp_path, suffix="|off", transformers=_THINKING_TRANSFORMERS, enable_thinking=thinking
+    )
+    assert got["ok"] is True, got
+    assert got["same_text"] is same
 
 
 @pytest.mark.parametrize("suffix, same", [("|", True), ("|x", False)])
@@ -1560,3 +1605,420 @@ def test_a_failure_of_the_primitive_is_not_papered_over_by_the_fallback(
     with pytest.raises(raised):
         onnx_convert.rename_no_replace(src, dst)
     assert src.is_dir() and not dst.exists()
+
+
+# ---------------------------------------------------------------------------
+# Qwen 3.5
+# ---------------------------------------------------------------------------
+
+FIXTURES = Path(__file__).parent / "fixtures"
+QWEN35_4B_TEMPLATE = (FIXTURES / "qwen3.5-4b-851bf6e.chat_template.jinja").read_text(
+    encoding="utf-8"
+)
+QWEN35_08B_TEMPLATE = (FIXTURES / "qwen3.5-0.8b-2fc0636.chat_template.jinja").read_text(
+    encoding="utf-8"
+)
+# config.json of a Qwen3.5-4B `tune` wrote: the text model's class, its shapes at the top.
+QWEN35_4B_TUNED_CONFIG = {
+    "architectures": ["Qwen3_5ForCausalLM"],
+    "model_type": "qwen3_5_text",
+    "hidden_size": 2560,
+    "num_hidden_layers": 32,
+}
+# Qwen/Qwen3.5-0.8B's own, its text shapes under text_config.
+QWEN35_08B_BASE_CONFIG = {
+    "architectures": ["Qwen3_5ForConditionalGeneration"],
+    "model_type": "qwen3_5",
+    "text_config": {"model_type": "qwen3_5_text", "hidden_size": 1024, "num_hidden_layers": 24},
+}
+
+
+def _qwen35_4b(tmp_path: Path, **record: Any) -> Path:
+    return _checkpoint(
+        tmp_path,
+        _record(base_model="Qwen/Qwen3.5-4B", enable_thinking=False, **record),
+        config=QWEN35_4B_TUNED_CONFIG,
+    )
+
+
+def _writes_template(text: str) -> Callable[[Path], None]:
+    def write(out: Path) -> None:
+        (out / "chat_template.jinja").write_text(text, encoding="utf-8", newline="")
+
+    return write
+
+
+@pytest.mark.parametrize(
+    "recipe, pairs",
+    [("fp32", ["exclude_mtp=true"]), ("int4", ["algo_config=k_quant_last", "exclude_mtp=true"])],
+)
+def test_qwen35_is_built_without_its_mtp_head_by_the_alias_launcher(recipe, pairs):
+    from pathlib import PurePosixPath
+
+    argv = onnx_convert.builder_argv(
+        PurePosixPath("/m"), PurePosixPath("/o"), PurePosixPath("/c"), "cpu", recipe, "qwen-3.5"
+    )
+    assert argv[:2] == ["python", "-c"]
+    assert '{"Qwen3_5ForCausalLM": "Qwen3_5ForConditionalGeneration"}' in argv[2]
+    assert argv[3:] == [
+        "-i", "/m", "-o", "/o", "-p", recipe, "-e", "cpu", "-c", "/c", "--extra_options", *pairs,
+    ]  # fmt: skip
+    assert onnx_convert.recorded_argv("cpu", recipe, "qwen-3.5")[3:5] == ["-i", "<checkpoint>"]
+
+
+def test_every_other_family_is_built_by_the_module_as_before():
+    from pathlib import PurePosixPath
+
+    for family in ("gemma-3-text", "qwen-3", "lfm2", None):
+        argv = onnx_convert.builder_argv(
+            PurePosixPath("/m"), PurePosixPath("/o"), PurePosixPath("/c"), "cpu", "fp32", family
+        )
+        assert argv[:3] == ["python", "-m", BUILDER_MODULE]
+        assert "--extra_options" not in argv
+
+
+def _launch(code: str, architectures: list[str] | None) -> list[str] | None:
+    """Run `ALIAS_LAUNCHER` against a stand-in transformers and runpy: what the builder module,
+    loading its config, sees as the class (None where the config names none)."""
+    import sys
+    import types
+
+    seen: list[list[str] | None] = []
+    loaded: list[tuple[Any, ...]] = []
+
+    class AutoConfig:
+        @classmethod
+        def from_pretrained(cls, *args: Any, **kwargs: Any) -> Any:
+            loaded.append((args, kwargs))
+            return types.SimpleNamespace(
+                architectures=None if architectures is None else list(architectures)
+            )
+
+    def run_module(name: str, **kwargs: Any) -> None:
+        assert name == BUILDER_MODULE
+        assert kwargs == {"run_name": "__main__", "alter_sys": True}
+        config = sys.modules["transformers"].AutoConfig.from_pretrained(
+            "/m", trust_remote_code=False
+        )
+        assert loaded[-1] == (("/m",), {"trust_remote_code": False})
+        seen.append(config.architectures)
+
+    fake_transformers = types.SimpleNamespace(AutoConfig=AutoConfig)
+    fake_runpy = types.SimpleNamespace(run_module=run_module)
+    saved = {k: sys.modules.get(k) for k in ("transformers", "runpy")}
+    sys.modules["transformers"] = fake_transformers  # type: ignore[assignment]
+    sys.modules["runpy"] = fake_runpy  # type: ignore[assignment]
+    try:
+        exec(compile(code, "<launcher>", "exec"), {})
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    "given, seen",
+    [
+        (["Qwen3_5ForCausalLM"], ["Qwen3_5ForConditionalGeneration"]),
+        (["Qwen3_5ForConditionalGeneration"], ["Qwen3_5ForConditionalGeneration"]),
+        (["SomethingElse", "Qwen3_5ForCausalLM"], ["SomethingElse", "Qwen3_5ForCausalLM"]),
+        (["Qwen3_5ForCausalLM", "Extra"], ["Qwen3_5ForConditionalGeneration", "Extra"]),
+        ([], []),
+        (None, None),
+    ],
+)
+def test_the_launcher_renames_only_the_tuned_class_and_runs_the_builder(given, seen):
+    code = onnx_convert.builder_launcher("qwen-3.5")[2]
+    assert _launch(code, given) == seen
+
+
+def test_the_4bs_template_is_closed_into_the_08bs_byte_for_byte():
+    assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) == QWEN35_08B_TEMPLATE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        QWEN35_08B_TEMPLATE,
+        QWEN35_4B_TEMPLATE + "\n",
+        QWEN35_4B_TEMPLATE.replace("<|im_start|>", "<|im_begin|>", 1),
+        "{{ messages }}",
+    ],
+)
+def test_any_other_template_is_not_rewritten(text):
+    assert onnx_convert.thinking_off_template(text) is None
+
+
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_a_template_with_the_4bs_sha_but_not_its_block_is_not_rewritten(monkeypatch):
+    other = QWEN35_4B_TEMPLATE.replace(onnx_convert.QWEN35_THINKING_BLOCK, "{# other #}")
+    assert other != QWEN35_4B_TEMPLATE
+    monkeypatch.setattr(onnx_convert.models, "QWEN35_4B_TEMPLATE_SHA256", _sha(other))
+    assert onnx_convert.thinking_off_template(other) is None
+
+
+def test_a_template_cut_before_the_4bs_block_is_not_rewritten():
+    cut = QWEN35_4B_TEMPLATE.removesuffix(onnx_convert.QWEN35_THINKING_BLOCK)
+    assert cut + onnx_convert.QWEN35_CLOSED_BLOCK == QWEN35_08B_TEMPLATE
+    assert onnx_convert.thinking_off_template(cut) is None
+
+
+@pytest.fixture
+def root_home(monkeypatch):
+    monkeypatch.setattr(onnx_convert, "_one_name_homes", lambda: frozenset({b"/root"}))
+
+
+@pytest.mark.parametrize(
+    "content, named",
+    [
+        (b'{"vocab": {"/root": 13685}}', False),
+        (b"\x1a>/model/layers.3/attn/q_rotary/MRotaryEmbedding/root_input/Cast/output_0", False),
+        (b'{"path": "/root/w/q08/tuned/model"}', True),
+        (b'{"path": "/root\\\\cache"}', True),
+    ],
+)
+def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, root_home, content, named):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    _, found = onnx_convert.digest_and_search(f, [b"/root"])
+    assert (found == [b"/root"]) is named
+
+
+@pytest.mark.parametrize(
+    "content, named",
+    [
+        (b'"/home/me"', True),
+        (b"/home/me/x", True),
+        (b"\x0a\x08/home/meB\x12", True),
+        (b"/home/me", True),
+        (b"/home/m", False),
+    ],
+)
+def test_a_longer_path_is_named_wherever_it_is(tmp_path, root_home, content, named):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    _, found = onnx_convert.digest_and_search(f, [b"/home/me"])
+    assert bool(found) is named
+
+
+@pytest.mark.parametrize(
+    "needle, content",
+    [
+        (b"ckpts/q08", b'{"_name_or_path": "ckpts/q08"}'),
+        (b"/data", b'{"_name_or_path": "/data"}'),
+        (b"D:\\data", b"\x0aD:\\dataB"),
+        (b"C:\\Users\\me", b"\x0aC:\\Users\\meB"),
+        (b"C:\\\\Users\\\\me", b'{"p": "C:\\\\Users\\\\me"}'),
+    ],
+)
+def test_a_path_that_is_not_a_one_name_home_is_named_wherever_it_is(
+    tmp_path, root_home, needle, content
+):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
+
+
+@pytest.mark.parametrize(
+    "paths, expected",
+    [
+        ([PurePosixPath("/root")], {b"/root"}),
+        ([PurePosixPath("/home/me")], set()),
+        ([PurePosixPath("/")], set()),
+        # a home that links elsewhere: each spelling judged by itself
+        ([PurePosixPath("/root"), PurePosixPath("/home/alice")], {b"/root"}),
+        ([PurePosixPath("/home/alice"), PurePosixPath("/root")], {b"/root"}),
+        ([PureWindowsPath("C:\\")], set()),
+        ([PureWindowsPath("C:\\root")], set()),
+        ([PureWindowsPath("C:\\Users\\me")], set()),
+    ],
+)
+def test_only_a_posix_folder_of_one_name_needs_a_path_below_it(paths, expected):
+    assert onnx_convert.one_name_posix_paths(paths) == expected
+
+
+class _LinkedHome:
+    @staticmethod
+    def absolute() -> PurePosixPath:
+        return PurePosixPath("/home/alice")
+
+    @staticmethod
+    def resolve() -> PurePosixPath:
+        return PurePosixPath("/root")
+
+
+def test_a_home_that_links_to_root_gives_root_its_exception(monkeypatch):
+    monkeypatch.setattr(onnx_convert.Path, "home", classmethod(lambda cls: _LinkedHome()))
+    assert onnx_convert._one_name_homes() == {b"/root"}
+
+
+def test_no_needles_reads_no_home(tmp_path, monkeypatch):
+    def no_home() -> frozenset[bytes]:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(onnx_convert, "_one_name_homes", no_home)
+    f = tmp_path / "f"
+    f.write_bytes(b"/root")
+    assert onnx_convert.digest_and_search(f, ())[1] == []
+
+
+@pytest.mark.parametrize("split", [1, 3, 5, 6])
+@pytest.mark.parametrize("named", [True, False])
+def test_a_path_split_across_chunks_is_decided_by_the_byte_after_it(
+    tmp_path, monkeypatch, root_home, split, named
+):
+    """`split` bytes of `/root` and the byte after it lie in the first 16-byte chunk: the
+    chunk ends inside the needle, right after it, or right after the byte that decides it."""
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    needle = b"/root"
+    pad = b"x" * (16 - split)
+    after = b"/" if named else b"_"
+    f = tmp_path / "f"
+    f.write_bytes(pad + needle + after + b"y" * 20)
+    digest, found = onnx_convert.digest_and_search(f, [needle])
+    assert bool(found) is named
+    assert digest.bytes == len(pad) + len(needle) + 1 + 20
+
+
+@pytest.mark.parametrize("pad", [0, 11, 16, 27])
+def test_a_one_name_home_at_the_end_of_the_file_is_not_named(tmp_path, monkeypatch, root_home, pad):
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * pad + b"/root")
+    assert onnx_convert.digest_and_search(f, [b"/root"])[1] == []
+
+
+@pytest.mark.parametrize("split", [1, 4, 10, 11])
+def test_a_longer_path_split_across_chunks_is_named(tmp_path, monkeypatch, split):
+    """`split` bytes of an 11-byte path lie in the first 16-byte chunk; at 11 the path ends
+    right at the chunk's end and is decided in the next window."""
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    needle = b"C:\\Users\\me"
+    assert len(needle) == 11
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * (16 - split) + needle + b"y" * 20)
+    assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
+
+
+def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):
+    monkeypatch.setattr(onnx_convert, "QWEN35_SMALL_TEMPLATE_SHA256", "0" * 64)
+    assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) is None
+
+
+def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder(run, tmp_path):
+    run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
+    result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    for variant in ("cpu-fp32", "webgpu-fp32"):
+        folder = tmp_path / "out" / variant
+        assert (folder / "chat_template.jinja").read_bytes() == QWEN35_08B_TEMPLATE.encode()
+        assert "Qwen/Qwen3.5-0.8B's template byte for byte" in _detail_of(
+            result, f"onnx template {variant}"
+        )
+        report, _ = _report(tmp_path, variant)
+        assert report["builder"]["options"] == ["--extra_options", "exclude_mtp=true"]
+        assert report["builder"]["argv"][:2] == ["python", "-c"]
+        assert report["builder"]["argv"][-2:] == ["--extra_options", "exclude_mtp=true"]
+        assert report["family"] == "qwen-3.5"
+        assert onnx_convert.QWEN35_LATER_TURNS in report["limitations"]
+        assert "exclude_mtp=true" in _detail_of(result, f"onnx build {variant}")
+    assert all(b["argv"][:2] == ["python", "-c"] for b in run.builds)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        QWEN35_4B_TEMPLATE.replace("\n", "\r\n").encode("utf-8"),
+        QWEN35_4B_TEMPLATE.encode("utf-8") + b"\n",
+    ],
+)
+def test_a_template_not_the_4bs_bytes_is_left_to_the_probe(run, tmp_path, written):
+    run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(written)
+    result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == written
+    assert "onnx template cpu-fp32" not in _checks(result)
+
+
+def test_a_template_that_is_not_utf8_fails_its_check(run, tmp_path):
+    run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(b"\xff\xfe{{")
+    result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert _checks(result)["onnx template cpu-fp32"] == "failed"
+    assert "could not be read" in _detail_of(result, "onnx template cpu-fp32")
+
+
+def test_a_4b_trained_with_thinking_on_keeps_the_builders_template(run, tmp_path):
+    run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
+    model = _checkpoint(
+        tmp_path,
+        _record(base_model="Qwen/Qwen3.5-4B", enable_thinking=True),
+        config=QWEN35_4B_TUNED_CONFIG,
+    )
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    folder = tmp_path / "out" / "cpu-fp32"
+    assert (folder / "chat_template.jinja").read_bytes() == QWEN35_4B_TEMPLATE.encode()
+    assert "onnx template cpu-fp32" not in _checks(result)
+
+
+def test_the_probe_renders_the_reference_with_the_trained_setting(run, tmp_path):
+    run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
+    run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
+    assert run.probe_specs and all(s["enable_thinking"] is False for s in run.probe_specs)
+
+
+def test_a_checkpoint_trained_with_its_thinking_unset_keeps_the_builders_template(run, tmp_path):
+    run.on_build = _writes_template(QWEN35_4B_TEMPLATE)
+    model = _checkpoint(
+        tmp_path, _record(base_model="Qwen/Qwen3.5-4B"), config=QWEN35_4B_TUNED_CONFIG
+    )
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    folder = tmp_path / "out" / "cpu-fp32"
+    assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == QWEN35_4B_TEMPLATE
+    assert "onnx template cpu-fp32" not in _checks(result)
+
+
+def test_a_base_qwen35_is_sized_from_its_text_config(run, tmp_path):
+    model = _checkpoint(tmp_path, None, name="Qwen3.5-0.8B", config=QWEN35_08B_BASE_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_tuned_2b_is_taken(run, tmp_path):
+    config = {**QWEN35_4B_TUNED_CONFIG, "hidden_size": 2048, "num_hidden_layers": 24}
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3.5-2B"), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert onnx_convert.size_of("Qwen/Qwen3.5-2B").name == "Qwen3.5-2B"
+
+
+def test_another_familys_text_config_is_not_read(run, tmp_path):
+    config = {**GEMMA_CONFIG, "text_config": {"hidden_size": 1, "num_hidden_layers": 1}}
+    model = _checkpoint(tmp_path, _record(), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_tuned_qwen35_whose_text_config_is_not_an_object_is_sized_from_the_top(run, tmp_path):
+    config = {**QWEN35_4B_TUNED_CONFIG, "text_config": "not an object"}
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3.5-4B"), config=config)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_qwen35_name_no_rule_claims_is_refused_for_its_size():
+    said = onnx_convert.family_refusal(None, "someone/my-qwen3.5-omni")
+    assert said is not None and "has not been built for this size" in said
+
+
+def test_a_qwen35_whose_text_config_is_another_size_is_refused(run, tmp_path):
+    config = {**QWEN35_08B_BASE_CONFIG, "text_config": {
+        "model_type": "qwen3_5_text", "hidden_size": 2560, "num_hidden_layers": 32}}  # fmt: skip
+    model = _checkpoint(tmp_path, None, name="Qwen3.5-0.8B", config=config)
+    _refused(run, run_onnx_export(_request(model, tmp_path)), "it is not that model")

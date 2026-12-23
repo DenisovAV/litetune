@@ -398,16 +398,36 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   decodes. What a recipe costs is verify's to say; none is refused for it.
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M, -1.2B-Instruct,
-  -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, and LFM2-700M, -2.6B and -2.6B-Exp,
-  from a local directory, each checked
+  -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and -2.6B-Exp, and
+  Qwen3.5-0.8B, -2B and -4B, from a local directory, each checked
   against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
-  declarations (onnxruntime-genai's template engine fails on tools), Qwen 3.5, Gemma 4
+  declarations (onnxruntime-genai's template engine fails on tools), Qwen3.5-9B, -27B and
+  -35B-A3B (not built at those sizes), Gemma 4
   and Nemotron 3.5 Bolt (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
   pre-rendered prompts, and Granite 4.1, which has no rule on this path and has not
-  been tried on it. The reasons for MiniCPM5, FunctionGemma, Qwen 3.5 and Gemma 4 were
+  been tried on it. The reasons for MiniCPM5, FunctionGemma and Gemma 4 were
   observed on 2026-12-06 ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
+- **Qwen 3.5.** A checkpoint `tune` wrote names its class `Qwen3_5ForCausalLM`, and
+  onnxruntime-genai 0.20.0's builder takes Qwen 3.5 only as `Qwen3_5ForConditionalGeneration`,
+  so convert starts the builder with the class renamed in the config it loads, in memory; the
+  checkpoint's files are not changed. Every Qwen 3.5 folder is built without the
+  multi-token-prediction head (`exclude_mtp=true`), which a tuned checkpoint does not carry.
+  onnxruntime-genai's `apply_chat_template` takes no template variables, so a folder cannot be
+  told `enable_thinking: false`. For a 4B that `tune` trained with thinking off, where the
+  builder copied the 4B's published template byte for byte, convert writes the 0.8B's template
+  into the folder: it differs from the 4B's only in the generation prompt, which it ends with a
+  closed think block, and it renders the 4B's prompts as they were trained. `convert.json`
+  records that as a check. Any other template, and a 4B with thinking left on, keeps the
+  template the builder wrote, and the probe then says whether it renders as training did.
+  verify stops the reference at `<|im_end|>`, where the folder stops. The template renders an
+  earlier assistant reply without the think block its generation prompt began that reply with
+  (an empty one when thinking is off), so an app that appends each new turn to the ids it has
+  already fed feeds a history that rendering the whole conversation does not produce;
+  `convert.json` says so, and verify measures single-turn prompts. A home folder of one name,
+  `/root` on Linux, counts as named in a folder only where a path below it follows: Qwen 3.5's
+  vocabulary has the token `/root`.
 - **Nothing local in the folder.** A tuned Gemma 3's `tokenizer_config.json` reached the
   builder's folder with the absolute path of its tokenizer model (`vocab_file`); convert
   removes that key, and refuses to publish a folder in which any file names a local path it
@@ -455,6 +475,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
   0.02 to 0.03
   ([MEASUREMENTS.md](../MEASUREMENTS.md#onnx-folders-per-execution-provider)).
+  Banking77 fine-tunes of Qwen3.5-0.8B, -2B and -4B, 300 held-out rows, on a Mac's CPU and
+  WebGPU and, tuned again, on CUDA on an NVIDIA A100: fp32 on the Mac and fp16 on CUDA gave the
+  reference's text on every row, and the one cost that resolved is int4's on the A100's 0.8B,
+  +0.0267 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
   are not refused on Windows, and none has been run there. On a Panther Lake
