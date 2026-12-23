@@ -327,6 +327,32 @@ def make_recoverable(
     return q, changed
 
 
+# float16's least normal value: the scale a block whose codes are all 0 is given where its
+# weight has no positive scale to lend it (`int4_scales`). Any positive scale gives back 0.
+LEAST_NORMAL_FP16 = np.float16(2.0**-14)
+
+
+def zero_scale_blocks(
+    scales: np.ndarray, codes: np.ndarray, block: int
+) -> tuple[np.ndarray, np.ndarray, np.float16]:
+    """A blockwise int4 weight's blocks stored with a scale of 0, of them the ones whose every
+    code is 0, and the scale those can be given: (zero, silent zero, scale).
+
+    `scales` is the weight's (rows, cols / block) float16 scales and `codes` its INT4 data as
+    the file packs it, (rows, cols / 2) bytes, two codes a byte: a block's codes are block / 2
+    bytes of its row, all 0 exactly when its codes are. The scale is the least positive one
+    of the weight, `LEAST_NORMAL_FP16` where it has none.
+    """
+    scales = np.asarray(scales)
+    rows, count = scales.shape
+    held = np.asarray(codes, dtype=np.uint8).reshape(rows, count, block // 2)
+    zero = scales == 0
+    silent = ~(held != 0).any(axis=2)
+    positive = scales[scales > 0]
+    fill = np.float16(positive.min()) if positive.size else LEAST_NORMAL_FP16
+    return zero, zero & silent, fill
+
+
 def unpack_int4(raw: np.ndarray, count: int) -> np.ndarray:
     """INT4 tensor data as the file packs it: two per byte, the low nibble first."""
     raw = np.asarray(raw, dtype=np.uint8)

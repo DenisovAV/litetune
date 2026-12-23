@@ -192,7 +192,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
-| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35], [4B][measurements/qwen35-4b-with-thinking-off] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
 | Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | LFM2.5 230M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
@@ -207,7 +207,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
 
 Tool calls through the runtime (`--declarations`): FunctionGemma, Gemma 4 E2B, E4B and 31B,
-Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B and 2B, LFM2.5 350M, 1.2B
+Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5 350M, 1.2B
 Instruct and 1.2B Thinking, and LFM2 700M, 2.6B and 2.6B Exp. The other rows record no call
 format: [Tool calling through the runtime][tasks/tool-calling-through-the-runtime].
 
@@ -228,13 +228,13 @@ A robot policy is not a language model: what each path takes is under
 
 ## Status
 
-> Measured end to end on twenty-one language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twenty-two language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twenty-one language models measured so far — that is the gap most worth closing.
+than the twenty-two language models measured so far — that is the gap most worth closing.
 How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License
@@ -264,6 +264,7 @@ Apache 2.0.
 [measurements/the-two-qwen-families-one-size-up]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#the-two-qwen-families-one-size-up
 [measurements/a-lora-on-a-4-bit-base-qlora]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
+[measurements/qwen35-4b-with-thinking-off]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#qwen35-4b-with-thinking-off
 [measurements/liquidai-lfm25]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b

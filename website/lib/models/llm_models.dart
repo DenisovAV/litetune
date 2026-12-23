@@ -304,6 +304,23 @@ class LlmModels extends StatelessComponent {
       ],
     ),
     (
+      name: 'Qwen3.5 4B',
+      slug: 'qwen3-5-4b',
+      formats: [ModelFormat.litertLm],
+      how: 'exact-text scoring, 300 held-out rows',
+      what:
+          '4B parameters, text only. Its own chat template opens a think '
+          'block by default, so litetune trains, converts and verifies it '
+          'with thinking off, and its bundle carries the edited Qwen 3.5 '
+          'template that closes the block.',
+      hubId: 'Qwen/Qwen3.5-4B',
+      revision: '851bf6e8',
+      anchor: 'qwen35-4b-with-thinking-off',
+      runtimes: [
+        (target: RunTarget.cpu, anchor: 'qwen35-4b-with-thinking-off'),
+      ],
+    ),
+    (
       name: 'MiniCPM5 1B',
       slug: 'minicpm5-1b',
       formats: [ModelFormat.litertLm],

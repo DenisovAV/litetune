@@ -205,13 +205,24 @@ def calibration_source(
     return CalibrationSource(None, None, f"no {FROM_FLAG}, and {detail}")
 
 
-def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
+def _thinking_of(model: str | Path, base_model: str | None = None) -> dict[str, Any]:
+    """The `enable_thinking` the checkpoint's prompts are rendered with, as `tune`
+    rendered them (`models.trained_thinking`): absent where nothing sets one, and a
+    prompt the template does not render ignores it (`render_prompt`)."""
+    thinking = models.trained_thinking(str(model), base_model)
+    return {} if thinking is None else {"enable_thinking": thinking}
+
+
+def rendering_of(
+    model: str, prompt_mode: str | None, base_model: str | None = None
+) -> dict[str, Any]:
     """How training rendered a row, for the GPTQ step to render its rows the same way.
 
     From `tune`'s config beside the checkpoint: the prompt mode, the tool declarations the
     template was given and the call probe (`tune.build_examples`). Without it, the mode the
     checkpoint's `litetune.json` records and no declarations; with no mode at all the step
-    uses the chat template when the tokenizer has one.
+    uses the chat template when the tokenizer has one. `base_model` is `--base-model`, which
+    names the size of a checkpoint whose path may not (`models.trained_thinking`).
     """
     records, _ = _tune_records(Path(model))
     config = next((r for p, r in records if p.name == TRAIN_CONFIG), None)
@@ -220,6 +231,9 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "runtime_rendered": config["prompt_mode"] == PromptMode.RUNTIME_RENDERED.value,
             "tools": config.get("tools"),
             "call_probe": config.get("call_probe"),
+            # The checkpoint's own record, not the config beside it, which a copied
+            # checkpoint may have outlived (`models.trained_thinking`).
+            **_thinking_of(model, base_model),
             "source": TRAIN_CONFIG,
         }
     if prompt_mode in [m.value for m in PromptMode]:
@@ -227,9 +241,16 @@ def rendering_of(model: str, prompt_mode: str | None) -> dict[str, Any]:
             "runtime_rendered": prompt_mode == PromptMode.RUNTIME_RENDERED.value,
             "tools": None,
             "call_probe": None,
+            **_thinking_of(model, base_model),
             "source": models.PROVENANCE_NAME,
         }
-    return {"runtime_rendered": None, "tools": None, "call_probe": None, "source": None}
+    return {
+        "runtime_rendered": None,
+        "tools": None,
+        "call_probe": None,
+        **_thinking_of(model, base_model),
+        "source": None,
+    }
 
 
 @dataclass
@@ -975,9 +996,11 @@ def rows_of(path):
     return rows
 
 
-def generated_rows(tok, model, torch, gen, rows, out):
+def generated_rows(tok, model, torch, gen, rows, out, enable_thinking=None):
     "Rows the model writes itself: a user turn sampled where its chat template opens one, then "
-    "its reply to that turn. Written to `out` as JSONL, prompt and completion, as training reads."
+    "its reply to that turn, prompted as training renders it (`enable_thinking`, where the "
+    "family's rule sets one). Written to `out` as JSONL, prompt and completion, as training reads."
+    context = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
     marker = "⁣LITETUNE-CALIBRATION⁣"
     text = tok.apply_chat_template([{"role": "user", "content": marker}], tokenize=False)
     if not isinstance(text, str) or text.count(marker) != 1:
@@ -1018,7 +1041,7 @@ def generated_rows(tok, model, torch, gen, rows, out):
     asked = [a for a in asked if a]
     replies = sample(
         [tok.apply_chat_template([{"role": "user", "content": a}], tokenize=False,
-                                 add_generation_prompt=True) for a in asked],
+                                 add_generation_prompt=True, **context) for a in asked],
         gen["max_new_completion"],
     )
     made = [{"prompt": a, "completion": r} for a, r in zip(asked, replies) if r]
@@ -1032,7 +1055,7 @@ def calibration_ids(tok, rows, rendering, max_tokens):
     "Each row as training tokenized it (`build_examples`), cut to `max_tokens`."
     examples, _, _, terminator = build_examples(
         tok, rows, 1 << 30, rendering["runtime_rendered"], rendering.get("tools"),
-        rendering.get("call_probe"),
+        rendering.get("call_probe"), rendering.get("enable_thinking"),
     )
     return [list(ids)[:max_tokens] for ids, _ in examples], terminator
 
@@ -1111,7 +1134,10 @@ def main(spec_path, result_path):
     if rows is None:
         gen = spec["generate"]
         try:
-            rows = generated_rows(tok, model, torch, gen, spec["rows"], gen["out"])
+            rows = generated_rows(
+                tok, model, torch, gen, spec["rows"], gen["out"],
+                spec["rendering"].get("enable_thinking"),
+            )
         except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
             failed("the model could not write its own calibration rows", exc)
         generated = {"asked": spec["rows"], "kept": len(rows), "file": gen["out"],

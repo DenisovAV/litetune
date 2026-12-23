@@ -18,7 +18,7 @@ what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 
 One row per family and size litetune has rules for, and what each path accepts
 as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
-with that checkpoint's conversion cost; the twenty-one are listed under
+with that checkpoint's conversion cost; the twenty-two are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
@@ -36,7 +36,7 @@ with that checkpoint's conversion cost; the twenty-one are listed under
 | Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | Qwen2.5 0.5B Instruct | [yes][measurements/a-fifth-family-and-the-first-where-channelwise-four-bits-answered] | yes | yes | attention, MLP | yes | no | no |
 | Qwen2.5 1.5B Instruct | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
-| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
+| Qwen 3.5 | [0.8B and 2B][measurements/three-more-families-granite-41-minicpm5-and-qwen-35], [4B][measurements/qwen35-4b-with-thinking-off] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
 | MiniCPM5 1B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | yes | no | no |
 | Granite 4.1 3B | [yes][measurements/three-more-families-granite-41-minicpm5-and-qwen-35] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
 | LFM2.5 230M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
@@ -57,11 +57,8 @@ with that checkpoint's conversion cost; the twenty-one are listed under
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
   block-32 weights computed by GPTQ and the embedding table at int4 too
-  ([int4 by GPTQ](formats.md#int4-by-gptq)). Qwen 3.5's block-32 int4 recipes are
-  refused, since such a bundle did not open on LiteRT-LM 0.20.0's CPU, and the
-  channelwise `dynamic_wi4_afp32` opens; LFM2.5-2.6B's int4 bundle is written and does not
-  load ([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4),
-  [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). LFM2.5-2.6B's int4 bundle is written and does
+  not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
   a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
   checkpoint and a LoRA adapter, whatever its family: train with bare prompts
@@ -74,8 +71,9 @@ with that checkpoint's conversion cost; the twenty-one are listed under
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
   Qwen3 0.6B, 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
   smaller ones' chat templates byte for byte, and Qwen3.5-0.8B and -2B, whose chat template
-  is the 0.8B's byte for byte; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
-  LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B and Qwen3.5-0.8B are measured. Every other model records no call format
+  is the 0.8B's byte for byte, and -4B, -9B, -27B and -35B-A3B, whose template renders as the
+  0.8B's with thinking off, as they are trained; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
+  LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and Qwen3.5-4B are measured. Every other model records no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** is session-level LoRA on a `.litertlm` base, not how `tune --method lora`
   adapts a model: with the default merged delivery, LFM2 and LFM2.5 train all eight of their
@@ -559,6 +557,7 @@ float32 bundle 0.0183 below it.
 [measurements/the-two-qwen-families-one-size-up]: ../MEASUREMENTS.md#the-two-qwen-families-one-size-up
 [measurements/a-lora-on-a-4-bit-base-qlora]: ../MEASUREMENTS.md#a-lora-on-a-4-bit-base-qlora
 [measurements/three-more-families-granite-41-minicpm5-and-qwen-35]: ../MEASUREMENTS.md#three-more-families-granite-41-minicpm5-and-qwen-35
+[measurements/qwen35-4b-with-thinking-off]: ../MEASUREMENTS.md#qwen35-4b-with-thinking-off
 [measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: ../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: ../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b

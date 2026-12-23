@@ -2324,12 +2324,12 @@ class _Tokenizer:
         return {"input_ids": ([2] if add_special_tokens else []) + ids}
 
     def apply_chat_template(
-        self, messages, tokenize=False, add_generation_prompt=False, tools=None
+        self, messages, tokenize=False, add_generation_prompt=False, tools=None, **context
     ):
         # Logged, not just rendered: the question these tests answer is whether
         # the declarations reached the template at all, and a rendered string
         # cannot distinguish "none were passed" from "an empty list was".
-        _log({"event": "chat_template", "tools": tools})
+        _log({"event": "chat_template", "tools": tools, **context})
         declarations = "".join("decl:" + t["function"]["name"] + " " for t in (tools or []))
         return declarations + "user " + messages[0]["content"]
 
@@ -4213,6 +4213,34 @@ def test_the_checkpoint_records_the_attention_it_was_trained_with(request_for, s
     assert sidecar["attn_implementation"] == attention
 
 
+@pytest.mark.parametrize("thinking", [False, True, None])
+def test_the_checkpoint_records_the_thinking_it_was_trained_with(
+    request_for, stub_env, bare_train_data, monkeypatch, thinking
+):
+    """`convert` and `verify` read it back (`models.trained_thinking`); a checkpoint
+    trained without one records none."""
+    import litetune.tune as tune_module
+
+    monkeypatch.setattr(tune_module, "rule_thinking", lambda model: thinking)
+    request = request_for(data=bare_train_data, prompt_mode=PromptMode.RUNTIME_RENDERED)
+    decision = decide_prompt_mode(
+        [row.prompt for row in read_rows(request.data)], request.prompt_mode
+    )
+    proc = run_real_script(request, stub_env, decision=decision)
+    assert proc.returncode == 0, proc.stderr
+
+    sidecar = json.loads((request.model_dir / "litetune.json").read_text(encoding="utf-8"))
+    rendered = [e for e in stub_log(stub_env) if e["event"] == "chat_template"]
+    # The first render is `turn_terminator`'s; every one after it is a training row.
+    assert len(rendered) > 1
+    if thinking is None:
+        assert "enable_thinking" not in sidecar
+        assert all("enable_thinking" not in e for e in rendered)
+    else:
+        assert sidecar["enable_thinking"] is thinking
+        assert all(e["enable_thinking"] is thinking for e in rendered[1:])
+
+
 def test_the_training_script_refuses_a_prompt_mode_it_was_not_given():
     """`spec["prompt_mode"] == "runtime_rendered"` read a missing mode as
     prerendered -- silently training the other convention, which is the failure
@@ -4292,7 +4320,9 @@ def test_that_refusal_does_not_fire_on_a_family_with_no_tool_channel(
     )
 
     result = run_tune(
-        request_for(model="Qwen/Qwen3.5-4B", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED)
+        request_for(
+            model="Qwen/Qwen3.5-0.8B-Base", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
     )
 
     failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
@@ -4516,12 +4546,13 @@ def test_declarations_for_a_family_litetune_records_no_tool_channel_for_are_refu
     """Found in review: a Qwen split trained with --declarations carried a
     declaration turn in every training prompt, rendered in a way nothing here
     had measured Qwen's runtime to render -- so the candidate would be measured
-    on a prompt it was not trained on. Qwen 3.5 records none still."""
+    on a prompt it was not trained on. A Qwen 3.5 checkpoint whose template is unread, the
+    -Base builds among them, records none still."""
     data, declarations = _functiongemma_split(tmp_path, lambda i: f"answer {i}")
 
     result = run_tune(
         request_for(
-            model="Qwen/Qwen3.5-4B",
+            model="Qwen/Qwen3.5-0.8B-Base",
             data=data,
             prompt_mode=PromptMode.RUNTIME_RENDERED,
             declarations=declarations,

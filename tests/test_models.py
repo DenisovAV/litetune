@@ -1113,6 +1113,16 @@ class FakeToolchain:
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "python" and str(args[1]).endswith("litetune_int4_scales.py"):
+            # The int4 block scales script (`int4_scales.SCRIPT`): a bundle with no int4 block
+            # stored with a scale of 0. tests/test_int4_scales.py drives the script itself.
+            Path(args[3]).write_text(
+                json.dumps(
+                    {"tensors": [], "unmendable": [], "unread": [], "read": 1, "written": False}
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == "python" and str(args[1]).endswith("repack.py"):
             # This fake has no export environment to run the repack script in:
             # the repack reports that and the export stays a passed, CPU-only one.
@@ -1782,7 +1792,7 @@ def test_the_one_family_whose_tool_path_was_measured_carries_it():
     assert renders_declarations_for(FUNCTIONGEMMA) == (True, fg.reason)
 
 
-@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-4B", "google/gemma-3-270m-it"])
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.5-0.8B-Base", "google/gemma-3-270m-it"])
 def test_a_family_with_an_entry_and_no_measured_format_says_so(model):
     """Why the answer has three states rather than two.
 

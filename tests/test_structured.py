@@ -1406,7 +1406,7 @@ def test_the_driver_main_sends_the_spec_schema_with_every_prompt(monkeypatch, tm
 
     seen: list[Any] = []
 
-    def record(engine, runtime_rendered, index, prompt, out, *args):
+    def record(engine, runtime_rendered, index, prompt, out, *args, **kwargs):
         # picture, sampler, clip, lora, schema, thinking
         seen.append(args[4])
         out.write(json.dumps({"index": index, "text": "{}"}) + "\n")

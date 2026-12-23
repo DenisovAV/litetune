@@ -821,6 +821,9 @@ def runtime_environment():
     env.filters["rstrip"] = lambda s, chars=None: minijinja_str(s).rstrip(chars)
     # MiniJinja's own, where Jinja2 has none or reads them otherwise.
     env.filters["string"] = minijinja_str
+    # MiniJinja's `safe` takes its argument as a string (`ArgType for String`) and marks it
+    # safe; with no autoescape a safe string prints as the string, and is one (`is string`).
+    env.filters["safe"] = minijinja_str
     env.filters["split"] = _split
     env.filters["trim"] = lambda s, chars=None: minijinja_str(s).strip(chars)
     env.filters["join"] = _join
@@ -860,8 +863,8 @@ def runtime_environment():
 VOUCHED_FILTERS = frozenset(
     {
         "d", "default", "dictsort", "first", "items", "join", "last", "length", "list",
-        "lower", "lstrip", "map", "replace", "rstrip", "split", "string", "tojson", "trim",
-        "upper",
+        "lower", "lstrip", "map", "replace", "rstrip", "safe", "split", "string", "tojson",
+        "trim", "upper",
     }
 )
 VOUCHED_TESTS = frozenset(

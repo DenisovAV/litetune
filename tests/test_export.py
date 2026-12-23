@@ -32,7 +32,7 @@ from conftest import (
     run_compose_script,
 )
 
-from litetune import envs, metrics, models, onnx_convert, onnx_verify, template_checks
+from litetune import envs, int4_scales, metrics, models, onnx_convert, onnx_verify, template_checks
 from litetune import export as export_module
 from litetune.checks import Check, Outcome
 from litetune.cli import summarise_convert
@@ -195,6 +195,10 @@ class FakeToolchain:
     # of running it.
     conversation_returncode: int | None = None
     conversation_result: str | None = None
+    # The int4 block scales script's report (`int4_scales.SCRIPT`), and its exit code: by
+    # default a bundle with no int4 block stored with a scale of 0.
+    scales_report: dict | None = None
+    scales_returncode: int = 0
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         self.calls.append(Call(argv=list(args), timeout=timeout, kwargs=dict(kwargs)))
@@ -213,6 +217,16 @@ class FakeToolchain:
             return self._compose(args, timeout)
         if args[0] == "python" and str(args[1]).endswith("conversation_template.py"):
             return self._conversation(args, timeout)
+        if args[0] == "python" and str(args[1]).endswith(int4_scales.SCRIPT_NAME):
+            report = self.scales_report or {
+                "tensors": [],
+                "unmendable": [],
+                "unread": [],
+                "read": 1,
+                "written": False,
+            }
+            Path(args[3]).write_text(json.dumps(report), encoding="utf-8")
+            return subprocess.CompletedProcess(args, self.scales_returncode, "", "")
         assert args[:2] == ["litert-torch", "export_hf"], args
         flags = dict(a.removeprefix("--").split("=", 1) for a in args[2:] if "=" in a)
         run = self.runs.get(flags["quantization_recipe"], self.default)
@@ -5351,3 +5365,222 @@ def test_a_linked_output_root_is_written_under_the_folder_it_points_at(toolchain
     result = run_export(request)
     assert len(result.succeeded) == 1
     assert result.succeeded[0].artifact.parent == disk.resolve() / "weight_only_wi8_afp32"
+
+
+QWEN35_4B_TEMPLATE = (
+    Path(__file__).parent / "fixtures" / "qwen3.5-4b-851bf6e.chat_template.jinja"
+).read_text(encoding="utf-8")
+
+
+def _qwen35_4b_trained(tmp_path: Path, thinking: bool | None = False) -> str:
+    """A Qwen3.5-4B checkpoint `tune` wrote runtime_rendered with `thinking` recorded
+    (none recorded for `None`, as before litetune handed the template it), without
+    declarations."""
+    checkpoint = tmp_path / "Qwen3.5-4B-tuned"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5_text", "architectures": ["Qwen3_5ForCausalLM"]}),
+        encoding="utf-8",
+    )
+    (checkpoint / models.PROVENANCE_NAME).write_text(
+        json.dumps(
+            {
+                "base_model": "Qwen/Qwen3.5-4B",
+                "prompt_mode": "runtime_rendered",
+                "declarations_sha256": None,
+                **({} if thinking is None else {"enable_thinking": thinking}),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(checkpoint)
+
+
+def test_a_qwen35_4b_bundle_carries_a_template_that_closes_the_think_block(
+    toolchain, qwen_request, tmp_path
+):
+    """Its own template opens a think block when enable_thinking is undefined, and it is
+    trained with thinking off (`ModelRules.enable_thinking`): the bundle carries Qwen 3.5's
+    canonical template, whose default renders what was trained and which holds a
+    conversation."""
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+
+    result = run_export(qwen_request(model=_qwen35_4b_trained(tmp_path)))
+
+    check = _chat_template_check(result)
+    assert check.outcome is Outcome.PASSED, check.detail
+    assert check.observed["chosen"] == "canonical"
+    assert check.observed["enable_thinking"] is False
+    assert "rendering enable_thinking undefined as False" in check.detail
+    assert result.chat_template is not None
+    assert result.chat_template.canonical == models.QWEN35_CANONICAL_TEMPLATE
+
+
+def test_a_qwen35_4b_tuned_before_the_setting_carries_its_own_template(
+    toolchain, qwen_request, tmp_path
+):
+    """A checkpoint whose record holds no setting was trained on the prompt rendered without
+    one, a think block open: the canonical template renders 32 of the single turns otherwise,
+    and the bundle carries the checkpoint's own."""
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+
+    result = run_export(qwen_request(model=_qwen35_4b_trained(tmp_path, thinking=None)))
+
+    check = _chat_template_check(result)
+    assert check.outcome is Outcome.PASSED, check.detail
+    assert check.observed["chosen"] not in (None, "canonical"), check.detail
+    assert "enable_thinking" not in check.observed
+    assert result.exports and all(e.ok for e in result.exports)
+
+
+def test_an_untuned_qwen35_4b_bundle_carries_the_canonical_template(
+    toolchain, qwen_request, tmp_path
+):
+    """The base itself, no record: its rule renders it with thinking off, and its own
+    template is one `CANONICAL_UPSTREAM` accepts the canonical template for."""
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+
+    result = run_export(qwen_request(model="Qwen/Qwen3.5-4B"))
+
+    check = _chat_template_check(result)
+    assert check.outcome is Outcome.PASSED, check.detail
+    assert check.observed["chosen"] == "canonical"
+    assert check.observed["enable_thinking"] is False
+
+
+# ---------------------------------------------------------------------------
+# int4 blocks stored with a scale of 0 (`int4_scales`)
+# ---------------------------------------------------------------------------
+
+
+def _scale_calls(toolchain):
+    return [
+        c
+        for c in toolchain.calls
+        if c.argv[0] == "python" and c.argv[1].endswith(int4_scales.SCRIPT_NAME)
+    ]
+
+
+def test_a_block_int4_bundle_has_its_zero_scales_given_and_says_so(toolchain, request_for):
+    toolchain.scales_report = {
+        "tensors": [{"tensor": "layer0/in_proj_qkv", "blocks": 448, "rows": 14, "set_to": 0.00116}],
+        "unmendable": [],
+        "unread": [],
+        "written": True,
+    }
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.PASSED, export.check.detail
+    assert len(_scale_calls(toolchain)) == 1
+    assert "448 int4 blocks in 1 weights were stored with a scale of 0" in export.check.detail
+    recorded = export.as_dict()["int4"]["zero_scales"]
+    assert recorded["passed"] is True and recorded["blocks"] == 448
+
+
+def test_a_block_int4_bundle_with_no_zero_scale_says_nothing_of_it(toolchain, request_for):
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.PASSED
+    assert len(_scale_calls(toolchain)) == 1
+    assert "scale of 0" not in export.check.detail
+
+
+@pytest.mark.parametrize(
+    ("report", "returncode", "said"),
+    [
+        (
+            {
+                "tensors": [],
+                "unread": [],
+                "written": False,
+                "unmendable": [{"tensor": "w", "blocks": 2, "rows": 1}],
+            },
+            0,
+            "a code that is not 0",
+        ),
+        (None, 1, "could not be read (exit 1)"),
+    ],
+)
+def test_a_zero_scale_that_cannot_be_given_one_fails_the_recipe(
+    toolchain, request_for, report, returncode, said
+):
+    toolchain.scales_report = report
+    toolchain.scales_returncode = returncode
+    result = run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.FAILED
+    assert said in export.check.detail
+    assert export.artifact is None
+
+
+@pytest.mark.parametrize("recipe", ["dynamic_wi8_afp32", "dynamic_wi4_afp32"])
+def test_a_recipe_without_int4_blocks_is_not_read_for_zero_scales(toolchain, request_for, recipe):
+    result = run_export(request_for((recipe,)))
+    assert result.exports[0].check.outcome is Outcome.PASSED
+    assert _scale_calls(toolchain) == []
+
+
+def test_the_repack_ceiling_grows_with_the_bundle(tmp_path):
+    """A 16 GB float bundle's repack outlasted 300 s (Qwen3.5-4B, 2026-12-22): the ceiling
+    is 300 s and 120 s more per GiB, and 300 s where the file cannot be read."""
+    from litetune.export import REPACK_TIMEOUT_S, repack_timeout_for
+
+    small = tmp_path / "small.litertlm"
+    small.write_bytes(b"x" * 1024)
+    big = tmp_path / "big.litertlm"
+    with big.open("wb") as handle:
+        handle.truncate(16 * 2**30)
+
+    assert repack_timeout_for(small) == REPACK_TIMEOUT_S
+    assert repack_timeout_for(big) == REPACK_TIMEOUT_S + 16 * 120
+    assert repack_timeout_for(tmp_path / "missing.litertlm") == REPACK_TIMEOUT_S
+
+
+def test_a_family_repack_of_a_large_bundle_gets_the_larger_ceiling(
+    toolchain, qwen_request, tmp_path, monkeypatch
+):
+    """The repack a family needs (Qwen 3.5's tool_call_config) is handed the bundle's ceiling,
+    not 300 s and not what the export left of its budget."""
+    from litetune import export as export_module
+
+    toolchain.chat_template = QWEN35_4B_TEMPLATE
+    toolchain.special_tokens = {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}
+    toolchain.metadata_extra = GENERIC_MODEL
+    toolchain.repack_metadata_span = (0, 16)
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+
+    run_export(qwen_request(model=_qwen35_4b_trained(tmp_path), recipes=("dynamic_wi8_afp32",)))
+
+    assert [r.timeout for r in toolchain.repacks] == [4321]
+
+
+def test_the_scale_check_of_a_large_bundle_gets_the_larger_ceiling(
+    toolchain, request_for, monkeypatch
+):
+    """The check reads every int4 code of the bundle; a 27B's codes do not fit in 300 s
+    the way a 0.8B's do, so its ceiling grows with the file, as the repack's."""
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+    run_export(request_for(("dynamic_wi4b32_afp32",)))
+    (call,) = _scale_calls(toolchain)
+    assert call.timeout == 4321
+
+
+def test_a_plain_repack_of_a_large_bundle_gets_what_is_left_up_to_its_ceiling(
+    toolchain, request_for, monkeypatch
+):
+    """A repack the family does not need is cut short by the export's budget, and otherwise
+    gets the bundle's ceiling rather than 300 s."""
+    monkeypatch.setattr(export_module, "repack_timeout_for", lambda artifact: 4321)
+    run_export(request_for(("dynamic_wi8_afp32",)))
+    (repack,) = toolchain.repacks
+    assert export_module.REPACK_TIMEOUT_S < repack.timeout <= 4321

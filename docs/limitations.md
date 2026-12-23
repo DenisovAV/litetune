@@ -101,19 +101,19 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on twenty-one language models, all twenty-one fine-tuned here.**
+- **Measured on twenty-two language models, all twenty-two fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
-  `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `openbmb/MiniCPM5-1B`,
+  `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-2B`, `Qwen/Qwen3.5-4B`, `openbmb/MiniCPM5-1B`,
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
   `google/gemma-4-31B-it` (its conversion cost on 50 rows),
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
   cost against its own float twin. The tool-call scorer through the runtime's tool path is
-  measured on seven of them besides FunctionGemma, each on one task, `google/mobile-actions`:
+  measured on eight of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
-  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `LiquidAI/LFM2.5-350M` and
+  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M` and
   `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
@@ -303,7 +303,8 @@
 ## int4 by GPTQ
 
 - **Measured on five tuned models, one task, one draw of calibration rows** each
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)). The rows GPTQ calibrates on are
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)), and on Qwen3.5-4B on 300 of the same
+  held-out rows ([Qwen3.5-4B](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)). The rows GPTQ calibrates on are
   the task's own training rows; a whole checkpoint calibrated on rows from elsewhere is not
   measured. LoRA bases, which are models litetune did not tune, were measured with four sources
   of rows (below).
@@ -362,8 +363,7 @@
 Qwen3.5's rule hands the exporter LiteRT-LM's Qwen 3.5 chat template, edited
 so that it renders a single turn as the checkpoint's own does, needs a
 `transformers` floor, and gives every prompt `verify` scores an Engine of its
-own (google-ai-edge/LiteRT-LM#3165). `convert litertlm` refuses its block-32 int4 recipes,
-`dynamic_wi4b32_afp32` and `dynamic_wi4b32_emb8_afp32`, before exporting anything (below).
+own (google-ai-edge/LiteRT-LM#3165).
 Gemma 4 exports once you name the variant
 — `E2B`, `E4B` or `31B` — because the chat template override is per-variant; a bare
 `gemma-4` is refused rather than guessed at, and the refusal names the flag
@@ -389,14 +389,20 @@ runtime does not read that field and hands every call back as text. The reader h
 grammar, so an app that turns constrained decoding on gets unconstrained decoding. A
 value comes back as the text the model wrote, trimmed of whitespace at both ends,
 where its property is declared `string`, and read as JSON otherwise. A checkpoint trained with tool declarations ships merged. The tool path is
-recorded for Qwen3.5-0.8B, which was measured, and -2B, whose chat template is the
-0.8B's byte for byte; the other sizes record no call format. The tuned 0.8B's
-`int4` bundle (`dynamic_wi4b32_afp32`) did not open on LiteRT-LM 0.20.0's CPU: XNNPACK
-refused a quantization scale of 0 in two of its int4 weights, by GPTQ or rounded to
-nearest, with the embedding table at int4 or int8; the channelwise `dynamic_wi4_afp32`
-opens ([measured](../MEASUREMENTS.md#qwen35-through-the-runtimes-tool-path)). So
-`convert litertlm` refuses both block-32 recipes for every Qwen 3.5 checkpoint, and int8 is
-the recipe measured.
+recorded for Qwen3.5-0.8B and -4B, which were measured, -2B, whose chat template is the
+0.8B's byte for byte, and -9B, -27B and -35B-A3B, whose template is the 4B's byte for byte;
+the 4B's differs from the 0.8B's in one line and renders as it does with thinking off; the other sizes record no call format. The base Qwen3.5-0.8B's
+block-32 int4 bundle, which LiteRT-LM 0.20.0's CPU refused, opens there once `convert
+litertlm` gives the 448 blocks of its first layer that are stored with a scale of 0, every
+code 0, a positive one ([int4 by GPTQ](formats.md#int4-by-gptq)).
+
+**Qwen3.5-4B, -9B, -27B and -35B-A3B think by default**: with `enable_thinking` undefined
+their chat template ends the prompt by opening a think block, where the 0.8B's and 2B's close
+an empty one. litetune trains, converts and verifies them with thinking off, records that in
+the checkpoint's `litetune.json`, and their bundles carry a template that closes the block
+by default. An app that renders the prompt itself, llama.cpp's chat endpoint among them, has
+to pass `enable_thinking: false`; with it unset, a model tuned here answers inside the open
+block, and the reply comes back empty with the answer as reasoning.
 
 ## NVIDIA Nemotron 3.5 Bolt
 
@@ -638,7 +644,7 @@ flags, and that bundle runs.
   generations.
 - **The runtime's tool path for every family.** It is recorded for FunctionGemma,
   Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B
-  and 1.5B Instruct, Qwen3.5 0.8B and 2B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
+  and 1.5B Instruct, Qwen3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
   and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma
   and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5

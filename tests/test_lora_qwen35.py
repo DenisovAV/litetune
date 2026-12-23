@@ -53,6 +53,15 @@ def test_geometry_reads_the_full_attention_layers_and_the_query_gate():
     assert geometry.query_gate is True
 
 
+def test_the_moe_sizes_query_also_carries_its_output_gate():
+    """Qwen3.5-35B-A3B's text decoder is `qwen3_5_moe_text`, whose q_proj is as wide again."""
+    text = {**QWEN35_08B_TEXT, "model_type": "qwen3_5_moe_text"}
+
+    geometry = AttentionGeometry.from_config({"text_config": text})
+
+    assert geometry.query_gate is True
+
+
 def test_sliding_and_full_attention_layers_all_carry_attention():
     """Gemma 3 names its layers sliding_attention and full_attention: both have q, k, v, o."""
     config = {

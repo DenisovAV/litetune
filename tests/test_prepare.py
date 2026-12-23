@@ -1067,7 +1067,9 @@ def test_a_family_with_no_measured_call_format_is_refused_by_row(write_jsonl, re
     gate exists to close.
     """
     with pytest.raises(PrepareError) as caught:
-        prepare(request_for(write_jsonl(numbered(CALL_ROWS, 40)), base_model="Qwen/Qwen3.5-4B"))
+        prepare(
+            request_for(write_jsonl(numbered(CALL_ROWS, 40)), base_model="Qwen/Qwen3.5-0.8B-Base")
+        )
 
     assert "qwen-3.5" in str(caught.value)
     assert "completion" in str(caught.value)

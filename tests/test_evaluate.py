@@ -5196,7 +5196,7 @@ def test_the_script_hands_the_constrained_cap_to_every_row(
     _fake_litert_lm(monkeypatch)
     script = _litertlm_script()
     monkeypatch.setitem(script, "bundle_sampler", lambda path: None)
-    monkeypatch.setitem(script, "score_one", lambda *args: calls.append(args))
+    monkeypatch.setitem(script, "score_one", lambda *args, **kwargs: calls.append(args))
     spec = tmp_path / "spec.json"
     spec.write_text(
         json.dumps(

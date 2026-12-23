@@ -417,6 +417,20 @@ class ModelRules:
     # only with one. `None` where the family's bundle needs none.
     bundle_call_config: str | None = None
     bundle_call_config_reason: str = ""
+    # What the chat template is handed as `enable_thinking` wherever it renders a
+    # prompt -- training, the float reference, the rendering check, GPTQ's
+    # calibration -- and what `verify` asks the runtime's conversation for (its
+    # `ThinkingConfig`), so that what is trained and measured is the prompt an
+    # application gets by asking for the same. `convert litertlm` holds the bundle's
+    # template to it where it renders with no `enable_thinking` at all. `None` hands
+    # the template nothing and leaves its own default. Where
+    # `enable_thinking_patterns` is set, only for the checkpoints they claim, by name or
+    # by a chat template in `enable_thinking_templates` (sha256 of its bytes): a local
+    # folder's path need not name its size (`thinking_for`).
+    enable_thinking: bool | None = None
+    enable_thinking_reason: str = ""
+    enable_thinking_patterns: tuple[str, ...] = ()
+    enable_thinking_templates: tuple[str, ...] = ()
     # Stop tokens, by their text, a bundle of this family has to name: `convert litertlm`
     # adds each the exporter left out to its LlmMetadata after the export
     # (`export.repack_bundle`) and refuses a bundle without them.
@@ -506,6 +520,21 @@ class ModelRules:
         text = hint_for(model).text
         return any(re.search(pattern, text) for pattern in self.tool_path_patterns)
 
+    def thinking_for(self, model: str) -> bool | None:
+        """The `enable_thinking` this checkpoint is rendered with (`enable_thinking`)."""
+        if self.enable_thinking is None:
+            return None
+        if not self.enable_thinking_patterns:
+            return self.enable_thinking
+        text = hint_for(model).text
+        if any(re.search(pattern, text) for pattern in self.enable_thinking_patterns):
+            return self.enable_thinking
+        if self.enable_thinking_templates and own_template_sha256(model) in set(
+            self.enable_thinking_templates
+        ):
+            return self.enable_thinking
+        return None
+
     def matches_hint(self, hint: ModelHint) -> bool:
         if self.config_only:
             # The path is precisely the evidence this rule declares worthless.
@@ -556,6 +585,15 @@ class ModelRules:
                 )
                 if value
             },
+            # False is a setting, not an absence: said wherever a rule sets it.
+            **(
+                {
+                    "enable_thinking": self.enable_thinking,
+                    "enable_thinking_reason": self.enable_thinking_reason,
+                }
+                if self.enable_thinking is not None
+                else {}
+            ),
         }
 
 
@@ -1400,6 +1438,8 @@ CANONICAL_HEADER_END = "-#}\n"
 # `chat_template` in tokenizer_config.json, and Qwen/Qwen3.5-0.8B (2fc0636) and
 # -2B (15852e8) ship the same bytes in both places, so the one digest is both
 # sizes'.
+# Qwen/Qwen3.5-4B's chat_template.jinja at 851bf6e, which -9B, -27B and -35B-A3B ship too.
+QWEN35_4B_TEMPLATE_SHA256 = "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
 CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
     QWEN3_CANONICAL_TEMPLATE: {
         "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8": (
@@ -1417,6 +1457,13 @@ CANONICAL_UPSTREAM: dict[str, dict[str, str]] = {
         "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80": (
             "Qwen/Qwen3.5-0.8B's own at 2fc06364715b967f1860aea9cf38778875588b17 "
             "(chat_template.jinja; tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja)"
+        ),
+        # Read from the Hub on 2026-12-22: Qwen/Qwen3.5-9B, -27B and -35B-A3B ship these
+        # bytes too. Their single turns render as the canonical template's only as the rule
+        # renders them, with thinking off (`ModelRules.enable_thinking`).
+        QWEN35_4B_TEMPLATE_SHA256: (
+            "Qwen/Qwen3.5-4B's own at 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a "
+            "(chat_template.jinja; tests/fixtures/qwen3.5-4b-851bf6e.chat_template.jinja)"
         ),
     },
     # Read from the Hub on 2026-12-10: LiquidAI/LFM2.5-350M at 9921cd4d and
@@ -1835,7 +1882,9 @@ _QWEN35_TOOL_PATH_REASON = (
     "writes into the bundle, and only on LiteRT-LM 0.19.0 or later. The runtime has no grammar "
     "for it: with constrained decoding on, it decodes unconstrained. Measured on Qwen3.5-0.8B "
     "(MEASUREMENTS.md); recorded too for Qwen3.5-2B, whose chat template is the 0.8B's byte "
-    "for byte; no other Qwen 3.5 checkpoint records one"
+    "for byte, and for Qwen3.5-4B, -9B, -27B and -35B-A3B, whose template differs from it in "
+    "one line, what an unset enable_thinking renders, and renders as it does with thinking "
+    "off, as they are trained; no other Qwen 3.5 checkpoint records one"
 )
 
 # Sourced: litert-torch-nightly 0.10.0.dev20260926's `build_llm_metadata` wrote a
@@ -1853,6 +1902,22 @@ _QWEN35_TOOL_PATH_REASON = (
 # LiteRT-LM 0.20.0 that bundle went on past `<|im_end|>` into further turns, which the
 # runtime then read calls from (lora_project/measurements/2026-12-15-qwen35-tools/).
 # LiteRT-LM's own `models/qwen3_5/LlmMetadataProto.pbtext` names `<|im_end|>`.
+# Sourced: Qwen/Qwen3.5-4B's chat_template.jinja at 851bf6e (sha256 a4aee8af...), the
+# 9B's, 27B's and 35B-A3B's the same bytes (read from the Hub 2026-12-22), and the 0.8B's
+# and 2B's (273d8e0e...) other bytes. A model tuned on the 4B's prompt with thinking left
+# on wrote its label inside the open block, never closed it, and LiteRT-LM 0.20.0 and
+# llama.cpp's chat endpoint both returned an empty reply with the label as reasoning
+# (lora_project/measurements/2026-12-22-qwen35-4b-tester-pack).
+_QWEN35_THINKING_REASON = (
+    "Qwen3.5-4B, -9B, -27B and -35B-A3B think by default: with enable_thinking undefined "
+    "their chat template ends the generation prompt by opening a think block, where the "
+    "0.8B's and 2B's close an empty one. litetune trains and measures them with thinking "
+    "off, the prompt ending in the closed block, as the 0.8B's ends, and their bundles carry "
+    "a template that closes it by default; an application that asks for thinking "
+    "(enable_thinking true, LiteRT-LM's ThinkingConfig) is served a prompt the model was not "
+    "trained on"
+)
+
 _QWEN35_STOP_REASON = (
     "the checkpoint ships no generation_config.json and its config.json names <|endoftext|> as "
     "its end, so the exporter litetune pins writes that stop token alone, while every turn its "
@@ -2203,14 +2268,6 @@ _GEMMA3_NO_TOOL_PATH_REASON = (
 )
 
 
-_QWEN35_INT4_BLOCK_REASON = (
-    "a block-32 int4 Qwen 3.5 bundle does not open on LiteRT-LM 0.20.0's CPU: XNNPACK refuses a "
-    "zero scale in one channel of an int4 tensor and the engine fails to allocate tensors, "
-    "rounded to nearest or by GPTQ alike, with the embedding table at int4 or int8. "
-    "dynamic_wi4_afp32 (channelwise int4) opens; int8 is the measured recipe"
-)
-
-
 RULES: tuple[ModelRules, ...] = (
     _gemma4(
         "nemotron-3.5-bolt-e2b",
@@ -2322,8 +2379,6 @@ RULES: tuple[ModelRules, ...] = (
     ModelRules(
         family="qwen-3.5",
         lora_container_reason=_NO_CONTAINER_NOT_ESTABLISHED,
-        unloadable_recipes=("dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32"),
-        unloadable_recipes_reason=_QWEN35_INT4_BLOCK_REASON,
         # Same guard: `Qwen3-5B` would be a Qwen 3, not a Qwen 3.5.
         patterns=(r"qwen-?3-5(?![\db])",),
         min_transformers="5.0.0",
@@ -2367,13 +2422,19 @@ RULES: tuple[ModelRules, ...] = (
         wire_format="qwen35",
         tool_path_reason=_QWEN35_TOOL_PATH_REASON,
         tool_path_template=QWEN35_CANONICAL_TEMPLATE,
-        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b)" + _QWEN35_TAIL,),
+        tool_path_patterns=(r"qwen-?3-5-(?:0-8b|2b|4b|9b|27b|35b-a3b)" + _QWEN35_TAIL,),
         bundle_call_config="qwen35",
         bundle_call_config_reason=_QWEN35_CALL_CONFIG_REASON,
         # The exporter's own case, which LiteRT-LM reads the config in.
         tool_path_model_type="generic_model",
         bundle_stop_tokens=("<|im_end|>",),
         bundle_stop_tokens_reason=_QWEN35_STOP_REASON,
+        enable_thinking=False,
+        enable_thinking_reason=_QWEN35_THINKING_REASON,
+        enable_thinking_patterns=(r"qwen-?3-5-(?:4b|9b|27b|35b-a3b)" + _QWEN35_TAIL,),
+        # The 4B's chat template, which the 9B, 27B and 35B-A3B ship too
+        # (`CANONICAL_UPSTREAM`): a local copy in a folder named otherwise is claimed by it.
+        enable_thinking_templates=(QWEN35_4B_TEMPLATE_SHA256,),
     ),
     ModelRules(
         family="qwen-3",
@@ -2924,6 +2985,49 @@ def _read_regular_file(path: Path) -> bytes:
         return handle.read()
 
 
+def own_template_sha256(model: str) -> str | None:
+    """The sha256 of a local checkpoint's own chat template, as transformers reads it:
+    `chat_template.jinja`, else `tokenizer_config.json`'s `chat_template` string. `None`
+    for a Hub id, a folder without one, or one that cannot be read."""
+    path = Path(model)
+    if not path.is_dir():
+        return None
+    try:
+        jinja = path / "chat_template.jinja"
+        if jinja.is_file():
+            return hashlib.sha256(jinja.read_bytes()).hexdigest()
+        config = path / "tokenizer_config.json"
+        if config.is_file():
+            template = json.loads(config.read_text(encoding="utf-8")).get("chat_template")
+            if isinstance(template, str):
+                return hashlib.sha256(template.encode("utf-8")).hexdigest()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def trained_thinking(model: str, base_model: str | None = None) -> bool | None:
+    """The `enable_thinking` `model`'s prompts are rendered with (`ModelRules.enable_thinking`).
+
+    For a checkpoint `tune` wrote, what its `litetune.json` records it trained with, and
+    `None` where it records nothing: a checkpoint tuned before litetune handed the template
+    the setting was trained on the prompt rendered without it. For any other checkpoint --
+    a Hub id, a base -- what the family's rule renders it with, read from `base_model` where
+    one is given (`--base-model`: a local folder's path need not name its size). A record that
+    cannot be read is the rule's too; `identify` and `verify` say why it could not be.
+    """
+    try:
+        read = read_training_record(model)
+    except (OSError, ValueError):
+        read = None
+    if read is not None:
+        value = read[0].get("enable_thinking")
+        return value if isinstance(value, bool) else None
+    identity = base_model or model
+    rules = identify(identity)
+    return rules.thinking_for(identity) if rules is not None else None
+
+
 def _provenance(path: Path) -> tuple[str | None, str | None]:
     """The base model `tune` recorded beside this checkpoint. Returns (id, error).
 
@@ -3349,7 +3453,23 @@ def report(model: str) -> dict[str, Any]:
         record["family"] = None
         record["reason"] = UNKNOWN_FAMILY
         return record
-    return record | rules.as_dict()
+    return record | rules_for_model(rules, model)
+
+
+def rules_for_model(rules: ModelRules, model: str) -> dict[str, Any]:
+    """`rules.as_dict()` with the `enable_thinking` this model is rendered with
+    (`trained_thinking`): the family's setting covers only the sizes its patterns name,
+    and a checkpoint renders as its record says it trained, so neither Qwen3.5-0.8B nor
+    a 4B tuned before the setting existed is reported with one."""
+    said = rules.as_dict()
+    thinking = trained_thinking(model)
+    if thinking is None:
+        said.pop("enable_thinking", None)
+        said.pop("enable_thinking_reason", None)
+    else:
+        said["enable_thinking"] = thinking
+        said.setdefault("enable_thinking_reason", rules.enable_thinking_reason)
+    return said
 
 
 def limitations_for(model: str) -> list[str]:
@@ -3513,7 +3633,7 @@ class ExportPlan:
             "notes": list(self.notes),
             "recommendations": list(self.recommendations),
             "limitations": list(self.limitations),
-            "rules": self.rules.as_dict() if self.rules else None,
+            "rules": rules_for_model(self.rules, self.model) if self.rules else None,
         }
 
 

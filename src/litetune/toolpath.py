@@ -582,6 +582,8 @@ def main():
         ),
         # The LoRA file, on every conversation, when one is measured.
         **lora_kwargs(spec),
+        # The template's `enable_thinking`, where the checkpoint trained with one.
+        **thinking_kwargs(spec),
     }
 
     needed = spec.get("model_type")
@@ -870,6 +872,8 @@ class ToolPathProbe:
     # The LoRA file every conversation is opened with, and the slots' rank.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # What every conversation asks the template for as `enable_thinking`; `None` asks nothing.
+    enable_thinking: bool | None = None
     # The `llm_model_type` case the family's runtime reads its calls by
     # (`ModelRules.bundle_model_type`); a bundle typed otherwise is not measured.
     model_type: str | None = None
@@ -928,6 +932,11 @@ class ToolPathProbe:
                         "cache_dir": cache_dir,
                         **runtime_engine_spec(self.backend_flag, self.thread_count),
                         **lora_spec(self.lora_file, self.lora_rank),
+                        **(
+                            {"enable_thinking": self.enable_thinking}
+                            if self.enable_thinking is not None
+                            else {}
+                        ),
                         "out": str(out),
                         "log": str(log),
                         "mark": mark,
@@ -1116,6 +1125,9 @@ class ToolPathBackend:
     # (`verify --lora-file`); `None` for a merged model.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # What every conversation asks the bundle's template for as `enable_thinking`, as the
+    # checkpoint trained (`models.trained_thinking`); `None` asks nothing.
+    enable_thinking: bool | None = None
     # The bundle type the family needs (`ToolPathProbe.model_type`).
     model_type: str | None = None
     # The bundle call config the family needs (`ToolPathProbe.call_config`).
@@ -1296,6 +1308,7 @@ class ToolPathBackend:
             thread_count=self.cpu_threads.used if self.cpu_threads else None,
             lora_file=self.lora_file,
             lora_rank=self.lora_rank,
+            enable_thinking=self.enable_thinking,
             model_type=self.model_type,
             call_config=self.call_config,
             engine_per_prompt_reason=self.engine_per_prompt_reason,

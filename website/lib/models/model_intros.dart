@@ -110,21 +110,28 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "qwen3-5-0-8b": (
     text:
-        "Qwen3.5 0.8B is the smaller of the two Qwen 3.5 sizes litetune measures, 752,393,024 parameters, measured here on text; 18 of its 24 layers use linear attention instead of full attention. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7800 exact match on 600 held-out rows. On LiteRT-LM 0.18.0, int8 cost +0.0033 ±0.0113 with `dynamic_wi8_afp32`, unresolved, and −0.0117 ±0.0098 with `weight_only_wi8_afp32`, resolved: that file scored above its float model. Its block-32 int4 bundles do not open on LiteRT-LM 0.20.0, so litetune refuses those recipes for Qwen 3.5. litetune converts it to LiteRT-LM only, and its recorded runs are on a CPU.",
+        "Qwen3.5 0.8B is the smallest of the three Qwen 3.5 sizes litetune measures, 752,393,024 parameters, measured here on text; 18 of its 24 layers use linear attention instead of full attention. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.7800 exact match on 600 held-out rows. On LiteRT-LM 0.18.0, int8 cost +0.0033 ±0.0113 with `dynamic_wi8_afp32`, unresolved, and −0.0117 ±0.0098 with `weight_only_wi8_afp32`, resolved: that file scored above its float model. Its block-32 int4 bundle, which LiteRT-LM 0.20.0's CPU refused, opens there once litetune gives the 448 blocks stored with a scale of 0 a positive one. litetune converts it to LiteRT-LM only, and its recorded runs are on a CPU.",
     sources: [
       "three-more-families-granite-41-minicpm5-and-qwen-35",
       "qwen35-through-the-runtimes-tool-path",
+      "qwen-35-int4-blocks-stored-with-a-scale-of-0",
     ],
     headline: "int8 (dynamic_wi8_afp32): +0.0033 ±0.0113",
   ),
   "qwen3-5-2b": (
     text:
-        "Qwen3.5 2B is the larger of the two Qwen 3.5 sizes litetune measures, 1,881,825,088 parameters, measured here on text, and it ships the 0.8B's chat template byte for byte. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.8000 exact match on 600 held-out rows. On LiteRT-LM 0.18.0, int8 cost +0.0167 ±0.0122 with `dynamic_wi8_afp32`, resolved, and +0.0033 ±0.0050 with `weight_only_wi8_afp32`, unresolved; litetune refuses block-32 int4 for Qwen 3.5. litetune converts it to LiteRT-LM only, and its recorded runs are on a CPU.",
+        "Qwen3.5 2B is the middle one of the three Qwen 3.5 sizes litetune measures, 1,881,825,088 parameters, measured here on text, and it ships the 0.8B's chat template byte for byte. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.8000 exact match on 600 held-out rows. On LiteRT-LM 0.18.0, int8 cost +0.0167 ±0.0122 with `dynamic_wi8_afp32`, resolved, and +0.0033 ±0.0050 with `weight_only_wi8_afp32`, unresolved. litetune converts it to LiteRT-LM only, and its recorded runs are on a CPU.",
     sources: [
       "three-more-families-granite-41-minicpm5-and-qwen-35",
       "qwen35-through-the-runtimes-tool-path",
     ],
     headline: "int8 (dynamic_wi8_afp32): +0.0167 ±0.0122",
+  ),
+  "qwen3-5-4b": (
+    text:
+        "Qwen3.5 4B is the largest of the three Qwen 3.5 sizes litetune measures, 4,205,751,296 parameters; its own chat template opens a think block by default, so litetune trains, converts and verifies it with thinking off. LoRA-tuned on 2,400 rows of banking77 intent classification, its float model scored 0.8533 exact match on 300 held-out rows. On LiteRT-LM 0.20.0's CPU, int8 cost −0.0067 ±0.0100 with `dynamic_wi8_afp32` and int4 by GPTQ cost +0.0033 ±0.0146 with `dynamic_wi4b32_afp32`, neither resolved. Tuned on google/mobile-actions, it scored 0.9266 exact match through the runtime's tool path, where int8 cost 0.0000 ±0.0047, and an adapter trained on its own runs as a LoRA file on an int8 base. litetune converts it to LiteRT-LM only, and its recorded runs are on a CPU.",
+    sources: ["qwen35-4b-with-thinking-off"],
+    headline: "int4 (dynamic_wi4b32_afp32): +0.0033 ±0.0146",
   ),
   "minicpm5-1b": (
     text:

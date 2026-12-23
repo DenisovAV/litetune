@@ -226,13 +226,22 @@ which is not a refusal. The recipe's check is `could_not_check`, so is the run (
 4) unless another recipe failed (exit code 1), and `exports[].int4.method` is `gptq_unfinished`, with the reason. The other recipes are
 exported as usual.
 
-For a Qwen 3.5 checkpoint `convert litertlm` refuses `dynamic_wi4b32_afp32` and
-`dynamic_wi4b32_emb8_afp32` before exporting anything: such a bundle did not open on
-LiteRT-LM 0.20.0's CPU, by GPTQ or rounded to nearest
-([Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)). On 0.21.0's CPU one
-`dynamic_wi4b32_afp32` bundle of Qwen3.5-0.8B opened and answered one prompt, which does not
-measure it ([On LiteRT-LM 0.21.0](../MEASUREMENTS.md#on-litert-lm-0210)). The channelwise
-`dynamic_wi4_afp32` opens.
+A block-32 weight's scales are stored as float16, so a block of very small values can be
+stored with a scale of 0. LiteRT-LM 0.20.0's CPU refuses to prepare such a weight, and the
+bundle does not open. After the export `convert litertlm` gives each such block whose codes
+are all 0 its weight's least positive scale, or float16's least normal where the weight has
+none, in the file: on the symmetric grid the quantizer writes, the block is still 0, so the
+bundle computes the same weights. A block stored with a scale of 0 and a code that is not 0
+fails its recipe, as does a weight laid out that way whose bytes cannot be read; a weight laid
+out otherwise is not read and is named in the report.
+Where it changed a scale or could not read a weight, `exports[].int4.zero_scales` names the
+weights and counts their rows and blocks. Qwen3.5-0.8B has 448 such blocks, every code 0,
+in its first layer's `linear_attn.in_proj_qkv`, and with them given a scale its bundle opens
+on LiteRT-LM 0.20.0's CPU
+([measured](../MEASUREMENTS.md#qwen-35-int4-blocks-stored-with-a-scale-of-0)). LiteRT-LM
+0.21.0's CPU opens such a bundle without the change
+([On LiteRT-LM 0.21.0](../MEASUREMENTS.md#on-litert-lm-0210)); the change keeps it opening
+on 0.20.0.
 
 `exports[].int4` also records the calibration source (path and sha256), how the rows
 were rendered, the rows and tokens, the GPTQ step's seconds, where they went
@@ -544,7 +553,7 @@ the same form.
   for all of them: LiteRT-LM names LoRA inputs for attention only, so the MLP's
   gate, up and down get attention names with indices past the last layer.
   Measured on real checkpoints for FunctionGemma 270M, Gemma 3 270M and 1B,
-  Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B and Qwen3.5-0.8B.
+  Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Qwen3.5-4B.
   LiteRT-LM 0.20.0 binds those by name and size, but that is undocumented
   behaviour: the comment on the runtime's name check gives layer indices from
   0 to the layer count (`runtime/util/lora_util.cc`, v0.20.0 and v0.21.0), and whether the larger
@@ -562,8 +571,8 @@ the same form.
   `--lora-slot-targets attention` give the q, k, v and o of earlier releases.
   An attention adapter binds on either base; a seven-projection adapter on a
   base with attention slots only is refused by `convert litertlm --for-base`.
-  On Qwen 3.5 an attention adapter reaches q, k, v and o of the six
-  full-attention layers alone. Gemma 4 E2B and Nemotron 3.5 Bolt E2B take attention adapters only: their
+  On Qwen 3.5 an attention adapter reaches q, k, v and o of the full-attention
+  layers alone, six of the 0.8B's 24 and eight of the 4B's 32. Gemma 4 E2B and Nemotron 3.5 Bolt E2B take attention adapters only: their
   KV-shared layers have an MLP twice as wide as the others, and no base with MLP
   slots has been exported for either, so their default is attention, and
   `--adapter-targets all` and `--lora-slot-targets all` are refused for them.
@@ -625,7 +634,8 @@ the same form.
   task through a file"): text on banking77 for FunctionGemma 270M, Gemma 3 270M and
   1B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct, MiniCPM5-1B, Qwen3.5-0.8B and Gemma 4 E2B;
   FunctionGemma 270M's tool calls on mobile-actions; decisions on emotion for the
-  same models; Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
+  same models; text on banking77 for Qwen3.5-4B, 300 held-out rows, on LiteRT-LM
+  0.20.0's PyPI wheel ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)); Gemma 4 E2B's pictures on beans and audio clips on Speech Commands;
   structured output on MASSIVE for Gemma 3 270M and Qwen2.5-0.5B-Instruct
   ([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)); text on
   banking77 for LFM2.5-350M and LFM2-700M, attention only

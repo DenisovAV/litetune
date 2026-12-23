@@ -483,6 +483,11 @@ def _refuse_calls_the_runtime_would_not_read(
     return None
 
 
+def rule_thinking(model: str) -> bool | None:
+    """The `enable_thinking` `model` is rendered and served with (`models.trained_thinking`)."""
+    return models.trained_thinking(model)
+
+
 def bundle_template_repo(model: str) -> str | None:
     """The repository the family's export takes its chat template from, or `None`."""
     rules = models.identify(model)
@@ -1402,7 +1407,9 @@ def call_terminator(tok, runtime_rendered, probe):
     return {"ids": list(ids), "source": "chat_template_call", "text": tok.decode(ids)}
 
 
-def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call_probe=None):
+def build_examples(
+    tok, rows, max_seq_length, runtime_rendered, tools=None, call_probe=None, enable_thinking=None
+):
     """One (input_ids, labels) pair per row, with the prompt masked out."""
     examples = []
     supervised = 0
@@ -1416,7 +1423,9 @@ def build_examples(tok, rows, max_seq_length, runtime_rendered, tools=None, call
         else None
     )
     for row in rows:
-        prompt_text, add_special = render_prompt(tok, row["prompt"], runtime_rendered, tools)
+        prompt_text, add_special = render_prompt(
+            tok, row["prompt"], runtime_rendered, tools, enable_thinking
+        )
         prompt_ids = tok(prompt_text, add_special_tokens=add_special)["input_ids"]
         completion_ids = tok(row["completion"], add_special_tokens=False)["input_ids"]
         ending = call["ids"] if call is not None and is_call_row(row) else terminator
@@ -2449,7 +2458,7 @@ def main() -> int:
     else:
         examples, supervised, total, terminator = build_examples(
             tok, rows, spec["max_seq_length"], runtime_rendered, spec.get("tools"),
-            spec.get("call_probe"),
+            spec.get("call_probe"), spec.get("enable_thinking"),
         )
     # The tokens the prompts rendered to, and the positions the labels actually
     # mask, counted from the labels themselves: the parent fails a run whose
@@ -3011,6 +3020,14 @@ def main() -> int:
                 "declarations_sha256": spec.get("declarations_sha256"),
                 "structured_output_sha256": spec.get("structured_output_sha256"),
                 "turn_terminator": terminator,
+                # What the chat template was handed as `enable_thinking`, where the
+                # family's rule set one: `convert` and `verify` render with it
+                # (`models.trained_thinking`); a record without it trained on none.
+                **(
+                    {"enable_thinking": spec["enable_thinking"]}
+                    if spec.get("enable_thinking") is not None
+                    else {}
+                ),
                 "sentencepiece": sentencepiece,
                 # The decision this checkpoint answers, whole: `convert`,
                 # `verify` and `bundle` read it from here rather than being
@@ -3751,6 +3768,20 @@ class TuneRequest:
                 and decision is not None
                 and decision.mode is PromptMode.RUNTIME_RENDERED
                 else None
+            ),
+            # What the chat template is handed as `enable_thinking` when it renders
+            # a prompt, where the family's rule sets one (`ModelRules.enable_thinking`):
+            # the serving runtime is asked for the same. Only in `runtime_rendered`,
+            # where the template renders the prompt at all.
+            # Absent for every other family, whose config is as it was.
+            **(
+                {"enable_thinking": thinking}
+                if (
+                    decision is not None
+                    and decision.mode is PromptMode.RUNTIME_RENDERED
+                    and (thinking := rule_thinking(self.model)) is not None
+                )
+                else {}
             ),
             "model_dir": str(self.model_dir),
             "adapter_dir": str(self.adapter_dir) if self.adapter_dir else None,

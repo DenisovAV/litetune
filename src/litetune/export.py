@@ -42,6 +42,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from litetune import (
     envs,
     int4_gptq,
+    int4_scales,
     litertlm_source,
     llm_audio,
     llm_images,
@@ -251,6 +252,20 @@ def describe_gpu_activation(value: str | None) -> str:
 # seconds. Charged against the recipe's export timeout at the call site so a
 # `--timeout-s` bound holds for export and repack together.
 REPACK_TIMEOUT_S = 300
+# The repack reads and writes the whole bundle several times, so its ceiling grows with
+# the file: the repack of Qwen3.5-4B's float bundle, about 16 GB, did not finish within
+# 300 s (2026-12-22, lora_project/measurements/2026-12-22-qwen35-4b-tools).
+REPACK_SECONDS_PER_GIB = 120
+
+
+def repack_timeout_for(artifact: Path) -> int:
+    """The repack's ceiling for `artifact`: `REPACK_TIMEOUT_S`, and more for a larger file."""
+    try:
+        size = artifact.stat().st_size
+    except OSError:
+        return REPACK_TIMEOUT_S
+    return REPACK_TIMEOUT_S + int(REPACK_SECONDS_PER_GIB * size / 2**30)
+
 
 # Measured: a 285,577,392-byte artifact in 122 s on CPU for a 270M checkpoint.
 # The ceiling is an order of magnitude above that so a larger checkpoint is not
@@ -957,7 +972,9 @@ class ExportRequest:
             # A folder of this run's own (`owned.fresh_dir`): the GPTQ step removes and
             # replaces its checkpoint and reports there, and an earlier run's stay as they are.
             owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "run."),
-            rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
+            rendering=int4_gptq.rendering_of(
+                self.model, mode if isinstance(mode, str) else None, self.base_model
+            ),
             untie_head=self.unties_head,
             timeout=self.gptq_timeout_s,
             environ=_cpu_only_environ(),
@@ -1648,6 +1665,15 @@ def main(spec):
     # Bytes, not text: a text-mode write turns each newline into the platform's.
     Path(spec["out"]).write_bytes(composed.encode("utf-8"))
     cases = spec["single_turns"]
+
+    def trained_context(context):
+        # Where the family's rule sets `enable_thinking`, training renders every prompt
+        # with it, so the checkpoint's side of a case that sets none renders with it too:
+        # a bundle's template rendered with nothing has to render what was trained.
+        if spec.get("enable_thinking") is None or "enable_thinking" in context:
+            return context
+        return {**context, "enable_thinking": spec["enable_thinking"]}
+
     candidates = {"composed": composed}
     if spec.get("canonical") is not None:
         candidates["canonical"] = spec["canonical"]
@@ -1670,7 +1696,8 @@ def main(spec):
         characters=len(template),
         renders={
             "reference": [
-                render(tokenizer, template, case["strings"], case["context"]) for case in cases
+                render(tokenizer, template, case["strings"], trained_context(case["context"]))
+                for case in cases
             ],
             "candidates": {
                 name: [
@@ -2112,6 +2139,11 @@ def _compose_chat_template(
             "canonical": canonical,
             "canonical_sha256": hashlib.sha256(canonical_text.encode("utf-8")).hexdigest(),
         }
+    # What training rendered every prompt with, where the family's rule sets it.
+    rules = models.identify(request.base_model or request.model)
+    thinking = models.trained_thinking(request.model, request.base_model)
+    if thinking is not None:
+        observed["enable_thinking"] = thinking
     with tempfile.TemporaryDirectory(prefix="litetune-template-") as tmp:
         work = Path(tmp)
         script = work / "compose_template.py"
@@ -2126,6 +2158,7 @@ def _compose_chat_template(
                     "out": str(partial),
                     "canonical": canonical_text,
                     "single_turns": template_checks.single_turn_spec(),
+                    "enable_thinking": thinking,
                 }
             ),
             encoding="utf-8",
@@ -2304,6 +2337,12 @@ def _compose_chat_template(
         f"each of {cases} single-turn renderings -- with and without a system message, the text "
         "in one part and in two, enable_thinking undefined, true and false, with no tools and "
         "with one -- is the same on both sides, "
+        + (
+            f"the checkpoint's side rendering enable_thinking undefined as {thinking}, as "
+            f"{rules.family}'s rule trains it (models.ModelRules.enable_thinking), "
+            if thinking is not None and rules is not None
+            else ""
+        )
         + _RENDERED_HOW.format(env=request.env.name)
         + "; verify's rendering check is what checks the runtime"
     )
@@ -4266,9 +4305,9 @@ def _export_recipe_staged(
         # A type, a config or a stop token the family needs is not cut short by what the
         # export used.
         timeout=(
-            REPACK_TIMEOUT_S
+            repack_timeout_for(artifact)
             if wanted_type or wanted_config is not None or wanted_stops
-            else min(REPACK_TIMEOUT_S, remaining)
+            else min(repack_timeout_for(artifact), remaining)
         ),
         read_template=True,
         # A picture bundle keeps the vision constraints the exporter wrote.
@@ -4375,6 +4414,35 @@ def _export_recipe_staged(
                 f"{artifact.name} does not hold the int4 weights GPTQ wrote: {held.detail}",
                 observed=observed | {"artifact": str(artifact)},
             )
+    mended = None
+    if refused is None and readback_recipe(recipe) is not None:
+        # A block-32 int4 block stored with a scale of 0 is given a positive one where its codes
+        # are all 0, in place: LiteRT-LM 0.20.0's CPU refuses a zero scale (`int4_scales`).
+        # It reads every int4 code of the bundle, so its ceiling grows with the file as the
+        # repack's does; how long the scan of a large bundle takes is not measured.
+        mended = int4_scales.mend(
+            request.env,
+            artifact,
+            timeout=max(int4_scales.TIMEOUT_S, repack_timeout_for(artifact)),
+            environ=_cpu_only_environ(),
+        )
+    if mended is not None and (not mended.passed or mended.blocks or mended.observed.get("unread")):
+        # Recorded where there was something to say: a bundle with no zero scale
+        # reports what it always did.
+        base["int4"] = (base["int4"] or {}) | {
+            "zero_scales": {
+                "passed": mended.passed,
+                "detail": mended.detail,
+                "blocks": mended.blocks,
+            }
+            | mended.observed
+        }
+    if mended is not None and not mended.passed:
+        refused = Check.failed(
+            name,
+            f"{artifact.name}: {mended.detail}",
+            observed=observed | {"artifact": str(artifact)},
+        )
     if refused is not None:
         # Not handed on as an artifact, and not left where one would be.
         return RecipeExport(**base, check=_set_aside(refused, artifact))
@@ -4435,6 +4503,11 @@ def _export_recipe_staged(
                 else ""
             )
             + (f"; {_int4_said(weights)}" if weights is not None else "")
+            + (
+                f"; {mended.detail}"
+                if mended is not None and (mended.blocks or mended.observed.get("unread"))
+                else ""
+            )
             + " — produced, not verified",
             observed=observed
             | {

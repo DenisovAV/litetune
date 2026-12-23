@@ -183,8 +183,9 @@ def main():
     state = {"variant": None, "batch_tokens_held": 0}
 
     def render(prompt):
-        # As `tune` trained it: a decision is trained runtime_rendered.
-        text, add_special = render_prompt(tok, prompt, True)
+        # As `tune` trained it: a decision is trained runtime_rendered, and a LoRA file's
+        # prompts with the template's `enable_thinking` where its rule set one.
+        text, add_special = render_prompt(tok, prompt, True, None, spec.get("enable_thinking"))
         return tok(text, add_special_tokens=add_special)["input_ids"]
 
     def head_logp(hidden):
@@ -622,6 +623,13 @@ def main():
     # wrong model. Nothing here opens one without `lora_kw`.
     lora_file = spec.get("lora_file")
     lora_kw = {"lora_config": L.LoraConfig(lora_path=lora_file)} if lora_file else {}
+    # The template's `enable_thinking` on every conversation, where the checkpoint was
+    # trained with one (`decision_verify._thinking_spec`).
+    conversation_kw = dict(lora_kw)
+    if spec.get("enable_thinking") is not None:
+        conversation_kw["thinking_config"] = L.ThinkingConfig(
+            enable_thinking=bool(spec["enable_thinking"])
+        )
 
     def session(engine, with_lora=True):
         return engine.create_session(
@@ -634,7 +642,7 @@ def main():
 
     def render(engine, prompt):
         with engine.create_conversation(
-            sampler_config=greedy, max_output_tokens=1, **lora_kw
+            sampler_config=greedy, max_output_tokens=1, **conversation_kw
         ) as conv:
             try:
                 rendered = conv.render_message_to_string(prompt)
@@ -728,7 +736,7 @@ def main():
         dropped.
         """
         with engine.create_conversation(
-            sampler_config=greedy, max_output_tokens=1, **lora_kw
+            sampler_config=greedy, max_output_tokens=1, **conversation_kw
         ) as conv:
             try:
                 a = conv.render_message_to_string(SELFCHECK_MESSAGE)
@@ -796,7 +804,7 @@ def main():
             # requires the effect to stand well above the repeat
             # (`decision_verify._lora_unbound`).
             with engine.create_conversation(
-                sampler_config=greedy, max_output_tokens=1, **lora_kw
+                sampler_config=greedy, max_output_tokens=1, **conversation_kw
             ) as conv:
                 probe = conv.render_message_to_string(SELFCHECK_MESSAGE)
             probe_prefix, probe_target = lora_probe_split(engine, probe + options[0] + term)
