@@ -111,8 +111,14 @@ with that template (`strftime_now` included) and returned calls on 17 of 20
 prompts, the one expected call exactly on 10.
 
 So declarations are refused, and the refusal names the reason.
+
 Decisions on text rows take the same paths as the other LFM families. Their
-reference loads through `auto_model`.
+reference loads through `auto_model`. A smoke ran on 2026-12-23: a banking77
+`noul` question ("Is the customer asking about a bank card?"), 40 rows trained
+on MPS, converted at int8 and at fp32, then verified on 20 held-out and 16
+calibration rows on the CPU. The runtime scored an Engine per option, as for
+every LFM bundle. It agreed with the reference on 0.95 of rows, the float twin
+was within 1.65e-4 nats, and accuracy was 0.65 against the reference's 0.70.
 
 ### What stays refused
 

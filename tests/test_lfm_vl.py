@@ -696,6 +696,24 @@ def test_a_picture_checkpoint_names_the_pooled_extension_alone(tmp_path):
     )
 
 
+def test_a_decision_on_its_text_rows_exports_through_the_module_too(tmp_path):
+    """A decision smoke on 2026-12-23 trained, converted and verified this way
+    (lora_project/measurements/2026-12-23-vlm-tune-spike/part1b/)."""
+    from litetune.decisions import decision_from
+
+    asked = decision_from({"type": "noul", "question": "Is it about a card?"}, "q")
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "lfm2_vl"}), encoding="utf-8")
+    sidecar = {"base_model": VL, "decision": asked.as_dict(), "decision_sha256": asked.digest()}
+    (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    request = _export_request(tmp_path, model)
+    module = (tmp_path / "out" / TEXT_EXTENSION_FILE).absolute()
+    assert f"{EXTENSION_FLAG}={module}" in request.extra_flags
+    assert f"{export.PREFILL_FLAG}={export.DECISION_PREFILL_LENGTHS}" in request.extra_flags
+    assert request.extension_to_write == (module, TEXT_EXTENSION_SOURCE)
+
+
 def test_no_other_rule_names_an_export_module(tmp_path):
     assert {r.family for r in models.RULES if r.export_extension} == {"lfm2.5-vl"}
     assert identify(VL).as_dict()["export_extension"] == TEXT_EXTENSION_FILE
