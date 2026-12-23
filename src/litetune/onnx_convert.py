@@ -114,8 +114,107 @@ RECIPES: Final[Mapping[str, str]] = MappingProxyType(
 # better, resolved, on CPU, CUDA and WebGPU; Qwen2.5-0.5B +0.0033 to +0.0083, unresolved -- for
 # 85 to 135 MB more (lora_project/docs/research/2026-12-08-onnx-accel.md, section 3).
 RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"int4": ("--extra_options", "algo_config=k_quant_last")}
+    {"int4": ("algo_config=k_quant_last",)}
 )
+# What the builder gets after `--extra_options` for a family, beside the recipe's. Qwen 3.5's
+# multi-token-prediction head is left out: a Qwen3.5-4B `tune` wrote (2026-12-22) holds 426
+# tensors and no mtp.* one, though its config.json still says `mtp_num_hidden_layers: 1`, and
+# the builder then stops on it (`No 'mtp.*' weights found`, builder 0.20.0, 2026-12-23).
+# Without the option the builder writes mtp.onnx and turns it on in genai_config.json (`mtp`,
+# `enabled: true`) for a checkpoint that has the head (Qwen/Qwen3.5-0.8B at 2fc0636).
+FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {"qwen-3.5": ("exclude_mtp=true",)}
+)
+
+
+def builder_options(recipe: str, family: str | None = None) -> tuple[str, ...]:
+    """What follows the builder's `-c`: one `--extra_options` with the recipe's pairs and then
+    the family's, or nothing."""
+    pairs = (*RECIPE_OPTIONS.get(recipe, ()), *FAMILY_OPTIONS.get(family or "", ()))
+    return ("--extra_options", *pairs) if pairs else ()
+
+
+# A checkpoint `tune` wrote names the text model's class in config.json, Qwen3_5ForCausalLM,
+# and the builder routes Qwen 3.5 on Qwen3_5ForConditionalGeneration only (builder.py:875 in
+# onnxruntime-genai 0.20.0), whose decoder class reads `text_config` where a config has one and
+# the config itself where not (builders/qwen3_5/model.py:77). So for these families the builder
+# is started by `ALIAS_LAUNCHER`, which renames the class in the config object the builder
+# loads, in memory; the checkpoint's files are not touched. A tuned Qwen3.5-0.8B built that way
+# at fp32 generated the same 16 greedy tokens as transformers on each of three prompts, from the
+# same prompt ids (2026-12-23, lora_project/measurements/2026-12-23-qwen35-onnx/).
+ARCHITECTURE_ALIASES: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
+    {"qwen-3.5": MappingProxyType({"Qwen3_5ForCausalLM": "Qwen3_5ForConditionalGeneration"})}
+)
+ALIAS_LAUNCHER: Final = """\
+import runpy, sys, transformers
+ALIASES = json_aliases
+load = transformers.AutoConfig.from_pretrained
+def from_pretrained(*args, **kwargs):
+    config = load(*args, **kwargs)
+    names = list(getattr(config, "architectures", None) or [])
+    if names and names[0] in ALIASES:
+        config.architectures = [ALIASES[names[0]], *names[1:]]
+    return config
+transformers.AutoConfig.from_pretrained = from_pretrained
+runpy.run_module("onnxruntime_genai.models.builder", run_name="__main__", alter_sys=True)
+"""
+
+
+def builder_launcher(family: str | None) -> list[str]:
+    """How the builder is started for `family`: as a module, or by `ALIAS_LAUNCHER` with the
+    family's aliases written into it."""
+    aliases = ARCHITECTURE_ALIASES.get(family or "")
+    if not aliases:
+        return ["python", "-m", BUILDER_MODULE]
+    code = ALIAS_LAUNCHER.replace("json_aliases", json.dumps(dict(aliases), sort_keys=True))
+    return ["python", "-c", code]
+
+
+# Qwen3.5-4B, -9B, -27B and -35B-A3B ship one chat template (`models.QWEN35_4B_TEMPLATE_SHA256`)
+# that opens a think block when `enable_thinking` is unset, and onnxruntime-genai's
+# `Tokenizer.apply_chat_template` takes no template variables (0.20.0: messages, template_str,
+# tools, add_generation_prompt), so an app cannot ask it for thinking off. A checkpoint trained
+# with thinking off gets, in its folder, that template with its last block swapped for the
+# 0.8B's, which closes an empty block unless thinking is asked for: the 0.8B's template byte for
+# byte (`QWEN35_SMALL_TEMPLATE_SHA256`). Rendered by onnxruntime-genai 0.20.0 it gave the same
+# text as transformers rendering the 4B's own with enable_thinking=False on conversations of 1, 2,
+# 3 and 5 messages (2026-12-23, the measurement record above).
+QWEN35_THINKING_BLOCK: Final = (
+    "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+    "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+    "    {%- else %}\n"
+    "        {{- '<think>\\n' }}\n"
+    "    {%- endif %}\n"
+    "{%- endif %}"
+)
+QWEN35_CLOSED_BLOCK: Final = (
+    "    {%- if enable_thinking is defined and enable_thinking is true %}\n"
+    "        {{- '<think>\\n' }}\n"
+    "    {%- else %}\n"
+    "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+    "    {%- endif %}\n"
+    "{%- endif %}"
+)
+# Qwen/Qwen3.5-0.8B's chat_template.jinja at 2fc0636 (and -2B's).
+QWEN35_SMALL_TEMPLATE_SHA256: Final = (
+    "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
+)
+CHAT_TEMPLATE: Final = "chat_template.jinja"
+
+
+def thinking_off_template(text: str) -> str | None:
+    """The 4B's template with its last block closed, or None when `text` is not the 4B's
+    template byte for byte or the result is not the 0.8B's."""
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != models.QWEN35_4B_TEMPLATE_SHA256:
+        return None
+    if not text.endswith(QWEN35_THINKING_BLOCK):
+        return None
+    closed = text[: -len(QWEN35_THINKING_BLOCK)] + QWEN35_CLOSED_BLOCK
+    if hashlib.sha256(closed.encode("utf-8")).hexdigest() != QWEN35_SMALL_TEMPLATE_SHA256:
+        return None
+    return closed
+
+
 # The (provider, recipe) pairs that are not built, and why: each measured on a gemma-3-270m-it and
 # a Qwen2.5-0.5B-Instruct tuned on banking77 (2026-12-08, lora_project/measurements/
 # 2026-12-08-onnx-accel/). Every other pair was built and measured on both.
@@ -180,12 +279,19 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("lfm2", "LFM2-700M", r"lfm-?2-700m", "lfm2", 1536, 16),
     Size("lfm2", "LFM2-2.6B-Exp", r"lfm-?2-2-6b-exp", "lfm2", 2048, 30),
     Size("lfm2", "LFM2-2.6B", r"lfm-?2-2-6b", "lfm2", 2048, 30),
+    # Qwen 3.5's shapes are its text_config's, which `config_refusal` reads where a config.json
+    # has one: Qwen/Qwen3.5-0.8B (2fc0636), -2B and -4B (851bf6e, read 2026-12-23) nest them
+    # under `text_config`, a checkpoint `tune` wrote holds them at the top (`qwen3_5_text`).
+    Size("qwen-3.5", "Qwen3.5-0.8B", r"qwen-?3-5-0-8b", "qwen3_5_text", 1024, 24),
+    Size("qwen-3.5", "Qwen3.5-2B", r"qwen-?3-5-2b", "qwen3_5_text", 2048, 24),
+    Size("qwen-3.5", "Qwen3.5-4B", r"qwen-?3-5-4b", "qwen3_5_text", 2560, 32),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
-    "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp"
+    "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
+    "Qwen3.5-4B"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -195,6 +301,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-2.5": r"qwen-?2-5",
         "lfm2.5": r"lfm-?2-5",
         "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
+        "qwen-3.5": r"qwen-?3-5(?![\db])",
     }
 )
 
@@ -238,6 +345,13 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
             "one prompt; no conversion cost was measured on this path"
         ),
+        "qwen-3.5": (
+            "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md): a "
+            "Qwen3.5-0.8B and a Qwen3.5-4B tuned on banking77, 300 held-out rows, on the CPU: "
+            "0.8B fp32 and int8 cost 0.0000 ±0.0100, int4 +0.0100 ±0.0236; 4B fp32 and int8 "
+            "0.0000 ±0.0100, int4 0.0000 ±0.0207, none resolved; the 2B was built, not "
+            "measured, on this path"
+        ),
     }
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
@@ -250,11 +364,6 @@ REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
             "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the "
             "tool path cannot be served from this folder"
-        ),
-        "qwen-3.5": (
-            "Qwen 3.5 was built and generated on one smoke prompt only, and its template renders "
-            "a later turn with an empty <think> block the first turn's rendering lacks (measured "
-            "with onnxruntime-genai 0.20.0, 2026-12-06)"
         ),
         "gemma3-text-unidentified": (
             "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
@@ -286,6 +395,7 @@ ENV_CHECK: Final = "onnx environment"
 OUTPUT_CHECK: Final = "onnx output folder"
 BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
+TEMPLATE_CHECK: Final = "onnx template {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
@@ -680,10 +790,10 @@ class OnnxFolderReport:
             "recipe": self.recipe,
             "execution_provider": self.execution_provider,
             "builder": {
-                "argv": recorded_argv(self.execution_provider, self.recipe),
+                "argv": recorded_argv(self.execution_provider, self.recipe, self.family),
                 "precision": RECIPES[self.recipe],
                 "execution_provider": self.execution_provider,
-                "options": list(RECIPE_OPTIONS.get(self.recipe, ())),
+                "options": list(builder_options(self.recipe, self.family)),
             },
             "files": self.files.as_dict(),
             "shipped_bytes": self.shipped_bytes,
@@ -817,6 +927,8 @@ class OnnxExport:
     folder: Path | None = None
     files: FolderDigest | None = None
     execution_provider: str = "cpu"
+    # The checkpoint's family, which decides how the builder is started (`builder_argv`).
+    family: str | None = None
 
     @property
     def variant(self) -> str:
@@ -985,7 +1097,10 @@ def config_refusal(model: Path, size: Size) -> str | None:
         return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
     if not isinstance(config, dict):
         return "the checkpoint's config.json is not an object"
-    seen = (config.get("model_type"), config.get("hidden_size"), config.get("num_hidden_layers"))
+    # A multimodal checkpoint's text shapes are under `text_config` (Qwen/Qwen3.5-0.8B's are).
+    text = config.get("text_config")
+    shapes = text if isinstance(text, dict) else config
+    seen = (shapes.get("model_type"), shapes.get("hidden_size"), shapes.get("num_hidden_layers"))
     wanted = (size.model_type, size.hidden_size, size.num_hidden_layers)
     if seen != wanted:
         return (
@@ -1138,6 +1253,7 @@ def run_onnx_export(
             recipe=recipe,
             checks=CheckSet(name=f"convert:onnx:{variant_name(provider, recipe)}"),
             execution_provider=provider,
+            family=result.family,
         )
         result.exports.append(export)
         _build_one(request, result, export, events)
@@ -1202,6 +1318,7 @@ def _build_one(
     try:
         _build(request, export, events, staging)
         scrubbed = _scrub(export, events, staging)
+        _close_thinking(request, export, events, staging)
         probe = _probe(request, export, events, staging)
         needles = _needles(request, staging)
         files = _checked_files(export, events, staging, scrubbed, needles)
@@ -1234,13 +1351,16 @@ def _remove_staging(result: OnnxExportResult, staging: _Staging) -> None:
 
 
 def builder_argv(
-    model: PurePath, out: PurePath, cache: PurePath, provider: str, recipe: str
+    model: PurePath,
+    out: PurePath,
+    cache: PurePath,
+    provider: str,
+    recipe: str,
+    family: str | None = None,
 ) -> list[str]:
     """The builder's command line inside the environment."""
     return [
-        "python",
-        "-m",
-        BUILDER_MODULE,
+        *builder_launcher(family),
         "-i",
         str(model),
         "-o",
@@ -1251,11 +1371,11 @@ def builder_argv(
         provider,
         "-c",
         str(cache),
-        *RECIPE_OPTIONS.get(recipe, ()),
+        *builder_options(recipe, family),
     ]
 
 
-def recorded_argv(provider: str, recipe: str) -> list[str]:
+def recorded_argv(provider: str, recipe: str, family: str | None = None) -> list[str]:
     """`builder_argv` as the report records it: no local path, and the same text on every system."""
     return builder_argv(
         PurePosixPath("<checkpoint>"),
@@ -1263,6 +1383,7 @@ def recorded_argv(provider: str, recipe: str) -> list[str]:
         PurePosixPath("<cache>"),
         provider,
         recipe,
+        family,
     )
 
 
@@ -1281,6 +1402,7 @@ def _build(
         staging.cache,
         export.execution_provider,
         export.recipe,
+        export.family,
     )
     events.note(
         f"building {export.variant} with onnxruntime-genai's builder",
@@ -1334,7 +1456,7 @@ def _build(
                 f"{written or 'a provider list it cannot read'}",
             ),
         )
-    options = " ".join(RECIPE_OPTIONS.get(export.recipe, ()))
+    options = " ".join(builder_options(export.recipe, export.family))
     _add(
         export.checks,
         events,
@@ -1358,6 +1480,41 @@ def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[s
                 f"the builder's {TOKENIZER_CONFIG} could not be read: {exc}",
             ),
         )
+
+
+def _close_thinking(
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+) -> None:
+    """For a checkpoint trained with thinking off, the folder's chat template as
+    `thinking_off_template` writes it, where the builder copied the 4B's. Any other template is
+    left as the builder wrote it; the probe then says whether it renders as training did."""
+    if models.trained_thinking(request.model, request.base_model) is not False:
+        return
+    name = TEMPLATE_CHECK.format(recipe=export.variant)
+    path = staging.out / CHAT_TEMPLATE
+    try:
+        text = path.read_text(encoding="utf-8") if path.is_file() else None
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {CHAT_TEMPLATE} could not be read: {exc}"),
+        )
+    closed = thinking_off_template(text) if text is not None else None
+    if closed is None:
+        return
+    path.write_text(closed, encoding="utf-8", newline="")
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{CHAT_TEMPLATE} was Qwen 3.5's 4B template, which opens a think block when "
+            "enable_thinking is unset, and the checkpoint was trained with thinking off: "
+            "written with that block closed by default, Qwen/Qwen3.5-0.8B's template byte for "
+            f"byte (sha256 {QWEN35_SMALL_TEMPLATE_SHA256[:12]})",
+        ),
+    )
 
 
 def scrub_vocab_file(folder: Path) -> dict[str, list[str]]:
@@ -1419,6 +1576,8 @@ class ProbeSpec(TypedDict):
     folder: str
     checkpoint: str
     answer: str
+    # What the checkpoint's training handed its chat template (`models.trained_thinking`).
+    enable_thinking: bool | None
 
 
 # Where a probe stopped, and which of those are statements about the folder.
@@ -1439,6 +1598,7 @@ def _probe(
         "folder": str(staging.out),
         "checkpoint": str(Path(request.model).absolute()),
         "answer": str(answer),
+        "enable_thinking": models.trained_thinking(request.model, request.base_model),
     }
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     try:
@@ -1924,7 +2084,8 @@ def main(spec):
     transformers = phase("import", lambda: __import__("transformers"))
     hf = phase("hf_tokenizer",
                lambda: transformers.AutoTokenizer.from_pretrained(spec["checkpoint"]))
-    hf_text, add_special = phase("hf_tokenizer", lambda: render_prompt(hf, SENTINEL, True))
+    hf_text, add_special = phase("hf_tokenizer", lambda: render_prompt(
+        hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
     tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, spec["folder"]))))

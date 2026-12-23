@@ -1391,13 +1391,28 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
             decode=request.decode,
             env=envs.TRAIN,
             declared_prompt_mode=request.prompt_mode,
+            enable_thinking=_rule_thinking(request),
+            stop_tokens=_reference_stop_tokens(request),
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
+        # onnxruntime-genai's template takes no `enable_thinking`; the folder's template is
+        # written to render as training did (`onnx_convert.thinking_off_template`), and the
+        # reference side is handed the setting.
         rendering=onnx_verify.OnnxRenderingProbe(
-            model=Path(request.model), reference=request.reference
+            model=Path(request.model),
+            reference=request.reference,
+            enable_thinking=_rule_thinking(request),
         ),
     )
+
+
+def _reference_stop_tokens(request: VerifyRequest) -> tuple[str, ...]:
+    """What the reference stops on beside its own eos ids, as on the LiteRT-LM path: the
+    family's `bundle_stop_tokens` (Qwen 3.5's turn end, which its config.json does not name and
+    onnxruntime-genai's builder adds to the folder's eos ids itself)."""
+    rules = models.identify(request.reference)
+    return rules.bundle_stop_tokens if rules is not None else ()
 
 
 def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:
@@ -1414,7 +1429,9 @@ def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:
 
 def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> str | None:
     """Why the folder and the reference are not one model measured two ways, or None."""
-    problem, _ = onnx_verify.eos_comparison(folder.path, request.reference)
+    problem, _ = onnx_verify.eos_comparison(
+        folder.path, request.reference, _reference_stop_tokens(request)
+    )
     if problem is not None:
         return problem
     if folder.family is not None:
@@ -2492,7 +2509,9 @@ def _run_verify(
         if not_comparable is not None:
             run.record(Check.failed("comparable measurement", not_comparable))
             return run.finish(Status.FAILED_HARNESS)
-        _, eos_unread = onnx_verify.eos_comparison(onnx.path, request.reference)
+        _, eos_unread = onnx_verify.eos_comparison(
+            onnx.path, request.reference, _reference_stop_tokens(request)
+        )
         if eos_unread is not None:
             run.limitation(eos_unread)
         if onnx.report_problem is not None:

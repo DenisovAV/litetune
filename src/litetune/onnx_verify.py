@@ -606,10 +606,27 @@ class OnnxRenderingProbe(RenderingProbe):
         reference_rows, _ = self._run(
             self.reference_env,
             _REFERENCE_SCRIPT,
-            {"model": self.reference, "prompts": list(prompts), "tools": None},
+            {
+                "model": self.reference,
+                "prompts": list(prompts),
+                "tools": None,
+                "enable_thinking": self.enable_thinking,
+            },
             events,
         )
         return compare_renderings(prompts, runtime_rows, reference_rows, prefill_sent=0)
+
+
+def _special_ids(ref: Path, texts: Sequence[str]) -> tuple[frozenset[int], list[str]]:
+    """The ids tokenizer.json's added tokens give `texts`, and which it does not name."""
+    read = _read_json(ref / "tokenizer.json")
+    added = read.get("added_tokens") if isinstance(read, dict) else None
+    ids = {
+        t["content"]: t["id"]
+        for t in (added if isinstance(added, list) else [])
+        if isinstance(t, dict) and isinstance(t.get("content"), str) and _count(t.get("id"))
+    }
+    return frozenset(ids[t] for t in texts if t in ids), [t for t in texts if t not in ids]
 
 
 def _eos_ids(value: Any) -> frozenset[int] | None:
@@ -627,12 +644,16 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def eos_comparison(folder: Path, reference: str) -> tuple[str | None, str | None]:
+def eos_comparison(
+    folder: Path, reference: str, stop_tokens: Sequence[str] = ()
+) -> tuple[str | None, str | None]:
     """(why the two sides stop on different ids, why that was not compared); at most one set.
 
     The folder's ids are genai_config.json's `model.eos_token_id`; the reference's are its
     generation_config.json's, which its `generate` keeps (`evaluate.KEPT_GENERATION_SETTINGS`),
-    or its config.json's when that file names none."""
+    or its config.json's when that file names none, and the ids of the `stop_tokens` the
+    reference is handed beside them (`models.ModelRules.bundle_stop_tokens`, which `generate`
+    adds to its eos ids), read from the reference's tokenizer.json."""
     config = _read_json(folder / GENAI_CONFIG)
     ours = (
         _eos_ids((config.get("model") or {}).get("eos_token_id"))
@@ -658,6 +679,14 @@ def eos_comparison(folder: Path, reference: str) -> tuple[str | None, str | None
             "the reference names no eos ids in generation_config.json or config.json, so they "
             "were not compared with the folder's"
         )
+    if stop_tokens:
+        stops, missing = _special_ids(ref, stop_tokens)
+        if missing:
+            return None, (
+                f"the reference's tokenizer.json names no special token {missing!r}, which its "
+                "generate stops on beside its eos ids, so they were not compared with the folder's"
+            )
+        theirs = theirs | stops
     if ours != theirs:
         return (
             f"the folder stops on eos ids {sorted(ours)} (genai_config.json) and the reference "

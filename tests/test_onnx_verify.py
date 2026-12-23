@@ -544,6 +544,25 @@ def test_the_render_mode_writes_rows_the_rendering_check_compares(runs, tmp_path
     assert [c[0] for c in runs] == ["onnx-runtime", "train"]
 
 
+@pytest.mark.parametrize("thinking", [False, None])
+def test_the_rendering_check_hands_the_reference_the_trained_setting(runs, tmp_path, thinking):
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_folder(tmp_path), reference=str(_reference(tmp_path)), enable_thinking=thinking
+    )
+    seen: list[dict[str, Any]] = []
+    real_run = envs.StageEnv.run
+
+    def run(self, args, timeout: int = 3600, env=None):
+        if self.name == "train":
+            seen.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+        return real_run(self, args, timeout=timeout, env=env)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(envs.StageEnv, "run", run)
+        probe.observe(["hi there"])
+    assert seen and all(s["enable_thinking"] is thinking for s in seen)
+
+
 def test_a_rendering_the_runtime_fails_on_fails_the_check(runs, tmp_path):
     probe = onnx_verify.OnnxRenderingProbe(
         model=_folder(tmp_path), reference=str(_reference(tmp_path))
@@ -582,6 +601,50 @@ def test_eos_ids_not_compared_are_said(tmp_path):
     bare.mkdir()
     _, said = onnx_verify.eos_comparison(folder, str(bare))
     assert said is not None and "names no eos ids" in said
+
+
+def _qwen35_reference(tmp_path: Path, added: list[dict[str, Any]]) -> Path:
+    """A Qwen3.5-4B `tune` wrote: its config.json names <|endoftext|> alone as its end."""
+    ref = _reference(tmp_path, eos=None, base_model="Qwen/Qwen3.5-4B", enable_thinking=False)
+    (ref / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5_text", "eos_token_id": 248044}), encoding="utf-8"
+    )
+    (ref / "tokenizer.json").write_text(json.dumps({"added_tokens": added}), encoding="utf-8")
+    return ref
+
+
+IM_END = {"id": 248046, "content": "<|im_end|>", "special": True}
+ENDOFTEXT = {"id": 248044, "content": "<|endoftext|>", "special": True}
+
+
+def test_the_reference_stop_tokens_count_beside_its_eos_ids(tmp_path):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT, IM_END]))
+    assert onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",)) == (None, None)
+    problem, _ = onnx_verify.eos_comparison(folder, ref)
+    assert problem is not None and "[248044]" in problem
+
+
+def test_a_stop_token_the_reference_tokenizer_does_not_name_is_said(tmp_path):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = str(_qwen35_reference(tmp_path, [ENDOFTEXT]))
+    problem, said = onnx_verify.eos_comparison(folder, ref, ("<|im_end|>",))
+    assert problem is None and said is not None and "'<|im_end|>'" in said[:200]
+
+
+def test_a_qwen35_folders_reference_stops_where_its_bundle_does_and_renders_thinking_off(
+    tmp_path,
+):
+    folder = _folder(tmp_path, eos=(248044, 248046), family="qwen-3.5")
+    ref = _qwen35_reference(tmp_path, [ENDOFTEXT, IM_END])
+    request = _request(
+        tmp_path, model=folder, reference=ref, prompt_mode=PromptMode.RUNTIME_RENDERED
+    )
+    pair = verify_module.build_backends(request)
+    assert pair.reference.stop_tokens == ("<|im_end|>",)
+    assert pair.reference.enable_thinking is False
+    assert pair.rendering.enable_thinking is False
+    assert verify_module._onnx_comparable(request, onnx_convert.onnx_folder(folder)) is None
 
 
 # ---------------------------------------------------------------------------
