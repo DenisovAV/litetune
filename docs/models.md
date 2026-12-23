@@ -49,6 +49,7 @@ with that checkpoint's conversion cost; the twenty-two are listed under
 | LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
+| LFM2.5 VL 450M | no | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -235,7 +236,8 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   that share a picture in the same half of the split. It refuses a picture it cannot
   decode, a format other than PNG or JPEG, more than one picture in a row, rows with
   and without pictures in one file, and rows with pictures when `--base-model` is not
-  given: pictures are used for `google/gemma-4-E2B-it` and for EmbeddingGemma 2 only.
+  given: pictures are used for `google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-VL-450M`
+  ([below](#lfm25-vl-450m-tuned-on-pictures)) and EmbeddingGemma 2 only.
   For any other model an `image` field is left out and the report says so.
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
@@ -284,6 +286,27 @@ flutter_edge_ai: an app that passes no sampler samples. `verify` sends top_k 1 i
 its place, so its number is for an app that passes top_k 1 itself; for a label like
 the one above, pass it. What has been measured is in
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans).
+
+### LFM2.5-VL-450M tuned on pictures
+
+`LiquidAI/LFM2.5-VL-450M` takes the same rows and the same four commands, with its
+id as `--base-model` and `--model`. What differs is the model's:
+
+- **tune** renders each row with the checkpoint's own chat template, pinned at
+  `fc6221ca` (sha256 `309e586e...`). It resizes every picture straight to 512 x 512
+  and turns off the processor's tiling, which is what LiteRT-LM does to a picture for
+  this bundle, so each picture is 256 soft tokens. LoRA covers the text decoder's
+  eight LFM2 projections. The vision tower, the projector and the token embeddings
+  are frozen and checked unchanged after the merge.
+- **convert litertlm** exports the vision tower through litetune's own litert-torch
+  extension. It moves the projector's 2 x 2 unshuffle into the encoder, so the
+  encoder gives the adapter all 256 rows of a picture
+  ([LiteRT-LM#3246](https://github.com/google-ai-edge/LiteRT-LM/issues/3246)).
+  The bundle is read back for its `lfm2` image fields and for the rows of its two
+  vision graphs, and refused when either differs.
+- Rows with a picture and a tool call, declarations or a decision are refused, as
+  for Gemma 4 E2B. The model's text rows train and convert as an LFM2
+  checkpoint's, with no tool calls.
 
 ### EmbeddingGemma 2 on images
 
