@@ -3,7 +3,8 @@
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
-for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. Two of the models are
+for Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B and EmbeddingGemma 2, and an
+audio clip, for Gemma 4 E2B. Two of the models are
 not language models but robot policies, [SmolVLA](#robot-policies-smolvla) and
 [GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
@@ -18,7 +19,7 @@ what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 
 One row per family and size litetune has rules for, and what each path accepts
 as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
-with that checkpoint's conversion cost; the twenty-two are listed under
+with that checkpoint's conversion cost; the twenty-five are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
@@ -49,9 +50,9 @@ with that checkpoint's conversion cost; the twenty-two are listed under
 | LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
-| LFM2.5 VL 450M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
-| SmolVLM2 500M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
-| InternVL3 1B | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
+| LFM2.5 VL 450M | [yes][measurements/lfm25-vl-450m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
+| SmolVLM2 500M | [yes][measurements/smolvlm2-500m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
+| InternVL3 1B | [yes][measurements/internvl3-1b-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
@@ -309,9 +310,15 @@ id as `--base-model` and `--model`. What differs is the model's:
   ([LiteRT-LM#3246](https://github.com/google-ai-edge/LiteRT-LM/issues/3246)).
   The bundle is read back for its `lfm2` image fields and for the rows of its two
   vision graphs, and refused when either differs.
+- **convert onnx** builds the folder with onnxruntime-genai's builder, which writes a
+  vision model, an embeddings model and the decoder, and sets its processor to resize
+  every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)).
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert as an LFM2
   checkpoint's, with no tool calls.
+
+Its model card gives its licence as the LFM Open License v1.0 (`lfm1.0`).
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures).
 
 ### SmolVLM2-500M tuned on pictures
 
@@ -337,6 +344,9 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
   templates do not read declarations.
 
+Its model card gives its licence as Apache 2.0.
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures).
+
 ### InternVL3-1B tuned on pictures
 
 `OpenGVLab/InternVL3-1B-hf` takes the same rows and the same four commands, with its
@@ -361,6 +371,11 @@ id as `--base-model` and `--model`. What differs is the model's:
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
   templates do not read declarations.
+
+Its model card's metadata gives its licence as `other`, named `qwen` and linking
+the Qwen2.5 licence; its text says the project is released under the MIT License and
+uses Qwen2.5, which is under the Qwen License.
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#internvl3-1b-on-beans-pictures).
 
 ### EmbeddingGemma 2 on images
 
@@ -639,3 +654,6 @@ float32 bundle 0.0183 below it.
 [measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: ../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: ../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b
+[measurements/lfm25-vl-450m-on-beans-pictures]: ../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures
+[measurements/smolvlm2-500m-on-beans-pictures]: ../MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures
+[measurements/internvl3-1b-on-beans-pictures]: ../MEASUREMENTS.md#internvl3-1b-on-beans-pictures

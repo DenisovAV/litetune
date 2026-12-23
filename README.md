@@ -205,9 +205,9 @@ What each path accepts, as the code stands; the columns and the conditions are e
 | LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
-| LFM2.5 VL 450M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
-| SmolVLM2 500M | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
-| InternVL3 1B | no | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
+| LFM2.5 VL 450M | [yes][measurements/lfm25-vl-450m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
+| SmolVLM2 500M | [yes][measurements/smolvlm2-500m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
+| InternVL3 1B | [yes][measurements/internvl3-1b-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
 
 Tool calls through the runtime (`--declarations`): FunctionGemma, Gemma 4 E2B, E4B and 31B,
 Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5 350M, 1.2B
@@ -231,13 +231,13 @@ A robot policy is not a language model: what each path takes is under
 
 ## Status
 
-> Measured end to end on twenty-two language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twenty-five language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
 
 Issues and pull requests welcome, particularly measurements on models other
-than the twenty-two language models measured so far — that is the gap most worth closing.
+than the twenty-five language models measured so far — that is the gap most worth closing.
 How to run the checks, and what CI runs: [CONTRIBUTING.md][contributing].
 
 ## License
@@ -271,6 +271,9 @@ Apache 2.0.
 [measurements/liquidai-lfm25]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b
+[measurements/lfm25-vl-450m-on-beans-pictures]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures
+[measurements/smolvlm2-500m-on-beans-pictures]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures
+[measurements/internvl3-1b-on-beans-pictures]: https://github.com/DenisovAV/litetune/blob/main/MEASUREMENTS.md#internvl3-1b-on-beans-pictures
 [models]: https://litetune.dev/docs/models
 [models/language-models]: https://litetune.dev/docs/models#language-models
 [models/robot-policies-smolvla]: https://litetune.dev/docs/models#robot-policies-smolvla

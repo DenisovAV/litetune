@@ -12,7 +12,8 @@ import '../../docs/docs_index.dart';
 /// EmbeddingGemma 2's decider, robot actions from a SmolVLA or GR00T policy),
 /// and
 /// `/docs/models`, *What you start from: models and inputs* (pictures for
-/// Gemma 4 E2B and EmbeddingGemma 2, 16 kHz WAV clips for Gemma 4 E2B, a
+/// Gemma 4 E2B, the three picture models and EmbeddingGemma 2, 16 kHz WAV
+/// clips for Gemma 4 E2B, a
 /// LeRobot dataset for the robot policies). No scores, as on every card: those
 /// are on
 /// /measurements. `test/tasks_test.dart` checks both pages are docs pages
@@ -32,7 +33,8 @@ class Tasks extends StatelessComponent {
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
-      'text; pictures, for Gemma 4 E2B and EmbeddingGemma 2; 16 kHz WAV audio '
+      'text; pictures, for Gemma 4 E2B, LFM2.5 VL 450M, SmolVLM2 500M, '
+      'InternVL3 1B and EmbeddingGemma 2; 16 kHz WAV audio '
       'clips, for Gemma 4 E2B; a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
 

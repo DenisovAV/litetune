@@ -79,8 +79,14 @@ void main() {
   });
 
   test('carries no score', () {
+    // A version inside a model's name (`LFM2.5`) is a name, not a score.
+    final name = RegExp(r'[A-Za-z]+\d+\.\d+');
     for (final text in [Tasks.heading, Tasks.tasks, Tasks.inputs]) {
-      expect(text, isNot(matches(RegExp(r'\d\.\d|%'))), reason: text);
+      expect(
+        text.replaceAll(name, ''),
+        isNot(matches(RegExp(r'\d\.\d|%'))),
+        reason: text,
+      );
     }
   });
 }

@@ -101,7 +101,7 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on twenty-two language models, all twenty-two fine-tuned here.**
+- **Measured on twenty-five language models, all twenty-five fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
@@ -109,8 +109,10 @@
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
   `google/gemma-4-31B-it` (its conversion cost on 50 rows),
-  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
-  cost against its own float twin. The tool-call scorer through the runtime's tool path is
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, and
+  `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
+  `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
+  conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
   measured on eight of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M` and
@@ -132,7 +134,7 @@
   in runs of their own, beside the fine-tunes, in MEASUREMENTS.md. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the twenty
+  prompts the tuned runs use, so that figure is not comparable with the twenty-four
   above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
   onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
@@ -388,7 +390,7 @@ Gemma 4 exports once you name the variant
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other twenty models' runs, and a comparison of two LoRA runs that differ only in
+the other twenty-four models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
