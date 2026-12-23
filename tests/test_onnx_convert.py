@@ -15,7 +15,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import pytest
@@ -1827,12 +1827,47 @@ def test_a_path_that_is_not_a_one_name_home_is_named_wherever_it_is(
     assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX home folders")
-@pytest.mark.parametrize("home, expected", [("/root", {b"/root"}), ("/home/me", set())])
-def test_only_a_home_of_one_name_needs_a_path_below_it(monkeypatch, home, expected):
-    monkeypatch.setattr(onnx_convert.Path, "home", classmethod(lambda cls: Path(home)))
-    monkeypatch.setattr(onnx_convert.Path, "resolve", lambda self, strict=False: self)
-    assert onnx_convert._one_name_homes() == expected
+@pytest.mark.parametrize(
+    "paths, expected",
+    [
+        ([PurePosixPath("/root")], {b"/root"}),
+        ([PurePosixPath("/home/me")], set()),
+        ([PurePosixPath("/")], set()),
+        # a home that links elsewhere: each spelling judged by itself
+        ([PurePosixPath("/root"), PurePosixPath("/home/alice")], {b"/root"}),
+        ([PurePosixPath("/home/alice"), PurePosixPath("/root")], {b"/root"}),
+        ([PureWindowsPath("C:\\")], set()),
+        ([PureWindowsPath("C:\\root")], set()),
+        ([PureWindowsPath("C:\\Users\\me")], set()),
+    ],
+)
+def test_only_a_posix_folder_of_one_name_needs_a_path_below_it(paths, expected):
+    assert onnx_convert.one_name_posix_paths(paths) == expected
+
+
+class _LinkedHome:
+    @staticmethod
+    def absolute() -> PurePosixPath:
+        return PurePosixPath("/home/alice")
+
+    @staticmethod
+    def resolve() -> PurePosixPath:
+        return PurePosixPath("/root")
+
+
+def test_a_home_that_links_to_root_gives_root_its_exception(monkeypatch):
+    monkeypatch.setattr(onnx_convert.Path, "home", classmethod(lambda cls: _LinkedHome()))
+    assert onnx_convert._one_name_homes() == {b"/root"}
+
+
+def test_no_needles_reads_no_home(tmp_path, monkeypatch):
+    def no_home() -> frozenset[bytes]:
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(onnx_convert, "_one_name_homes", no_home)
+    f = tmp_path / "f"
+    f.write_bytes(b"/root")
+    assert onnx_convert.digest_and_search(f, ())[1] == []
 
 
 @pytest.mark.parametrize("split", [1, 3, 5, 6])

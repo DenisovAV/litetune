@@ -64,7 +64,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
@@ -636,12 +636,17 @@ _CHUNK = 1 << 20
 
 
 def _one_name_homes() -> frozenset[bytes]:
-    """The home folder as a file would write it, when it is a folder of one name: `/root`, the
-    home of root on Linux. Empty for any longer home."""
+    """The home folder as a file would write it, where it is a folder of one name: `/root`, the
+    home of root on Linux (`one_name_posix_paths`)."""
     home = Path.home()
-    if len(home.parts) > 2:
-        return frozenset()
-    return frozenset(str(p).encode("utf-8") for p in (home.absolute(), home.resolve()))
+    return one_name_posix_paths((home.absolute(), home.resolve()))
+
+
+def one_name_posix_paths(paths: Iterable[PurePath]) -> frozenset[bytes]:
+    """Those of `paths` that are a POSIX folder of one name below `/`, each judged by itself: a
+    home that links elsewhere keeps the exception only for the spelling of one name, and a
+    Windows drive or a folder on one is never in it."""
+    return frozenset(str(p).encode("utf-8") for p in paths if p.anchor == "/" and len(p.parts) == 2)
 
 
 def _path_pattern(needle: bytes, home_of_one_name: bool) -> re.Pattern[bytes]:
@@ -658,7 +663,7 @@ def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest,
     read."""
     digest = hashlib.sha256()
     found: list[bytes] = []
-    homes = _one_name_homes()
+    homes = _one_name_homes() if needles else frozenset()
     patterns = [(n, _path_pattern(n, n in homes)) for n in needles]
     # The window keeps the previous chunk's last bytes, as many as the longest needle, so a
     # needle split between chunks is whole in the next window, with the byte after it.
