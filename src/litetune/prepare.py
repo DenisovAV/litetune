@@ -99,13 +99,14 @@ from litetune.llm_audio import (
     runtime_tokens,
 )
 from litetune.llm_images import (
+    GEMMA4_E2B,
     IMAGE_MODEL,
-    PICTURE_TOKENS,
-    VISION_TOKENS,
+    PICTURE_SPECS,
+    PictureSpec,
     has_image,
-    in_image_family,
-    is_image_model,
+    image_family_spec,
     media_mix_problem,
+    picture_spec_for,
     sha256_hex,
 )
 from litetune.metrics import (
@@ -2094,7 +2095,8 @@ def image_rows(
 # -- Gemma 4 rows that carry a picture (`llm_images`) ---------------------------
 
 LLM_IMAGE_ROWS_FOR = (
-    f"rows with an 'image' are read as pictures for --base-model {IMAGE_MODEL} (with the "
+    "rows with an 'image' are read as pictures for --base-model "
+    f"{' or '.join(s.model for s in PICTURE_SPECS)} (with the "
     f"prompt and completion) and {EMBEDDING_MODEL} (in place of the prompt)"
 )
 
@@ -2111,22 +2113,52 @@ IMAGES_WITHOUT_A_MODEL = (
     "the model"
 )
 
-IMAGES_FOR_ANOTHER_ID = (
-    "{model} is of " + IMAGE_MODEL + "'s family, and the rows carry an 'image'. litetune reads "
-    "pictures for " + IMAGE_MODEL + " itself only, the one checkpoint whose template, processor "
-    "and budget this path was built and measured on; pass --base-model " + IMAGE_MODEL
+# `{model}` is the id named, `{image_model}` the one of its family pictures are read for.
+IMAGES_FOR_ANOTHER_ID_OF = (
+    "{model} is of {image_model}'s family, and the rows carry an 'image'. litetune reads "
+    "pictures for {image_model} itself only, the one checkpoint whose template, processor "
+    "and budget this path was built and measured on; pass --base-model {image_model}"
 )
+
+IMAGES_FOR_ANOTHER_ID = IMAGES_FOR_ANOTHER_ID_OF.replace("{image_model}", IMAGE_MODEL)
+
+# What a picture split's report says the `image` fields became, by the model read for;
+# for one whose picture path came later, the release before it, which left them out
+# as for any model it did not read pictures for (`IMAGES_IGNORED`).
+LLM_IMAGES_READ_SINCE = {
+    "LiquidAI/LFM2.5-VL-450M": (
+        "the rows' 'image' fields are read as pictures: for LiquidAI/LFM2.5-VL-450M litetune "
+        "0.13.0 and earlier left them out and trained each row as its text"
+    ),
+}
 
 LLM_IMAGES_READ = (
     "the rows' 'image' fields are read as pictures: for " + IMAGE_MODEL + " litetune 0.7.3 and "
     "earlier ignored them and trained each row as its text"
 )
 
-LLM_IMAGE_LENGTHS = (
-    f"each row with a picture is measured as its text plus {PICTURE_TOKENS} tokens, the most a "
-    f"picture becomes ({VISION_TOKENS} soft tokens and the two markers around them); `tune` "
+# `{picture_tokens}` and `{vision_tokens}` are the spec's (`llm_image_lengths`).
+LLM_IMAGE_LENGTHS_OF = (
+    "each row with a picture is measured as its text plus {picture_tokens} tokens, the most a "
+    "picture becomes ({vision_tokens} soft tokens and the two markers around them); `tune` "
     "counts the real number with the processor and refuses a row over --max-seq-length"
 )
+
+LLM_IMAGE_LENGTHS = LLM_IMAGE_LENGTHS_OF.format(
+    picture_tokens=GEMMA4_E2B.picture_tokens, vision_tokens=GEMMA4_E2B.vision_tokens
+)
+
+
+def llm_images_read(spec: PictureSpec) -> str:
+    """The limitation a picture split's report says the `image` fields became."""
+    return LLM_IMAGES_READ_SINCE.get(spec.model, LLM_IMAGES_READ)
+
+
+def llm_image_lengths(spec: PictureSpec) -> str:
+    """The limitation that says how a row with a picture is measured, for `spec`'s model."""
+    return LLM_IMAGE_LENGTHS_OF.format(
+        picture_tokens=spec.picture_tokens, vision_tokens=spec.vision_tokens
+    )
 
 
 def llm_image_rows(
@@ -2134,15 +2166,17 @@ def llm_image_rows(
     objects: Sequence[tuple[int, dict[str, Any]]],
     rows: Sequence[Row],
     inspector: ImageInspector,
+    spec: PictureSpec = GEMMA4_E2B,
 ) -> tuple[list[Row], ImageStats]:
     """`locate_llm_images`, then `open_llm_images`: the rows with their pictures."""
-    return open_llm_images(path, rows, locate_llm_images(path, objects, rows), inspector)
+    return open_llm_images(path, rows, locate_llm_images(path, objects, rows, spec), inspector)
 
 
 def locate_llm_images(
     path: Path,
     objects: Sequence[tuple[int, dict[str, Any]]],
     rows: Sequence[Row],
+    spec: PictureSpec = GEMMA4_E2B,
 ) -> list[Path]:
     """Gemma 4 rows with their pictures: each opened, refused if it cannot be trained.
 
@@ -2167,7 +2201,7 @@ def locate_llm_images(
         if isinstance(value, list):
             raise PrepareError(
                 f"{where}: 'image' gives {len(value)} pictures. A row here is one picture and "
-                "one text; litetune has not trained Gemma 4 on several pictures in one turn"
+                f"one text; litetune has not trained {spec.name} on several pictures in one turn"
             )
         if not isinstance(value, str) or not value.strip():
             raise PrepareError(
@@ -2177,7 +2211,7 @@ def locate_llm_images(
         if isinstance(row.target, ToolCall):
             raise PrepareError(
                 f"{where}: this row's target is a tool call, and it gives a picture. litetune "
-                "trains Gemma 4 on pictures with text answers only"
+                f"trains {spec.name} on pictures with text answers only"
             )
         file = _image_path(path, value)
         if not file.exists():
@@ -4536,18 +4570,20 @@ def _prepare(
     if embedding:
         refuse_image_and_prompt(request.data, objects)
     image_mode = embedding and rows_are_images(request.data, objects)
+    picture_spec = picture_spec_for(request.base_model)
     llm_images = (
-        not embedding
-        and is_image_model(request.base_model)
-        and any(has_image(obj) for _, obj in objects)
+        not embedding and picture_spec is not None and any(has_image(obj) for _, obj in objects)
     )
+    spec = picture_spec or GEMMA4_E2B
     ignored_images = (
         0 if embedding or llm_images else sum(1 for _, obj in objects if has_image(obj))
     )
     if ignored_images and request.base_model is None:
         raise PrepareError(IMAGES_WITHOUT_A_MODEL.format(count=ignored_images))
-    if ignored_images and in_image_family(request.base_model):
-        raise PrepareError(IMAGES_FOR_ANOTHER_ID.format(model=request.base_model))
+    if ignored_images and (kin := image_family_spec(request.base_model)) is not None:
+        raise PrepareError(
+            IMAGES_FOR_ANOTHER_ID_OF.format(model=request.base_model, image_model=kin.model)
+        )
     # Audio rows exist on one path, Gemma 4 E2B's (`llm_audio`); for every other
     # model an `audio` key is ignored as it always was, and the report says so.
     llm_audio = (
@@ -4600,14 +4636,14 @@ def _prepare(
     if llm_images and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give pictures and are read as decisions (labels, or --questions). "
-            f"litetune trains {IMAGE_MODEL} on pictures with a text answer per row: give each row "
+            f"litetune trains {spec.model} on pictures with a text answer per row: give each row "
             "a 'completion', or train decisions on pictures with --base-model "
             f"{EMBEDDING_MODEL}"
         )
     if llm_images and request.declarations is not None:
         raise PrepareError(
-            "these rows give pictures, and --declarations was given. litetune trains Gemma 4 on "
-            "pictures with text answers only, never with a tool list"
+            f"these rows give pictures, and --declarations was given. litetune trains {spec.name} "
+            "on pictures with text answers only, never with a tool list"
         )
     if has_schema(objects):
         if image_mode or llm_images or llm_audio:
@@ -4689,10 +4725,12 @@ def _prepare(
             # was given; and only for rows that fit, opening the pictures, which
             # provisions an environment. The lengths are measured once and the
             # length check below reports this measurement.
-            picture_files = locate_llm_images(request.data, objects, rows)
+            picture_files = locate_llm_images(request.data, objects, rows, spec)
             if request.tokens is not None and context_length is not None:
                 try:
-                    lengths = measure_lengths(rows, request.tokens, context_length, PICTURE_TOKENS)
+                    lengths = measure_lengths(
+                        rows, request.tokens, context_length, spec.picture_tokens
+                    )
                 except TokenCountUnavailable as exc:
                     # Reported by the length check's guard, as for text rows.
                     length_failure = exc
@@ -4815,9 +4853,9 @@ def _prepare(
             IMAGES_IGNORED.format(count=ignored_images, model=request.base_model or "no model")
         )
     if llm_images:
-        result.limitation(LLM_IMAGES_READ)
+        result.limitation(llm_images_read(spec))
         if request.tokens is not None:
-            result.limitation(LLM_IMAGE_LENGTHS)
+            result.limitation(llm_image_lengths(spec))
     if ignored_audio:
         result.limitation(ignored_note)
     if audio_stats is not None:
@@ -4846,7 +4884,7 @@ def _prepare(
             declarations_sha256,
             evidence,
             events,
-            PICTURE_TOKENS if llm_images else CLIP_TOKENS if llm_audio else 0,
+            spec.picture_tokens if llm_images else CLIP_TOKENS if llm_audio else 0,
             lengths,
             tools,
             _call_probe(request.base_model, evidence),

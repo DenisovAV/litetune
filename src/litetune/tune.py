@@ -80,17 +80,19 @@ from litetune.llm_audio import (
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
+    GEMMA4_E2B,
     IMAGE_FAMILY,
-    IMAGE_MODEL,
+    PICTURE_SPECS,
     PROCESSOR_FILES,
     TEMPLATE_FILE,
     TEMPLATE_REVISION,
     TEMPLATE_SHA256,
-    VISION_TOKENS,
     ImageRowError,
+    PictureSpec,
+    checkpoint_spec,
     frozen_problem,
-    in_image_family,
-    is_image_model,
+    image_family_spec,
+    picture_spec_for,
     split_media,
 )
 from litetune.lora import ADAPTER_RECORD
@@ -501,17 +503,21 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     """Why rows with a picture cannot be trained by this request, or `None`."""
     observed = {"model": request.model, "method": request.method, "prompt_mode": mode.value}
     reason = None
-    if not is_image_model(request.model):
+    spec = picture_spec_for(request.model)
+    if spec is None:
+        kin = image_family_spec(request.model)
         family = (
-            f" It is of {IMAGE_MODEL}'s family, and only that checkpoint's template, processor "
+            f" It is of {kin.model}'s family, and only that checkpoint's template, processor "
             "and budget are the ones this path was built and measured on; name it as "
-            f"--model {IMAGE_MODEL}"
-            if in_image_family(request.model)
+            f"--model {kin.model}"
+            if kin is not None
             else ""
         )
         reason = (
-            f"the split's rows carry a picture, and {request.model} is not {IMAGE_MODEL}, the "
-            f"one model litetune trains on pictures with text answers.{family}"
+            f"the split's rows carry a picture, and {request.model} is not "
+            f"{_picture_models()}, the "
+            f"{'one model' if len(PICTURE_SPECS) == 1 else 'models'} litetune trains on "
+            f"pictures with text answers.{family}"
         )
     elif request.method != "lora":
         reason = (
@@ -528,8 +534,8 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
         )
     elif request.declarations is not None:
         reason = (
-            "the split's rows carry a picture, and declarations were given. litetune trains Gemma "
-            "4 on pictures with text answers only, never with a tool list"
+            "the split's rows carry a picture, and declarations were given. litetune trains "
+            f"{spec.name} on pictures with text answers only, never with a tool list"
         )
     elif request.decision is not None:
         reason = (
@@ -544,6 +550,12 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     if reason is None:
         return None
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
+
+
+def _picture_models() -> str:
+    """The models litetune trains on pictures, as a refusal names them."""
+    names = [s.model for s in PICTURE_SPECS]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def _media_check_name(path: Path, media: tuple[str, ...]) -> str:
@@ -738,11 +750,14 @@ def _adapter_revision_refusal(request: TuneRequest) -> str | None:
     return None
 
 
-def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check:
+def _frozen_check(
+    metrics: TrainingMetrics | None, audio: bool = False, spec: PictureSpec = GEMMA4_E2B
+) -> Check:
     """Whether the run left every frozen tensor as the base's, from what the script compared.
 
     `audio`: the run trained audio clips, and its comparison is in the `audio`
-    record rather than the `images` one.
+    record rather than the `images` one. `spec`: the pictures' model, whose
+    `frozen_prefixes` the comparison must cover.
     """
     record = (metrics.audio if audio else metrics.images) if metrics is not None else None
     frozen = record.get("frozen") if isinstance(record, Mapping) else None
@@ -760,7 +775,7 @@ def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check
         "changed": list(frozen.get("changed") or [])[:20],
         "missing": list(frozen.get("missing") or [])[:20],
     }
-    problem = frozen_problem(frozen)
+    problem = frozen_problem(frozen, spec.frozen_prefixes)
     if problem is not None:
         return Check.failed(
             FROZEN_CHECK,
@@ -768,11 +783,16 @@ def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check
             f"{problem}. The bundle's {tower} encoder is exported from them",
             observed=observed,
         )
+    frozen_parts = (
+        "the vision and audio towers, their embedders and the token embeddings"
+        if spec is GEMMA4_E2B
+        else "the vision tower, the projector and the token embeddings"
+    )
     return Check.passed(
         FROZEN_CHECK,
-        f"all {checked} tensors of the vision and audio towers, their embedders and the token "
-        "embeddings hash the same in the model the merge started from (the training load, or "
-        "with --delivery adapter the float32 base reloaded) and after the merge",
+        f"all {checked} tensors of {frozen_parts} hash the same in the model the merge started "
+        "from (the training load, or with --delivery adapter the float32 base reloaded) and "
+        "after the merge",
         observed=observed,
     )
 
@@ -1651,7 +1671,9 @@ def picture_terminator(tok, template):
     return ids, "chat_template"
 
 
-def build_image_examples(tok, processor, rows, data_dir, max_seq_length, template, vision_tokens):
+def build_image_examples(
+    tok, processor, rows, data_dir, max_seq_length, template, vision_tokens, images=None
+):
     """One (input_ids, labels, inputs) per row: the picture and the prompt masked, the answer not.
 
     The prompt is one user turn whose content is the picture and then the text,
@@ -1659,14 +1681,13 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
     which replaces the template's image placeholder with the picture's soft
     tokens. `inputs` holds what else the processor returned for the model
     (`pixel_values`, `image_position_ids`, `mm_token_type_ids`). The picture is
-    decoded from the bytes `prepare` copied, checked against the row's digest.
+    decoded from the bytes `prepare` copied, checked against the row's digest,
+    and resized to the spec's `picture_size` where `images` names one
+    (`picture_image`).
     """
-    import io
-
-    from PIL import Image
-
+    images = images or {}
     terminator, terminator_source = picture_terminator(tok, template)
-    image_id = tok.convert_tokens_to_ids("<|image|>")
+    image_id = tok.convert_tokens_to_ids(images.get("image_token", "<|image|>"))
     examples = []
     soft = []
     supervised = 0
@@ -1680,9 +1701,7 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
                 "names; it changed after prepare wrote the split" % (
                     line, sha256_of(data), row["image_sha256"])
             )
-        picture = Image.open(io.BytesIO(data))
-        picture.load()
-        picture = picture.convert("RGB")
+        picture = picture_image(data, images.get("picture_size"))
         messages = [{"role": "user", "content": [
             {"type": "image"}, {"type": "text", "text": row["prompt"]}]}]
         text = tok.apply_chat_template(
@@ -1725,6 +1744,40 @@ def build_image_examples(tok, processor, rows, data_dir, max_seq_length, templat
         "text": tok.decode(terminator) if terminator else "",
         "call": None,
     }, soft
+
+
+def picture_image(data, size=None):
+    """A picture's bytes decoded to RGB; resized straight to `size` (`[width, height]`),
+    bilinear, where one is given -- what LiteRT-LM's image preprocessor does to a picture
+    for a bundle whose metadata fixes its size (`llm_images.LFM25_VL_450M`)."""
+    import io
+
+    from PIL import Image
+
+    picture = Image.open(io.BytesIO(data))
+    picture.load()
+    picture = picture.convert("RGB")
+    if size:
+        picture = picture.resize((int(size[0]), int(size[1])), Image.BILINEAR)
+    return picture
+
+
+def set_processor(processor, settings):
+    """Set each of `settings` on the image processor, refused where it does not keep one."""
+    for name, value in settings.items():
+        setattr(processor.image_processor, name, value)
+        kept = getattr(processor.image_processor, name)
+        if kept != value:
+            raise RunRefused("the processor kept %s %r where %r was set" % (name, kept, value))
+
+
+def auto_model_class(spec):
+    """The transformers auto class the run loads its model with: `AutoModelForCausalLM`
+    unless the spec names another (`ModelRules.auto_model`,
+    `llm_images.PictureSpec.script`)."""
+    import transformers
+
+    return getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
 
 
 def image_inputs(chunk, width, torch, dtype):
@@ -2421,12 +2474,10 @@ def main() -> int:
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(spec["model"], **from_kwargs)
-        processor.image_processor.max_soft_tokens = images["vision_tokens"]
-        if processor.image_processor.max_soft_tokens != images["vision_tokens"]:
-            raise RunRefused(
-                "the processor kept max_soft_tokens %r where %r was set"
-                % (processor.image_processor.max_soft_tokens, images["vision_tokens"])
-            )
+        set_processor(
+            processor,
+            images.get("processor_settings") or {"max_soft_tokens": images["vision_tokens"]},
+        )
         tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"], **from_kwargs)
@@ -2447,7 +2498,7 @@ def main() -> int:
         template_raw, template_sha256, template_revision = bundle_template(images)
         examples, supervised, total, terminator, soft = build_image_examples(
             tok, processor, rows, Path(spec["data"]).parent, spec["max_seq_length"],
-            template_raw.decode("utf-8"), images["vision_tokens"],
+            template_raw.decode("utf-8"), images["vision_tokens"], images,
         )
     elif audio:
         template_raw, template_sha256, template_revision = bundle_template(audio, "audio clips")
@@ -2468,10 +2519,11 @@ def main() -> int:
     masked = sum(1 for example in examples for label in example[1] if label == IGNORE_INDEX)
 
     quantized = bool(spec.get("quantization"))
+    model_class = auto_model_class(spec)
     if quantized:
-        model = load_quantized_base(AutoModelForCausalLM, spec, torch, **from_kwargs)
+        model = load_quantized_base(model_class, spec, torch, **from_kwargs)
     else:
-        model = AutoModelForCausalLM.from_pretrained(
+        model = model_class.from_pretrained(
             spec["model"],
             dtype=getattr(torch, spec["dtype"]),
             attn_implementation=spec["attn_implementation"],
@@ -2893,7 +2945,7 @@ def main() -> int:
                 torch.mps.empty_cache()
             # At the commit the training load resolved to and the records name: a Hub id
             # loaded again by `main` could have moved since.
-            base = AutoModelForCausalLM.from_pretrained(
+            base = model_class.from_pretrained(
                 spec["model"],
                 dtype=torch.float32,
                 attn_implementation=spec["attn_implementation"],
@@ -2912,7 +2964,7 @@ def main() -> int:
             del optimiser
             # The revision trained on, as above: a Hub id's `main` may have moved since.
             merged, quantization_record = merge_into_dequantized_base(
-                AutoModelForCausalLM,
+                model_class,
                 spec,
                 model,
                 adapter_dir,
@@ -3722,6 +3774,10 @@ class TuneRequest:
             # is still something to do about it.
             "lora_container": lora_container,
             **({"lora_attention_scoped": True} if self.attention_scoped else {}),
+            # The auto class the family's checkpoint loads with, where it is not
+            # AutoModelForCausalLM (`ModelRules.auto_model`). Absent for every other
+            # family, whose spec and checkpoint manifest stay what they were.
+            **({"auto_model": auto_model} if (auto_model := self.auto_model) else {}),
             "dtype": dtype.dtype,
             "dtype_source": dtype.source,
             "attn_implementation": self.attn_implementation,
@@ -3809,18 +3865,31 @@ class TuneRequest:
             "mps_out_of_memory": dict(mps_out_of_memory) if mps_out_of_memory is not None else None,
         }
 
+    @property
+    def auto_model(self) -> str | None:
+        """The family's `ModelRules.auto_model`, or `None`."""
+        rules = models.identify(self.model)
+        return rules.auto_model if rules is not None else None
+
     def picture_spec(self) -> dict[str, Any] | None:
-        """What the script needs to train rows with a picture; `None` for a text run."""
+        """What the script needs to train rows with a picture; `None` for a text run.
+
+        The model's `llm_images.PictureSpec`, and its `script` settings where it
+        has any: a Gemma 4 E2B run's is what it always was.
+        """
         if not self.trains_pictures:
             return None
+        spec = checkpoint_spec(self.model)
         return {
-            "vision_tokens": VISION_TOKENS,
+            "vision_tokens": spec.vision_tokens,
             "template_repo": bundle_template_repo(self.model),
-            "template_revision": TEMPLATE_REVISION,
-            "template_sha256": TEMPLATE_SHA256,
+            "template_revision": spec.template_revision,
+            # Gemma 4 E2B's is `TEMPLATE_SHA256`, the constant `audio_spec` gives too.
+            "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
             "template_file": TEMPLATE_FILE,
             "processor_files": list(PROCESSOR_FILES),
-            "frozen_prefixes": list(FROZEN_PREFIXES),
+            "frozen_prefixes": list(spec.frozen_prefixes),
+            **{key: value for key, value in spec.script.items()},
         }
 
     def audio_spec(self) -> dict[str, Any] | None:
@@ -5473,15 +5542,16 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             return _refused(result, events, refusal)
         request = replace(request, env=request.vision_env, trains_pictures=True)
         result.request = request
+        tokens = checkpoint_spec(request.model).vision_tokens
         seen = Check.passed(
             IMAGES_CHECK,
             f"{len(pictures)} rows, {len({p.sha256 for p in pictures})} pictures, each the bytes "
-            f"`prepare` copied; trained in {request.env.name} at {VISION_TOKENS} soft tokens per "
+            f"`prepare` copied; trained in {request.env.name} at {tokens} soft tokens per "
             "picture, on the bundle's template",
             observed={
                 "rows": len(pictures),
                 "pictures": len({p.sha256 for p in pictures}),
-                "vision_tokens": VISION_TOKENS,
+                "vision_tokens": tokens,
                 "environment": request.env.name,
             },
         )
@@ -6648,7 +6718,9 @@ def _train(
             _merge_check(request, result, events, finished=training.outcome is Outcome.PASSED)
         )
     if request.trains_pictures and result.model_dir is not None:
-        frozen = result.checks.add(_frozen_check(result.metrics))
+        frozen = result.checks.add(
+            _frozen_check(result.metrics, spec=checkpoint_spec(request.model))
+        )
         events.check(frozen)
     if request.trains_audio and result.model_dir is not None:
         frozen = result.checks.add(_frozen_check(result.metrics, audio=True))

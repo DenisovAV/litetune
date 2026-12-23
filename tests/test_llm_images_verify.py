@@ -954,7 +954,9 @@ def test_the_reference_script_renders_pictures_with_the_template(tmp_path, monke
 # -- the reference driver's main, with pictures (review 25) ---------------------
 
 
-def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
+def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False, extra_spec=None):
+    """`extra_spec` is added to the script's spec: LFM2.5-VL-450M's `picture` and
+    `auto_model` (tests/test_lfm_vl.py)."""
     from test_evaluate import FakeGenerationConfig
 
     seen: dict[str, Any] = {"processor": [], "generate": []}
@@ -979,6 +981,7 @@ def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
     class Budget:
         def __init__(self):
             self._value = 140
+            self.do_image_splitting = True
 
         @property
         def max_soft_tokens(self):
@@ -1009,6 +1012,7 @@ def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
             seen["processor"].append(
                 {"budget": self.image_processor.max_soft_tokens, "text": kwargs["text"]}
             )
+            seen["splitting"] = self.image_processor.do_image_splitting
             return Encoding(input_ids=Ids([[2, 3]]), pixel_values=Pixels())
 
     class Model:
@@ -1033,9 +1037,16 @@ def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
     torch.no_grad = __import__("contextlib").nullcontext
     torch.cuda = types.SimpleNamespace(is_available=lambda: False)
     transformers = types.ModuleType("transformers")
-    transformers.AutoModelForCausalLM = types.SimpleNamespace(
-        from_pretrained=lambda model, **kw: Model()
-    )
+
+    def loader(name):
+        def load(model, **kw):
+            seen["model_class"] = name
+            return Model()
+
+        return types.SimpleNamespace(from_pretrained=load)
+
+    transformers.AutoModelForCausalLM = loader("AutoModelForCausalLM")
+    transformers.AutoModelForImageTextToText = loader("AutoModelForImageTextToText")
     transformers.AutoTokenizer = types.SimpleNamespace(
         from_pretrained=lambda model: (_ for _ in ()).throw(AssertionError("not for pictures"))
     )
@@ -1048,8 +1059,12 @@ def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
         def convert(self, mode):
             return self
 
+        def resize(self, size, resample=None):
+            seen["resize"] = (list(size), resample)
+            return self
+
     pil = types.ModuleType("PIL")
-    pil.Image = types.SimpleNamespace(open=lambda handle: Picture())
+    pil.Image = types.SimpleNamespace(open=lambda handle: Picture(), BILINEAR=2)
     for name, module in (("torch", torch), ("transformers", transformers), ("PIL", pil)):
         monkeypatch.setitem(sys.modules, name, module)
     picture = tmp_path / "a.jpg"
@@ -1070,6 +1085,7 @@ def _run_reference_main(tmp_path, monkeypatch, *, vision=True, sticky=False):
                 "vision_tokens": VISION_TOKENS,
                 "out": str(out),
                 "run_report": str(tmp_path / "run.json"),
+                **(extra_spec or {}),
             }
         ),
         encoding="utf-8",

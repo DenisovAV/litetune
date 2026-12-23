@@ -832,8 +832,9 @@ def _picture_inputs(
         )
     if request.declarations is not None:
         return refused(
-            "the held-out rows carry pictures, and declarations were given. litetune trains Gemma "
-            "4 on pictures with text answers only"
+            "the held-out rows carry pictures, and declarations were given. litetune trains "
+            f"{llm_images.checkpoint_spec(request.reference).name} on pictures with text answers "
+            "only"
         )
     if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
         mode = request.prompt_mode.value if request.prompt_mode is not None else "not known"

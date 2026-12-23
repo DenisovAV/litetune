@@ -185,6 +185,13 @@ class DecisionRows:
         return {"path": str(self.path), "rows": len(self.prompts), "sha256": hash_file(self.path)}
 
 
+def _auto_model(reference: str) -> dict[str, str]:
+    """The reference script's `auto_model`, where the family's checkpoint loads with another
+    class than `AutoModelForCausalLM` (`ModelRules.auto_model`); empty for every other."""
+    rules = models.identify(reference)
+    return {"auto_model": rules.auto_model} if rules is not None and rules.auto_model else {}
+
+
 def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
     """`prepare`'s split rows, each checked to be the decision rendered around a state."""
     suffix = decision.render("")
@@ -1240,6 +1247,7 @@ def verify_decision(
                 # "The decision reference on MPS".
                 **({"row_batch": MPS_ROW_BATCH} if device == "mps" else {}),
                 **_thinking_spec(job.reference),
+                **_auto_model(job.reference),
             },
             timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * len(prompts),
             auto_provision=False,
@@ -2393,6 +2401,7 @@ def verify_lora_generation(
             "alone_for": list(range(n)),
             "device": "cpu",
             **_thinking_spec(job.reference),
+            **_auto_model(job.reference),
         },
         timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * n * k,
         auto_provision=job.auto_provision,

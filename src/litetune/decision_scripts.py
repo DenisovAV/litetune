@@ -91,7 +91,8 @@ import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+import transformers
+from transformers import AutoTokenizer
 
 VARIANTS = ("cache_position+position_ids", "position_ids", "plain")
 # Where the run reads torch's MPS counters on mps (`sample_mps_memory`).
@@ -148,12 +149,14 @@ def main():
             sample_mps_memory(torch, mps_samples)
     kwargs = {"revision": spec["revision"]} if spec.get("revision") else {}
     tok = AutoTokenizer.from_pretrained(spec["model"], **kwargs)
+    # The class the family's checkpoint loads with (`ModelRules.auto_model`).
+    model_class = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
     try:
-        model = AutoModelForCausalLM.from_pretrained(
+        model = model_class.from_pretrained(
             spec["model"], dtype=torch.float32, attn_implementation="eager", **kwargs
         )
     except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(
+        model = model_class.from_pretrained(
             spec["model"], torch_dtype=torch.float32, attn_implementation="eager", **kwargs
         )
     model = model.to(device).eval()

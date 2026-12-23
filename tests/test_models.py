@@ -237,6 +237,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "lfm2",
         "lfm2.5",
         "lfm2.5-2.6b",
+        "lfm2.5-vl",
         "minicpm5",
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
@@ -250,6 +251,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "gemma-4-e4b",
         "gemma-4-31b",
         "gemma-4",
+        "lfm2.5-vl",
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
     }, sorted(scoped)

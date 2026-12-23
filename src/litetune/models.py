@@ -332,6 +332,11 @@ class ModelRules:
     # a structure that does not exist.
     lora_container: str | None = None
     lora_container_reason: str = ""
+    # The transformers auto class `tune`, the float reference and the decision scripts
+    # load this family's checkpoint with, where it is not `AutoModelForCausalLM`: a
+    # vision-language checkpoint whose architecture that class does not map. `None`
+    # for every family `AutoModelForCausalLM` loads.
+    auto_model: str | None = None
 
     # How this family's base with LoRA input slots is exported, for `tune
     # --delivery adapter` and `convert litertlm --lora-slots` (`lora_export`): "gemma3",
@@ -571,6 +576,7 @@ class ModelRules:
             **{
                 key: value
                 for key, value in (
+                    ("auto_model", self.auto_model),
                     ("lora_targets", list(self.lora_targets)),
                     ("lora_targets_reason", self.lora_targets_reason),
                     ("lora_attention_names", list(self.lora_attention_names)),
@@ -1834,6 +1840,35 @@ _LFM2_REWIND_REASON = (
     "on every option of the four twin rows"
 )
 
+# Sourced: the checkpoint's `model.safetensors` at fc6221ca read 2026-12-23 (92 of the eight
+# names' modules under `model.language_model`, 48 under `model.vision_tower`), and
+# transformers 5.27.1's `modeling_lfm2_vl.py`.
+_LFM2_VL_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its SigLIP2 vision tower uses four of the projection "
+    "names its LFM2 text decoder does -- q_proj, k_proj, v_proj and out_proj -- so a "
+    "name-suffix match reaches both: 48 modules in the vision tower against 92 in the text one "
+    "on LiquidAI/LFM2.5-VL-450M at fc6221ca. Scoping to `language_model` adapts the text "
+    "decoder alone and leaves the tower the converted bundle's vision encoder is exported from "
+    "as the base's"
+)
+
+# Sourced: tests/test_lfm_vl.py renders the checkpoint's own template, the fixture
+# `lfm2.5-vl-450m-fc6221c.chat_template.jinja` (sha256 309e586e...), through transformers
+# (the conftest fake) and through litetune's MiniJinja renderer.
+_LFM2_VL_TEMPLATE_REASON = (
+    "LFM2.5-VL-450M's own chat template reads a message's fields as attributes, which "
+    "LiteRT-LM's MiniJinja takes, and a list of parts as well as a string, so it renders every "
+    "single-turn case checked -- tools included -- as transformers renders it. Its bundle "
+    "carries it, from the checkpoint's repository; a picture "
+    "checkpoint's carries the file `tune` trained with, that template at a pinned revision "
+    "(`llm_images.LFM25_VL_450M`), as the exporter writes it: its two `{% generation %}` tags "
+    "taken out. With tools it opens the system turn with the date of the "
+    "day it renders (`strftime_now`), the one function in it litetune's renderer does not "
+    "vouch for, so `convert` does not check that a bundle holds a conversation. Like the text "
+    "LFM2 templates it prints the BOS, so the exporter writes "
+    "`<|startoftext|>` as the bundle's start token"
+)
+
 _LFM2_NO_CONTAINER = (
     "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
@@ -1952,10 +1987,15 @@ def _lfm2_rule(
     *,
     family: str,
     patterns: tuple[str, ...],
-    template: str,
+    template: str | None,
     template_reason: str,
     prompt_opens_reasoning: bool = False,
     tool_path: tuple[str, ...] = (),
+    template_repo: str | None = None,
+    lora_container: str | None = None,
+    lora_container_reason: str = _LFM2_NO_CONTAINER,
+    auto_model: str | None = None,
+    lora_slots: bool = True,
 ) -> ModelRules:
     """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
     format: everything but the names and the template is the architecture's.
@@ -1967,16 +2007,25 @@ def _lfm2_rule(
     of a checkpoint trained with declarations carries `template`, the one their
     other bundles carry, since the composed template a checkpoint trained with
     declarations would otherwise get does not render in MiniJinja.
+
+    `template_repo`, for a checkpoint whose own template the runtime renders as
+    transformers does: the repository whose `chat_template.jinja` the bundle
+    carries, in place of the canonical-or-composed one, and then no packaged
+    template is offered. `lora_container` and
+    `auto_model` for a vision-language checkpoint (`ModelRules`); `lora_slots`
+    False for one whose base with LoRA slots has not been exported.
     """
     return ModelRules(
         family=family,
-        lora_container_reason=_LFM2_NO_CONTAINER,
+        lora_container=lora_container,
+        lora_container_reason=lora_container_reason,
+        auto_model=auto_model,
         patterns=patterns,
         repack_guard=True,
         required_flags=(
             RequiredFlag(
                 name=TEMPLATE_FLAG,
-                value=CANONICAL_OR_COMPOSED_TEMPLATE,
+                value=template_repo or CANONICAL_OR_COMPOSED_TEMPLATE,
                 reason=template_reason,
             ),
         ),
@@ -1990,16 +2039,16 @@ def _lfm2_rule(
                 reason=_LFM2_SHORT_CONV_COMPOSITE_REFUSED,
             ),
         ),
-        canonical_template=template,
+        canonical_template=None if template_repo else template,
         lora_targets=LFM2_LORA_TARGETS,
         lora_targets_reason=_LFM2_LORA_TARGETS_REASON,
         # LoRA slots on the attention layers' q, k, v and out_proj, which the
         # runtime's `o` slot carries; the short-convolution layers' in_proj and
         # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
         # v0.20.0 and v0.21.0 runtime/util/lora_util.cc, names q, k, v and o only).
-        lora_slots_exporter="export_hf",
-        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
-        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
+        lora_slots_exporter="export_hf" if lora_slots else None,
+        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED if lora_slots else "",
+        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj") if lora_slots else (),
         rewind_refused_reason=_LFM2_REWIND_REASON,
         prompt_opens_reasoning=prompt_opens_reasoning,
         bundle_model_type="lfm2",
@@ -2752,6 +2801,31 @@ RULES: tuple[ModelRules, ...] = (
         prompt_opens_reasoning=True,
         # Typed lfm2 like every LFM bundle, but no tool path recorded: its prompt
         # opens a think block, and a call trained after one has not been measured.
+    ),
+    # LiquidAI/LFM2.5-VL-450M: an LFM2 text decoder (`text_config.model_type` "lfm2",
+    # LFM2-350M's architecture) behind a SigLIP2 vision tower, `Lfm2VlForConditionalGeneration`
+    # (`config.json` at fc6221ca). Its rows with a picture are `llm_images.LFM25_VL_450M`'s;
+    # its text rows are an LFM2 checkpoint's, typed `lfm2` like every LFM bundle: the
+    # pinned exporter types an `lfm2_vl` checkpoint so (`build_llm_metadata`, `case 'lfm2' |
+    # 'lfm2_vl'`, litert-torch 0.11.1 `core/litert_lm_builder.py`) and exports its text
+    # alone through `AutoModelForImageTextToText` (`model_ext/lfm2_vl/extension.py`,
+    # `get_export_defaults`). The id alone, with LFM2's local tail for this architecture:
+    # LiquidAI publishes LFM2.5-VL-450M-Extract, -1.6B and -3B beside it, which nothing
+    # here has read. No base with LoRA slots: none has been exported for it. No tool path:
+    # its template writes a string argument between double quotes as it is
+    # (`format_arg_value`), so one holding a quote is not the Python string LFM2's reader
+    # parses -- the reason LFM2.5-230M's is not claimed -- and no call has been measured
+    # through its bundle; declarations are refused as for any family with none.
+    _lfm2_rule(
+        family="lfm2.5-vl",
+        patterns=(r"lfm-?2-5-vl-450m(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2-vl\b)",),
+        template=None,
+        template_repo="LiquidAI/LFM2.5-VL-450M",
+        template_reason=_LFM2_VL_TEMPLATE_REASON,
+        lora_container="language_model",
+        lora_container_reason=_LFM2_VL_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        lora_slots=False,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

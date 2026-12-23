@@ -150,10 +150,14 @@ class AudioRowError(ImageRowError):
 
 
 def is_audio_model(model: str | None) -> bool:
-    """Whether `model` is `AUDIO_MODEL`, by id or as a checkpoint whose record names it."""
-    from litetune.llm_images import is_image_model
+    """Whether `model` is `AUDIO_MODEL`, by id or as a checkpoint whose record names it.
 
-    return is_image_model(model)
+    Gemma 4 E2B's picture spec alone: the other models litetune trains on pictures
+    take no audio clips (`llm_images.PICTURE_SPECS`).
+    """
+    from litetune.llm_images import GEMMA4_E2B, picture_spec_for
+
+    return picture_spec_for(model) is GEMMA4_E2B
 
 
 def in_audio_family(model: str | None) -> bool:

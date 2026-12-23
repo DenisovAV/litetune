@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -116,6 +117,11 @@ COMPOSED_TEMPLATE_PREFIX = "_litetune-chat-template-"
 # own default is 128 and 1024 (`EXPORTER_SETTINGS`).
 PREFILL_FLAG = "--prefill_lengths"
 DECISION_PREFILL_LENGTHS = "128"
+
+# The exporter's flag that loads a litert-torch `ModelExtension` from a module or a `.py`
+# file (litert-torch 0.11.1 `export_hf/export.py:470-472`); `convert` sets it itself for a
+# picture checkpoint whose spec names one (`llm_images.PictureSpec.vision_extension`).
+EXTENSION_FLAG = "--extension_modules"
 
 EXPORTER_SETTINGS = (
     "--task=text_generation",
@@ -688,12 +694,18 @@ class ExportRequest:
         # the bundle would then not be the model that was trained.
         images, images_problem = _recorded_images(self.model)
         media_flags: dict[str, str] = {}
-        if images is not None:
+        picture = llm_images.checkpoint_spec(self.model) if images is not None else None
+        object.__setattr__(self, "_picture", picture)
+        if images is not None and picture is not None:
             try:
                 caller_set = models.parse_exporter_flags(self.model, requested)
             except models.FlagRefused:
                 caller_set = {}
-            owned = [*llm_images.EXPORT_FLAGS, models.TEMPLATE_FLAG]
+            owned = [
+                *picture.export_flags,
+                models.TEMPLATE_FLAG,
+                *([EXTENSION_FLAG] if picture.vision_extension is not None else []),
+            ]
             taken = [
                 caller_set[models.flag_key(flag.split("=", 1)[0])].token
                 for flag in owned
@@ -708,11 +720,18 @@ class ExportRequest:
                 )
             template = llm_images.template_file(self.model).absolute()
             ours = f"{models.TEMPLATE_FLAG}={template}"
-            requested += [*llm_images.EXPORT_FLAGS, ours]
+            requested += [*picture.export_flags, ours]
             media_flags[ours] = (
                 "the bundle template this checkpoint was trained on pictures with, kept beside it "
                 "by `tune`"
             )
+            if (extension := self.vision_extension_file) is not None:
+                flag = f"{EXTENSION_FLAG}={extension}"
+                requested.append(flag)
+                media_flags[flag] = (
+                    "litetune's litert-torch extension for this model's vision tower, which "
+                    "`convert` writes beside the bundles (`lfm2_vl_export`)"
+                )
             object.__setattr__(self, "env", self.vision_env)
         object.__setattr__(self, "_images", images)
         object.__setattr__(self, "_images_problem", images_problem)
@@ -841,6 +860,19 @@ class ExportRequest:
     def images(self) -> dict[str, Any] | None:
         """The checkpoint's `llm_images` record, when `tune` trained it on pictures."""
         return self._images  # type: ignore[attr-defined]
+
+    @property
+    def picture(self) -> llm_images.PictureSpec | None:
+        """The pictures' model, for a checkpoint `tune` trained on them; else `None`."""
+        return self._picture  # type: ignore[attr-defined]
+
+    @property
+    def vision_extension_file(self) -> Path | None:
+        """Where `run_export` writes the picture spec's litert-torch extension, or `None`."""
+        picture = self.picture
+        if picture is None or picture.vision_extension_file is None:
+            return None
+        return (Path(self.output_dir) / picture.vision_extension_file).absolute()
 
     @property
     def images_problem(self) -> str | None:
@@ -2610,9 +2642,10 @@ def pack(toml_path, out):
     lb.pack(str(toml_path), str(out), **placement)
 
 
-def chat_template_in(directory, doc):
+def chat_template_in(directory, doc, graphs=False):
     """The LlmMetadata section's `jinja_prompt_template`, as `unpack` wrote it:
-    text, through the builder's own proto (`litertlm_peek` `_dump_llm_metadata_proto`)."""
+    text, through the builder's own proto (`litertlm_peek` `_dump_llm_metadata_proto`).
+    With `graphs`, the vision sections' input and output shapes too (`vision_graphs`)."""
     from google.protobuf import text_format
     from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
@@ -2633,7 +2666,7 @@ def chat_template_in(directory, doc):
         "present": present,
         "template": meta.jinja_prompt_template if present else None,
         "start_token": start,
-        "vision": vision_in(doc, meta),
+        "vision": vision_in(doc, meta, directory if graphs else None),
         "audio": audio_in(doc, meta),
     }
 
@@ -2667,8 +2700,58 @@ def section_type_of(section):
     return str(section.get("model_type", "")).lower().removeprefix("tf_lite_")
 
 
-def vision_in(doc, meta):
-    """What the bundle carries for pictures: section types, constraints, media fields, sampler."""
+def tensor_shapes(path):
+    """The inputs' and outputs' shapes of a TFLite graph's first signature, by name, through the
+    builder's own schema (`litert_lm_builder.tflite_schema_py_generated`)."""
+    from litert_lm_builder import tflite_schema_py_generated as schema
+
+    model = schema.Model.GetRootAs(Path(path).read_bytes(), 0)
+    if model.SignatureDefsLength() < 1:
+        return None
+    signature = model.SignatureDefs(0)
+    graph = model.Subgraphs(signature.SubgraphIndex())
+
+    def shapes(count, get):
+        out = {}
+        for index in range(count):
+            item = get(index)
+            tensor = graph.Tensors(item.TensorIndex())
+            out[item.Name().decode("utf-8")] = (
+                [int(d) for d in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+            )
+        return out
+
+    return {
+        "inputs": shapes(signature.InputsLength(), signature.Inputs),
+        "outputs": shapes(signature.OutputsLength(), signature.Outputs),
+    }
+
+
+def vision_graphs(directory, doc):
+    """Each vision section's graph shapes (`tensor_shapes`), by its type; None for one that
+    has no file to read."""
+    out = {}
+    for section in doc.get("section", []):
+        kind = section_type_of(section)
+        if kind not in ("vision_encoder", "vision_adapter") or "data_path" not in section:
+            continue
+        out[kind] = tensor_shapes(Path(directory) / os.path.basename(section["data_path"]))
+    return out
+
+
+LFM2_IMAGE_FIELDS = (
+    "patch_width",
+    "patch_height",
+    "max_num_patches",
+    "pooling_kernel_size",
+    "image_tensor_height",
+    "image_tensor_width",
+)
+
+
+def vision_in(doc, meta, directory=None):
+    """What the bundle carries for pictures: section types, constraints, media fields, sampler;
+    with `directory`, the vision sections' graph shapes too."""
     types = sorted({section_type_of(s) for s in doc.get("section", []) if s.get("model_type")})
     constraints = {}
     for section in doc.get("section", []):
@@ -2691,12 +2774,28 @@ def vision_in(doc, meta):
             "end_of_image_token": token_of(g, "end_of_image_token"),
             "max_num_patches": int(g.max_num_patches) if has(g, "max_num_patches") else None,
         }
-    return {
+    found = {
         "section_types": types,
         "constraints": constraints,
         "gemma4": gemma4,
         "sampler": sampler_in(meta),
     }
+    # Read where they are asked for, so that a Gemma 4 bundle's reading is what it was.
+    if directory is not None:
+        lfm2 = None
+        if has(meta, "llm_model_type") and has(meta.llm_model_type, "lfm2"):
+            l2 = meta.llm_model_type.lfm2
+            lfm2 = {
+                "start_of_image_token": token_of(l2, "start_of_image_token"),
+                "end_of_image_token": token_of(l2, "end_of_image_token"),
+                **{name: int(getattr(l2, name)) for name in LFM2_IMAGE_FIELDS},
+                "normalization_mean": [float(v) for v in l2.normalization_mean],
+                "normalization_std": [float(v) for v in l2.normalization_std],
+                "normalization_rescale_factor": float(l2.normalization_rescale_factor),
+            }
+        found["lfm2"] = lfm2
+        found["graphs"] = vision_graphs(directory, doc)
+    return found
 
 
 def audio_in(doc, meta):
@@ -2908,8 +3007,9 @@ def main(spec):
     lb.unpack(artifact, str(before_dir))
     before = load(before_dir / "model.toml")
     template_out = spec.get("template_out")
+    graphs = bool(spec.get("vision_graphs"))
     if template_out:
-        template = chat_template_in(before_dir, before)
+        template = chat_template_in(before_dir, before, graphs)
         Path(template_out).write_text(json.dumps(template), encoding="utf-8")
     # The model type, where one is asked for, read before anything can fail:
     # every report then says what the file left at `artifact` is typed.
@@ -3079,7 +3179,7 @@ def main(spec):
                 "tool_call_config",
                 model_type=case,
             )
-    rebuilt_reading = chat_template_in(after_dir, after) if template_out else None
+    rebuilt_reading = chat_template_in(after_dir, after, graphs) if template_out else None
     dropped = sampler is not None
     if template_out and readable(rebuilt_reading, dropped) != readable(template, dropped):
         return report(reason="the rebuild changed the bundle's chat template", model_type=case)
@@ -3204,6 +3304,7 @@ def repack_bundle(
     call_config: bytes | None = None,
     stop_tokens: Sequence[str] = (),
     drop_sampler: bool = False,
+    vision_graphs: bool = False,
 ) -> Repack:
     """`set_gpu_activation`, and with `read_template` the bundle's chat template too.
 
@@ -3219,6 +3320,8 @@ def repack_bundle(
     `call_config` (a serialized `ToolCallConfig`, `ModelRules.bundle_call_config`)
     a bundle carrying none gets it as its LlmMetadata's `tool_call_config` in the
     same rebuild; `Repack.call_config` says whether the file carries it afterwards.
+    With `vision_graphs` the template's reading carries the vision sections' graph
+    shapes and the `lfm2` image fields (`_vision_carried`).
     """
     # Absolute before anything is derived from it: the script writes `data_path`s
     # into a TOML, and the builder resolves a relative one against the TOML's own
@@ -3252,6 +3355,7 @@ def repack_bundle(
                 call_config,
                 stop_tokens,
                 drop_sampler,
+                vision_graphs,
             )
         except subprocess.TimeoutExpired:
             ran = Repack(
@@ -3292,6 +3396,7 @@ def _run_repack(
     call_config: bytes | None = None,
     stop_tokens: Sequence[str] = (),
     drop_sampler: bool = False,
+    vision_graphs: bool = False,
 ) -> Repack:
     """Run `_REPACK_SCRIPT` on `artifact` in `work`: everything `Repack` says but the
     template, which the caller reads off `template_out`."""
@@ -3312,6 +3417,8 @@ def _run_repack(
                 "call_config": call_config.hex() if call_config is not None else None,
                 "stop_tokens": list(stop_tokens),
                 "drop_sampler": drop_sampler,
+                # Only where asked, so that every other spec is what it was.
+                **({"vision_graphs": True} if vision_graphs else {}),
             }
         ),
         encoding="utf-8",
@@ -3499,16 +3606,112 @@ def _template_carried(
     return None
 
 
+def _graph_rows(graphs: Any) -> dict[str, Any]:
+    """The rows the vision encoder gives and the adapter takes and gives, read off the
+    graphs' shapes (`vision_graphs` in `_REPACK_SCRIPT`): each the second-to-last
+    dimension of the section's one output or input; `None` where it is not one tensor of
+    three dimensions."""
+
+    def rows(kind: str, side: str) -> int | None:
+        graph = graphs.get(kind) if isinstance(graphs, Mapping) else None
+        tensors = graph.get(side) if isinstance(graph, Mapping) else None
+        if not isinstance(tensors, Mapping) or len(tensors) != 1:
+            return None
+        shape = next(iter(tensors.values()))
+        if not isinstance(shape, list) or len(shape) != 3:
+            return None
+        return int(shape[1])
+
+    return {
+        "encoder_output_rows": rows("vision_encoder", "outputs"),
+        "adapter_input_rows": rows("vision_adapter", "inputs"),
+        "adapter_output_rows": rows("vision_adapter", "outputs"),
+    }
+
+
+def _image_fields_problem(spec: llm_images.PictureSpec, carried: Mapping[str, Any]) -> str | None:
+    """Which of the spec's `bundle_image_fields` the bundle's metadata sets otherwise, or None."""
+    for field_name, wanted in spec.bundle_image_fields.items():
+        found = carried.get(field_name)
+        if isinstance(wanted, list | tuple):
+            same = (
+                isinstance(found, list)
+                and len(found) == len(wanted)
+                and all(
+                    math.isclose(a, b, rel_tol=1e-6) for a, b in zip(found, wanted, strict=False)
+                )
+            )
+        elif isinstance(wanted, float):
+            same = isinstance(found, int | float) and math.isclose(found, wanted, rel_tol=1e-6)
+        else:
+            same = found == wanted
+        if not same:
+            return (
+                f"sets {spec.bundle_model_type} {field_name} {found!r}, where {spec.model}'s "
+                f"pictures are trained as {wanted!r} gives them"
+            )
+    return None
+
+
+def _encoder_rows_problem(
+    spec: llm_images.PictureSpec, graphs: Mapping[str, Any] | None
+) -> str | None:
+    """Why the vision graphs do not hand the adapter every row of a picture, or None."""
+    shown = dict(graphs or {})
+    if None in shown.values() or not shown:
+        return (
+            f"has vision graphs whose rows could not be read ({shown}), so nothing shows its "
+            f"encoder gives the {spec.encoder_rows} rows the adapter takes"
+        )
+    if (
+        shown["encoder_output_rows"] != shown["adapter_output_rows"]
+        or shown["adapter_input_rows"] != shown["encoder_output_rows"]
+    ):
+        return (
+            f"has a vision encoder that gives {shown['encoder_output_rows']} rows and an adapter "
+            f"that takes {shown['adapter_input_rows']} and gives {shown['adapter_output_rows']}: "
+            "LiteRT-LM v0.21.0 copies only as many of the encoder's rows as the adapter gives "
+            "tokens into it (google-ai-edge/LiteRT-LM#3246), so the adapter would see part of "
+            "the picture"
+        )
+    if shown["encoder_output_rows"] != spec.encoder_rows:
+        return (
+            f"has a vision encoder that gives {shown['encoder_output_rows']} rows, where the "
+            f"pictures were trained at {spec.encoder_rows} soft tokens"
+        )
+    return None
+
+
+def _kept_template(model: str) -> str | None:
+    """The bundle template `tune` kept beside a picture checkpoint, or None where none can be
+    read (`run_export` refused such a checkpoint before the sweep)."""
+    try:
+        return llm_images.template_file(model).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        logger.warning("could not read the kept bundle template of %s", model)
+        return None
+
+
 def _vision_carried(
-    name: str, artifact: Path, record: dict[str, Any], carried: BundleTemplate | None
+    name: str,
+    artifact: Path,
+    record: dict[str, Any],
+    carried: BundleTemplate | None,
+    spec: llm_images.PictureSpec = llm_images.GEMMA4_E2B,
+    trained: str | None = None,
 ) -> tuple[Check | None, dict[str, Any] | None]:
     """Refuse a bundle that does not take pictures the way its checkpoint was trained on them.
 
     `(None, facts)` when it does. Read back from the bundle itself: it must
-    carry every `llm_images.VISION_SECTIONS`, Gemma 4's image markers and
-    `llm_images.MAX_NUM_PATCHES`, and as its template
-    the bytes `tune` trained with. The exporter is handed all of these, and
-    nothing before this reads what it wrote.
+    carry every one of the spec's `vision_sections`, its image markers and its
+    `max_num_patches` in its `bundle_model_type` case, and as its template the
+    bytes `tune` trained with -- or `trained`, the text of those bytes, as the exporter
+    writes it (`as_exporter_writes`, which leaves Gemma 4 E2B's pinned template as it is and
+    takes LFM2.5-VL-450M's `{% generation %}` tags out). For a spec that names them, the
+    case's other image fields too (`bundle_image_fields`), and a vision encoder that gives
+    as many rows as the adapter takes and gives tokens (`encoder_rows`): the shape
+    LiteRT-LM v0.21.0 hands the adapter whole (`lfm2_vl_export`). The exporter is
+    handed all of these, and nothing before this reads what it wrote.
     """
     observed: dict[str, Any] = {"artifact": str(artifact)}
     # An unread bundle carries no reading of its pictures either.
@@ -3525,7 +3728,7 @@ def _vision_carried(
         )
     vision = carried.vision
     types = list(vision.get("section_types") or [])
-    gemma4 = vision.get("gemma4") or {}
+    gemma4 = vision.get(spec.bundle_model_type) or {}
     sampler = vision.get("sampler")
     constraints = dict(vision.get("constraints") or {})
     template_sha256 = (
@@ -3542,8 +3745,14 @@ def _vision_carried(
         "backend_constraints": constraints,
         "template_sha256": template_sha256,
     }
+    graphs = _graph_rows(vision.get("graphs")) if spec.encoder_rows is not None else None
+    if graphs is not None:
+        facts |= {
+            **{field: gemma4.get(field) for field in spec.bundle_image_fields},
+            **graphs,
+        }
     observed |= facts
-    missing = [section for section in llm_images.VISION_SECTIONS if section not in types]
+    missing = [section for section in spec.vision_sections if section not in types]
     problem = None
     invalid_constraint = next(
         (
@@ -3573,20 +3782,31 @@ def _vision_carried(
             f"{', '.join(types) or 'no sections'}"
         )
     elif (facts["start_of_image_token"], facts["end_of_image_token"]) != (
-        llm_images.START_OF_IMAGE,
-        llm_images.END_OF_IMAGE,
+        spec.start_of_image,
+        spec.end_of_image,
     ):
         problem = (
             f"names {facts['start_of_image_token']!r} and {facts['end_of_image_token']!r} as its "
-            f"start and end of image, where the processor puts {llm_images.START_OF_IMAGE!r} and "
-            f"{llm_images.END_OF_IMAGE!r} around a picture"
+            f"start and end of image, where the processor puts {spec.start_of_image!r} and "
+            f"{spec.end_of_image!r} around a picture"
         )
-    elif facts["max_num_patches"] != llm_images.MAX_NUM_PATCHES:
+    elif facts["max_num_patches"] != spec.max_num_patches:
         problem = (
             f"sets max_num_patches {facts['max_num_patches']!r}, where the pictures were trained "
-            f"at {record['vision_tokens']} soft tokens, {llm_images.MAX_NUM_PATCHES} patches"
+            f"at {record['vision_tokens']} soft tokens, {spec.max_num_patches} patches"
         )
-    elif template_sha256 != record["template_sha256"]:
+    elif (field_problem := _image_fields_problem(spec, gemma4)) is not None:
+        problem = field_problem
+    elif (
+        spec.encoder_rows is not None
+        and (rows_problem := _encoder_rows_problem(spec, graphs)) is not None
+    ):
+        problem = rows_problem
+    elif template_sha256 != record["template_sha256"] and not (
+        trained is not None
+        and hashlib.sha256(trained.encode("utf-8")).hexdigest() == record["template_sha256"]
+        and carried.text == as_exporter_writes(trained)
+    ):
         problem = (
             f"carries a template with sha256 {template_sha256}, not the "
             f"{record['template_sha256']} the pictures were trained with"
@@ -4421,6 +4641,8 @@ def _export_recipe_staged(
         call_config=wanted_config,
         stop_tokens=wanted_stops,
         drop_sampler=request.drops_sampler,
+        # The graphs' shapes and the image fields, for a spec that holds a bundle to them.
+        vision_graphs=request.picture is not None and request.picture.encoder_rows is not None,
     )
     gpu_activation, gpu_note = repack.declared, repack.note
     if gpu_activation is None:
@@ -4486,7 +4708,14 @@ def _export_recipe_staged(
         refused = _template_carried(name, artifact, composed, repack.template)
     vision = None
     if refused is None and request.images is not None:
-        refused, vision = _vision_carried(name, artifact, request.images, repack.template)
+        refused, vision = _vision_carried(
+            name,
+            artifact,
+            request.images,
+            repack.template,
+            request.picture or llm_images.GEMMA4_E2B,
+            _kept_template(request.model),
+        )
     audio = None
     if refused is None and request.audio is not None:
         refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
@@ -5127,6 +5356,32 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         )
         events.stage_finished(result.outcome.value, attempted=0)
         return result
+
+    # The litert-torch extension a picture checkpoint's vision tower is exported with,
+    # where its spec names one, written where the flag above points. A file there that
+    # is not this source is not this run's to replace. Written once nothing before
+    # the sweep has refused the run, into the folder the exporter writes into.
+    if (extension := request.vision_extension_file) is not None and request.picture is not None:
+        source = request.picture.vision_extension or ""
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        try:
+            request.output_dir.mkdir(parents=True, exist_ok=True)
+            owned.write_owned_file(extension, source, lambda held: owned.sha256_of(held) == digest)
+        except (OSError, owned.NotOurs) as exc:
+            logger.exception("could not write the vision extension %s", extension)
+            why = (
+                f"the litert-torch extension this checkpoint's vision tower is exported with "
+                f"could not be written to {extension} ({exc})"
+            )
+            result.checks.add(
+                Check.failed(
+                    "pictures", f"{why}; nothing was exported", observed={"model": request.model}
+                )
+            )
+            result.not_attempted = tuple(request.recipes)
+            result.comparison = Uncompared(f"no recipe was exported: {why}")
+            events.stage_finished(result.outcome.value, attempted=0)
+            return result
 
     # -- the sweep ---------------------------------------------------------
     # The exporter and GPTQ read the repaired copy, made only now that a sweep runs.
