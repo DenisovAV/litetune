@@ -635,14 +635,22 @@ def local_paths(*paths: str | Path | None) -> list[bytes]:
 _CHUNK = 1 << 20
 
 
-def _path_pattern(needle: bytes) -> re.Pattern[bytes]:
-    """Where a file holds `needle`: anywhere, for a path of two names or more, because a binary
-    format stores a string with no end mark and any byte may follow it. A path of one name,
-    `/root` (the home folder of root on Linux), counts only where a separator follows it, a
-    path below it: Qwen 3.5's vocabulary has the token `/root`, and the builder's fp16 graph
-    names nodes `.../MRotaryEmbedding/root_input/Cast` (2026-12-23)."""
-    separators = needle.count(b"/") + needle.count(b"\\")
-    return re.compile(re.escape(needle) + (rb"(?=[/\\])" if separators < 2 else b""))
+def _one_name_homes() -> frozenset[bytes]:
+    """The home folder as a file would write it, when it is a folder of one name: `/root`, the
+    home of root on Linux. Empty for any longer home."""
+    home = Path.home()
+    if len(home.parts) > 2:
+        return frozenset()
+    return frozenset(str(p).encode("utf-8") for p in (home.absolute(), home.resolve()))
+
+
+def _path_pattern(needle: bytes, home_of_one_name: bool) -> re.Pattern[bytes]:
+    """Where a file holds `needle`: anywhere, because a binary format stores a string with no
+    end mark and any byte may follow it, except for a home folder of one name, which counts only
+    where a separator follows it, a path below it: Qwen 3.5's vocabulary has the token `/root`,
+    and the builder's fp16 graph names nodes `.../MRotaryEmbedding/root_input/Cast`
+    (2026-12-23)."""
+    return re.compile(re.escape(needle) + (rb"(?=[/\\])" if home_of_one_name else b""))
 
 
 def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest, list[bytes]]:
@@ -650,28 +658,22 @@ def digest_and_search(path: Path, needles: Sequence[bytes]) -> tuple[FileDigest,
     read."""
     digest = hashlib.sha256()
     found: list[bytes] = []
-    patterns = [(n, _path_pattern(n)) for n in needles]
-    # A needle and the byte after it, which decides whether it is a path, both fit the overlap.
+    homes = _one_name_homes()
+    patterns = [(n, _path_pattern(n, n in homes)) for n in needles]
+    # The window keeps the previous chunk's last bytes, as many as the longest needle, so a
+    # needle split between chunks is whole in the next window, with the byte after it.
     overlap = max((len(n) for n in needles), default=0)
     tail = b""
     size = 0
     with path.open("rb") as handle:
-        chunk = handle.read(_CHUNK)
-        while chunk:
-            following = handle.read(_CHUNK)
+        while chunk := handle.read(_CHUNK):
             digest.update(chunk)
             size += len(chunk)
             window = tail + chunk
-            last = not following
             for needle, pattern in patterns:
-                if needle in found:
-                    continue
-                # A match that ends at the window's end is decided in the next window, where the
-                # byte after it is read, unless the file ends there.
-                if any(last or m.end() < len(window) for m in pattern.finditer(window)):
+                if needle not in found and pattern.search(window):
                     found.append(needle)
             tail = window[-overlap:] if overlap else b""
-            chunk = following
     return FileDigest(size, digest.hexdigest()), found
 
 

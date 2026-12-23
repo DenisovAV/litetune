@@ -287,6 +287,18 @@ void main() {
             '${model.name} has no checkpoint-named Windows or Linux GPU run',
       );
     }
+    for (final hubId in const [
+      'Qwen/Qwen3.5-0.8B',
+      'Qwen/Qwen3.5-2B',
+      'Qwen/Qwen3.5-4B',
+    ]) {
+      final model = LlmModels.measured.singleWhere((m) => m.hubId == hubId);
+      expect(
+        model.runtimes.map((run) => run.target),
+        contains(RunTarget.linuxGpu),
+        reason: '${model.name} ran its CUDA folders on an NVIDIA A100',
+      );
+    }
   });
 
   test('ONNX runs stay scoped to the checkpoints run as folders', () {

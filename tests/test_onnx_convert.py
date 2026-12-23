@@ -1771,6 +1771,11 @@ def test_a_template_cut_before_the_4bs_block_is_not_rewritten():
     assert onnx_convert.thinking_off_template(cut) is None
 
 
+@pytest.fixture
+def root_home(monkeypatch):
+    monkeypatch.setattr(onnx_convert, "_one_name_homes", lambda: frozenset({b"/root"}))
+
+
 @pytest.mark.parametrize(
     "content, named",
     [
@@ -1780,7 +1785,7 @@ def test_a_template_cut_before_the_4bs_block_is_not_rewritten():
         (b'{"path": "/root\\\\cache"}', True),
     ],
 )
-def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, content, named):
+def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, root_home, content, named):
     f = tmp_path / "f"
     f.write_bytes(content)
     _, found = onnx_convert.digest_and_search(f, [b"/root"])
@@ -1797,26 +1802,75 @@ def test_root_is_a_local_path_only_where_a_path_continues(tmp_path, content, nam
         (b"/home/m", False),
     ],
 )
-def test_a_longer_path_is_named_wherever_it_is(tmp_path, content, named):
+def test_a_longer_path_is_named_wherever_it_is(tmp_path, root_home, content, named):
     f = tmp_path / "f"
     f.write_bytes(content)
     _, found = onnx_convert.digest_and_search(f, [b"/home/me"])
     assert bool(found) is named
 
 
-@pytest.mark.parametrize("cut, named", [(0, True), (1, False)])
-def test_a_path_split_across_chunks_is_decided_by_the_byte_after_it(
-    tmp_path, monkeypatch, cut, named
+@pytest.mark.parametrize(
+    "needle, content",
+    [
+        (b"ckpts/q08", b'{"_name_or_path": "ckpts/q08"}'),
+        (b"/data", b'{"_name_or_path": "/data"}'),
+        (b"D:\\data", b"\x0aD:\\dataB"),
+        (b"C:\\Users\\me", b"\x0aC:\\Users\\meB"),
+        (b"C:\\\\Users\\\\me", b'{"p": "C:\\\\Users\\\\me"}'),
+    ],
+)
+def test_a_path_that_is_not_a_one_name_home_is_named_wherever_it_is(
+    tmp_path, root_home, needle, content
 ):
+    f = tmp_path / "f"
+    f.write_bytes(content)
+    assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX home folders")
+@pytest.mark.parametrize("home, expected", [("/root", {b"/root"}), ("/home/me", set())])
+def test_only_a_home_of_one_name_needs_a_path_below_it(monkeypatch, home, expected):
+    monkeypatch.setattr(onnx_convert.Path, "home", classmethod(lambda cls: Path(home)))
+    monkeypatch.setattr(onnx_convert.Path, "resolve", lambda self, strict=False: self)
+    assert onnx_convert._one_name_homes() == expected
+
+
+@pytest.mark.parametrize("split", [1, 3, 5, 6])
+@pytest.mark.parametrize("named", [True, False])
+def test_a_path_split_across_chunks_is_decided_by_the_byte_after_it(
+    tmp_path, monkeypatch, root_home, split, named
+):
+    """`split` bytes of `/root` and the byte after it lie in the first 16-byte chunk: the
+    chunk ends inside the needle, right after it, or right after the byte that decides it."""
     monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
     needle = b"/root"
-    pad = b"x" * (16 - len(needle))
+    pad = b"x" * (16 - split)
     after = b"/" if named else b"_"
     f = tmp_path / "f"
     f.write_bytes(pad + needle + after + b"y" * 20)
     digest, found = onnx_convert.digest_and_search(f, [needle])
     assert bool(found) is named
     assert digest.bytes == len(pad) + len(needle) + 1 + 20
+
+
+@pytest.mark.parametrize("pad", [0, 11, 16, 27])
+def test_a_one_name_home_at_the_end_of_the_file_is_not_named(tmp_path, monkeypatch, root_home, pad):
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * pad + b"/root")
+    assert onnx_convert.digest_and_search(f, [b"/root"])[1] == []
+
+
+@pytest.mark.parametrize("split", [1, 4, 10, 11])
+def test_a_longer_path_split_across_chunks_is_named(tmp_path, monkeypatch, split):
+    """`split` bytes of an 11-byte path lie in the first 16-byte chunk; at 11 the path ends
+    right at the chunk's end and is decided in the next window."""
+    monkeypatch.setattr(onnx_convert, "_CHUNK", 16)
+    needle = b"C:\\Users\\me"
+    assert len(needle) == 11
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * (16 - split) + needle + b"y" * 20)
+    assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
 
 
 def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):

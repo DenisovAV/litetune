@@ -4518,20 +4518,20 @@ gave transformers' token ids on all 300 prompts, the 4B's with thinking off.
 
 Cells are exact match, then the cost of conversion with its paired interval.
 
-**fp32 is the float model on both providers**: the reference's text on all 300 rows, for each
+**fp32 gives the float model's text on both providers**: the reference's text on all 300 rows, for each
 size. **No cost resolves**, at any precision, size or provider: the largest is int4's +0.0100 on
 the 0.8B's CPU, with an interval of ±0.0236. int4 changes the text of 10 to 17 rows in 300.
 
 ### CUDA on an NVIDIA A100
 
 The same three sizes, tuned again, converted and verified on one Linux x86-64 host with an NVIDIA
-A100-SXM4-40GB, by litetune at commit 1f5918ee of this branch (its later commits change only how
-a local path in a folder is matched, and these folders pass that check): `prepare` of the same
-data and seed gave the same 300 held-out rows, and `tune` trained in bfloat16 on CUDA, the default
-there, with the Mac's other settings. `convert onnx --recipe fp16 --recipe int8 --recipe int4` built
-every folder, and the `cuda-*` folders ran with `--backend gpu` in `onnx-runtime-cuda`
-(onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0), the reference on the same GPU. Every run
-reports `backend_observed`, and every rendering check passed.
+A100-SXM4-40GB. `prepare` of the same data and seed gave the same 300 held-out rows, and `tune`
+trained in bfloat16 on CUDA, the default there, with the Mac's other settings and its effective
+batch (8 rows by 1 step there, 1 by 8 on the Mac), by an earlier build of this branch (from 57cc3efb
+to 1f5918ee only convert, verify and the family text change). At 1f5918ee, `convert onnx --recipe
+<precision>` built each folder, and the `cuda-*` folders ran with `--backend gpu` in
+`onnx-runtime-cuda` (onnxruntime-genai-cuda 0.20.0, onnxruntime-gpu 1.32.0), the reference on the
+same GPU. Every run reports `backend_observed`, and every rendering check passed.
 
 | | trained parameters | final loss | training |
 |---|---|---|---|
@@ -4551,12 +4551,12 @@ reports `backend_observed`, and every rendering check passed.
 | same text as the reference | — | 300/300 | 300/300 | 288/300 |
 | folder bytes | — | 8,499,363,514 | 5,236,544,963 | 2,854,145,952 |
 
-Every 4B folder's template was rewritten to the 0.8B's, as on the Mac. The run took 4.7
-A100-hours, with a spot preemption during the 4B's int4 build, which was built again; the
-builder's int4 runs on one CPU core, and on this host the 4B's took about 2 hours.
+Every 4B folder's template was rewritten to the 0.8B's, as on the Mac. The host ran for 4.7
+hours, with one preemption during the 4B's int4 build, which was built again and took 1 h 54 min
+on this host.
 
-**fp16 on CUDA is the float model**: the reference's text on all 300 rows for each size, and the
-4B's int8 too.
+**fp16 on CUDA gives the float model's text**: the reference's text on all 300 rows for each size, and the
+2B's and 4B's int8 too.
 
 **int4 costs the 0.8B, resolved**: +0.0267 ±0.0244 on this checkpoint, where the Mac's 0.8B,
 another checkpoint, lost nothing that resolves on the CPU or on WebGPU. Every other cost does not
