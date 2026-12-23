@@ -27,11 +27,12 @@ from test_template_checks import _fixture, _render
 
 from litetune import onnx_convert
 from litetune.checks import Outcome
-from litetune.llm_images import SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+from litetune.llm_images import INTERNVL3_1B, INTERNVL3_TEMPLATE, SMOLVLM2_500M, SMOLVLM2_TEMPLATE
 from litetune.onnx_convert import GENAI_CONFIG, run_onnx_export
 from litetune.onnx_own_layout import (
     CHAT_TEMPLATE_FILE,
     EMBEDDINGS_GRAPH,
+    INTERNVL3_LAYOUT,
     PARTS_META,
     PARTS_SCRIPT_NAME,
     PARTS_SOURCE,
@@ -84,8 +85,9 @@ def _tokenizer(folder: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_only_smolvlm2_is_laid_out_by_litetune():
+def test_only_smolvlm2_and_internvl3_are_laid_out_by_litetune():
     assert layout_for("smolvlm2") is SMOLVLM2_LAYOUT
+    assert layout_for("internvl3") is INTERNVL3_LAYOUT
     assert layout_for("lfm2.5-vl") is None and layout_for(None) is None
 
 
@@ -256,7 +258,7 @@ def test_the_finished_folder_is_typed_lfm2_vl_with_both_models(tmp_path):
 
 def test_the_parts_script_is_python():
     compile(PARTS_SOURCE, PARTS_SCRIPT_NAME, "exec")
-    assert "PARITY_TOLERANCE = 1e-05" in PARTS_SOURCE
+    assert "PARITY_TOLERANCE = 0.0001" in PARTS_SOURCE
 
 
 # ---------------------------------------------------------------------------
@@ -363,3 +365,102 @@ def test_a_vision_graph_at_other_rows_builds_nothing(own_run, tmp_path):
         result, "onnx own layout"
     )
     assert own_run.builds == []
+
+
+# ---------------------------------------------------------------------------
+# InternVL3-1B's layout
+# ---------------------------------------------------------------------------
+
+IVL_TEMPLATE = _fixture("internvl3-1b-hf-014c058.chat_template.jinja")
+IVL_PICTURE = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]}]
+
+
+def test_internvl3s_layout_is_its_specs_picture():
+    layout = INTERNVL3_LAYOUT
+    assert layout.tokens_per_picture == INTERNVL3_1B.vision_tokens == 256
+    assert (layout.side, layout.side) == onnx_convert.PICTURE_SIZES["internvl3"] == (448, 448)
+    # 32 x 32 patches of 14, merged 2 x 2: the runtime's count is the spec's.
+    assert layout.max_num_patches == 1024
+    assert (layout.side // layout.patch_size // layout.spatial_merge_size) ** 2 == 256
+    assert layout.mean == (0.485, 0.456, 0.406) and layout.std == (0.229, 0.224, 0.225)
+
+
+def test_internvl3s_picture_reaches_the_model_as_its_processor_writes_it():
+    """The runtime writes `<image>` as `<|image_start|>`, the soft tokens and `<|image_end|>`;
+    in the checkpoint's names that is `<img>`, `<IMG_CONTEXT>` x n and `</img>`."""
+    layout = INTERNVL3_LAYOUT
+    soft = "<image>" * 3
+    expanded = layout.image_part.replace("<image>", "<|image_start|>" + soft + "<|image_end|>")
+    for theirs, ours in layout.renames.items():
+        expanded = expanded.replace(ours, theirs)
+    assert expanded == "<img>" + "<IMG_CONTEXT>" * 3 + "</img>"
+    assert layout.reference_image_form == ("<img><image_soft_token></img>", "<IMG_CONTEXT>")
+
+
+def test_internvl3s_folder_template_is_the_checkpoints_in_the_folders_names():
+    ours = _render(INTERNVL3_LAYOUT.template, IVL_PICTURE, True)["text"]
+    assert ours == _render(IVL_TEMPLATE, IVL_PICTURE, True)["text"].replace(
+        "<IMG_CONTEXT>", "<image>"
+    )
+    for messages, gen in (
+        ([{"role": "user", "content": "hi"}], True),
+        ([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}], False),
+    ):
+        assert _render(INTERNVL3_LAYOUT.template, messages, gen) == _render(
+            IVL_TEMPLATE, messages, gen
+        )
+    old, new = INTERNVL3_LAYOUT.reference_image_form
+    trained = _render(INTERNVL3_TEMPLATE, IVL_PICTURE, True)["text"]
+    assert trained.replace(old, new) == ours.replace("<image>", "<IMG_CONTEXT>")
+
+
+def test_internvl3s_tokens_are_renamed(tmp_path):
+    tokens = [
+        {"id": 151644, "content": "<|im_start|>"},
+        {"id": 151665, "content": "<img>"},
+        {"id": 151666, "content": "</img>"},
+        {"id": 151667, "content": "<IMG_CONTEXT>"},
+    ]
+    (tmp_path / "tokenizer.json").write_text(
+        json.dumps({"added_tokens": tokens, "model": {"vocab": {}}}), encoding="utf-8"
+    )
+    rename_tokens(tmp_path, INTERNVL3_LAYOUT.renames)
+    added = json.loads((tmp_path / "tokenizer.json").read_text())["added_tokens"]
+    assert {a["id"]: a["content"] for a in added} == {
+        151644: "<|im_start|>",
+        151665: "<|image_start|>",
+        151666: "<|image_end|>",
+        151667: "<image>",
+    }
+
+
+def test_internvl3s_processor_resizes_to_448_with_imagenets_normalisation(tmp_path):
+    config = processor_config(INTERNVL3_LAYOUT)
+    (tmp_path / "processor_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert onnx_convert.picture_size_of(tmp_path) == (448, 448)
+    steps = {
+        t["operation"]["type"]: t["operation"].get("attrs")
+        for t in config["processor"]["transforms"]
+    }
+    assert steps["Normalize"] == {"mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}
+
+
+def test_the_parts_script_builds_internvl3s_parts():
+    assert '"internvl3": internvl3_parts' in PARTS_SOURCE
+    assert "Qwen2ForCausalLM" in PARTS_SOURCE
+
+
+def test_verify_counts_a_pictures_soft_tokens_by_the_folders_name_for_them():
+    """InternVL3's folder knows `<IMG_CONTEXT>` as `<image>`, and the runtime refuses a
+    placeholder that is not one id; the other families' placeholder keeps its name."""
+    from types import SimpleNamespace
+
+    from litetune import verify
+
+    def token(model: str) -> str:
+        request: Any = SimpleNamespace(reference=model)
+        return verify._folder_image_token(request)
+
+    assert token(INTERNVL3_1B.model) == "<image>" != INTERNVL3_1B.image_token
+    assert token(SMOL) == "<image>" == SMOLVLM2_500M.image_token
+    assert token("LiquidAI/LFM2.5-VL-450M") == "<image>"

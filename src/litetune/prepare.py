@@ -2135,6 +2135,10 @@ LLM_IMAGES_READ_SINCE = {
         "HuggingFaceTB/SmolVLM2-500M-Video-Instruct litetune 0.13.0 and earlier left them out "
         "and trained each row as its text"
     ),
+    "OpenGVLab/InternVL3-1B-hf": (
+        "the rows' 'image' fields are read as pictures: for OpenGVLab/InternVL3-1B-hf litetune "
+        "0.13.0 and earlier left them out and trained each row as its text"
+    ),
 }
 
 LLM_IMAGES_READ = (

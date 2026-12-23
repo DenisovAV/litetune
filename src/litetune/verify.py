@@ -1393,11 +1393,7 @@ def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None
             provider=provider,
             env=onnx_verify.RUNTIME_ENVS[provider],
             images=images,
-            image_token=(
-                llm_images.checkpoint_spec(request.reference).image_token
-                if pictures is not None
-                else None
-            ),
+            image_token=_folder_image_token(request) if pictures is not None else None,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
         ),
         reference=HuggingFaceBackend(
@@ -1443,6 +1439,17 @@ def _reference_stop_tokens(request: VerifyRequest) -> tuple[str, ...]:
     onnxruntime-genai's builder adds to the folder's eos ids itself)."""
     rules = models.identify(request.reference)
     return rules.bundle_stop_tokens if rules is not None else ()
+
+
+def _folder_image_token(request: VerifyRequest) -> str:
+    """The placeholder the folder's tokenizer gives a picture's soft tokens: the checkpoint's,
+    under the name litetune's own layout renames it to (`onnx_own_layout.OwnLayout.renames`,
+    InternVL3's `<IMG_CONTEXT>` as `<image>`)."""
+    spec = llm_images.checkpoint_spec(request.reference)
+    layout = onnx_own_layout.layout_for(spec.family)
+    renames = layout.renames if layout is not None else {}
+    return renames.get(spec.image_token, spec.image_token)
+
 
 def _own_image_form(
     request: VerifyRequest, pictures: PictureInputs | None

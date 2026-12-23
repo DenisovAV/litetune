@@ -245,6 +245,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "qwen-3",
         "qwen-3.5",
         "smolvlm2",
+        "internvl3",
     }, sorted(families)
     scoped = {r.family for r in models.RULES if r.lora_container}
     assert scoped == {
@@ -256,6 +257,7 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
         "smolvlm2",
+        "internvl3",
     }, sorted(scoped)
     # And every family says why, including the ones with no container. The
     # reason used to be asserted *empty* there, which made "examined, and it
@@ -453,8 +455,9 @@ def test_no_checkpoints_template_ships_in_the_package():
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
     single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
     as it is and edited for Nemotron 3.5 Bolt, and its Qwen 2.5 template edited, which a
-    checkpoint trained with tool declarations is converted with, and the template of
-    litert-community's SmolVLM2 500M bundle, which a SmolVLM2 checkpoint converts with."""
+    checkpoint trained with tool declarations is converted with, and SmolVLM2 500M's and
+    InternVL3 1B's own templates with their image part edited, which those checkpoints
+    convert with."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
@@ -470,6 +473,7 @@ def test_no_checkpoints_template_ships_in_the_package():
             models.QWEN35_CANONICAL_TEMPLATE,
             models.QWEN3_CANONICAL_TEMPLATE,
             models.SMOLVLM2_TEMPLATE_FILE,
+            models.INTERNVL3_TEMPLATE_FILE,
             models.TEXT_PARTS_BLOCK,
         ]
     )

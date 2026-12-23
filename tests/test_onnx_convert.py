@@ -2117,8 +2117,13 @@ def test_only_the_picture_families_have_options_of_their_own_and_a_picture_size(
     assert dict(onnx_convert.FAMILY_OPTIONS) == {
         "lfm2.5-vl": ("exclude_embeds=true",),
         "smolvlm2": ("exclude_embeds=true",),
+        "internvl3": ("exclude_embeds=true",),
     }
-    assert dict(onnx_convert.PICTURE_SIZES) == {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512)}
+    assert dict(onnx_convert.PICTURE_SIZES) == {
+        "lfm2.5-vl": (512, 512),
+        "smolvlm2": (512, 512),
+        "internvl3": (448, 448),
+    }
 
 
 def test_the_picture_size_is_the_one_tune_and_the_bundle_use():

@@ -45,7 +45,12 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from litetune import jsonfile, models
-from litetune.fast_vlm_export import SMOLVLM2_FILE, SMOLVLM2_SOURCE
+from litetune.fast_vlm_export import (
+    INTERNVL3_FILE,
+    INTERNVL3_SOURCE,
+    SMOLVLM2_FILE,
+    SMOLVLM2_SOURCE,
+)
 from litetune.lfm2_vl_export import EXTENSION_FILE, EXTENSION_SOURCE
 
 # The family `models.RULES` calls google/gemma-4-E2B-it, and the one model this
@@ -219,8 +224,8 @@ EXPORT_FLAGS = (
 class PictureSpec:
     """One model litetune trains on pictures, and what every stage holds it to.
 
-    `GEMMA4_E2B` is the constants above, gathered; `LFM25_VL_450M` and `SMOLVLM2_500M`
-    are the others.
+    `GEMMA4_E2B` is the constants above, gathered; `LFM25_VL_450M`, `SMOLVLM2_500M` and
+    `INTERNVL3_1B` are the others.
     The training and reference scripts carry Gemma 4 E2B's behaviour as their
     own: `script` holds what they do otherwise for another model, and is empty
     for Gemma 4 E2B, whose scripts' specs stay what they were.
@@ -458,7 +463,72 @@ SMOLVLM2_500M = PictureSpec(
     marker_tokens=3,
 )
 
-PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M)
+# The checkpoint's own chat template (`chat_template.jinja` of OpenGVLab/InternVL3-1B-hf at
+# 014c0583) with an image part written as its processor writes a picture around its soft
+# tokens, `<img><image_soft_token></img>`, `<image_soft_token>` where LiteRT-LM's FastVLM
+# processor puts them, in place of `<IMG_CONTEXT>`. litert-community's `InternVL3-1B.litertlm`
+# (11ebfbfb7673) writes a picture the same way, and its template otherwise differs from the
+# checkpoint's: a default system turn in Chinese and no newline after the picture. Packaged as
+# `models.INTERNVL3_TEMPLATE_FILE`, which the family's text bundles carry too.
+INTERNVL3_TEMPLATE = (
+    Path(models.packaged_template(models.INTERNVL3_TEMPLATE_FILE)).read_bytes().decode("utf-8")
+)
+
+# OpenGVLab/InternVL3-1B-hf at 014c0583a0d4bedf29fbe2dbff4f865eb998e171.
+#
+# - One 448 x 448 picture, 1,024 patches of 14 x 14, shuffled 2 x 2 into 256 soft tokens of
+#   4,096, projected to 896: what litert-community's bundle gives a picture (`fast_vlm` at
+#   448 x 448; notes/internvl-spike.md in the spike) and what `fast_vlm_export` exports.
+#   LiteRT-LM v0.21.0's FastVLM processor resizes a picture straight to 448 x 448, so `tune`
+#   and the reference resize it so, bilinear as for the other two, and the checkpoint's
+#   processor runs with neither tiling nor its own resize (`preprocessor_config.json`:
+#   `crop_to_patches` false, `size` 448 x 448, `resample` 3).
+# - The bundle template is `INTERNVL3_TEMPLATE`. It writes an image part as
+#   `template_image`; the processor writes the picture `<IMG_CONTEXT>` stands for as the
+#   same markers around 256 `<IMG_CONTEXT>` tokens (`processing_internvl.py`), so `tune` and
+#   the reference give it the template's rendering with `template_image` replaced by
+#   `<IMG_CONTEXT>`.
+# - Its generation prompt ends `<|im_start|>assistant\n` and an answer follows it directly.
+# - Frozen: the vision tower and the projector, beside `language_model` in `InternVLModel`
+#   (transformers 5.27.1 `modeling_internvl.py`), and the token embeddings.
+INTERNVL3_1B = PictureSpec(
+    family="internvl3",
+    model="OpenGVLab/InternVL3-1B-hf",
+    name="InternVL3",
+    vision_tokens=256,
+    patches_per_soft_token=4,
+    image_token="<IMG_CONTEXT>",
+    start_of_image="<img>",
+    end_of_image="</img>",
+    frozen_prefixes=(
+        "model.vision_tower.",
+        "model.multi_modal_projector.",
+        "model.language_model.embed_tokens.",
+    ),
+    template_revision="014c0583a0d4bedf29fbe2dbff4f865eb998e171",
+    template_sha256="0adce7294539e07ca41962349b32d5d62a8bac0e6b63878659d84f33995eb60c",
+    export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
+    refused_families=("internvl3",),
+    vision_sections=("vision_encoder", "vision_adapter"),
+    bundle_model_type="fast_vlm",
+    bundle_image_fields={"image_tensor_height": 448, "image_tensor_width": 448},
+    encoder_rows=256,
+    vision_extension=INTERNVL3_SOURCE,
+    vision_extension_file=INTERNVL3_FILE,
+    script={
+        "processor_settings": {"crop_to_patches": False, "do_resize": False},
+        "picture_size": [448, 448],
+        "image_token": "<IMG_CONTEXT>",
+        "template_image": "<img><image_soft_token></img>",
+        "vision_module": "vision_tower",
+    },
+    template_text=INTERNVL3_TEMPLATE,
+    template_source="OpenGVLab/InternVL3-1B-hf",
+    bundle_markers=False,
+    marker_tokens=2,
+)
+
+PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M, INTERNVL3_1B)
 
 
 # `convert` adds no `backend_constraint` to the sections a picture runs

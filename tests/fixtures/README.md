@@ -50,6 +50,12 @@ byte for byte at the revision its name abbreviates:
 `af80b984f1e7c2dff1bb2dc3ecbf83fe385ab1cf84118b810e4bf64e73b414b8`); the repository has no
 `chat_template.jinja`. `test_smolvlm2.py` checks it.
 
+`internvl3-1b-hf-014c058.chat_template.jinja` is `OpenGVLab/InternVL3-1B-hf`'s
+`chat_template.jinja` at `014c0583a0d4bedf29fbe2dbff4f865eb998e171`, read 2026-12-23 byte for
+byte (sha256 `b3e3fa7cdeceec1d3dfe0d17b77724baf3857714e688f3a700261567e96140eb`). The model
+card's metadata says `license: other` and `license_name: qwen`, and its text says "MIT
+License" with Qwen2.5 under the Qwen License. `test_internvl3.py` checks it.
+
 `LiquidAI/LFM2.5-1.2B-Thinking` at `fa4681e33c27d2861d1eacc9d29ccb68840344a0` ships
 the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
 `36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at

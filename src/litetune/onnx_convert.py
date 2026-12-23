@@ -152,6 +152,7 @@ FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "qwen-3.5": ("exclude_mtp=true",),
         "lfm2.5-vl": ("exclude_embeds=true",),
         "smolvlm2": ("exclude_embeds=true",),
+        "internvl3": ("exclude_embeds=true",),
     }
 )
 
@@ -334,13 +335,16 @@ SIZES: Final[tuple[Size, ...]] = (
     # HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20: `model_type` smolvlm, its Llama
     # decoder's shape under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
     Size("smolvlm2", "SmolVLM2-500M", r"smolvlm-?2-500m-video", "smolvlm", 960, 32, "text_config"),
+    # OpenGVLab/InternVL3-1B-hf at 014c0583: `model_type` internvl, its Qwen2 decoder's shape
+    # under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
+    Size("internvl3", "InternVL3-1B-hf", r"internvl-?3-1b-hf", "internvl", 896, 24, "text_config"),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B, LFM2.5-VL-450M, and SmolVLM2-500M-Video-Instruct"
+    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -352,6 +356,7 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
         "qwen-3.5": r"qwen-?3-5(?![\d])",
         "smolvlm2": r"smolvlm-?2",
+        "internvl3": r"internvl-?3",
     }
 )
 
@@ -404,6 +409,13 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "SmolVLM2-500M tuned on 40 beans pictures, 20 held-out pictures, against the float "
             "reference's 0.65: fp32 on the CPU and on WebGPU and int8 on the CPU and on WebGPU "
             "each 0.65, fp16 on WebGPU 0.60, int4 0.40 on both, every cost unresolved"
+        ),
+        "internvl3": (
+            "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
+            "through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): an "
+            "InternVL3-1B tuned on 40 beans pictures, 20 held-out pictures, against the float "
+            "reference's 0.60: fp32, int8 and int4 on the CPU and fp32, fp16, int8 and int4 on "
+            "WebGPU each 0.55, with the same generated ids on every row, every cost unresolved"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
@@ -1980,7 +1992,7 @@ PICTURE_GRAPHS: Final = ("vision.onnx", "embeddings.onnx")
 # The size a family's picture is resized to, straight, as `tune` and the LiteRT bundle give it
 # (`llm_images.LFM25_VL_450M`'s `image_tensor_height`/`width`).
 PICTURE_SIZES: Final[Mapping[str, tuple[int, int]]] = MappingProxyType(
-    {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512)}
+    {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512), "internvl3": (448, 448)}
 )
 # The builder writes the checkpoint's processor as onnxruntime-extensions' `Resize` with
 # `smart_resize` 1 (builders/lfm2_vl.py:568-603), which keeps a picture's aspect and snaps it to

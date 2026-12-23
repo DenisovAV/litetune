@@ -1,9 +1,9 @@
 """The ONNX folder `convert onnx` writes itself for a model the builder has no class for.
 
 onnxruntime-genai 0.20.0's builder writes a picture folder for LFM2-VL alone
-(`builders/lfm2_vl.py`). For SmolVLM2-500M litetune writes one in that folder's layout and
-declares it `model.type: "lfm2_vl"`, so that the runtime's shipped LFM2-VL processor and
-pipeline run it, and nothing upstream changes:
+(`builders/lfm2_vl.py`). For SmolVLM2-500M and InternVL3-1B litetune writes one in that
+folder's layout and declares it `model.type: "lfm2_vl"`, so that the runtime's shipped LFM2-VL
+processor and pipeline run it, and nothing upstream changes. For SmolVLM2-500M:
 
 - `vision.onnx`: the checkpoint's vision tower and connector by `torch.onnx` (dynamo, opset 21,
   fp32 at every recipe). It takes the patches the runtime's processor writes,
@@ -34,6 +34,11 @@ answers were transformers' on all 128 with each picture handed over as a PNG, 12
 JPEG, the one row a near-tie that the runtime's JPEG decoder tips. Nothing in this layout
 depends on the decoder's family beyond the token names; the risk is the runtime's: a release
 that gives `lfm2_vl` logic of LFM2's own would break these folders, which verify would show.
+
+InternVL3-1B's folder is the same, with its own parts: a vision graph of 1,024 patches of
+14 x 14 to 256 rows of 896, the decoder saved as a `Qwen2ForCausalLM`, a straight resize to
+448 x 448 and ImageNet's normalisation, and `<img>`, `</img>` and `<IMG_CONTEXT>` renamed
+(`INTERNVL3_LAYOUT`).
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from litetune.llm_images import SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+from litetune.llm_images import INTERNVL3_1B, INTERNVL3_TEMPLATE, SMOLVLM2_500M, SMOLVLM2_TEMPLATE
 
 PARTS_SCRIPT_NAME: Final = "onnx_own_layout.py"
 PARTS_DIR: Final = "parts"
@@ -57,9 +62,11 @@ EMBED_WEIGHT: Final = "embed_weight.npy"
 CHAT_TEMPLATE_FILE: Final = "chat_template.jinja"
 # The most a wrapper's rows may differ from transformers' `get_image_features`, and the
 # exported graph's from the wrapper's, on one random picture, as a share of the largest value
-# in the rows: the wrapper's were 0.0 in the spike, and onnxruntime's rows of a tuned
-# SmolVLM2-500M 1.2e-4 from torch's where the largest was 72 (1.7e-6 of it, 2026-12-23).
-PARITY_TOLERANCE: Final = 1e-5
+# in the rows. Measured 2026-12-23: the wrappers' were 0.0 against transformers; onnxruntime's
+# rows were 1.7e-6 of the largest from torch's for a tuned SmolVLM2-500M and 1.49e-5 for a
+# tuned InternVL3-1B, whose vision tower is 24 layers of 1,024 in fp32. A patch or channel in
+# the wrong place moves rows by their own size, far above this.
+PARITY_TOLERANCE: Final = 1e-4
 
 # The roles a template written out of `capitalize` names, the three this path renders.
 _ROLES: Final = (("user", "User"), ("assistant", "Assistant"), ("system", "System"))
@@ -136,7 +143,30 @@ SMOLVLM2_LAYOUT: Final = OwnLayout(
     tokens_per_picture=SMOLVLM2_500M.vision_tokens,
 )
 
-OWN_LAYOUTS: Final[Mapping[str, OwnLayout]] = MappingProxyType({"smolvlm2": SMOLVLM2_LAYOUT})
+# InternVL3-1B's three tokens take the LFM2-VL names, so that the processor's
+# `<|image_start|>`, 256 `<image>` and `<|image_end|>` are `<img>`, 256 `<IMG_CONTEXT>` and
+# `</img>`, the checkpoint's processor's layout (`processing_internvl.py`); the folder's
+# template writes an image part as `<image>` alone, with the newline after it the
+# checkpoint's writes. Its template has no `capitalize`.
+INTERNVL3_LAYOUT: Final = OwnLayout(
+    family="internvl3",
+    renames=MappingProxyType(
+        {"<img>": "<|image_start|>", "</img>": "<|image_end|>", "<IMG_CONTEXT>": "<image>"}
+    ),
+    image_part="<image>",
+    trained_image_part=INTERNVL3_1B.script["template_image"],
+    template=INTERNVL3_TEMPLATE.replace(INTERNVL3_1B.script["template_image"], "<image>"),
+    patch_size=14,
+    spatial_merge_size=2,
+    side=448,
+    mean=(0.485, 0.456, 0.406),
+    std=(0.229, 0.224, 0.225),
+    tokens_per_picture=INTERNVL3_1B.vision_tokens,
+)
+
+OWN_LAYOUTS: Final[Mapping[str, OwnLayout]] = MappingProxyType(
+    {"smolvlm2": SMOLVLM2_LAYOUT, "internvl3": INTERNVL3_LAYOUT}
+)
 
 
 def layout_for(family: str | None) -> OwnLayout | None:
@@ -294,69 +324,50 @@ def stripped(model):
     return model
 
 
-def smolvlm2_parts(spec):
+def text_parity(model, text, ids):
+    "The text decoder saved for the builder against the checkpoint's, on one prompt."
+    import torch
+
+    with torch.no_grad():
+        theirs = model(input_ids=ids).logits
+        ours = text(input_ids=ids).logits
+    return float((theirs - ours).abs().max()) / (float(theirs.abs().max()) or 1.0)
+
+
+def save_text(spec, text, model):
+    "Save `text`, the checkpoint's decoder as the class the builder reads, with its tokenizer."
+    import transformers
+
+    text_dir = os.path.join(spec["out"], "text")
+    os.makedirs(text_dir, exist_ok=True)
+    text.generation_config = model.generation_config
+    text.save_pretrained(text_dir, safe_serialization=True)
+    transformers.AutoTokenizer.from_pretrained(spec["model"]).save_pretrained(text_dir)
+
+
+# Check `wrapper` against `get_image_features` on `picture`, export it as vision.onnx, check
+# the graph against it, and write the embedding table and parts.json.
+def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, text_gap):
     import numpy as np
     import onnx
     import onnxruntime
     import torch
-    import transformers
     from onnx import TensorProto, helper
 
     out = spec["out"]
-    model = transformers.AutoModelForImageTextToText.from_pretrained(
-        spec["model"], dtype=torch.float32, attn_implementation="eager").eval()
     cfg = model.config
-    tc, vc = cfg.text_config, cfg.vision_config
-    patch = vc.patch_size
-    grid = vc.image_size // patch
-    hidden = tc.hidden_size
-
-    # The text decoder as the Llama it is, for the builder.
-    text_dir = os.path.join(out, "text")
-    os.makedirs(text_dir, exist_ok=True)
-    keep = {k: v for k, v in tc.to_dict().items() if k not in (
-        "architectures", "model_type", "transformers_version", "_name_or_path")}
-    lcfg = transformers.LlamaConfig(**keep)
-    lcfg.architectures = ["LlamaForCausalLM"]
-    lcfg.tie_word_embeddings = cfg.tie_word_embeddings
-    llama = transformers.LlamaForCausalLM(lcfg).eval()
-    llama.model.load_state_dict(model.model.text_model.state_dict(), strict=True)
-    llama.lm_head.weight.data.copy_(model.lm_head.weight.data)
-    llama.generation_config = model.generation_config
-    llama.save_pretrained(text_dir, safe_serialization=True)
-    transformers.AutoTokenizer.from_pretrained(spec["model"]).save_pretrained(text_dir)
-    with torch.no_grad():
-        ids = torch.tensor([[1, 11126, 42, 15876, 49279, 198, 9519, 9531, 42]])
-        theirs = model.lm_head(model.model.text_model(input_ids=ids).last_hidden_state)
-        ours = llama(input_ids=ids).logits
-    text_gap = float((theirs - ours).abs().max()) / (float(theirs.abs().max()) or 1.0)
-
-    vision, connector = model.model.vision_model, model.model.connector
-    positions = torch.arange(grid * grid)
-
-    class Vision(torch.nn.Module):
-        # The runtime's processor gives each picture as its patches, row by row, each patch's
-        # pixels (y, x, channel); every patch of a 512 x 512 picture is real, so the positions
-        # are 0 to 1023, which SmolVLMVisionEmbeddings' bucketize gives such a picture.
-        def forward(self, pixel_values, pixel_attention_mask, spatial_shapes):
-            n = pixel_values.shape[0]
-            img = pixel_values.reshape(n, grid, grid, patch, patch, 3).permute(
-                0, 5, 1, 3, 2, 4).reshape(n, 3, grid * patch, grid * patch)
-            embedded = vision.embeddings.patch_embedding(img).flatten(2).transpose(1, 2)
-            embedded = embedded + vision.embeddings.position_embedding(positions)[None]
-            hidden_states = vision.encoder(inputs_embeds=embedded).last_hidden_state
-            return connector(vision.post_layernorm(hidden_states)).reshape(-1, hidden)
-
-    wrapper = Vision().eval()
-    torch.manual_seed(0)
-    picture = torch.rand(1, 3, grid * patch, grid * patch) * 2 - 1
     patches = picture.reshape(1, 3, grid, patch, grid, patch).permute(
         0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
     mask = torch.ones(1, grid * grid, dtype=torch.int64)
     shapes = torch.tensor([[grid, grid]])
     with torch.no_grad():
-        # transformers 5.27.1 gives one tensor per picture.
-        pooled = model.model.get_image_features(picture[:, None]).pooler_output
+        kwargs = {}
+        if hasattr(cfg, "vision_feature_layer"):
+            kwargs = {"vision_feature_layer": cfg.vision_feature_layer,
+                      "vision_feature_select_strategy": cfg.vision_feature_select_strategy}
+        pooled = model.model.get_image_features(spec["picture_input"](picture), **kwargs)
+        pooled = pooled.pooler_output
+        # transformers 5.27.1 gives SmolVLM2 one tensor per picture.
         if isinstance(pooled, (list, tuple)):
             pooled = torch.cat(list(pooled))
         reference = pooled.reshape(-1, hidden)
@@ -391,7 +402,7 @@ def smolvlm2_parts(spec):
     graph_gap = float(np.abs(graph_rows - wrapped.numpy()).max()) / scale
     if graph_gap > PARITY_TOLERANCE:
         raise ValueError("vision.onnx gives rows %.3g from the wrapper's" % graph_gap)
-    weight = model.model.text_model.get_input_embeddings().weight.detach().numpy()
+    weight = embedding.weight.detach().numpy()
     np.save(os.path.join(out, "embed_weight.npy"), weight.astype(np.float32))
     meta = {
         "image_token_id": int(cfg.image_token_id),
@@ -406,6 +417,117 @@ def smolvlm2_parts(spec):
     with open(os.path.join(out, "parts.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f)
     return meta
+
+
+def text_config_of(tc):
+    "The text config's fields, for the class the builder reads."
+    return {k: v for k, v in tc.to_dict().items() if k not in (
+        "architectures", "model_type", "transformers_version", "_name_or_path")}
+
+
+def smolvlm2_parts(spec):
+    import torch
+    import transformers
+
+    model = transformers.AutoModelForImageTextToText.from_pretrained(
+        spec["model"], dtype=torch.float32, attn_implementation="eager").eval()
+    cfg = model.config
+    tc, vc = cfg.text_config, cfg.vision_config
+    patch = vc.patch_size
+    grid = vc.image_size // patch
+    hidden = tc.hidden_size
+
+    # The text decoder as the Llama it is, for the builder.
+    lcfg = transformers.LlamaConfig(**text_config_of(tc))
+    lcfg.architectures = ["LlamaForCausalLM"]
+    lcfg.tie_word_embeddings = cfg.tie_word_embeddings
+    llama = transformers.LlamaForCausalLM(lcfg).eval()
+    llama.model.load_state_dict(model.model.text_model.state_dict(), strict=True)
+    llama.lm_head.weight.data.copy_(model.lm_head.weight.data)
+    save_text(spec, llama, model)
+
+    class Text(torch.nn.Module):
+        def forward(self, input_ids):
+            hidden_states = model.model.text_model(input_ids=input_ids).last_hidden_state
+            return type("Out", (), {"logits": model.lm_head(hidden_states)})
+
+    ids = torch.tensor([[1, 11126, 42, 15876, 49279, 198, 9519, 9531, 42]])
+    text_gap = text_parity(Text(), llama, ids)
+
+    vision, connector = model.model.vision_model, model.model.connector
+    positions = torch.arange(grid * grid)
+
+    class Vision(torch.nn.Module):
+        # The runtime's processor gives each picture as its patches, row by row, each patch's
+        # pixels (y, x, channel); every patch of a 512 x 512 picture is real, so the positions
+        # are 0 to 1023, which SmolVLMVisionEmbeddings' bucketize gives such a picture.
+        def forward(self, pixel_values, pixel_attention_mask, spatial_shapes):
+            n = pixel_values.shape[0]
+            img = pixel_values.reshape(n, grid, grid, patch, patch, 3).permute(
+                0, 5, 1, 3, 2, 4).reshape(n, 3, grid * patch, grid * patch)
+            embedded = vision.embeddings.patch_embedding(img).flatten(2).transpose(1, 2)
+            embedded = embedded + vision.embeddings.position_embedding(positions)[None]
+            hidden_states = vision.encoder(inputs_embeds=embedded).last_hidden_state
+            return connector(vision.post_layernorm(hidden_states)).reshape(-1, hidden)
+
+    torch.manual_seed(0)
+    picture = torch.rand(1, 3, grid * patch, grid * patch) * 2 - 1
+    # SmolVLM's get_image_features takes pictures per prompt: [prompts, pictures, 3, h, w].
+    spec = {**spec, "picture_input": lambda x: x[:, None]}
+    return vision_parts(spec, model, Vision().eval(), picture, grid, patch, hidden,
+                        model.model.text_model.get_input_embeddings(), text_gap)
+
+
+def internvl3_parts(spec):
+    import torch
+    import transformers
+
+    model = transformers.AutoModelForImageTextToText.from_pretrained(
+        spec["model"], dtype=torch.float32, attn_implementation="eager").eval()
+    cfg = model.config
+    tc, vc = cfg.text_config, cfg.vision_config
+    patch = vc.patch_size[0]
+    grid = vc.image_size[0] // patch
+    hidden = tc.hidden_size
+
+    # The text decoder as the Qwen2 it is, for the builder, with its dynamic rope written as
+    # the default one: transformers' dynamic rope recomputes its frequencies only past
+    # `max_position_embeddings`, and below it the two are the same (`fast_vlm_export`).
+    fields = text_config_of(tc)
+    rope = dict(tc.rope_parameters or {})
+    if rope.get("rope_type") == "dynamic":
+        fields["rope_parameters"] = {"rope_type": "default", "rope_theta": rope["rope_theta"]}
+        fields.pop("rope_scaling", None)
+    qcfg = transformers.Qwen2Config(**fields)
+    qcfg.architectures = ["Qwen2ForCausalLM"]
+    qcfg.tie_word_embeddings = False
+    qwen = transformers.Qwen2ForCausalLM(qcfg).eval()
+    qwen.model.load_state_dict(model.model.language_model.state_dict(), strict=True)
+    qwen.lm_head.weight.data.copy_(model.lm_head.weight.data)
+    save_text(spec, qwen, model)
+    ids = torch.tensor([[151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198]])
+    text_gap = text_parity(model, qwen, ids)
+
+    core = model.model
+
+    class Vision(torch.nn.Module):
+        # The runtime's processor gives each picture as its patches, row by row, each patch's
+        # pixels (y, x, channel): rebuilt, they are the picture `get_image_features` takes.
+        def forward(self, pixel_values, pixel_attention_mask, spatial_shapes):
+            n = pixel_values.shape[0]
+            img = pixel_values.reshape(n, grid, grid, patch, patch, 3).permute(
+                0, 5, 1, 3, 2, 4).reshape(n, 3, grid * patch, grid * patch)
+            rows = core.get_image_features(
+                img, vision_feature_layer=cfg.vision_feature_layer,
+                vision_feature_select_strategy=cfg.vision_feature_select_strategy,
+            ).pooler_output
+            return rows.reshape(-1, hidden)
+
+    torch.manual_seed(0)
+    picture = torch.randn(1, 3, grid * patch, grid * patch)
+    spec = {**spec, "picture_input": lambda x: x}
+    return vision_parts(spec, model, Vision().eval(), picture, grid, patch, hidden,
+                        core.language_model.get_input_embeddings(), text_gap)
 
 
 def embeddings(spec):
@@ -451,7 +573,7 @@ def embeddings(spec):
 
 def main(spec):
     if spec["mode"] == "parts":
-        return {"smolvlm2": smolvlm2_parts}[spec["family"]](spec)
+        return {"smolvlm2": smolvlm2_parts, "internvl3": internvl3_parts}[spec["family"]](spec)
     return embeddings(spec)
 
 

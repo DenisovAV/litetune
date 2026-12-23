@@ -536,8 +536,8 @@ def test_its_pictures_are_measured_with_its_spec_in_the_reference():
     assert spec["picture"] == dict(SMOLVLM2_500M.script)
 
 
-def test_llm_images_names_three_picture_models():
-    assert llm_images.PICTURE_SPECS[-1] is SMOLVLM2_500M
+def test_llm_images_names_its_picture_spec():
+    assert SMOLVLM2_500M in llm_images.PICTURE_SPECS
 
 
 def test_a_generation_ending_in_the_end_of_utterance_is_scored_without_it():

@@ -51,7 +51,12 @@ from typing import Any
 
 from litetune import wheels
 from litetune.checks import Check, Outcome, worst
-from litetune.fast_vlm_export import SMOLVLM2_FILE, SMOLVLM2_SOURCE
+from litetune.fast_vlm_export import (
+    INTERNVL3_FILE,
+    INTERNVL3_SOURCE,
+    SMOLVLM2_FILE,
+    SMOLVLM2_SOURCE,
+)
 from litetune.lfm2_vl_export import TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE
 
 logger = logging.getLogger(__name__)
@@ -1958,6 +1963,54 @@ _SMOLVLM2_TEXT_EXTENSION_REASON = (
     "read first as for LFM2.5-VL"
 )
 
+# The packaged chat template every InternVL3-1B bundle carries: the checkpoint's own
+# `chat_template.jinja` at 014c0583 (tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja),
+# with one edit: an image part is written as the processor writes a picture around its soft
+# tokens, `<img><image_soft_token></img>`, `<image_soft_token>` where LiteRT-LM's FastVLM
+# processor puts them, in place of `<IMG_CONTEXT>` (`llm_images.INTERNVL3_TEMPLATE`).
+INTERNVL3_TEMPLATE_FILE = "internvl3-1b-fast-vlm.jinja"
+
+# Sourced: the checkpoint's `model.safetensors` at 014c0583 read 2026-12-23 (24 of each of the
+# seven names under `language_model`; q_proj, k_proj and v_proj 24 each under `vision_tower`,
+# beside projection_layer, fc1 and fc2), and transformers 5.27.1's `modeling_internvl.py`.
+_INTERNVL3_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its InternViT vision tower uses three of the projection "
+    "names its Qwen2 text decoder does -- q_proj, k_proj and v_proj -- so a name-suffix match "
+    "reaches both: 72 modules in the vision tower beside 168 in the text one on "
+    "OpenGVLab/InternVL3-1B-hf at 014c0583. Scoping to `language_model` adapts the text "
+    "decoder alone and leaves the tower the converted bundle's vision encoder is exported "
+    "from as the base's"
+)
+
+# Sourced: the template's text, `llm_images.INTERNVL3_TEMPLATE`, and the checkpoint's own
+# (tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja), both rendered in
+# tests/test_internvl3.py.
+_INTERNVL3_TEMPLATE_REASON = (
+    "the checkpoint's template writes an image part as `<IMG_CONTEXT>`, which LiteRT-LM's "
+    "FastVLM processor does not read; its bundles carry the checkpoint's template packaged "
+    "with litetune, with an image part written as the processor writes a picture, "
+    "`<img><image_soft_token></img>`, `<image_soft_token>` where the runtime puts its soft "
+    "tokens. A text turn renders as the checkpoint's own renders it"
+)
+
+# Sourced: both templates rendered with `template_checks.TOOLS` and without in
+# tests/test_internvl3.py (`test_neither_template_reads_tools`), the same text either way.
+_INTERNVL3_NO_TOOL_PATH_REASON = (
+    "InternVL3-1B's templates -- the checkpoint's own and the one its bundle carries -- never "
+    "read `tools`: given declarations they render the prompt they render without them, and "
+    "neither writes a tool call or a tool's response, so there is no rendering of a call to "
+    "train or for the runtime to read"
+)
+
+# Sourced: transformers 5.27.1 maps `internvl` in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+# and in no causal-LM mapping (`models/auto/modeling_auto.py`).
+_INTERNVL3_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 has no extension for the internvl model type, and for text alone it "
+    "loads a checkpoint with AutoModelForCausalLM, which transformers 5.27.1 does not map to "
+    "InternVLForConditionalGeneration; this module names AutoModelForImageTextToText for it, "
+    "read first as for LFM2.5-VL"
+)
+
 _LFM2_NO_CONTAINER = (
     "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
@@ -2949,6 +3002,30 @@ RULES: tuple[ModelRules, ...] = (
         tool_path_reason=_SMOLVLM2_NO_TOOL_PATH_REASON,
         export_extension=(SMOLVLM2_FILE, SMOLVLM2_SOURCE),
         export_extension_reason=_SMOLVLM2_TEXT_EXTENSION_REASON,
+    ),
+    # OpenGVLab/InternVL3-1B-hf: a Qwen2 text decoder behind an InternViT vision tower,
+    # `InternVLForConditionalGeneration` (`config.json` at 014c0583, transformers-native). Its
+    # rows with a picture are `llm_images.INTERNVL3_1B`'s; its text rows a text bundle's. The
+    # `-hf` id alone, with a local checkpoint's tail for its type: OpenGVLab/InternVL3-1B
+    # beside it loads only with remote code, and the other sizes nothing here has read. No
+    # base with LoRA slots and no tool path (`_INTERNVL3_NO_TOOL_PATH_REASON`).
+    ModelRules(
+        family="internvl3",
+        patterns=(r"internvl-?3-1b-hf(?:-snapshots-[0-9a-f]{40})?(?:$|-internvl\b)",),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=packaged_template(INTERNVL3_TEMPLATE_FILE),
+                reason=_INTERNVL3_TEMPLATE_REASON,
+            ),
+        ),
+        lora_container="language_model",
+        lora_container_reason=_INTERNVL3_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        tool_path_reason=_INTERNVL3_NO_TOOL_PATH_REASON,
+        export_extension=(INTERNVL3_FILE, INTERNVL3_SOURCE),
+        export_extension_reason=_INTERNVL3_TEXT_EXTENSION_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",
