@@ -3661,14 +3661,16 @@ def greedy_generation_config(checkpoint):
     return type(checkpoint)(**kept), left_out
 
 
-def picture_inputs(tok, processor, prompt, picture, template, size=None):
+def picture_inputs(tok, processor, prompt, picture, template, size=None, script=None):
     """The processor's inputs for one user turn: the picture, then the text, in `template`.
 
     The same rendering `tune` trains rows with a picture on: the bundle's
     template, and the processor's expansion of its image placeholder. The
     picture is decoded from its file's bytes, checked against its digest, and
     resized straight to `size` (`[width, height]`), bilinear, where the spec
-    names one, as `tune`'s `picture_image` does.
+    names one, as `tune`'s `picture_image` does. Where `script` names the text the
+    template writes for an image part (`template_image`), the processor is given the
+    placeholder in its place, as `tune`'s `processor_text` gives it.
     """
     import hashlib
     import io
@@ -3691,6 +3693,14 @@ def picture_inputs(tok, processor, prompt, picture, template, size=None):
     text = tok.apply_chat_template(
         messages, chat_template=template, tokenize=False, add_generation_prompt=True
     )
+    written = (script or {}).get("template_image")
+    if written:
+        if text.count(written) != 1:
+            raise ValueError(
+                "the bundle template wrote an image part %d times as %r, where one picture was "
+                "given" % (text.count(written), written)
+            )
+        text = text.replace(written, script["image_token"])
     return processor(text=text, images=[image], return_tensors="pt", add_special_tokens=False)
 
 
@@ -3774,7 +3784,9 @@ def main() -> int:
         attn_implementation=spec["attn_implementation"],
     )
     model.eval()
-    if pictures and getattr(getattr(model, "model", None), "vision_tower", None) is None:
+    # The module the spec names the vision tower (`vision_module`), as `tune` reads it.
+    tower = picture.get("vision_module", "vision_tower")
+    if pictures and getattr(getattr(model, "model", None), tower, None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
@@ -3837,7 +3849,7 @@ def main() -> int:
             if pictures:
                 enc = picture_inputs(
                     tok, processor, prompt, pictures[i], spec["template"],
-                    picture.get("picture_size"),
+                    picture.get("picture_size"), picture,
                 )
                 enc = enc.to(device)
                 enc["pixel_values"] = enc["pixel_values"].to(torch.float32)

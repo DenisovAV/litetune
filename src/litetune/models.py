@@ -51,6 +51,7 @@ from typing import Any
 
 from litetune import wheels
 from litetune.checks import Check, Outcome, worst
+from litetune.fast_vlm_export import SMOLVLM2_FILE, SMOLVLM2_SOURCE
 from litetune.lfm2_vl_export import TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE
 
 logger = logging.getLogger(__name__)
@@ -1907,6 +1908,54 @@ _LFM2_VL_TEXT_EXTENSION_REASON = (
     "without it; this module reads it, and does nothing else"
 )
 
+# The packaged chat template every SmolVLM2-500M bundle carries: the one litert-community's
+# `SmolVLM2-500M.litertlm` at 0243cfa30742 carries, byte for byte (`llm_images.SMOLVLM2_TEMPLATE`).
+SMOLVLM2_TEMPLATE_FILE = "litert-community-smolvlm2-500m.jinja"
+
+# Sourced: the checkpoint's `model.safetensors` at 4cde9d20 read 2026-12-23 (32 of each of the
+# seven names under `model.text_model`; q_proj, k_proj and v_proj 12 each under
+# `model.vision_model`, beside out_proj, fc1 and fc2), and transformers 5.27.1's
+# `modeling_smolvlm.py`.
+_SMOLVLM2_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its SigLIP vision tower uses three of the projection names "
+    "its Llama text decoder does -- q_proj, k_proj and v_proj -- so a name-suffix match reaches "
+    "both: 36 modules in the vision tower beside 224 in the text one on "
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20. Scoping to `text_model` adapts the "
+    "text decoder alone and leaves the tower the converted bundle's vision encoder is exported "
+    "from as the base's"
+)
+
+# Sourced: the template's text, `llm_images.SMOLVLM2_TEMPLATE`, and the checkpoint's own
+# (`chat_template.json` at 4cde9d20, tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja),
+# both rendered in tests/test_smolvlm2.py.
+_SMOLVLM2_TEMPLATE_REASON = (
+    "the checkpoint's repository publishes its template as chat_template.json, not "
+    "chat_template.jinja, so its bundles carry the template litert-community's "
+    "SmolVLM2-500M bundle carries, packaged with litetune: it renders a text turn as the "
+    "checkpoint's own does (`User: <text><end_of_utterance>\\n`, a reply `Assistant: <text>`), "
+    "and an image part as the processor writes a picture, with `<image_soft_token>` where "
+    "LiteRT-LM's FastVLM processor puts its soft tokens. Like the checkpoint's own it prints "
+    "the BOS, `<|im_start|>`"
+)
+
+# Sourced: both templates rendered with seven declarations in tests/test_smolvlm2.py, which
+# render the same text as without them.
+_SMOLVLM2_NO_TOOL_PATH_REASON = (
+    "SmolVLM2-500M's templates -- the checkpoint's own and the one its bundle carries -- never "
+    "read `tools`: given declarations they render the prompt they render without them, and "
+    "neither writes a tool call or a tool's response, so there is no rendering of a call to "
+    "train or for the runtime to read"
+)
+
+# Sourced: HuggingFaceTB/SmolVLM2-500M-Video-Instruct's int8 export for text alone through
+# `fast_vlm_export.SMOLVLM2_SOURCE` on 2026-12-23.
+_SMOLVLM2_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 has no extension for the smolvlm model type, and for text alone it "
+    "loads a checkpoint with AutoModelForCausalLM, which transformers 5.27.1 does not map to "
+    "SmolVLMForConditionalGeneration; this module names AutoModelForImageTextToText for it, "
+    "read first as for LFM2.5-VL"
+)
+
 _LFM2_NO_CONTAINER = (
     "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
@@ -2874,6 +2923,30 @@ RULES: tuple[ModelRules, ...] = (
         no_tool_path_reason=_LFM2_VL_NO_TOOL_PATH_REASON,
         export_extension=(TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE),
         export_extension_reason=_LFM2_VL_TEXT_EXTENSION_REASON,
+    ),
+    # HuggingFaceTB/SmolVLM2-500M-Video-Instruct: a Llama text decoder behind a SigLIP vision
+    # tower, `SmolVLMForConditionalGeneration` (`config.json` at 4cde9d20). Its rows with a
+    # picture are `llm_images.SMOLVLM2_500M`'s; its text rows a text bundle's. The id alone,
+    # with a local checkpoint's tail for its type: HuggingFaceTB publishes -256M, -2.2B and
+    # the image-only SmolVLM-* beside it, which nothing here has read. No base with LoRA
+    # slots and no tool path (`_SMOLVLM2_NO_TOOL_PATH_REASON`).
+    ModelRules(
+        family="smolvlm2",
+        patterns=(r"smolvlm-?2-500m-video-instruct(?:-snapshots-[0-9a-f]{40})?(?:$|-smolvlm\b)",),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=packaged_template(SMOLVLM2_TEMPLATE_FILE),
+                reason=_SMOLVLM2_TEMPLATE_REASON,
+            ),
+        ),
+        lora_container="text_model",
+        lora_container_reason=_SMOLVLM2_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        tool_path_reason=_SMOLVLM2_NO_TOOL_PATH_REASON,
+        export_extension=(SMOLVLM2_FILE, SMOLVLM2_SOURCE),
+        export_extension_reason=_SMOLVLM2_TEXT_EXTENSION_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

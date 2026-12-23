@@ -314,6 +314,7 @@ def test_the_vision_environments_are_their_text_ones_plus_the_image_processors_n
         *envs.TRAIN.requirements,
         "torchvision==0.29.2",
         "pillow==13.0.0",
+        "num2words==0.5.14",
     )
     assert envs.EXPORT_VISION.requirements == (*envs.EXPORT.requirements, "torchvision==0.29.2")
     assert envs.TRAIN_VISION.identity != envs.TRAIN.identity

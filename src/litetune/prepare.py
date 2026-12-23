@@ -2130,6 +2130,11 @@ LLM_IMAGES_READ_SINCE = {
         "the rows' 'image' fields are read as pictures: for LiquidAI/LFM2.5-VL-450M litetune "
         "0.13.0 and earlier left them out and trained each row as its text"
     ),
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": (
+        "the rows' 'image' fields are read as pictures: for "
+        "HuggingFaceTB/SmolVLM2-500M-Video-Instruct litetune 0.13.0 and earlier left them out "
+        "and trained each row as its text"
+    ),
 }
 
 LLM_IMAGES_READ = (
@@ -2137,15 +2142,20 @@ LLM_IMAGES_READ = (
     "earlier ignored them and trained each row as its text"
 )
 
-# `{picture_tokens}` and `{vision_tokens}` are the spec's (`llm_image_lengths`).
+# `{picture_tokens}` and `{vision_tokens}` are the spec's, `{markers}` its marker count in
+# words (`llm_image_lengths`).
 LLM_IMAGE_LENGTHS_OF = (
     "each row with a picture is measured as its text plus {picture_tokens} tokens, the most a "
-    "picture becomes ({vision_tokens} soft tokens and the two markers around them); `tune` "
+    "picture becomes ({vision_tokens} soft tokens and the {markers} markers around them); `tune` "
     "counts the real number with the processor and refuses a row over --max-seq-length"
 )
 
+_MARKER_WORDS = {2: "two", 3: "three"}
+
 LLM_IMAGE_LENGTHS = LLM_IMAGE_LENGTHS_OF.format(
-    picture_tokens=GEMMA4_E2B.picture_tokens, vision_tokens=GEMMA4_E2B.vision_tokens
+    picture_tokens=GEMMA4_E2B.picture_tokens,
+    vision_tokens=GEMMA4_E2B.vision_tokens,
+    markers=_MARKER_WORDS[GEMMA4_E2B.marker_tokens],
 )
 
 
@@ -2157,7 +2167,9 @@ def llm_images_read(spec: PictureSpec) -> str:
 def llm_image_lengths(spec: PictureSpec) -> str:
     """The limitation that says how a row with a picture is measured, for `spec`'s model."""
     return LLM_IMAGE_LENGTHS_OF.format(
-        picture_tokens=spec.picture_tokens, vision_tokens=spec.vision_tokens
+        picture_tokens=spec.picture_tokens,
+        vision_tokens=spec.vision_tokens,
+        markers=_MARKER_WORDS[spec.marker_tokens],
     )
 
 

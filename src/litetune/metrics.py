@@ -1992,6 +1992,8 @@ TERMINATORS = (
     "<start_function_response>",
     "<turn|>",
     "<|tool_response>",
+    # SmolVLM2's: its template closes a turn with it, and its generation config's EOS is it.
+    "<end_of_utterance>",
 )
 
 

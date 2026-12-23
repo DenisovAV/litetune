@@ -1628,15 +1628,20 @@ def bundle_template(images, media="pictures"):
     `chat_template.jinja` of the repository the family's export rule names, at
     the pinned revision, refused unless its bytes hash to the pinned sha256. Kept
     beside the checkpoint, where `convert` hands the exporter the file itself.
-    `images` is the spec's `images` or `audio`, and `media` what its rows give.
+    `images` is the spec's `images` or `audio`, and `media` what its rows give. A spec that
+    carries the template's text (`template_text`, `llm_images.PictureSpec`) is given it, and
+    nothing is fetched; its bytes are held to the same sha256.
     """
-    from huggingface_hub import hf_hub_download
+    if images.get("template_text") is not None:
+        raw = images["template_text"].encode("utf-8")
+    else:
+        from huggingface_hub import hf_hub_download
 
-    path = Path(hf_hub_download(
-        repo_id=images["template_repo"], filename="chat_template.jinja",
-        revision=images["template_revision"],
-    ))
-    raw = path.read_bytes()
+        path = Path(hf_hub_download(
+            repo_id=images["template_repo"], filename="chat_template.jinja",
+            revision=images["template_revision"],
+        ))
+        raw = path.read_bytes()
     if sha256_of(raw) != images["template_sha256"]:
         raise RunRefused(
             "%s at %s hashes to %s, not the %s this litetune trains %s with"
@@ -1687,6 +1692,7 @@ def build_image_examples(
     """
     images = images or {}
     terminator, terminator_source = picture_terminator(tok, template)
+    prefix = picture_answer_prefix(tok, template, images.get("answer_prefix", ""))
     image_id = tok.convert_tokens_to_ids(images.get("image_token", "<|image|>"))
     examples = []
     soft = []
@@ -1704,9 +1710,9 @@ def build_image_examples(
         picture = picture_image(data, images.get("picture_size"))
         messages = [{"role": "user", "content": [
             {"type": "image"}, {"type": "text", "text": row["prompt"]}]}]
-        text = tok.apply_chat_template(
+        text = processor_text(tok.apply_chat_template(
             messages, chat_template=template, tokenize=False, add_generation_prompt=True
-        )
+        ), images)
         enc = processor(text=text, images=[picture], return_tensors="pt", add_special_tokens=False)
         prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
         count = prompt_ids.count(image_id)
@@ -1716,7 +1722,9 @@ def build_image_examples(
                 "one and %d" % (line, count, vision_tokens)
             )
         soft.append(count)
-        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
+        completion_ids = list(
+            tok(prefix + row["completion"], add_special_tokens=False)["input_ids"]
+        )
         completion_ids += list(terminator)
         input_ids = prompt_ids + completion_ids
         if len(input_ids) > max_seq_length:
@@ -1744,6 +1752,47 @@ def build_image_examples(
         "text": tok.decode(terminator) if terminator else "",
         "call": None,
     }, soft
+
+
+def processor_text(text, images):
+    """The template's rendering as the processor is given it: where the spec names the text
+    the template writes for an image part (`template_image`), that text replaced by the
+    processor's placeholder, which it expands into the same markers around the soft tokens
+    (`llm_images.SMOLVLM2_500M`). Refused unless the rendering holds it exactly once."""
+    written = images.get("template_image")
+    if not written:
+        return text
+    if text.count(written) != 1:
+        raise RunRefused(
+            "the bundle template wrote an image part %d times as %r, where one picture was "
+            "given" % (text.count(written), written)
+        )
+    return text.replace(written, images["image_token"])
+
+
+def picture_answer_prefix(tok, template, prefix):
+    """What the bundle template writes between its generation prompt and an answer, as the
+    spec names it (`answer_prefix`); refused unless the template writes exactly that.
+
+    Empty for a spec that names none, and then nothing is asked of the template.
+    """
+    if not prefix:
+        return ""
+    probe = "\u0000LITETUNE_ANSWER\u0000"
+    asked = tok.apply_chat_template(
+        [{"role": "user", "content": "x"}],
+        chat_template=template, tokenize=False, add_generation_prompt=True,
+    )
+    rendered = tok.apply_chat_template(
+        [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
+        chat_template=template, tokenize=False, add_generation_prompt=False,
+    )
+    if not rendered.startswith(asked + prefix + probe):
+        raise RunRefused(
+            "the bundle template does not write %r between its generation prompt and an answer: "
+            "it renders %r after %r" % (prefix, rendered[len(asked):][:80], asked[-80:])
+        )
+    return prefix
 
 
 def picture_image(data, size=None):
@@ -2560,7 +2609,10 @@ def main() -> int:
         if p
     ]
     base = base_identity(model, spec["model"], written) if spec.get("checkpoint") else None
-    if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
+    # The module the spec names the vision tower (`vision_module`, SmolVLM2's `vision_model`),
+    # `vision_tower` where it names none.
+    tower = images.get("vision_module", "vision_tower") if images else None
+    if images and getattr(getattr(model, "model", None), tower, None) is None:
         raise RunRefused(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
@@ -3882,7 +3934,10 @@ class TuneRequest:
         spec = checkpoint_spec(self.model)
         return {
             "vision_tokens": spec.vision_tokens,
-            "template_repo": bundle_template_repo(self.model),
+            "template_repo": spec.template_source or bundle_template_repo(self.model),
+            # Only where the spec carries the template itself, so that the other specs are
+            # what they were.
+            **({"template_text": spec.template_text} if spec.template_text is not None else {}),
             "template_revision": spec.template_revision,
             # Gemma 4 E2B's is `TEMPLATE_SHA256`, the constant `audio_spec` gives too.
             "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,

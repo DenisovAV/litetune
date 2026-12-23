@@ -2836,6 +2836,14 @@ def vision_in(doc, meta, directory=None):
                 "normalization_rescale_factor": float(l2.normalization_rescale_factor),
             }
         found["lfm2"] = lfm2
+        fast_vlm = None
+        if has(meta, "llm_model_type") and has(meta.llm_model_type, "fast_vlm"):
+            fv = meta.llm_model_type.fast_vlm
+            fast_vlm = {
+                "image_tensor_height": int(fv.image_tensor_height),
+                "image_tensor_width": int(fv.image_tensor_width),
+            }
+        found["fast_vlm"] = fast_vlm
         found["graphs"] = vision_graphs(directory, doc)
     return found
 
@@ -3823,7 +3831,7 @@ def _vision_carried(
             f"carries no {', '.join(missing)} section, so it cannot take a picture; it has "
             f"{', '.join(types) or 'no sections'}"
         )
-    elif (facts["start_of_image_token"], facts["end_of_image_token"]) != (
+    elif spec.bundle_markers and (facts["start_of_image_token"], facts["end_of_image_token"]) != (
         spec.start_of_image,
         spec.end_of_image,
     ):
@@ -3832,7 +3840,7 @@ def _vision_carried(
             f"start and end of image, where the processor puts {spec.start_of_image!r} and "
             f"{spec.end_of_image!r} around a picture"
         )
-    elif facts["max_num_patches"] != spec.max_num_patches:
+    elif spec.bundle_markers and facts["max_num_patches"] != spec.max_num_patches:
         problem = (
             f"sets max_num_patches {facts['max_num_patches']!r}, where the pictures were trained "
             f"at {record['vision_tokens']} soft tokens, {spec.max_num_patches} patches"

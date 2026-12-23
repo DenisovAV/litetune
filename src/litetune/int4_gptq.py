@@ -580,6 +580,11 @@ def _write_spec(
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
 ) -> None:
+    # The transformers class the family's checkpoint loads with where it is not
+    # `AutoModelForCausalLM` (`models.ModelRules.auto_model`): only then in the spec, which is
+    # otherwise what it was.
+    rules = models.identify(str(model))
+    auto_model = rules.auto_model if rules is not None else None
     spec.write_text(
         json.dumps(
             {
@@ -603,6 +608,7 @@ def _write_spec(
                 "grid": grid,
                 "block": block,
                 "dense": list(dense),
+                **({"auto_model": auto_model} if auto_model else {}),
             }
         ),
         encoding="utf-8",
@@ -1185,12 +1191,16 @@ def main(spec_path, result_path):
 
     import torch
     import transformers
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     torch.manual_seed(spec["seed"])
+    # The family's own class where its rule names one (LFM2.5-VL's AutoModelForImageTextToText:
+    # transformers 5.27.1 maps `lfm2_vl` to no causal LM); its vision tower and projector are
+    # outside the module that holds the decoder stack, so GPTQ leaves them to the exporter.
+    loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
     try:
         tok = AutoTokenizer.from_pretrained(spec["model"])
-        model = AutoModelForCausalLM.from_pretrained(spec["model"], dtype=torch.float32)
+        model = loader.from_pretrained(spec["model"], dtype=torch.float32)
     except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
         failed("the checkpoint did not load as a causal LM", exc)
     model.eval()

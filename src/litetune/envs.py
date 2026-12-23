@@ -3922,12 +3922,18 @@ TRAIN_QLORA = StageEnv(
 # torch>=2.14.0 (https://pypi.org/pypi/torchvision/0.29.2/json) and was published on the day
 # torch 2.15.0, TRAIN's pin, was. Pillow at the 12.3.0 that spike trained and measured with:
 # Pillow decodes every picture the model is trained on.
+#
+# num2words because transformers 5.27.1's `SmolVLMProcessor`, the processor
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct names, raises `ImportError: Package
+# `num2words` is required to run SmolVLM processor` in its `__init__` without it
+# (`processing_smolvlm.py:126-129`). At the version VLA pins.
 TRAIN_VISION = StageEnv(
     name="train-vision",
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
         "pillow==13.0.0",
+        "num2words==0.5.14",
     ),
 )
 
@@ -3942,6 +3948,7 @@ TRAIN_AUDIO = StageEnv(
         *TRAIN.requirements,
         "torchvision==0.29.2",
         "pillow==13.0.0",
+        "num2words==0.5.14",
     ),
 )
 

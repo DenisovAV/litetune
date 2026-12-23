@@ -112,7 +112,7 @@ def test_the_rule_loads_scopes_and_types_as_a_vision_language_lfm2():
 
 
 def test_no_other_rule_names_a_loader():
-    assert {r.family for r in models.RULES if r.auto_model} == {"lfm2.5-vl"}
+    assert {r.family for r in models.RULES if r.auto_model} == {"lfm2.5-vl", "smolvlm2"}
     assert "auto_model" not in identify("LiquidAI/LFM2.5-350M").as_dict()
 
 
@@ -715,7 +715,7 @@ def test_a_decision_on_its_text_rows_exports_through_the_module_too(tmp_path):
 
 
 def test_no_other_rule_names_an_export_module(tmp_path):
-    assert {r.family for r in models.RULES if r.export_extension} == {"lfm2.5-vl"}
+    assert {r.family for r in models.RULES if r.export_extension} == {"lfm2.5-vl", "smolvlm2"}
     assert identify(VL).as_dict()["export_extension"] == TEXT_EXTENSION_FILE
     assert "export_extension" not in identify("LiquidAI/LFM2.5-350M").as_dict()
     request = _export_request(tmp_path, "LiquidAI/LFM2.5-350M")

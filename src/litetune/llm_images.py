@@ -45,6 +45,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from litetune import jsonfile, models
+from litetune.fast_vlm_export import SMOLVLM2_FILE, SMOLVLM2_SOURCE
 from litetune.lfm2_vl_export import EXTENSION_FILE, EXTENSION_SOURCE
 
 # The family `models.RULES` calls google/gemma-4-E2B-it, and the one model this
@@ -218,7 +219,8 @@ EXPORT_FLAGS = (
 class PictureSpec:
     """One model litetune trains on pictures, and what every stage holds it to.
 
-    `GEMMA4_E2B` is the constants above, gathered; `LFM25_VL_450M` is the second.
+    `GEMMA4_E2B` is the constants above, gathered; `LFM25_VL_450M` and `SMOLVLM2_500M`
+    are the others.
     The training and reference scripts carry Gemma 4 E2B's behaviour as their
     own: `script` holds what they do otherwise for another model, and is empty
     for Gemma 4 E2B, whose scripts' specs stay what they were.
@@ -269,9 +271,26 @@ class PictureSpec:
     # behaviour: `processor_settings`, the image processor's attributes to set
     # (Gemma 4 E2B's is `max_soft_tokens`); `picture_size`, `[width, height]` a
     # picture is resized to, bilinear, before the processor; `image_token`, the
-    # placeholder counted. The class the checkpoint loads with is its rule's
-    # (`models.ModelRules.auto_model`), for text rows as for pictures.
+    # placeholder counted; `template_image`, what the bundle template renders for an
+    # image part, which the processor's text gets `image_token` in place of;
+    # `answer_prefix`, what the template puts between the turn's opening and the
+    # answer, which the completion is tokenized after; `vision_module`, the attribute
+    # of the loaded model that holds the vision tower. The class the checkpoint
+    # loads with is its rule's (`models.ModelRules.auto_model`), for text rows as
+    # for pictures.
     script: Mapping[str, Any] = field(default_factory=dict)
+    # The bundle template's text, where it is no repository's `chat_template.jinja` and
+    # `tune` writes it as given (`SMOLVLM2_500M`'s is the one litert-community's bundle
+    # carries); `None` where `tune` fetches it. `template_source` then names where it is
+    # from, for the record, in place of the rule's repository.
+    template_text: str | None = None
+    template_source: str | None = None
+    # Whether the bundle's metadata names the markers and the patch budget
+    # (`start_of_image`, `end_of_image`, `max_num_patches`): Gemma 4's and LFM2's types
+    # do; `fast_vlm` names neither, and its template writes the markers.
+    bundle_markers: bool = True
+    # The tokens around a picture's soft tokens, which `picture_tokens` counts.
+    marker_tokens: int = 2
 
     @property
     def max_num_patches(self) -> int:
@@ -279,8 +298,8 @@ class PictureSpec:
 
     @property
     def picture_tokens(self) -> int:
-        """The most tokens a picture adds to a row: its soft tokens and the two markers."""
-        return self.vision_tokens + 2
+        """The most tokens a picture adds to a row: its soft tokens and the markers."""
+        return self.vision_tokens + self.marker_tokens
 
 
 # Gemma 4 E2B, as this module's constants above describe it.
@@ -368,7 +387,78 @@ LFM25_VL_450M = PictureSpec(
     },
 )
 
-PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M)
+# The chat template litert-community's `SmolVLM2-500M.litertlm` carries
+# (litert-community/SmolVLM2-500M at 0243cfa30742, its LlmMetadata's
+# `jinja_prompt_template`, read 2026-12-23 from the file's header), which is
+# `JINJA` in john-rocky/hf-to-litertlm `scripts/build_smolvlm_bundle.py` at
+# d6ff19973fa5 byte for byte. An image part is written as the checkpoint's
+# processor writes a picture around its soft tokens, with `<image_soft_token>`
+# where LiteRT-LM's FastVLM processor puts them. Packaged as
+# `models.SMOLVLM2_TEMPLATE_FILE`, which the family's text bundles carry too.
+SMOLVLM2_TEMPLATE = (
+    Path(models.packaged_template(models.SMOLVLM2_TEMPLATE_FILE)).read_bytes().decode("utf-8")
+)
+
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d208e19519c36917aa170fffc7e381aa0ad.
+#
+# - One 512 x 512 picture, 1,024 patches of 16 x 16, shuffled 4 x 4 into 64 soft tokens of
+#   12,288, projected to 960: what litert-community's bundle gives a picture
+#   (`fast_vlm` at 512 x 512; notes/litert-community-files.md in the spike) and what
+#   `fast_vlm_export` exports. LiteRT-LM v0.21.0's FastVLM processor resizes a picture
+#   straight to 512 x 512 (`fastvlm_data_processor.cc:51-67`), so `tune` and the reference
+#   resize it so, bilinear as for LFM2.5-VL-450M, and the checkpoint's processor runs with
+#   neither splitting nor its own resize (`processor_config.json`: `do_image_splitting`
+#   true, `size.longest_edge` 2048, `max_image_size.longest_edge` 512).
+# - The bundle template is `SMOLVLM2_TEMPLATE`. It writes an image part as
+#   `template_image`; the processor writes the picture `<image>` stands for as the same
+#   markers around 64 `<image>` tokens, so `tune` and the reference give it the template's
+#   rendering with `template_image` replaced by `<image>`.
+# - Its generation prompt ends `Assistant:`, and it writes an answer in a turn as
+#   `Assistant: <answer>`: the answer the model is trained to write after the prompt starts
+#   with a space (`answer_prefix`).
+# - Frozen: the vision tower and the connector, beside `text_model` in `SmolVLMModel`
+#   (transformers 5.27.1 `modeling_smolvlm.py`), and the token embeddings.
+SMOLVLM2_500M = PictureSpec(
+    family="smolvlm2",
+    model="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    name="SmolVLM2",
+    vision_tokens=64,
+    patches_per_soft_token=16,
+    image_token="<image>",
+    start_of_image="<fake_token_around_image><global-img>",
+    end_of_image="<fake_token_around_image>",
+    frozen_prefixes=(
+        "model.vision_model.",
+        "model.connector.",
+        "model.text_model.embed_tokens.",
+    ),
+    template_revision="0243cfa30742de1eb0d43e143199439b32e99260",
+    template_sha256="9ce496acd9e30891bcb34a2fb225cdcfe786e4331628f5c4c0e6e146662eb0d5",
+    export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
+    refused_families=("smolvlm2",),
+    vision_sections=("vision_encoder", "vision_adapter"),
+    bundle_model_type="fast_vlm",
+    bundle_image_fields={"image_tensor_height": 512, "image_tensor_width": 512},
+    encoder_rows=64,
+    vision_extension=SMOLVLM2_SOURCE,
+    vision_extension_file=SMOLVLM2_FILE,
+    script={
+        "processor_settings": {"do_image_splitting": False, "do_resize": False},
+        "picture_size": [512, 512],
+        "image_token": "<image>",
+        "template_image": (
+            "<fake_token_around_image><global-img><image_soft_token><fake_token_around_image>"
+        ),
+        "answer_prefix": " ",
+        "vision_module": "vision_model",
+    },
+    template_text=SMOLVLM2_TEMPLATE,
+    template_source="litert-community/SmolVLM2-500M",
+    bundle_markers=False,
+    marker_tokens=3,
+)
+
+PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M)
 
 
 # `convert` adds no `backend_constraint` to the sections a picture runs
