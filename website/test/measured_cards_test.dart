@@ -285,10 +285,10 @@ void main() {
     },
   );
 
-  test('ONNX runs stay scoped to the three checkpoints run as folders', () {
+  test('ONNX runs stay scoped to the checkpoints run as folders', () {
     // *The same checkpoints as ONNX folders* trained and converted two
-    // checkpoints, *LiquidAI LFM2.5* a third and *More LiquidAI checkpoints*
-    // three more; docs/formats.md says the other sizes `convert onnx` takes
+    // checkpoints, *LiquidAI LFM2.5* a third, *More LiquidAI checkpoints*
+    // three more and *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes; docs/formats.md says the other sizes `convert onnx` takes
     // were not measured on that path, so no other card may claim it.
     final withOnnx = [
       for (final model in allCards)
@@ -298,6 +298,9 @@ void main() {
     expect(withOnnx, [
       'google/gemma-3-270m-it',
       'Qwen/Qwen2.5-0.5B-Instruct',
+      'Qwen/Qwen3.5-0.8B',
+      'Qwen/Qwen3.5-2B',
+      'Qwen/Qwen3.5-4B',
       'LiquidAI/LFM2.5-350M',
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
@@ -311,6 +314,9 @@ void main() {
       for (final run in model.runtimes) {
         if (run.target == RunTarget.onnxCpu) {
           expect(run.anchor, switch (model.hubId) {
+            'Qwen/Qwen3.5-0.8B' ||
+            'Qwen/Qwen3.5-2B' ||
+            'Qwen/Qwen3.5-4B' => anchorFor('Qwen 3.5 as ONNX folders'),
             'LiquidAI/LFM2.5-350M' => anchorFor('LiquidAI LFM2.5'),
             'LiquidAI/LFM2.5-230M' ||
             'LiquidAI/LFM2-700M' ||

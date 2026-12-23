@@ -346,11 +346,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "one prompt; no conversion cost was measured on this path"
         ),
         "qwen-3.5": (
-            "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md): a "
-            "Qwen3.5-0.8B and a Qwen3.5-4B tuned on banking77, 300 held-out rows, on the CPU: "
-            "0.8B fp32 and int8 cost 0.0000 ±0.0100, int4 +0.0100 ±0.0236; 4B fp32 and int8 "
-            "0.0000 ±0.0100, int4 0.0000 ±0.0207, none resolved; the 2B was built, not "
-            "measured, on this path"
+            "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
+            "ONNX folders): a Qwen3.5-0.8B, -2B and -4B each tuned on banking77, 300 held-out "
+            "rows, on a Mac's CPU and WebGPU: fp32 gave the reference's text on every row, and "
+            "no fp16, int8 or int4 cost resolved, the largest int4's +0.0100 ±0.0236"
         ),
     }
 )
