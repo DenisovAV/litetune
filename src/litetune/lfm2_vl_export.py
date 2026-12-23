@@ -124,3 +124,25 @@ class LitetunePooledLfm2VlExtension(lfm2_vl_extension.Lfm2VlExtension):
 
 extension.register_model_extension(override=True)(LitetunePooledLfm2VlExtension)
 '''
+
+# The file `convert` writes `TEXT_EXTENSION_SOURCE` to, for a checkpoint of the family exported
+# without pictures (`models.ModelRules.export_extension`).
+TEXT_EXTENSION_FILE = "litetune_lfm2_vl_text_loader.py"
+
+TEXT_EXTENSION_SOURCE = r'''
+"""litetune's litert-torch extension module for an LFM2.5-VL checkpoint exported for text alone.
+
+For `--task=text_generation` litert-torch 0.11.1's `lfm2_vl` extension names the loader
+`AutoModelForImageTextToText` (`model_ext/lfm2_vl/extension.py:49-50`), and `load_model` looks
+the name up in `transformers.__dict__` (`core/export_lib.py:774-775`). transformers 5.27.1's
+top-level module is lazy and holds a name there only once it has been read, so the lookup
+raised `KeyError: 'AutoModelForImageTextToText'` on LiquidAI/LFM2.5-VL-450M (2026-12-23).
+Reading it here, when the exporter imports this module before it loads the model
+(`export.py:475-476`, in `_resolve_plan` before `run_export_tasks` loads it), is all this
+module does: it defines no extension.
+"""
+
+import transformers
+
+transformers.AutoModelForImageTextToText
+'''

@@ -25,7 +25,12 @@ from test_tune import FakeTrainer, check_named
 from litetune import envs, export, llm_audio, llm_images, models
 from litetune.checks import Outcome
 from litetune.export import EXTENSION_FLAG, REFUSED_SUFFIX, ExportRequest, run_export
-from litetune.lfm2_vl_export import EXTENSION_FILE, EXTENSION_SOURCE
+from litetune.lfm2_vl_export import (
+    EXTENSION_FILE,
+    EXTENSION_SOURCE,
+    TEXT_EXTENSION_FILE,
+    TEXT_EXTENSION_SOURCE,
+)
 from litetune.llm_images import (
     GEMMA4_E2B,
     LFM25_VL_450M,
@@ -119,15 +124,18 @@ def test_the_bundle_carries_the_checkpoints_own_template_from_its_repository():
     assert plan.rules.tool_path_template is None
 
 
-def test_its_text_rows_record_no_tool_path():
-    """The checkpoint's template writes a string argument between double quotes as it
-    is, so an argument holding one is not a Python string the runtime's reader parses
-    (`test_the_template_writes_a_string_argument_unescaped`); no call has been
-    measured through its bundle either."""
+def test_its_text_rows_record_no_tool_path_and_say_why():
+    """The checkpoint's template puts nothing after a call alone
+    (`test_the_template_puts_nothing_after_a_call_alone`) and writes a string argument
+    unescaped (`test_the_template_writes_a_string_argument_unescaped`)."""
     rules = identify(VL)
     assert rules.wire_format is None and rules.tool_path_patterns == ()
-    assert renders_declarations_for(VL) == (False, "")
-    assert models.wire_format_for(VL).name is None
+    renders, why = renders_declarations_for(VL)
+    assert renders is False
+    assert "after a call alone it writes nothing" in why
+    assert "`format_arg_value`" in why
+    wire = models.wire_format_for(VL)
+    assert wire.name is None and wire.reason.endswith(why)
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +175,18 @@ def test_the_template_writes_a_string_argument_unescaped():
     ]
     out = _render(VL_TEMPLATE, messages, False, bos_token="<|startoftext|>")
     assert 'say(text="he said "hi"")' in out["text"]
+
+
+def test_the_template_puts_nothing_after_a_call_alone():
+    """What `tune`'s probe of a call's ending renders (`call_terminator`): a reply that is
+    a call and no text. With text, even empty, the reply is closed."""
+    call = {"function": {"name": "turn_on_flashlight", "arguments": {}}}
+    alone = [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [call]}]
+    out = _render(VL_TEMPLATE, alone, False, bos_token="<|startoftext|>")
+    assert out["text"].endswith("<|tool_call_start|>[turn_on_flashlight()]<|tool_call_end|>")
+    closed = [alone[0], {**alone[1], "content": ""}]
+    out = _render(VL_TEMPLATE, closed, False, bos_token="<|startoftext|>")
+    assert out["text"].endswith("<|tool_call_end|><|im_end|>\n")
 
 
 def test_the_template_puts_the_picture_where_the_spec_counts_it():
@@ -617,6 +637,72 @@ def test_gemmas_export_names_no_extension(tmp_path, monkeypatch):
     assert request.picture is GEMMA4_E2B
     assert request.vision_extension_file is None
     assert not any(EXTENSION_FLAG in a for a in request.argv("dynamic_wi8_afp32"))
+
+
+@pytest.fixture
+def text_bundle(vision_bundle) -> FakeToolchain:
+    """The export of the checkpoint's text alone: its own template, typed lfm2, no graphs."""
+    vision_bundle.repack_toml = FAKE_TOML
+    vision_bundle.repack_graphs = {}
+    vision_bundle.metadata_extra = 'llm_model_type: {"lfm2": {}}\n'
+    vision_bundle.chat_template = VL_TEMPLATE
+    vision_bundle.special_tokens = dict(SPECIAL)
+    vision_bundle.start_token_embedded = "<|startoftext|>"
+    return vision_bundle
+
+
+def test_its_text_rows_export_through_the_module_that_reads_the_loader(tmp_path, text_bundle):
+    """litert-torch 0.11.1 looks the loader up in `transformers.__dict__`, which a lazy
+    module fills on first read (`TEXT_EXTENSION_SOURCE`)."""
+    request = _export_request(tmp_path, VL)
+    assert request.env is envs.EXPORT and request.picture is None
+    result = run_export(request)
+    (exported,) = result.exports
+    assert exported.ok, exported.check.detail
+    (call,) = text_bundle.exports
+    module = (tmp_path / "out" / TEXT_EXTENSION_FILE).absolute()
+    assert [a for a in call.argv if a.startswith(EXTENSION_FLAG)] == [f"{EXTENSION_FLAG}={module}"]
+    assert module.read_text(encoding="utf-8") == TEXT_EXTENSION_SOURCE
+    assert "transformers.AutoModelForImageTextToText\n" in TEXT_EXTENSION_SOURCE
+    assert "--task=text_generation" in call.argv
+    assert not (tmp_path / "out" / EXTENSION_FILE).exists()
+    assert "AutoModelForImageTextToText" in identify(VL).export_extension_reason
+
+
+def test_a_module_of_its_own_in_the_way_is_not_replaced(tmp_path, text_bundle):
+    module = tmp_path / "out" / TEXT_EXTENSION_FILE
+    module.parent.mkdir(parents=True)
+    module.write_text("print('mine')\n", encoding="utf-8")
+    result = run_export(_export_request(tmp_path, VL))
+    assert result.exports == [] and text_bundle.exports == []
+    assert module.read_text(encoding="utf-8") == "print('mine')\n"
+    (check,) = [c for c in result.checks.checks if c.name == "export extension"]
+    assert check.outcome is Outcome.FAILED
+    assert "this checkpoint is exported with could not be written" in check.detail
+
+
+def test_a_callers_module_for_its_text_rows_is_refused(tmp_path):
+    with pytest.raises(models.FlagRefused, match="sets --extension_modules for lfm2.5-vl"):
+        _export_request(tmp_path, VL, extra_flags=(f"{EXTENSION_FLAG}=/elsewhere/ext.py",))
+
+
+def test_a_picture_checkpoint_names_the_pooled_extension_alone(tmp_path):
+    request = _export_request(tmp_path, _vl_checkpoint(tmp_path))
+    named = [a for a in request.argv("dynamic_wi8_afp32") if a.startswith(EXTENSION_FLAG)]
+    assert named == [f"{EXTENSION_FLAG}={(tmp_path / 'out' / EXTENSION_FILE).absolute()}"]
+    assert request.extension_to_write == (
+        (tmp_path / "out" / EXTENSION_FILE).absolute(),
+        EXTENSION_SOURCE,
+    )
+
+
+def test_no_other_rule_names_an_export_module(tmp_path):
+    assert {r.family for r in models.RULES if r.export_extension} == {"lfm2.5-vl"}
+    assert identify(VL).as_dict()["export_extension"] == TEXT_EXTENSION_FILE
+    assert "export_extension" not in identify("LiquidAI/LFM2.5-350M").as_dict()
+    request = _export_request(tmp_path, "LiquidAI/LFM2.5-350M")
+    assert request.extension_to_write is None
+    assert not any(EXTENSION_FLAG in a for a in request.extra_flags)
 
 
 def test_the_repack_reads_graphs_only_for_a_spec_that_counts_rows():

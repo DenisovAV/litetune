@@ -86,15 +86,31 @@ int8 recipe is the family's default (`dynamic_wi8_afp32`).
 The checkpoint's text rows are an LFM2 checkpoint's, typed `lfm2`. Their bundle
 carries the checkpoint's own template, from its repository.
 
-No tool path is recorded for them, for two reasons:
+They export through a second litert-torch module,
+`lfm2_vl_export.TEXT_EXTENSION_SOURCE`, named by the rule
+(`ModelRules.export_extension`). For text alone, litert-torch 0.11.1's `lfm2_vl`
+extension names `AutoModelForImageTextToText` as the loader, and the exporter
+looks the name up in `transformers.__dict__`. transformers' lazy module holds it
+there only once it has been read, so without the module the export failed with
+`KeyError: 'AutoModelForImageTextToText'`. The module reads it and does nothing
+else.
 
-- The template writes a string argument between double quotes as it stands
-  (`format_arg_value`). An argument that holds a quote then stops being the
-  Python string LFM2's reader parses. This is the reason LFM2.5-230M's tool
-  path is not claimed either.
-- No call has been measured through this bundle.
+No tool path is recorded for them (`_LFM2_VL_NO_TOOL_PATH_REASON`):
 
-So declarations are refused, as for any family with no tool channel.
+- The template closes a reply with `<|im_end|>` only where the reply has text.
+  After a call alone it writes nothing, so `tune`'s check of what follows a call
+  refuses it. With the tool path enabled in a private copy, `prepare` refused
+  60 google/mobile-actions rows on that ground.
+- It writes a string argument between double quotes as it stands
+  (`format_arg_value`), which is why LFM2.5-230M's tool path is not claimed
+  either.
+
+The runtime itself reads this checkpoint's calls. Through LiteRT-LM 0.21.0's
+tool path, the untuned checkpoint's int8 bundle rendered the seven declarations
+with that template (`strftime_now` included) and returned calls on 17 of 20
+prompts, the one expected call exactly on 10.
+
+So declarations are refused, and the refusal names the reason.
 Decisions on text rows take the same paths as the other LFM families. Their
 reference loads through `auto_model`.
 

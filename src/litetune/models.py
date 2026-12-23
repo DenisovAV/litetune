@@ -51,6 +51,7 @@ from typing import Any
 
 from litetune import wheels
 from litetune.checks import Check, Outcome, worst
+from litetune.lfm2_vl_export import TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +338,12 @@ class ModelRules:
     # vision-language checkpoint whose architecture that class does not map. `None`
     # for every family `AutoModelForCausalLM` loads.
     auto_model: str | None = None
+    # A litert-torch extension module, as (file name, source), that `convert litertlm` writes
+    # into its output directory and names with `--extension_modules` for a checkpoint of this
+    # family exported without pictures or audio clips, and why. `None` for every family but
+    # lfm2.5-vl (`lfm2_vl_export.TEXT_EXTENSION_SOURCE`).
+    export_extension: tuple[str, str] | None = None
+    export_extension_reason: str = ""
 
     # How this family's base with LoRA input slots is exported, for `tune
     # --delivery adapter` and `convert litertlm --lora-slots` (`lora_export`): "gemma3",
@@ -577,6 +584,10 @@ class ModelRules:
                 key: value
                 for key, value in (
                     ("auto_model", self.auto_model),
+                    (
+                        "export_extension",
+                        self.export_extension[0] if self.export_extension else None,
+                    ),
                     ("lora_targets", list(self.lora_targets)),
                     ("lora_targets_reason", self.lora_targets_reason),
                     ("lora_attention_names", list(self.lora_attention_names)),
@@ -1869,6 +1880,33 @@ _LFM2_VL_TEMPLATE_REASON = (
     "`<|startoftext|>` as the bundle's start token"
 )
 
+# Sourced: the fixture `lfm2.5-vl-450m-fc6221c.chat_template.jinja` (its assistant branch
+# writes `<|im_end|>` inside `if message.content is defined`), rendered in
+# tests/test_lfm_vl.py, and `prepare` on 60 google/mobile-actions rows with their seven
+# declarations and this tool path enabled in a private copy, which refused them on that ground
+# (lora_project/measurements/2026-12-23-vlm-tune-spike/part1b/). The runtime does read this
+# checkpoint's calls: LiteRT-LM 0.21.0's tool path on the untuned checkpoint's int8 bundle,
+# typed lfm2, rendered the seven declarations with that template and returned calls on 17 of 20
+# of those prompts, the one expected call exactly on 10 (same folder). What stops it is
+# training.
+_LFM2_VL_NO_TOOL_PATH_REASON = (
+    "LFM2.5-VL-450M's own chat template, the one its bundle carries and `tune` renders with, "
+    "closes a reply with `<|im_end|>` only where the reply has text: after a call alone it "
+    "writes nothing, so a call trained from it would never stop, which `prepare`'s and "
+    "`tune`'s check of what follows a call refuses. It also writes a string argument between "
+    "double quotes as it is (`format_arg_value`)"
+)
+
+# Sourced: LiquidAI/LFM2.5-VL-450M's int8 export for text alone on 2026-12-23, without the
+# module (`KeyError: 'AutoModelForImageTextToText'`) and with it (a bundle);
+# `lfm2_vl_export.TEXT_EXTENSION_SOURCE` cites the exporter's lines.
+_LFM2_VL_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 loads an lfm2_vl checkpoint exported for text by looking "
+    "AutoModelForImageTextToText up in transformers' module dictionary, where transformers' "
+    "lazy module puts it only once it has been read, and the export failed with KeyError "
+    "without it; this module reads it, and does nothing else"
+)
+
 _LFM2_NO_CONTAINER = (
     "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
@@ -1996,6 +2034,9 @@ def _lfm2_rule(
     lora_container_reason: str = _LFM2_NO_CONTAINER,
     auto_model: str | None = None,
     lora_slots: bool = True,
+    no_tool_path_reason: str = "",
+    export_extension: tuple[str, str] | None = None,
+    export_extension_reason: str = "",
 ) -> ModelRules:
     """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
     format: everything but the names and the template is the architecture's.
@@ -2014,12 +2055,17 @@ def _lfm2_rule(
     template is offered. `lora_container` and
     `auto_model` for a vision-language checkpoint (`ModelRules`); `lora_slots`
     False for one whose base with LoRA slots has not been exported.
+    `no_tool_path_reason`, for a rule with no `tool_path`: why none is recorded, which
+    the refusal of a call target names (`wire_format_for`). `export_extension` and its
+    reason as `ModelRules` has them.
     """
     return ModelRules(
         family=family,
         lora_container=lora_container,
         lora_container_reason=lora_container_reason,
         auto_model=auto_model,
+        export_extension=export_extension,
+        export_extension_reason=export_extension_reason,
         patterns=patterns,
         repack_guard=True,
         required_flags=(
@@ -2055,7 +2101,7 @@ def _lfm2_rule(
         bundle_model_type_reason=_LFM2_MODEL_TYPE_REASON,
         renders_declarations=bool(tool_path),
         wire_format="lfm2" if tool_path else None,
-        tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else "",
+        tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else no_tool_path_reason,
         tool_path_template=template if tool_path else None,
         tool_path_patterns=tool_path,
     )
@@ -2811,11 +2857,10 @@ RULES: tuple[ModelRules, ...] = (
     # alone through `AutoModelForImageTextToText` (`model_ext/lfm2_vl/extension.py`,
     # `get_export_defaults`). The id alone, with LFM2's local tail for this architecture:
     # LiquidAI publishes LFM2.5-VL-450M-Extract, -1.6B and -3B beside it, which nothing
-    # here has read. No base with LoRA slots: none has been exported for it. No tool path:
-    # its template writes a string argument between double quotes as it is
-    # (`format_arg_value`), so one holding a quote is not the Python string LFM2's reader
-    # parses -- the reason LFM2.5-230M's is not claimed -- and no call has been measured
-    # through its bundle; declarations are refused as for any family with none.
+    # here has read. No base with LoRA slots: none has been exported for it. No tool path,
+    # for the reason it records (`_LFM2_VL_NO_TOOL_PATH_REASON`): declarations are refused
+    # as for any family with none, and the refusal names it. Its text rows export through
+    # `lfm2_vl_export.TEXT_EXTENSION_SOURCE` (`_LFM2_VL_TEXT_EXTENSION_REASON`).
     _lfm2_rule(
         family="lfm2.5-vl",
         patterns=(r"lfm-?2-5-vl-450m(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2-vl\b)",),
@@ -2826,6 +2871,9 @@ RULES: tuple[ModelRules, ...] = (
         lora_container_reason=_LFM2_VL_LORA_CONTAINER_REASON,
         auto_model="AutoModelForImageTextToText",
         lora_slots=False,
+        no_tool_path_reason=_LFM2_VL_NO_TOOL_PATH_REASON,
+        export_extension=(TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE),
+        export_extension_reason=_LFM2_VL_TEXT_EXTENSION_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",

@@ -793,6 +793,38 @@ class ExportRequest:
                 "the template that renders tool declarations as this checkpoint was trained on "
                 f"them, packaged with litetune ({Path(tool_template).name})"
             )
+        # A checkpoint exported without pictures or audio clips, of a family whose rule names
+        # a litert-torch extension module for that (`ModelRules.export_extension`): written
+        # into the output directory by `run_export`, and named here. A caller's own module
+        # is refused, as beside pictures: it would replace this one.
+        text_extension: tuple[Path, str] | None = None
+        family_rules = (
+            models.identify(self.base_model or self.model)
+            if images is None and audio is None
+            else None
+        )
+        if family_rules is not None and family_rules.export_extension is not None:
+            try:
+                caller_set = models.parse_exporter_flags(self.model, requested)
+            except models.FlagRefused:
+                caller_set = {}
+            setting = caller_set.get(models.flag_key(EXTENSION_FLAG))
+            if setting is not None:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {setting.token}: `convert litertlm` sets "
+                    f"{EXTENSION_FLAG} for {family_rules.family} itself: "
+                    f"{family_rules.export_extension_reason}"
+                )
+            name, source = family_rules.export_extension
+            path = (Path(self.output_dir) / name).absolute()
+            ours = f"{EXTENSION_FLAG}={path}"
+            requested.append(ours)
+            media_flags[ours] = (
+                f"litetune's litert-torch extension module for {family_rules.family}, which "
+                f"`convert` writes beside the bundles: {family_rules.export_extension_reason}"
+            )
+            text_extension = (path, source)
+        object.__setattr__(self, "_text_extension", text_extension)
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -865,6 +897,16 @@ class ExportRequest:
     def picture(self) -> llm_images.PictureSpec | None:
         """The pictures' model, for a checkpoint `tune` trained on them; else `None`."""
         return self._picture  # type: ignore[attr-defined]
+
+    @property
+    def extension_to_write(self) -> tuple[Path, str] | None:
+        """The litert-torch extension module `run_export` writes, as (path, source), or `None`:
+        the picture spec's (`vision_extension_file`) or the family rule's for a checkpoint
+        exported without pictures (`models.ModelRules.export_extension`)."""
+        picture = self.picture
+        if (path := self.vision_extension_file) is not None and picture is not None:
+            return path, picture.vision_extension or ""
+        return self._text_extension  # type: ignore[attr-defined]
 
     @property
     def vision_extension_file(self) -> Path | None:
@@ -5358,24 +5400,29 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         return result
 
     # The litert-torch extension a picture checkpoint's vision tower is exported with,
-    # where its spec names one, written where the flag above points. A file there that
+    # where its spec names one, or the one its family's rule names for a checkpoint
+    # exported without pictures, written where the flag above points. A file there that
     # is not this source is not this run's to replace. Written once nothing before
     # the sweep has refused the run, into the folder the exporter writes into.
-    if (extension := request.vision_extension_file) is not None and request.picture is not None:
-        source = request.picture.vision_extension or ""
+    if (to_write := request.extension_to_write) is not None:
+        extension, source = to_write
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
         try:
             request.output_dir.mkdir(parents=True, exist_ok=True)
             owned.write_owned_file(extension, source, lambda held: owned.sha256_of(held) == digest)
         except (OSError, owned.NotOurs) as exc:
-            logger.exception("could not write the vision extension %s", extension)
+            logger.exception("could not write the litert-torch extension %s", extension)
+            pictures = request.picture is not None
             why = (
-                f"the litert-torch extension this checkpoint's vision tower is exported with "
-                f"could not be written to {extension} ({exc})"
+                "the litert-torch extension this checkpoint "
+                + ("'s vision tower is" if pictures else "is")
+                + f" exported with could not be written to {extension} ({exc})"
             )
             result.checks.add(
                 Check.failed(
-                    "pictures", f"{why}; nothing was exported", observed={"model": request.model}
+                    "pictures" if pictures else "export extension",
+                    f"{why}; nothing was exported",
+                    observed={"model": request.model},
                 )
             )
             result.not_attempted = tuple(request.recipes)
