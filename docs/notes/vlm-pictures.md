@@ -207,6 +207,30 @@ On the 300 held-out pictures, exact text, against the float reference's 0.8267:
 | int4 | 340,084,928 | CPU | 0.8233 | +0.0033 ±0.0196, unresolved, 9 of 300 discordant | 0.9700 |
 | int4 | 340,084,928 | GPU (Apple M5 Pro) | 0.8100 | +0.0167 ±0.0173, unresolved, 7 of 300 discordant | 0.9767 |
 
+### int4-tuned
+
+`--recipe int4-tuned`, on LiteRT and ONNX, tunes on the same kind of rows: each drawn
+row rendered as for GPTQ, given to the language model as `inputs_embeds` with the picture
+spliced in by the float model's own vision tower and projector, for the float teacher and
+the int4 student alike. The KL is taken from the picture's last soft token to the row's
+last but one (`int4_tune.picture_rows_for`). The vision tower stays on the CPU and is not
+tuned. `convert onnx` runs this GPTQ step and the tuning in the `export-vision`
+environment, whose processor dependencies the ONNX build environment lacks.
+
+Measured on 2026-12-24 on the same checkpoint and the same 300 held-out pictures, against
+the float reference's 0.8267. Tuning ran on MPS, 400 steps on 768 rows with 96 held back.
+On LiteRT it tuned 93 weights' block scales and 45 norms, and the held-back KL went from
+0.04904 to 0.00861. The bundle check found its 93 int4 weights to be the 93 the tuning
+wrote. On ONNX it tuned 92 weights and 45 norms, KL 0.01315 to 0.00152. The writer filled
+64 of 64 4-bit nodes in each of the three folders and read every value back exactly. The
+ONNX rows are the held-out pictures re-encoded as PNG, as for the ONNX measurements above.
+
+| file | bytes | backend | int4-tuned | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|---|
+| LiteRT | 340,084,928 | CPU | 0.8333 | −0.0067 ±0.0226, unresolved, 12 of 300 discordant | 0.9600 |
+| LiteRT | 340,084,928 | GPU (Apple M5 Pro) | 0.8267 | 0.0000 ±0.0185, unresolved, 8 of 300 discordant | 0.9733 |
+| ONNX `cpu-int4-tuned` | 945,096,837 | CPU | 0.8333 | −0.0067 ±0.0131, unresolved, 4 of 300 discordant | 0.9867 |
+
 ## SmolVLM2-500M
 
 `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20` is a Llama text decoder
@@ -420,6 +444,20 @@ the same length GPTQ now takes the one under transformers' `get_decoder()`
 (`int4_gptq.decoder_layers`). On the smoke checkpoint it then ran on 40 rows, put
 169 weights on the grid (the decoder's and `lm_head`) and rounded no layer to
 nearest.
+
+On a beans checkpoint (865 training pictures; 300 held out, float reference 0.8600),
+`--recipe int4` cost +0.0200 ±0.0226 on the CPU and +0.0333 ±0.0244 on the GPU, the
+latter resolved (lora_project/measurements/2026-12-24-vlm-int4-full). `--recipe
+int4-tuned` on the same checkpoint, measured on 2026-12-24, tuned 169 weights' block scales,
+49 norms and the 72 q/k/v biases on MPS; the held-back KL went from 0.10559 to 0.01893. The
+bundle check found its 169 int4 weights to be the 169 the tuning wrote. Each tuned norm and
+bias was placed under its own key (no two of the checkpoint's 121 language-model norms and
+biases hold equal values):
+
+| bundle | bytes | backend | int4-tuned | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|---|
+| int4-tuned | 675,630,912 | CPU | 0.8533 | +0.0067 ±0.0185, unresolved, 8 of 300 discordant | 0.9733 |
+| int4-tuned | 675,630,912 | GPU (Apple M5 Pro) | 0.8467 | +0.0133 ±0.0207, unresolved, 10 of 300 discordant | 0.9667 |
 
 ### Text rows: tool calls and decisions
 

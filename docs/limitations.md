@@ -358,8 +358,10 @@
   Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
   `.litertlm` its own cost resolved, by 0.0200 on 300 rows, though on the same rows it did not
   separate from `int4`'s
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). A checkpoint trained
-  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it.
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). A Gemma 4 E2B trained
+  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;
+  LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B are tuned on their rows with the picture
+  ([the note](notes/vlm-pictures.md#int4-tuned)).
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.

@@ -283,7 +283,11 @@ toward the float model's answers:
   768 to fit and 96 held back (an eighth of the rows, for a smaller split; fewer than 64 and 8
   is no tuning). The rows are held back from the tuning, not from GPTQ. The loss is
   KL(float || int4) of the next-token distribution over the whole vocabulary, at every token of
-  a row but the last, so no label is read. The schedule is 160 steps at 2e-4, then 240 at
+  a row but the last, so no label is read. A checkpoint whose GPTQ calibrates on pictures
+  (LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) is tuned on its rows with the picture: the
+  language model gets the row's embeddings with the picture spliced in by the float model's own
+  vision tower and projector, for teacher and student alike, and the KL is taken from the
+  picture's last soft token on. The schedule is 160 steps at 2e-4, then 240 at
   1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
   format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
