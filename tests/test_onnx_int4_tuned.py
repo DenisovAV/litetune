@@ -608,6 +608,20 @@ def _writer_case(tmp_path, seed=2, **graph):
     return np, onnx, folder, want
 
 
+@pytest.mark.posix
+def test_the_folder_keeps_the_builders_file_modes(tmp_path):
+    _, _, folder, _ = _writer_case(tmp_path)
+    for f in folder.iterdir():
+        f.chmod(0o644)
+
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors")
+
+    assert said["passed"] is True, said
+    assert {f.name: f.stat().st_mode & 0o777 for f in folder.iterdir()} == {
+        f.name: 0o644 for f in folder.iterdir()
+    }
+
+
 @pytest.mark.parametrize("fp16", [False, True])
 def test_packed_biases_are_written_in_their_run_order_and_read_back(tmp_path, fp16):
     np, onnx, folder, want = _writer_case(tmp_path, biases=True, fp16=fp16, ones_norm=True)

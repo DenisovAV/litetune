@@ -358,7 +358,10 @@ def main(folder, tuned_path, out_dir, result_path):
     onnx.save_model(graph_model, str(out_dir / "model.onnx"), save_as_external_data=True,
                     all_tensors_to_one_file=True, location=location, size_threshold=1024)
     for name in ("model.onnx", location):
-        os.replace(out_dir / name, folder / name)
+        # The builder's own modes kept: onnx writes its data file readable by its owner alone.
+        target = folder / name
+        os.chmod(out_dir / name, target.stat().st_mode & 0o777 if target.exists() else 0o644)
+        os.replace(out_dir / name, target)
     for name in data_names[1:]:
         (folder / name).unlink(missing_ok=True)  # its tensors are in `location` now
 

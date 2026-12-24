@@ -192,7 +192,10 @@ const Map<String, ModelIntro> kModelIntros = {
   "gemma-4-e4b": (
     text:
         "Gemma 4 E4B is the larger of the two Gemma 4 E sizes litetune measures: LoRA on its language model reaches 258 modules (34,881,536 parameters) where E2B's reaches 205, and its float32 `.litertlm` is 32,547,133,536 bytes against E2B's 20,134,074,464. Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, it scored 0.8050 ±0.0317 exact match in float on 600 held-out rows. On LiteRT-LM 0.20.0 its float32 `.litertlm` scored as the float model did (0.0000, 0 discordant rows), and int4 rounded to nearest cost +0.0367 ±0.0196, resolved; on LiteRT-LM 0.21.0 int4 by GPTQ cost +0.0050 ±0.0127, and int4-tuned +0.0117 ±0.0108, resolved, which on the same rows does not separate from int4. litetune converts it to LiteRT-LM, and this checkpoint has run on a Linux Intel Xeon CPU.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
+    sources: [
+      "nvidia-nemotron-35-bolt-e2b-and-e4b",
+      "int4-tuned-on-language-models",
+    ],
     headline: "int4 (rounded to nearest): +0.0367 ±0.0196",
   ),
   "gemma-4-31b": (
@@ -204,13 +207,19 @@ const Map<String, ModelIntro> kModelIntros = {
   "nemotron-3-5-bolt-e2b": (
     text:
         "Nemotron 3.5 Bolt E2B is NVIDIA's post-train of Gemma 4 E2B: a text model with audio and vision towers beside it. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.7900 ±0.0326 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, int4 rounded to nearest +0.0483 ±0.0229 and int4 by GPTQ +0.0167 ±0.0153, both resolved; the GPTQ figure is from a bundle `convert` refused at the time and verified as written. On litert-lm 0.21.0 a new GPTQ run's int4 cost +0.0100 ±0.0185 and int4-tuned +0.0017 ±0.0135, neither resolved; litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
+    sources: [
+      "nvidia-nemotron-35-bolt-e2b-and-e4b",
+      "int4-tuned-on-language-models",
+    ],
     headline: "int4 (GPTQ): +0.0167 ±0.0153",
   ),
   "nemotron-3-5-bolt-e4b": (
     text:
         "Nemotron 3.5 Bolt E4B is NVIDIA's post-train of Gemma 4 E4B, the larger size beside Bolt E2B. It was fine-tuned with LoRA on its text tower, on an NVIDIA A100, on banking77 intent classification over 2,400 training rows, and the float model scored 0.8233 ±0.0305 by exact text match on 600 held-out rows. On litert-lm 0.20.0 its fp32 bundle cost 0.0000, and int4 rounded to nearest cost +0.0267 ±0.0185, which is resolved; on litert-lm 0.21.0 int4 by GPTQ cost +0.0067 ±0.0122 and int4-tuned +0.0000 ±0.0065, neither resolved. litetune converts it to a LiteRT-LM bundle, which ran on litert-lm 0.20.0's CPU backend on Intel Xeon machines.",
-    sources: ["nvidia-nemotron-35-bolt-e2b-and-e4b", "int4-tuned-on-language-models"],
+    sources: [
+      "nvidia-nemotron-35-bolt-e2b-and-e4b",
+      "int4-tuned-on-language-models",
+    ],
     headline: "int4 (rounded to nearest): +0.0267 ±0.0185",
   ),
   "embeddinggemma-2": (

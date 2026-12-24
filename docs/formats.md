@@ -536,7 +536,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   +0.0267 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
   `int4-tuned`, on banking77 fine-tunes of
   gemma-3-270m-it and Qwen2.5-0.5B-Instruct on a Mac's CPU, cost neither anything that 600
-  rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved
+  rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved; on Qwen3.5-0.8B
+  both cost 0.0100, neither resolved on 300 rows
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
