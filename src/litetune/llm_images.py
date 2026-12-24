@@ -310,11 +310,9 @@ class PictureSpec:
     # The tokens around a picture's soft tokens, which `picture_tokens` counts.
     marker_tokens: int = 2
     # Whether `convert`'s int4 GPTQ step calibrates the language model on the rows with their
-    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds` alone, the
-    # picture spliced in by the model's own code). Gemma 4 E2B's language model also takes
-    # `per_layer_inputs`, computed from the token ids (`Gemma4TextModel.forward`,
-    # transformers 5.27.1), which that seam does not carry: its GPTQ calibrates on its rows'
-    # text, as measured (MEASUREMENTS.md, "int4 by GPTQ").
+    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds`, the picture
+    # spliced in by the model's own code, and for Gemma 4 the per-layer inputs its multimodal
+    # model computes from the token ids beside them).
     gptq_pictures: bool = False
     # Whether the checkpoint takes audio clips too (its `config.json` has an `audio_config`),
     # and so `tune` trains rows with one and `convert` exports its audio encoder beside the
@@ -347,6 +345,7 @@ GEMMA4_E2B = PictureSpec(
     template_sha256=TEMPLATE_SHA256,
     export_flags=MULTIMODAL_EXPORT_FLAGS,
     refused_families=IMAGE_FAMILIES,
+    gptq_pictures=True,
     takes_audio=True,
 )
 
@@ -407,6 +406,7 @@ def _gemma4_spec(
         refused_families=(family,),
         template_text=template_text,
         template_source=template_source,
+        gptq_pictures=True,
         takes_audio=takes_audio,
     )
 
