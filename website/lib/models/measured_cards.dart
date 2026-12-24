@@ -111,28 +111,37 @@ enum ModelOutput {
 /// [stt], [tts] and [embedding] are kinds no card is yet: a speech-to-text
 /// model, a text-to-speech model, an embedding model of text alone.
 enum ModelType {
-  llm('LLM'),
-  multimodal('Multimodal'),
-  vlm('VLM'),
-  vla('VLA'),
-  embedding('Embedding'),
-  multimodalEmbedding('Multimodal Embedding'),
-  stt('STT'),
-  tts('TTS');
+  llm('LLM', 'Large language model'),
+  multimodal('Multimodal', 'Multimodal model'),
+  vlm('VLM', 'Vision-language model'),
+  vla('VLA', 'Vision-language-action model'),
+  embedding('Embedding', 'Embedding model'),
+  multimodalEmbedding('Multimodal Embedding', 'Multimodal embedding model'),
+  stt('STT', 'Speech-to-text model'),
+  tts('TTS', 'Text-to-speech model');
 
-  const ModelType(this.label);
+  const ModelType(this.label, this.spoken);
 
   /// The badge's text.
   final String label;
 
-  /// The kind a model that takes [inputs] and gives [output] is:
+  /// What a screen reader is told in place of [label]: the abbreviation
+  /// written out.
+  final String spoken;
+
+  /// The kind a model that takes [inputs] and gives [output] is, exactly as
+  /// the switch below reads it:
   ///
-  /// - text from text alone: [llm]; from text and pictures: [vlm]; from sound
-  ///   alone: [stt]; from sound with text or pictures: [multimodal];
-  /// - a vector from text alone: [embedding]; from anything more:
-  ///   [multimodalEmbedding];
-  /// - actions from pictures: [vla];
-  /// - speech from text: [tts].
+  /// - text: refused with [ModelInput.robotState]; [stt] from sound alone;
+  ///   [multimodal] from sound with text or pictures; [vlm] from pictures,
+  ///   with text or without; [llm] from text alone; refused from nothing;
+  /// - a vector: refused with sound or the robot's state;
+  ///   [multimodalEmbedding] from pictures, with text or without;
+  ///   [embedding] from text alone;
+  /// - actions: [vla] from text and pictures, with the robot's state or
+  ///   without; refused otherwise, so a policy that takes no instruction
+  ///   (ACT, Diffusion Policy) is not called a VLA;
+  /// - speech: [tts] from text alone.
   ///
   /// Refused for a pairing no kind names, so a new card cannot go out with a
   /// badge that says something its inputs do not.
@@ -151,7 +160,7 @@ enum ModelType {
       ModelOutput.vector when state || audio => null,
       ModelOutput.vector when images => multimodalEmbedding,
       ModelOutput.vector when text => embedding,
-      ModelOutput.actions when images => vla,
+      ModelOutput.actions when images && text => vla,
       ModelOutput.speech when text && !images && !audio && !state => tts,
       _ => null,
     };
@@ -172,14 +181,38 @@ enum ModelType {
       '${[for (final input in run.inputs) input.label].join(', ')} '
       '→ ${run.output.label}';
 
-  /// The badge: `<span class="kind">`. [hidden] keeps it out of the
-  /// accessible name of the card link it sits in; the card says it once, in
-  /// words, after the model's name.
-  Component badge({bool hidden = false}) => span(
-    classes: 'kind',
-    attributes: hidden ? const {'aria-hidden': 'true'} : null,
-    [Component.text(label)],
-  );
+  /// The badge: `<span class="kind">`, its abbreviation shown and written out
+  /// for a screen reader ([spoken]). [hidden] keeps it out of the accessible
+  /// name of the card link it sits in; the card says it once, in words, after
+  /// the model's name.
+  Component badge({bool hidden = false}) => hidden
+      ? span(
+          classes: 'kind',
+          attributes: const {'aria-hidden': 'true'},
+          [Component.text(label)],
+        )
+      : span(classes: 'kind', [
+          span(
+            attributes: const {'aria-hidden': 'true'},
+            [Component.text(label)],
+          ),
+          span(classes: 'visually-hidden', [Component.text(spoken)]),
+        ]);
+
+  /// [takesAndGives] as the page shows it: the arrow drawn and hidden from a
+  /// screen reader, which is told "to" in its place.
+  static List<Component> takesAndGivesComponents(MeasuredRun run) => [
+    Component.text([for (final input in run.inputs) input.label].join(', ')),
+    ...arrow('to'),
+    Component.text(run.output.label),
+  ];
+
+  /// An arrow between two words, drawn and hidden from a screen reader, which
+  /// is told [said] in its place, as the page's back link hides its ←.
+  static List<Component> arrow(String said) => [
+    span(attributes: const {'aria-hidden': 'true'}, [Component.text(' → ')]),
+    span(classes: 'visually-hidden', [Component.text(' $said ')]),
+  ];
 
   /// The badge's rules besides the pill it shares with the family label
   /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so it
@@ -423,7 +456,7 @@ class MeasuredCards extends StatelessComponent {
         span(classes: 'measured-card-model', [Component.text(model.name)]),
         // The badge is hidden from the link's name; this says it.
         span(classes: 'visually-hidden', [
-          Component.text(', ${ModelType.ofRun(model).label}'),
+          Component.text(', ${ModelType.ofRun(model).spoken}'),
         ]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named

@@ -14,8 +14,15 @@
 // - Audio: the language model `llm_audio.AUDIO_MODEL` names.
 // - Robot state: a robot policy whose graph takes the robot's state.
 //
-// Gives: text for a language model, a vector for an embedding model, actions
-// for a robot policy whose graph gives them.
+// Gives: for a robot policy, actions, read from the outputs its converter
+// declares apart from its inputs. For a language model (text) and an embedding
+// model (a vector) the output is not read from the code: it is fixed by the tab
+// the card sits on, which is the one thing a card's tab already says.
+//
+// A speech-to-text or text-to-speech card needs a tab and a `_fromCode` branch
+// of its own: the language-model branch adds Text to every card on that tab,
+// so a Whisper card there would come out Multimodal (Audio and Text) rather
+// than STT.
 //
 // A card added for a model `PICTURE_SPECS` names fails here until it carries
 // Images.
@@ -108,10 +115,11 @@ List<String> _embeddingModalities() {
 
 /// The input and output names of a robot policy's converted graph, read
 /// where each converter declares them.
-Set<String> _policyTensors(MeasuredRun run) => switch (run) {
+/// The tensors [run]'s converted policy takes, as its converter declares them.
+Set<String> _policyInputs(MeasuredRun run) => switch (run) {
   _ when identical(run, RobotModels.smolVla) => {
     // `vla_convert.interface_block`: the inputs `sample_actions` is exported
-    // with, and its one output.
+    // with, which the block lists before its `return`.
     for (final m in RegExp(r'"name": f?"([a-z_]+)').allMatches(
       _between(
         _source('vla_convert.py'),
@@ -120,22 +128,41 @@ Set<String> _policyTensors(MeasuredRun run) => switch (run) {
       ),
     ))
       m.group(1)!,
-    for (final m in RegExp(
-      r'"name": "([a-z_]+)"',
-    ).allMatches(_between(_source('vla_convert.py'), '"outputs": [', '],')))
+  },
+  _ when identical(run, RobotModels.groot) => {
+    // `vla_groot._ROLES`: the graphs that take the policy's own inputs (the
+    // prompt's ids, the pictures, the robot's state). The graphs between them
+    // pass features along.
+    for (final role in ['embed', 'vision', 'head'])
+      ..._roleNames(_source('vla_groot.py'), '_ROLES: Final', role),
+  },
+  _ => throw StateError(
+    '${run.name} is a robot card this test does not read the tensors of: '
+    'teach _policyInputs and _policyOutputs where its converter declares them',
+  ),
+};
+
+/// The tensors [run]'s converted policy gives, read apart from what it takes
+/// ([_policyInputs]), so an input named `action_*` cannot pass for an output.
+Set<String> _policyOutputs(MeasuredRun run) => switch (run) {
+  _ when identical(run, RobotModels.smolVla) => {
+    // `vla_convert.interface_block`'s `"outputs"`: its one output.
+    for (final m in RegExp(r'"name": "([a-z_]+)"').allMatches(
+      _between(
+        _between(_source('vla_convert.py'), 'def interface_block(', '\ndef '),
+        '"outputs": [',
+        '],',
+      ),
+    ))
       m.group(1)!,
   },
   _ when identical(run, RobotModels.groot) => {
-    // `vla_groot._ROLES` and `_OUT_ROLES`: the graphs that take the policy's
-    // own inputs (the prompt's ids, the pictures, the robot's state) and the
-    // one that gives its actions. The graphs between them pass features along.
-    for (final role in ['embed', 'vision', 'head'])
-      ..._roleNames(_source('vla_groot.py'), '_ROLES: Final', role),
+    // `vla_groot._OUT_ROLES`: the one graph that gives the actions.
     ..._roleNames(_source('vla_groot.py'), '_OUT_ROLES: Final', 'head'),
   },
   _ => throw StateError(
     '${run.name} is a robot card this test does not read the tensors of: '
-    'teach _policyTensors where its converter declares them',
+    'teach _policyInputs and _policyOutputs where its converter declares them',
   ),
 };
 
@@ -171,7 +198,7 @@ List<ModelInput> _fromCode(
       if (embeddingModalities.contains('text')) found.add(ModelInput.text);
       if (embeddingModalities.contains('image')) found.add(ModelInput.images);
     case ModelsTab.robots:
-      final tensors = _policyTensors(run);
+      final tensors = _policyInputs(run);
       if (tensors.contains('lang_tokens') || tensors.contains('input_ids')) {
         found.add(ModelInput.text);
       }
@@ -187,12 +214,13 @@ List<ModelInput> _fromCode(
   ];
 }
 
-/// What the code says [run] gives.
+/// What [run] gives: read from the code for a robot policy; for a language
+/// model and an embedding model, fixed by [tab] (see the file's header).
 ModelOutput? _outputFromCode(MeasuredRun run, ModelsTab tab) => switch (tab) {
   ModelsTab.llm => ModelOutput.text,
   ModelsTab.embeddings => ModelOutput.vector,
   ModelsTab.robots =>
-    _policyTensors(run).any((t) => t.startsWith('action'))
+    _policyOutputs(run).any((t) => t.startsWith('action'))
         ? ModelOutput.actions
         : null,
 };
@@ -230,16 +258,19 @@ void main() {
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
     expect(modalities, contains('text'));
     for (final run in RobotModels.measured) {
-      expect(_policyTensors(run), isNotEmpty, reason: run.name);
+      expect(_policyInputs(run), isNotEmpty, reason: run.name);
+      expect(_policyOutputs(run), isNotEmpty, reason: run.name);
     }
   });
 
   test('GR00T\'s badges are read from the tensors its policy takes', () {
-    final tensors = _policyTensors(RobotModels.groot);
+    final tensors = _policyInputs(RobotModels.groot);
     // Images from the vision graph's pixel_values, not from the features the
     // graphs pass between them.
     expect(tensors, containsAll(['input_ids', 'pixel_values', 'state']));
-    expect(tensors, contains('action_pred'));
+    expect(_policyOutputs(RobotModels.groot), {'action_pred'});
+    expect(_policyOutputs(RobotModels.smolVla), {'actions'});
+    expect(tensors.where((t) => t.startsWith('action')), isEmpty);
     expect(tensors, isNot(contains('image_features')));
     expect(tensors.where((t) => t.startsWith('image')), isEmpty);
   });
@@ -285,7 +316,12 @@ void main() {
       'SmolVLA LIBERO': ModelType.vla,
       'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
     });
-    expect(kinds.values.where((k) => k == ModelType.llm), hasLength(21));
+    // Every other card is a language model of text alone.
+    for (final MapEntry(:key, :value) in kinds.entries) {
+      if (!notText.containsKey(key)) {
+        expect(value, ModelType.llm, reason: key);
+      }
+    }
   });
 
   test('a kind is read off what a model takes and gives', () {
@@ -308,6 +344,9 @@ void main() {
     // Pairings no kind names are refused, not given the nearest badge.
     for (final (inputs, output) in [
       ([t], ModelOutput.actions),
+      ([i, s], ModelOutput.actions),
+      ([i], ModelOutput.actions),
+      ([t, a], ModelOutput.vector),
       ([t, s], ModelOutput.text),
       ([t, i], ModelOutput.speech),
       ([a], ModelOutput.vector),
@@ -333,6 +372,20 @@ void main() {
         'Multimodal Embedding',
         'STT',
         'TTS',
+      ],
+    );
+    // Each written out for a screen reader.
+    expect(
+      [for (final k in ModelType.values) k.spoken],
+      [
+        'Large language model',
+        'Multimodal model',
+        'Vision-language model',
+        'Vision-language-action model',
+        'Embedding model',
+        'Multimodal embedding model',
+        'Speech-to-text model',
+        'Text-to-speech model',
       ],
     );
   });
@@ -379,7 +432,10 @@ void main() {
           // Hidden from the link's name, so the card says it in words.
           expect(
             card.group(1),
-            contains('<span class="visually-hidden">, $kind</span>'),
+            contains(
+              '<span class="visually-hidden">, '
+              '${ModelType.ofRun(runs[i]).spoken}</span>',
+            ),
             reason: runs[i].name,
           );
         }
@@ -399,19 +455,43 @@ void main() {
             measurements: measurements,
           ),
         );
+        final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
+        final kind = ModelType.ofRun(entry.run);
+        // The abbreviation shown, hidden from a screen reader, and written
+        // out for it.
         expect(
-          html,
+          flat,
           contains(
-            '<span class="kind">${ModelType.ofRun(entry.run).label}</span>',
+            '<span class="kind"><span aria-hidden="true">${kind.label}</span>'
+            '<span class="visually-hidden">${kind.spoken}</span></span>',
           ),
           reason: entry.run.name,
         );
         final line = RegExp(
-          r'<dt>Takes → gives</dt>\s*<dd>\s*([^<]*?)\s*</dd>',
-        ).firstMatch(html);
+          r'<dt>((?:(?!</dt>).)*)</dt><dd[^>]*>((?:(?!</dd>).)*)</dd>',
+        ).allMatches(flat).where((m) => m.group(1)!.startsWith('Takes'));
+        expect(line, hasLength(1), reason: entry.run.name);
+        // Each arrow drawn but hidden, a word said in its place.
+        const arrow = '<span aria-hidden="true"> → </span>';
         expect(
-          line?.group(1),
-          ModelType.takesAndGives(entry.run),
+          line.single.group(1),
+          'Takes$arrow<span class="visually-hidden"> and </span>gives',
+          reason: entry.run.name,
+        );
+        final inputs = [for (final i in entry.run.inputs) i.label].join(', ');
+        expect(
+          line.single.group(2),
+          '$inputs$arrow<span class="visually-hidden"> to </span>'
+          '${entry.run.output.label}',
+          reason: entry.run.name,
+        );
+        // What a screen reader is told, the hidden arrows dropped.
+        expect(
+          line.single
+              .group(2)!
+              .replaceAll(arrow, '')
+              .replaceAll(RegExp('<[^>]+>'), ''),
+          ModelType.takesAndGives(entry.run).replaceAll(' → ', ' to '),
           reason: entry.run.name,
         );
       }
