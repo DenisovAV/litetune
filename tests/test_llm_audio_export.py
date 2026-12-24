@@ -334,7 +334,8 @@ def test_an_audio_bundle_without_the_vision_tower_is_refused(tmp_path, audio_bun
 def test_a_bundle_with_no_section_at_all_is_refused(tmp_path, audio_bundle):
     audio_bundle.repack_toml = FAKE_TOML
     detail, _ = _refused(tmp_path)
-    assert "carries no vision_encoder, vision_adapter, end_of_vision section" in detail
+    # The audio readback runs first for an audio checkpoint, so the refusal names audio.
+    assert "carries no audio_encoder_hw, audio_adapter, end_of_audio section" in detail
 
 
 @pytest.mark.parametrize(
@@ -362,14 +363,14 @@ def test_a_bundle_that_names_no_audio_marker_keeps_the_runtimes_own(
 
 
 def test_a_bundle_that_is_not_typed_gemma4_is_refused(tmp_path, audio_bundle):
-    # The picture readback, which runs first, finds none of Gemma 4's image markers.
+    # The audio readback runs first for an audio checkpoint.
     audio_bundle.metadata_extra = 'llm_model_type: {"generic_model": {}}\n'
     detail, _ = _refused(tmp_path)
-    assert "None and None as its start and end of image" in detail
+    assert "names no Gemma 4 model type" in detail
 
 
 def test_the_audio_readback_refuses_a_bundle_not_typed_gemma4(tmp_path):
-    # Shadowed in `run_export` by the picture readback above; the audio one still says why.
+    # The audio readback on its own, as `run_export` reaches it above.
     carried = BundleTemplate(
         text=TEMPLATE,
         audio={"section_types": list(AUDIO_SECTIONS), "generic_model": {}, "sampler": None},
@@ -398,11 +399,6 @@ def test_a_bundle_whose_audio_could_not_be_read_back_is_not_handed_on(tmp_path, 
     assert export.artifact is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the picture readback runs first for an audio checkpoint and names pictures as "
-    "what was trained (export.py `_vision_carried`)",
-)
 @pytest.mark.parametrize(
     ("setting", "said"),
     [
