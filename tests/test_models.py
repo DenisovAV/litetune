@@ -453,7 +453,8 @@ def test_no_checkpoints_template_ships_in_the_package():
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
     MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's, Qwen 3.5's and two of LFM2's
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
-    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
+    single turns as the checkpoint's own does, LFM2's edited for LFM2.5-VL-450M, which
+    every bundle of that checkpoint carries, and LiteRT-LM's Gemma 4 E2B/E4B template,
     as it is and edited for Nemotron 3.5 Bolt, and its Qwen 2.5 template edited, which a
     checkpoint trained with tool declarations is converted with, and SmolVLM2 500M's and
     InternVL3 1B's own templates with their image part edited, which those checkpoints
@@ -468,6 +469,7 @@ def test_no_checkpoints_template_ships_in_the_package():
             models.QWEN25_TOOL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
+            models.LFM2_VL_CANONICAL_TEMPLATE,
             models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
             models.MINICPM5_CANONICAL_TEMPLATE,
             models.QWEN35_CANONICAL_TEMPLATE,

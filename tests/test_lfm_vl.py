@@ -1,7 +1,8 @@
 """LiquidAI/LFM2.5-VL-450M: its rule, its template, its picture spec, and the paths that read them.
 
-The template is the checkpoint's own, the fixture
-`lfm2.5-vl-450m-fc6221c.chat_template.jinja` (`fixtures/README.md`). `prepare` runs
+The bundle's template is `models.LFM2_VL_CANONICAL_TEMPLATE`; the checkpoint's own is the
+fixture `lfm2.5-vl-450m-fc6221c.chat_template.jinja` (`fixtures/README.md`), which it is
+rendered against. `prepare` runs
 on this suite's fake images, `tune`'s parent on `test_tune`'s `FakeTrainer`, and
 `convert` on `test_export`'s `FakeToolchain`, whose repack reads the fake bundle's
 LlmMetadata and its vision graphs' shapes (`repack_graphs`). Nothing is fetched.
@@ -9,11 +10,13 @@ LlmMetadata and its vision graphs' shapes (`repack_graphs`). Nothing is fetched.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
+import jinja2
 import pytest
 from conftest import buildable_here, mark_provisioned
 from llm_image_fixtures import pin_template
@@ -34,6 +37,7 @@ from litetune.lfm2_vl_export import (
 from litetune.llm_images import (
     GEMMA4_E2B,
     LFM25_VL_450M,
+    LFM25_VL_TEMPLATE,
     PROCESSOR_FILES,
     RECORD_KEY,
     TEMPLATE_FILE,
@@ -58,6 +62,7 @@ from litetune.tune import IMAGES_CHECK, TuneRequest, run_tune
 
 VL = "LiquidAI/LFM2.5-VL-450M"
 VL_TEMPLATE = _fixture("lfm2.5-vl-450m-fc6221c.chat_template.jinja")
+BUNDLE_TEMPLATE = models.canonical_template_text(models.LFM2_VL_CANONICAL_TEMPLATE)
 SPECIAL = {"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}
 SNAPSHOT = "/hf/hub/models--LiquidAI--LFM2.5-VL-450M/snapshots/" + "0" * 40
 
@@ -120,26 +125,31 @@ def test_no_other_rule_names_a_loader():
     assert "auto_model" not in identify("LiquidAI/LFM2.5-350M").as_dict()
 
 
-def test_the_bundle_carries_the_checkpoints_own_template_from_its_repository():
+def test_every_bundle_carries_the_packaged_template():
     plan = plan_export(VL, (), ("dynamic_wi8_afp32",))
     assert plan.usable
-    assert plan.added == (f"{models.TEMPLATE_FLAG}={VL}",)
+    packaged = models.packaged_template(models.LFM2_VL_CANONICAL_TEMPLATE)
+    assert plan.added == (f"{models.TEMPLATE_FLAG}={packaged}",)
     assert plan.rules.canonical_template is None
-    assert plan.rules.tool_path_template is None
+    assert plan.rules.tool_path_template == models.LFM2_VL_CANONICAL_TEMPLATE
+    assert plan.rules.declarations_train_template == models.LFM2_VL_CANONICAL_TEMPLATE
 
 
-def test_its_text_rows_record_no_tool_path_and_say_why():
-    """The checkpoint's template puts nothing after a call alone
-    (`test_the_template_puts_nothing_after_a_call_alone`) and writes a string argument
-    unescaped (`test_the_template_writes_a_string_argument_unescaped`)."""
+def test_its_text_rows_record_lfm2s_tool_path():
     rules = identify(VL)
-    assert rules.wire_format is None and rules.tool_path_patterns == ()
+    assert rules.wire_format == "lfm2" and rules.renders_declarations is True
     renders, why = renders_declarations_for(VL)
-    assert renders is False
-    assert "after a call alone it writes nothing" in why
-    assert "`format_arg_value`" in why
+    assert renders is True and "LFM2.5-VL-450M" in why
     wire = models.wire_format_for(VL)
-    assert wire.name is None and wire.reason.endswith(why)
+    assert wire.name == "lfm2" and wire.family == "lfm2.5-vl"
+    for model in (VL, SNAPSHOT, "someorg/LFM2.5-VL-450M"):
+        assert identify(model).claims_tool_path(model), model
+
+
+def test_a_run_with_declarations_renders_through_the_packaged_template():
+    assert models.declarations_train_template_text(VL) == BUNDLE_TEMPLATE
+    for other in ("LiquidAI/LFM2.5-350M", "LiquidAI/LFM2-700M", "google/gemma-4-E2B-it"):
+        assert models.declarations_train_template_text(other) is None, other
 
 
 # ---------------------------------------------------------------------------
@@ -147,31 +157,104 @@ def test_its_text_rows_record_no_tool_path_and_say_why():
 # ---------------------------------------------------------------------------
 
 
-def test_the_fixture_is_the_template_the_picture_spec_pins():
-    digest = hashlib.sha256(VL_TEMPLATE.encode("utf-8")).hexdigest()
+@functools.lru_cache(maxsize=4)
+def _hf(template: str) -> jinja2.Template:
+    """transformers 5.x's environment for a chat template (`render_jinja_template`), as
+    conftest's fake tokenizer builds it: what `tune` and the reference render through."""
+    import jinja2.ext
+    import jinja2.sandbox
+
+    class Generation(jinja2.ext.Extension):
+        # transformers' `AssistantTracker` with no tracker active: a block renders as its body.
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return jinja2.nodes.CallBlock(self.call_method("_body"), [], [], body).set_lineno(
+                lineno
+            )
+
+        def _body(self, caller):
+            return caller()
+
+    def raise_exception(message):
+        raise jinja2.exceptions.TemplateError(message)
+
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, Generation]
+    )
+    env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False, **kw)
+    env.globals["raise_exception"] = raise_exception
+    env.globals["strftime_now"] = lambda fmt: "2026-12-24"
+    return env.from_string(template)
+
+
+def _through_transformers(template: str, messages: list, gen: bool, **context: Any) -> str:
+    return _hf(template).render(
+        messages=messages, add_generation_prompt=gen, **SPECIAL, **context
+    )
+
+
+PICTURE_TURN = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]}]
+PROBE = "\u0000LITETUNE_ANSWER\u0000"
+ANSWERED = [{"role": "user", "content": "x"}, {"role": "assistant", "content": PROBE}]
+
+
+def test_the_spec_pins_the_packaged_template():
+    digest = hashlib.sha256(BUNDLE_TEMPLATE.encode("utf-8")).hexdigest()
     assert digest == LFM25_VL_450M.template_sha256
-    assert LFM25_VL_450M.template_revision == "fc6221ca597f3315e4f82fc2df606783267b34ba"
+    assert LFM25_VL_450M.template_text == LFM25_VL_TEMPLATE == BUNDLE_TEMPLATE
+    assert LFM25_VL_450M.template_source == "google-ai-edge/LiteRT-LM"
+    # LiteRT-LM's tag v0.20.0, the commit the packaged file's comment names.
+    assert LFM25_VL_450M.template_revision == "95df4c2a932b4917ace66fcfef6c154e8d2a6699"
+    assert LFM25_VL_450M.template_revision in BUNDLE_TEMPLATE.split("-#}")[0]
+    own = hashlib.sha256(VL_TEMPLATE.encode("utf-8")).hexdigest()
+    assert own == "309e586e2eda3d7f2db1e2a045bfb07f4c83798b23f7ac587954426302d508e9"
+
+
+def test_a_picture_row_renders_as_through_the_checkpoints_own_template():
+    """What `tune` trained the pictures on before the packaged template: the prompt with
+    its picture and what follows an answer (`build_image_examples`, `picture_terminator`),
+    the same text, so the picture runs measured with the checkpoint's own stand."""
+    for messages, gen in ((PICTURE_TURN, True), (ANSWERED, False)):
+        ours = _through_transformers(BUNDLE_TEMPLATE, messages, gen)
+        assert ours == _through_transformers(VL_TEMPLATE, messages, gen)
+    prompt = _through_transformers(BUNDLE_TEMPLATE, PICTURE_TURN, True)
+    assert prompt == "<|startoftext|><|im_start|>user\n<image>q<|im_end|>\n<|im_start|>assistant\n"
+    answered = _through_transformers(BUNDLE_TEMPLATE, ANSWERED, False)
+    assert answered.split(PROBE)[-1] == "<|im_end|>\n"
+    # And the runtime's rendering of the picture turn, its content a list of parts.
+    out = _render(BUNDLE_TEMPLATE, PICTURE_TURN, True, bos_token="")
+    assert out["text"] == prompt.removeprefix(SPECIAL["bos_token"])
 
 
 def test_the_template_renders_single_turns_as_through_transformers(tmp_path):
-    """What the rule's reason says: every single-turn case, tools included, as
-    transformers renders it; `strftime_now` is the one thing the renderer does not vouch
-    for."""
-    renders = _compose(tmp_path, VL_TEMPLATE, VL_TEMPLATE, special=SPECIAL)
+    """Every single-turn case, tools included, through transformers and through the
+    runtime's renderer, and nothing in it the renderer does not vouch for."""
+    renders = _compose(tmp_path, BUNDLE_TEMPLATE, BUNDLE_TEMPLATE, special=SPECIAL)
     assert single_turn_differences(renders["reference"], renders["candidates"]["canonical"]) == []
-    unvouched = renders["unvouched"]["canonical"]
-    assert unvouched and all("strftime_now" in u for u in unvouched)
-    assert "strftime_now" in identify(VL).required_flags[0].reason
+    assert renders["unvouched"]["canonical"] == []
 
 
-def test_the_template_holds_every_conversation_in_litetunes_renderer():
-    """Not a claim about the bundle: `convert` leaves its conversation check unchecked,
-    since the renderer does not vouch for `strftime_now`."""
+def test_it_renders_every_single_turn_without_tools_as_the_checkpoints_own(tmp_path):
+    """So a text checkpoint trained without declarations, through its own template,
+    renders in its bundle as it trained; with tools the two part, by the date line the
+    checkpoint's own writes."""
+    renders = _compose(tmp_path, VL_TEMPLATE, BUNDLE_TEMPLATE, special=SPECIAL)
+    differences = single_turn_differences(renders["reference"], renders["candidates"]["canonical"])
+    assert differences and all(d.case.context.tools for d in differences)
+    for d in differences:
+        assert d.reference.text.replace("Today's date: ", "").count("List of tools: ") == 1
+        assert "Today's date: " in d.reference.text and "Today's date" not in d.candidate.text
+
+
+def test_the_checkpoints_own_template_holds_every_conversation_in_litetunes_renderer():
     breaks, refused = _breaks(VL_TEMPLATE)
     assert breaks == [] and refused == []
 
 
-def test_the_template_writes_a_string_argument_unescaped():
+def test_the_checkpoints_own_template_writes_a_string_argument_unescaped():
     call = {"function": {"name": "say", "arguments": {"text": 'he said "hi"'}}}
     messages = [
         {"role": "user", "content": "q"},
@@ -179,24 +262,29 @@ def test_the_template_writes_a_string_argument_unescaped():
     ]
     out = _render(VL_TEMPLATE, messages, False, bos_token="<|startoftext|>")
     assert 'say(text="he said "hi"")' in out["text"]
+    out = _render(BUNDLE_TEMPLATE, messages, False, bos_token="<|startoftext|>")
+    assert "say(text='he said \"hi\"')" in out["text"]
 
 
-def test_the_template_puts_nothing_after_a_call_alone():
+def test_the_checkpoints_own_template_puts_nothing_after_a_call_alone():
     """What `tune`'s probe of a call's ending renders (`call_terminator`): a reply that is
-    a call and no text. With text, even empty, the reply is closed."""
+    a call and no text. The packaged template closes it, through transformers as through
+    the runtime."""
     call = {"function": {"name": "turn_on_flashlight", "arguments": {}}}
     alone = [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [call]}]
     out = _render(VL_TEMPLATE, alone, False, bos_token="<|startoftext|>")
     assert out["text"].endswith("<|tool_call_start|>[turn_on_flashlight()]<|tool_call_end|>")
-    closed = [alone[0], {**alone[1], "content": ""}]
-    out = _render(VL_TEMPLATE, closed, False, bos_token="<|startoftext|>")
-    assert out["text"].endswith("<|tool_call_end|><|im_end|>\n")
+    closed = "<|tool_call_start|>[turn_on_flashlight()]<|tool_call_end|><|im_end|>\n"
+    hf_alone = [alone[0], {"role": "assistant", "tool_calls": [{"type": "function", **call}]}]
+    assert _through_transformers(BUNDLE_TEMPLATE, hf_alone, False).endswith(closed)
+    parts = [{"role": "user", "content": [{"type": "text", "text": "q"}]}, alone[1]]
+    assert _render(BUNDLE_TEMPLATE, parts, False, bos_token="")["text"].endswith(closed)
 
 
 def test_the_template_puts_the_picture_where_the_spec_counts_it():
-    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]}]
-    out = _render(VL_TEMPLATE, messages, True, bos_token="<|startoftext|>")
-    assert "<|im_start|>user\n" + LFM25_VL_450M.image_token + "q<|im_end|>" in out["text"]
+    for template in (VL_TEMPLATE, BUNDLE_TEMPLATE):
+        out = _render(template, PICTURE_TURN, True, bos_token="<|startoftext|>")
+        assert "<|im_start|>user\n" + LFM25_VL_450M.image_token + "q<|im_end|>" in out["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +435,95 @@ def test_a_tool_call_with_a_picture_is_refused_by_its_name(tmp_path):
         prepare(request)
 
 
+def test_prepare_measures_a_run_with_declarations_through_the_packaged_template(monkeypatch):
+    from litetune.prepare import HuggingFaceTokenCounter
+
+    seen: list[dict] = []
+
+    def run(self, texts, specials=False, sequences=None):
+        seen.append(sequences)
+        return {"template": True, "counts": [[1, 1]]}
+
+    monkeypatch.setattr(HuggingFaceTokenCounter, "_run", run)
+    rows = [{"prompt": "p", "completion": "c"}]
+    tools = [{"function": {"name": "f"}}]
+    HuggingFaceTokenCounter(model=VL, auto_provision=False).count_sequences(rows, True, tools)
+    HuggingFaceTokenCounter(model=VL, auto_provision=False).count_sequences(rows, True)
+    HuggingFaceTokenCounter(model=VL, auto_provision=False).count_sequences(rows, False, tools)
+    text = HuggingFaceTokenCounter(model="LiquidAI/LFM2.5-350M", auto_provision=False)
+    text.count_sequences(rows, True, tools)
+    assert [job.get("chat_template") for job in seen] == [BUNDLE_TEMPLATE, None, None, None]
+
+
+_RENDERING_TRANSFORMERS = """
+import jinja2
+
+
+class _Tokenizer:
+    chat_template = "never"
+    eos_token_id = 0
+
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": [ord(c) for c in text]}
+
+    def decode(self, ids):
+        return "".join(chr(i) for i in ids)
+
+    def apply_chat_template(self, conversation, tools=None, chat_template=None,
+                            add_generation_prompt=False, tokenize=True, **context):
+        template = chat_template if chat_template is not None else self.chat_template
+        return jinja2.Template(template).render(
+            messages=conversation, tools=tools, add_generation_prompt=add_generation_prompt
+        )
+
+
+class AutoTokenizer:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        return _Tokenizer()
+"""
+
+
+def test_the_counter_renders_through_the_template_it_is_handed(tmp_path):
+    """The script sets the tokenizer's template to the job's before it measures, as `tune`'s
+    script does before it trains."""
+    import subprocess
+    import sys
+
+    from litetune.prepare import _token_count_script
+
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "transformers.py").write_text(_RENDERING_TRANSFORMERS, encoding="utf-8")
+    script = tmp_path / "count.py"
+    script.write_text(_token_count_script(), encoding="utf-8")
+    template = (
+        "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% endif %}"
+    )
+    counts = []
+    for handed in (template, None):
+        out = tmp_path / "out.json"
+        job = {"rows": [{"prompt": "p", "completion": "c"}], "runtime_rendered": True}
+        config = tmp_path / "config.json"
+        sequences = job | ({"chat_template": handed} if handed else {})
+        config.write_text(
+            json.dumps({"model": "m", "texts": [], "sequences": sequences, "out": str(out)}),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(script), str(config)],
+            env={"PYTHONPATH": str(fake)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        counts.append(json.loads(out.read_text())["counts"][0][0])
+    # "<user>p<assistant>" through the handed template; "never" through the tokenizer's own.
+    assert counts == [len("<user>p<assistant>"), len("never")]
+
+
 # ---------------------------------------------------------------------------
 # tune: the parent
 # ---------------------------------------------------------------------------
@@ -400,7 +577,8 @@ def test_a_split_with_pictures_trains_with_the_models_spec(trainer, tmp_path):
     (config,) = trainer.configs
     assert config["images"] == {
         "vision_tokens": 256,
-        "template_repo": VL,
+        "template_repo": "google-ai-edge/LiteRT-LM",
+        "template_text": BUNDLE_TEMPLATE,
         "template_revision": LFM25_VL_450M.template_revision,
         "template_sha256": LFM25_VL_450M.template_sha256,
         "template_file": TEMPLATE_FILE,
@@ -502,7 +680,7 @@ def _vl_checkpoint(tmp_path: Path) -> Path:
     for name in PROCESSOR_FILES:
         text = json.dumps({"name": name}) if name == "tokenizer_config.json" else name
         (model / name).write_text(text, encoding="utf-8")
-    (model / TEMPLATE_FILE).write_bytes(VL_TEMPLATE.encode())
+    (model / TEMPLATE_FILE).write_bytes(BUNDLE_TEMPLATE.encode())
     (model / "config.json").write_text("{}", encoding="utf-8")
     record = _record(processor_sha256=processor_digests(model))
     sidecar = {"base_model": VL, "prompt_mode": "runtime_rendered", RECORD_KEY: record}
@@ -741,17 +919,95 @@ def test_the_repack_reads_graphs_only_for_a_spec_that_counts_rows():
     assert LFM25_VL_450M.encoder_rows == 256
 
 
-def test_declarations_for_its_text_rows_are_refused_as_for_a_family_with_no_tool_channel(
-    trainer, tmp_path
-):
-    from litetune.tune import DECLARATIONS_CHECK
-
+def _tools(tmp_path: Path) -> Path:
     tools = tmp_path / "tools.json"
-    tools.write_text("[]", encoding="utf-8")
-    result = run_tune(_tune(tmp_path, data=_split(tmp_path, pictures=False), declarations=tools))
-    detail = check_named(result, DECLARATIONS_CHECK).detail
-    assert "litetune records no tool channel for lfm2.5-vl" in detail
-    assert trainer.calls == []
+    declared = {
+        "type": "function",
+        "function": {
+            "name": "turn_on_flashlight",
+            "description": "Turns the flashlight on.",
+            "parameters": {"type": "OBJECT"},
+        },
+    }
+    tools.write_text(json.dumps([declared]), encoding="utf-8")
+    return tools
+
+
+def _call_split(tmp_path: Path) -> Path:
+    split = tmp_path / "calls"
+    split.mkdir()
+    rows = [
+        {
+            "prompt": f"light {i}",
+            "completion": "<|tool_call_start|>[turn_on_flashlight()]<|tool_call_end|>",
+            "target": {"name": "turn_on_flashlight", "args": {}},
+            "source_line": i + 1,
+        }
+        for i in range(8)
+    ]
+    (split / "train.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), "utf-8")
+    return split / "train.jsonl"
+
+
+def test_declarations_for_its_text_rows_train_through_the_packaged_template(trainer, tmp_path):
+    from litetune.prompt_mode import PromptMode
+
+    request = _tune(
+        tmp_path,
+        data=_call_split(tmp_path),
+        declarations=_tools(tmp_path),
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    result = run_tune(request)
+    failed = [c.detail for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [] and result.request.env is envs.TRAIN
+    (config,) = trainer.configs
+    assert config["chat_template"] == BUNDLE_TEMPLATE
+    assert config["call_probe"]["text"].startswith("<|tool_call_start|>[")
+    assert "chat_template" not in result.as_dict()["request"]
+
+
+def test_the_script_trains_and_keeps_the_template_it_is_handed(tmp_path):
+    """The script renders a run with declarations through the spec's template and writes the
+    checkpoint with it as its own, which the reference and `convert` then read."""
+    import test_tune
+    from test_tune import run_real_script
+
+    from litetune.prompt_mode import PromptMode, PromptModeDecision
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "torch.py").write_text(test_tune._STUB_TORCH, encoding="utf-8")
+    saved = '(Path(path) / "tokenizer.json").write_text("{}", encoding="utf-8")'
+    assert test_tune._STUB_TRANSFORMERS.count(saved) == 1
+    transformers = test_tune._STUB_TRANSFORMERS.replace(
+        saved,
+        saved
+        + "\n        if getattr(self, 'chat_template', None):\n"
+        + "            (Path(path) / 'chat_template.jinja').write_text(self.chat_template)\n"
+        + "        _log({'event': 'saved_template', 'template': getattr(self, 'chat_template', None)})",
+    )
+    (stubs / "transformers.py").write_text(
+        transformers + "\n\nAutoModelForImageTextToText = AutoModelForCausalLM\n", "utf-8"
+    )
+    (stubs / "peft.py").write_text(test_tune._STUB_PEFT, encoding="utf-8")
+    tools = _tools(tmp_path)
+    request = _tune(tmp_path, data=_split(tmp_path, pictures=False), declarations=tools)
+    proc = run_real_script(
+        request,
+        (stubs, tmp_path / "stub.log"),
+        decision=PromptModeDecision(PromptMode.RUNTIME_RENDERED, "given", "runtime_rendered"),
+        declarations=json.loads(tools.read_text()),
+        declarations_sha256="0" * 64,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (request.model_dir / "chat_template.jinja").read_text() == BUNDLE_TEMPLATE
+
+
+def test_a_text_run_without_declarations_trains_through_the_checkpoints_own(trainer, tmp_path):
+    run_tune(_tune(tmp_path, data=_split(tmp_path, pictures=False)))
+    (config,) = trainer.configs
+    assert "chat_template" not in config
 
 
 # ---------------------------------------------------------------------------
@@ -873,8 +1129,8 @@ def test_the_script_trains_its_pictures_as_its_bundle_takes_them(tmp_path, vl_st
     request, proc = _run_script(tmp_path, vl_stubs)
     assert proc.returncode == 0, proc.stderr
     log = stub_log(vl_stubs)
-    (hub,) = [e for e in log if e["event"] == "hub"]
-    assert hub["repo_id"] == VL and hub["revision"] == LFM25_VL_450M.template_revision
+    # The spec carries the template; nothing is fetched.
+    assert [e for e in log if e["event"] == "hub"] == []
     assert {e["class"] for e in log if e["event"] == "load_model"} == {
         "AutoModelForImageTextToText"
     }
@@ -932,12 +1188,14 @@ def test_gemmas_reference_script_is_what_it_was(tmp_path, monkeypatch):
 
 def test_the_template_as_the_exporter_writes_it_is_the_trained_one(tmp_path, vision_bundle):
     """litert-torch 0.11.1 takes `{% generation %}` out of the template it embeds
-    (`export.as_exporter_writes`); the checkpoint's own has two such tags."""
+    (`export.as_exporter_writes`); the checkpoint's own has two such tags, and the
+    packaged one none, so the bundle carries its bytes."""
     assert export.as_exporter_writes(VL_TEMPLATE) != VL_TEMPLATE
+    assert export.as_exporter_writes(BUNDLE_TEMPLATE) == BUNDLE_TEMPLATE
     vision_bundle.template_embedded = lambda text: export.as_exporter_writes(text or "")
     (exported,) = run_export(_export_request(tmp_path, _vl_checkpoint(tmp_path))).exports
     assert exported.ok, exported.check.detail
-    carried = hashlib.sha256(export.as_exporter_writes(VL_TEMPLATE).encode()).hexdigest()
+    carried = hashlib.sha256(BUNDLE_TEMPLATE.encode()).hexdigest()
     assert exported.vision is not None and exported.vision["template_sha256"] == carried
 
 

@@ -281,6 +281,7 @@ EDITED_LFM = (
     models.LFM2_CANONICAL_TEMPLATE,
     models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
     models.LFM2_THINK_CANONICAL_TEMPLATE,
+    models.LFM2_VL_CANONICAL_TEMPLATE,
 )
 
 
@@ -303,7 +304,7 @@ def test_every_pinned_lfm_template_has_its_fixture():
     pinned = {
         digest: canonical
         for canonical in EDITED_LFM
-        for digest in models.CANONICAL_UPSTREAM[canonical]
+        for digest in models.CANONICAL_UPSTREAM.get(canonical, {})
     }
     assert pinned == {digest: canonical for digest, canonical, _ in OWN.values()}
 
