@@ -869,6 +869,37 @@ def test_a_callers_module_for_its_text_rows_is_refused(tmp_path):
         _export_request(tmp_path, VL, extra_flags=(f"{EXTENSION_FLAG}=/elsewhere/ext.py",))
 
 
+def _text_checkpoint(tmp_path: Path, record: dict[str, Any]) -> Path:
+    """A text checkpoint of LFM2.5-VL-450M as `tune` writes one, with no picture record."""
+    model = tmp_path / "text" / "model"
+    model.mkdir(parents=True)
+    config = {"model_type": "lfm2_vl", "_name_or_path": VL}
+    (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (model / TEMPLATE_FILE).write_bytes(BUNDLE_TEMPLATE.encode())
+    sidecar = {"base_model": VL, "prompt_mode": "runtime_rendered", **record}
+    (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return model
+
+
+def test_a_metadata_override_is_refused_for_a_checkpoint_trained_with_declarations(tmp_path):
+    """The exporter puts the override in place of the metadata the packaged template is
+    written into, so the bundle would carry the override's template."""
+    model = _text_checkpoint(tmp_path, {"declarations_sha256": "sha256:ab"})
+    override = f"{models.METADATA_OVERRIDE_FLAG}=/mine.pbtext"
+    with pytest.raises(models.FlagRefused, match="trained with tool declarations") as refused:
+        _export_request(tmp_path, model, extra_flags=(override,))
+    assert models.METADATA_OVERRIDE_FLAG in str(refused.value)
+
+
+def test_an_empty_metadata_override_is_not_refused(tmp_path):
+    model = _text_checkpoint(tmp_path, {"declarations_sha256": "sha256:ab"})
+    request = _export_request(tmp_path, model, extra_flags=(f"{models.METADATA_OVERRIDE_FLAG}=",))
+    template = [f for f in request.extra_flags if f.startswith(models.TEMPLATE_FLAG + "=")]
+    assert template == [
+        f"{models.TEMPLATE_FLAG}={models.packaged_template(models.LFM2_VL_CANONICAL_TEMPLATE)}"
+    ]
+
+
 def test_a_picture_checkpoint_names_the_pooled_extension_alone(tmp_path):
     request = _export_request(tmp_path, _vl_checkpoint(tmp_path))
     named = [a for a in request.argv("dynamic_wi8_afp32") if a.startswith(EXTENSION_FLAG)]
@@ -1248,3 +1279,103 @@ def test_an_adapter_that_takes_more_rows_than_the_encoder_gives_is_refused(tmp_p
     graphs["vision_adapter.tflite"]["inputs"] = {"features": [1, 1024, 768]}
     vision_bundle.repack_graphs = graphs
     assert "gives 256 rows and an adapter that takes 1024 and gives 256" in _refused(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# verify on the tool path: the template the reference renders with
+# ---------------------------------------------------------------------------
+
+DECLARED = [{"type": "function", "function": {"name": "turn_on_flashlight", "description": "d"}}]
+
+
+def _tool_backends(tmp_path: Path, reference: str, declarations: list | None = DECLARED):
+    from litetune.prompt_mode import PromptMode
+    from litetune.verify import VerifyRequest, build_backends
+
+    request = VerifyRequest(
+        model=tmp_path / "out" / "model.litertlm",
+        reference=reference,
+        data=tmp_path / "heldout.jsonl",
+        scorer="tool-call",
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    return build_backends(request, declarations)
+
+
+def test_the_base_is_measured_on_the_tool_path_through_the_bundles_template(tmp_path):
+    """Its own template writes the day's date with tools, the bundle's none: both sides
+    render what the runtime is sent."""
+    pair = _tool_backends(tmp_path, VL)
+    assert pair.reference.declarations == DECLARED
+    assert pair.reference.chat_template == BUNDLE_TEMPLATE
+    assert pair.rendering.chat_template == BUNDLE_TEMPLATE
+
+
+def test_a_run_trained_without_declarations_is_measured_through_the_bundles_template(tmp_path):
+    pair = _tool_backends(tmp_path, str(_text_checkpoint(tmp_path, {})))
+    assert pair.reference.chat_template == BUNDLE_TEMPLATE
+    assert pair.rendering.chat_template == BUNDLE_TEMPLATE
+
+
+def test_a_run_trained_with_declarations_keeps_its_own_template(tmp_path):
+    """Its own is the bundle's, kept by `tune`: the rendering check compares it."""
+    model = _text_checkpoint(tmp_path, {"declarations_sha256": "sha256:ab"})
+    pair = _tool_backends(tmp_path, str(model))
+    assert pair.reference.chat_template is None and pair.rendering.chat_template is None
+
+
+def test_text_rows_off_the_tool_path_keep_the_checkpoints_own(tmp_path):
+    pair = _tool_backends(tmp_path, VL, declarations=None)
+    assert pair.reference.chat_template is None and pair.rendering.chat_template is None
+
+
+def test_another_lfm_keeps_its_own_template_on_the_tool_path(tmp_path):
+    pair = _tool_backends(tmp_path, "LiquidAI/LFM2.5-350M")
+    assert pair.reference.declarations == DECLARED
+    assert pair.reference.chat_template is None and pair.rendering.chat_template is None
+
+
+def test_the_reference_is_sent_the_template_only_where_it_has_one(monkeypatch):
+    from test_llm_images_verify import SpecEnv
+
+    from litetune.evaluate import _HF_GENERATE_SCRIPT, HuggingFaceBackend
+
+    monkeypatch.setattr(HuggingFaceBackend, "_ensure_env", lambda self, events: None)
+    for template in (BUNDLE_TEMPLATE, None):
+        env = SpecEnv()
+        backend = HuggingFaceBackend(model="m", env=env, chat_template=template)
+        backend.generate(["one"])
+        (spec,) = env.specs
+        assert spec.get("chat_template") == template
+        assert ("chat_template" in spec) is (template is not None)
+        digest = backend.describe().get("chat_template_sha256")
+        assert digest == (LFM25_VL_450M.template_sha256 if template else None)
+    assert 'tok.chat_template = spec["chat_template"]' in _HF_GENERATE_SCRIPT
+
+
+def test_the_rendering_check_renders_the_reference_with_the_template_it_is_sent(
+    tmp_path, monkeypatch
+):
+    import types
+
+    from test_rendering import _run_script
+
+    from litetune.rendering import _REFERENCE_SCRIPT
+
+    class Tokenizer:
+        chat_template = "own"
+
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [len(word) for word in text.split()]}
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kw):
+            return f"{self.chat_template} {messages[-1]['content']}"
+
+    module: Any = types.ModuleType("transformers")
+    module.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda model: Tokenizer())
+    for sent, rendered in ((None, "own hi"), ("bundle", "bundle hi")):
+        spec = {"model": "m", "prompts": ["hi"], **({"chat_template": sent} if sent else {})}
+        written = _run_script(
+            _REFERENCE_SCRIPT, tmp_path, monkeypatch, {"transformers": module}, spec
+        )
+        assert written[0]["rendered"] == rendered
