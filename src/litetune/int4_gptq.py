@@ -599,6 +599,25 @@ def _set_up(
     return fresh_progress_file(progress_out) if progress_out is not None else None
 
 
+def picture_fields(model: str, data: Path | str | None) -> dict[str, Any]:
+    """What a script that renders `model`'s rows needs beyond a text checkpoint's spec: the
+    picture spec `tune` trained it with (`recorded_images`) and the directory the rows' `image`
+    paths are relative to (the file's, as `tune` reads a split). Empty for any other checkpoint,
+    or with no file of rows, so a text checkpoint's spec is what it was."""
+    images = recorded_images(model)
+    if images is None or data is None:
+        return {}
+    return {"images": images, "data_dir": str(Path(data).parent)}
+
+
+def loader_fields(model: str) -> dict[str, Any]:
+    """The transformers class the family's checkpoint loads with where it is not
+    `AutoModelForCausalLM` (`models.ModelRules.auto_model`); empty otherwise."""
+    rules = models.identify(model)
+    auto_model = rules.auto_model if rules is not None else None
+    return {"auto_model": auto_model} if auto_model else {}
+
+
 def _write_spec(
     spec: Path,
     *,
@@ -615,12 +634,6 @@ def _write_spec(
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
 ) -> None:
-    # The transformers class the family's checkpoint loads with where it is not
-    # `AutoModelForCausalLM` (`models.ModelRules.auto_model`): only then in the spec, which is
-    # otherwise what it was.
-    rules = models.identify(str(model))
-    auto_model = rules.auto_model if rules is not None else None
-    images = recorded_images(str(model))
     spec.write_text(
         json.dumps(
             {
@@ -641,18 +654,14 @@ def _write_spec(
                 # Rows with a picture: the spec they were trained with, and the directory their
                 # `image` paths are relative to (the split's, as `tune` reads it). Only for a
                 # checkpoint `tune` trained on pictures; a text one's spec is what it was.
-                **(
-                    {"images": images, "data_dir": str(source.path.parent)}
-                    if images is not None and source.path is not None
-                    else {}
-                ),
+                **picture_fields(str(model), source.path),
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
                 "progress_out": str(progress_out) if progress_out is not None else None,
                 "grid": grid,
                 "block": block,
                 "dense": list(dense),
-                **({"auto_model": auto_model} if auto_model else {}),
+                **loader_fields(str(model)),
             }
         ),
         encoding="utf-8",
@@ -1193,6 +1202,39 @@ def picture_template(model_dir, images):
     return bundle_template(images)[0].decode("utf-8")
 
 
+def has_pictures(spec, rows):
+    "Whether `rows` are calibrated with their pictures: rows of a checkpoint `tune` trained on "
+    "pictures (the spec names its `images`), at least one of them with a picture."
+    return bool(spec.get("images")) and rows is not None and any(
+        row.get("image") is not None for row in rows
+    )
+
+
+def picture_processor(spec):
+    "The checkpoint's own processor, set as `tune` set it (`set_processor`)."
+    from transformers import AutoProcessor
+
+    images = spec["images"]
+    processor = AutoProcessor.from_pretrained(spec["model"])
+    set_processor(
+        processor, images.get("processor_settings") or {"max_soft_tokens": images["vision_tokens"]}
+    )
+    return processor
+
+
+def picture_examples(spec, tok, processor, rows):
+    "Rows with a picture as `tune` trained on them (`build_image_examples`): the picture with its "
+    "prompt in one user turn of the bundle's template, expanded by the processor, the answer and "
+    "the template's terminator after it; each row whole, as a cut inside the picture's soft "
+    "tokens would leave them without their picture. (examples, terminator, soft tokens a row)."
+    images = spec["images"]
+    examples, _, _, terminator, soft = build_image_examples(
+        tok, processor, rows, spec["data_dir"], 1 << 30, picture_template(spec["model"], images),
+        images["vision_tokens"], images,
+    )
+    return examples, terminator, soft
+
+
 def picture_rows(model, torch, language_model, examples):
     "Each row with a picture as the language model is given it: `inputs_embeds`, the picture's "
     "soft tokens spliced in by the model's own vision tower and projector, taken on the way into "
@@ -1334,19 +1376,11 @@ def main(spec_path, result_path):
     # training did (`build_image_examples`, with the spec `tune` recorded), by the checkpoint's
     # own processor and its tokenizer.
     images = spec.get("images")
-    pictures = bool(images) and rows is not None and any(
-        row.get("image") is not None for row in rows
-    )
+    pictures = has_pictures(spec, rows)
     processor = None
     try:
         if pictures:
-            from transformers import AutoProcessor
-
-            processor = AutoProcessor.from_pretrained(spec["model"])
-            set_processor(
-                processor,
-                images.get("processor_settings") or {"max_soft_tokens": images["vision_tokens"]},
-            )
+            processor = picture_processor(spec)
             tok = processor.tokenizer
         else:
             tok = AutoTokenizer.from_pretrained(spec["model"])
@@ -1386,14 +1420,7 @@ def main(spec_path, result_path):
     soft = examples = None
     try:
         if pictures:
-            # The picture with its prompt in one user turn of the bundle's template, expanded by
-            # the processor, the answer and the template's terminator after it: each row whole,
-            # as a cut inside the picture's soft tokens would leave them without their picture.
-            template = picture_template(spec["model"], images)
-            examples, _, _, terminator, soft = build_image_examples(
-                tok, processor, rows, spec["data_dir"], 1 << 30, template,
-                images["vision_tokens"], images,
-            )
+            examples, terminator, soft = picture_examples(spec, tok, processor, rows)
             rendering["source"] = "bundle template (rows with a picture)"
             rendering["runtime_rendered"] = True
         else:
