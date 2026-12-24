@@ -837,6 +837,16 @@ class OnnxExportRequest:
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
+    def tuning_env(self) -> envs.StageEnv:
+        """Where `int4-tuned`'s GPTQ step and tuning run: `build_env`, but for a checkpoint `tune`
+        trained on pictures (`int4_gptq.recorded_images`) `envs.EXPORT_VISION`. Both read each
+        row's picture through the checkpoint's processor, whose Pillow and torchvision the build
+        environment does not hold; `convert litertlm`'s GPTQ step calibrates the same rows there."""
+        if int4_gptq.recorded_images(self.model) is not None:
+            return envs.EXPORT_VISION
+        return self.build_env
+
+    @property
     def variants(self) -> tuple[tuple[str, str], ...]:
         """The (provider, recipe) pairs this request builds."""
         return variants(self.recipes)
@@ -1375,6 +1385,18 @@ def run_onnx_export(
         return _env_failed(result, events, f"{env.name}: {type(exc).__name__}: {exc}")
     if not env.ready:
         return _env_failed(result, events, f"environment {env.name!r} {env.unready_detail}")
+    tuning = request.tuning_env
+    if TUNED_RECIPE in request.recipes and tuning is not env:
+        try:
+            if request.auto_provision:
+                tuning.provision(events=events)
+        except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
+            logger.exception("provisioning %s failed", tuning.name)
+            return _env_failed(result, events, f"{tuning.name}: {type(exc).__name__}: {exc}")
+        if not tuning.ready:
+            return _env_failed(
+                result, events, f"environment {tuning.name!r} {tuning.unready_detail}"
+            )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
     result.toolchain = resolve_toolchain(env)
     if not result.toolchain.available:
@@ -1665,7 +1687,7 @@ def _tuned_int4(
     tuning that made no file leaves `result.tuned_reason` and the folders unbuilt."""
     from litetune import devices
 
-    env = request.build_env
+    env = request.tuning_env
     try:
         setting = devices.device_setting(os.environ)
     except devices.DeviceSettingError as exc:

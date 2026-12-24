@@ -104,7 +104,7 @@ def tuned_limitation(reason: str) -> str:
 
 def tune_script() -> str:
     """The tuning script: GPTQ's helpers, then `TUNE_SOURCE`."""
-    from litetune.tune import EXAMPLES_SOURCE
+    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
 
     return (
         int4_gptq.GPTQ_HEADER
@@ -112,6 +112,7 @@ def tune_script() -> str:
         + "\nIGNORE_INDEX = -100\n"
         + int4_gptq.RENDERING_SOURCE
         + EXAMPLES_SOURCE
+        + PICTURE_EXAMPLES_SOURCE
         + int4_gptq.GPTQ_SCRIPT
         + TUNE_SOURCE
     )
@@ -253,6 +254,10 @@ def run_tune(
                 "settings": tuning_spec(device_setting),
                 "progress_out": str(progress_out) if progress_out is not None else None,
                 "target": target,
+                # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
+                # GPTQ calibrated on them, and loaded with the family's own class.
+                **int4_gptq.picture_fields(str(model), data),
+                **int4_gptq.loader_fields(str(model)),
             },
         )
         result.unlink(missing_ok=True)
@@ -793,8 +798,9 @@ def place(torch, model, owner, head_name, device):
 
 def split_rows(ids, settings):
     """(rows to fit on, rows to choose the step by), apart: of the rows with a token to predict,
-    an eighth, at most `choose_rows`, held back. Fewer than the settings' least is NotTuned."""
-    ids = [i for i in ids if len(i) > 1]
+    an eighth, at most `choose_rows`, held back. Fewer than the settings' least is NotTuned.
+    A row is its token ids or, with a picture, `picture_rows`' (`row_length`)."""
+    ids = [i for i in ids if row_length(i) > 1]
     n_choose = min(settings["choose_rows"], len(ids) // 8)
     choose, fit = ids[:n_choose], ids[n_choose:]
     if len(fit) < settings["min_fit_rows"] or len(choose) < settings["min_choose_rows"]:
@@ -814,14 +820,40 @@ def rows_for(torch, tok, data, rendering, settings):
     wanted = settings["fit_rows"] + settings["choose_rows"]
     ids, _ = calibration_ids(tok, rows[:wanted], rendering, settings["max_tokens"])
     fit, choose = split_rows(ids, settings)
+    parts = {"fit": [tuned_row(torch, i) for i in fit],
+             "choose": [tuned_row(torch, i) for i in choose]}
+    return lambda part: parts[part]
 
-    def as_row(i):
-        t = torch.tensor([i])
-        positions = torch.ones_like(t, dtype=torch.bool)
-        positions[0, -1] = False  # the last token predicts nothing in the row
-        return {"input_ids": t, "attention_mask": torch.ones_like(t), "positions": positions}
 
-    parts = {"fit": [as_row(i) for i in fit], "choose": [as_row(i) for i in choose]}
+def tuned_row(torch, row, first=0):
+    "One row as `tune_int4` takes it: the model's inputs, as GPTQ's are made (`model_inputs`), "
+    "and the positions the KL is taken at, from `first` to the last but one (the last token "
+    "predicts nothing in the row)."
+    inputs, _ = model_inputs(torch, [row], 0)
+    positions = torch.zeros((1, row_length(row)), dtype=torch.bool)
+    positions[0, first:-1] = True
+    return inputs | {"positions": positions}
+
+
+def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
+    """`rows_for` for rows with a picture: drawn as it draws them, rendered as `tune` trained on
+    them (`picture_examples`), each given to the language model as `inputs_embeds` with the
+    picture spliced in by the model's own vision tower and projector (`picture_rows`, in float,
+    once: neither is tuned, and the float model and the int4 one see the same picture). The KL
+    is taken from the picture's last soft token on -- the text after the picture, the answer and
+    its terminator -- as the picture's own positions predict nothing the runtime uses."""
+    rows = rows_of(spec["data"])
+    random.Random(settings["seed"]).shuffle(rows)
+    wanted = settings["fit_rows"] + settings["choose_rows"]
+    examples, _, _ = picture_examples(spec, tok, processor, rows[:wanted])
+    embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
+    fit, choose = split_rows(embedded, settings)
+    image_id = tok.convert_tokens_to_ids(spec["images"].get("image_token", "<|image|>"))
+
+    def as_row(row):
+        return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == image_id))
+
+    parts = {"fit": [as_row(r) for r in fit], "choose": [as_row(r) for r in choose]}
     return lambda part: parts[part]
 
 
@@ -835,8 +867,9 @@ def norms_in(torch, model, owner):
 
 def tune_main(spec, result_path):
     import torch
+    import transformers
     from safetensors.numpy import load_file, save_file
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     settings = dict(spec["settings"])
     gptq_report = json.loads(Path(spec["gptq_report"]).read_text(encoding="utf-8"))
@@ -854,8 +887,13 @@ def tune_main(spec, result_path):
     if device == "mps":
         torch.mps.set_per_process_memory_fraction(1.0)
     torch.manual_seed(settings["seed"])
-    tok = AutoTokenizer.from_pretrained(spec["model"])
-    model = AutoModelForCausalLM.from_pretrained(spec["model"], dtype=torch.float32).eval()
+    # A checkpoint `tune` trained on pictures is tuned on its rows with the picture, by its own
+    # processor and its family's class (`int4_gptq.picture_fields`, `loader_fields`), as GPTQ was.
+    pictures = has_pictures(spec, rows_of(spec["data"]))
+    processor = picture_processor(spec) if pictures else None
+    tok = processor.tokenizer if pictures else AutoTokenizer.from_pretrained(spec["model"])
+    loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
+    model = loader.from_pretrained(spec["model"], dtype=torch.float32).eval()
     for p in model.parameters():
         p.requires_grad_(False)
     owner = gptq_report["language_model"]
@@ -907,6 +945,10 @@ def tune_main(spec, result_path):
     biases_before = {n: model.get_submodule(n).bias.detach().float().numpy().copy()
                      for n in weights if model.get_submodule(n).bias is not None}
     try:
+        if pictures:
+            # Before the language model goes to the GPU: the vision tower stays on the CPU.
+            rows = picture_rows_for(torch, model, owner, tok, processor, spec, settings)
+            record["rows"] = "with their pictures, the KL from the picture's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
         if head is not None and head_name not in weights:
@@ -930,7 +972,8 @@ def tune_main(spec, result_path):
                        reason=f"{len(left)} norms or biases the tuning would train have no key "
                               f"of their own in GPTQ's checkpoint (first: {left[0]})",
                        tuning=record)
-        rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
+        if not pictures:
+            rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
         scales, normed, biases, record = tune_int4(
             torch, np, core, model, rows, weights, norms, settings,
             target, record)
