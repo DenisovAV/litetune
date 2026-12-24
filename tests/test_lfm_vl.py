@@ -310,7 +310,8 @@ def test_gemma_4_e2bs_spec_is_the_modules_constants():
     assert GEMMA4_E2B.max_num_patches == llm_images.MAX_NUM_PATCHES
     assert GEMMA4_E2B.picture_tokens == llm_images.PICTURE_TOKENS
     assert GEMMA4_E2B.frozen_prefixes == llm_images.FROZEN_PREFIXES
-    assert GEMMA4_E2B.export_flags == llm_images.EXPORT_FLAGS
+    # Gemma 4 E2B takes audio clips too: its bundle carries both encoders.
+    assert GEMMA4_E2B.export_flags == llm_images.MULTIMODAL_EXPORT_FLAGS
     assert GEMMA4_E2B.template_revision == llm_images.TEMPLATE_REVISION
     assert GEMMA4_E2B.script == {} and GEMMA4_E2B.encoder_rows is None
     assert GEMMA4_E2B.vision_extension is None and GEMMA4_E2B.bundle_image_fields == {}

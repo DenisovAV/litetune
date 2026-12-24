@@ -166,23 +166,30 @@ def test_a_download_with_no_record_is_bolt_by_its_folder(tmp_path, folder, famil
     assert models._BOLT_TEMPLATE_LIMITATION in rules.limitations
 
 
-def test_pictures_and_clips_are_refused_by_name_for_e2b_only():
-    """Bolt E2B has Gemma 4 E2B's towers, so its media rows are refused by name, as for
-    another id of that family; Bolt E4B's are left out with a note, as Gemma 4 E4B's are."""
-    from litetune.llm_audio import in_audio_family, split_media_for
-    from litetune.llm_images import in_image_family
+def test_pictures_and_clips_are_read_for_both_bolts_as_models_of_their_own():
+    """Both Bolts have Gemma 4's towers (E2B's and E4B's), and each is a picture and an audio
+    model of its own (`llm_images.BOLT_E2B`, `BOLT_E4B`), not another id of Gemma 4's."""
+    from litetune.llm_audio import audio_spec_for, is_audio_model, split_media_for
+    from litetune.llm_images import (
+        BOLT_E2B as BOLT_E2B_SPEC,
+    )
+    from litetune.llm_images import (
+        BOLT_E4B as BOLT_E4B_SPEC,
+    )
+    from litetune.llm_images import image_family_spec, is_image_model, picture_spec_for
 
-    assert in_image_family(BOLT_E2B) and in_audio_family(BOLT_E2B)
-    assert split_media_for(BOLT_E2B) == ("image", "audio")
-    assert not in_image_family(BOLT_E4B) and not in_audio_family(BOLT_E4B)
-    assert not in_image_family("google/gemma-4-E4B-it")
+    for model, spec in ((BOLT_E2B, BOLT_E2B_SPEC), (BOLT_E4B, BOLT_E4B_SPEC)):
+        assert is_image_model(model) and is_audio_model(model)
+        assert picture_spec_for(model) is spec and audio_spec_for(model) is spec
+        assert image_family_spec(model) is spec
+        assert split_media_for(model) == ("image", "audio")
 
 
 @pytest.mark.parametrize("pictures, audio", [(True, False), (False, True)])
-def test_the_adapter_refusal_names_only_the_family_trained_on_that_medium(
-    tmp_path, pictures, audio
-):
-    """Bolt E2B's base keeps both towers, but no picture or clip is trained for it."""
+def test_the_adapter_refusal_names_the_families_trained_on_that_medium(tmp_path, pictures, audio):
+    """Of the families whose base with LoRA slots keeps the encoder
+    (`models.lora_vision_base_families`, `lora_audio_base_families`), those trained on the
+    medium: Bolt E2B's and Gemma 4 E2B's. Gemma 4 E4B's is not among them."""
     from litetune import tune
 
     request = tune.TuneRequest(
@@ -196,8 +203,7 @@ def test_the_adapter_refusal_names_only_the_family_trained_on_that_medium(
         request, identify("google/gemma-4-E4B-it"), pictures=pictures, audio=audio
     )
     assert refused is not None
-    assert "only for gemma-4-e2b;" in refused.detail
-    assert "nemotron" not in refused.detail
+    assert "only for nemotron-3.5-bolt-e2b, gemma-4-e2b;" in refused.detail
 
 
 @pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])

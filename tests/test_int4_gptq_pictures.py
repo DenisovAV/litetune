@@ -162,6 +162,68 @@ def test_each_picture_row_is_the_language_models_input_with_the_picture_spliced_
     assert not model.language_model.hooks
 
 
+class _Gemma4Model(_VisionLanguageModel):
+    """As `_VisionLanguageModel`, handing its language model per-layer inputs too, as Gemma 4's
+    multimodal model does."""
+
+    def __call__(self, input_ids, attention_mask, use_cache, **extra):
+        ids = np.asarray(input_ids)
+        per_layer = np.stack([ids * 100, ids * 1000], axis=-1)[..., None].astype(np.float32)
+        original = list(self.language_model.hooks)
+
+        def wrap(hook):
+            def with_per_layer(mod, args, kwargs):
+                return hook(mod, args, {**kwargs, "per_layer_inputs": per_layer.view(_Tensor)})
+
+            return with_per_layer
+
+        self.language_model.hooks[:] = [wrap(h) for h in original]
+        try:
+            return super().__call__(input_ids, attention_mask, use_cache, **extra)
+        finally:
+            self.language_model.hooks[:] = original
+
+
+def test_a_gemma_4_picture_row_keeps_its_per_layer_inputs(script):
+    torch = _np_torch()
+    model = _Gemma4Model()
+    example = ([3, 99, 4], [-100, -100, 4], {"pixel_values": _t(np.full((1, 2), 0.5))})
+    (row,) = script.picture_rows(model, torch, model.language_model, [example])
+    assert row["embeds"].tolist() == [[[3, 30], [0.5, 990], [4, 40]]]
+    assert row["per_layer"].shape == (1, 3, 2, 1)
+    assert row["per_layer"][0, :, :, 0].tolist() == [[300, 3000], [9900, 99000], [400, 4000]]
+
+
+def test_a_row_without_per_layer_inputs_carries_none(script):
+    torch = _np_torch()
+    model = _VisionLanguageModel()
+    example = ([3, 99], [-100, 4], {"pixel_values": _t(np.zeros((1, 2)))})
+    (row,) = script.picture_rows(model, torch, model.language_model, [example])
+    assert "per_layer" not in row
+
+
+def test_per_layer_inputs_are_padded_with_zeros_under_the_same_mask(script):
+    torch = _np_torch()
+    a = {
+        "ids": [1, 2],
+        "embeds": np.ones((1, 2, 2), dtype=np.float32),
+        "per_layer": np.arange(1, 5, dtype=np.float32).reshape(1, 2, 2, 1),
+    }
+    b = {
+        "ids": [3],
+        "embeds": np.ones((1, 1, 2), dtype=np.float32),
+        "per_layer": np.full((1, 1, 2, 1), 7.0, dtype=np.float32),
+    }
+    inputs, mask = script.model_inputs(torch, [a, b], 0)
+    assert set(inputs) == {"inputs_embeds", "attention_mask", "per_layer_inputs"}
+    assert inputs["per_layer_inputs"].shape == (2, 2, 2, 1)
+    assert inputs["per_layer_inputs"][..., 0].tolist() == [
+        [[1, 2], [3, 4]],
+        [[7, 7], [0, 0]],
+    ]
+    assert mask.tolist() == [[1, 1], [1, 0]]
+
+
 def test_a_language_model_given_no_embeddings_is_refused(script):
     torch = _np_torch()
     model = _VisionLanguageModel(give_embeds=False)
@@ -736,14 +798,40 @@ def test_a_record_that_is_not_its_models_is_refused_not_read_as_text(tmp_path):
         int4_gptq.checkpoint_pictures(str(model))
 
 
-def test_gemma_4_e2b_trained_on_pictures_calibrates_on_their_text_as_measured(tmp_path):
-    # Its language model takes per-layer inputs from the token ids beside the embeddings,
-    # which the picture rows' seam does not carry (`PictureSpec.gptq_pictures`).
+_GEMMA4_BASES = (
+    "google/gemma-4-E2B-it",
+    "google/gemma-4-E4B-it",
+    "google/gemma-4-31B-it",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+)
+
+
+@pytest.mark.parametrize("base", _GEMMA4_BASES)
+def test_a_gemma_4_picture_checkpoint_calibrates_on_its_pictures(tmp_path, base):
+    # Its language model is given the per-layer inputs beside the embeddings
+    # (`picture_rows`), so its GPTQ calibrates on the rows with their picture.
+    from litetune import llm_images
+
+    spec = llm_images.picture_spec_for(base)
+    assert spec is not None and spec.gptq_pictures
+    model, _ = _tuned(tmp_path, base, records=False)
+    expected = _expected(spec)
+    assert int4_gptq.checkpoint_pictures(str(model)) == expected
+    data = _picture_rows(tmp_path)
+    gptq = _spec_of(tmp_path, model, data)
+    assert gptq["images"] == expected and gptq["data_dir"] == str(data.parent)
+    # Gemma 4's rules name no class: `AutoModelForCausalLM` maps `gemma4` to
+    # `Gemma4ForConditionalGeneration` in transformers 5.27.1, the model with its towers.
+    assert "auto_model" not in gptq
+
+
+def test_a_gemma_4_picture_checkpoint_is_not_calibrated_on_text_rows(tmp_path):
     model, _ = _tuned(tmp_path, "google/gemma-4-E2B-it")
-    assert "images" in json.loads((model / "litetune.json").read_text(encoding="utf-8"))
-    assert int4_gptq.checkpoint_pictures(str(model)) is None
-    spec = _spec_of(tmp_path, model, _picture_rows(tmp_path, text=True, rows=20))
-    assert "images" not in spec and "data_dir" not in spec
+    weights = _run(tmp_path, model, _picture_rows(tmp_path, text=True, rows=20))
+    assert weights.unfinished
+    assert "was trained on pictures, and the calibration rows" in weights.reason
+    assert not (tmp_path / "work").exists()
 
 
 def test_a_text_checkpoints_spec_is_what_it_was(tmp_path):
