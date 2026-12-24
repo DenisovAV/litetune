@@ -287,11 +287,11 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
 # -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
 
 
-def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_path, monkeypatch):
+def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=()):
+    """GPTQ's own script on `_model("qwen2")` and 32 rows: the model, the rows, GPTQ's report."""
     import importlib.util
     import json
 
-    load_file = pytest.importorskip("safetensors.numpy").load_file
     tokenizers = pytest.importorskip("tokenizers")
     Tokenizer, models, pre_tokenizers = (
         tokenizers.Tokenizer,
@@ -331,19 +331,19 @@ def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_p
         source=source,
         work=work,
         checkpoint=work / "checkpoint",
-        rendering={"runtime_rendered": False, "tools": None, "call_probe": None, "source": None},
+        rendering=RENDERING,
         untie_head=False,
         keep_tied_head=False,
         progress_out=None,
-        grid=int4_gptq.ONNX_GRID,
-        dense=("self_attn.k_proj",),
+        grid=grid,
+        dense=dense,
     )
     (work / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
     path = work / "litetune_gptq.py"
     path.write_text(int4_gptq.gptq_script(), encoding="utf-8")
     monkeypatch.syspath_prepend(str(work))
     monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
-    loaded = importlib.util.spec_from_file_location("_litetune_gptq_dense", path)
+    loaded = importlib.util.spec_from_file_location(f"_litetune_gptq_{grid}", path)
     assert loaded is not None and loaded.loader is not None
     module = importlib.util.module_from_spec(loaded)
     loaded.loader.exec_module(module)
@@ -351,12 +351,104 @@ def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_p
     with pytest.raises(SystemExit) as done:  # `finish` ends the step's process
         module.main(str(spec), str(result))
     assert done.value.code in (0, None)
-
     report = json.loads(result.read_text(encoding="utf-8"))
     assert report["method"] == "gptq", report
+    return model_dir, data, work, result, report
+
+
+RENDERING = {"runtime_rendered": False, "tools": None, "call_probe": None, "source": None}
+
+
+def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_path, monkeypatch):
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    _, _, work, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID, dense=("self_attn.k_proj",)
+    )
     assert report["dense"] == ["model.layers.0.self_attn.k_proj", "model.layers.1.self_attn.k_proj"]
     codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
     on_grid = {k.rsplit(".", 1)[0] for k in codes}
     assert not any(n.endswith("k_proj") for n in on_grid)
     assert any(n.endswith("q_proj") for n in on_grid) and any(n.endswith("v_proj") for n in on_grid)
     assert set(report["grid_keys"]) == on_grid
+
+
+# -- the whole tuning step, on GPTQ's checkpoint -----------------------------------------------
+
+
+def _tune(script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result):
+    import json
+
+    # A GPU is not needed to compute it; the step's device check is what refuses without one.
+    monkeypatch.setitem(script, "tuning_device", lambda torch, setting, need: ("cpu", None))
+    settings = int4_tune.tuning_spec(None) | {
+        "fit_rows": 24,
+        "choose_rows": 8,
+        "min_fit_rows": 16,
+        "min_choose_rows": 2,
+        "phases": [[8, 1e-3]],
+        "check_every": 4,
+        "min_gain": 0.0,
+    }
+    out = tmp_path / "tuned"
+    spec = {
+        "mode": "tune",
+        "model": str(model_dir),
+        "gptq_checkpoint": str(gptq_work / "checkpoint"),
+        "gptq_report": str(gptq_result),
+        "data": str(data),
+        "rendering": RENDERING,
+        "out": str(out),
+        "settings": settings,
+        "progress_out": None,
+        "target": "litert",
+    }
+    result = tmp_path / "tune.json"
+    with pytest.raises(SystemExit):
+        script["tune_main"](spec, str(result))
+    return json.loads(result.read_text(encoding="utf-8")), out
+
+
+def test_the_tuning_writes_its_norms_and_biases_over_gptqs_keys(script, tmp_path, monkeypatch):
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    model_dir, data, work, result, _ = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID
+    )
+    told, out = _tune(script, tmp_path, monkeypatch, model_dir, data, work, result)
+    assert told["method"] == "tuned", told
+    before = {}
+    for path in (work / "checkpoint").glob("*.safetensors"):
+        before |= load_file(str(path))
+    after = {}
+    for path in out.glob("*.safetensors"):
+        after |= load_file(str(path))
+    assert after.keys() == before.keys()
+    changed = {k for k in before if before[k].ndim == 1 and not np.array_equal(before[k], after[k])}
+    assert any(k.endswith("layernorm.weight") for k in changed), sorted(changed)
+    assert any(k.endswith("q_proj.bias") for k in changed), sorted(changed)
+
+
+def test_a_norm_with_no_key_of_its_own_stops_the_step_before_the_tuning(
+    script, tmp_path, monkeypatch
+):
+    load_file, save_file = (
+        pytest.importorskip("safetensors.numpy").load_file,
+        pytest.importorskip("safetensors.numpy").save_file,
+    )
+    model_dir, data, work, result, _ = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.LITERT_GRID
+    )
+    # The final norm saved with other values than the float model's: no key holds its values.
+    for path in (work / "checkpoint").glob("*.safetensors"):
+        tensors = load_file(str(path))
+        if "model.norm.weight" in tensors:
+            tensors["model.norm.weight"] = tensors["model.norm.weight"] + 1
+            save_file(tensors, str(path), metadata={"format": "pt"})
+
+    def no_rows(*_args):
+        raise AssertionError("the tuning started")
+
+    monkeypatch.setitem(script, "rows_for", no_rows)
+    told, out = _tune(script, tmp_path, monkeypatch, model_dir, data, work, result)
+    assert told["method"] == "unfinished", told
+    assert "model.norm" in told["reason"] and "no key of their own" in told["reason"], told
+    assert not out.exists()

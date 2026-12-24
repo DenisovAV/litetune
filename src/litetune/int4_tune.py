@@ -400,13 +400,20 @@ def bytes_needed(model, settings):
     def shapes():
         source = Path(model)
         if not source.is_dir():
-            # A Hub id: the files' headers only, not the weights.
-            from huggingface_hub import get_safetensors_metadata
+            # A Hub id: a snapshot already in the cache is read as a folder is (offline too);
+            # otherwise the files' headers only, not the weights.
+            from huggingface_hub import get_safetensors_metadata, snapshot_download
 
-            for info in get_safetensors_metadata(model).files_metadata.values():
-                for key, t in info.tensors.items():
-                    yield key, t.shape
-            return
+            try:
+                source = Path(snapshot_download(model, allow_patterns=["*.safetensors*"],
+                                                local_files_only=True))
+            except (OSError, ValueError):  # LocalEntryNotFoundError: not in the cache
+                source = None
+            if source is None or not any(source.glob("*.safetensors")):
+                for info in get_safetensors_metadata(model).files_metadata.values():
+                    for key, t in info.tensors.items():
+                        yield key, t.shape
+                return
         for path in sorted(source.glob("*.safetensors")):
             with safe_open(str(path), framework="numpy") as f:
                 for key in f.keys():
@@ -449,10 +456,10 @@ def int8_input(torch, x):
 def int8_blocks(torch, x, block):
     """MatMulNBits' input on onnxruntime's CPU provider at accuracy_level 4, with zero points:
     int8, one symmetric scale per `block` values along the row, gradient 1. A 7x256 by 256x64
-    MatMulNBits of block 32 with zero points gave onnxruntime 1.32.0's output within 7e-6 of 15
-    on a Mac's CPU, against 0.08 for a float input (`int8_blocks_probe.py`, 2026-12-23). CUDA
-    computes the same graph's inputs in fp16, and WebGPU in float or in int8 per 128 values: the
-    student is the CPU provider's."""
+    MatMulNBits of block 32 with zero points gave onnxruntime 1.32.0's CPU output to within 7e-6
+    on a Mac, against 0.08 for a float input (2026-12-23; lora_project/measurements/
+    2026-12-23-int4-tuned-llm/scripts/int8_blocks_probe.py). The student is the CPU provider's;
+    no other provider's arithmetic is modelled."""
     with torch.no_grad():
         shape = x.shape
         b = x.reshape(*shape[:-1], shape[-1] // block, block)
@@ -567,7 +574,7 @@ def norm_form(torch, norm, device):
             y = norm(x)
             w.zero_()
             y0 = norm(x)
-        except Exception:
+        except TypeError:  # a forward that wants more arguments than the input
             return None
         finally:
             w.copy_(saved)
@@ -875,6 +882,10 @@ def tune_main(spec, result_path):
         with safe_open(str(Path(spec["gptq_checkpoint"]) / on_file[key]), framework="numpy") as f:
             return f.get_tensor(key)
 
+    def slice_shape(key):
+        with safe_open(str(Path(spec["gptq_checkpoint"]) / on_file[key]), framework="numpy") as f:
+            return f.get_slice(key).get_shape()
+
     target = spec.get("target", "litert")
     weights = {}
     for name, key in keys.items():
@@ -904,6 +915,21 @@ def tune_main(spec, result_path):
             head.weight = torch.nn.Parameter(head.weight.detach().to(device), requires_grad=False)
             if head.bias is not None:
                 head.bias = torch.nn.Parameter(head.bias.detach().to(device), requires_grad=False)
+        if target != "onnx":
+            # Every norm the tuning will train and every bias must have a key of its own in
+            # GPTQ's checkpoint before the GPU time is spent, not after (`key_of_each` again
+            # once the tuning is done, on what it trained).
+            trained = [n for n in norms
+                       if norm_form(torch, model.get_submodule(n), device) is not None]
+            before = {**{n: norms_before[n] for n in trained}, **biases_before}
+            one_dim = {k: tensor(k) for k in on_file if len(slice_shape(k)) == 1}
+            saved_1d = [(k, digest(v)) for k, v in one_dim.items() if v.dtype.kind == "f"]
+            _, left = core.key_of_each({n: digest(v) for n, v in before.items()}, saved_1d)
+            if left:
+                finish(result_path, method="unfinished",
+                       reason=f"{len(left)} norms or biases the tuning would train have no key "
+                              f"of their own in GPTQ's checkpoint (first: {left[0]})",
+                       tuning=record)
         rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
         scales, normed, biases, record = tune_int4(
             torch, np, core, model, rows, weights, norms, settings,

@@ -2703,7 +2703,7 @@ Both bundles are 3,013,053,776 bytes.
 integer -- a gain on every block's scale, the norms' weights, the biases where a layer has
 them -- toward its float checkpoint's answers
 ([Recipes](docs/formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). This section pairs it with
-`int4` on the same checkpoints and rows, on 2026-12-23.
+`int4` on the same checkpoints and rows, measured on 2026-12-23 and 2026-12-24.
 
 Each checkpoint is scored with `--scorer exact-text` against its float checkpoint: the
 banking77 fine-tunes on 600 held-out rows, Qwen3.5-0.8B's on 300, the beans checkpoint on 300
@@ -2759,8 +2759,8 @@ both bundles were built by one `convert litertlm --recipe int4 --recipe int4-tun
 |---|---|---|---|---|---|---|---|
 | Qwen2.5-0.5B-Instruct | 0.7633 | 0.7533 | +0.0100 ±0.0153 *(22)* | 0.7550 | +0.0083 ±0.0108 *(11)* | +0.0017 ±0.0127 *(15)* | 0.2259 → 0.0257 |
 
-Its bundle check found the 169 int4 weights the tuning wrote, with 49 norms and 72 biases; the
-step kept was 400.
+Its bundle check found its 169 int4 weights to be the ones the tuning wrote. The tuning also
+trained 49 norms and 72 biases; the step kept was 400.
 
 Qwen3.5-0.8B tuned on banking77 (the checkpoint of
 [Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders), its 300 held-out rows). One `convert
@@ -2773,7 +2773,7 @@ thread, as `verify` runs it on that processor:
 | Qwen3.5-0.8B | 0.8300 | 0.8133 | +0.0167 ±0.0196 *(9)* | 0.8100 | **+0.0200** ±0.0160 *(resolved, 6)* | −0.0033 ±0.0173 *(7)* | 0.0594 → 0.0120 |
 
 Both bundles are 577,802,368 bytes. The bundle check found its 187 int4 weights to be the ones
-the tuning wrote, with 61 norms; the step kept was 400.
+the tuning wrote. The tuning also trained 61 norms; the step kept was 400.
 
 ### As an ONNX folder
 
@@ -2797,8 +2797,9 @@ The tuned values were written into 72 of 72 4-bit nodes on gemma-3-270m-it (126 
 norms, no biases), 96 of 96 on Qwen2.5-0.5B-Instruct (168 weights, 49 norms, 72 biases) and 114
 of 114 on Qwen3.5-0.8B (150 weights, 61 norms, no biases), and read back exactly. The builder
 keeps Qwen 3.5's linear-attention gates (`in_proj_a`, `in_proj_b`) in float, so they were left
-out of GPTQ and the tuning there, where the `.litertlm` above holds them at int4. Only the `cpu-*` folders were verified; the tuning modelled the CPU
-provider's int8 inputs, which the CUDA and WebGPU folders do not compute. The two folders
+out of GPTQ and the tuning there, where the `.litertlm` above holds them at int4. Only the
+`cpu-*` folders were verified; the tuning modelled the CPU provider's int8 inputs, which the
+CUDA and WebGPU folders do not compute. The two folders
 of gemma-3-270m-it and of Qwen2.5-0.5B-Instruct hold a `model.onnx` and a `model.onnx.data` of
 the same sizes (325,554,688 and 395,313,152 bytes of weights). Qwen3.5-0.8B's two, built a day
 apart, hold 684,322,048 and 684,310,528 bytes of weights; where the difference comes from was
@@ -2806,11 +2807,12 @@ not looked into.
 
 ### Limitations carried by these numbers
 
-- One tuning run of each checkpoint, one draw of rows, one task. The tuning's rows are the
+- One tuning run of each checkpoint in each format (ten on eight checkpoints), one draw of rows, one task. The tuning's rows are the
   task's training rows, never the held-out ones.
-- The `.litertlm` numbers come from LiteRT-LM's CPU backend on one machine type, and the ONNX
-  ones from onnxruntime's CPU provider on one Mac, whose MatMulNBits kernels are Arm's. These
-  are the arithmetic the tuning models.
+- The `.litertlm` numbers come from LiteRT-LM's CPU backend on Intel Xeon machines, and
+  Qwen3.5-0.8B's on an Apple M5 Pro; the ONNX ones from onnxruntime's CPU provider on Apple
+  M-series Macs, whose MatMulNBits kernels are Arm's. These are the arithmetic the tuning
+  models.
 
 ## int4 embeddings
 

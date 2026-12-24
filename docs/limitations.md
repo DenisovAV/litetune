@@ -348,7 +348,7 @@
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
 - **`int4-tuned` helps where `int4` costs something, and not otherwise.** On eight
-  checkpoints, one task and one tuning run each, it removed `int4`'s resolved cost on Gemma 4
+  checkpoints, one task and one tuning run per checkpoint and format, ten in all, it removed `int4`'s resolved cost on Gemma 4
   E2B (as a `.litertlm`) and on gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
   Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,

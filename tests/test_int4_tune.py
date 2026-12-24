@@ -382,3 +382,58 @@ def test_the_gpu_check_leaves_no_folder_behind(
     run_export(request)
     assert tune_fake.probes
     assert not list((request.output_dir / int4_gptq.WORK_DIR_NAME).glob("probe.*"))
+
+
+def _fake_hub(monkeypatch, snapshot, headers):
+    import sys
+    import types
+
+    hub = types.ModuleType("huggingface_hub")
+    asked: list[str] = []
+
+    def snapshot_download(model, allow_patterns=None, local_files_only=False):
+        assert local_files_only is True
+        if snapshot is None:
+            raise FileNotFoundError("not in the cache")
+        return str(snapshot)
+
+    def get_safetensors_metadata(model):
+        asked.append(model)
+        t = types.SimpleNamespace(shape=headers)
+        info = types.SimpleNamespace(tensors={"model.layers.0.mlp.up_proj.weight": t})
+        return types.SimpleNamespace(files_metadata={"m.safetensors": info})
+
+    hub.snapshot_download = snapshot_download
+    hub.get_safetensors_metadata = get_safetensors_metadata
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    return asked
+
+
+def test_a_hub_id_in_the_cache_is_sized_without_the_network(script, tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    save_file = pytest.importorskip("safetensors.numpy").save_file
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    save_file(
+        {"model.layers.0.mlp.up_proj.weight": np.zeros((4, 8), np.float32)},
+        str(snap / "model.safetensors"),
+    )
+    asked = _fake_hub(monkeypatch, snap, [99, 99])
+
+    needed = script["bytes_needed"]("org/model", {"headroom_bytes": 0})
+
+    assert needed == 4 * 8 * 5 and asked == []
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_hub_id_not_in_the_cache_is_sized_from_the_hubs_headers(
+    script, tmp_path, monkeypatch, cached
+):
+    pytest.importorskip("safetensors")
+    empty = tmp_path / "snap"
+    empty.mkdir()  # a snapshot of other files, no weights
+    asked = _fake_hub(monkeypatch, empty if cached else None, [4, 8])
+
+    needed = script["bytes_needed"]("org/model", {"headroom_bytes": 0})
+
+    assert needed == 4 * 8 * 5 and asked == ["org/model"]

@@ -367,29 +367,32 @@ def main(folder, tuned_path, out_dir, result_path):
 
     # Read back from the file written: every placed weight's codes, scales and zero points, and
     # every norm and bias.
-    graph_model = graph = None
+    # Only what the read-back needs is kept of the old graph: a node holds its graph, and the
+    # graph every weight, which would then be in memory twice.
+    four_read = [(n.name, attrs(onnx, n), tuple(n.input)) for n in four]
+    nodes_8bit = sum(1 for n in nodes if attrs(onnx, n).get("bits") == 8)
+    graph_model = graph = four = nodes = flat = None
     saved = onnx.load(str(model_path), load_external_data=True)
     inits = {i.name: i for i in saved.graph.initializer}
     for key, want in written_1d.items():
         if not np.array_equal(numpy_helper.to_array(inits[key]), want):
             finish(result_path, passed=False, reason=f"{key} does not read back as written")
-    for node in four:
-        run = dict(written).get(node.name)
+    for node_name, a, inputs in four_read:
+        run = dict(written).get(node_name)
         if run is None:
             continue
-        a = attrs(onnx, node)
         n_out, block = a["N"], a["block_size"]
-        stored = numpy_helper.to_array(inits[node.input[2]])
+        stored = numpy_helper.to_array(inits[inputs[2]])
         s = stored.reshape(n_out, -1)
-        q = unpack(numpy_helper.to_array(inits[node.input[1]]), n_out, s.shape[1] * block)
-        z = unpack(numpy_helper.to_array(inits[node.input[3]]), n_out, s.shape[1])
+        q = unpack(numpy_helper.to_array(inits[inputs[1]]), n_out, s.shape[1] * block)
+        z = unpack(numpy_helper.to_array(inits[inputs[3]]), n_out, s.shape[1])
         want = [np.concatenate([weights[m][p] for m in run]) for p in ("codes", "scales", "zeros")]
         want[1] = want[1].astype(stored.dtype)
         if not (np.array_equal(q[:, : a["K"]], want[0]) and np.array_equal(s, want[1])
                 and np.array_equal(z, want[2])):
-            finish(result_path, passed=False, reason=f"{node.name} does not read back as written")
-    finish(result_path, passed=True, nodes_4bit=len(four), nodes_written=len(written),
-           nodes_8bit=sum(1 for n in nodes if attrs(onnx, n).get("bits") == 8),
+            finish(result_path, passed=False, reason=f"{node_name} does not read back as written")
+    finish(result_path, passed=True, nodes_4bit=len(four_read), nodes_written=len(written),
+           nodes_8bit=nodes_8bit,
            weights=len(placed), norms=counts["norm"], biases=counts["bias"],
            packed=[[n, list(r)] for n, r in written if len(r) > 1][:4])
 
