@@ -373,14 +373,20 @@ def _may_be_of_pictures(model: str, base_model: str | None, *, kept: bool) -> bo
 
 def _audio_run(model: str) -> bool:
     """Whether the checkpoint at `model` records an `audio` run in its `litetune.json`
-    (`llm_audio.RECORD_KEY`, not null); False where the file is absent or cannot be read."""
-    from litetune import llm_audio
+    (`llm_audio.RECORD_KEY`, not null, and no `images`); False where the file is absent or
+    cannot be read."""
+    from litetune import llm_audio, llm_images
 
     try:
         read = models.read_training_record(model)
     except (OSError, ValueError):
         return False
-    return read is not None and read[0].get(llm_audio.RECORD_KEY) is not None
+    # One that records pictures too is no audio run: `llm_audio.audio_record` refuses it.
+    return (
+        read is not None
+        and read[0].get(llm_audio.RECORD_KEY) is not None
+        and read[0].get(llm_images.RECORD_KEY) is None
+    )
 
 
 def checkpoint_audio(model: str, base_model: str | None = None) -> dict[str, Any] | None:

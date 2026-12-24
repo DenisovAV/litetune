@@ -4820,28 +4820,46 @@ def _export_recipe_staged(
         else None
     )
     vision = None
-    if refused is None and media_spec is not None:
-        refused, vision = _vision_carried(
-            name,
-            artifact,
-            request.images
-            if request.images is not None
-            else {
-                "vision_tokens": media_spec.vision_tokens,
-                "template_sha256": request.audio["template_sha256"],  # type: ignore[index]
-            },
-            repack.template,
-            media_spec,
-            _kept_template(request.model),
-        )
     audio = None
     media_record = request.audio if request.audio is not None else request.images
-    if (
-        refused is None
-        and media_record is not None
-        and (request.audio is not None or (media_spec is not None and media_spec.takes_audio))
+
+    def check_vision() -> None:
+        nonlocal refused, vision
+        if refused is None and media_spec is not None:
+            refused, vision = _vision_carried(
+                name,
+                artifact,
+                request.images
+                if request.images is not None
+                else {
+                    "vision_tokens": media_spec.vision_tokens,
+                    "template_sha256": request.audio["template_sha256"],  # type: ignore[index]
+                },
+                repack.template,
+                media_spec,
+                _kept_template(request.model),
+            )
+
+    def check_audio() -> None:
+        nonlocal refused, audio
+        if (
+            refused is None
+            and media_record is not None
+            and (request.audio is not None or (media_spec is not None and media_spec.takes_audio))
+        ):
+            refused, audio = _audio_carried(name, artifact, media_record, repack.template)
+
+    # The tower the checkpoint was trained through is read first, so that a refusal names what
+    # it was trained on: an audio checkpoint's template or bundle is refused as audio's.
+    for check in (
+        (check_audio, check_vision)
+        if request.audio is not None
+        else (
+            check_vision,
+            check_audio,
+        )
     ):
-        refused, audio = _audio_carried(name, artifact, media_record, repack.template)
+        check()
     if refused is None and weights is not None:
         # The file that ships holds GPTQ's integers, or it is not shipped. The comparison has
         # the GPTQ step's limit (none by default), apart from what the export used: a limit
