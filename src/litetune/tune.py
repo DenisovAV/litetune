@@ -1718,6 +1718,17 @@ def picture_terminator(tok, template):
         [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
         chat_template=template, tokenize=False, add_generation_prompt=False,
     )
+    if rendered.count(probe) == 0:
+        # A template that renders typed content only, as LiteRT-LM sends it (the one packaged
+        # for Gemma 4 31B, whose `format_content` walks a list of parts): a string answer
+        # renders nothing there, so the probe is asked again as one text part.
+        rendered = tok.apply_chat_template(
+            [
+                {"role": "user", "content": [{"type": "text", "text": "x"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": probe}]},
+            ],
+            chat_template=template, tokenize=False, add_generation_prompt=False,
+        )
     if rendered.count(probe) != 1:
         raise RunRefused(
             "the bundle template renders an answer %d times where once was asked, so what it "

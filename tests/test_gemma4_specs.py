@@ -192,3 +192,42 @@ def test_an_audio_record_is_held_to_its_specs_template_and_frozen_prefixes():
     # Past its template, the record is read on to its frozen tensors.
     problem = llm_audio.record_problem({**record, "template_sha256": TEMPLATE_SHA256}, GEMMA4_E4B)
     assert problem is not None and problem.startswith("'audio.frozen'")
+
+
+class _JinjaTok:
+    """A tokenizer whose chat template renders as transformers renders it (jinja2, `trim`),
+    and whose ids are its text's characters."""
+
+    def apply_chat_template(self, messages, chat_template, tokenize, add_generation_prompt):
+        import jinja2
+
+        env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+        return env.from_string(chat_template).render(
+            messages=messages, add_generation_prompt=add_generation_prompt
+        )
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(c) for c in text]}
+
+
+def _picture_terminator():
+    from litetune import tune
+
+    namespace: dict = {}
+    # `RunRefused` comes from the text rows' source, which every script carries before it.
+    exec(tune.EXAMPLES_SOURCE + tune.PICTURE_EXAMPLES_SOURCE, namespace)  # noqa: S102
+    return namespace
+
+
+def test_the_31b_template_gives_its_terminator_through_typed_content():
+    # Its packaged template walks a list of parts and renders a string answer as nothing; the
+    # probe is asked again as one text part, as LiteRT-LM sends it.
+    script = _picture_terminator()
+    ids, source = script["picture_terminator"](_JinjaTok(), llm_images.GEMMA4_31B_TEMPLATE)
+    assert "".join(map(chr, ids)) == "<turn|>\n" and source == "chat_template"
+
+
+def test_a_template_that_renders_no_answer_either_way_is_refused():
+    script = _picture_terminator()
+    with pytest.raises(script["RunRefused"], match="renders an answer 0 times"):
+        script["picture_terminator"](_JinjaTok(), "{{ 'nothing' }}")
