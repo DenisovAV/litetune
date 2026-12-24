@@ -3,6 +3,16 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## 0.13.1 — 2026-12-24
+- Tune again a Qwen3.5-4B, -9B, -27B or -35B-A3B checkpoint made with 0.13.0: their template opens a think block when thinking is not set, and a 4B tuned on that prompt wrote its answer inside the block and never closed it; litetune now trains, converts and verifies these sizes with thinking off (#221).
+- Prepare and tune again rows with pictures for LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B: 0.13.0 left the pictures out and trained each row as its text (#224).
+- LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B tune on pictures and convert to LiteRT-LM and ONNX, GPTQ calibrates their `int4` on training rows with their pictures, and LFM2.5-VL-450M calls tools through the runtime (#224).
+- `convert litertlm` and `convert onnx` take `--recipe int4-tuned` for a language model: GPTQ's int4 with its block scales, norms and biases tuned on a GPU toward the float model, refused without a GPU (#223).
+- `convert litertlm --recipe int4` takes every Qwen 3.5 size, by GPTQ, and gives a block stored with a scale of 0 and every code 0 a positive scale (#221).
+- `convert onnx` takes Qwen3.5-0.8B, -2B and -4B, and `verify` checks their folders on the CPU, WebGPU and CUDA; it refuses Qwen3.5-9B, -27B and -35B-A3B (#222).
+- `convert litertlm` refuses `--litert_lm_llm_metadata_override` for a checkpoint trained with tool declarations, whose trained template the override would replace in the bundle (#224).
+- `convert litertlm` counts a recipe given by its short name, such as `int4`, as the recipe it stands for when it says whether a family's recommended recipe was asked for (#223).
+
 ## 0.13.0 — 2026-12-22
 - Install litetune on Python 3.12 or newer: 0.13.0 needs 3.12 at least, as litert-torch 0.11.1 does (#211).
 - Convert again a Gemma 4 checkpoint tuned on pictures: the exporter 0.12.4 used let the vision encoder attend to the patch slots a picture leaves empty, and litert-torch 0.11.1 with litetune's settings masks them (#211).
