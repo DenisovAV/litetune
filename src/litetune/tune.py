@@ -1563,6 +1563,103 @@ def epoch_schedule(epochs: float, n_examples: int, batch_size: int) -> list[tupl
     return schedule
 
 
+def audio_script_spec(model: str) -> dict[str, Any]:
+    """What a script needs to render rows with an audio clip of `model` as `tune` trains them
+    (`TuneRequest.audio_spec`, and the GPTQ step's calibration, `int4_gptq.checkpoint_audio`):
+    the spec of `model`'s audio family, Gemma 4 E2B's where it names none."""
+    spec = audio_spec_for(model) or GEMMA4_E2B
+    return {
+        "max_audio_tokens": MAX_AUDIO_TOKENS,
+        "order": AUDIO_ORDER,
+        "audio_token": AUDIO_TOKEN,
+        "template_repo": spec.template_source or bundle_template_repo(model),
+        # Only where the spec carries the template itself, as `picture_spec` gives it.
+        **({"template_text": spec.template_text} if spec.template_text is not None else {}),
+        # Gemma 4 E2B's are the module constants, as they always were.
+        "template_revision": TEMPLATE_REVISION if spec is GEMMA4_E2B else spec.template_revision,
+        "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
+        "template_file": TEMPLATE_FILE,
+        "processor_files": list(PROCESSOR_FILES),
+        "frozen_prefixes": list(FROZEN_PREFIXES if spec is GEMMA4_E2B else spec.frozen_prefixes),
+    }
+
+
+# Rendering a row with an audio clip as training does, shared with the GPTQ step and the
+# int4 tune (`int4_gptq.gptq_script`, `int4_tune`), which calibrate on the rows `tune` trained on.
+# Needs `PICTURE_EXAMPLES_SOURCE` and `llm_audio.AUDIO_CLIP_SOURCE` before it.
+AUDIO_EXAMPLES_SOURCE = r'''
+
+def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
+    """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
+
+    The prompt is one user turn whose content is the text and then the clip,
+    rendered with `template` -- the bundle's -- and expanded by the processor,
+    which replaces the template's audio placeholder with the clip's soft tokens
+    between its markers. `inputs` holds what else the processor returned for
+    the model (`input_features`, `input_features_mask`, `mm_token_type_ids`).
+    The clip is read from the bytes `prepare` copied, checked against the
+    row's digest and the format `prepare` accepts (`clip_samples`,
+    `llm_audio.AUDIO_CLIP_SOURCE`).
+    """
+    terminator, terminator_source = picture_terminator(tok, template)
+    audio_id = tok.convert_tokens_to_ids(audio["audio_token"])
+    examples = []
+    soft = []
+    supervised = 0
+    total = 0
+    for row in rows:
+        line = row.get("source_line", "?")
+        try:
+            samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
+        except ValueError as exc:
+            raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
+        text = tok.apply_chat_template(
+            audio_turn(row["prompt"]), chat_template=template, tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = processor(
+            text=text, audio=[samples], return_tensors="pt", add_special_tokens=False
+        )
+        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
+        count = prompt_ids.count(audio_id)
+        if not 0 < count <= audio["max_audio_tokens"]:
+            raise RunRefused(
+                "the row on source line %s became %d audio tokens, where a clip is between one "
+                "and %d" % (line, count, audio["max_audio_tokens"])
+            )
+        soft.append(count)
+        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
+        completion_ids += list(terminator)
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > max_seq_length:
+            raise RunRefused(
+                "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
+                "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
+                % (line, len(input_ids), row["audio"], max_seq_length)
+            )
+        inputs = {}
+        for key, value in enc.items():
+            if key in ("input_ids", "attention_mask"):
+                continue
+            if key in TOKEN_TYPE_KEYS:
+                # The prompt's; `image_inputs` pads it with zeros (a text token)
+                # to the batch's width, the completion included.
+                inputs[key] = [int(v) for v in value[0].tolist()]
+            else:
+                inputs[key] = value
+        supervised += len(completion_ids)
+        total += len(input_ids)
+        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
+    return examples, supervised, total, {
+        "ids": list(terminator),
+        "source": terminator_source,
+        "text": tok.decode(terminator) if terminator else "",
+        "call": None,
+    }, soft
+
+'''
+
+
 # Rendering a row with a picture as training does (`build_image_examples`), shared with the
 # GPTQ step (`int4_gptq.gptq_script`), which calibrates on the rows `tune` trained on.
 PICTURE_EXAMPLES_SOURCE = r'''
@@ -1891,76 +1988,8 @@ def training_device(torch, given=None):
 '''
     + EXAMPLES_SOURCE
     + PICTURE_EXAMPLES_SOURCE
+    + AUDIO_EXAMPLES_SOURCE
     + r'''
-
-def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
-    """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
-
-    The prompt is one user turn whose content is the text and then the clip,
-    rendered with `template` -- the bundle's -- and expanded by the processor,
-    which replaces the template's audio placeholder with the clip's soft tokens
-    between its markers. `inputs` holds what else the processor returned for
-    the model (`input_features`, `input_features_mask`, `mm_token_type_ids`).
-    The clip is read from the bytes `prepare` copied, checked against the
-    row's digest and the format `prepare` accepts (`clip_samples`,
-    `llm_audio.AUDIO_CLIP_SOURCE`).
-    """
-    terminator, terminator_source = picture_terminator(tok, template)
-    audio_id = tok.convert_tokens_to_ids(audio["audio_token"])
-    examples = []
-    soft = []
-    supervised = 0
-    total = 0
-    for row in rows:
-        line = row.get("source_line", "?")
-        try:
-            samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
-        except ValueError as exc:
-            raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
-        text = tok.apply_chat_template(
-            audio_turn(row["prompt"]), chat_template=template, tokenize=False,
-            add_generation_prompt=True,
-        )
-        enc = processor(
-            text=text, audio=[samples], return_tensors="pt", add_special_tokens=False
-        )
-        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
-        count = prompt_ids.count(audio_id)
-        if not 0 < count <= audio["max_audio_tokens"]:
-            raise RunRefused(
-                "the row on source line %s became %d audio tokens, where a clip is between one "
-                "and %d" % (line, count, audio["max_audio_tokens"])
-            )
-        soft.append(count)
-        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
-        completion_ids += list(terminator)
-        input_ids = prompt_ids + completion_ids
-        if len(input_ids) > max_seq_length:
-            raise RunRefused(
-                "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
-                "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
-                % (line, len(input_ids), row["audio"], max_seq_length)
-            )
-        inputs = {}
-        for key, value in enc.items():
-            if key in ("input_ids", "attention_mask"):
-                continue
-            if key in TOKEN_TYPE_KEYS:
-                # The prompt's; `image_inputs` pads it with zeros (a text token)
-                # to the batch's width, the completion included.
-                inputs[key] = [int(v) for v in value[0].tolist()]
-            else:
-                inputs[key] = value
-        supervised += len(completion_ids)
-        total += len(input_ids)
-        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
-    return examples, supervised, total, {
-        "ids": list(terminator),
-        "source": terminator_source,
-        "text": tok.decode(terminator) if terminator else "",
-        "call": None,
-    }, soft
-
 
 def per_prefix(names, prefixes):
     """How many of `names` sit under each of `prefixes`."""
@@ -4042,25 +4071,7 @@ class TuneRequest:
         """
         if not self.trains_audio:
             return None
-        spec = audio_spec_for(self.model) or GEMMA4_E2B
-        return {
-            "max_audio_tokens": MAX_AUDIO_TOKENS,
-            "order": AUDIO_ORDER,
-            "audio_token": AUDIO_TOKEN,
-            "template_repo": spec.template_source or bundle_template_repo(self.model),
-            # Only where the spec carries the template itself, as `picture_spec` gives it.
-            **({"template_text": spec.template_text} if spec.template_text is not None else {}),
-            # Gemma 4 E2B's are the module constants, as they always were.
-            "template_revision": TEMPLATE_REVISION
-            if spec is GEMMA4_E2B
-            else spec.template_revision,
-            "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
-            "template_file": TEMPLATE_FILE,
-            "processor_files": list(PROCESSOR_FILES),
-            "frozen_prefixes": list(
-                FROZEN_PREFIXES if spec is GEMMA4_E2B else spec.frozen_prefixes
-            ),
-        }
+        return audio_script_spec(self.model)
 
     def as_dict(
         self,

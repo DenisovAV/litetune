@@ -104,7 +104,12 @@ def tuned_limitation(reason: str) -> str:
 
 def tune_script() -> str:
     """The tuning script: GPTQ's helpers, then `TUNE_SOURCE`."""
-    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
+    from litetune.llm_audio import AUDIO_CLIP_SOURCE
+    from litetune.tune import (
+        AUDIO_EXAMPLES_SOURCE,
+        EXAMPLES_SOURCE,
+        PICTURE_EXAMPLES_SOURCE,
+    )
 
     return (
         int4_gptq.GPTQ_HEADER
@@ -113,6 +118,8 @@ def tune_script() -> str:
         + int4_gptq.RENDERING_SOURCE
         + EXAMPLES_SOURCE
         + PICTURE_EXAMPLES_SOURCE
+        + AUDIO_CLIP_SOURCE
+        + AUDIO_EXAMPLES_SOURCE
         + int4_gptq.GPTQ_SCRIPT
         + TUNE_SOURCE
     )
@@ -242,13 +249,20 @@ def run_tune(
         pictures = int4_gptq.checkpoint_pictures(trained, base_model)
     except int4_gptq.PictureRecordError as exc:
         return int4_gptq.unfinished(str(exc), gptq.calibration)
-    if pictures is not None:
+    audio = None
+    if pictures is None:
+        try:
+            audio = int4_gptq.checkpoint_audio(trained, base_model)
+        except int4_gptq.PictureRecordError as exc:
+            return int4_gptq.unfinished(str(exc), gptq.calibration)
+    if pictures is not None or audio is not None:
         rows = int4_gptq.CalibrationSource(
             None if isinstance(report.get("generated"), dict) else Path(data),
             gptq.calibration.origin if gptq.calibration is not None else None,
             f"the rows GPTQ calibrated on, {data}",
         )
-        problem = int4_gptq.picture_rows_problem(trained, rows)
+        check = int4_gptq.picture_rows_problem if audio is None else int4_gptq.audio_rows_problem
+        problem = check(trained, rows)
         if problem is not None:
             return int4_gptq.unfinished(problem, gptq.calibration)
     try:
@@ -277,6 +291,8 @@ def run_tune(
                 # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
                 # GPTQ calibrated on them, and loaded with the family's own class.
                 **int4_gptq.picture_fields(pictures, data),
+                # Likewise for one trained on audio clips (`int4_gptq.checkpoint_audio`).
+                **int4_gptq.audio_fields(audio, data),
                 **int4_gptq.loader_fields(trained, base_model),
             },
         )
@@ -855,6 +871,24 @@ def tuned_row(torch, row, first=0):
     return inputs | {"positions": positions}
 
 
+def audio_rows_for(torch, model, owner, tok, processor, spec, settings):
+    """`picture_rows_for` for rows with an audio clip (`audio_examples`): the clip spliced in by
+    the model's own audio tower and projector, the KL taken from the clip's last soft token on."""
+    rows = rows_of(spec["data"])
+    random.Random(settings["seed"]).shuffle(rows)
+    wanted = settings["fit_rows"] + settings["choose_rows"]
+    examples, _, _ = audio_examples(spec, tok, processor, rows[:wanted])
+    embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
+    fit, choose = split_rows(embedded, settings)
+    audio_id = tok.convert_tokens_to_ids(spec["audio"]["audio_token"])
+
+    def as_row(row):
+        return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == audio_id))
+
+    parts = {"fit": [as_row(r) for r in fit], "choose": [as_row(r) for r in choose]}
+    return lambda part: parts[part]
+
+
 def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     """`rows_for` for rows with a picture: drawn as it draws them, rendered as `tune` trained on
     them (`picture_examples`), each given to the language model as `inputs_embeds` with the
@@ -916,8 +950,21 @@ def tune_main(spec, result_path):
         finish(result_path, method="unfinished",
                reason="the checkpoint was trained on pictures, and the rows to tune on carry none",
                tuning=record)
-    processor = picture_processor(spec) if pictures else None
-    tok = processor.tokenizer if pictures else AutoTokenizer.from_pretrained(spec["model"])
+    clips = has_clips(spec, rows_of(spec["data"]))
+    if spec.get("audio") and not clips:
+        finish(result_path, method="unfinished",
+               reason="the checkpoint was trained on audio clips, and the rows to tune on carry "
+                      "none",
+               tuning=record)
+    if clips:
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(spec["model"])
+    else:
+        processor = picture_processor(spec) if pictures else None
+    tok = processor.tokenizer if processor is not None else (
+        AutoTokenizer.from_pretrained(spec["model"])
+    )
     loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
     model = loader.from_pretrained(spec["model"], dtype=torch.float32).eval()
     for p in model.parameters():
@@ -975,6 +1022,9 @@ def tune_main(spec, result_path):
             # Before the language model goes to the GPU: the vision tower stays on the CPU.
             rows = picture_rows_for(torch, model, owner, tok, processor, spec, settings)
             record["rows"] = "with their pictures, the KL from the picture's last soft token on"
+        elif clips:
+            rows = audio_rows_for(torch, model, owner, tok, processor, spec, settings)
+            record["rows"] = "with their audio clips, the KL from the clip's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
         if head is not None and head_name not in weights:
@@ -998,7 +1048,7 @@ def tune_main(spec, result_path):
                        reason=f"{len(left)} norms or biases the tuning would train have no key "
                               f"of their own in GPTQ's checkpoint (first: {left[0]})",
                        tuning=record)
-        if not pictures:
+        if not (pictures or clips):
             rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
         scales, normed, biases, record = tune_int4(
             torch, np, core, model, rows, weights, norms, settings,
