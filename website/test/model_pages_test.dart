@@ -123,7 +123,7 @@ void main() {
       for (final entry in kModelPages) {
         expect(
           tabs[entry.tab],
-          contains('class="measured-card" href="${entry.path}"'),
+          contains('class="measured-card-link" href="${entry.path}"'),
           reason: entry.run.name,
         );
       }
@@ -145,7 +145,7 @@ void main() {
       final score = RegExp(r'\d\.\d{4}|±');
       for (final html in tabs.values) {
         final cards = RegExp(
-          r'<a class="measured-card"[^>]*>.*?</a>',
+          r'<article class="measured-card"[^>]*>.*?</article>',
           dotAll: true,
         ).allMatches(html);
         for (final card in cards) {

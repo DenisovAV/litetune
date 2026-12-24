@@ -93,7 +93,7 @@ void main() {
       );
       final html = utf8.decode(response.body);
       final cards = RegExp(
-        r'<a class="measured-card"[^>]*>(.*?)</a>',
+        r'<article class="measured-card"[^>]*>(.*?)</article>',
         dotAll: true,
       ).allMatches(html).toList();
       expect(cards, isNotEmpty);

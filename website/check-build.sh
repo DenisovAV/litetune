@@ -74,7 +74,7 @@ done
 # one. The tabs keep a panel per card at its old `#measured-<id>`, so the
 # links shared before the pages existed still open something.
 for page in models models/embeddings models/robots; do
-  cards=$(grep -o 'class="measured-card" href="/models/[^"#]*"' "$BUILD_DIR/$page/index.html" \
+  cards=$(grep -o 'class="measured-card-link" href="/models/[^"#]*"' "$BUILD_DIR/$page/index.html" \
     | sed 's/.*href="//; s/"$//' || true)
   [ -n "$cards" ] || fail "$page/index.html has no card linking a model page"
   panels=$(grep -o 'class="measured-modal" id="measured-[^"]*"' "$BUILD_DIR/$page/index.html" | grep -c . || true)
