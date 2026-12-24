@@ -4811,19 +4811,37 @@ def _export_recipe_staged(
         )
     if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)
+    # The spec of the model a checkpoint trained on pictures or on audio clips is of: a bundle
+    # of one that takes both must carry both towers (`llm_images.MULTIMODAL_EXPORT_FLAGS`),
+    # whichever it was trained on, and is read back for both.
+    media_spec = request.picture or (
+        (llm_audio.audio_spec_for(request.model) or llm_images.GEMMA4_E2B)
+        if request.audio is not None
+        else None
+    )
     vision = None
-    if refused is None and request.images is not None:
+    if refused is None and media_spec is not None:
         refused, vision = _vision_carried(
             name,
             artifact,
-            request.images,
+            request.images
+            if request.images is not None
+            else {
+                "vision_tokens": media_spec.vision_tokens,
+                "template_sha256": request.audio["template_sha256"],  # type: ignore[index]
+            },
             repack.template,
-            request.picture or llm_images.GEMMA4_E2B,
+            media_spec,
             _kept_template(request.model),
         )
     audio = None
-    if refused is None and request.audio is not None:
-        refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
+    media_record = request.audio if request.audio is not None else request.images
+    if (
+        refused is None
+        and media_record is not None
+        and (request.audio is not None or (media_spec is not None and media_spec.takes_audio))
+    ):
+        refused, audio = _audio_carried(name, artifact, media_record, repack.template)
     if refused is None and weights is not None:
         # The file that ships holds GPTQ's integers, or it is not shipped. The comparison has
         # the GPTQ step's limit (none by default), apart from what the export used: a limit

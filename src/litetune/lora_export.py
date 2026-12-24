@@ -1661,12 +1661,7 @@ def base_media_flags(audio: bool) -> tuple[str, ...]:
     """
     if not audio:
         return llm_images.EXPORT_FLAGS
-    return (
-        "--task=multimodal_lm",
-        "--export_audio_encoder=True",
-        "--export_vision_encoder=True",
-        f"--gemma4_vision_max_soft_tokens={llm_images.VISION_TOKENS}",
-    )
+    return llm_images.MULTIMODAL_EXPORT_FLAGS
 
 
 def _through_export_hf(

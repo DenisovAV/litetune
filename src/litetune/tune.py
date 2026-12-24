@@ -67,21 +67,20 @@ from litetune.exits import read_returncode
 from litetune.llm_audio import (
     AUDIO_ATTENTION_SOURCE,
     AUDIO_CLIP_SOURCE,
-    AUDIO_FAMILY,
-    AUDIO_MODEL,
     AUDIO_ORDER,
+    AUDIO_SPECS,
     AUDIO_TOKEN,
     MAX_AUDIO_TOKENS,
     MICRO_BATCH,
-    in_audio_family,
-    is_audio_model,
+    audio_family_spec,
+    audio_models,
+    audio_spec_for,
     split_media_for,
 )
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
     GEMMA4_E2B,
-    IMAGE_FAMILY,
     PICTURE_SPECS,
     PROCESSOR_FILES,
     TEMPLATE_FILE,
@@ -611,17 +610,29 @@ def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
         "micro_batch_size": request.micro_batch_size,
     }
     reason = None
-    if not is_audio_model(request.model):
+    spec = audio_spec_for(request.model)
+    if spec is None:
+        kin = audio_family_spec(request.model)
         family = (
-            f" It is of {AUDIO_MODEL}'s family, and only that checkpoint's template, processor "
+            f" It is of {kin.model}'s family, and only that checkpoint's template, processor "
             "and audio tower are the ones this path was built and measured on; name it as "
-            f"--model {AUDIO_MODEL}"
-            if in_audio_family(request.model)
+            f"--model {kin.model}"
+            if kin is not None
             else ""
         )
         reason = (
-            f"the split's rows carry an audio clip, and {request.model} is not {AUDIO_MODEL}, "
-            f"the one model litetune trains on audio clips with text answers.{family}"
+            f"the split's rows carry an audio clip, and {request.model} is not "
+            f"{audio_models()}, the "
+            f"{'one model' if len(AUDIO_SPECS) == 1 else 'models'} litetune trains on audio "
+            f"clips with text answers.{family}"
+        )
+    elif spec is not GEMMA4_E2B and spec.model.casefold() != request.model.casefold():
+        # As for pictures (`_refuse_pictures_here`): a checkpoint's record names one base.
+        reason = (
+            f"the split's rows carry an audio clip, and {request.model} is a checkpoint trained "
+            f"from {spec.model}, not {spec.model} itself. litetune trains {spec.name} on audio "
+            f"clips from the base only, as the checkpoint it writes then records the base it "
+            f"was trained from; train again from --model {spec.model}"
         )
     elif request.method != "lora":
         reason = (
@@ -662,11 +673,11 @@ def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
     return Check.failed(AUDIO_CHECK, reason, observed=observed)
 
 
-def _trained_on(families: tuple[str, ...], media_family: str) -> tuple[str, ...]:
-    """Of `families`, whose base with LoRA slots keeps the encoder, the one this path
-    trains on that medium: Nemotron 3.5 Bolt E2B's base keeps both towers, but its
-    rows with a picture or a clip are refused (`llm_images.IMAGE_FAMILIES`)."""
-    return tuple(f for f in families if f == media_family) or ("no family",)
+def _trained_on(families: tuple[str, ...], specs: tuple[PictureSpec, ...]) -> tuple[str, ...]:
+    """Of `families`, whose base with LoRA slots keeps the encoder, those this path trains on
+    that medium: the families of `specs`."""
+    trained = {s.family for s in specs}
+    return tuple(f for f in families if f in trained) or ("no family",)
 
 
 def _refuse_adapter_delivery(
@@ -688,14 +699,14 @@ def _refuse_adapter_delivery(
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
             "trains pictures for a base with LoRA slots and a vision encoder only for "
-            f"{', '.join(_trained_on(models.lora_vision_base_families(), IMAGE_FAMILY))}; "
+            f"{', '.join(_trained_on(models.lora_vision_base_families(), PICTURE_SPECS))}; "
             "train pictures with --delivery merged"
         )
     elif audio and not (rules is not None and rules.lora_base_audio):
         reason = (
             "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
             "trains audio clips for a base with LoRA slots and an audio encoder only for "
-            f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_FAMILY))}; "
+            f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_SPECS))}; "
             "train audio clips with --delivery merged"
         )
     elif (revision_refusal := _adapter_revision_refusal(request)) is not None:
@@ -799,7 +810,9 @@ def _frozen_check(
         )
     frozen_parts = (
         "the vision and audio towers, their embedders and the token embeddings"
-        if spec is GEMMA4_E2B
+        if spec.takes_audio
+        else "the vision tower, its embedder and the token embeddings"
+        if spec.family.startswith("gemma-4")
         else "the vision tower, the projector and the token embeddings"
     )
     return Check.passed(
@@ -811,7 +824,7 @@ def _frozen_check(
     )
 
 
-def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
+def _audio_record_check(metrics: TrainingMetrics | None, spec: PictureSpec = GEMMA4_E2B) -> Check:
     """Whether the run's `audio` record is one `convert` and `verify` read.
 
     `llm_audio.record_problem` decides: the pinned template, the frozen tensors,
@@ -825,7 +838,7 @@ def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
             "the run reported no audio record, so whether the audio tower trained with a working "
             "attention mask is unknown",
         )
-    problem = audio_record_problem(record)
+    problem = audio_record_problem(record, spec)
     attention = record.get("attention") if isinstance(record, Mapping) else None
     observed = {"attention": dict(attention) if isinstance(attention, Mapping) else attention}
     if problem is not None:
@@ -4000,16 +4013,24 @@ class TuneRequest:
         """
         if not self.trains_audio:
             return None
+        spec = audio_spec_for(self.model) or GEMMA4_E2B
         return {
             "max_audio_tokens": MAX_AUDIO_TOKENS,
             "order": AUDIO_ORDER,
             "audio_token": AUDIO_TOKEN,
-            "template_repo": bundle_template_repo(self.model),
-            "template_revision": TEMPLATE_REVISION,
-            "template_sha256": TEMPLATE_SHA256,
+            "template_repo": spec.template_source or bundle_template_repo(self.model),
+            # Only where the spec carries the template itself, as `picture_spec` gives it.
+            **({"template_text": spec.template_text} if spec.template_text is not None else {}),
+            # Gemma 4 E2B's are the module constants, as they always were.
+            "template_revision": TEMPLATE_REVISION
+            if spec is GEMMA4_E2B
+            else spec.template_revision,
+            "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
             "template_file": TEMPLATE_FILE,
             "processor_files": list(PROCESSOR_FILES),
-            "frozen_prefixes": list(FROZEN_PREFIXES),
+            "frozen_prefixes": list(
+                FROZEN_PREFIXES if spec is GEMMA4_E2B else spec.frozen_prefixes
+            ),
         }
 
     def as_dict(
@@ -6822,9 +6843,10 @@ def _train(
         )
         events.check(frozen)
     if request.trains_audio and result.model_dir is not None:
-        frozen = result.checks.add(_frozen_check(result.metrics, audio=True))
+        audio_spec = audio_spec_for(request.model) or GEMMA4_E2B
+        frozen = result.checks.add(_frozen_check(result.metrics, audio=True, spec=audio_spec))
         events.check(frozen)
-        recorded = result.checks.add(_audio_record_check(result.metrics))
+        recorded = result.checks.add(_audio_record_check(result.metrics, audio_spec))
         events.check(recorded)
 
     if metrics_error and result.metrics is None:
