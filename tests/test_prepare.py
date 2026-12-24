@@ -1811,6 +1811,13 @@ def test_a_decision_split_for_an_unmeasured_family_is_written_with_a_limitation(
         ("openbmb/MiniCPM5-1B", "minicpm5", "openbmb/MiniCPM5-1B"),
         ("ibm-granite/granite-4.1-3b", "granite-4.1", "ibm-granite/granite-4.1-3b"),
         ("Qwen/Qwen3.5-2B", "qwen-3.5", "Qwen/Qwen3.5-0.8B"),
+        ("LiquidAI/LFM2.5-VL-450M", "lfm2.5-vl", "LiquidAI/LFM2.5-VL-450M"),
+        (
+            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            "smolvlm2",
+            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+        ),
+        ("OpenGVLab/InternVL3-1B-hf", "internvl3", "OpenGVLab/InternVL3-1B-hf"),
     ],
 )
 def test_a_decision_split_for_a_family_measured_on_one_task_says_which_models(
@@ -1823,7 +1830,12 @@ def test_a_decision_split_for_a_family_measured_on_one_task_says_which_models(
     )
 
     assert result.decision is not None
-    said = DECISION_FAMILY_MEASURED_ONCE.format(model=model, family=family, measured=measured)
+    # The three picture models were measured on 2026-12-24, the others on 2026-10-20.
+    day = "2026-12-24" if family in ("lfm2.5-vl", "smolvlm2", "internvl3") else "2026-10-20"
+    when = f'{day}; MEASUREMENTS.md, "Every family on emotion"'
+    said = DECISION_FAMILY_MEASURED_ONCE.format(
+        model=model, family=family, measured=measured, when=when
+    )
     assert said in result.limitations
     assert DECISION_FAMILY_UNMEASURED.format(model=model, family=family) not in result.limitations
 
