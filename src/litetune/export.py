@@ -692,7 +692,7 @@ class ExportRequest:
         # environment that has the image processor (`llm_images`). Those flags
         # are litetune's for it: a caller's own setting of one is refused, since
         # the bundle would then not be the model that was trained.
-        images, images_problem = _recorded_images(self.model)
+        images, images_problem = _recorded_images(self.model, self.base_model)
         media_flags: dict[str, str] = {}
         picture = llm_images.checkpoint_spec(self.model) if images is not None else None
         object.__setattr__(self, "_picture", picture)
@@ -1263,13 +1263,22 @@ class ExportRequest:
 # ---------------------------------------------------------------------------
 
 
-def _recorded_images(model: str) -> tuple[dict[str, Any] | None, str | None]:
+def _recorded_images(
+    model: str, base_model: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """The checkpoint's picture record, and why it cannot be exported from (`None`: it can).
 
     The record names the template `tune` trained on; a file that is missing or
     whose bytes are not the recorded ones is a problem `run_export` refuses on,
     since the bundle would carry a template the pictures were not trained with.
+    For a model whose GPTQ calibrates on pictures, what else says whether the
+    checkpoint was trained on them -- the template kept beside it, the
+    `train_config.json` that belongs to it -- is held to the record first
+    (`int4_gptq.picture_evidence_problem`): a bundle planned as text from a
+    record that lost its pictures would not take the pictures it was trained on.
+    `base_model` is `--base-model`.
     """
+    evidence = int4_gptq.picture_evidence(model, base_model)
     try:
         record = llm_images.image_record(model)
     except llm_images.ImageRowError as exc:
@@ -1280,13 +1289,24 @@ def _recorded_images(model: str) -> tuple[dict[str, Any] | None, str | None]:
         # checkpoint keeps a bundle template beside it: `tune` writes that file
         # only for a run on pictures, and exporting such a checkpoint as text
         # would make a bundle that cannot take the pictures it was trained on.
+        # So is one whose `train_config.json` records the pictures it was
+        # trained on.
         if llm_images.template_file(model).is_file():
             return None, (
                 f"{model} keeps {llm_images.TEMPLATE_FILE}, which `tune` writes for a run on "
                 f"pictures or audio, and its litetune.json cannot be read ({exc}), so how it was "
                 "trained on them is unknown"
             )
+        if evidence.config_says and evidence.config_images is not None:
+            return None, (
+                f"the {int4_gptq.TRAIN_CONFIG} beside {model} records the pictures it was "
+                f"trained on, and its litetune.json cannot be read ({exc}), so how it was "
+                "trained on them is unknown"
+            )
         return None, None
+    problem = int4_gptq.picture_evidence_problem(record, evidence)
+    if problem is not None:
+        return None, f"{model}: {problem}"
     if record is None:
         return None, None
     try:

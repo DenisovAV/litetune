@@ -851,7 +851,7 @@ class OnnxExportRequest:
         records beside it contradict, is the GPTQ step's to refuse; its environment is then the
         one a picture checkpoint's would be."""
         try:
-            pictures = int4_gptq.checkpoint_pictures(self.model)
+            pictures = int4_gptq.checkpoint_pictures(self.model, self.base_model)
         except int4_gptq.PictureRecordError:
             return envs.EXPORT_VISION
         return envs.EXPORT_VISION if pictures is not None else self.build_env
@@ -1211,6 +1211,47 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def picture_record_refusal(model: str, base_model: str | None = None) -> str | None:
+    """Why the picture record of the checkpoint at `model` does not hold for the files beside
+    it, or None, as `convert litertlm` holds it (`export._recorded_images`): a record that is not
+    one `tune` writes, records that disagree on whether it was trained on pictures
+    (`int4_gptq.picture_evidence_problem`), a kept template whose bytes are not the recorded
+    ones (`llm_images.checked_template`) and processor or tokenizer files that are not the
+    recorded ones (`llm_images.processor_mismatch`). Asked before anything is built: every
+    folder carries that processor and tokenizer, and `int4-tuned` calibrates and tunes through
+    them. The files are named by name alone, as the rest of a refusal names them."""
+    from litetune import llm_images
+
+    folder = str(Path(model))
+    shown = shareable_name(model)
+
+    def said(text: str) -> str:
+        return text.replace(folder, shown)
+
+    try:
+        record = llm_images.image_record(model)
+    except (OSError, ValueError) as exc:  # llm_images.ImageRowError among them
+        return said(f"its picture record cannot be read: {exc}")
+    problem = int4_gptq.picture_evidence_problem(
+        record, int4_gptq.picture_evidence(model, base_model)
+    )
+    if problem is not None:
+        return problem
+    if record is None:
+        return None
+    try:
+        llm_images.checked_template(model, record)
+        mismatch = llm_images.processor_mismatch(model, record)
+    except llm_images.ImageRowError as exc:
+        return said(str(exc))
+    except (OSError, ValueError) as exc:
+        return said(
+            "its processor files could not be compared with the ones `tune` recorded "
+            f"({type(exc).__name__}: {exc})"
+        )
+    return said(mismatch) if mismatch is not None else None
+
+
 def _normalised(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower())
 
@@ -1339,7 +1380,9 @@ def run_onnx_export(
     except (OSError, ValueError) as exc:
         return _refuse(result, events, f"its litetune.json cannot be read: {type(exc).__name__}")
     record = read[0] if read else None
-    refused = record_refusal(model, record)
+    refused = record_refusal(model, record) or picture_record_refusal(
+        request.model, request.base_model
+    )
     if refused:
         return _refuse(result, events, refused)
     rules, identity, refused = _identify(request)
@@ -1428,8 +1471,8 @@ def run_onnx_export(
         return result
     work: Path | None = None
     layout = layout_for(result.family)
-    # Made by `_own_parts` (`tempfile.mkdtemp`: a name no other run has), and removed when the
-    # run ends only once it is there.
+    # Made below (`tempfile.mkdtemp`: a name no other run has) for `_own_parts` to write into,
+    # and removed when the run ends only once it is there.
     parts: Path | None = None
     try:
         if TUNED_RECIPE in request.recipes:
@@ -1503,8 +1546,13 @@ def _run_parts_script(
     what to say when there is none)."""
     script, spec_path = work / PARTS_SCRIPT_NAME, work / f"{name}_spec.json"
     answer = work / f"{name}_answer.json"
-    script.write_text(PARTS_SOURCE, encoding="utf-8")
-    spec_path.write_text(json.dumps({**spec, "answer": str(answer)}), encoding="utf-8")
+    try:
+        # Written in the output directory, where the disk may be full: a script that could not
+        # be written is one that did not run, said as such.
+        script.write_text(PARTS_SOURCE, encoding="utf-8")
+        spec_path.write_text(json.dumps({**spec, "answer": str(answer)}), encoding="utf-8")
+    except OSError as exc:
+        return None, f"the script could not be written: {type(exc).__name__}: {exc}"
     try:
         proc = request.build_env.run(
             ["python", str(script), str(spec_path)],

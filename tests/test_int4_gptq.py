@@ -2841,9 +2841,26 @@ def test_gptq_takes_the_decoders_stack_when_a_tower_is_deeper(gptq_script_module
 
 
 def test_gptq_finds_no_stack_where_the_decoder_holds_none(gptq_script_module):
-    # A tower beside a decoder with no stack in it: not the tower in the decoder's place.
+    # A tower beside a decoder with no stack in it: not the tower in the decoder's place, and
+    # the decoder missed, which `main` ends unfinished rather than rounds.
     model = _Model(_stack(24), _Module(_Linear()))
     assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is True
+
+
+def test_gptq_finds_no_stack_where_get_decoder_gives_none(gptq_script_module):
+    model = _Model(_stack(24), None)
+    model.children_ = [model.children_[0]]
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is True
+
+
+def test_a_model_with_no_stack_anywhere_is_no_decoder_missed(gptq_script_module):
+    # Rounded to nearest, as it always was: GPTQ found nothing it applies to.
+    model = _Model(_Module(_Linear()), _Module(_Linear()))
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is False
+    assert gptq_script_module.decoder_missed(_Module(_Linear()), _FAKE_TORCH) is False
 
 
 def test_gptq_takes_the_longest_stack_without_a_decoder_to_ask(gptq_script_module):

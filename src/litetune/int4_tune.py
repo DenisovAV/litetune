@@ -239,7 +239,7 @@ def run_tune(
         return int4_gptq.unfinished("no calibration rows to tune on", gptq.calibration)
     trained = str(record_of or model)
     try:
-        pictures = int4_gptq.checkpoint_pictures(trained)
+        pictures = int4_gptq.checkpoint_pictures(trained, base_model)
     except int4_gptq.PictureRecordError as exc:
         return int4_gptq.unfinished(str(exc), gptq.calibration)
     if pictures is not None:

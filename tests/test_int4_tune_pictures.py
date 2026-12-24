@@ -430,3 +430,34 @@ def test_records_beside_that_are_not_objects_are_no_crash(tmp_path, held):
     assert int4_gptq.checkpoint_pictures(str(model)) is None
     request = OnnxExportRequest(model=str(model), output_dir=tmp_path / "o", recipes=("int4",))
     assert request.tuning_env is request.build_env
+
+
+def test_a_config_beside_that_contradicts_the_record_tunes_nothing(tmp_path):
+    from test_int4_gptq_pictures import _beside
+
+    beside = {**_beside(llm_images.LFM25_VL_450M), "vision_tokens": 81}
+    model, _ = _tuned(tmp_path, beside=beside)
+    weights = _spec_tuned(tmp_path, model, _picture_rows(tmp_path))
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert "records images.vision_tokens 81" in str(weights.reason)
+
+
+def test_the_tuning_reads_the_picture_evidence_with_its_base_model(tmp_path):
+    # A copy whose record names no model, its template kept: SmolVLM2's by `--base-model`, and
+    # its records then disagree, which the tuning refuses as the GPTQ step does.
+    model, _ = _tuned(
+        tmp_path,
+        "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+        pictures=False,
+        template=True,
+        records=False,
+    )
+    (model / "litetune.json").write_text(json.dumps({}), encoding="utf-8")
+    weights = _spec_tuned(
+        tmp_path,
+        model,
+        _picture_rows(tmp_path),
+        base_model="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    )
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert "disagrees on whether" in str(weights.reason)

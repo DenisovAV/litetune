@@ -962,8 +962,15 @@ def frozen_problem(frozen: Any, prefixes: Sequence[str] = FROZEN_PREFIXES) -> st
     empty = [p for p in prefixes if not isinstance(per_prefix[p], int) or per_prefix[p] < 1]
     if empty:
         return f"no tensor under {', '.join(empty)} was compared"
-    changed = list(frozen.get("changed") or [])
-    missing = list(frozen.get("missing") or [])
+    # Lists, as `tune` writes them: anything else is no record of what the merge left, and
+    # read as one (`list(1)`) it raised past every refusal of a record.
+    changed, missing = frozen.get("changed"), frozen.get("missing")
+    if not isinstance(changed, list) or not isinstance(missing, list):
+        return " and ".join(
+            f"'{key}' is {value!r}, not a list of tensors"
+            for key, value in (("changed", changed), ("missing", missing))
+            if not isinstance(value, list)
+        )
     if changed or missing:
         return (
             f"{len(changed)} tensor(s) changed and {len(missing)} went missing in the merge "

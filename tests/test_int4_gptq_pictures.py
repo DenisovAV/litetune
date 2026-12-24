@@ -199,10 +199,12 @@ def _main_with_pictures(
     processor_fails=False,
     model=None,
     torch_nn=None,
+    calibration=None,
 ):
     """main() up to rendering, with torch and transformers stand-ins; what it rendered with.
     `model`: what the model's load gives, a stand-in that stops at its first use by default;
-    `torch_nn`: the stand-in's `torch.nn`, for a run past rendering."""
+    `torch_nn`: the stand-in's `torch.nn`, for a run past rendering; `calibration`: what text
+    rows render to, where they render at all (they stop the run by default)."""
     seen = {}
 
     class Loaded:
@@ -248,7 +250,9 @@ def _main_with_pictures(
     transformers.AutoProcessor = ProcessorLoader
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "transformers", transformers)
-    monkeypatch.setattr(script, "calibration_ids", calibration_ids)
+    monkeypatch.setattr(
+        script, "calibration_ids", calibration_ids if calibration is None else calibration
+    )
     monkeypatch.setattr(script, "build_image_examples", build_image_examples)
     monkeypatch.setattr(script, "set_processor", lambda p, s: seen.setdefault("settings", s))
     monkeypatch.setattr(script, "picture_template", lambda model, images: "the bundle's")
@@ -431,6 +435,63 @@ def test_rows_that_do_not_run_through_the_model_export_nothing(script, tmp_path,
     assert report["reason"].startswith("the rows with a picture could not be run through the model")
 
 
+class _NoDecoder:
+    """A loaded model whose `get_decoder` gives nothing, with a stack elsewhere or none; the
+    stand-in tokenizer too (`_main_with_pictures` loads both with one loader)."""
+
+    chat_template = "t"
+    pad_token_id = 0
+
+    def __init__(self, decoder=None, stacks=()):
+        self.decoder, self.stacks = decoder, list(stacks)
+
+    def eval(self):
+        return self
+
+    def get_decoder(self):
+        return self.decoder
+
+    def modules(self):
+        yield self
+        yield from self.stacks
+
+
+class _ModuleList(list):
+    def modules(self):
+        yield self
+
+
+@pytest.mark.parametrize("asks", [True, False])
+def test_a_decoder_get_decoder_does_not_give_ends_unfinished_not_rounded(
+    script, tmp_path, monkeypatch, asks
+):
+    # Without `get_decoder` to ask, a model with no stack rounds to nearest as it always did.
+    model = (
+        _NoDecoder()
+        if asks
+        else types.SimpleNamespace(
+            chat_template="t", pad_token_id=0, eval=lambda: model, modules=lambda: iter(())
+        )
+    )
+    torch_nn = types.SimpleNamespace(Linear=_Linear, ModuleList=_ModuleList)
+    _, report = _main_with_pictures(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"batch": 8},
+        '{"prompt": "p", "completion": "c"}\n',
+        model=model,
+        torch_nn=torch_nn,
+        calibration=lambda *a: ([[1, 2, 3]] * 20, [3]),
+    )
+    if asks:
+        assert report["method"] == int4_gptq.GPTQ_UNFINISHED
+        assert "where the checkpoint's get_decoder() points" in report["reason"]
+    else:
+        assert report["method"] == int4_gptq.ROUND_TO_NEAREST
+        assert report["reason"] == "no stack of decoder layers was found in the checkpoint"
+
+
 # -- the host side: the picture spec from the checkpoint's own record -----------------------------
 
 _BASES = (
@@ -487,10 +548,33 @@ def _expected(spec):
     )
 
 
-def _tuned(tmp_path, base="LiquidAI/LFM2.5-VL-450M", pictures=True, beside=None, records=True):
+def _beside(spec):
+    """The `images` `tune` writes into train_config.json for a run on `spec`'s model: the settings
+    the record and the spec pin, and the metadata `UNPINNED_PICTURE_FIELDS` allows."""
+    from litetune.llm_images import PROCESSOR_FILES
+
+    return {
+        **_expected(spec),
+        "processor_files": list(PROCESSOR_FILES),
+        "frozen_prefixes": list(spec.frozen_prefixes),
+    }
+
+
+_SAID = object()
+
+
+def _tuned(
+    tmp_path,
+    base="LiquidAI/LFM2.5-VL-450M",
+    pictures=True,
+    beside=_SAID,
+    records=True,
+    template=None,
+):
     """A checkpoint `tune` wrote from `base`: its litetune.json, with the picture record when
-    `pictures`; with `records`, the tune.json and train_config.json beside it, the latter's
-    `images` `beside`."""
+    `pictures`, and the bundle template kept beside it when `template` (`pictures` unless named);
+    with `records`, the tune.json and train_config.json beside it, the latter's `images`
+    `beside` (what `tune` writes for the run unless named)."""
     from litetune import llm_images
 
     out = tmp_path / "tuned"
@@ -504,6 +588,10 @@ def _tuned(tmp_path, base="LiquidAI/LFM2.5-VL-450M", pictures=True, beside=None,
     (model / "config.json").write_text(
         json.dumps({"model_type": _MODEL_TYPES.get(base, "qwen3")}), encoding="utf-8"
     )
+    if (pictures if template is None else template) and spec is not None:
+        (model / llm_images.TEMPLATE_FILE).write_text("the template", encoding="utf-8")
+    if beside is _SAID:
+        beside = _beside(spec) if pictures and spec is not None else None
     split = tmp_path / "split" / "train.jsonl"
     split.parent.mkdir()
     split.write_text("{}\n", encoding="utf-8")
@@ -587,13 +675,35 @@ def test_the_picture_spec_comes_from_the_checkpoint_alone(tmp_path, base):
 
 
 @pytest.mark.parametrize("base", _BASES)
-def test_a_config_beside_that_agrees_may_add_to_the_spec(tmp_path, base):
+def test_a_config_beside_that_agrees_may_add_only_metadata_the_rows_are_not_rendered_by(
+    tmp_path, base
+):
     from litetune import llm_images
 
-    expected = _expected(llm_images.picture_spec_for(base))
-    beside = {**expected, "processor_files": ["a.json"]}
-    model, _ = _tuned(tmp_path, base, beside=beside)
-    assert int4_gptq.checkpoint_pictures(str(model)) == {**expected, "processor_files": ["a.json"]}
+    spec = llm_images.picture_spec_for(base)
+    expected = _expected(spec)
+    model, _ = _tuned(tmp_path, base, beside=_beside(spec))
+    # What `tune` writes beside the settings, for its merge and record: allowed, and not given
+    # to the rows.
+    assert int4_gptq.checkpoint_pictures(str(model)) == expected
+    assert set(_beside(spec)) - set(expected) == int4_gptq.UNPINNED_PICTURE_FIELDS
+
+
+@pytest.mark.parametrize("key", ["template_image", "answer_prefix", "vision_module"])
+def test_a_config_beside_that_adds_a_setting_the_record_does_not_pin_is_refused(tmp_path, key):
+    # LFM2.5-VL's spec gives none of these; a config beside it that does would render the rows
+    # by a setting nothing holds to the run (a `template_image` the template never writes fails
+    # every row with a picture).
+    from litetune import llm_images
+
+    spec = llm_images.LFM25_VL_450M
+    assert key not in _expected(spec)
+    model, _ = _tuned(tmp_path, beside={**_beside(spec), key: "absent-marker"})
+    with pytest.raises(int4_gptq.PictureRecordError, match=f"records images.{key}, which"):
+        int4_gptq.checkpoint_pictures(str(model))
+    weights = _run(tmp_path, model, _picture_rows(tmp_path))
+    assert weights.unfinished and f"images.{key}" in weights.reason
+    assert not (tmp_path / "work").exists()
 
 
 @pytest.mark.parametrize(
@@ -603,8 +713,7 @@ def test_a_config_beside_that_agrees_may_add_to_the_spec(tmp_path, base):
 def test_a_config_beside_that_contradicts_the_record_is_refused(tmp_path, key, value):
     from litetune import llm_images
 
-    expected = _expected(llm_images.LFM25_VL_450M)
-    model, _ = _tuned(tmp_path, beside={**expected, key: value})
+    model, _ = _tuned(tmp_path, beside={**_beside(llm_images.LFM25_VL_450M), key: value})
     with pytest.raises(int4_gptq.PictureRecordError, match=f"records images.{key} "):
         int4_gptq.checkpoint_pictures(str(model))
     weights = _run(tmp_path, model, _picture_rows(tmp_path))

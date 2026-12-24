@@ -59,14 +59,18 @@ import logging
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from litetune import envs, models
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
+
+if TYPE_CHECKING:
+    from litetune.llm_images import PictureSpec
 
 logger = logging.getLogger(__name__)
 
@@ -227,27 +231,181 @@ class PictureRecordError(ValueError):
     beside it say otherwise: its int4 is not made, rather than calibrated on text."""
 
 
-def checkpoint_pictures(model: str) -> dict[str, Any] | None:
+# What a `train_config.json` beside a picture checkpoint may hold under `images` beyond the
+# settings the record and the model's spec pin (`checkpoint_pictures`): what `tune` wrote there
+# for its own merge and record (`TuneRequest.picture_spec`), which no row is rendered by.
+# Anything else is refused: a setting the pinned spec does not give is one the rows would be
+# rendered by with nothing to hold it to.
+UNPINNED_PICTURE_FIELDS = frozenset({"processor_files", "frozen_prefixes"})
+
+
+def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None:
+    """The spec of a model whose GPTQ calibrates on pictures (`PictureSpec.gptq_pictures`) that
+    `model` is, by its record's base or its id, or `base_model` names, by id or family; else
+    None. Gemma 4 E2B's is not one: its GPTQ calibrates on its rows' text."""
+    from litetune import llm_images
+
+    for name in (model, base_model):
+        if not name:
+            continue
+        try:
+            spec = llm_images.picture_spec_for(name) or llm_images.image_family_spec(name)
+        except (OSError, ValueError):
+            spec = None
+        if spec is not None and spec.gptq_pictures:
+            return spec
+    return None
+
+
+@dataclass(frozen=True)
+class PictureEvidence:
+    """What says whether the checkpoint at `model` was trained on pictures, apart from its
+    `litetune.json` `images`: the bundle template `tune` keeps beside a picture run's
+    checkpoint (`llm_images.template_file`), the `images` of the `train_config.json` that
+    belongs to it (`_tune_records`; `None` there is a text run, absent is nothing said), and
+    the spec of a model whose GPTQ calibrates on pictures, where it is one."""
+
+    kept_template: bool
+    config_path: Path | None
+    config_images: Any
+    spec: PictureSpec | None
+
+    @property
+    def config_says(self) -> bool:
+        return self.config_path is not None
+
+    def of_pictures(self) -> list[str]:
+        """Each piece of this that says the checkpoint is of a picture run, said."""
+        from litetune import llm_images
+
+        said = []
+        if self.kept_template:
+            said.append(
+                f"it keeps {llm_images.TEMPLATE_FILE}, which `tune` writes for a run on "
+                "pictures or audio"
+            )
+        if self.config_says and self.config_images is not None:
+            said.append(f"the {TRAIN_CONFIG} beside it records 'images'")
+        if self.spec is not None:
+            said.append(f"it is of {self.spec.model}'s family, which `tune` trains on pictures")
+        return said
+
+
+def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
+    """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`."""
+    from litetune import llm_images
+
+    config_path: Path | None = None
+    config_images: Any = None
+    records, _ = _tune_records(Path(model))
+    for path, config in records:
+        if path.name == TRAIN_CONFIG and "images" in config:
+            config_path, config_images = path, config["images"]
+    return PictureEvidence(
+        kept_template=llm_images.template_file(model).is_file(),
+        config_path=config_path,
+        config_images=config_images,
+        spec=_gptq_picture_spec(model, base_model),
+    )
+
+
+def picture_evidence_problem(
+    record: Mapping[str, Any] | None, evidence: PictureEvidence
+) -> str | None:
+    """Why what is recorded of a checkpoint of a model whose GPTQ calibrates on pictures
+    disagrees on whether it was trained on them, or None: its `litetune.json` `images`
+    (`record`, read; None for none), the template kept beside it, and the `images` of the
+    `train_config.json` that belongs to it, where it says. For any other model, None: a kept
+    template there may be an audio run's (`llm_audio`), and its records are read as before."""
+    from litetune import llm_images
+
+    if evidence.spec is None:
+        return None
+    if evidence.config_says and not (
+        evidence.config_images is None or isinstance(evidence.config_images, dict)
+    ):
+        return (
+            f"the {TRAIN_CONFIG} beside the checkpoint records 'images' as "
+            f"{evidence.config_images!r}, neither the spec of a run on pictures nor null"
+        )
+    votes = [
+        (
+            f"its litetune.json {'records' if record is not None else 'records no'} 'images'",
+            record is not None,
+        ),
+        (
+            f"it {'keeps' if evidence.kept_template else 'keeps no'} {llm_images.TEMPLATE_FILE}",
+            evidence.kept_template,
+        ),
+    ]
+    if evidence.config_says:
+        votes.append(
+            (
+                f"the {TRAIN_CONFIG} beside it records 'images' as "
+                + (
+                    "the spec of a run on pictures"
+                    if evidence.config_images is not None
+                    else "null, as `tune` writes for a run on text"
+                ),
+                evidence.config_images is not None,
+            )
+        )
+    if len({pictures for _, pictures in votes}) == 1:
+        return None
+    return (
+        f"what is recorded of this {evidence.spec.model} checkpoint disagrees on whether it was "
+        f"trained on pictures: {'; '.join(said for said, _ in votes)}. Nothing says which to "
+        "read it as, so it is read as neither: convert the checkpoint with the records `tune` "
+        "wrote beside it"
+    )
+
+
+def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, Any] | None:
     """The picture spec the checkpoint at `model` was trained with, for a model whose GPTQ
     calibrates on pictures (`llm_images.PictureSpec.gptq_pictures`); None for any other, which
     calibrates on its rows' text. The GPTQ step and the tuning render rows with a picture by it,
-    as training did (`tune.build_image_examples`).
+    as training did (`tune.build_image_examples`). `base_model` is `--base-model`, which names
+    the model of a checkpoint whose path and records may not.
 
     Read where `convert` reads it: the checkpoint's own `litetune.json` `images`
     (`llm_images.image_record`, held to its model's spec) and that model's `PictureSpec`
     (`llm_images.checkpoint_spec`), whose `script` settings `tune` trained with
-    (`TuneRequest.picture_spec`). A `train_config.json` beside the checkpoint that belongs to it
-    may add settings, and only ones that agree: one that contradicts the record is refused
-    (`PictureRecordError`), as is a record that cannot be read.
+    (`TuneRequest.picture_spec`). Everything else that says whether it was trained on pictures
+    is read first (`picture_evidence`), and refused where it disagrees
+    (`picture_evidence_problem`, `PictureRecordError`), before text or pictures is chosen. A
+    `train_config.json` beside the checkpoint that belongs to it may repeat the settings, and
+    only ones that agree; beyond them it may hold `UNPINNED_PICTURE_FIELDS` alone, which are
+    not given to the rows. A record that cannot be read is refused, as is a `litetune.json`
+    that cannot be read beside any evidence of pictures; with none, the checkpoint is
+    calibrated on text, as before pictures were.
     """
     from litetune import llm_images
 
+    unreadable: Exception | None = None
     try:
         record = llm_images.image_record(model)
-    except (OSError, ValueError) as exc:  # llm_images.ImageRowError among them
+    except llm_images.ImageRowError as exc:
         raise PictureRecordError(
             f"{model}: its picture record could not be read ({type(exc).__name__}: {exc})"
         ) from exc
+    except (OSError, ValueError) as exc:
+        record, unreadable = None, exc
+    evidence = picture_evidence(model, base_model)
+    if unreadable is not None:
+        said = evidence.of_pictures()
+        if not said:
+            # A text checkpoint whose record is unreadable: its rows are calibrated as text
+            # rows always were, the record's fault reported where it always was
+            # (`models.provenance_error`).
+            return None
+        raise PictureRecordError(
+            f"{model}: its litetune.json could not be read ({type(unreadable).__name__}: "
+            f"{unreadable}), and {'; '.join(said)}: whether and how it was trained on pictures "
+            "is unknown"
+        )
+    problem = picture_evidence_problem(record, evidence)
+    if problem is not None:
+        raise PictureRecordError(f"{model}: {problem}")
     if record is None:
         return None
     spec = llm_images.checkpoint_spec(model)
@@ -266,18 +424,9 @@ def checkpoint_pictures(model: str) -> dict[str, Any] | None:
             }
         )
     )
-    records, _ = _tune_records(Path(model))
-    for path, config in records:
-        if path.name != TRAIN_CONFIG:
-            continue
-        beside = config.get("images")
-        if beside is None:
-            continue
-        if not isinstance(beside, dict):
-            raise PictureRecordError(
-                f"{path} records 'images' as {beside!r}, and {model}'s litetune.json records "
-                "that it was trained on pictures"
-            )
+    beside = evidence.config_images
+    if evidence.config_path is not None and isinstance(beside, dict):
+        path = evidence.config_path
         for key in sorted(set(beside) & set(built)):
             if beside[key] != built[key]:
                 raise PictureRecordError(
@@ -285,7 +434,13 @@ def checkpoint_pictures(model: str) -> dict[str, Any] | None:
                     f"and {spec.model}'s picture spec give {built[key]!r}: the records beside "
                     "the checkpoint are not of the run that wrote it"
                 )
-        built = {**beside, **built}
+        unpinned = sorted(set(beside) - set(built) - UNPINNED_PICTURE_FIELDS)
+        if unpinned:
+            raise PictureRecordError(
+                f"{path} records images.{', images.'.join(unpinned)}, which neither {model}'s "
+                f"litetune.json nor {spec.model}'s picture spec gives: the rows would be "
+                "rendered by settings nothing holds to the run that wrote the checkpoint"
+            )
     return built
 
 
@@ -589,7 +744,7 @@ def run_gptq(
         return rounded(f"no calibration rows: {source.detail}", source)
     trained = str(record_of or model)
     try:
-        pictures = checkpoint_pictures(trained)
+        pictures = checkpoint_pictures(trained, base_model)
     except PictureRecordError as exc:
         return unfinished(str(exc), source)
     if pictures is not None:
@@ -1390,27 +1545,42 @@ def model_inputs(torch, chunk, pad):
     return {"input_ids": ids, "attention_mask": mask}, mask
 
 
+def layer_stacks(modules, torch):
+    "Each `ModuleList` of more than one layer among `modules` whose every layer holds a fully "
+    "connected weight."
+    linear = torch.nn.Linear
+    return [
+        module
+        for module in modules
+        if isinstance(module, torch.nn.ModuleList) and len(module) > 1
+        and all(any(isinstance(m, linear) for m in child.modules()) for child in module)
+    ]
+
+
 def decoder_layers(model, torch):
     "The decoder stack GPTQ puts on the grid: the longest `ModuleList` of layers that hold fully "
     "connected weights, inside the module transformers' `get_decoder` returns where the model has "
     "one; None where there is none. A vision tower is such a stack too, as deep as the decoder "
     "or deeper: InternVL3-1B's InternViT has 24 layers, as its Qwen2 decoder has, and comes "
     "first; taken, GPTQ put the tower on the grid and left the decoder float (2026-12-23)."
-    inside = None
     if hasattr(model, "get_decoder"):
         decoder = model.get_decoder()
-        inside = {id(m) for m in decoder.modules()} if decoder is not None else set()
-    stacks = []
-    for module in model.modules():
-        if inside is not None and id(module) not in inside:
-            continue
-        if isinstance(module, torch.nn.ModuleList) and len(module) > 1:
-            linear = torch.nn.Linear
-            if all(any(isinstance(m, linear) for m in child.modules()) for child in module):
-                stacks.append(module)
+        stacks = layer_stacks(decoder.modules(), torch) if decoder is not None else []
+    else:
+        stacks = layer_stacks(model.modules(), torch)
     if not stacks:
         return None
     return max(stacks, key=len)
+
+
+def decoder_missed(model, torch):
+    "Whether `decoder_layers` found no stack because `get_decoder` gave no module, or one that "
+    "holds none where the model holds one elsewhere (a vision tower's): the decoder was not "
+    "found, which is no finding that the checkpoint has no stack GPTQ applies to. A model with "
+    "no stack anywhere is not this, and is rounded to nearest as it always was."
+    if not hasattr(model, "get_decoder"):
+        return False
+    return model.get_decoder() is None or bool(layer_stacks(model.modules(), torch))
 
 
 def digest(array):
@@ -1551,6 +1721,10 @@ def main(spec_path, result_path):
             yield model_inputs(torch, calib[i : i + spec["batch"]], pad)
 
     layers = decoder_layers(model, torch)
+    if layers is None and decoder_missed(model, torch):
+        unfinished("no stack of decoder layers was found where the checkpoint's get_decoder() "
+                   "points (it gave no module, or one without a stack where the checkpoint holds "
+                   "one elsewhere): its decoder was not found")
     if layers is None:
         rounded("no stack of decoder layers was found in the checkpoint")
     head = model.get_output_embeddings()
