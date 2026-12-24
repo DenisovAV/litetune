@@ -211,7 +211,7 @@ What each path accepts, as the code stands; the columns and the conditions are e
 
 Tool calls through the runtime (`--declarations`): FunctionGemma, Gemma 4 E2B, E4B and 31B,
 Nemotron 3.5 Bolt E2B and E4B, Qwen3, Qwen2.5, Qwen 3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5 350M, 1.2B
-Instruct and 1.2B Thinking, and LFM2 700M, 2.6B and 2.6B Exp. The other rows record no call
+Instruct and 1.2B Thinking, LFM2 700M, 2.6B and 2.6B Exp, and LFM2.5 VL 450M on text rows. The other rows record no call
 format: [Tool calling through the runtime][tasks/tool-calling-through-the-runtime].
 
 A robot policy is not a language model: what each path takes is under

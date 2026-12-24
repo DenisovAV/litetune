@@ -3209,6 +3209,34 @@ at int8, gave the same text on all 600 rows either way, and the same text as tha
 section's run on all 600 (0.7533 against 0.7533); LFM2-700M untuned, at int8, the same
 text on all 600 rows either way.
 
+**LFM2.5-VL-450M's text rows.** `LiquidAI/LFM2.5-VL-450M` (at fc6221ca), LoRA-tuned on the
+same rows, split and seven declarations in `runtime_rendered` (rank 16, 1 epoch, float32, max
+sequence 1024, 725 steps, on an Apple M5 Pro's GPU through MPS), trained and converted through
+the template every LFM2.5-VL-450M bundle carries
+(`litert-lm-v0.20.0-lfm2-vl-litetune.jinja`: LFM2.5-350M's packaged template with one more edit,
+a message's content read as a string as well as a list of parts). Converted at fp32, int8 and
+int4 (`dynamic_wi4b32_afp32`, by GPTQ on 256 rows of the training split, no layer rounded to
+nearest), each a text-only bundle typed `lfm2`, and measured through
+`create_conversation(tools=...)` on LiteRT-LM 0.21.0 on the same Mac, its CPU and, for int8, its
+GPU, against the tuned checkpoint in float32 in transformers on MPS, 2026-12-24. The rendering
+check found identical token ids on all 640 prompts in every run, and the runtime replied to
+every prompt.
+
+| | exact match | tool name | cost |
+|---|---|---|---|
+| Float reference | 0.9266 ±0.0202 | 0.9984 | |
+| fp32, CPU | 0.9266 | 0.9984 | 0.0000 *(no discordant row)* |
+| int8, CPU | 0.9250 | 0.9984 | +0.0016 ±0.0053 *(3 discordant)* |
+| int8, GPU | 0.9266 | 0.9984 | 0.0000 ±0.0047 *(2 discordant)* |
+| int4 (GPTQ), CPU | 0.9156 | 0.9891 | +0.0109 ±0.0110 *(13 discordant)* |
+
+None of these costs is resolved. With constrained decoding on, LiteRT-LM 0.21.0's LFM2 reader
+logs a warning and decodes without a grammar, so `verify` measures the grammar-off mode only.
+The same template renders a picture row as the checkpoint's own does: the beans run of
+[LFM2.5-VL-450M on beans pictures](#lfm25-vl-450m-on-beans-pictures) trained again through it
+ended on the same loss to every printed digit (0.05577095433492965), and its int8 bundle
+answered the first 20 held-out pictures as transformers did (0.7000 both, no discordant row).
+
 ## Qwen3 and Qwen2.5 through the runtime's tool path
 
 `Qwen/Qwen3-0.6B` at `c1899de` and `Qwen/Qwen2.5-0.5B-Instruct` at `7ae5576`,
@@ -6320,6 +6348,11 @@ picture. Tune took 11 m 55 s (218 steps); convert 80 s, a 531,155,136-byte bundl
 | Mac GPU text, CPU vision | 0.8267 | 0.8300 | −0.0033 ±0.0196, 9 discordant, unresolved |
 
 All 300 prompts rendered to the same token ids on both sides.
+
+These runs trained through the checkpoint's own chat template (sha256 309e586e…). Its picture rows now train
+through the template every LFM2.5-VL-450M bundle carries, which renders them the same: the tune above,
+run again through it, ended on the same loss to every printed digit, 0.05577095433492965
+([text rows](#lfm2-and-lfm25-through-the-runtimes-tool-path)).
 
 `--recipe int4` ran GPTQ on 256 of the training rows (76,528 tokens) in 1,161 s on the Mac's CPU
 and rounded no layer to nearest; the bundle check found its 93 int4 weights to be the 93 GPTQ

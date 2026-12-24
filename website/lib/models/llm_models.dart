@@ -568,7 +568,8 @@ class LlmModels extends StatelessComponent {
           'on rows with a picture, LoRA on the text decoder and the vision '
           'tower frozen, and converts it with its vision encoder to an lfm2 '
           'bundle and to an ONNX folder; every picture is resized to 512 x 512 '
-          'and read as 256 soft tokens.',
+          'and read as 256 soft tokens. Tuned on text rows, it takes tool calls '
+          'through LiteRT-LM.',
       hubId: 'LiquidAI/LFM2.5-VL-450M',
       revision: 'fc6221ca',
       anchor: _lfmVl,
