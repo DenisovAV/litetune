@@ -653,3 +653,15 @@ def test_tune_and_prepare_read_smolvlm2s_turn_opening_for_it_only(tmp_path):
     with pytest.raises(PrepareError, match="1 prompt"):
         _refuse_mixed_prompt_modes(tmp_path / "t.jsonl", rows, "smolvlm2")
     _refuse_mixed_prompt_modes(tmp_path / "t.jsonl", rows, "qwen-3")
+
+
+def test_a_verify_run_scores_under_its_references_family(monkeypatch):
+    from types import SimpleNamespace
+
+    from litetune import metrics, verify
+
+    monkeypatch.setattr(verify, "_verify_artifact", lambda *a: metrics.active_terminators())
+    smol = verify._run_verify(SimpleNamespace(reference=SMOL))
+    qwen = verify._run_verify(SimpleNamespace(reference="Qwen/Qwen3-0.6B"))
+    assert "<end_of_utterance>" in smol and "<end_of_utterance>" not in qwen
+    assert "<end_of_utterance>" not in metrics.active_terminators()

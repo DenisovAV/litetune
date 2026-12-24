@@ -2475,9 +2475,6 @@ def run_verify(
             logger.warning(
                 "no engine cache folder could be made; engines load without one", exc_info=True
             )
-        # The reference's family's own turn markers end an answer too (SmolVLM2's
-        # `<end_of_utterance>`); every other family's generations are scored as they were.
-        stack.enter_context(metrics.terminators_of(_scored_family(request.reference)))
         return _run_verify(request, events, backends)
 
 
@@ -2492,6 +2489,18 @@ def _scored_family(reference: str) -> str | None:
 
 
 def _run_verify(
+    request: VerifyRequest,
+    events: EventStream | None = None,
+    backends: BackendPair | None = None,
+) -> VerifyResult:
+    """`_verify_artifact`, its generations scored as its reference's family ends an answer: that
+    family's own markers (SmolVLM2's `<end_of_utterance>`, `metrics.FAMILY_TERMINATORS`) end
+    one too, and every other family's generations are scored as they were."""
+    with metrics.terminators_of(_scored_family(request.reference)):
+        return _verify_artifact(request, events, backends)
+
+
+def _verify_artifact(
     request: VerifyRequest,
     events: EventStream | None = None,
     backends: BackendPair | None = None,
