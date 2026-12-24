@@ -347,13 +347,14 @@
   ([int4 by GPTQ](formats.md#int4-by-gptq)).
 - **The NPU path is unchanged.** `--npu --recipe int4` is channelwise w4a16, built by the
   NPU exporter, and gets no GPTQ.
-- **`int4-tuned` helps where `int4` costs something, and not otherwise.** On seven
+- **`int4-tuned` helps where `int4` costs something, and not otherwise.** On eight
   checkpoints, one task and one tuning run each, it removed `int4`'s resolved cost on Gemma 4
   E2B (as a `.litertlm`) and on gemma-3-270m-it and Qwen2.5-0.5B-Instruct (as ONNX folders).
   Where `int4` already cost nothing that resolves (Nemotron 3.5 Bolt E2B and E4B, Gemma 4 E4B, a
-  Gemma 4 E2B tuned on pictures) it gained nothing that resolves. On Gemma 4 E4B and the
-  pictures checkpoint its own cost resolved, by 0.0117 and 0.0200, though on the same rows it
-  did not separate from `int4`'s
+  Gemma 4 E2B tuned on pictures, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B as `.litertlm` files,
+  Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
+  `.litertlm` its own cost resolved, by 0.0200 on 300 rows, though on the same rows it did not
+  separate from `int4`'s
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). A checkpoint trained
   on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it.
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The

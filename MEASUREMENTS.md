@@ -2723,35 +2723,44 @@ verifies ran on LiteRT-LM 0.21.0's CPU backend.
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
 |---|---|---|---|---|---|---|---|
-| Gemma 4 E2B | 0.7700 | 0.7467 | **+0.0233** ±0.0131 *(resolved, 16 discordant)* | 0.7750 | −0.0050 ±0.0135 *(17)* | **+0.0283** ±0.0150 *(resolved, 21)* | 0.1099 → 0.0229 |
-| Nemotron 3.5 Bolt E2B | 0.7900 | 0.7800 | +0.0100 ±0.0185 *(32)* | 0.7883 | +0.0017 ±0.0135 *(17)* | +0.0083 ±0.0193 *(35)* | 0.1559 → 0.0222 |
-| Gemma 4 E4B | 0.8050 | 0.8000 | +0.0050 ±0.0127 *(15)* | 0.7933 | **+0.0117** ±0.0108 *(resolved, 11)* | −0.0067 ±0.0113 *(12)* | 0.0878 → 0.0197 |
-| Nemotron 3.5 Bolt E4B | 0.8233 | 0.8167 | +0.0067 ±0.0122 *(14)* | 0.8233 | +0.0000 ±0.0065 *(4)* | +0.0067 ±0.0113 *(12)* | 0.1167 → 0.0191 |
+| Gemma 4 E2B | 0.7700 | 0.7467 | **+0.0233** ±0.0131 *(resolved, 16 discordant)* | 0.7717 | −0.0017 ±0.0142 *(19)* | **+0.0250** ±0.0150 *(resolved, 21)* | 0.1099 → 0.0240 |
+| Nemotron 3.5 Bolt E2B | 0.7900 | 0.7800 | +0.0100 ±0.0185 *(32)* | 0.7967 | −0.0067 ±0.0113 *(12)* | +0.0167 ±0.0179 *(30)* | 0.1559 → 0.0223 |
+| Gemma 4 E4B | 0.8050 | 0.8000 | +0.0050 ±0.0127 *(15)* | 0.8017 | +0.0033 ±0.0113 *(12)* | +0.0017 ±0.0127 *(15)* | 0.0878 → 0.0202 |
+| Nemotron 3.5 Bolt E4B | 0.8233 | 0.8167 | +0.0067 ±0.0122 *(14)* | 0.8133 | +0.0100 ±0.0103 *(10)* | −0.0033 ±0.0122 *(14)* | 0.1167 → 0.0192 |
 
 Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
 [Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
-GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the text of its rows, and the tuning fits on the same text,
-without the pictures:
+GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the
+text of its rows, and the tuning fits on the same text, without the pictures:
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
 |---|---|---|---|---|---|---|---|
-| Gemma 4 E2B, beans | 0.9600 | 0.9467 | +0.0133 ±0.0160 *(6)* | 0.9400 | **+0.0200** ±0.0185 *(resolved, 8)* | −0.0067 ±0.0160 *(6)* | 0.1039 → 0.0108 |
+| Gemma 4 E2B, beans | 0.9600 | 0.9467 | +0.0133 ±0.0160 *(6)* | 0.9500 | +0.0100 ±0.0173 *(7)* | +0.0033 ±0.0146 *(5)* | 0.1039 → 0.0108 |
 
 Tuning helped where int4 cost something: on Gemma 4 E2B int4's cost resolved and
 int4-tuned's did not, and the tuned file beat int4 on the same rows. Where int4 already cost
-nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), tuning gained nothing
-that resolves. On Gemma 4 E4B and on the beans checkpoint the tuned file's own cost resolved,
-by 0.0117 on 11 discordant rows and by 0.0200 on 8, though the held-back KL fell to a quarter
-and to a tenth; against int4 on the same rows neither pair separates.
+nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), neither did
+int4-tuned, and tuning gained nothing that resolves against int4.
 
-The E2B bundles, int4 and int4-tuned, are 2,840,468,400 bytes each. On both E4B checkpoints int4's
-is 4,588,444,592 bytes and int4-tuned's 4,588,460,976; where the 16,384 bytes come from was not
-looked into. The beans bundles are 3,012,972,288 bytes each.
+The int4-tuned bundles are 2,840,501,168 bytes on the E2B checkpoints, 4,588,493,744 on the E4B
+ones and 3,013,005,056 on the beans one, against int4's 2,840,468,400, 4,588,444,592 and
+3,012,972,288; where the 32,768 and 49,152 bytes come from was not looked into.
 Each bundle check found the bundle's int4 weights to be the ones the tuning wrote: 277 on the
 E2B checkpoints and 344 on E4B. The tuning trained every such weight's block scales and 227
-norms on E2B, 278 on E4B, in 400 steps. The step kept was 400 on Gemma 4 E2B and E4B, 360 on
-Bolt E4B and the beans checkpoint, and 320 on Bolt E2B. The tuning step took 36 to 52 min on
-the A100 per checkpoint.
+norms on E2B, 278 on E4B, in 400 steps. The step kept was 360 on Gemma 4 E2B and the beans
+checkpoint and 400 on the others. The tuning step took 38 min on each E2B checkpoint and 54 to
+55 min on each E4B one, on the A100.
+
+Qwen2.5-0.5B-Instruct tuned on banking77 (the checkpoint of the ONNX table below, its 600 rows):
+both bundles were built by one `convert litertlm --recipe int4 --recipe int4-tuned` on a Mac
+(the tuning on its GPU through MPS) and verified on the Xeon machines above.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | 0.7633 | 0.7533 | +0.0100 ±0.0153 *(22)* | 0.7550 | +0.0083 ±0.0108 *(11)* | +0.0017 ±0.0127 *(15)* | 0.2259 → 0.0257 |
+
+Its bundle check found the 169 int4 weights the tuning wrote, with 49 norms and 72 biases; the
+step kept was 400.
 
 Qwen3.5-0.8B tuned on banking77 (the checkpoint of
 [Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders), its 300 held-out rows). One `convert

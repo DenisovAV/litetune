@@ -439,6 +439,8 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   with its integers by GPTQ on the builder's grid (4 bits, blocks of 32, a zero point each),
   tuned on a GPU as for a `.litertlm` ([above](#int4-tuned-gptqs-int4-tuned-on-a-gpu)), the
   student's inputs int8 in blocks of 32 as onnxruntime's CPU provider computes MatMulNBits.
+  A weight the builder keeps in float at every precision (Qwen 3.5's linear-attention gates,
+  `in_proj_a` and `in_proj_b`) is left out of GPTQ and the tuning, as the folder computes it.
   The CUDA and WebGPU folders hold the same tuned values, and compute their inputs otherwise
   (CUDA in float16; WebGPU in float, or in int8 per 128 values); their checks say so. The
   builder builds `int4`'s graph, and convert writes the tuned codes, scales, zero points, norms
