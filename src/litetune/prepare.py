@@ -1293,7 +1293,8 @@ def refuse_calls_without_declarations(rows: Sequence[Row], base_model: str) -> N
     renders, reason = renders_declarations_for(base_model)
     if not renders:
         return
-    if prompt_evidence([row.prompt for row in rows]).mode is not PromptMode.RUNTIME_RENDERED:
+    prompts = [row.prompt for row in rows]
+    if prompt_evidence(prompts, _family_of(base_model)).mode is not PromptMode.RUNTIME_RENDERED:
         return
     for row in rows:
         if isinstance(row.target, ToolCall):
@@ -1567,7 +1568,14 @@ def _refuse_disagreeing_answers(path: Path, rows: Sequence[Row], *, calls_read: 
             raise PrepareError(f"{path}:{row.lineno}: {problem}")
 
 
-def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row]) -> None:
+def _family_of(model: str | None) -> str | None:
+    """The family of `model`, whose own turn openings the prompts are read with
+    (`prompt_mode.FAMILY_TURN_OPENINGS`); None without a model or a rule for it."""
+    rules = identify(model) if model else None
+    return rules.family if rules is not None else None
+
+
+def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row], family: str | None = None) -> None:
     """Refuse prompts that mix rendered and bare text, as `tune` refuses them, in its words.
 
     `prepare` takes no `--prompt-mode`, so this is `tune.decide_prompt_mode`
@@ -1577,7 +1585,10 @@ def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row]) -> None:
 
     try:
         decide_prompt_mode(
-            [row.prompt for row in rows], None, where=[f"{path}:{row.lineno}" for row in rows]
+            [row.prompt for row in rows],
+            None,
+            where=[f"{path}:{row.lineno}" for row in rows],
+            family=family,
         )
     except TuneError as exc:
         raise PrepareError(
@@ -4750,9 +4761,10 @@ def _prepare(
         rows = _rows_from(request.data, objects, wire)
         # Before the media are located or opened: `tune` refuses such a split
         # before training, and with these words.
-        _refuse_mixed_prompt_modes(request.data, rows)
+        family = _family_of(request.base_model)
+        _refuse_mixed_prompt_modes(request.data, rows, family)
         if llm_images:
-            if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
+            if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
                     "these rows give pictures, and their prompts already carry turn markers. A "
                     "picture goes into the prompt through the template the runtime renders, so "
@@ -4780,7 +4792,7 @@ def _prepare(
                     request.images or PillowImageInspector(env=envs.TRAIN_VISION),
                 )
         if llm_audio:
-            if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
+            if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
                     "these rows give audio clips, and their prompts already carry turn markers. "
                     "A clip goes into the prompt through the template the runtime renders, so "
@@ -4801,7 +4813,7 @@ def _prepare(
     # never offer is a row that cannot be trained, and saying so after a split
     # has been written means the caller re-runs the stage to learn it.
     declarations_sha256 = None
-    evidence = prompt_evidence([row.prompt for row in rows]).mode
+    evidence = prompt_evidence([row.prompt for row in rows], _family_of(request.base_model)).mode
     tune_read_the_calls = False
     if request.base_model is not None and not embedding and evidence is not None:
         tune_read_the_calls = _refuse_what_tune_refuses(request, request.base_model, evidence, rows)

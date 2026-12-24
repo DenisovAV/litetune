@@ -102,7 +102,6 @@ from litetune.liveness import (
 from litetune.metrics import (
     REASONING_BLOCKS,
     SCORERS,
-    TERMINATORS,
     Difference,
     Proportion,
     QualityMetrics,
@@ -1782,6 +1781,7 @@ def _resolve_mode(request: VerifyRequest, split: Split) -> PromptModeDecision:
         declared=request.prompt_mode,
         contract=contract_mode,
         recorded=recorded_prompt_mode(request.reference),
+        family=rules.family if (rules := models.identify(request.reference)) is not None else None,
     )
 
 
@@ -1957,7 +1957,7 @@ class _Run:
             "harness": {
                 "decode_requested": self.request.decode.as_dict(),
                 "liveness_thresholds": self.request.thresholds.as_dict(),
-                "terminators": list(TERMINATORS),
+                "terminators": list(metrics.active_terminators()),
                 # Reasoning through the last closing marker is removed from both
                 # sides before scoring. Recorded for the same reason: two runs
                 # that removed different markers scored different text.
@@ -2475,7 +2475,20 @@ def run_verify(
             logger.warning(
                 "no engine cache folder could be made; engines load without one", exc_info=True
             )
+        # The reference's family's own turn markers end an answer too (SmolVLM2's
+        # `<end_of_utterance>`); every other family's generations are scored as they were.
+        stack.enter_context(metrics.terminators_of(_scored_family(request.reference)))
         return _run_verify(request, events, backends)
+
+
+def _scored_family(reference: str) -> str | None:
+    """The family whose generations a run scores (`metrics.terminators_of`): the reference's,
+    or None where litetune has no rule for it or cannot read what it is."""
+    try:
+        rules = models.identify(reference)
+    except (OSError, ValueError):
+        return None
+    return rules.family if rules is not None else None
 
 
 def _run_verify(
@@ -3529,7 +3542,7 @@ def _run_verify(
                         "unterminated": unterminated,
                         "unterminated_share": round(share, 6),
                         "threshold": request.thresholds.max_unterminated_share,
-                        "terminators": list(TERMINATORS),
+                        "terminators": list(metrics.active_terminators()),
                         "first_unrecognised_tail": unrecognised[-24:],
                     },
                 )

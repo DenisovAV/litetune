@@ -519,6 +519,20 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
             f"{'one model' if len(PICTURE_SPECS) == 1 else 'models'} litetune trains on "
             f"pictures with text answers.{family}"
         )
+    elif spec is not GEMMA4_E2B and spec.model.casefold() != request.model.casefold():
+        # A checkpoint of litetune's own, which its record names `spec.model` the base of. The
+        # new checkpoint's record would name this one's path as its base, and every stage after
+        # `tune` reads a picture checkpoint's model through one record only
+        # (`llm_images.named_model`): `convert` would read it against Gemma 4 E2B's spec, with
+        # Gemma 4's flags and no vision extension, and once the first checkpoint moved, its
+        # record would not pass. Gemma 4 E2B, the spec a record without a model is read
+        # against, trains from its own checkpoints as it did.
+        reason = (
+            f"the split's rows carry a picture, and {request.model} is a checkpoint trained from "
+            f"{spec.model}, not {spec.model} itself. litetune trains {spec.name} on pictures "
+            f"from the base only, as the checkpoint it writes then records the base it was "
+            f"trained from; train again from --model {spec.model}"
+        )
     elif request.method != "lora":
         reason = (
             f"the split's rows carry a picture, and --method {request.method} was asked. litetune "
@@ -3369,15 +3383,17 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 
 
-def _mixed_split_fix(prompts: Sequence[str], where: Sequence[str] | None) -> str:
+def _mixed_split_fix(
+    prompts: Sequence[str], where: Sequence[str] | None, family: str | None = None
+) -> str:
     """How to make a split that mixes rendered and bare prompts one convention, naming rows.
 
     `where` names each prompt's row (`path:line`); without it the rows are
     counted from one.
     """
     names = list(where) if where is not None else [f"row {i}" for i in range(1, len(prompts) + 1)]
-    rendered = [names[i] for i, p in enumerate(prompts) if rendered_markers(p)]
-    bare = [names[i] for i, p in enumerate(prompts) if not rendered_markers(p)]
+    rendered = [names[i] for i, p in enumerate(prompts) if rendered_markers(p, family)]
+    bare = [names[i] for i, p in enumerate(prompts) if not rendered_markers(p, family)]
     return (
         f"{len(rendered)} prompt(s) carry control tokens, the first at {rendered[0]}, and "
         f"{len(bare)} do not, the first at {bare[0]}. Render every prompt the same way: take the "
@@ -3392,6 +3408,7 @@ def decide_prompt_mode(
     declared: PromptMode | None,
     force: bool = False,
     where: Sequence[str] | None = None,
+    family: str | None = None,
 ) -> PromptModeDecision:
     """Which convention this run trains under. Raises `TuneError` rather than guess.
 
@@ -3406,9 +3423,10 @@ def decide_prompt_mode(
     runtime_rendered wraps the rendered ones in the template a second time. The
     check reads turn markers in the prompts (`rendered_markers`); it cannot see
     how an application will call the model, which is what `force` is for.
-    `where` names each prompt's row in a refusal (`path:line`).
+    `where` names each prompt's row in a refusal (`path:line`). `family` is the
+    model's, whose own turn openings are read too (`prompt_mode.FAMILY_TURN_OPENINGS`).
     """
-    evidence = prompt_evidence(prompts)
+    evidence = prompt_evidence(prompts, family)
     found = ", ".join(evidence.markers) if evidence.markers else "none"
     observed = (
         f"{evidence.share:.0%} of {evidence.count} training prompts contain control tokens "
@@ -3417,7 +3435,7 @@ def decide_prompt_mode(
 
     # Row by row, not by share: one rendered prompt among nine bare ones trains
     # twice-wrapped under runtime_rendered all the same.
-    rendered_rows = sum(1 for prompt in prompts if rendered_markers(prompt))
+    rendered_rows = sum(1 for prompt in prompts if rendered_markers(prompt, family))
     mixed_split = 0 < rendered_rows < len(prompts)
     unanimous = PromptMode.PRERENDERED if rendered_rows else PromptMode.RUNTIME_RENDERED
 
@@ -3441,7 +3459,7 @@ def decide_prompt_mode(
             raise TuneError(
                 f"{observed}: the split mixes rendered prompts and bare text, so no single prompt "
                 "mode fits it and litetune will not guess one for a training run. "
-                f"{_mixed_split_fix(prompts, where)}"
+                f"{_mixed_split_fix(prompts, where, family)}"
             )
         if unanimous is PromptMode.PRERENDERED:
             reason = "they were rendered before training, so the runtime must not template them"
@@ -3462,7 +3480,7 @@ def decide_prompt_mode(
         if not force:
             raise TuneError(
                 f"{declared.value} was declared, but {observed}: the split mixes rendered prompts "
-                f"and bare text, and {mixed}. {_mixed_split_fix(prompts, where)}. Pass "
+                f"and bare text, and {mixed}. {_mixed_split_fix(prompts, where, family)}. Pass "
                 f"{FORCE_PROMPT_MODE_FLAG} only if the application really sends both"
             )
         return decided(
@@ -5458,6 +5476,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             request.prompt_mode,
             force=request.force_prompt_mode,
             where=[f"{request.data}:{row.lineno}" for row in rows],
+            family=rules.family if (rules := identify(request.model)) is not None else None,
         )
     except (TuneError, PrepareError, OSError) as exc:
         # Unchecked, as the output directory's refusal is: litetune refused to

@@ -543,7 +543,113 @@ def test_llm_images_names_its_picture_spec():
 def test_a_generation_ending_in_the_end_of_utterance_is_scored_without_it():
     """SmolVLM2's template closes a turn with `<end_of_utterance>` and its generation config
     stops at it: scoring trims it as the end of the answer, as every family's close is."""
-    from litetune.metrics import trim_terminator
+    from litetune.metrics import terminators_of, trim_terminator
 
-    assert trim_terminator("bean_rust<end_of_utterance>") == "bean_rust"
+    with terminators_of("smolvlm2"):
+        assert trim_terminator("bean_rust<end_of_utterance>") == "bean_rust"
     assert "<end_of_utterance>" in SMOLVLM2_TEMPLATE
+
+
+def test_a_qwen_generation_is_scored_as_before_the_end_of_utterance():
+    # `<end_of_utterance>` ends SmolVLM2's answers only: a Qwen target that ends with it,
+    # or a Qwen generation that emits it, is scored as on main.
+    from litetune.liveness import ends_with_terminator
+    from litetune.metrics import (
+        active_terminators,
+        reproduces_target,
+        terminators_of,
+        trim_terminator,
+    )
+
+    for family in (None, "qwen-3"):
+        with terminators_of(family):
+            assert "<end_of_utterance>" not in active_terminators()
+            assert trim_terminator("yes<end_of_utterance><|im_end|>") == "yes<end_of_utterance>"
+            assert not reproduces_target("yes", "yes<end_of_utterance>")
+            assert not ends_with_terminator("yes<end_of_utterance>")
+    with terminators_of("smolvlm2"):
+        assert reproduces_target("yes", "yes<end_of_utterance>")
+        assert ends_with_terminator("yes<end_of_utterance>")
+    assert "<end_of_utterance>" not in active_terminators()
+
+
+def test_verify_scores_the_end_of_utterance_for_a_smolvlm2_reference_only(tmp_path):
+    from litetune.verify import _scored_family
+
+    assert _scored_family("HuggingFaceTB/SmolVLM2-500M-Video-Instruct") == "smolvlm2"
+    assert _scored_family("Qwen/Qwen3-0.6B") == "qwen-3"
+    assert _scored_family(str(tmp_path / "nothing-here")) is None
+
+
+def test_a_picture_split_does_not_train_from_a_checkpoint_of_its_own(trainer, tmp_path):
+    # Its record would name the first checkpoint's path as the base, and every stage after
+    # `tune` reads a picture checkpoint's model through one record only: refused before
+    # training, naming the base to train from.
+    request = TuneRequest(
+        model=str(_checkpoint(tmp_path)),
+        data=_split(tmp_path),
+        output_dir=tmp_path / "again",
+        method="lora",
+    )
+    result = run_tune(request)
+    check = check_named(result, IMAGES_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert f"is a checkpoint trained from {SMOL}" in check.detail
+    assert f"train again from --model {SMOL}" in check.detail
+    assert trainer.configs == []
+
+
+def test_a_picture_split_trains_from_the_base_named_in_any_case(trainer, tmp_path):
+    request = TuneRequest(
+        model=SMOL.lower(), data=_split(tmp_path), output_dir=tmp_path / "tuned", method="lora"
+    )
+    assert check_named(run_tune(request), IMAGES_CHECK).outcome is Outcome.PASSED
+
+
+def test_an_extension_under_a_path_with_a_comma_is_refused_before_exporting(
+    tmp_path, vision_bundle
+):
+    # litert-torch splits --extension_modules on commas: the module would not be found.
+    model = _checkpoint(tmp_path)
+    out = tmp_path / "a,b"
+    request = ExportRequest(model=str(model), output_dir=out, recipes=("dynamic_wi8_afp32",))
+    result = run_export(request)
+    assert result.exports == [] and vision_bundle.exports == []
+    assert result.not_attempted == ("dynamic_wi8_afp32",)
+    (check,) = [c for c in result.checks.checks if c.name == "pictures"]
+    assert check.outcome is Outcome.FAILED
+    assert "modules separated by commas" in check.detail and "nothing was exported" in check.detail
+    assert not (out / SMOLVLM2_FILE).exists()
+
+
+def test_a_text_extension_under_a_path_with_a_comma_is_refused_too(tmp_path, vision_bundle):
+    vision_bundle.repack_toml = FAKE_TOML
+    request = ExportRequest(model=SMOL, output_dir=tmp_path / "a,b", recipes=("dynamic_wi8_afp32",))
+    result = run_export(request)
+    assert result.exports == [] and vision_bundle.exports == []
+    (check,) = [c for c in result.checks.checks if c.name == "export extension"]
+    assert check.outcome is Outcome.FAILED
+
+
+def test_tune_and_prepare_read_smolvlm2s_turn_opening_for_it_only(tmp_path):
+    # A split that opens its turns as SmolVLM2's template does is rendered for SmolVLM2, and
+    # bare text for any other family: a Qwen split is decided and refused as on main.
+    from litetune.prepare import PrepareError, _family_of, _refuse_mixed_prompt_modes
+    from litetune.prompt_mode import PromptMode
+    from litetune.tune import decide_prompt_mode
+
+    opened = "<|im_start|>User: which?<end_of_utterance>\nAssistant:"
+    assert _family_of(SMOL) == "smolvlm2" and _family_of("Qwen/Qwen3-0.6B") == "qwen-3"
+    assert decide_prompt_mode([opened] * 4, None, family="smolvlm2").mode is PromptMode.PRERENDERED
+    for family in (None, "qwen-3"):
+        mode = decide_prompt_mode([opened] * 4, None, family=family).mode
+        assert mode is PromptMode.RUNTIME_RENDERED
+
+    class Row:
+        def __init__(self, prompt: str, lineno: int) -> None:
+            self.prompt, self.lineno = prompt, lineno
+
+    rows = [Row(opened, 1), Row("which?", 2)]
+    with pytest.raises(PrepareError, match="1 prompt"):
+        _refuse_mixed_prompt_modes(tmp_path / "t.jsonl", rows, "smolvlm2")
+    _refuse_mixed_prompt_modes(tmp_path / "t.jsonl", rows, "qwen-3")

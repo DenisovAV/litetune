@@ -706,9 +706,26 @@ def test_a_prompt_rendered_by_each_familys_own_template_reads_as_rendered(family
 
     if not _FAMILY_TEMPLATES[family] or not _FAMILY_TEMPLATES[family].endswith(".json"):
         assert BARE in rendered
-    evidence = prompt_evidence([rendered] * 10)
+    evidence = prompt_evidence([rendered] * 10, family)
     assert evidence.mode is PromptMode.PRERENDERED, rendered
-    assert prompt_evidence([BARE] * 10).mode is PromptMode.RUNTIME_RENDERED
+    assert prompt_evidence([BARE] * 10, family).mode is PromptMode.RUNTIME_RENDERED
+
+
+SMOL_OPENED = "<|im_start|>User: what is this?<end_of_utterance>\nAssistant:"
+
+
+def test_smolvlm2s_turn_opening_is_read_for_smolvlm2_only():
+    # SmolVLM2 opens a turn with `<|im_start|>User:`, no new line after the marker; read for
+    # it alone. A ChatML family (Qwen, the families on main) reads such a prompt as before.
+    assert prompt_evidence([SMOL_OPENED] * 10, "smolvlm2").mode is PromptMode.PRERENDERED
+    for family in (None, "qwen-3", "qwen-2.5"):
+        assert prompt_evidence([SMOL_OPENED] * 10, family).mode is PromptMode.RUNTIME_RENDERED
+
+
+def test_a_chatml_turn_reads_as_rendered_for_every_family():
+    chatml = "<|im_start|>user\nwhat is this?<|im_end|>\n<|im_start|>assistant\n"
+    for family in (None, "qwen-3", "smolvlm2"):
+        assert prompt_evidence([chatml] * 10, family).mode is PromptMode.PRERENDERED
 
 
 def test_the_markers_reach_the_record_a_reader_contradicts_it_with():

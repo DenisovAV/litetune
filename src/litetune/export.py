@@ -5421,6 +5421,27 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
     if (to_write := request.extension_to_write) is not None:
         extension, source = to_write
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        if "," in str(extension):
+            # litert-torch 0.11.1 splits a string `extension_modules` on commas
+            # (`model_ext/extension.py:1487-1488`), so this path would reach it as two modules
+            # that are not there.
+            pictures = request.picture is not None
+            why = (
+                f"the litert-torch extension would be written to {extension}, and the exporter "
+                f"reads {EXTENSION_FLAG} as modules separated by commas, so it would not find it "
+                "there; give an --output-dir whose path has no comma"
+            )
+            result.checks.add(
+                Check.failed(
+                    "pictures" if pictures else "export extension",
+                    f"{why}; nothing was exported",
+                    observed={"model": request.model},
+                )
+            )
+            result.not_attempted = tuple(request.recipes)
+            result.comparison = Uncompared(f"no recipe was exported: {why}")
+            events.stage_finished(result.outcome.value, attempted=0)
+            return result
         try:
             request.output_dir.mkdir(parents=True, exist_ok=True)
             owned.write_owned_file(extension, source, lambda held: owned.sha256_of(held) == digest)
