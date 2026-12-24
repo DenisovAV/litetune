@@ -39,6 +39,7 @@ class EmbeddingModels extends StatelessComponent {
     slug: 'embeddinggemma-2',
     formats: [ModelFormat.litertLm],
     inputs: [ModelInput.text, ModelInput.images],
+    output: ModelOutput.vector,
     how: 'centroid decider, 2,617 held-out rows',
     what:
         "270M parameters: the text tower of Google's EmbeddingGemma 2. An app "

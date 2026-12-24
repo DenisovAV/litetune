@@ -24,7 +24,8 @@ class RobotModels extends StatelessComponent {
     name: 'SmolVLA LIBERO',
     slug: 'smolvla',
     formats: [ModelFormat.litert, ModelFormat.onnx],
-    inputs: [ModelInput.text, ModelInput.images, ModelInput.actions],
+    inputs: [ModelInput.text, ModelInput.images, ModelInput.robotState],
+    output: ModelOutput.actions,
     how: 'task success in LIBERO, 400 episodes per side',
     what:
         "About 450M parameters: LeRobot's SmolVLA, a vision-language-action "
@@ -47,7 +48,8 @@ class RobotModels extends StatelessComponent {
     name: 'GR00T N1.7 LIBERO-Spatial',
     slug: 'gr00t-n1-7',
     formats: [ModelFormat.litert, ModelFormat.onnx],
-    inputs: [ModelInput.text, ModelInput.images, ModelInput.actions],
+    inputs: [ModelInput.text, ModelInput.images, ModelInput.robotState],
+    output: ModelOutput.actions,
     how: 'task success in LIBERO, 100 episodes per side',
     what:
         "About 3B parameters: NVIDIA's GR00T N1.7, a vision-language-action "

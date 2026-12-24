@@ -27,13 +27,15 @@ import '../theme/brand.dart';
 /// name rather than to `index.html` (jaspr 0.23.4 `server_handler.dart:83-92`,
 /// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
 /// page's title says litetune converts the checkpoint to ([ModelFormat]);
-/// `inputs` is what litetune tunes and converts it for ([ModelInput]), in
-/// [ModelInput] order.
+/// `inputs` is what litetune tunes and converts it to take ([ModelInput]), in
+/// [ModelInput] order, and `output` what it gives ([ModelOutput]); the two
+/// give its badge ([ModelType.of]).
 typedef MeasuredRun = ({
   String name,
   String slug,
   List<ModelFormat> formats,
   List<ModelInput> inputs,
+  ModelOutput output,
   String what,
   String how,
   String hubId,
@@ -60,8 +62,8 @@ enum ModelFormat {
   final String label;
 }
 
-/// What litetune tunes and converts a checkpoint for, as the badges on its
-/// card and its page name it.
+/// What litetune tunes and converts a checkpoint to take in, as its page's
+/// "Takes → gives" line names it.
 ///
 /// What the code takes, not what the model can do elsewhere
 /// (`model_inputs_test.dart` reads each from the code): [text] for every
@@ -69,70 +71,122 @@ enum ModelFormat {
 /// [images] for a language model `llm_images.PICTURE_SPECS` names by its id,
 /// for EmbeddingGemma 2 (`"image"` in `embedding_tune.MODALITIES`), and for a
 /// robot policy, whose converted graph takes camera images; [audio] for
-/// `llm_audio.AUDIO_MODEL`; [actions] for a robot policy, whose graph takes the
-/// robot's state and gives a chunk of actions. A robot policy is also [text]:
-/// its graph takes the instruction as token ids (`vla_convert.interface_block`
-/// `lang_tokens`, `vla_groot` `input_ids`).
+/// `llm_audio.AUDIO_MODEL`; [robotState] for a robot policy, whose graph takes
+/// the robot's state. A robot policy is also [text]: its graph takes the
+/// instruction as token ids (`vla_convert.interface_block` `lang_tokens`,
+/// `vla_groot` `input_ids`).
 enum ModelInput {
   text('Text'),
   images('Images'),
   audio('Audio'),
-  actions('Actions');
+  robotState('Robot state');
 
   const ModelInput(this.label);
+
+  /// The input's name on the page.
+  final String label;
+}
+
+/// What the converted model gives back, as its page's "Takes → gives" line
+/// names it: [text] for a language model, [vector] for an embedding model,
+/// [actions] for a robot policy, whose graph gives a chunk of actions
+/// (`model_inputs_test.dart` reads each from the code). [speech] is for a
+/// text-to-speech model; no card has one yet.
+enum ModelOutput {
+  text('Text'),
+  vector('Vector'),
+  actions('Actions'),
+  speech('Speech');
+
+  const ModelOutput(this.label);
+
+  /// The output's name on the page.
+  final String label;
+}
+
+/// The one badge a card and a page carry: what kind of model it is, read
+/// off what it takes and gives ([of]), never written on a card, so a card
+/// cannot carry a kind its inputs and output contradict.
+///
+/// [stt], [tts] and [embedding] are kinds no card is yet: a speech-to-text
+/// model, a text-to-speech model, an embedding model of text alone.
+enum ModelType {
+  llm('LLM'),
+  multimodal('Multimodal'),
+  vlm('VLM'),
+  vla('VLA'),
+  embedding('Embedding'),
+  multimodalEmbedding('Multimodal Embedding'),
+  stt('STT'),
+  tts('TTS');
+
+  const ModelType(this.label);
 
   /// The badge's text.
   final String label;
 
-  /// [inputs] in words, as a screen reader is told them on a card: "works with
-  /// Text and Images".
-  static String spoken(List<ModelInput> inputs) {
-    final labels = [for (final input in inputs) input.label];
-    final said = labels.length < 2
-        ? labels.join()
-        : '${labels.sublist(0, labels.length - 1).join(', ')} and ${labels.last}';
-    return 'works with $said';
-  }
-
-  /// [inputs] as badges, in the order given.
+  /// The kind a model that takes [inputs] and gives [output] is:
   ///
-  /// [hidden] keeps them out of the accessible name of the card link they sit
-  /// in, as the family label is; the card says them once, in words, after the
-  /// model's name ([spoken]). On a page they are a list named for what it is.
-  static Component badges(List<ModelInput> inputs, {bool hidden = false}) {
-    final items = [
-      for (final input in inputs)
-        hidden
-            ? span(classes: 'input', [Component.text(input.label)])
-            : li(classes: 'input', [Component.text(input.label)]),
-    ];
-    return hidden
-        ? span(
-            classes: 'inputs',
-            attributes: const {'aria-hidden': 'true'},
-            items,
-          )
-        : ul(
-            classes: 'inputs',
-            attributes: const {'aria-label': 'Works with'},
-            items,
-          );
+  /// - text from text alone: [llm]; from text and pictures: [vlm]; from sound
+  ///   alone: [stt]; from sound with text or pictures: [multimodal];
+  /// - a vector from text alone: [embedding]; from anything more:
+  ///   [multimodalEmbedding];
+  /// - actions from pictures: [vla];
+  /// - speech from text: [tts].
+  ///
+  /// Refused for a pairing no kind names, so a new card cannot go out with a
+  /// badge that says something its inputs do not.
+  static ModelType of(List<ModelInput> inputs, ModelOutput output) {
+    final takes = inputs.toSet();
+    final text = takes.contains(ModelInput.text);
+    final images = takes.contains(ModelInput.images);
+    final audio = takes.contains(ModelInput.audio);
+    final state = takes.contains(ModelInput.robotState);
+    final kind = switch (output) {
+      ModelOutput.text when state => null,
+      ModelOutput.text when audio && !text && !images => stt,
+      ModelOutput.text when audio => multimodal,
+      ModelOutput.text when images => vlm,
+      ModelOutput.text when text => llm,
+      ModelOutput.vector when state || audio => null,
+      ModelOutput.vector when images => multimodalEmbedding,
+      ModelOutput.vector when text => embedding,
+      ModelOutput.actions when images => vla,
+      ModelOutput.speech when text && !images && !audio && !state => tts,
+      _ => null,
+    };
+    if (kind == null) {
+      throw StateError(
+        'no ModelType takes ${[for (final i in inputs) i.label]} '
+        'and gives ${output.label}',
+      );
+    }
+    return kind;
   }
 
-  /// The badges' rules besides the pill they share with the family label
-  /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so they
-  /// do not read as a second family.
+  /// [run]'s kind.
+  static ModelType ofRun(MeasuredRun run) => of(run.inputs, run.output);
+
+  /// "Text, Images → Text": what [run] takes and gives, for its page.
+  static String takesAndGives(MeasuredRun run) =>
+      '${[for (final input in run.inputs) input.label].join(', ')} '
+      '→ ${run.output.label}';
+
+  /// The badge: `<span class="kind">`. [hidden] keeps it out of the
+  /// accessible name of the card link it sits in; the card says it once, in
+  /// words, after the model's name.
+  Component badge({bool hidden = false}) => span(
+    classes: 'kind',
+    attributes: hidden ? const {'aria-hidden': 'true'} : null,
+    [Component.text(label)],
+  );
+
+  /// The badge's rules besides the pill it shares with the family label
+  /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so it
+  /// does not read as a second family.
   static List<StyleRule> get styles => [
-    css('.inputs').styles(
-      display: Display.flex,
-      flexWrap: FlexWrap.wrap,
-      gap: Gap.all(0.35.rem),
-      margin: Margin.zero,
-      padding: Padding.zero,
-      raw: const {'list-style': 'none'},
-    ),
-    css('.input').styles(color: Brand.muted),
-    // Read by a screen reader, not shown: the card's badges in words.
+    css('.kind').styles(color: Brand.muted),
+    // Read by a screen reader, not shown: the card's badge in words.
     css('.visually-hidden').styles(
       raw: const {
         'position': 'absolute',
@@ -155,11 +209,11 @@ enum ModelInput {
   ];
 }
 
-/// A card's or a page's family label and its input badges, on one line.
+/// A card's or a page's family label and its kind ([ModelType]), on one line.
 Component modelTags(MeasuredRun run, {bool hidden = false}) =>
     div(classes: 'model-tags', [
       ModelFamily.of(run).tag(hidden: hidden),
-      ModelInput.badges(run.inputs, hidden: hidden),
+      ModelType.ofRun(run).badge(hidden: hidden),
     ]);
 
 /// The family a card's label names, read off the card's name.
@@ -223,9 +277,9 @@ enum ModelFamily {
   /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
   /// the cards and the model pages.
   static List<StyleRule> get styles => [
-    // The pill, shared with the input badges ([ModelInput.styles]), which
-    // take the muted ink where a label takes its family's hue.
-    css('.family, .input').styles(
+    // The pill, shared with the kind badge ([ModelType.styles]), which
+    // takes the muted ink where a label takes its family's hue.
+    css('.family, .kind').styles(
       fontFamily: Brand.fontMono,
       fontSize: 0.72.rem,
       letterSpacing: 0.04.em,
@@ -367,9 +421,9 @@ class MeasuredCards extends StatelessComponent {
       a(classes: 'measured-card', href: pagePath(page, model), [
         modelTags(model, hidden: true),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
-        // The badges are hidden from the link's name; this says them.
+        // The badge is hidden from the link's name; this says it.
         span(classes: 'visually-hidden', [
-          Component.text(', ${ModelInput.spoken(model.inputs)}'),
+          Component.text(', ${ModelType.ofRun(model).label}'),
         ]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
@@ -471,7 +525,7 @@ class MeasuredCards extends StatelessComponent {
   @css
   static List<StyleRule> get styles => [
     ...ModelFamily.styles,
-    ...ModelInput.styles,
+    ...ModelType.styles,
     // The page's `<h2>`, drawn as the plain line it was as a `<div>`.
     css('.measured-label').styles(
       color: Brand.muted,

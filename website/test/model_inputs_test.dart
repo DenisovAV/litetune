@@ -1,6 +1,7 @@
-// The input badges on every card and model page, read from the code they
-// describe, so that a badge cannot say what litetune does not do for a model
-// or leave out what it does.
+// What every card and model page says a model takes and gives, read from the
+// code it describes, so that neither the page's "Takes → gives" line nor the
+// kind badge derived from it ([ModelType.of]) can say what litetune does not
+// do for a model or leave out what it does.
 //
 // - Text: every language model; EmbeddingGemma 2 where
 //   `embedding_tune.MODALITIES` names "text"; a robot policy whose converted
@@ -11,8 +12,10 @@
 //   `embedding_tune.MODALITIES` names "image"; a robot policy whose graph takes
 //   camera images.
 // - Audio: the language model `llm_audio.AUDIO_MODEL` names.
-// - Actions: a robot policy whose graph takes the robot's state and gives
-//   actions.
+// - Robot state: a robot policy whose graph takes the robot's state.
+//
+// Gives: text for a language model, a vector for an embedding model, actions
+// for a robot policy whose graph gives them.
 //
 // A card added for a model `PICTURE_SPECS` names fails here until it carries
 // Images.
@@ -176,16 +179,23 @@ List<ModelInput> _fromCode(
           tensors.contains('pixel_values')) {
         found.add(ModelInput.images);
       }
-      if (tensors.contains('state') &&
-          tensors.any((t) => t.startsWith('action'))) {
-        found.add(ModelInput.actions);
-      }
+      if (tensors.contains('state')) found.add(ModelInput.robotState);
   }
   return [
     for (final input in ModelInput.values)
       if (found.contains(input)) input,
   ];
 }
+
+/// What the code says [run] gives.
+ModelOutput? _outputFromCode(MeasuredRun run, ModelsTab tab) => switch (tab) {
+  ModelsTab.llm => ModelOutput.text,
+  ModelsTab.embeddings => ModelOutput.vector,
+  ModelsTab.robots =>
+    _policyTensors(run).any((t) => t.startsWith('action'))
+        ? ModelOutput.actions
+        : null,
+};
 
 Future<String> _render(Component page) async {
   final response = await renderComponent(page, standalone: true);
@@ -248,8 +258,83 @@ void main() {
           ),
           reason: '${run.name} (${run.hubId})',
         );
+        expect(
+          run.output,
+          _outputFromCode(run, tab),
+          reason: '${run.name} (${run.hubId})',
+        );
       }
     }
+  });
+
+  test('each card\'s kind is the one the owner named for it', () {
+    final kinds = {
+      for (final run in tabs.values.expand((runs) => runs))
+        run.name: ModelType.ofRun(run),
+    };
+    final notText = {
+      for (final MapEntry(:key, :value) in kinds.entries)
+        if (value != ModelType.llm) key: value,
+    };
+    expect(notText, {
+      'Gemma 4 E2B': ModelType.multimodal,
+      'LFM2.5 VL 450M': ModelType.vlm,
+      'SmolVLM2 500M': ModelType.vlm,
+      'InternVL3 1B': ModelType.vlm,
+      'EmbeddingGemma 2': ModelType.multimodalEmbedding,
+      'SmolVLA LIBERO': ModelType.vla,
+      'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
+    });
+    expect(kinds.values.where((k) => k == ModelType.llm), hasLength(21));
+  });
+
+  test('a kind is read off what a model takes and gives', () {
+    const t = ModelInput.text;
+    const i = ModelInput.images;
+    const a = ModelInput.audio;
+    const s = ModelInput.robotState;
+    expect(ModelType.of([t], ModelOutput.text), ModelType.llm);
+    expect(ModelType.of([t, i], ModelOutput.text), ModelType.vlm);
+    expect(ModelType.of([t, a], ModelOutput.text), ModelType.multimodal);
+    expect(ModelType.of([t, i, a], ModelOutput.text), ModelType.multimodal);
+    expect(ModelType.of([a], ModelOutput.text), ModelType.stt);
+    expect(ModelType.of([t], ModelOutput.vector), ModelType.embedding);
+    expect(
+      ModelType.of([t, i], ModelOutput.vector),
+      ModelType.multimodalEmbedding,
+    );
+    expect(ModelType.of([t, i, s], ModelOutput.actions), ModelType.vla);
+    expect(ModelType.of([t], ModelOutput.speech), ModelType.tts);
+    // Pairings no kind names are refused, not given the nearest badge.
+    for (final (inputs, output) in [
+      ([t], ModelOutput.actions),
+      ([t, s], ModelOutput.text),
+      ([t, i], ModelOutput.speech),
+      ([a], ModelOutput.vector),
+      (<ModelInput>[], ModelOutput.text),
+    ]) {
+      expect(
+        () => ModelType.of(inputs, output),
+        throwsStateError,
+        reason: '$inputs → $output',
+      );
+    }
+  });
+
+  test('the kinds are the eight the owner named', () {
+    expect(
+      [for (final k in ModelType.values) k.label],
+      [
+        'LLM',
+        'Multimodal',
+        'VLM',
+        'VLA',
+        'Embedding',
+        'Multimodal Embedding',
+        'STT',
+        'TTS',
+      ],
+    );
   });
 
   test('a card lists each badge once, in the order the enum gives', () {
@@ -261,10 +346,10 @@ void main() {
     }
   });
 
-  test('the badges are Text, Images, Audio and Actions', () {
+  test('the inputs are Text, Images, Audio and Robot state', () {
     expect(
       [for (final input in ModelInput.values) input.label],
-      ['Text', 'Images', 'Audio', 'Actions'],
+      ['Text', 'Images', 'Audio', 'Robot state'],
     );
   });
 
@@ -280,51 +365,28 @@ void main() {
         ).allMatches(html).toList();
         expect(cards, hasLength(runs.length));
         for (final (i, card) in cards.indexed) {
-          final badges = RegExp(
-            r'<span class="inputs" aria-hidden="true">((?:<span class="input">[^<]+</span>)*)</span>',
-            dotAll: true,
-          ).firstMatch(card.group(1)!);
-          expect(badges, isNotNull, reason: runs[i].name);
-          expect(
-            [
-              for (final m in RegExp(
-                r'<span class="input">([^<]+)</span>',
-              ).allMatches(badges!.group(1)!))
-                m.group(1),
-            ],
-            [for (final input in runs[i].inputs) input.label],
-            reason: runs[i].name,
-          );
-          // Hidden from the link's name, so the card says them in words.
+          final kind = ModelType.ofRun(runs[i]).label;
           expect(
             card.group(1),
-            contains(
-              '<span class="visually-hidden">, '
-              '${ModelInput.spoken(runs[i].inputs)}</span>',
-            ),
+            contains('<span class="kind" aria-hidden="true">$kind</span>'),
+            reason: runs[i].name,
+          );
+          expect(
+            RegExp('class="kind"').allMatches(card.group(1)!),
+            hasLength(1),
+            reason: runs[i].name,
+          );
+          // Hidden from the link's name, so the card says it in words.
+          expect(
+            card.group(1),
+            contains('<span class="visually-hidden">, $kind</span>'),
             reason: runs[i].name,
           );
         }
       }
     });
 
-    test('in words, as a list is said', () {
-      expect(ModelInput.spoken([ModelInput.text]), 'works with Text');
-      expect(
-        ModelInput.spoken([ModelInput.text, ModelInput.images]),
-        'works with Text and Images',
-      );
-      expect(
-        ModelInput.spoken([
-          ModelInput.text,
-          ModelInput.images,
-          ModelInput.actions,
-        ]),
-        'works with Text, Images and Actions',
-      );
-    });
-
-    test('on a page, as a named list', () async {
+    test('on a page, the kind and what it takes and gives', () async {
       final measurements = File(
         '${_root().path}/MEASUREMENTS.md',
       ).readAsStringSync();
@@ -337,19 +399,19 @@ void main() {
             measurements: measurements,
           ),
         );
-        final list = RegExp(
-          r'<ul class="inputs" aria-label="Works with">(.*?)</ul>',
-          dotAll: true,
-        ).firstMatch(html);
-        expect(list, isNotNull, reason: entry.run.name);
         expect(
-          [
-            for (final m in RegExp(
-              r'<li class="input">([^<]+)</li>',
-            ).allMatches(list!.group(1)!))
-              m.group(1),
-          ],
-          [for (final input in entry.run.inputs) input.label],
+          html,
+          contains(
+            '<span class="kind">${ModelType.ofRun(entry.run).label}</span>',
+          ),
+          reason: entry.run.name,
+        );
+        final line = RegExp(
+          r'<dt>Takes → gives</dt>\s*<dd>\s*([^<]*?)\s*</dd>',
+        ).firstMatch(html);
+        expect(
+          line?.group(1),
+          ModelType.takesAndGives(entry.run),
           reason: entry.run.name,
         );
       }

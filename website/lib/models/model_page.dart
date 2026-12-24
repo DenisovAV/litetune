@@ -188,6 +188,8 @@ class ModelPage extends StatelessComponent {
               dt([Component.text('Revision')]),
               dd(classes: 'model-page-id', [Component.text(revision)]),
             ],
+            dt([Component.text('Takes → gives')]),
+            dd([Component.text(ModelType.takesAndGives(run))]),
             dt([Component.text('litetune converts it to')]),
             dd([
               Component.text(
