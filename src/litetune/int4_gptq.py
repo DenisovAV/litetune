@@ -371,6 +371,79 @@ def _may_be_of_pictures(model: str, base_model: str | None, *, kept: bool) -> bo
     return _gptq_picture_spec(model, base_model) is not None
 
 
+def _audio_run(model: str) -> bool:
+    """Whether the checkpoint at `model` records an `audio` run in its `litetune.json`
+    (`llm_audio.RECORD_KEY`, not null); False where the file is absent or cannot be read."""
+    from litetune import llm_audio
+
+    try:
+        read = models.read_training_record(model)
+    except (OSError, ValueError):
+        return False
+    return read is not None and read[0].get(llm_audio.RECORD_KEY) is not None
+
+
+def checkpoint_audio(model: str, base_model: str | None = None) -> dict[str, Any] | None:
+    """The audio spec the checkpoint at `model` was trained with, for a model whose GPTQ
+    calibrates on its media (`llm_images.PictureSpec.gptq_pictures`, Gemma 4's audio models);
+    None for any other checkpoint, which calibrates on pictures (`checkpoint_pictures`) or text.
+
+    Read where `convert` reads it: the `litetune.json` `audio` record (`llm_audio.audio_record`,
+    held to its model's spec), whose template the rows are rendered with, and the settings
+    `tune` trained with (`tune.audio_script_spec`). A record that cannot be read is refused."""
+    from litetune import llm_audio
+    from litetune.tune import audio_script_spec
+
+    try:
+        record = llm_audio.audio_record(model)
+    except llm_audio.AudioRowError as exc:
+        raise PictureRecordError(
+            f"{model}: its audio record could not be read ({type(exc).__name__}: {exc})"
+        ) from exc
+    except (OSError, ValueError):
+        return None
+    if record is None:
+        return None
+    read = models.read_training_record(model)
+    base = read[0].get("base_model") if read is not None else None
+    named = base_model or (base if isinstance(base, str) else None)
+    spec = llm_audio.audio_spec_for(named)
+    if spec is None or not spec.gptq_pictures:
+        return None
+    built = audio_script_spec(spec.model)
+    if record.get("template_sha256") != built["template_sha256"]:
+        raise PictureRecordError(
+            f"{model}: its audio record gives template {record.get('template_sha256')!r}, and "
+            f"{spec.model}'s spec {built['template_sha256']}"
+        )
+    built["template_file"] = record.get("template_file") or built["template_file"]
+    return built
+
+
+def audio_rows_problem(model: str, source: CalibrationSource) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model`, which `tune` trained
+    on audio clips (`checkpoint_audio`), or None: as `picture_rows_problem`, for clips."""
+    from litetune import llm_audio, llm_images
+
+    if source.path is None:
+        return (
+            f"{model} was trained on audio clips, and there are no rows with their clips to "
+            f"calibrate it on ({source.detail}); rows the model writes itself are text, which "
+            "it was not trained on. Pass the training split with --calibration-data"
+        )
+    try:
+        refs = llm_images.split_media(source.path, media=llm_audio.FAMILY_MEDIA)
+    except (OSError, ValueError) as exc:
+        return f"the calibration rows' audio clips were refused: {exc}"
+    if refs is None or not any(ref.kind == llm_audio.RECORD_KEY for ref in refs):
+        return (
+            f"{model} was trained on audio clips, and the calibration rows ({source.detail}) "
+            "carry none: calibrated on text, its int4 would be fitted to rows it was not "
+            "trained on. Pass rows with their clips, such as the training split `tune` recorded"
+        )
+    return None
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
     """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
 
@@ -379,7 +452,10 @@ def picture_evidence(model: str, base_model: str | None = None) -> PictureEviden
     them, as before pictures were."""
     from litetune import llm_images
 
-    kept = llm_images.template_file(model).is_file()
+    # The bundle template an audio run keeps beside its checkpoint says nothing of pictures
+    # (`_audio_run`): Gemma 4's audio models calibrate on pictures too, and their audio
+    # checkpoints would otherwise read as picture runs that lost their record.
+    kept = llm_images.template_file(model).is_file() and not _audio_run(model)
     beside: tuple[tuple[Path, Any], ...] = ()
     if _may_be_of_pictures(model, base_model, kept=kept):
         records, _ = _tune_records(Path(model))
@@ -763,8 +839,14 @@ def exhausted(stderr: str) -> bool:
 
 def gptq_script() -> str:
     """`GPTQ_SCRIPT` with training's own rendering and tokenization pasted in ahead of it: text
-    rows (`EXAMPLES_SOURCE`) and rows with a picture (`PICTURE_EXAMPLES_SOURCE`)."""
-    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
+    rows (`EXAMPLES_SOURCE`), rows with a picture (`PICTURE_EXAMPLES_SOURCE`) and rows with an
+    audio clip (`AUDIO_EXAMPLES_SOURCE`, reading the clip as `tune` does)."""
+    from litetune.llm_audio import AUDIO_CLIP_SOURCE
+    from litetune.tune import (
+        AUDIO_EXAMPLES_SOURCE,
+        EXAMPLES_SOURCE,
+        PICTURE_EXAMPLES_SOURCE,
+    )
 
     return (
         GPTQ_HEADER
@@ -773,6 +855,8 @@ def gptq_script() -> str:
         + RENDERING_SOURCE
         + EXAMPLES_SOURCE
         + PICTURE_EXAMPLES_SOURCE
+        + AUDIO_CLIP_SOURCE
+        + AUDIO_EXAMPLES_SOURCE
         + GPTQ_SCRIPT
         + GPTQ_MAIN
     )
@@ -832,8 +916,19 @@ def run_gptq(
         pictures = checkpoint_pictures(trained, base_model)
     except PictureRecordError as exc:
         return unfinished(str(exc), source)
+    audio = None
+    if pictures is None:
+        try:
+            audio = checkpoint_audio(trained, base_model)
+        except PictureRecordError as exc:
+            return unfinished(str(exc), source)
     if pictures is not None:
         problem = picture_rows_problem(trained, source)
+        if problem is not None:
+            return unfinished(problem, source)
+        may_generate = False
+    if audio is not None:
+        problem = audio_rows_problem(trained, source)
         if problem is not None:
             return unfinished(problem, source)
         may_generate = False
@@ -861,6 +956,7 @@ def run_gptq(
             block=block,
             dense=dense,
             pictures=pictures,
+            audio=audio,
             auto_model=loader_fields(trained, base_model),
         )
     except OSError as exc:
@@ -938,6 +1034,13 @@ def picture_fields(images: dict[str, Any] | None, data: Path | str | None) -> di
     return {"images": images, "data_dir": str(Path(data).parent)}
 
 
+def audio_fields(audio: dict[str, Any] | None, data: Path | str | None) -> dict[str, Any]:
+    """`picture_fields` for a checkpoint `tune` trained on audio clips (`checkpoint_audio`)."""
+    if audio is None or data is None:
+        return {}
+    return {"audio": audio, "data_dir": str(Path(data).parent)}
+
+
 def loader_fields(model: str, base_model: str | None = None) -> dict[str, Any]:
     """The transformers class the family's checkpoint loads with where it is not
     `AutoModelForCausalLM` (`models.ModelRules.auto_model`); empty otherwise. The family is the
@@ -964,6 +1067,7 @@ def _write_spec(
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
     pictures: dict[str, Any] | None = None,
+    audio: dict[str, Any] | None = None,
     auto_model: dict[str, Any] | None = None,
 ) -> None:
     spec.write_text(
@@ -987,6 +1091,8 @@ def _write_spec(
                 # `image` paths are relative to (the split's, as `tune` reads it). Only for a
                 # checkpoint `tune` trained on pictures; a text one's spec is what it was.
                 **picture_fields(pictures, source.path),
+                # Rows with an audio clip, as for pictures (`checkpoint_audio`).
+                **audio_fields(audio, source.path),
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
                 "progress_out": str(progress_out) if progress_out is not None else None,
@@ -1567,6 +1673,27 @@ def picture_examples(spec, tok, processor, rows):
     return examples, terminator, soft
 
 
+def has_clips(spec, rows):
+    "Whether `rows` are calibrated with their audio clips: rows of a checkpoint `tune` trained on "
+    "audio (the spec names its `audio`), at least one of them with a clip."
+    return bool(spec.get("audio")) and rows is not None and any(
+        row.get("audio") is not None for row in rows
+    )
+
+
+def audio_examples(spec, tok, processor, rows):
+    "Rows with an audio clip as `tune` trained on them (`build_audio_examples`): the prompt and "
+    "then the clip in one user turn of the bundle's template, expanded by the checkpoint's own "
+    "processor, the answer and the template's terminator after it; each row whole, as for a "
+    "picture. (examples, terminator, soft tokens a row)."
+    audio = spec["audio"]
+    examples, _, _, terminator, soft = build_audio_examples(
+        tok, processor, rows, spec["data_dir"], 1 << 30, picture_template(spec["model"], audio),
+        audio,
+    )
+    return examples, terminator, soft
+
+
 def picture_rows(model, torch, language_model, examples):
     "Each row with a picture as the language model is given it: `inputs_embeds`, the picture's "
     "soft tokens spliced in by the model's own vision tower and projector, taken on the way into "
@@ -1750,6 +1877,14 @@ def main(spec_path, result_path):
     # own processor and its tokenizer.
     images = spec.get("images")
     pictures = has_pictures(spec, rows)
+    # Rows with an audio clip, of a checkpoint `tune` trained on audio: the same, by
+    # `build_audio_examples` and the checkpoint's own processor as `tune` loaded it.
+    audio = spec.get("audio")
+    clips = has_clips(spec, rows)
+    if audio and not clips:
+        unfinished("the checkpoint was trained on audio clips, and its calibration rows carry "
+                   "none: calibrated on text, its int4 would be fitted to rows it was not trained "
+                   "on")
     if images and not pictures:
         # The parent holds the rows to this before the step runs (`picture_rows_problem`); here
         # for rows it did not see, such as none left to read.
@@ -1762,6 +1897,13 @@ def main(spec_path, result_path):
         except Exception as exc:  # noqa: BLE001 -- the picture path's own
             seam_failed("the checkpoint's processor could not be loaded and set as `tune` set "
                         "it", exc)
+    elif clips:
+        try:
+            from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(spec["model"])
+        except Exception as exc:  # noqa: BLE001 -- the audio path's own
+            seam_failed("the checkpoint's processor could not be loaded as `tune` loaded it", exc)
     try:
         tok = processor.tokenizer if processor is not None else (
             AutoTokenizer.from_pretrained(spec["model"])
@@ -1808,6 +1950,14 @@ def main(spec_path, result_path):
                         "them", exc)
         rendering["source"] = "bundle template (rows with a picture)"
         rendering["runtime_rendered"] = True
+    elif clips:
+        try:
+            examples, terminator, soft = audio_examples(spec, tok, processor, rows)
+        except Exception as exc:  # noqa: BLE001 -- the audio path's own
+            seam_failed("the rows with an audio clip could not be rendered as training renders "
+                        "them", exc)
+        rendering["source"] = "bundle template (rows with an audio clip)"
+        rendering["runtime_rendered"] = True
     else:
         try:
             # Training's own: prompt rendered and tokenized, completion tokenized on its own and
@@ -1840,13 +1990,16 @@ def main(spec_path, result_path):
         [n for n, _ in every], owner, next((n for n, m in every if m is head), None)
     )
     linears = {n: m for n, m in every if n in kept}
-    if pictures:
+    if pictures or clips:
+        # A clip's soft tokens are spliced in by the model's own audio tower and projector, as a
+        # picture's are by its vision tower: the same seam, `inputs_embeds` taken on the way in.
         try:
             calib = picture_rows(model, torch, model.get_submodule(owner), examples)
-        except Exception as exc:  # noqa: BLE001 -- the picture path's own
-            seam_failed("the rows with a picture could not be run through the model", exc)
+        except Exception as exc:  # noqa: BLE001 -- the media path's own
+            seam_failed("the rows with a %s could not be run through the model"
+                        % ("picture" if pictures else "audio clip"), exc)
         examples = None
-        mark = timed("pictures", mark)
+        mark = timed("pictures" if pictures else "audio", mark)
     calib = sorted(calib, key=row_length)
     tokens = sum(row_length(c) for c in calib)
     narrow = [n for n, m in linears.items() if m.in_features % core.GROUP]
@@ -1891,6 +2044,15 @@ def main(spec_path, result_path):
             "processor_settings": images.get("processor_settings"),
             "inputs": "inputs_embeds from the model's own vision tower and projector, in float",
             "cut": "none: rows with a picture are taken whole",
+        }
+    if clips:
+        report["audio"] = {
+            "rows": len(calib),
+            "soft_tokens": [min(soft), max(soft)],
+            "template": audio.get("template_file"),
+            "template_sha256": audio["template_sha256"],
+            "inputs": "inputs_embeds from the model's own audio tower and projector, in float",
+            "cut": "none: rows with an audio clip are taken whole",
         }
     grid = {}  # module name -> digest of the on-grid weight
     onnx_grid = spec.get("grid", "litert") == "onnx"
