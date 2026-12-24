@@ -239,6 +239,25 @@ def gptq_affine(
     return codes, scales, zeros
 
 
+def rtn_affine(w: np.ndarray, block: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Round to nearest on `gptq_affine`'s grid, each block's range by `affine_scale`."""
+    w = np.asarray(w, dtype=np.float32)
+    rows, cols = w.shape
+    if cols % block:
+        raise ValueError(f"a weight of shape {w.shape} has no whole blocks of {block} columns")
+    codes = np.zeros((rows, cols), dtype=np.uint8)
+    scales = np.zeros((rows, cols // block), dtype=np.float32)
+    zeros = np.zeros((rows, cols // block), dtype=np.uint8)
+    for g in range(cols // block):
+        part = w[:, g * block : (g + 1) * block]
+        s, z = affine_scale(part)
+        scales[:, g], zeros[:, g] = s, z
+        codes[:, g * block : (g + 1) * block] = np.clip(
+            np.rint(part / s[:, None]) + z[:, None], 0, 15
+        )
+    return codes, scales, zeros
+
+
 def dequantize_affine(codes: np.ndarray, scales: np.ndarray, zeros: np.ndarray) -> np.ndarray:
     """The float weights `gptq_affine`'s grid stands for: (code - zero point) * scale."""
     rows, cols = codes.shape
@@ -666,6 +685,56 @@ def sequential(groups: list[list[str]], measure, quantise) -> None:
     puts the group on the grid."""
     for names in groups:
         quantise(names, measure(names))
+
+
+def shared_end(name: str, key: str) -> int:
+    """How many dotted parts module `name` and saved `key` share from the end, the key's own
+    last part (`weight`, `bias`) left off: `model.layers.1.input_layernorm` and
+    `model.language_model.layers.1.input_layernorm.weight` share 3."""
+    a, b = name.split("."), key.split(".")[:-1]
+    n = 0
+    while n < min(len(a), len(b)) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return n
+
+
+def key_of_each(
+    wanted: Mapping[str, str], saved: Iterable[tuple[str, str]]
+) -> tuple[dict[str, str], list[str]]:
+    """The key each module's tensor was saved under, found by its values.
+
+    `wanted` maps each module to the digest of its tensor's values; `saved` is (key, digest) of
+    each tensor on file. Returns ({module: key}, modules not placed). A module whose values are
+    on one key takes it. Where several keys hold the same values (two norms still at their
+    initial ones, two zero biases), the one whose name ends as the module's does is taken, and
+    where that does not single one out, or two modules come to one key, those modules are not
+    placed: which tensor is whose is then not known, and a guess would write one module's
+    values over another's.
+    """
+    keys_of: dict[str, list[str]] = {}
+    for key, value in saved:
+        keys_of.setdefault(value, []).append(key)
+    found: dict[str, str] = {}
+    unplaced: list[str] = []
+    for name, value in wanted.items():
+        candidates = keys_of.get(value, [])
+        if len(candidates) == 1:
+            found[name] = candidates[0]
+            continue
+        scored = sorted(((shared_end(name, k), k) for k in candidates), reverse=True)
+        if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+            unplaced.append(name)
+        else:
+            found[name] = scored[0][1]
+    users: dict[str, list[str]] = {}
+    for name, key in found.items():
+        users.setdefault(key, []).append(name)
+    for names in users.values():
+        if len(names) > 1:
+            for name in names:
+                del found[name]
+                unplaced.append(name)
+    return found, sorted(unplaced)
 
 
 def keys_by_value(grid: Mapping[str, str], saved: Iterable[tuple[str, str]]) -> tuple[list, list]:

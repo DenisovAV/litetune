@@ -76,6 +76,25 @@ jobs:
           pytest -q -rs tests/test_llm_audio.py | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
+  # `int4-tuned`'s tuning script (`int4_tune.TUNE_SOURCE`) on small random models: the student's
+  # arithmetic, the gradient of its scales, how norms are written back, and a whole tuning whose
+  # returned weights must give the KL it reports. The fakes above cannot run it: those tests skip
+  # without torch and transformers. Every test in the file runs, and a skip fails the job.
+  int4-tuning-on-small-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+      - run: pip install -e ".[dev]" transformers==5.27.1
+      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
+      - shell: bash
+        run: |
+          pytest -q -rs tests/test_int4_tune_torch.py | tee /tmp/out.txt
+          ! grep -q "SKIPPED" /tmp/out.txt
+
   # The Intel convert's cut and pack (`npu_intel`), run for real in the environment they run in
   # (`envs.EMBED_EXPORT`): the fakes above do not see a litert-lm-builder whose API changed.
   # Every test in the file runs, and a skip fails the job.

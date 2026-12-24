@@ -159,6 +159,7 @@ from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.quantized_base import CHOICES as QUANTIZED_BASE_CHOICES
 from litetune.recipes import ALIASES as RECIPE_ALIASES
 from litetune.recipes import DEFINED_RECIPES, readback_recipe
+from litetune.recipes import tuned as recipe_tuned
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.storage import hash_file
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
@@ -1134,8 +1135,9 @@ def _add_convert_onnx(formats) -> None:
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
                 f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
-                f"{GROOT_ONNX_TIMEOUT_S}). Provisioning an environment has its own budget, "
-                f"{PROVISION_TIMEOUT_S} s",
+                f"{GROOT_ONNX_TIMEOUT_S}). When given, it also bounds int4-tuned's GPTQ step and "
+                "its tuning, each; without it they have no time limit. Provisioning an "
+                f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
                 "do not build the pinned onnx-export environment (vla for a SmolVLA policy, "
                 "vla-groot for a GR00T N1.7 one); use it as it is. Without it the "
                 "first run installs the toolchain, which takes minutes and needs the network",
@@ -1171,7 +1173,10 @@ def _add_convert_onnx(formats) -> None:
             "a precision to build; repeat it. There is no default. int4 is k_quant with the "
             "lm_head at int8. Built for every provider it works on: fp32 for the CPU and WebGPU "
             "(the builder's CUDA fp32 graph does not load), fp16 for CUDA and WebGPU (the CPU "
-            "fails on it), int8 and int4 for all three. What a recipe costs is verify's to say"
+            "fails on it), int8 and int4 for all three. int4-tuned is int4's graph with its "
+            "integers by GPTQ and its scales, norms and biases tuned on a GPU toward the float "
+            "model's answers; without a GPU it is refused before anything runs (language models "
+            "only). What a recipe costs is verify's to say"
         ),
     )
 
@@ -1198,7 +1203,8 @@ def _add_convert(sub) -> None:
         f"{EXPORT_SECONDS_PER_WEIGHT_GB} per GB of a local checkpoint's weights when that is more, "
         f"and {HUB_EXPORT_TIMEOUT_S} for a Hub id, never under {BASE_TIMEOUT_S} with --lora-slots; "
         f"{GRAFT_TIMEOUT_S} for an embedding checkpoint's graft). For the int4 block-32 recipes, "
-        "when given, it also bounds the GPTQ step and the bundle check, each; without it they "
+        "when given, it also bounds the GPTQ step, int4-tuned's tuning and the bundle check, "
+        "each; without it they "
         "have no time limit, and a GPTQ step it ends exports nothing for the recipe rather than "
         "rounded int4 in its place. With --npu, for an embedding checkpoint it also bounds "
         f"each SoC's compile (default {NPU_TIMEOUT_S}); for an LLM checkpoint it bounds the whole "
@@ -1254,7 +1260,11 @@ def _add_convert(sub) -> None:
             + "; ".join(
                 f"{r.name} ({r.describes})".replace("%", "%%") for r in DEFINED_RECIPES.values()
             )
-            + ". With --npu, a language model takes int8 (the default: dynamic_wi8_afp32, then "
+            + ". int4-tuned is int4's file with its scales, norms and biases tuned on a GPU toward "
+            "the "
+            "float model's answers; without a GPU it is refused before anything runs "
+            "(language models only). With --npu, a language model takes int8 (the default: "
+            "dynamic_wi8_afp32, then "
             "A16W8) or int4 (int4 channelwise FULLY_CONNECTED weights under int16 activations; "
             "measured to break a tuned gemma-3-270m-it, the report says how), one per run, and a "
             "SmolVLA policy only fp16, its default. "
@@ -2788,6 +2798,7 @@ def _convert_onnx(args: argparse.Namespace) -> int:
         base_model=args.base_model or _read_base_model(args.train_metrics),
         timeout_s=args.timeout_s if args.timeout_s is not None else ONNX_TIMEOUT_S,
         auto_provision=not args.no_provision,
+        tune_timeout_s=args.timeout_s,
     )
     result = run_onnx_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: summarise_onnx(result), args.json):
@@ -2934,9 +2945,34 @@ def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
+def _tuned_int4_problem(args: argparse.Namespace) -> str | None:
+    """Why `--recipe int4-tuned` is refused for this `convert litertlm`, or None: it is the
+    language model path's (`int4_tune`), for a checkpoint of one task."""
+    if not any(recipe_tuned(r) for r in args.recipe or ()):
+        return None
+    if is_vla_policy(Path(args.model)):
+        return (
+            "--recipe int4-tuned is for language models; a VLA policy's int4 is tuned already "
+            "where the export environment sees a GPU: --recipe int4"
+        )
+    if args.lora_slots is not None or args.for_base is not None:
+        return (
+            "--recipe int4-tuned tunes a checkpoint to its own float answers on its task's rows; "
+            "a LoRA base is shared by adapters of other tasks, and is not tuned"
+        )
+    if args.npu:
+        return "--recipe int4-tuned is block-32 int4, which --npu does not build"
+    if _embedding_record(args.model) is not None:
+        return "--recipe int4-tuned is for language models, not an embedding checkpoint"
+    return None
+
+
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    tuned_problem = _tuned_int4_problem(args)
+    if tuned_problem is not None:
+        raise EmbeddingExportError(tuned_problem)
     if is_vla_policy(Path(args.model)):
         return _convert_vla_litert(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:

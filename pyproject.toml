@@ -190,6 +190,12 @@ strict_equality = true
 module = "minijinja"
 ignore_missing_imports = true
 
+# The int4-tuned writer's tests build graphs with onnx and files with safetensors
+# where they are installed (`pytest.importorskip` first); `.[dev]` has neither.
+[[tool.mypy.overrides]]
+module = ["onnx", "onnx.*", "safetensors", "safetensors.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # `--strict-markers` so a misspelt `posix` fails collection instead of quietly

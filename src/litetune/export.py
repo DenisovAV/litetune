@@ -40,9 +40,11 @@ from typing import Any
 from packaging.requirements import InvalidRequirement, Requirement
 
 from litetune import (
+    devices,
     envs,
     int4_gptq,
     int4_scales,
+    int4_tune,
     litertlm_source,
     llm_audio,
     llm_images,
@@ -67,6 +69,7 @@ from litetune.recipes import (
     source_of,
     toolchain_argument,
 )
+from litetune.recipes import tuned as tuned_recipe
 from litetune.template_checks import PROBE_TEXT, ConversationCheck
 
 logger = logging.getLogger(__name__)
@@ -629,10 +632,12 @@ class ExportRequest:
                     f"{name!r} is not a usable recipe name: it names an output directory and a "
                     "command-line value, so it must be alphanumeric with '_', '-' or '.'"
                 )
+            # `int4-tuned` and `int4` resolve to one toolchain recipe and make two files.
             resolved = resolve(name)
-            kept = kept_for.get(resolved)
+            key = f"{resolved} (tuned)" if tuned_recipe(name) else resolved
+            kept = kept_for.get(key)
             if kept is None:
-                kept_for[resolved] = name
+                kept_for[key] = name
                 cleaned.append(name)
             elif kept != name:
                 merged.append({"given": name, "kept": kept, "recipe": resolved})
@@ -642,6 +647,13 @@ class ExportRequest:
                 f"default: {TOOLCHAIN_DEFAULT_RECIPE} is the toolchain's own choice and cost "
                 f"0.024 exact match against {MEASURED_RECIPES[1]} on 640 held-out examples. "
                 f"Name the candidates to sweep, e.g. {list(MEASURED_RECIPES)}."
+            )
+        if not self.gptq and any(tuned_recipe(r) for r in cleaned):
+            # Tuning starts from GPTQ's integers: without GPTQ the recipe would be exported as
+            # the toolchain rounds `int4`, under a name that says it was tuned.
+            raise ValueError(
+                f"--recipe {int4_tune.RECIPE} tunes GPTQ's int4 weights, and this request runs "
+                "no GPTQ (gptq=False); pass gptq=True, as `convert litertlm` does"
             )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "_merged_recipes", tuple(merged))
@@ -817,6 +829,7 @@ class ExportRequest:
         object.__setattr__(self, "_externalize_source", source)
         object.__setattr__(self, "_externalized", externalized)
         object.__setattr__(self, "_int4", None)
+        object.__setattr__(self, "_int4_tuned", None)
         # A repaired copy of the checkpoint the exporter reads instead (`repaired_checkpoint`),
         # set by `run_export` for its sweep.
         object.__setattr__(self, "_exporter_model", None)
@@ -983,6 +996,61 @@ class ExportRequest:
         )
         object.__setattr__(self, "_int4", weights)
         return weights
+
+    @property
+    def tunes_int4(self) -> bool:
+        """Whether the sweep has `int4-tuned` (`int4_tune`), which needs a GPU."""
+        return self.gptq and any(tuned_recipe(r) for r in self.recipes)
+
+    def int4_tuned_weights(self, events: EventStream | None = None) -> int4_gptq.Int4Weights:
+        """GPTQ's weights tuned on the GPU (`int4_tune.run_tune`), run once for the sweep; GPTQ's
+        own outcome where it gave no checkpoint to tune."""
+        cached = self._int4_tuned  # type: ignore[attr-defined]
+        if cached is not None:
+            return cached
+        gptq = self.int4_weights(events)
+        if not gptq.gptq:
+            return gptq
+        try:
+            record = models.read_training_record(self.model)
+        except (OSError, ValueError):
+            record = None
+        mode = record[0].get("prompt_mode") if record is not None else None
+        assert gptq.checkpoint is not None
+        weights = int4_tune.run_tune(
+            self.env,
+            self.exporter_model,
+            gptq,
+            gptq.checkpoint.parent / int4_tune.WORK_NAME,
+            rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
+            device_setting=devices.device_setting(os.environ),
+            timeout=self.gptq_timeout_s,
+            events=events,
+        )
+        object.__setattr__(self, "_int4_tuned", weights)
+        return weights
+
+    def int4_tuned_problem(self) -> str | None:
+        """Why the sweep's `int4-tuned` cannot be made here, asked before any recipe runs: an
+        output projection that shares the embedding table, or no GPU to tune on."""
+        if not self.tunes_int4:
+            return None
+        if not self._externalized:  # type: ignore[attr-defined]
+            return (
+                f"--recipe {int4_tune.RECIPE} with --no-externalize-embedder: the output "
+                "projection then shares the embedding table, whose every lookup the tuned scales "
+                "would change too; leave the embedding a section of its own"
+            )
+        work = owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "probe.")
+        try:
+            return int4_tune.probe(
+                self.env,
+                self.exporter_model,
+                work,
+                device_setting=devices.device_setting(os.environ),
+            )
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     @property
     def exports_encoders(self) -> bool:
@@ -3905,6 +3973,8 @@ def export_recipe(
     """
     if not request.gptq_applies(recipe):
         return _export_recipe(request, recipe, composed)
+    if tuned_recipe(recipe):
+        return _export_tuned(request, recipe, composed, events)
     weights = request.int4_weights(events)
     if weights.unfinished:
         return RecipeExport(
@@ -3953,6 +4023,39 @@ def export_recipe(
     again = _export_recipe(request, recipe, composed)
     record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
     return replace(again, int4=record, check=_with_int4(again.check, fallback))
+
+
+def _export_tuned(
+    request: ExportRequest,
+    recipe: str,
+    composed: ComposedTemplate | None,
+    events: EventStream | None,
+) -> RecipeExport:
+    """`int4-tuned`: GPTQ's weights tuned on the GPU, or nothing. Nothing is rounded or left
+    untuned in its place: a file under this name is the tuned one (`int4_tune`)."""
+    weights = request.int4_tuned_weights(events)
+    tuning = (weights.report or {}).get("tuning")
+    if not weights.gptq:
+        if weights.unfinished:
+            why = weights.reason or "no reason given"
+        else:
+            why = (
+                "GPTQ did not apply to this checkpoint, so there is nothing to tune: "
+                f"{weights.reason}"
+            )
+        return RecipeExport(
+            recipe=recipe,
+            check=Check.unchecked(
+                check_name(recipe),
+                int4_tune.tuned_limitation(why),
+                observed={"recipe": recipe, "tuning": tuning},
+            ),
+            int4=weights.as_dict(),
+        )
+    done = _export_recipe(request, recipe, composed, weights)
+    if done.int4 is None:
+        done = replace(done, int4=weights.as_dict())
+    return done
 
 
 def _with_int4(check: Check, weights: int4_gptq.Int4Weights) -> Check:
@@ -4502,7 +4605,11 @@ def _export_recipe_staged(
                 and repack.template.text != composed.text
                 else ""
             )
-            + (f"; {_int4_said(weights)}" if weights is not None else "")
+            + (
+                f"; {_int4_said(weights)}{int4_tune.tuning_said(weights.report)}"
+                if weights is not None
+                else ""
+            )
             + (
                 f"; {mended.detail}"
                 if mended is not None and (mended.blocks or mended.observed.get("unread"))
@@ -5005,6 +5112,22 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             return result
         result.chat_template = composed
 
+    # -- int4-tuned needs a GPU: asked before GPTQ, which it would wait on --------
+    with guard(int4_tune.CHECK_NAME) as sink:
+        problem = request.int4_tuned_problem()
+        if problem is not None:
+            sink.append(Check.unchecked(int4_tune.CHECK_NAME, problem))
+    if sink:
+        refused = result.checks.add(sink[0])
+        events.check(refused)
+        result.not_attempted = tuple(request.recipes)
+        result.comparison = Uncompared(f"no recipe was exported: {refused.detail}")
+        result.limitations.append(
+            f"none of {list(request.recipes)} was attempted: {refused.detail}"
+        )
+        events.stage_finished(result.outcome.value, attempted=0)
+        return result
+
     # -- the sweep ---------------------------------------------------------
     # The exporter and GPTQ read the repaired copy, made only now that a sweep runs.
     shadow: Path | None = None
@@ -5020,7 +5143,12 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
             if sink:
                 path = composed.path if composed is not None else None
                 held = (
-                    request._int4  # type: ignore[attr-defined]
+                    (
+                        request._int4_tuned  # type: ignore[attr-defined]
+                        if tuned_recipe(recipe)
+                        else None
+                    )
+                    or request._int4  # type: ignore[attr-defined]
                     if request.gptq_applies(recipe)
                     else None
                 )
@@ -5047,6 +5175,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         # The GPTQ checkpoint is a float copy of the model, removed however the sweep ends;
         # its report stays beside the recipes.
         int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
+        int4_gptq.discard_checkpoint(request._int4_tuned)  # type: ignore[attr-defined]
         if shadow is not None:
             # Links and one file of this run's own; the links are removed, never followed.
             shutil.rmtree(shadow, ignore_errors=True)

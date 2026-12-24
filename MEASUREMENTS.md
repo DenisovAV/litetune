@@ -10,7 +10,8 @@ section after them is another family: `gemma-3-270m-it` with the second scorer,
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
 LiquidAI's LFM2 and LFM2.5 checkpoints, and NVIDIA's Nemotron 3.5 Bolt E2B and E4B beside
 Gemma 4 E2B and E4B. Then what four bits cost: rounded to nearest, by GPTQ, with the
-embedding table at int4, and with one table for the embedding and the head. Then
+embedding table at int4, with one table for the embedding and the head, and with GPTQ's
+int4 tuned on a GPU toward the float model (`int4-tuned`). Then
 `functiongemma-270m-it` again, measured through the runtime's tool path the way an
 application calls it, and the same way Gemma 4 E2B, Nemotron 3.5 Bolt E2B and E4B,
 LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8B; then
@@ -2695,6 +2696,123 @@ Both bundles are 3,013,053,776 bytes.
   MiniCPM5-1B's untied output projection included, and the bundle check of those builds
   passed on each. The final build has not converted them, and Qwen 3.5's block-32 int4,
   which LiteRT-LM 0.20.0 did not open, is in *Qwen 3.5 int4 blocks stored with a scale of 0*.
+
+## int4-tuned on language models
+
+`--recipe int4-tuned` starts from GPTQ's integers and, on a GPU, trains what is not an
+integer -- a gain on every block's scale, the norms' weights, the biases where a layer has
+them -- toward its float checkpoint's answers
+([Recipes](docs/formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). This section pairs it with
+`int4` on the same checkpoints and rows, measured on 2026-12-23 and 2026-12-24.
+
+Each checkpoint is scored with `--scorer exact-text` against its float checkpoint: the
+banking77 fine-tunes on 600 held-out rows, Qwen3.5-0.8B's on 300, the beans checkpoint on 300
+held-out pictures. As a `.litertlm`, `int4` and `int4-tuned` of one checkpoint come
+from one GPTQ run, and the pair differs by the tuning alone. As an ONNX folder, `int4` is the
+builder's k_quant and only `int4-tuned` is GPTQ's, so there the pair measures GPTQ and the
+tuning together.
+"Tuned against int4" pairs the two files on the same rows (`metrics.paired_difference` on the
+rows `verify --dump-rows` wrote). "Held-back KL" is the tuning's own record: the KL to the
+float model on the 96 rows it held back, at the start and at the step it kept.
+
+### As a `.litertlm`
+
+The Gemma 4 and Bolt checkpoints of *NVIDIA Nemotron 3.5 Bolt E2B and E4B*. GPTQ, the exports
+and the verifies ran on 64-vCPU Intel Xeon machines; the tuning ran on an NVIDIA A100 40GB. The
+verifies ran on LiteRT-LM 0.21.0's CPU backend.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 E2B | 0.7700 | 0.7467 | **+0.0233** ±0.0131 *(resolved, 16 discordant)* | 0.7717 | −0.0017 ±0.0142 *(19)* | **+0.0250** ±0.0150 *(resolved, 21)* | 0.1099 → 0.0240 |
+| Nemotron 3.5 Bolt E2B | 0.7900 | 0.7800 | +0.0100 ±0.0185 *(32)* | 0.7967 | −0.0067 ±0.0113 *(12)* | +0.0167 ±0.0179 *(30)* | 0.1559 → 0.0223 |
+| Gemma 4 E4B | 0.8050 | 0.8000 | +0.0050 ±0.0127 *(15)* | 0.8017 | +0.0033 ±0.0113 *(12)* | +0.0017 ±0.0127 *(15)* | 0.0878 → 0.0202 |
+| Nemotron 3.5 Bolt E4B | 0.8233 | 0.8167 | +0.0067 ±0.0122 *(14)* | 0.8133 | +0.0100 ±0.0103 *(10)* | −0.0033 ±0.0122 *(14)* | 0.1167 → 0.0192 |
+
+Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
+[Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
+GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the
+text of its rows, and the tuning fits on the same text, without the pictures:
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 E2B, beans | 0.9600 | 0.9467 | +0.0133 ±0.0160 *(6)* | 0.9500 | +0.0100 ±0.0173 *(7)* | +0.0033 ±0.0146 *(5)* | 0.1039 → 0.0108 |
+
+Tuning helped where int4 cost something: on Gemma 4 E2B int4's cost resolved and
+int4-tuned's did not, and the tuned file beat int4 on the same rows. Where int4 already cost
+nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), neither did
+int4-tuned, and tuning gained nothing that resolves against int4.
+
+The int4-tuned bundles are 2,840,501,168 bytes on the E2B checkpoints, 4,588,493,744 on the E4B
+ones and 3,013,005,056 on the beans one, against int4's 2,840,468,400, 4,588,444,592 and
+3,012,972,288; where the 32,768 and 49,152 bytes come from was not looked into.
+Each bundle check found the bundle's int4 weights to be the ones the tuning wrote: 277 on the
+E2B checkpoints and 344 on E4B. The tuning trained every such weight's block scales and 227
+norms on E2B, 278 on E4B, in 400 steps. The step kept was 360 on Gemma 4 E2B and the beans
+checkpoint and 400 on the others. The tuning step took 38 min on each E2B checkpoint and 54 to
+55 min on each E4B one, on the A100.
+
+Qwen2.5-0.5B-Instruct tuned on banking77 (the checkpoint of the ONNX table below, its 600 rows):
+both bundles were built by one `convert litertlm --recipe int4 --recipe int4-tuned` on a Mac
+(the tuning on its GPU through MPS) and verified on the Xeon machines above.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | 0.7633 | 0.7533 | +0.0100 ±0.0153 *(22)* | 0.7550 | +0.0083 ±0.0108 *(11)* | +0.0017 ±0.0127 *(15)* | 0.2259 → 0.0257 |
+
+Its bundle check found its 169 int4 weights to be the ones the tuning wrote. The tuning also
+trained 49 norms and 72 biases; the step kept was 400.
+
+Qwen3.5-0.8B tuned on banking77 (the checkpoint of
+[Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders), its 300 held-out rows). One `convert
+litertlm --recipe int4 --recipe int4-tuned` ran on a Mac (Apple M5 Pro, the tuning on its GPU
+through MPS), and both bundles were verified there on LiteRT-LM 0.21.0's CPU backend, at one
+thread, as `verify` runs it on that processor:
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | 0.8300 | 0.8133 | +0.0167 ±0.0196 *(9)* | 0.8100 | **+0.0200** ±0.0160 *(resolved, 6)* | −0.0033 ±0.0173 *(7)* | 0.0594 → 0.0120 |
+
+Both bundles are 577,802,368 bytes. The bundle check found its 187 int4 weights to be the ones
+the tuning wrote. The tuning also trained 61 norms; the step kept was 400.
+
+### As an ONNX folder
+
+`convert onnx` builds neither Gemma 4 nor Bolt, so its int4-tuned was measured on
+gemma-3-270m-it, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B. The first two were tuned again here
+on the same rows as *ONNX folders per execution provider* (LoRA, one epoch, float32). One
+`convert onnx --recipe int4 --recipe int4-tuned` each ran on a Mac (Apple M-series, the tuning
+on its GPU through MPS), and the `cpu-*` folders were verified there on onnxruntime's CPU
+provider. Qwen3.5-0.8B is the checkpoint of
+[Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders): its `int4` row is that section's
+`cpu-int4` folder on the same 300 rows, and its `int4-tuned` was built by `convert onnx
+--recipe int4-tuned` on an Apple M5 Pro. Here `int4` is the builder's k_quant graph.
+
+| model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
+|---|---|---|---|---|---|---|---|
+| gemma-3-270m-it | 0.6683 | 0.5867 | **+0.0817** ±0.0325 *(resolved, 99)* | 0.6667 | +0.0017 ±0.0150 *(21)* | **+0.0800** ±0.0330 *(resolved, 102)* | 0.0773 → 0.0167 |
+| Qwen2.5-0.5B-Instruct | 0.7633 | 0.7350 | **+0.0283** ±0.0193 *(resolved, 35)* | 0.7683 | −0.0050 ±0.0098 *(9)* | **+0.0333** ±0.0185 *(resolved, 32)* | 0.0164 → 0.0059 |
+| Qwen3.5-0.8B | 0.8300 | 0.8200 | +0.0100 ±0.0236 *(13)* | 0.8200 | +0.0100 ±0.0146 *(5)* | +0.0000 ±0.0226 *(12)* | 0.0645 → 0.0041 |
+
+The tuned values were written into 72 of 72 4-bit nodes on gemma-3-270m-it (126 weights, 109
+norms, no biases), 96 of 96 on Qwen2.5-0.5B-Instruct (168 weights, 49 norms, 72 biases) and 114
+of 114 on Qwen3.5-0.8B (150 weights, 61 norms, no biases), and read back exactly. The builder
+keeps Qwen 3.5's linear-attention gates (`in_proj_a`, `in_proj_b`) in float, so they were left
+out of GPTQ and the tuning there, where the `.litertlm` above holds them at int4. Only the
+`cpu-*` folders were verified; the tuning modelled the CPU provider's int8 inputs, which the
+CUDA and WebGPU folders do not compute. The two folders
+of gemma-3-270m-it and of Qwen2.5-0.5B-Instruct hold a `model.onnx` and a `model.onnx.data` of
+the same sizes (325,554,688 and 395,313,152 bytes of weights). Qwen3.5-0.8B's two, built a day
+apart, hold 684,322,048 and 684,310,528 bytes of weights; where the difference comes from was
+not looked into.
+
+### Limitations carried by these numbers
+
+- One tuning run of each checkpoint in each format (ten on eight checkpoints), one draw of rows, one task. The tuning's rows are the
+  task's training rows, never the held-out ones.
+- The `.litertlm` numbers come from LiteRT-LM's CPU backend on Intel Xeon machines, and
+  Qwen3.5-0.8B's on an Apple M5 Pro; the ONNX ones from onnxruntime's CPU provider on Apple
+  M-series Macs, whose MatMulNBits kernels are Arm's. These are the arithmetic the tuning
+  models.
 
 ## int4 embeddings
 

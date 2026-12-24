@@ -55,6 +55,7 @@ comes first and the publish check says so. Nothing here says the folder is right
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -70,7 +71,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, models
+from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -105,8 +106,12 @@ PROBE_TIMEOUT_S: Final = 900
 
 # The recipe names `--recipe` takes, and the builder's `-p` for each.
 RECIPES: Final[Mapping[str, str]] = MappingProxyType(
-    {"fp32": "fp32", "fp16": "fp16", "int8": "int8", "int4": "int4"}
+    {"fp32": "fp32", "fp16": "fp16", "int8": "int8", "int4": "int4", "int4-tuned": "int4"}
 )
+# `int4-tuned`: built as `int4` is, then its decoder layers' 4-bit weights, norms and biases
+# replaced by GPTQ's codes at tuned scales (`int4_onnx`). It needs a GPU to tune on, as
+# `convert litertlm --recipe int4-tuned` does (`int4_tune`).
+TUNED_RECIPE: Final = "int4-tuned"
 # What the builder gets after `-p` for a recipe, beside the precision. int4 is k_quant with the
 # last MatMul (the lm_head) at int8 (`algo_config=k_quant_last`, quantization/quant_config.py:
 # 351-354 in onnxruntime-genai 0.20.0), not the builder's default: on 2026-12-08, 600 banking77
@@ -114,7 +119,7 @@ RECIPES: Final[Mapping[str, str]] = MappingProxyType(
 # better, resolved, on CPU, CUDA and WebGPU; Qwen2.5-0.5B +0.0033 to +0.0083, unresolved -- for
 # 85 to 135 MB more (lora_project/docs/research/2026-12-08-onnx-accel.md, section 3).
 RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"int4": ("algo_config=k_quant_last",)}
+    {"int4": ("algo_config=k_quant_last",), "int4-tuned": ("algo_config=k_quant_last",)}
 )
 # What the builder gets after `--extra_options` for a family, beside the recipe's. Qwen 3.5's
 # multi-token-prediction head is left out: a Qwen3.5-4B `tune` wrote (2026-12-22) holds 426
@@ -124,6 +129,16 @@ RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 # `enabled: true`) for a checkpoint that has the head (Qwen/Qwen3.5-0.8B at 2fc0636).
 FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {"qwen-3.5": ("exclude_mtp=true",)}
+)
+
+# Fully connected weights the builder keeps in float whatever the precision, by the end of their
+# module's name: `int4-tuned` leaves them off GPTQ's grid, so the tuning's student computes them
+# as the folder does. Qwen 3.5's linear-attention decay and beta gates (`in_proj_a`, `in_proj_b`)
+# are excluded from quantization by the builder (builders/qwen3_5/text.py:509-522 in
+# onnxruntime-genai 0.20.0); put on the grid, 36 tuned weights of a Qwen3.5-0.8B had no 4-bit
+# node to go to (2026-12-24).
+FAMILY_DENSE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {"qwen-3.5": ("linear_attn.in_proj_a", "linear_attn.in_proj_b")}
 )
 
 
@@ -729,6 +744,9 @@ class OnnxExportRequest:
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
     build_env: envs.StageEnv = envs.ONNX_EXPORT
+    # `int4-tuned`'s GPTQ step and tuning: no time limit unless the caller gives one
+    # (`convert onnx --timeout-s`), as for a `.litertlm` (`ExportRequest.gptq_timeout_s`).
+    tune_timeout_s: int | None = None
 
     def __post_init__(self) -> None:
         cleaned: list[str] = []
@@ -743,6 +761,14 @@ class OnnxExportRequest:
             raise OnnxConvertError(f"--timeout-s must be a whole number, not {self.timeout_s!r}")
         if self.timeout_s <= 0:
             raise OnnxConvertError(f"--timeout-s must be positive, not {self.timeout_s}")
+        if self.tune_timeout_s is not None and (
+            not isinstance(self.tune_timeout_s, int)
+            or isinstance(self.tune_timeout_s, bool)
+            or self.tune_timeout_s <= 0
+        ):
+            raise OnnxConvertError(
+                f"--timeout-s must be a positive whole number, not {self.tune_timeout_s!r}"
+            )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
@@ -1010,6 +1036,12 @@ class OnnxExportResult:
     exports: list[OnnxExport] = field(default_factory=list)
     not_attempted: tuple[str, ...] = ()
     limitations: list[str] = field(default_factory=list)
+    # `int4-tuned`'s GPTQ and tuning, run once for every provider's folder: the tuned file and
+    # the tuning's record, or why there is none (`tuned_reason`).
+    tuned_file: Path | None = None
+    tuning: Mapping[str, Any] | None = None
+    tuned_reason: str | None = None
+    calibration_paths: list[Path] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
@@ -1035,6 +1067,7 @@ class OnnxExportResult:
             "toolchain": self.toolchain.as_dict() if self.toolchain is not None else None,
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
+            **({"tuning": dict(self.tuning)} if self.tuning is not None else {}),
         }
 
 
@@ -1287,15 +1320,50 @@ def run_onnx_export(
         result.not_attempted = tuple(request.recipes)
         events.stage_finished(result.outcome.value, attempted=0)
         return result
-    for provider, recipe in request.variants:
-        export = OnnxExport(
-            recipe=recipe,
-            checks=CheckSet(name=f"convert:onnx:{variant_name(provider, recipe)}"),
-            execution_provider=provider,
-            family=result.family,
-        )
-        result.exports.append(export)
-        _build_one(request, result, export, events)
+    work: Path | None = None
+    try:
+        if TUNED_RECIPE in request.recipes:
+            # A folder of this run's own (`owned.fresh_dir`: never through a link, never one an
+            # earlier run left), removed with everything in it when the run ends.
+            try:
+                work = owned.fresh_dir(request.output_dir, int4_gptq.WORK_DIR_NAME, "onnx.")
+            except OSError as exc:  # owned.OwnedPathError among them
+                _add(
+                    result.checks,
+                    events,
+                    Check.unchecked(OUTPUT_CHECK, f"the tuning's work folder: {exc}"),
+                )
+                result.not_attempted = tuple(request.recipes)
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
+            try:
+                refused = _tuned_int4(request, result, events, record, work)
+            except Exception as exc:  # noqa: BLE001 -- the other recipes still build
+                logger.exception("int4-tuned's GPTQ and tuning stopped")
+                refused = None
+                result.tuned_reason = f"GPTQ or the tuning stopped: {type(exc).__name__}: {exc}"
+                result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
+            if refused:
+                _add(result.checks, events, Check.unchecked(int4_tune.CHECK_NAME, refused))
+                result.not_attempted = tuple(request.recipes)
+                result.limitations.append(int4_tune.tuned_limitation(refused))
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
+        for provider, recipe in request.variants:
+            export = OnnxExport(
+                recipe=recipe,
+                checks=CheckSet(name=f"convert:onnx:{variant_name(provider, recipe)}"),
+                execution_provider=provider,
+                family=result.family,
+            )
+            result.exports.append(export)
+            _build_one(request, result, export, events)
+    finally:
+        # GPTQ's codes and the tuned file are inputs of the folders, not part of them.
+        if work is not None and work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+            with contextlib.suppress(OSError):  # left where another run's folder is in it
+                work.parent.rmdir()
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
 
@@ -1325,7 +1393,9 @@ class _Staging:
         return self.root / "cache"
 
 
-def _needles(request: OnnxExportRequest, staging: _Staging) -> list[bytes]:
+def _needles(
+    request: OnnxExportRequest, staging: _Staging, result: OnnxExportResult | None = None
+) -> list[bytes]:
     """Every local path this run knows of, in the forms `local_paths` gives."""
     recorded = models.recorded_identity(request.model)
     return local_paths(
@@ -1334,6 +1404,7 @@ def _needles(request: OnnxExportRequest, staging: _Staging) -> list[bytes]:
         request.output_dir,
         request.base_model if is_local_path(request.base_model) else None,
         recorded if is_local_path(recorded) else None,
+        *(result.calibration_paths if result is not None else ()),
     )
 
 
@@ -1355,11 +1426,22 @@ def _build_one(
         )
         return
     try:
+        if export.recipe == TUNED_RECIPE and result.tuned_file is None:
+            _stop(
+                export.checks,
+                events,
+                Check.unchecked(
+                    BUILD_CHECK.format(recipe=recipe),
+                    int4_tune.tuned_limitation(result.tuned_reason or "no tuned weights"),
+                ),
+            )
         _build(request, export, events, staging)
+        if export.recipe == TUNED_RECIPE:
+            _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _close_thinking(request, export, events, staging)
         probe = _probe(request, export, events, staging)
-        needles = _needles(request, staging)
+        needles = _needles(request, staging, result)
         files = _checked_files(export, events, staging, scrubbed, needles)
         report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
         _publish(request, export, events, staging, files, report, needles)
@@ -1377,6 +1459,111 @@ def _build_one(
         )
     finally:
         _remove_staging(result, staging)
+
+
+def _tuned_int4(
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    events: EventStream,
+    record: Mapping[str, Any] | None,
+    work: Path,
+) -> str | None:
+    """GPTQ on the ONNX grid and its tuning, once for every provider's `int4-tuned` folder.
+    Returns why the run is refused (no GPU to tune on, asked before GPTQ runs), or None; a
+    tuning that made no file leaves `result.tuned_reason` and the folders unbuilt."""
+    from litetune import devices
+
+    env = request.build_env
+    try:
+        setting = devices.device_setting(os.environ)
+    except devices.DeviceSettingError as exc:
+        return str(exc)
+    problem = int4_tune.probe(env, request.model, work / "probe", device_setting=setting)
+    if problem:
+        return problem
+    _add(
+        result.checks, events, Check.passed(int4_tune.CHECK_NAME, "the export environment has one")
+    )
+    source = int4_gptq.calibration_source(request.model, None)
+    # Where the rows are is this machine's, and so is every path the records beside the
+    # checkpoint name (a reason quotes them): a report that names one leaves it out (`_needles`).
+    result.calibration_paths = [
+        *([source.path] if source.path is not None else []),
+        *int4_gptq.recorded_paths(request.model),
+    ]
+    rendering = int4_gptq.rendering_of(request.model, (record or {}).get("prompt_mode"))
+    gptq = int4_gptq.run_gptq(
+        env,
+        request.model,
+        source,
+        work / "gptq",
+        rendering=rendering,
+        untie_head=False,
+        timeout=request.tune_timeout_s,
+        events=events,
+        grid=int4_gptq.ONNX_GRID,
+        dense=FAMILY_DENSE.get(result.family or "", ()),
+    )
+    if not gptq.gptq:
+        result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
+        result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
+        return None
+    tuned = int4_tune.run_tune(
+        env,
+        request.model,
+        gptq,
+        work / "gptq" / int4_tune.WORK_NAME,
+        rendering=rendering,
+        device_setting=setting,
+        timeout=request.tune_timeout_s,
+        events=events,
+        target=int4_gptq.ONNX_GRID,
+    )
+    result.tuning = (tuned.report or {}).get("tuning")
+    if not tuned.gptq or tuned.checkpoint is None:
+        result.tuned_reason = tuned.reason or "the tuning made no file"
+        result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
+        return None
+    result.tuned_file = tuned.checkpoint / int4_tune.TUNED_ONNX_NAME
+    return None
+
+
+def _write_tuned(
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+) -> None:
+    """The tuned weights written into the folder the builder made as `int4` (`int4_onnx`)."""
+    assert result.tuned_file is not None
+    name = int4_onnx.WRITE_CHECK.format(variant=export.variant)
+    written = int4_onnx.write_tuned(
+        request.build_env, staging.out, result.tuned_file, staging.root / "write", request.timeout_s
+    )
+    if not written.passed:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, written.detail)
+            if written.ran
+            else Check.unchecked(name, f"the tuned weights were not written: {written.detail}"),
+        )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            written.detail
+            + int4_tune.tuning_said({"tuning": result.tuning})
+            + (
+                ""
+                if export.execution_provider == "cpu"
+                else f"; that KL is the CPU provider's arithmetic (its int8 inputs in blocks), "
+                f"which {export.execution_provider} does not compute"
+            ),
+        ),
+    )
 
 
 def _remove_staging(result: OnnxExportResult, staging: _Staging) -> None:

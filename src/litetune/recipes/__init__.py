@@ -91,12 +91,25 @@ NO_QUANTIZATION = "none"
 # against `dynamic_wi4b32_emb8_afp32`, the int4 before it, on five tuned models and two tasks,
 # 600 held-out rows each, no paired difference resolved on the CPU, files 11 to 24% smaller
 # (MEASUREMENTS.md, "int4 embeddings").
+#
+# `int4-tuned` is the same layout as `int4`, its weights GPTQ's integers at scales tuned on a GPU
+# toward the float model's answers (`int4_tune`). It stands for the same toolchain
+# recipe, so it is told apart by its name (`tuned`), not by what it resolves to.
 ALIASES: dict[str, str] = {
     "fp32": NO_QUANTIZATION,
     "fp16": "weight_only_wf16_afp32",
     "int8": "dynamic_wi8_afp32",
     "int4": "dynamic_wi4b32_afp32",
+    "int4-tuned": "dynamic_wi4b32_afp32",
 }
+
+# The names whose int4 weights are tuned after GPTQ (`int4_tune`).
+TUNED_RECIPES: tuple[str, ...] = ("int4-tuned",)
+
+
+def tuned(recipe: str) -> bool:
+    """Whether `recipe` names int4 tuned after GPTQ."""
+    return recipe.strip() in TUNED_RECIPES
 
 
 def resolve(recipe: str) -> str:

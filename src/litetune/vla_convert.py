@@ -219,6 +219,11 @@ def vla_recipe_problem(recipes: Sequence[str]) -> str | None:
     if not recipes:
         return onnx_recipe_problem(recipes)
     for recipe in recipes:
+        if recipe == "int4-tuned":
+            return (
+                "--recipe int4-tuned is for language models; a SmolVLA policy's int4 is tuned "
+                "already where the export environment sees a GPU: --recipe int4"
+            )
         if recipe not in RECIPES:
             return (
                 f"convert onnx builds {', '.join(RECIPES)} for a VLA policy; {recipe!r} is not "
