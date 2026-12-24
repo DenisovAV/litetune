@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from test_onnx_convert import (  # noqa: F401
+    QWEN35_4B_TUNED_CONFIG,
     FakeRun,
     _checkpoint,
     _checks,
@@ -111,14 +112,18 @@ def run(monkeypatch, provisions, tmp_path) -> TunedRun:  # noqa: F811
     return fake
 
 
-def _model(tmp_path: Path) -> Path:
+def _model(tmp_path: Path, record: dict[str, Any] | None = None, config: Any = None) -> Path:
     """A checkpoint `tune` wrote, with its training split recorded beside it."""
     split = tmp_path / "train.jsonl"
     split.write_text(
         "".join(json.dumps({"prompt": f"p{i}", "completion": "c"}) + "\n" for i in range(40)),
         encoding="utf-8",
     )
-    model = _checkpoint(tmp_path, _record())
+    model = (
+        _checkpoint(tmp_path, record or _record())
+        if config is None
+        else _checkpoint(tmp_path, record or _record(), config=config)
+    )
     (tmp_path / int4_gptq.TRAIN_CONFIG).write_text(
         json.dumps({"model_dir": str(model), "data": str(split)}), encoding="utf-8"
     )
@@ -165,6 +170,7 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
     assert len(run.gptq_specs) == 1 and len(run.tune_specs) == 1
     assert run.gptq_specs[0]["grid"] == int4_gptq.ONNX_GRID
     assert run.gptq_specs[0]["block"] == int4_gptq.ONNX_BLOCK == 32
+    assert run.gptq_specs[0]["dense"] == []
     assert run.tune_specs[0]["target"] == int4_gptq.ONNX_GRID
     # Built as int4: -p int4 and k_quant_last, once per provider.
     assert [b["argv"][8] for b in run.builds] == ["int4"] * 3
@@ -549,6 +555,19 @@ def test_a_reason_the_records_give_stays_out_of_a_published_report(run, tmp_path
     assert quoted not in text
     assert str(tmp_path) not in text
     assert onnx_convert.PATH_LEFT_OUT in json.loads(text)["limitations"]
+
+
+def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
+    # Qwen 3.5's linear-attention gates: the builder never quantizes them, so neither GPTQ nor
+    # the tuning's student may treat them as 4-bit.
+    model = _model(
+        tmp_path,
+        _record(base_model="Qwen/Qwen3.5-4B", enable_thinking=False),
+        QWEN35_4B_TUNED_CONFIG,
+    )
+    run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert run.gptq_specs, "GPTQ never started"
+    assert run.gptq_specs[0]["dense"] == ["linear_attn.in_proj_a", "linear_attn.in_proj_b"]
 
 
 def test_a_caller_whose_graph_uses_another_block_gets_gptq_on_that_block(run, tmp_path):

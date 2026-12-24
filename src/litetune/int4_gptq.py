@@ -478,6 +478,7 @@ def run_gptq(
     may_generate: bool = False,
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
+    dense: tuple[str, ...] = (),
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
 
@@ -485,7 +486,8 @@ def run_gptq(
     `ONNX_GRID`, the decoder layers' codes, scales and zero points in blocks of `block` (the
     builder's `ONNX_BLOCK` unless a caller's graph uses another; `CODES_NAME` in
     `work/checkpoint`) for `convert onnx --recipe int4-tuned` to write into the
-    builder's graph, every other weight left in float.
+    builder's graph, every other weight left in float. `dense`: on `ONNX_GRID`, the endings of
+    module names the builder keeps in float, left off the grid (`onnx_convert.FAMILY_DENSE`).
 
     `timeout` None: no time limit, the step runs to its answer. A step that gives none is
     `GPTQ_UNFINISHED`, never rounded to nearest in its place. With `events`, each decoder layer
@@ -523,6 +525,7 @@ def run_gptq(
             may_generate=may_generate,
             grid=grid,
             block=block,
+            dense=dense,
         )
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be set up: {exc}", source)
@@ -575,6 +578,7 @@ def _write_spec(
     may_generate: bool = False,
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
+    dense: tuple[str, ...] = (),
 ) -> None:
     spec.write_text(
         json.dumps(
@@ -598,6 +602,7 @@ def _write_spec(
                 "progress_out": str(progress_out) if progress_out is not None else None,
                 "grid": grid,
                 "block": block,
+                "dense": list(dense),
             }
         ),
         encoding="utf-8",
@@ -1425,6 +1430,11 @@ def main(spec_path, result_path):
             hinv = core.inverse_factor(h)
         for name in names:
             module = linears[name]
+            dense = spec.get("dense", ())
+            if onnx_grid and any(name == d or name.endswith("." + d) for d in dense):
+                # The builder keeps it in float: off the grid, and the tuning's student too.
+                report.setdefault("dense", []).append(name)
+                continue
             w = module.weight.detach().float().numpy().copy()
             if onnx_grid:
                 solve_affine(name, module, w, h, hinv)

@@ -282,3 +282,81 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
             torch, np, core, model, _rows(), weights, [], settings, "litert", record
         )
     assert record["kl_before"] > 0 and len(record["checks"]) == 3 and "settings" in record
+
+
+# -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
+
+
+def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    tokenizers = pytest.importorskip("tokenizers")
+    Tokenizer, models, pre_tokenizers = (
+        tokenizers.Tokenizer,
+        tokenizers.models,
+        tokenizers.pre_tokenizers,
+    )
+
+    model_dir = tmp_path / "model"
+    _model("qwen2").save_pretrained(model_dir)
+    words = {f"w{i}": i for i in range(96)}
+    raw = Tokenizer(models.WordLevel(words, unk_token="w0"))
+    raw.pre_tokenizer = pre_tokenizers.Whitespace()
+    transformers.PreTrainedTokenizerFast(
+        tokenizer_object=raw, eos_token="w1", pad_token="w2"
+    ).save_pretrained(model_dir)
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "prompt": " ".join(f"w{(i * 7 + j) % 96}" for j in range(10)),
+                    "completion": f"w{i % 96}",
+                }
+            )
+            + "\n"
+            for i in range(32)
+        ),
+        encoding="utf-8",
+    )
+    work = tmp_path / "gptq"
+    work.mkdir()
+    spec = work / "spec.json"
+    source = int4_gptq.CalibrationSource(path=data, origin=int4_gptq.FROM_FLAG, detail="")
+    int4_gptq._write_spec(
+        spec,
+        model=str(model_dir),
+        source=source,
+        work=work,
+        checkpoint=work / "checkpoint",
+        rendering={"runtime_rendered": False, "tools": None, "call_probe": None, "source": None},
+        untie_head=False,
+        keep_tied_head=False,
+        progress_out=None,
+        grid=int4_gptq.ONNX_GRID,
+        dense=("self_attn.k_proj",),
+    )
+    (work / "gptq_core.py").write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    path = work / "litetune_gptq.py"
+    path.write_text(int4_gptq.gptq_script(), encoding="utf-8")
+    monkeypatch.syspath_prepend(str(work))
+    monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
+    loaded = importlib.util.spec_from_file_location("_litetune_gptq_dense", path)
+    assert loaded is not None and loaded.loader is not None
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    result = work / "gptq.json"
+    with pytest.raises(SystemExit) as done:  # `finish` ends the step's process
+        module.main(str(spec), str(result))
+    assert done.value.code in (0, None)
+
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == "gptq", report
+    assert report["dense"] == ["model.layers.0.self_attn.k_proj", "model.layers.1.self_attn.k_proj"]
+    codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
+    on_grid = {k.rsplit(".", 1)[0] for k in codes}
+    assert not any(n.endswith("k_proj") for n in on_grid)
+    assert any(n.endswith("q_proj") for n in on_grid) and any(n.endswith("v_proj") for n in on_grid)
+    assert set(report["grid_keys"]) == on_grid

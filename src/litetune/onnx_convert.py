@@ -131,6 +131,16 @@ FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {"qwen-3.5": ("exclude_mtp=true",)}
 )
 
+# Fully connected weights the builder keeps in float whatever the precision, by the end of their
+# module's name: `int4-tuned` leaves them off GPTQ's grid, so the tuning's student computes them
+# as the folder does. Qwen 3.5's linear-attention decay and beta gates (`in_proj_a`, `in_proj_b`)
+# are excluded from quantization by the builder (builders/qwen3_5/text.py:509-522 in
+# onnxruntime-genai 0.20.0); put on the grid, 36 tuned weights of a Qwen3.5-0.8B had no 4-bit
+# node to go to (2026-12-24).
+FAMILY_DENSE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {"qwen-3.5": ("linear_attn.in_proj_a", "linear_attn.in_proj_b")}
+)
+
 
 def builder_options(recipe: str, family: str | None = None) -> tuple[str, ...]:
     """What follows the builder's `-c`: one `--extra_options` with the recipe's pairs and then
@@ -1492,6 +1502,7 @@ def _tuned_int4(
         timeout=request.tune_timeout_s,
         events=events,
         grid=int4_gptq.ONNX_GRID,
+        dense=FAMILY_DENSE.get(result.family or "", ()),
     )
     if not gptq.gptq:
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
