@@ -309,7 +309,7 @@ def _smol_picture_checkpoint(tmp_path: Path) -> Path:
     )
     (model / "tokenizer.json").write_text(json.dumps({"added_tokens": []}), encoding="utf-8")
     (model / "chat_template.jinja").write_text("the checkpoint's", encoding="utf-8")
-    (model / TEMPLATE_FILE).write_text(SMOLVLM2_TEMPLATE, encoding="utf-8")
+    (model / TEMPLATE_FILE).write_bytes(SMOLVLM2_TEMPLATE.encode("utf-8"))
     record = picture_record(SMOLVLM2_500M) | {"processor_sha256": processor_digests(model)}
     sidecar = _record(base_model=SMOL, images=record)
     (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
@@ -504,7 +504,7 @@ def test_convert_onnx_reads_the_picture_record_with_its_base_model(own_run, tmp_
     from test_onnx_convert import _checkpoint
 
     model = _checkpoint(tmp_path, {"prompt_mode": "runtime_rendered"}, config=SMOL_CONFIG)
-    (model / TEMPLATE_FILE).write_text(SMOLVLM2_TEMPLATE, encoding="utf-8")
+    (model / TEMPLATE_FILE).write_bytes(SMOLVLM2_TEMPLATE.encode("utf-8"))
     result = run_onnx_export(_request(model, tmp_path, base_model=SMOL))
     assert result.outcome is Outcome.UNCHECKED
     assert "disagrees on whether" in _detail_of(result, onnx_convert.REQUEST_CHECK)
