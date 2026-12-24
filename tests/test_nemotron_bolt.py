@@ -207,12 +207,15 @@ def test_the_adapter_refusal_names_the_families_trained_on_that_medium(tmp_path,
 
 
 @pytest.mark.parametrize("model", [BOLT_E2B, BOLT_E4B])
-def test_onnx_refuses_bolt_for_gemma_4s_reason(model):
+def test_onnx_takes_bolt_through_mobius_as_gemma_4(model):
     from litetune import onnx_convert
+    from litetune.onnx_mobius import MobiusPath
 
-    refused = onnx_convert.family_refusal(identify(model).family, model)
-    assert refused is not None
-    assert onnx_convert.GEMMA4_REFUSAL in refused
+    family = identify(model).family
+    assert onnx_convert.family_refusal(family, model) is None
+    size = onnx_convert.size_of(model)
+    assert size is not None and size.family == family and size.model_type == "gemma4"
+    assert isinstance(size.exporter, MobiusPath) and size.exporter.spec.model == model
 
 
 # -- the tool path ---------------------------------------------------------------
