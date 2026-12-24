@@ -4056,8 +4056,6 @@ class TuneRequest:
         # family: recomputed here from the family alone, it disagreed with the
         # one the script was given (`train_config.json`).
         record.pop("call_probe")
-        # The template's text, which `train_config.json` keeps; the rule names it.
-        record.pop("chat_template", None)
         # And the container, for the same reason and with a sharper edge: the
         # caller never names it, `config()` defaults it to `None`, and the real
         # value only ever reaches `train_config.json`. Left here it printed

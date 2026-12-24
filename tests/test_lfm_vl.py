@@ -133,6 +133,9 @@ def test_every_bundle_carries_the_packaged_template():
     assert plan.rules.canonical_template is None
     assert plan.rules.tool_path_template == models.LFM2_VL_CANONICAL_TEMPLATE
     assert plan.rules.declarations_train_template == models.LFM2_VL_CANONICAL_TEMPLATE
+    said = plan.rules.as_dict()
+    assert said["declarations_train_template"] == models.LFM2_VL_CANONICAL_TEMPLATE
+    assert "declarations_train_template" not in identify("LiquidAI/LFM2.5-350M").as_dict()
 
 
 def test_its_text_rows_record_lfm2s_tool_path():
