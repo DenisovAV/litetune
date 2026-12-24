@@ -145,8 +145,9 @@ class FakeRun:
     def _build(self, args) -> subprocess.CompletedProcess:
         if self.builder_raises is not None:
             raise self.builder_raises
-        # The flags up to `-c` pair up; `--extra_options` takes a list after them.
-        head = args[3 : args.index("-c") + 2]
+        # The flags up to the builder's `-c` pair up; `--extra_options` takes a list after them.
+        # (Qwen 3.5's launcher is `python -c <code>`, whose `-c` comes first.)
+        head = args[3 : args.index("-c", 3) + 2]
         flags = dict(zip(head[::2], head[1::2], strict=True))
         out = Path(flags["-o"])
         if not self.builder_writes_nothing:
@@ -2105,16 +2106,20 @@ def test_a_family_s_builder_options_go_in_one_list_with_the_recipes():
     )
     assert onnx_convert.builder_options("int4", "lfm2.5-vl") == (
         "--extra_options",
-        "exclude_embeds=true",
         "algo_config=k_quant_last",
+        "exclude_embeds=true",
     )
     for family in (None, "gemma-3-text", "lfm2.5", "qwen-2.5"):
         assert onnx_convert.builder_options("fp32", family) == ()
-        assert onnx_convert.builder_options("int4", family) == onnx_convert.RECIPE_OPTIONS["int4"]
+        assert onnx_convert.builder_options("int4", family) == (
+            "--extra_options",
+            *onnx_convert.RECIPE_OPTIONS["int4"],
+        )
 
 
-def test_only_the_picture_families_have_options_of_their_own_and_a_picture_size():
+def test_only_the_picture_families_and_qwen_35_have_options_of_their_own():
     assert dict(onnx_convert.FAMILY_OPTIONS) == {
+        "qwen-3.5": ("exclude_mtp=true",),
         "lfm2.5-vl": ("exclude_embeds=true",),
         "smolvlm2": ("exclude_embeds=true",),
         "internvl3": ("exclude_embeds=true",),
