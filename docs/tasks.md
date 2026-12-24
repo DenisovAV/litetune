@@ -501,7 +501,10 @@ What has and has not been measured:
   `google/gemma-3-270m-it`, and on one task, emotion with six options, on
   `gemma-3-1b-it`, `functiongemma-270m-it`, `gemma-4-E2B-it`, Qwen3 0.6B and
   1.7B, Qwen2.5 0.5B and 1.5B Instruct, `MiniCPM5-1B`, `granite-4.1-3b`,
-  `Qwen3.5-0.8B` and `LFM2.5-350M`.
+  `Qwen3.5-0.8B` and `LFM2.5-350M`, and on the same task, on text rows, on the three picture
+  models `LFM2.5-VL-450M`, `SmolVLM2-500M-Video-Instruct` and `InternVL3-1B-hf`
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); `verify` takes
+  `LFM2.5-VL-450M`'s decision on the CPU only, as every LFM2 family's.
   Each passed `verify` but `gemma-3-1b-it`, whose abstain rule was wrong on
   more held-out rows than its budget allowed
   ([MEASUREMENTS.md](../MEASUREMENTS.md#every-family-on-emotion)); those runs

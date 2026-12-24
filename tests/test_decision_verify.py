@@ -3162,6 +3162,29 @@ def test_a_family_measured_on_one_task_says_which_models_and_which_task(split, t
     said = [t for t in fields["limitations"] if "on qwen-3 were trained and verified" in t]
     assert len(said) == 1
     assert "Qwen/Qwen3-0.6B and Qwen/Qwen3-1.7B" in said[0] and "six options" in said[0]
+    assert "(2026-10-20; MEASUREMENTS.md" in said[0]
+    assert not any("have not been trained or measured on" in t for t in fields["limitations"])
+
+
+@pytest.mark.parametrize(
+    ("family", "model"),
+    [
+        ("lfm2.5-vl", "LiquidAI/LFM2.5-VL-450M"),
+        ("smolvlm2", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"),
+        ("internvl3", "OpenGVLab/InternVL3-1B-hf"),
+    ],
+)
+def test_a_picture_family_measured_on_emotion_says_when_and_where(split, tmp_path, family, model):
+    s = split()
+    twin = tmp_path / "twin.litertlm"
+    twin.write_bytes(b"float")
+    job = job_for(s, tmp_path, family=family, float_twin=twin)
+
+    _, fields = run(job, s["record"])
+
+    said = [t for t in fields["limitations"] if f"on {family} were trained and verified" in t]
+    assert len(said) == 1
+    assert model in said[0] and "(2026-12-24; MEASUREMENTS.md" in said[0]
     assert not any("have not been trained or measured on" in t for t in fields["limitations"])
 
 

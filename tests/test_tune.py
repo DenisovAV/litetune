@@ -6829,6 +6829,9 @@ DECISION_FAMILIES = (
     ("Qwen/Qwen3.5-0.8B", "qwen-3.5"),
     ("openbmb/MiniCPM5-1B", "minicpm5"),
     ("ibm-granite/granite-4.1-3b", "granite-4.1"),
+    ("LiquidAI/LFM2.5-VL-450M", "lfm2.5-vl"),
+    ("HuggingFaceTB/SmolVLM2-500M-Video-Instruct", "smolvlm2"),
+    ("OpenGVLab/InternVL3-1B-hf", "internvl3"),
 )
 
 
@@ -6857,6 +6860,7 @@ def test_a_decision_for_every_family_with_a_rule_trains_and_says_what_is_unmeasu
         assert "is a Gemma 3 text model, the family decisions were measured on" in said[0]
     elif family in DECISION_MEASURED_ONCE:
         assert f"is {family}, a family decisions by option scoring were trained and" in said[0]
+        assert 'MEASUREMENTS.md, "Every family on emotion"' in said[0]
     else:
         assert f"is {family}, a family decisions by option scoring have not been" in said[0]
         assert "--float-twin" in said[0]

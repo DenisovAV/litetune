@@ -79,7 +79,7 @@ from litetune.evaluate import (
 )
 from litetune.events import EventStream
 from litetune.metrics import collapse_whitespace, paired_difference, resolved_cost_limitation
-from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE
+from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE, decision_measured_when
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -1093,7 +1093,8 @@ def verify_decision(
             state.limitations.append(
                 f"decisions by option scoring on {job.family} were trained and verified for one "
                 f"task only: {' and '.join(measured)}, on an emotion question with six options "
-                "(2026-10-20); the float twin checks the runtime's method on this checkpoint"
+                f"({decision_measured_when(job.family or '')}); the float twin checks the "
+                "runtime's method on this checkpoint"
             )
     if job.twin_tolerance != TWIN_TOLERANCE:
         state.limitations.append(

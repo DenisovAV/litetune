@@ -259,7 +259,9 @@ DECISION_MEASURED_MODEL = "google/gemma-3-270m-it"
 
 # The families whose decisions were trained and passed `verify`, float twin
 # included, on one task: an emotion question with six options, 2,000 held-out
-# rows, on 2026-10-20 and 21 (MEASUREMENTS.md). They are accepted with
+# rows, on 2026-10-20 and 21, and the three picture models' on 2026-12-24
+# (MEASUREMENTS.md, "Every family on emotion"; LFM2.5-VL-450M's on the CPU, where
+# `verify` takes its `fresh_engine` method). They are accepted with
 # `DECISION_FAMILY_MEASURED_ONCE`, every other one with `DECISION_FAMILY_UNMEASURED`.
 DECISION_MEASURED_ONCE = {
     "functiongemma": ("google/functiongemma-270m-it",),
@@ -269,7 +271,24 @@ DECISION_MEASURED_ONCE = {
     "granite-4.1": ("ibm-granite/granite-4.1-3b",),
     "minicpm5": ("openbmb/MiniCPM5-1B",),
     "qwen-3.5": ("Qwen/Qwen3.5-0.8B",),
+    "lfm2.5-vl": ("LiquidAI/LFM2.5-VL-450M",),
+    "smolvlm2": ("HuggingFaceTB/SmolVLM2-500M-Video-Instruct",),
+    "internvl3": ("OpenGVLab/InternVL3-1B-hf",),
 }
+# When each family in `DECISION_MEASURED_ONCE` was measured, where not 2026-10-20.
+DECISION_MEASURED_ON = {
+    "lfm2.5-vl": "2026-12-24",
+    "smolvlm2": "2026-12-24",
+    "internvl3": "2026-12-24",
+}
+# Where those measurements are written up, which every message naming them points at.
+DECISION_MEASURED_WHERE = 'MEASUREMENTS.md, "Every family on emotion"'
+
+
+def decision_measured_when(family: str) -> str:
+    """The date and the section of `family`'s one-task decision measurement."""
+    return f"{DECISION_MEASURED_ON.get(family, '2026-10-20')}; {DECISION_MEASURED_WHERE}"
+
 
 # Out-of-scope calibration rows below which the threshold rule answers none of them.
 THIN_CALIBRATION_OOS = 10
@@ -310,7 +329,7 @@ DECISION_FAMILY_UNMEASURED = (
 
 DECISION_FAMILY_MEASURED_ONCE = (
     "{model} is {family}, a family decisions by option scoring were trained and verified on "
-    "for one task only: {measured}, on an emotion question with six options (2026-10-20). "
+    "for one task only: {measured}, on an emotion question with six options ({when}). "
     "Other tasks, option counts and models of the family are not measured. `verify` refuses "
     "its decision without --float-twin, the float32 export that checks the runtime's scoring "
     "method on the checkpoint"
@@ -357,7 +376,10 @@ def decision_model_limitation(model: str) -> str | None:
         return None
     if (measured := DECISION_MEASURED_ONCE.get(rules.family)) is not None:
         return DECISION_FAMILY_MEASURED_ONCE.format(
-            model=model, family=rules.family, measured=" and ".join(measured)
+            model=model,
+            family=rules.family,
+            measured=" and ".join(measured),
+            when=decision_measured_when(rules.family),
         )
     if rules.family != DECISION_FAMILY:
         return DECISION_FAMILY_UNMEASURED.format(model=model, family=rules.family)
