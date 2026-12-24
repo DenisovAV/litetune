@@ -631,6 +631,31 @@ def test_a_text_checkpoints_picture_evidence_opens_no_record_beside_it(tmp_path,
     assert onnx_convert.picture_record_refusal(str(model), GEMMA) is None
 
 
+BOLT = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+
+
+@pytest.mark.parametrize("base", [GEMMA, BOLT, "google/gemma-4-E2B-it"])
+def test_a_readable_text_checkpoint_of_gemmas_picture_family_opens_no_record(
+    tmp_path, monkeypatch, base
+):
+    # Bolt is in Gemma 4's family for refusing picture rows, and Gemma 4 E2B's GPTQ calibrates
+    # on text: neither weighs what is beside a readable checkpoint, so neither opens it.
+    from test_onnx_convert import _checkpoint
+    from test_onnx_convert import _record as onnx_record
+
+    model = _checkpoint(tmp_path / "m", onnx_record(base_model=base))
+    for name in ("tune.json", "train_config.json"):
+        (model.parent / name).write_text(_DEEP_JSON, encoding="utf-8")
+
+    def opened(model_: Path) -> Any:
+        raise AssertionError(f"the records beside {model_} were read")
+
+    monkeypatch.setattr(int4_gptq, "_tune_records", opened)
+    for named in (None, base):
+        assert int4_gptq.picture_evidence(str(model), named).beside == ()
+        assert export._recorded_images(str(model), named) == (None, None)
+
+
 def test_convert_litertlm_int8_of_a_text_checkpoint_with_deep_records_is_planned(tmp_path):
     model = _gemma_with_deep_records(tmp_path)
     request = export.ExportRequest(
@@ -770,7 +795,11 @@ def test_a_record_naming_no_base_is_read_by_the_exact_base_model(tmp_path):
     with pytest.raises(llm_images.ImageRowError, match="names no base model") as raised:
         llm_images.image_record(str(model))
     said = str(raised.value)
-    assert "pass --base-model with that model's exact id" in said and SMOL in said
+    assert "Pass --base-model with the exact id of the model it was tuned from" in said
+    assert SMOL in said
+    # Gemma 4's own settings are not this model's: no 280-token budget in the refusal.
+    assert str(llm_images.GEMMA4_E2B.vision_tokens) not in said
+    assert "vision_tokens" not in said
 
 
 def test_a_record_naming_no_base_is_not_read_by_a_base_model_of_its_family(tmp_path):
@@ -819,7 +848,8 @@ def test_convert_onnx_builds_a_record_naming_no_base_by_base_model(own_run, tmp_
     model = _smol_picture_checkpoint_without_its_base(tmp_path)
     assert onnx_convert.picture_record_refusal(str(model), SMOL) is None
     said = str(onnx_convert.picture_record_refusal(str(model)))
-    assert "names no base model" in said and "280" not in said.split("names no base model")[0]
+    assert "names no base model" in said
+    assert str(llm_images.GEMMA4_E2B.vision_tokens) not in said
     result = run_onnx_export(_request(model, tmp_path, base_model=SMOL))
     assert result.outcome is Outcome.PASSED, result.as_dict()
 

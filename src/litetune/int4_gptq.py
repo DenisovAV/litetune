@@ -348,22 +348,28 @@ class PictureEvidence:
 
 def _may_be_of_pictures(model: str, base_model: str | None, *, kept: bool) -> bool:
     """Whether the checkpoint at `model` may be of a picture run, so that the records beside it
-    are read: it keeps the bundle template, or is of a model `tune` trains on pictures
-    (`_picture_spec_of`, which a checkpoint whose `litetune.json` records `images` names
-    through its base); or its `litetune.json` cannot be read and `--base-model` (`base_model`)
-    names no family litetune knows, so that which model it is of is unknown."""
-    if kept or _picture_spec_of(model, base_model) is not None:
+    are read: it keeps the bundle template; or its `litetune.json` reads and it is of a model
+    whose GPTQ calibrates on pictures (`_gptq_picture_spec`); or that file cannot be read and
+    it is of a model `tune` trains on pictures (`_picture_spec_of`), or `--base-model`
+    (`base_model`) names no family litetune knows, so that which model it is of is unknown."""
+    if kept:
         return True
     try:
         models.read_training_record(model)
     except (OSError, ValueError):
+        # Unreadable: what is beside it is all there is (export's `_recorded_images`), so a
+        # model of a picture family, Gemma 4's included, has its records read.
+        if _picture_spec_of(model, base_model) is not None:
+            return True
         if not base_model:
             return True
         try:
             return models.identify(base_model) is None
         except (OSError, ValueError):
             return True
-    return False
+    # Readable: only a model whose GPTQ calibrates on pictures has what is beside it weighed
+    # (`picture_evidence_problem`); Gemma 4's family, Bolt's among it, is read as on main.
+    return _gptq_picture_spec(model, base_model) is not None
 
 
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:

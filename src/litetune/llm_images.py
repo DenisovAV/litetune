@@ -896,11 +896,13 @@ def image_record(reference: str | Path, base_model: str | None = None) -> dict[s
     problem = record_problem(record, spec)
     if problem is not None:
         if not isinstance(base, str) and _spec_named(base_model) is None:
+            # Not `problem`: it is measured against Gemma 4's spec, a fallback for records
+            # older than `base_model`, and would quote Gemma's settings to any other model.
             raise ImageRowError(
-                f"{read[1]} names no base model, so its picture record is read as "
-                f"{GEMMA4_E2B.model}'s, and {problem}. If the checkpoint is of another model, "
-                "pass --base-model with that model's exact id ("
-                + ", ".join(s.model for s in PICTURE_SPECS if s is not GEMMA4_E2B)
+                f"{read[1]} names no base model, and its picture record is not "
+                f"{GEMMA4_E2B.model}'s, the model a record without one is read as. "
+                "Pass --base-model with the exact id of the model it was tuned from ("
+                + ", ".join(s.model for s in PICTURE_SPECS)
                 + ")"
             )
         raise ImageRowError(f"{read[1]}: {problem}")
