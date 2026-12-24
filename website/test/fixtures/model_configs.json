@@ -1,0 +1,213 @@
+{
+  "_comment": "Read 2026-12-24 from each card's config.json on the Hugging Face Hub at the card's revision: whether vision_config and audio_config are set (non-null). What the model takes, not what litetune trains it on. model_inputs_test.dart checks every card's inputs against this.",
+  "models": {
+    "google/functiongemma-270m-it": {
+      "revision": "main (2026-12-24; the card pins none)",
+      "architectures": [
+        "Gemma3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "google/gemma-3-270m-it": {
+      "revision": "ac82b4e8",
+      "architectures": [
+        "Gemma3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "google/gemma-3-1b-it": {
+      "revision": "dcc83ea8",
+      "architectures": [
+        "Gemma3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen3-0.6B": {
+      "revision": "c1899de2",
+      "architectures": [
+        "Qwen3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen3-1.7B": {
+      "revision": "70d244cc",
+      "architectures": [
+        "Qwen3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen3-8B": {
+      "revision": "b968826d",
+      "architectures": [
+        "Qwen3ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "revision": "7ae55760",
+      "architectures": [
+        "Qwen2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen2.5-1.5B-Instruct": {
+      "revision": "989aa798",
+      "architectures": [
+        "Qwen2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "Qwen/Qwen3.5-0.8B": {
+      "revision": "2fc06364",
+      "architectures": [
+        "Qwen3_5ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "Qwen/Qwen3.5-2B": {
+      "revision": "15852e8c",
+      "architectures": [
+        "Qwen3_5ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "Qwen/Qwen3.5-4B": {
+      "revision": "851bf6e8",
+      "architectures": [
+        "Qwen3_5ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "openbmb/MiniCPM5-1B": {
+      "revision": "87179e5c",
+      "architectures": [
+        "LlamaForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "ibm-granite/granite-4.1-3b": {
+      "revision": "c0650403",
+      "architectures": [
+        "GraniteForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "LiquidAI/LFM2.5-350M": {
+      "revision": "9921cd4d",
+      "architectures": [
+        "Lfm2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "LiquidAI/LFM2.5-230M": {
+      "revision": "40cb2ad3",
+      "architectures": [
+        "Lfm2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "LiquidAI/LFM2-700M": {
+      "revision": "86f49fc9",
+      "architectures": [
+        "Lfm2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "LiquidAI/LFM2.5-2.6B": {
+      "revision": "7141b56c",
+      "architectures": [
+        "Lfm2ForCausalLM"
+      ],
+      "vision_config": false,
+      "audio_config": false
+    },
+    "google/gemma-4-E2B-it": {
+      "revision": "4adf1574",
+      "architectures": [
+        "Gemma4ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": true
+    },
+    "google/gemma-4-E4B-it": {
+      "revision": "4ecc2ba6",
+      "architectures": [
+        "Gemma4ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": true
+    },
+    "google/gemma-4-31B-it": {
+      "revision": "842da379",
+      "architectures": [
+        "Gemma4ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": {
+      "revision": "a72c56a6",
+      "architectures": [
+        "Gemma4ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": true
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16": {
+      "revision": "45cdd367",
+      "architectures": [
+        "Gemma4ForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": true
+    },
+    "LiquidAI/LFM2.5-VL-450M": {
+      "revision": "fc6221ca",
+      "architectures": [
+        "Lfm2VlForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": {
+      "revision": "4cde9d20",
+      "architectures": [
+        "SmolVLMForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "OpenGVLab/InternVL3-1B-hf": {
+      "revision": "014c0583",
+      "architectures": [
+        "InternVLForConditionalGeneration"
+      ],
+      "vision_config": true,
+      "audio_config": false
+    },
+    "google/embeddinggemma-2": {
+      "revision": "914f7f89",
+      "architectures": [
+        "EmbeddingGemma2Model"
+      ],
+      "vision_config": true,
+      "audio_config": true
+    }
+  }
+}

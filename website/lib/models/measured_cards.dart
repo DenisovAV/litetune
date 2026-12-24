@@ -27,9 +27,9 @@ import '../theme/brand.dart';
 /// name rather than to `index.html` (jaspr 0.23.4 `server_handler.dart:83-92`,
 /// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
 /// page's title says litetune converts the checkpoint to ([ModelFormat]);
-/// `inputs` is what litetune tunes and converts it to take ([ModelInput]), in
-/// [ModelInput] order, and `output` what it gives ([ModelOutput]); the two
-/// give its badge ([ModelType.of]).
+/// `inputs` is what the model takes ([ModelInput]), in [ModelInput] order,
+/// and `output` what it gives ([ModelOutput]); the two give its badge
+/// ([ModelType.of]). They describe the model, not what litetune trains it on.
 typedef MeasuredRun = ({
   String name,
   String slug,
@@ -62,19 +62,18 @@ enum ModelFormat {
   final String label;
 }
 
-/// What litetune tunes and converts a checkpoint to take in, as its page's
-/// "Takes → gives" line names it.
+/// What the model itself takes in, as its card's kind badge and its page's
+/// "Takes → gives" line say -- the checkpoint, not what litetune trains it on
+/// today.
 ///
-/// What the code takes, not what the model can do elsewhere
-/// (`model_inputs_test.dart` reads each from the code): [text] for every
-/// language model, and for EmbeddingGemma 2 (`embedding_tune.MODALITIES`);
-/// [images] for a language model `llm_images.PICTURE_SPECS` names by its id,
-/// for EmbeddingGemma 2 (`"image"` in `embedding_tune.MODALITIES`), and for a
-/// robot policy, whose converted graph takes camera images; [audio] for
-/// `llm_audio.AUDIO_MODEL`; [robotState] for a robot policy, whose graph takes
-/// the robot's state. A robot policy is also [text]: its graph takes the
-/// instruction as token ids (`vla_convert.interface_block` `lang_tokens`,
-/// `vla_groot` `input_ids`).
+/// For a language model and an embedding model, read from the checkpoint's
+/// `config.json` at the card's revision: [images] where `vision_config` is
+/// set, [audio] where `audio_config` is, and [text] always. The fields are
+/// pinned in `test/fixtures/model_configs.json`, which
+/// `model_inputs_test.dart` checks every card against. For a robot policy,
+/// read from the converted graph's inputs (`vla_convert.interface_block`,
+/// `vla_groot._ROLES`): [text] for the instruction's token ids, [images] for
+/// camera images, [robotState] for the robot's state.
 enum ModelInput {
   text('Text'),
   images('Images'),
@@ -135,9 +134,8 @@ enum ModelType {
   /// - text: refused with [ModelInput.robotState]; [stt] from sound alone;
   ///   [multimodal] from sound with text or pictures; [vlm] from pictures,
   ///   with text or without; [llm] from text alone; refused from nothing;
-  /// - a vector: refused with sound or the robot's state;
-  ///   [multimodalEmbedding] from pictures, with text or without;
-  ///   [embedding] from text alone;
+  /// - a vector: refused with the robot's state; [multimodalEmbedding] from
+  ///   pictures or sound, with text or without; [embedding] from text alone;
   /// - actions: [vla] from text and pictures, with the robot's state or
   ///   without; refused otherwise, so a policy that takes no instruction
   ///   (ACT, Diffusion Policy) is not called a VLA;
@@ -157,8 +155,8 @@ enum ModelType {
       ModelOutput.text when audio => multimodal,
       ModelOutput.text when images => vlm,
       ModelOutput.text when text => llm,
-      ModelOutput.vector when state || audio => null,
-      ModelOutput.vector when images => multimodalEmbedding,
+      ModelOutput.vector when state => null,
+      ModelOutput.vector when images || audio => multimodalEmbedding,
       ModelOutput.vector when text => embedding,
       ModelOutput.actions when images && text => vla,
       ModelOutput.speech when text && !images && !audio && !state => tts,
@@ -185,6 +183,12 @@ enum ModelType {
   /// page. A card's badge opens one of its own ([cardPopoverId]).
   static const popoverId = 'kind-name';
 
+  /// The CSS anchor name the badge whose popover is [id] gives itself: [id]
+  /// with every character a dashed ident does not take (the `.` a Hub id
+  /// can carry) made a hyphen.
+  static String anchorOf(String id) =>
+      '--${id.replaceAll(RegExp('[^A-Za-z0-9_-]'), '-')}';
+
   /// The badge, its abbreviation the only thing shown: a button that opens
   /// the written-out name ([spoken]) in the popover [id] (the HTML `popover`
   /// attribute, no script). A screen reader is told that name as the
@@ -194,7 +198,10 @@ enum ModelType {
     button(
       type: ButtonType.button,
       classes: 'kind',
-      attributes: {'popovertarget': id},
+      attributes: {
+        'popovertarget': id,
+        'style': 'anchor-name: ${anchorOf(id)}',
+      },
       [
         span(
           attributes: const {'aria-hidden': 'true'},
@@ -205,7 +212,11 @@ enum ModelType {
     ),
     span(
       classes: 'kind-name',
-      attributes: {'id': id, 'popover': ''},
+      attributes: {
+        'id': id,
+        'popover': '',
+        'style': 'position-anchor: ${anchorOf(id)}',
+      },
       [Component.text(spoken)],
     ),
   ]);
@@ -236,6 +247,23 @@ enum ModelType {
     ),
     css('button.kind:focus-visible').styles(
       raw: const {'outline': '2px solid currentColor', 'outline-offset': '2px'},
+    ),
+    // Under its badge where the browser anchors one element to another;
+    // elsewhere the popover keeps the browser's default, centred on the
+    // screen. Each badge names its own anchor in its `style`.
+    StyleRule.supports(
+      condition: '(anchor-name: --a)',
+      styles: [
+        css('.kind-name').styles(
+          raw: const {
+            'inset': 'auto',
+            'top': 'anchor(bottom)',
+            'left': 'anchor(left)',
+            'margin': '0.3rem 0 0',
+            'position-try-fallbacks': 'flip-block, flip-inline',
+          },
+        ),
+      ],
     ),
     // The written-out name, shown only once the badge is pressed.
     css('.kind-name').styles(

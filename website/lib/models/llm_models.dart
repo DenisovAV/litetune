@@ -289,7 +289,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 0.8B',
       slug: 'qwen3-5-0-8b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
@@ -316,7 +316,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 2B',
       slug: 'qwen3-5-2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
@@ -341,7 +341,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 4B',
       slug: 'qwen3-5-4b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
       how: 'exact-text scoring, 300 held-out rows',
       what:
@@ -512,7 +512,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 E4B',
       slug: 'gemma-4-e4b',
       formats: [ModelFormat.litertLm],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
@@ -529,7 +529,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 31B',
       slug: 'gemma-4-31b',
       formats: [ModelFormat.litertLm],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
       how: 'exact-text scoring, 50 held-out rows',
       what:
@@ -545,7 +545,7 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E2B',
       slug: 'nemotron-3-5-bolt-e2b',
       formats: [ModelFormat.litertLm],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
@@ -564,7 +564,7 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E4B',
       slug: 'nemotron-3-5-bolt-e4b',
       formats: [ModelFormat.litertLm],
-      inputs: [ModelInput.text],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:

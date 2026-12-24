@@ -189,7 +189,7 @@ class ModelPage extends StatelessComponent {
               dd(classes: 'model-page-id', [Component.text(revision)]),
             ],
             dt([
-              Component.text('Takes'),
+              Component.text('The model takes'),
               ...ModelType.arrow('and'),
               Component.text('gives'),
             ]),
