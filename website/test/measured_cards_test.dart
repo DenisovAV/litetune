@@ -305,7 +305,8 @@ void main() {
     // *The same checkpoints as ONNX folders* trained and converted two
     // checkpoints, *LiquidAI LFM2.5* a third, *More LiquidAI checkpoints*
     // three more, *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes and *Three
-    // picture models* SmolVLM2 and InternVL3, each in its own subsection;
+    // picture models* LFM2.5-VL (its int4-tuned folder), SmolVLM2 and
+    // InternVL3, each in its own subsection;
     // docs/formats.md says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -323,6 +324,7 @@ void main() {
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
       'LiquidAI/LFM2.5-2.6B',
+      'LiquidAI/LFM2.5-VL-450M',
       'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       'OpenGVLab/InternVL3-1B-hf',
     ]);
@@ -343,6 +345,9 @@ void main() {
             'LiquidAI/LFM2.5-2.6B' => anchorFor(
               'More LiquidAI checkpoints: LFM2.5-230M, LFM2-700M and '
               'LFM2.5-2.6B',
+            ),
+            'LiquidAI/LFM2.5-VL-450M' => anchorFor(
+              'LFM2.5-VL-450M on beans pictures',
             ),
             'HuggingFaceTB/SmolVLM2-500M-Video-Instruct' => anchorFor(
               'SmolVLM2-500M on beans pictures',

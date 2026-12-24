@@ -84,11 +84,21 @@ enum ModelInput {
   /// The badge's text.
   final String label;
 
+  /// [inputs] in words, as a screen reader is told them on a card: "works with
+  /// Text and Images".
+  static String spoken(List<ModelInput> inputs) {
+    final labels = [for (final input in inputs) input.label];
+    final said = labels.length < 2
+        ? labels.join()
+        : '${labels.sublist(0, labels.length - 1).join(', ')} and ${labels.last}';
+    return 'works with $said';
+  }
+
   /// [inputs] as badges, in the order given.
   ///
   /// [hidden] keeps them out of the accessible name of the card link they sit
-  /// in, as the family label is; on a page they are a list named for what it
-  /// is.
+  /// in, as the family label is; the card says them once, in words, after the
+  /// model's name ([spoken]). On a page they are a list named for what it is.
   static Component badges(List<ModelInput> inputs, {bool hidden = false}) {
     final items = [
       for (final input in inputs)
@@ -122,6 +132,20 @@ enum ModelInput {
       raw: const {'list-style': 'none'},
     ),
     css('.input').styles(color: Brand.muted),
+    // Read by a screen reader, not shown: the card's badges in words.
+    css('.visually-hidden').styles(
+      raw: const {
+        'position': 'absolute',
+        'width': '1px',
+        'height': '1px',
+        'margin': '-1px',
+        'padding': '0',
+        'overflow': 'hidden',
+        'clip': 'rect(0 0 0 0)',
+        'white-space': 'nowrap',
+        'border': '0',
+      },
+    ),
     css('.model-tags').styles(
       display: Display.flex,
       flexWrap: FlexWrap.wrap,
@@ -343,6 +367,10 @@ class MeasuredCards extends StatelessComponent {
       a(classes: 'measured-card', href: pagePath(page, model), [
         modelTags(model, hidden: true),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
+        // The badges are hidden from the link's name; this says them.
+        span(classes: 'visually-hidden', [
+          Component.text(', ${ModelInput.spoken(model.inputs)}'),
+        ]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
         // one row of the panel rather than the reason to open it.

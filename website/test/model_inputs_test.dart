@@ -122,18 +122,32 @@ Set<String> _policyTensors(MeasuredRun run) => switch (run) {
     ).allMatches(_between(_source('vla_convert.py'), '"outputs": [', '],')))
       m.group(1)!,
   },
-  _ => {
-    // `vla_groot._ROLES` and `_OUT_ROLES`: each graph's inputs and outputs.
-    for (final m in RegExp(
-      r'"([a-z_0-9]+)"',
-    ).allMatches(_between(_source('vla_groot.py'), '_ROLES: Final', '\n}')))
-      m.group(1)!,
-    for (final m in RegExp(
-      r'"([a-z_0-9]+)"',
-    ).allMatches(_between(_source('vla_groot.py'), '_OUT_ROLES: Final', '\n}')))
-      m.group(1)!,
+  _ when identical(run, RobotModels.groot) => {
+    // `vla_groot._ROLES` and `_OUT_ROLES`: the graphs that take the policy's
+    // own inputs (the prompt's ids, the pictures, the robot's state) and the
+    // one that gives its actions. The graphs between them pass features along.
+    for (final role in ['embed', 'vision', 'head'])
+      ..._roleNames(_source('vla_groot.py'), '_ROLES: Final', role),
+    ..._roleNames(_source('vla_groot.py'), '_OUT_ROLES: Final', 'head'),
   },
+  _ => throw StateError(
+    '${run.name} is a robot card this test does not read the tensors of: '
+    'teach _policyTensors where its converter declares them',
+  ),
 };
+
+/// The names `role` lists in the mapping `vla_groot.py` opens with [table].
+List<String> _roleNames(String source, String table, String role) {
+  final block = _between(source, table, '\n}');
+  final match = RegExp(
+    '"${RegExp.escape(role)}": \\(([^)]*)\\)',
+  ).firstMatch(block);
+  _require(match != null, 'vla_groot.py $table has no "$role" role');
+  return [
+    for (final m in RegExp(r'"([a-z_0-9]+)"').allMatches(match!.group(1)!))
+      m.group(1)!,
+  ];
+}
 
 /// What the code says [run]'s badges are, in [ModelInput] order.
 List<ModelInput> _fromCode(
@@ -210,6 +224,16 @@ void main() {
     }
   });
 
+  test('GR00T\'s badges are read from the tensors its policy takes', () {
+    final tensors = _policyTensors(RobotModels.groot);
+    // Images from the vision graph's pixel_values, not from the features the
+    // graphs pass between them.
+    expect(tensors, containsAll(['input_ids', 'pixel_values', 'state']));
+    expect(tensors, contains('action_pred'));
+    expect(tensors, isNot(contains('image_features')));
+    expect(tensors.where((t) => t.startsWith('image')), isEmpty);
+  });
+
   test('every card carries the badges the code gives its model', () {
     for (final MapEntry(key: tab, value: runs) in tabs.entries) {
       for (final run in runs) {
@@ -271,8 +295,33 @@ void main() {
             [for (final input in runs[i].inputs) input.label],
             reason: runs[i].name,
           );
+          // Hidden from the link's name, so the card says them in words.
+          expect(
+            card.group(1),
+            contains(
+              '<span class="visually-hidden">, '
+              '${ModelInput.spoken(runs[i].inputs)}</span>',
+            ),
+            reason: runs[i].name,
+          );
         }
       }
+    });
+
+    test('in words, as a list is said', () {
+      expect(ModelInput.spoken([ModelInput.text]), 'works with Text');
+      expect(
+        ModelInput.spoken([ModelInput.text, ModelInput.images]),
+        'works with Text and Images',
+      );
+      expect(
+        ModelInput.spoken([
+          ModelInput.text,
+          ModelInput.images,
+          ModelInput.actions,
+        ]),
+        'works with Text, Images and Actions',
+      );
     });
 
     test('on a page, as a named list', () async {

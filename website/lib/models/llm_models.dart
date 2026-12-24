@@ -46,7 +46,7 @@ import 'measured_cards.dart';
 /// both, *LiquidAI LFM2.5*, which ran its fine-tune as a `.litertlm` and as ONNX
 /// folders on a Mac's CPU. The three picture models link their own subsections
 /// of *Three picture models*: the CPU and a Mac's GPU for each, and ONNX on the
-/// CPU for SmolVLM2 and InternVL3.
+/// CPU for each (LFM2.5 VL's from its int4-tuned folder).
 ///
 /// The note under the cards says what the cards are and where the numbers
 /// are, and nothing about how the runs came out: a sentence there that sums
@@ -568,13 +568,13 @@ class LlmModels extends StatelessComponent {
           'on rows with a picture, LoRA on the text decoder and the vision '
           'tower frozen, and converts it with its vision encoder to an lfm2 '
           'bundle and to an ONNX folder; every picture is resized to 512 x 512 '
-          'and read as 256 soft tokens. Its '
-          'model card gives its licence as the LFM Open License v1.0.',
+          'and read as 256 soft tokens.',
       hubId: 'LiquidAI/LFM2.5-VL-450M',
       revision: 'fc6221ca',
       anchor: _lfmVl,
       runtimes: [
         (target: RunTarget.cpu, anchor: _lfmVl),
+        (target: RunTarget.onnxCpu, anchor: _lfmVl),
         (target: RunTarget.macGpu, anchor: _lfmVl),
       ],
     ),
@@ -589,8 +589,7 @@ class LlmModels extends StatelessComponent {
           'connector in front of a Llama text decoder. litetune fine-tunes it '
           'on rows with a picture, LoRA on the text decoder, and converts it to '
           'a fast_vlm bundle and to an ONNX folder in its own layout; every '
-          'picture is resized to 512 x 512 and read as 64 soft tokens. Its '
-          'model card gives its licence as Apache 2.0.',
+          'picture is resized to 512 x 512 and read as 64 soft tokens.',
       hubId: 'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       revision: '4cde9d20',
       anchor: _smolVlm,
@@ -611,9 +610,7 @@ class LlmModels extends StatelessComponent {
           'a projector in front of a Qwen2 text decoder. litetune fine-tunes it '
           'on rows with a picture, LoRA on the text decoder, and converts it to '
           'a fast_vlm bundle and to an ONNX folder in its own layout; every '
-          'picture is resized to 448 x 448 and read as 256 soft tokens. Its '
-          'model card names its licence "other" (qwen) in its metadata, and '
-          'its text says MIT, with Qwen2.5 under the Qwen License.',
+          'picture is resized to 448 x 448 and read as 256 soft tokens.',
       hubId: 'OpenGVLab/InternVL3-1B-hf',
       revision: '014c0583',
       anchor: _internVl,

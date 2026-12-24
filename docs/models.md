@@ -387,9 +387,7 @@ id as `--base-model` and `--model`. What differs is the model's:
   templates do not read declarations. A decision on text rows is measured
   ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 
-Its model card's metadata gives its licence as `other`, named `qwen` and linking
-the Qwen2.5 licence; its text says the project is released under the MIT License and
-uses Qwen2.5, which is under the Qwen License.
+Its model card names its licence as `other` (`qwen`) in its metadata and MIT in its text.
 What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#internvl3-1b-on-beans-pictures).
 
 ### EmbeddingGemma 2 on images
