@@ -346,14 +346,20 @@ GEMMA4_E2B = PictureSpec(
 #   (`chat_template.jinja`, `parse_content`); `<|image_start|>` and `<|image_end|>` are
 #   the markers the processor puts around it (`tokenizer_config.json`), which Google's
 #   `_int8_ekv2048` bundle names (notes/lfm25-ekv2048-metadata.pbtext in the spike).
-# - The template is the checkpoint's own `chat_template.jinja`, sha256 below
-#   (tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja). litert-torch 0.11.1
-#   removes its two `{% generation %}` tags as it packs it, as it does every template
-#   (`core/litert_lm_builder.py:526-528`), and `convert` reads the bundle's template
-#   back as the exporter writes it (`export.as_exporter_writes`).
+# - The template is `LFM25_VL_TEMPLATE`, the one every LFM2.5-VL-450M bundle carries,
+#   text rows' and pictures' alike (`models.LFM2_VL_CANONICAL_TEMPLATE`): LiteRT-LM
+#   v0.20.0's LFM2 template with litetune's edits, sha256 below. A row with a picture
+#   renders through it, prompt and ending, as it rendered through the checkpoint's own
+#   `chat_template.jinja` (tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja,
+#   sha256 309e586e...), which `tune` trained the pictures with before it
+#   (tests/test_lfm_vl.py), so the picture runs measured with that one stand.
+#   `convert` reads the bundle's template back as the exporter writes it
+#   (`export.as_exporter_writes`), which leaves this one as it is.
 # - Frozen: the SigLIP2 vision tower and the projector, which sit beside
 #   `language_model` in `Lfm2VlModel` (transformers 5.27.1 `modeling_lfm2_vl.py`),
 #   and the token embeddings, which hold the markers' rows.
+LFM25_VL_TEMPLATE = models.canonical_template_text(models.LFM2_VL_CANONICAL_TEMPLATE)
+
 LFM25_VL_450M = PictureSpec(
     family="lfm2.5-vl",
     model="LiquidAI/LFM2.5-VL-450M",
@@ -368,8 +374,9 @@ LFM25_VL_450M = PictureSpec(
         "model.multi_modal_projector.",
         "model.language_model.embed_tokens.",
     ),
-    template_revision="fc6221ca597f3315e4f82fc2df606783267b34ba",
-    template_sha256="309e586e2eda3d7f2db1e2a045bfb07f4c83798b23f7ac587954426302d508e9",
+    # LiteRT-LM's tag v0.20.0, whose models/lfm2/chat_template.jinja the template edits.
+    template_revision="95df4c2a932b4917ace66fcfef6c154e8d2a6699",
+    template_sha256="fbb9ec40043d6d8ef9b71e8ed3234881d2ee429386cf26d0d41d06ef8f7c67e2",
     export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
     refused_families=("lfm2.5-vl",),
     # litert-torch 0.11.1's `lfm2_vl` extension exports no end-of-image graph
@@ -398,6 +405,8 @@ LFM25_VL_450M = PictureSpec(
         "image_token": "<image>",
     },
     gptq_pictures=True,
+    template_text=LFM25_VL_TEMPLATE,
+    template_source="google-ai-edge/LiteRT-LM",
 )
 
 # The checkpoint's own chat template (`chat_template.json` of

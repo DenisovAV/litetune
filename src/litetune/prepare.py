@@ -138,6 +138,7 @@ from litetune.metrics import (
 )
 from litetune.models import (
     WireFormat,
+    declarations_train_template_text,
     hint_for,
     identify,
     renders_declarations_for,
@@ -2978,6 +2979,9 @@ def sequences(tok, job):
     `template: False` rather than counted some other way.
     """
     runtime_rendered = bool(job["runtime_rendered"])
+    if job.get("chat_template"):
+        # The template `tune` trains these rows through, in place of the checkpoint's own.
+        tok.chat_template = job["chat_template"]
     if runtime_rendered and not getattr(tok, "chat_template", None):
         return {"template": False, "counts": None}
     tools, probe, note = job.get("tools"), job.get("call_probe"), None
@@ -3126,6 +3130,15 @@ class HuggingFaceTokenCounter:
                 "runtime_rendered": runtime_rendered,
                 "tools": tools,
                 "call_probe": dict(call_probe) if call_probe is not None else None,
+                # The template `tune` renders a run with declarations through, where the
+                # family's rule names one (`ModelRules.declarations_train_template`).
+                **(
+                    {"chat_template": template}
+                    if runtime_rendered
+                    and tools is not None
+                    and (template := declarations_train_template_text(self.model)) is not None
+                    else {}
+                ),
                 # As `tune` renders the prompt (`ModelRules.enable_thinking`).
                 "enable_thinking": _thinking_for(self.model) if runtime_rendered else None,
             },

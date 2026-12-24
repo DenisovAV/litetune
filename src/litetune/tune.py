@@ -2550,6 +2550,11 @@ def main() -> int:
         tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"], **from_kwargs)
+        if spec.get("chat_template"):
+            # The template the family's rows with declarations train through, in place of
+            # the checkpoint's own (`ModelRules.declarations_train_template`); the
+            # checkpoint written below carries it as its own.
+            tok.chat_template = spec["chat_template"]
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise RunRefused("the tokenizer has neither a pad token nor an eos token to pad with")
@@ -3901,6 +3906,20 @@ class TuneRequest:
                 and decision.mode is PromptMode.RUNTIME_RENDERED
                 else None
             ),
+            # The template a run with declarations renders its rows through, where the
+            # family's rule names one in place of the checkpoint's own
+            # (`ModelRules.declarations_train_template`). Absent for every other run.
+            **(
+                {"chat_template": chat_template}
+                if (
+                    declarations is not None
+                    and decision is not None
+                    and decision.mode is PromptMode.RUNTIME_RENDERED
+                    and (chat_template := models.declarations_train_template_text(self.model))
+                    is not None
+                )
+                else {}
+            ),
             # What the chat template is handed as `enable_thinking` when it renders
             # a prompt, where the family's rule sets one (`ModelRules.enable_thinking`):
             # the serving runtime is asked for the same. Only in `runtime_rendered`,
@@ -4037,6 +4056,8 @@ class TuneRequest:
         # family: recomputed here from the family alone, it disagreed with the
         # one the script was given (`train_config.json`).
         record.pop("call_probe")
+        # The template's text, which `train_config.json` keeps; the rule names it.
+        record.pop("chat_template", None)
         # And the container, for the same reason and with a sharper edge: the
         # caller never names it, `config()` defaults it to `None`, and the real
         # value only ever reaches `train_config.json`. Left here it printed
