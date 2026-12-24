@@ -684,6 +684,38 @@ def test_a_genai_config_of_the_wrong_shape_has_no_provider(tmp_path, config):
     assert onnx_convert.provider_of(_genai(tmp_path, config)) is None
 
 
+def _sessions(**options: Any) -> dict[str, Any]:
+    return {
+        "model": {
+            name: {"session_options": {"provider_options": value}}
+            for name, value in options.items()
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "config, provider",
+    [
+        (_sessions(decoder=[{"webgpu": {}}], vision=[{"webgpu": {"a": "1"}}]), "webgpu"),
+        (_sessions(decoder=[], vision=[], embedding=[]), "cpu"),
+        (_sessions(decoder=[{"webgpu": {}}], vision=[]), None),
+        (_sessions(decoder=[], embedding=[{"cuda": {}}]), None),
+        (_sessions(decoder=[], speech=[{"dml": {}}]), None),
+        (_sessions(decoder=[], vision="x"), None),
+    ],
+)
+def test_every_session_opens_on_the_provider_the_folder_is_named_for(tmp_path, config, provider):
+    # The runtime opens the vision, embedding and speech graphs on their own sections'
+    # providers: a folder whose vision runs on the CPU is not a WebGPU folder.
+    assert onnx_convert.provider_of(_genai(tmp_path, config)) == provider
+
+
+def test_the_sessions_providers_are_named_one_by_one(tmp_path):
+    folder = _genai(tmp_path, _sessions(decoder=[{"webgpu": {}}], vision=[]))
+    assert onnx_convert.session_providers(folder) == {"decoder": "webgpu", "vision": "cpu"}
+    assert onnx_convert._sessions_said(folder) == "different providers: decoder webgpu, vision cpu"
+
+
 def test_a_folder_without_genai_config_has_no_provider(tmp_path):
     assert onnx_convert.provider_of(tmp_path) is None
 
@@ -2079,9 +2111,11 @@ def _vl_build(
         config = json.loads((out / GENAI_CONFIG).read_text(encoding="utf-8"))
         config["model"]["type"] = "lfm2_vl"
         if vision == "default":
+            # On the decoder's provider, as onnxruntime-genai 0.20.0's builder writes it.
             config["model"]["vision"] = {
                 "filename": "vision.onnx",
                 "config_filename": "processor_config.json",
+                "session_options": config["model"]["decoder"].get("session_options", {}),
             }
         elif vision is not None:
             config["model"]["vision"] = vision
@@ -2201,6 +2235,33 @@ def test_a_vl_folder_without_what_a_picture_needs_fails_and_publishes_nothing(
     assert _checks(result)["onnx pictures cpu-fp32"] == "failed"
     assert said in _detail_of(result, "onnx pictures cpu-fp32")
     assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+def test_a_vl_folder_whose_vision_opens_on_another_provider_fails(run, tmp_path):
+    vision = {
+        "filename": "vision.onnx",
+        "config_filename": "processor_config.json",
+        "session_options": {"provider_options": [{"webgpu": {}}]},
+    }
+    run.on_build = _vl_build(vision=vision)
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED, result.as_dict()
+    assert _checks(result)["onnx build cpu-fp32"] == "failed"
+    assert _detail_of(result, "onnx build cpu-fp32").endswith(
+        "opens the session on different providers: decoder cpu, vision webgpu"
+    )
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+def test_a_run_without_int4_tuned_reads_no_tuning_records(run, tmp_path, monkeypatch):
+    # `tuning_env` reads the records of the checkpoint's training; a run that tunes nothing
+    # has no reason to, and a record it cannot read is no reason to stop it.
+    def unread(self):
+        raise AssertionError("tuning_env was read by a run without int4-tuned")
+
+    monkeypatch.setattr(onnx_convert.OnnxExportRequest, "tuning_env", property(unread))
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
 
 
 def test_a_vl_checkpoint_is_sized_by_its_text_config(run, tmp_path):

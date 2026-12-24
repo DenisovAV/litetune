@@ -16,7 +16,7 @@ processor and pipeline run it, and nothing upstream changes. For SmolVLM2-500M:
 - the processor (`processor_config.json`): one straight resize to 512 x 512, bilinear, then
   the checkpoint's normalisation, the same picture `tune` trains on and the LiteRT bundle is
   given;
-- three tokens renamed in the folder's own tokenizer, so that the strings the LFM2-VL
+- two tokens renamed in the folder's own tokenizer, so that the strings the LFM2-VL
   processor writes around a picture land on SmolVLM2's ids (`OwnLayout.renames`): it writes
   each `<image>` of a prompt as `<|image_start|>`, the soft tokens and `<|image_end|>`
   (`lfm2_vl_image_processor.h:14-16` at v0.20.0), and the folder's template writes an image
@@ -295,6 +295,7 @@ PARTS_SOURCE: Final = (
     r'''
 """litetune's own ONNX layout: the parts the builder does not write. See onnx_own_layout."""
 import json
+import math
 import os
 import sys
 import traceback
@@ -302,6 +303,14 @@ import traceback
 PARITY_TOLERANCE = '''
     + repr(PARITY_TOLERANCE)
     + r"""
+
+
+def held(what, gap):
+    "`gap`, a difference relative to the larger output, held to PARITY_TOLERANCE: one above it, "
+    "or one that is not a finite number (a NaN compares false with every bound), is refused."
+    if not math.isfinite(gap) or gap > PARITY_TOLERANCE:
+        raise ValueError("%s differs by %r, more than %g" % (what, gap, PARITY_TOLERANCE))
+    return gap
 
 
 # `model` without the exporter's metadata: torch.onnx writes each node's stack trace, which
@@ -331,7 +340,8 @@ def text_parity(model, text, ids):
     with torch.no_grad():
         theirs = model(input_ids=ids).logits
         ours = text(input_ids=ids).logits
-    return float((theirs - ours).abs().max()) / (float(theirs.abs().max()) or 1.0)
+    gap = float((theirs - ours).abs().max()) / (float(theirs.abs().max()) or 1.0)
+    return held("the text decoder saved for the builder gives logits that", gap)
 
 
 def save_text(spec, text, model):
@@ -373,10 +383,8 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         reference = pooled.reshape(-1, hidden)
         wrapped = wrapper(patches, mask, shapes)
     scale = float(wrapped.abs().max()) or 1.0
-    wrapper_gap = float((reference - wrapped).abs().max()) / scale
-    if wrapper_gap > PARITY_TOLERANCE:
-        raise ValueError("the vision wrapper gives rows %.3g from get_image_features"
-                         % wrapper_gap)
+    wrapper_gap = held("the vision wrapper's rows and get_image_features'",
+                       float((reference - wrapped).abs().max()) / scale)
     path = os.path.join(out, "vision.onnx")
     pictures = torch.export.Dim("num_images", max=16)
     torch.onnx.export(
@@ -399,9 +407,8 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     feeds = {"pixel_values": patches.numpy(), "pixel_attention_mask": mask.numpy(),
              "spatial_shapes": shapes.numpy()}
     graph_rows = session.run(None, feeds)[0]
-    graph_gap = float(np.abs(graph_rows - wrapped.numpy()).max()) / scale
-    if graph_gap > PARITY_TOLERANCE:
-        raise ValueError("vision.onnx gives rows %.3g from the wrapper's" % graph_gap)
+    graph_gap = held("vision.onnx's rows and the wrapper's",
+                     float(np.abs(graph_rows - wrapped.numpy()).max()) / scale)
     weight = embedding.weight.detach().numpy()
     np.save(os.path.join(out, "embed_weight.npy"), weight.astype(np.float32))
     meta = {

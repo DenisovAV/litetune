@@ -60,11 +60,13 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
@@ -78,6 +80,7 @@ from litetune.exits import read_returncode
 from litetune.onnx_own_layout import (
     EMBED_WEIGHT,
     EMBEDDINGS_GRAPH,
+    PARITY_TOLERANCE,
     PARTS_META,
     PARTS_SCRIPT_NAME,
     PARTS_SOURCE,
@@ -1423,7 +1426,9 @@ def run_onnx_export(
         return result
     work: Path | None = None
     layout = layout_for(result.family)
-    parts = request.output_dir / f".parts.partial-{os.getpid()}" if layout is not None else None
+    # Made by `_own_parts` (`tempfile.mkdtemp`: a name no other run has), and removed when the
+    # run ends only once it is there.
+    parts: Path | None = None
     try:
         if TUNED_RECIPE in request.recipes:
             # A folder of this run's own (`owned.fresh_dir`: never through a link, never one an
@@ -1452,14 +1457,22 @@ def run_onnx_export(
                 result.limitations.append(int4_tune.tuned_limitation(refused))
                 events.stage_finished(result.outcome.value, attempted=0)
                 return result
-        if (
-            layout is not None
-            and parts is not None
-            and not _own_parts(request, result, events, layout, parts)
-        ):
-            result.not_attempted = tuple(request.recipes)
-            events.stage_finished(result.outcome.value, attempted=0)
-            return result
+        if layout is not None:
+            try:
+                parts = Path(tempfile.mkdtemp(prefix=".parts.partial-", dir=request.output_dir))
+            except OSError as exc:
+                _add(
+                    result.checks,
+                    events,
+                    Check.unchecked(PARTS_CHECK, f"the parts' folder could not be made: {exc}"),
+                )
+                result.not_attempted = tuple(request.recipes)
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
+            if not _own_parts(request, result, events, layout, parts):
+                result.not_attempted = tuple(request.recipes)
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
         for provider, recipe in request.variants:
             export = OnnxExport(
                 recipe=recipe,
@@ -1513,6 +1526,11 @@ def _run_parts_script(
     return got, said
 
 
+# The parts' three comparisons with the checkpoint, each a difference relative to the larger
+# output (`onnx_own_layout.PARTS_SOURCE`).
+PARITY_GAPS: Final = ("wrapper_vs_transformers", "graph_vs_wrapper", "text_decoder_vs_checkpoint")
+
+
 def _own_parts(
     request: OnnxExportRequest,
     result: OnnxExportResult,
@@ -1522,14 +1540,8 @@ def _own_parts(
 ) -> bool:
     """Write, once for every recipe, what the builder does not for `layout`'s family: the text
     decoder as a checkpoint the builder takes, the vision graph and the embedding table
-    (`onnx_own_layout`). Whether they were written; a check either way."""
-    try:
-        parts.mkdir()
-    except OSError as exc:
-        _add(
-            result.checks, events, Check.unchecked(PARTS_CHECK, f"{parts} could not be made: {exc}")
-        )
-        return False
+    (`onnx_own_layout`), into `parts`, a new empty folder of this run's. Whether they were
+    written; a check either way."""
     events.note(f"writing the vision graph and text decoder of {layout.family}")
     spec = {
         "mode": "parts",
@@ -1547,6 +1559,29 @@ def _own_parts(
             events,
             Check.failed(
                 PARTS_CHECK, f"the parts were not written: {str(got.get('reason'))[-600:]}"
+            ),
+        )
+        return False
+    gaps = {k: got.get(k) for k in PARITY_GAPS}
+    off = [
+        f"{k} {v!r}"
+        for k, v in gaps.items()
+        if isinstance(v, bool)
+        or not isinstance(v, int | float)
+        or not math.isfinite(v)
+        or v > PARITY_TOLERANCE
+    ]
+    if off:
+        # The script holds each to the bound itself (`onnx_own_layout.held`); an answer that
+        # says otherwise is not taken on its word.
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK,
+                f"the parts' agreement with the checkpoint is not within {PARITY_TOLERANCE:g} of "
+                f"the largest value: {', '.join(off)}",
+                observed=gaps,
             ),
         )
         return False
@@ -1573,7 +1608,7 @@ def _own_parts(
             "exported from, on one random picture; the text decoder saved for the builder "
             f"gives logits {got['text_decoder_vs_checkpoint']:.2g} of their largest from the "
             "checkpoint's on one prompt",
-            observed={k: got.get(k) for k in ("wrapper_vs_transformers", "graph_vs_wrapper")},
+            observed=gaps,
         ),
     )
     return True
@@ -1904,8 +1939,7 @@ def _build(
             Check.failed(
                 name,
                 f"the builder was asked for -e {export.execution_provider} and its "
-                f"{GENAI_CONFIG} opens the session on "
-                f"{written or 'a provider list it cannot read'}",
+                f"{GENAI_CONFIG} opens the session on {written or _sessions_said(staging.out)}",
             ),
         )
     options = " ".join(builder_options(export.recipe, export.family))
@@ -2035,18 +2069,23 @@ STRAIGHT_RESIZE: Final = {"smart_resize": 0}
 
 def picture_size_of(folder: Path) -> tuple[int, int] | None:
     """The size the folder's processor resizes a picture to, straight, or None where it does not
-    resize every picture to one size. Raises `OSError`/`ValueError` for a file not readable."""
+    resize every picture to one size. Raises `OSError`/`ValueError` for a file not readable, or
+    not of the shape onnxruntime-extensions reads."""
     data = json.loads((folder / PROCESSOR_CONFIG).read_text(encoding="utf-8"))
-    transforms = data.get("processor", {}).get("transforms") if isinstance(data, dict) else None
+    processor = data.get("processor") if isinstance(data, dict) else None
+    transforms = processor.get("transforms") if isinstance(processor, dict) else None
     if not isinstance(transforms, list):
         raise ValueError(f"{PROCESSOR_CONFIG} lists no transforms")
-    resizes = [
-        t["operation"].get("attrs") or {}
-        for t in transforms
-        if isinstance(t, dict)
-        and isinstance(t.get("operation"), dict)
-        and t["operation"].get("type") == "Resize"
-    ]
+    resizes = []
+    for step in transforms:
+        operation = step.get("operation") if isinstance(step, dict) else None
+        if isinstance(operation, dict) and operation.get("type") == "Resize":
+            attrs = operation.get("attrs", {})
+            if attrs is None:
+                attrs = {}
+            if not isinstance(attrs, dict):
+                raise ValueError(f"{PROCESSOR_CONFIG}'s Resize gives its attrs as {attrs!r:.80}")
+            resizes.append(attrs)
     if len(resizes) != 1:
         raise ValueError(f"{PROCESSOR_CONFIG} has {len(resizes)} Resize steps, not one")
     attrs = resizes[0]
@@ -2058,6 +2097,20 @@ def picture_size_of(folder: Path) -> tuple[int, int] | None:
     if not (isinstance(height, int) and isinstance(width, int)):
         raise ValueError(f"{PROCESSOR_CONFIG}'s Resize names no height and width")
     return height, width
+
+
+def vision_config_problem(folder: Path) -> str | None:
+    """Why the folder's genai_config.json does not name a vision model that reads
+    `PROCESSOR_CONFIG`, the processor `convert onnx` writes and checks, or None. Raises
+    `OSError`/`ValueError` for a file not readable or not an object."""
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError(f"{GENAI_CONFIG} has no model object")
+    vision = model.get("vision")
+    if not isinstance(vision, dict) or vision.get("config_filename") != PROCESSOR_CONFIG:
+        return f"{GENAI_CONFIG} names no vision model reading {PROCESSOR_CONFIG}"
+    return None
 
 
 def resize_straight(folder: Path, size: tuple[int, int]) -> None:
@@ -2090,17 +2143,9 @@ def _picture_folder(
             Check.failed(name, f"the builder wrote no {', '.join(missing)}; a picture cannot run"),
         )
     try:
-        vision = json.loads((staging.out / GENAI_CONFIG).read_text(encoding="utf-8"))["model"].get(
-            "vision"
-        )
-        if not isinstance(vision, dict) or vision.get("config_filename") != PROCESSOR_CONFIG:
-            _stop(
-                export.checks,
-                events,
-                Check.failed(
-                    name, f"{GENAI_CONFIG} names no vision model reading {PROCESSOR_CONFIG}"
-                ),
-            )
+        problem = vision_config_problem(staging.out)
+        if problem is not None:
+            _stop(export.checks, events, Check.failed(name, problem))
         resize_straight(staging.out, size)
         resized = picture_size_of(staging.out)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -2522,19 +2567,17 @@ class OnnxFolder:
         return self.report is not None
 
 
-def provider_options(folder: Path) -> list[dict[str, Any]] | None:
-    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
-    none, None when the file cannot be read or any step of that path is not what the builder
-    writes (an object, then a list of objects)."""
-    try:
-        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+# The models of a folder besides its decoder, each with a session of its own where the folder
+# has it (onnxruntime-genai 0.20.0's `model.vision`, `model.embedding`, `model.speech`).
+OTHER_SESSIONS: Final = ("vision", "embedding", "speech")
+
+
+def _section_options(section: Any) -> list[dict[str, Any]] | None:
+    """A model section's `session_options.provider_options`: [] where it names none, None where
+    a step of that path is not what the builder writes (an object, then a list of objects)."""
+    if not isinstance(section, dict):
         return None
-    node: Any = config
-    for key in ("model", "decoder", "session_options"):
-        if not isinstance(node, dict):
-            return None
-        node = node.get(key, {})
+    node = section.get("session_options", {})
     if not isinstance(node, dict):
         return None
     options = node.get("provider_options", [])
@@ -2543,20 +2586,76 @@ def provider_options(folder: Path) -> list[dict[str, Any]] | None:
     return options
 
 
-def provider_of(folder: Path) -> str | None:
-    """The execution provider genai_config.json opens the folder's session on: "cpu" when it names
-    none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise (another
-    provider, more than one, or a file that cannot be read). The runtime reads this file, so it
-    is what decides where the folder runs, whatever convert.json says."""
-    options = provider_options(folder)
-    if options is None:
+def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
+    """Each session's `provider_options` in genai_config.json -- the decoder's and those of the
+    models beside it the folder has (`OTHER_SESSIONS`) -- [] for one that names none; None when
+    the file cannot be read or any of them is not what the builder writes."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return None
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        return None
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name in ("decoder", *OTHER_SESSIONS):
+        if name not in model and name != "decoder":
+            continue
+        options = _section_options(model.get(name, {}))
+        if options is None:
+            return None
+        out[name] = options
+    return out
+
+
+def provider_options(folder: Path) -> list[dict[str, Any]] | None:
+    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
+    none, None when the file cannot be read or any step of that path is not what the builder
+    writes (an object, then a list of objects)."""
+    sessions = session_options(folder)
+    return sessions["decoder"] if sessions is not None else None
+
+
+def _named(options: list[dict[str, Any]]) -> str | None:
     named = [name for entry in options for name in entry]
     if not named:
         return "cpu"
     if len(named) == 1 and named[0] in EXECUTION_PROVIDERS:
         return named[0]
     return None
+
+
+def session_providers(folder: Path) -> dict[str, str | None] | None:
+    """The execution provider each of the folder's sessions opens on (`provider_of`'s reading,
+    session by session); None when genai_config.json cannot be read."""
+    sessions = session_options(folder)
+    if sessions is None:
+        return None
+    return {name: _named(options) for name, options in sessions.items()}
+
+
+def _sessions_said(folder: Path) -> str:
+    """Where genai_config.json opens each session, for a refusal when they are not all on one
+    provider `provider_of` names."""
+    providers = session_providers(folder)
+    if providers is None or len(set(providers.values())) <= 1:
+        return "a provider list it cannot read"
+    return "different providers: " + ", ".join(
+        f"{name} {provider or 'another'}" for name, provider in providers.items()
+    )
+
+
+def provider_of(folder: Path) -> str | None:
+    """The execution provider genai_config.json opens the folder's sessions on: "cpu" when it
+    names none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise
+    (another provider, more than one, a file that cannot be read, or a vision, embedding or
+    speech session on another provider than the decoder's: `convert onnx` writes every session
+    on the same one). The runtime reads this file, so it is what decides where the folder runs,
+    whatever convert.json says."""
+    providers = session_providers(folder)
+    if providers is None or len(set(providers.values())) != 1:
+        return None
+    return providers["decoder"]
 
 
 def is_onnx_folder(path: Path) -> bool:

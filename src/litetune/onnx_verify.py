@@ -72,9 +72,10 @@ from litetune.onnx_convert import (
     PROCESSOR_CONFIG,
     backend_for_provider,
     picture_size_of,
-    provider_options,
     read_search,
     sampling_limitation,
+    session_options,
+    session_providers,
     settings_not_applied,
 )
 from litetune.prompt_mode import PromptMode
@@ -109,6 +110,11 @@ NPU_REFUSAL: Final = (
 PROVIDER_REFUSAL: Final = (
     "this folder's genai_config.json opens its session on {named}, not on one of the execution "
     "providers verify runs (cpu, cuda, webgpu)"
+)
+SESSIONS_REFUSAL: Final = (
+    "this folder's genai_config.json opens its sessions on different execution providers "
+    "({named}): `convert onnx` writes every session on the decoder's, and verify measures a "
+    "folder on one"
 )
 CUDA_HOST_REFUSAL: Final = (
     "this folder is built for onnxruntime's CUDA execution provider, and onnxruntime-genai-cuda "
@@ -162,8 +168,8 @@ PICTURES_COMPARED: Final = (
     "two sides do not decode and resize a picture with the same code, so a difference here holds "
     "that as well as the conversion. The vision model runs on the provider the folder was built "
     "for. The rendering check compares the text around each picture's placeholder as token ids; "
-    "the soft tokens the processor gave each picture are counted from the ids the generator was "
-    "given"
+    "the ids the generator was given are held to them, the picture's soft tokens taken as one "
+    "run between the processor's markers, and the soft tokens are counted from those ids"
 )
 PROMPT_MODE_REFUSAL: Final = (
     "an ONNX folder renders every prompt through its chat template, as an app's "
@@ -389,13 +395,29 @@ def _one_nvidia_vulkan_gpu(vulkan: Any) -> bool:
     return len(gpus) == 1 and gpus[0].get("vendor_id") == NVIDIA_VENDOR_ID
 
 
+def provider_refusal(folder: Path) -> str:
+    """Why verify runs the folder on none of its providers (`onnx_convert.provider_of` gave
+    None): sessions on different providers, or a decoder's verify does not run."""
+    providers = session_providers(folder)
+    if providers is not None and len(set(providers.values())) > 1:
+        return SESSIONS_REFUSAL.format(named=named_providers(folder))
+    return PROVIDER_REFUSAL.format(named=named_providers(folder))
+
+
 def named_providers(folder: Path) -> str:
-    """The providers genai_config.json names, said for a refusal."""
-    options = provider_options(folder)
-    if options is None:
+    """The providers genai_config.json names, said for a refusal: the decoder's, and each other
+    session's (`onnx_convert.OTHER_SESSIONS`) where the folder has one."""
+    sessions = session_options(folder)
+    if sessions is None:
         return "a provider list it cannot read"
-    names = [str(n) for entry in options for n in entry]
-    return ", ".join(names) if names else "no provider"
+
+    def said(options: list[dict[str, Any]]) -> str:
+        names = [str(n) for entry in options for n in entry]
+        return ", ".join(names) if names else "no provider"
+
+    if len(sessions) == 1:
+        return said(sessions["decoder"])
+    return "; ".join(f"{name}: {said(options)}" for name, options in sessions.items())
 
 
 def cuda_library_path(env: envs.StageEnv) -> str | None:
@@ -516,6 +538,11 @@ class OnnxTextBackend:
             **(
                 {
                     "vision_backend": self.backend,
+                    # The vision model's own session, as genai_config.json opens it: verify runs
+                    # a folder only where it is the decoder's (`onnx_convert.provider_of`).
+                    "vision_execution_provider": (session_providers(self.folder) or {}).get(
+                        "vision"
+                    ),
                     "vision_tokens": self.vision_tokens,
                     "image_tokens_unlike_training": [
                         r.index for r in rows if r.image_tokens != self.vision_tokens
@@ -794,8 +821,15 @@ def picture_refusal(folder: Path, family: str | None) -> str | None:
         vision = model.get("vision") if isinstance(model, dict) else None
     except (OSError, ValueError) as exc:
         return f"the folder's {GENAI_CONFIG} could not be read: {type(exc).__name__}"
-    if not isinstance(vision, dict):
+    if vision is None:
         return PICTURES_REFUSAL
+    if not isinstance(vision, dict) or vision.get("config_filename") != PROCESSOR_CONFIG:
+        # The processor the runtime reads a picture with is the one the vision model names; the
+        # one checked below is `convert onnx`'s, so a folder naming another is not taken.
+        return (
+            f"the held-out rows carry pictures, and the folder's {GENAI_CONFIG} names no vision "
+            f"model reading {PROCESSOR_CONFIG}, the processor `convert onnx` writes and checks"
+        )
     size = PICTURE_SIZES.get(family or "")
     if size is None:
         return (
@@ -1085,6 +1119,30 @@ def run_render(spec, og):
     Path(spec["out"]).write_text(json.dumps(rows), encoding="utf-8")
 
 
+# What onnxruntime-genai 0.20.0's LFM2-VL processor writes around each placeholder of a prompt,
+# the soft tokens between them (`lfm2_vl_image_processor.h:14-16`): read from the processor's
+# ids on a beans picture for an LFM2.5-VL-450M, a SmolVLM2-500M and an InternVL3-1B folder,
+# each `<|image_start|>`, the run of `<image>` and `<|image_end|>` (2026-12-24).
+PICTURE_MARKERS = ("<|image_start|>", "<|image_end|>")
+
+
+def collapse(ids, placeholder):
+    "`ids` with every run of `placeholder` as one."
+    out = []
+    for i in ids:
+        if not (out and i == placeholder and out[-1] == placeholder):
+            out.append(i)
+    return out
+
+
+def expand(ids, placeholder, around):
+    "`ids` with each `placeholder` written as `around`, the markers and the placeholder."
+    out = []
+    for i in ids:
+        out.extend(around if i == placeholder else [i])
+    return out
+
+
 def run_generate(spec, og):
     import numpy as np
 
@@ -1118,6 +1176,11 @@ def run_generate(spec, og):
         if len(placeholder) != 1:
             raise ValueError("the folder encodes %r as %s, not one id"
                              % (spec["image_token"], placeholder))
+        markers = [[int(i) for i in tok.encode(m)] for m in PICTURE_MARKERS]
+        if any(len(m) != 1 for m in markers):
+            raise ValueError("the folder encodes %s as %s, not one id each"
+                             % (", ".join(PICTURE_MARKERS), markers))
+        around = [markers[0][0], placeholder[0], markers[1][0]]
     if provider != "cpu":
         report["device"] = {"at_engine": device_report()}
         write_report()
@@ -1126,6 +1189,7 @@ def run_generate(spec, og):
             try:
                 picture = pictures[index] if pictures else None
                 text, ids = render(tok, prompt, picture)
+                rendered_ids = ids
                 inputs = None
                 if picture is not None:
                     # The processor expands the placeholder into the picture's soft tokens
@@ -1134,6 +1198,14 @@ def run_generate(spec, og):
                     given = inputs["input_ids"]
                     given = given.as_numpy() if hasattr(given, "as_numpy") else np.asarray(given)
                     ids = [int(i) for i in given.reshape(-1)]
+                    # The rendering check compares the rendered ids; the model is given these.
+                    # With the picture's run of soft tokens as one and its markers taken as the
+                    # processor writes them, they must be the rendered ones, id for id.
+                    expected = expand(rendered_ids, placeholder[0], around)
+                    if collapse(ids, placeholder[0]) != expected:
+                        raise ValueError(
+                            "the folder's processor gave the prompt %s around its picture, and "
+                            "the rendering gives %s" % (collapse(ids, placeholder[0]), expected))
                 params = og.GeneratorParams(model)
                 params.set_search_options(
                     **spec["search"], max_length=max_length(len(ids), cap, floor), batch_size=1

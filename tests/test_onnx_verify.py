@@ -41,7 +41,7 @@ _RENDER = """
 def content_text(content):
     # A turn with a picture: its placeholder, then the text.
     if isinstance(content, list):
-        return " ".join("<image>" if p["type"] == "image" else p["text"] for p in content)
+        return " " + " ".join("<image>" if p["type"] == "image" else p["text"] for p in content)
     return content
 
 
@@ -120,7 +120,9 @@ class Tokenizer:
 
 
 # A picture: `Images.open` logs the path; the processor expands the placeholder ("<image>",
-# id 396) into FAKE_OG_IMAGE_TOKENS copies of it, as onnxruntime-genai's does into soft tokens.
+# id 396) into FAKE_OG_IMAGE_TOKENS copies of it between `<|image_start|>` and `<|image_end|>`
+# (ids 15 and 13), as onnxruntime-genai's LFM2-VL processor does into soft tokens;
+# FAKE_OG_PROCESSOR_BOS puts one more id first, as a processor that adds a BOS would.
 class Images:
     @staticmethod
     def open(*paths):
@@ -141,7 +143,10 @@ class _Tensor:
 class _Processor:
     def __call__(self, text, images=None):
         n = int(os.environ.get("FAKE_OG_IMAGE_TOKENS", "4"))
-        ids = encode_text(text.replace("<image>", "")) + [396] * n
+        picture = "<|image_start|> " + "<image> " * n + "<|image_end|>"
+        ids = encode_text(text.replace("<image>", picture))
+        if os.environ.get("FAKE_OG_PROCESSOR_BOS"):
+            ids = [2] + ids
         return {"input_ids": _Tensor(ids)}
 
 
@@ -2100,10 +2105,11 @@ def test_a_picture_row_goes_through_the_folders_processor_and_its_ids(runs, tmp_
         [p["path"]] for p in pictures
     ]
     assert sum(c["call"] == "create_multimodal_processor" for c in calls) == 1
-    # The generator is given the processor's ids, the placeholder expanded, not the rendering's.
+    # The generator is given the processor's ids, the placeholder expanded, not the rendering's:
+    # the rendering's four, the placeholder's three more soft tokens and the two markers.
     given = [c["prompt"] for c in calls if c["call"] == "set_inputs"]
-    rendered = len("<bos><u> which bean</u><m>".split())
-    assert given == [rendered + 4] * 2
+    rendered = len("<bos><u> <image> which bean</u><m>".split())
+    assert given == [rendered + 3 + 2] * 2
     rows = backend.describe()["per_row"]
     assert [r["image_tokens"] for r in rows] == [4, 4]
     assert [r["prompt_tokens"] for r in rows] == given
@@ -2146,6 +2152,32 @@ def test_a_picture_given_other_soft_tokens_than_training_is_said(runs, tmp_path,
     assert said and "2 of 2 pictures" in said[0] and "row 0: 3" in said[0]
 
 
+def test_a_prompt_the_processor_gives_otherwise_than_the_rendering_is_not_run(
+    runs, tmp_path, monkeypatch
+):
+    # The rendering check compares the rendered ids; the generator is given the processor's,
+    # which are held to them, the picture's soft tokens taken as one run.
+    monkeypatch.setenv("FAKE_OG_PROCESSOR_BOS", "1")
+    backend = _picture_backend(_vl_folder(tmp_path), _pictures(tmp_path))
+    out = backend.generate(["which bean"])
+    assert out[0].harness_error is not None
+    assert "the folder's processor gave the prompt [2, 8, 15, 396, 13, 5, 11]" in (
+        out[0].harness_error
+    )
+    assert "the rendering gives [8, 15, 396, 13, 5, 11]" in out[0].harness_error
+    assert not [c for c in _calls(tmp_path) if c["call"] == "set_inputs"]
+
+
+def test_collapse_and_expand_are_each_others_reading():
+    namespace: dict[str, Any] = {}
+    source = onnx_verify.RUNTIME_SCRIPT
+    start = source.index("PICTURE_MARKERS = ")
+    exec(source[start : source.index("def run_generate", start)], namespace)  # noqa: S102
+    assert namespace["PICTURE_MARKERS"] == ("<|image_start|>", "<|image_end|>")
+    assert namespace["collapse"]([1, 9, 9, 9, 2, 9, 3], 9) == [1, 9, 2, 9, 3]
+    assert namespace["expand"]([1, 9, 2], 9, [7, 9, 8]) == [1, 7, 9, 8, 2]
+
+
 def test_a_picture_row_needs_its_placeholder_and_soft_tokens():
     with pytest.raises(ValueError, match="placeholder"):
         onnx_verify.OnnxTextBackend(folder=Path("f"), images=({"path": "p", "sha256": "s"},))
@@ -2174,7 +2206,7 @@ def test_the_render_mode_renders_a_picture_row_as_tune_did(runs, tmp_path):
     runtime, reference = seen
     assert runtime["spec"]["images"] == pictures and "template" not in runtime["spec"]
     assert reference["spec"]["template"] == "{{ the template tune used }}"
-    assert [r["rendered"].split()[0] for r in runtime["rows"]] == ["<bos><u><image>"] * 2
+    assert [r["rendered"].split()[:2] for r in runtime["rows"]] == [["<bos><u>", "<image>"]] * 2
 
 
 def test_a_rendering_check_that_drops_the_picture_disagrees(runs, tmp_path, monkeypatch):
@@ -2305,6 +2337,104 @@ def test_verify_measures_a_vl_folder_on_pictures(runs, tmp_path):
     assert verify_module.PICTURE_PREFILL_UNCHECKED not in limitations
     assert verify_module.PICTURES_COMPARED.format(tokens=256) not in limitations
     assert manifest["harness"]["pictures"]["candidate_vision_backend"] == "cpu"
+
+
+def test_a_cpu_picture_run_names_no_litert_lm_thread_setting(runs, tmp_path):
+    # PICTURE_THREADS is about litert-lm's Engine; an ONNX folder's vision model runs on the
+    # folder's provider, said by its own limitation.
+    from litetune.llm_images import LFM25_VL_450M
+
+    folder, reference = _vl_folder(tmp_path), _vl_reference(tmp_path)
+    request = _request(tmp_path, model=folder, reference=reference, data=_picture_split(tmp_path))
+    split = verify_module.load_split(request.data)
+    assert split.images is not None
+    pair = BackendPair(
+        candidate=onnx_verify.OnnxTextBackend(
+            folder=folder,
+            images=tuple({"path": str(i.file), "sha256": i.sha256} for i in split.images),
+            image_token=LFM25_VL_450M.image_token,
+            vision_tokens=4,
+        ),
+        reference=FakeBackend(
+            texts=["t10.<end_of_turn>"] * 3, prompt_mode=PromptMode.RUNTIME_RENDERED
+        ),
+    )
+    manifest = run_verify(request, EventStream(echo_json=False), backends=pair).manifest
+    assert not [t for t in manifest["limitations"] if "litert-lm 0.18.0's Engine" in t]
+    assert verify_module.PICTURE_BACKEND_UNKNOWN not in manifest["limitations"]
+    engine = manifest["measurements"]["candidate"]["engine"]
+    assert engine["vision_execution_provider"] == "cpu"
+
+
+def test_a_folder_whose_vision_model_reads_another_processor_is_refused(tmp_path):
+    # The runtime reads the processor the vision model names; a straight 512 x 512 file beside
+    # it is not the one a picture would go through.
+    folder = _vl_folder(tmp_path)
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    config["model"]["vision"]["config_filename"] = "other_processor.json"
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    (folder / "other_processor.json").write_text(
+        json.dumps(_resize(smart_resize=1)), encoding="utf-8"
+    )
+    refused = onnx_verify.picture_refusal(folder, "lfm2.5-vl")
+    assert refused is not None and "names no vision model reading processor_config.json" in (
+        refused
+    )
+
+
+@pytest.mark.parametrize(
+    "processor",
+    [
+        {"processor": None},
+        {"processor": {"transforms": ["not a step"]}},
+        {"processor": {"transforms": [{"operation": {"type": "Resize", "attrs": "bad"}}]}},
+        ["not", "an", "object"],
+    ],
+)
+def test_a_processor_of_another_shape_is_refused_not_raised(tmp_path, processor):
+    folder = _vl_folder(tmp_path)
+    (folder / "processor_config.json").write_text(json.dumps(processor), encoding="utf-8")
+    with pytest.raises(ValueError):
+        onnx_convert.picture_size_of(folder)
+    refused = onnx_verify.picture_refusal(folder, "lfm2.5-vl")
+    assert refused is not None and "could not be read" in refused
+
+
+def test_a_processor_of_another_shape_fails_the_harness(tmp_path):
+    folder = _vl_folder(tmp_path)
+    (folder / "processor_config.json").write_text(json.dumps({"processor": None}), "utf-8")
+    request = _request(
+        tmp_path, model=folder, reference=_vl_reference(tmp_path), data=_picture_split(tmp_path)
+    )
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert "could not be read" in _detail(result, "candidate")
+
+
+@pytest.mark.parametrize("vision", [[{"webgpu": {}}], [{"cuda": {}}]])
+def test_a_folder_whose_sessions_are_on_different_providers_is_refused(tmp_path, vision):
+    # A CPU decoder beside a vision model opened on a GPU: run as a CPU folder, it would send
+    # every picture through the GPU.
+    folder = _vl_folder(tmp_path)
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    config["model"]["vision"]["session_options"]["provider_options"] = vision
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    assert onnx_convert.provider_of(folder) is None
+    providers = onnx_convert.session_providers(folder)
+    assert providers is not None and providers["decoder"] == "cpu"
+    assert providers["vision"] == next(iter(vision[0]))
+    result = run_verify(_request(tmp_path, model=folder, backend="cpu"), EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    said = _detail(result, "candidate")
+    assert said.startswith("this folder's genai_config.json opens its sessions on different")
+    assert f"vision: {next(iter(vision[0]))}" in said and "decoder: no provider" in said
+
+
+@pytest.mark.parametrize("provider", ["cpu", "cuda", "webgpu"])
+def test_a_folder_whose_sessions_agree_runs_on_their_provider(tmp_path, provider):
+    folder = _folder(tmp_path, family="lfm2.5-vl", provider=provider, processor=_resize())
+    assert onnx_convert.provider_of(folder) == provider
+    assert set(onnx_convert.session_providers(folder) or {}) == {"decoder", "vision", "embedding"}
 
 
 def test_verify_refuses_pictures_for_a_folder_resized_unlike_training(tmp_path):

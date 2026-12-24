@@ -8,10 +8,12 @@ and no graph is built.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from test_onnx_convert import (  # noqa: F401 -- the fixtures are used by name
     FakeRun,
@@ -261,6 +263,112 @@ def test_the_parts_script_is_python():
     assert "PARITY_TOLERANCE = 0.0001" in PARTS_SOURCE
 
 
+def _parts_namespace() -> dict[str, Any]:
+    namespace: dict[str, Any] = {"__name__": "litetune_parts_under_test"}
+    exec(compile(PARTS_SOURCE, PARTS_SCRIPT_NAME, "exec"), namespace)  # noqa: S102
+    return namespace
+
+
+@pytest.mark.parametrize("gap", [0.0, 1e-6, 1e-4])
+def test_the_parts_script_takes_a_gap_within_the_tolerance(gap):
+    assert _parts_namespace()["held"]("x", gap) == gap
+
+
+@pytest.mark.parametrize("gap", [1.0001e-4, 0.1, float("nan"), float("inf"), float("-inf")])
+def test_the_parts_script_refuses_a_gap_beyond_it_or_not_a_number(gap):
+    with pytest.raises(ValueError, match="more than 0.0001"):
+        _parts_namespace()["held"]("the text decoder's logits", gap)
+
+
+class _Array(np.ndarray):
+    """numpy with the torch methods `text_parity` calls on its logits."""
+
+    def abs(self):
+        return np.abs(self).view(_Array)
+
+
+def _logits(values: list[float]) -> Any:
+    return type("Out", (), {"logits": np.asarray([values], dtype=np.float32).view(_Array)})
+
+
+@pytest.mark.parametrize(
+    "ours, refused",
+    [
+        ([2.0, -4.0], False),
+        ([2.0, -4.0002], False),
+        ([2.0, -4.4], True),
+        ([2.0, float("nan")], True),
+    ],
+)
+def test_the_text_decoders_logits_are_held_to_the_checkpoints(monkeypatch, ours, refused):
+    import contextlib
+    import sys
+    import types
+
+    torch = types.ModuleType("torch")
+    torch.no_grad = contextlib.nullcontext
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    parity = _parts_namespace()["text_parity"]
+    theirs = _logits([2.0, -4.0])
+
+    def run(model):
+        return lambda input_ids: model
+
+    if refused:
+        with pytest.raises(ValueError, match="text decoder saved for the builder"):
+            parity(run(theirs), run(_logits(ours)), ids=None)
+    else:
+        assert parity(run(theirs), run(_logits(ours)), ids=None) <= 1e-4
+
+
+def test_the_parts_script_answers_a_failure_rather_than_raise(tmp_path):
+    # Run as convert runs it, in an environment without torch: the answer says why.
+    import subprocess
+    import sys
+
+    script = tmp_path / PARTS_SCRIPT_NAME
+    script.write_text(PARTS_SOURCE, encoding="utf-8")
+    answer = tmp_path / "answer.json"
+    spec = tmp_path / "spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "mode": "parts",
+                "family": "smolvlm2",
+                "model": "m",
+                "out": str(tmp_path),
+                "answer": str(answer),
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", str(script), str(spec)], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(answer.read_text(encoding="utf-8"))
+    assert got["ok"] is False and got["reason"].startswith("ModuleNotFoundError")
+
+
+def test_the_parts_script_strips_what_names_a_path():
+    class Message:
+        def __init__(self, **groups):
+            self.metadata_props = ["a path"]
+            self.doc_string = "a trace"
+            for name, items in groups.items():
+                setattr(self, name, items)
+
+    node = Message()
+    graph = Message(node=[node], input=[], output=[], value_info=[], initializer=[])
+    function = Message(node=[], input=[], output=[], value_info=[], initializer=[])
+    model = Message()
+    model.graph = graph
+    model.functions = [function]
+    _parts_namespace()["stripped"](model)
+    for item in (model, graph, function, node):
+        assert item.metadata_props == [] and item.doc_string == ""
+
+
 # ---------------------------------------------------------------------------
 # convert onnx, on fakes
 # ---------------------------------------------------------------------------
@@ -273,6 +381,10 @@ class FakeOwnRun(FakeRun):
     parts_fail: bool = False
     rows: int = 64
     modes: list[str] = field(default_factory=list)
+    # What the parts' answer says of their agreement with the checkpoint, over the defaults.
+    gaps: dict[str, Any] = field(default_factory=dict)
+    # The folder the parts were written into, each run.
+    parts_dirs: list[Path] = field(default_factory=list)
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
         if args[0] == "python" and Path(args[1]).name == PARTS_SCRIPT_NAME:
@@ -283,6 +395,7 @@ class FakeOwnRun(FakeRun):
             self.modes.append(spec["mode"])
             if spec["mode"] == "parts":
                 out = Path(spec["out"])
+                self.parts_dirs.append(out)
                 _tokenizer(out / TEXT_DIR)
                 (out / VISION_GRAPH).write_bytes(b"vision")
                 (out / "embed_weight.npy").write_bytes(b"weight")
@@ -292,6 +405,7 @@ class FakeOwnRun(FakeRun):
                     "wrapper_vs_transformers": 0.0,
                     "graph_vs_wrapper": 1e-6,
                     "text_decoder_vs_checkpoint": 0.0,
+                    **self.gaps,
                 }
                 (out / PARTS_META).write_text(json.dumps(meta), encoding="utf-8")
                 answer: dict[str, Any] = (
@@ -355,6 +469,71 @@ def test_parts_that_failed_build_nothing(own_run, tmp_path):
     assert "the parts were not written: boom" in _detail_of(result, "onnx own layout")
     assert own_run.builds == [] and result.exports == []
     assert not any(p.name.startswith(".parts") for p in (tmp_path / "out").iterdir())
+
+
+@pytest.mark.parametrize(
+    "gaps",
+    [
+        {"text_decoder_vs_checkpoint": 0.1},
+        {"text_decoder_vs_checkpoint": float("nan")},
+        {"graph_vs_wrapper": float("nan")},
+        {"wrapper_vs_transformers": float("inf")},
+        {"text_decoder_vs_checkpoint": None},
+    ],
+)
+def test_parts_that_do_not_agree_with_the_checkpoint_build_nothing(own_run, tmp_path, gaps):
+    # The script holds each comparison to PARITY_TOLERANCE itself; an answer that says
+    # otherwise, a NaN among them, is not taken on its word.
+    own_run.gaps = gaps
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    said = _detail_of(result, "onnx own layout")
+    assert said.startswith("the parts' agreement with the checkpoint is not within 0.0001")
+    assert next(iter(gaps)) in said
+    assert own_run.builds == []
+
+
+def test_the_parts_agreement_is_observed_all_three(own_run, tmp_path):
+    own_run.gaps = {"text_decoder_vs_checkpoint": 2e-6}
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    (check,) = [c for c in result.checks.checks if c.name == "onnx own layout"]
+    assert check.observed == {
+        "wrapper_vs_transformers": 0.0,
+        "graph_vs_wrapper": 1e-6,
+        "text_decoder_vs_checkpoint": 2e-6,
+    }
+
+
+def test_the_parts_go_into_a_folder_no_other_run_has(own_run, tmp_path, monkeypatch):
+    # A folder an earlier run, or another process with this one's id, left is not this run's
+    # to write into or remove.
+    out = tmp_path / "out"
+    out.mkdir()
+    left = out / f".parts.partial-{os.getpid()}"
+    left.mkdir()
+    (left / "theirs").write_text("kept", encoding="utf-8")
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    (used,) = own_run.parts_dirs
+    assert used != left and used.parent == out and not used.exists()
+    assert (left / "theirs").read_text(encoding="utf-8") == "kept"
+
+
+def test_a_run_refused_before_the_parts_removes_nothing(own_run, tmp_path, monkeypatch):
+    from litetune import onnx_convert
+
+    out = tmp_path / "out"
+    out.mkdir()
+    left = out / f".parts.partial-{os.getpid()}"
+    left.mkdir()
+    monkeypatch.setattr(onnx_convert, "_tuned_int4", lambda *a: "no GPU to tune on")
+    result = run_onnx_export(
+        _request(_smol_checkpoint(tmp_path), tmp_path, recipes=("int4-tuned",))
+    )
+    assert result.exports == [] and own_run.parts_dirs == []
+    assert left.is_dir()
+    assert not [p for p in out.iterdir() if p.name.startswith(".parts") and p != left]
 
 
 def test_a_vision_graph_at_other_rows_builds_nothing(own_run, tmp_path):

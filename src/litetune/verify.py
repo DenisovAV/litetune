@@ -1517,7 +1517,7 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
         return onnx_verify.NPU_REFUSAL
     provider = folder.execution_provider
     if provider is None:
-        return onnx_verify.PROVIDER_REFUSAL.format(named=onnx_verify.named_providers(folder.path))
+        return onnx_verify.provider_refusal(folder.path)
     expected = onnx_convert.backend_for_provider(provider)
     if request.backend != expected:
         return onnx_verify.BACKEND_REFUSAL.format(
@@ -3251,7 +3251,9 @@ def _run_verify(
         _limit_gpu_reading(run, candidate.engine)
     _limit_runtime_named(run, candidate.engine)
     _limit_cpu_threads(run, pair.candidate)
-    if pictures is not None:
+    # litert-lm's: an ONNX folder's vision model runs on the folder's provider, which the
+    # limitation of its own above says (`onnx_verify.PICTURES_COMPARED`).
+    if pictures is not None and engine != onnx_verify.ENGINE:
         if candidate.engine.get("vision_backend") == "cpu":
             threads = candidate.engine.get("cpu_threads") or {}
             used = threads.get("threads") if isinstance(threads, Mapping) else None
