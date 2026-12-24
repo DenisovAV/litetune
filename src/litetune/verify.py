@@ -1250,6 +1250,11 @@ def build_backends(
         reference_env = envs.TRAIN_AUDIO
         template = audio.template
     clips = audio.clips if audio is not None else None
+    chat_template = (
+        _bundle_chat_template(request, rules)
+        if rendered is not None and pictures is None and audio is None
+        else None
+    )
     return BackendPair(
         candidate=_candidate_backend(request, declarations, pictures, audio),
         reference=HuggingFaceBackend(
@@ -1264,6 +1269,7 @@ def build_backends(
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
             audio=clips,
+            chat_template=chat_template,
         ),
         rendering=RenderingProbe(
             model=request.model,
@@ -1276,8 +1282,27 @@ def build_backends(
             audio=clips,
             lora_file=request.lora_file,
             lora_rank=request.lora_rank,
+            chat_template=chat_template,
         ),
     )
+
+
+def _bundle_chat_template(request: VerifyRequest, rules: models.ModelRules | None) -> str | None:
+    """The template the reference renders text rows with on the tool path, where the
+    bundle carries one the reference checkpoint does not, or `None` for its own.
+
+    A family whose own template cannot train calls trains a run with declarations
+    through the one its bundle carries (`ModelRules.declarations_train_template`), and
+    the checkpoint keeps it as its own. A reference that recorded no declarations -- the
+    base, or a run that trained plain text -- keeps the family's own, which LFM2.5-VL-450M
+    renders with the day's date where the bundle's renders none: both sides are given the
+    bundle's, so the rendering check compares the prompt the runtime is sent.
+    """
+    if rules is None or rules.declarations_train_template is None:
+        return None
+    if recorded_declarations_sha256(request.reference) is not None:
+        return None
+    return models.canonical_template_text(rules.declarations_train_template)
 
 
 def _limit_npu(run: Any, bundle: llm_npu.NpuBundle, candidate: GenerationBackend) -> None:

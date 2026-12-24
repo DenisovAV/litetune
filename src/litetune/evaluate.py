@@ -3772,6 +3772,9 @@ def main() -> int:
         tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"])
+    if spec.get("chat_template") is not None:
+        # The template the bundle carries, where it is not the checkpoint's own.
+        tok.chat_template = spec["chat_template"]
     # Named, not left to transformers' per-model default, so the float
     # reference is one stated computation. `HuggingFaceBackend` sends eager;
     # the training attention is not threaded here, and does not need to be:
@@ -3948,6 +3951,10 @@ class HuggingFaceBackend:
     # Rows with an audio clip: each prompt's clip as `{"path", "sha256"}`, in
     # prompt order, rendered with `template` as pictures are. `None` otherwise.
     audio: tuple[Mapping[str, str], ...] | None = None
+    # Text rows: the chat template the tokenizer renders with in place of the
+    # checkpoint's own, where the bundle carries another (`verify._bundle_chat_template`).
+    # `None` keeps the checkpoint's own, and the spec and its cache key what they were.
+    chat_template: str | None = None
     # From this call's run report, for rows with an audio clip: what
     # `check_audio_padding` returned (`llm_audio`), and the soft tokens the
     # processor gave each clip.
@@ -4122,6 +4129,13 @@ class HuggingFaceBackend:
                 hashlib.sha256(self.template.encode("utf-8")).hexdigest()
                 if (self.images is not None or self.audio is not None) and self.template is not None
                 else None
+            ),
+            # Text rows rendered with the bundle's template in place of the checkpoint's
+            # own: its digest. Absent where the checkpoint's own renders them.
+            **(
+                {"chat_template_sha256": hashlib.sha256(self.chat_template.encode()).hexdigest()}
+                if self.chat_template
+                else {}
             ),
             # Rows with an audio clip: how many, and what the script's attention
             # checks and processor said. Absent for text and pictures.
@@ -4303,6 +4317,7 @@ class HuggingFaceBackend:
                 else {}
             ),
             **({"stop_tokens": list(self.stop_tokens)} if self.stop_tokens else {}),
+            **({"chat_template": self.chat_template} if self.chat_template else {}),
             "attn_implementation": self.attn_implementation,
             **(
                 {

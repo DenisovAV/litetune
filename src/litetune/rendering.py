@@ -358,6 +358,9 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(spec["model"])
+    if spec.get("chat_template") is not None:
+        # The template the bundle carries, where it is not the checkpoint's own.
+        tok.chat_template = spec["chat_template"]
     rows = []
     template = spec.get("template")
     for index, prompt in enumerate(spec["prompts"]):
@@ -769,6 +772,10 @@ class RenderingProbe:
     # the file, so the prefill they report is the candidate's.
     lora_file: Path | None = None
     lora_rank: int | None = None
+    # Text rows: the chat template the reference's tokenizer renders with in place of
+    # the checkpoint's own, where the bundle carries another (`verify._bundle_chat_template`).
+    # `None` keeps the checkpoint's own.
+    chat_template: str | None = None
 
     def observe(
         self, prompts: Sequence[str], events: EventStream | None = None
@@ -827,6 +834,7 @@ class RenderingProbe:
                 ),
                 **({"template": self.template} if pictures or clips else {}),
                 **({"media": "audio"} if clips and not pictures else {}),
+                **({"chat_template": self.chat_template} if self.chat_template else {}),
             },
             events,
         )
