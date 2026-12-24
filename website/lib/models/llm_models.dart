@@ -44,7 +44,9 @@ import 'measured_cards.dart';
 /// checkpoints as ONNX folders*, which ran a fine-tune of each as an ONNX
 /// folder on onnxruntime-genai's CPU. LFM2.5 350M links its own section for
 /// both, *LiquidAI LFM2.5*, which ran its fine-tune as a `.litertlm` and as ONNX
-/// folders on a Mac's CPU.
+/// folders on a Mac's CPU. The three picture models link their own subsections
+/// of *Three picture models*: the CPU and a Mac's GPU for each, and ONNX on the
+/// CPU for SmolVLM2 and InternVL3.
 ///
 /// The note under the cards says what the cards are and where the numbers
 /// are, and nothing about how the runs came out: a sentence there that sums
@@ -564,8 +566,9 @@ class LlmModels extends StatelessComponent {
           '450M parameters, from Liquid AI: a SigLIP2 vision tower and a '
           'projector in front of an LFM2 text decoder. litetune fine-tunes it '
           'on rows with a picture, LoRA on the text decoder and the vision '
-          'tower frozen, and converts it with its vision encoder; every '
-          'picture is resized to 512 x 512 and read as 256 soft tokens. Its '
+          'tower frozen, and converts it with its vision encoder to an lfm2 '
+          'bundle and to an ONNX folder; every picture is resized to 512 x 512 '
+          'and read as 256 soft tokens. Its '
           'model card gives its licence as the LFM Open License v1.0.',
       hubId: 'LiquidAI/LFM2.5-VL-450M',
       revision: null,

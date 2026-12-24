@@ -56,7 +56,8 @@ with that checkpoint's conversion cost; the twenty-five are listed under
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
-  Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2 and LFM2.5 rules name their sizes, and another size of
+  Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2, LFM2.5, SmolVLM2 and InternVL3 rules name their
+  sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
@@ -90,9 +91,11 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
-- **Pictures and audio**: rows that carry them are trained for
-  `google/gemma-4-E2B-it` and checkpoints tuned from it; another id of the
-  family is refused ([Pictures](#pictures), [Audio clips](#audio-clips)).
+- **Pictures and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
+  `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
+  `OpenGVLab/InternVL3-1B-hf` and checkpoints tuned from them, rows with an audio clip
+  for `google/gemma-4-E2B-it` alone; another id of those families is refused
+  ([Pictures](#pictures), [Audio clips](#audio-clips)).
 
 ### EmbeddingGemma 2: an embedding model
 
@@ -313,6 +316,8 @@ id as `--base-model` and `--model`. What differs is the model's:
 - **convert onnx** builds the folder with onnxruntime-genai's builder, which writes a
   vision model, an embeddings model and the decoder, and sets its processor to resize
   every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures; the vision
+  graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert as an LFM2
   checkpoint's, with no tool calls.
@@ -340,6 +345,8 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
   vision model, an embeddings model and the builder's decoder, with a processor
   that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, as for
+  LFM2.5-VL-450M; the vision graphs are quantized by the exporter.
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
   templates do not read declarations.
@@ -368,6 +375,8 @@ id as `--base-model` and `--model`. What differs is the model's:
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
   processor that resizes every picture to 448 x 448
   ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, as for
+  LFM2.5-VL-450M; the vision graphs are quantized by the exporter.
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
   templates do not read declarations.

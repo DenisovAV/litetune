@@ -320,7 +320,7 @@
   tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
   their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one LFM2.5-VL on
-  300 held-out pictures and on 20-row smoke checkpoints of the other two). Where GPTQ cannot
+  300 held-out pictures and on smoke checkpoints of the other two, 40 training pictures each). Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
   divide, a readback the exporter refuses, no stack of decoder layers, rows the model could not
   write), int4 is rounded to nearest and the export's line reads `!` instead of ✓.
@@ -344,7 +344,8 @@
   step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
 - **GPTQ covers the language model only.** It computes the fully connected weights of the
   decoder layers and the output projection. Encoders beside them, Gemma 4's vision and audio
-  towers, keep the exporter's own quantization (int8 fully connected weights in Gemma 4 E2B's
+  towers and the vision encoders and projectors of LFM2.5-VL, SmolVLM2 and InternVL3, keep the
+  exporter's own quantization (int8 fully connected weights in Gemma 4 E2B's
   vision encoder), and the bundle check fails an int4 block-32 weight there. Where a
   checkpoint's config declares a constant the converter folds into some weights, Granite's
   `residual_multiplier` into o_proj and down_proj, those weights hold GPTQ's integers at
@@ -443,10 +444,10 @@ bundle carries the litert-community template, which writes the text after. `veri
 check compares the bundle's template with the checkpoint's own on your rows' prompts, a user turn
 and the declarations, not the turns after a call; on the banking77 rows
 and the tool-call rows measured they gave the same token ids for every prompt
-([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Pictures and audio
-clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a Bolt E2B split with them
-and names that checkpoint, and leaves them out of a Bolt E4B split with a note, as for every
-model outside Gemma 4 E2B's family.
+([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Of Gemma 4's
+family, pictures and audio clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a
+Bolt E2B split with them and names that checkpoint, and leaves them out of a Bolt E4B split with a
+note, as for every model litetune does not train on them.
 
 ## LiquidAI LFM2 and LFM2.5
 
@@ -457,8 +458,10 @@ and `-1.2B-JP`; `lfm2` takes `LiquidAI/LFM2-700M`, `LFM2-2.6B`, `LFM2-2.6B-Exp` 
 -350M, LFM2-700M and LFM2.5-2.6B are measured on banking77
 ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
 [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b));
-the other six were converted as published and not scored. Another LFM checkpoint (a
--Base build, LFM2-350M or -1.2B, a VL, Audio or embedding model, LFM3) matches no
+the other six were converted as published and not scored. A fourth rule, `lfm2.5-vl`, takes
+`LiquidAI/LFM2.5-VL-450M`, on pictures and on text
+([Pictures](models.md#lfm25-vl-450m-tuned-on-pictures)). Another LFM checkpoint (a
+-Base build, LFM2-350M or -1.2B, another VL model, an Audio or embedding model, LFM3) matches no
 rule.
 
 LoRA runs adapt the eight linear projections Liquid AI's own recipe reaches
@@ -668,8 +671,8 @@ flags, and that bundle runs.
   and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma
   and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5
-  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, and every checkpoint no rule
-  claims record no call format
+  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2.5-VL-450M, SmolVLM2-500M and
+  InternVL3-1B, and every checkpoint no rule claims record no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **Tool calls through a LoRA file on any family but FunctionGemma.** `tune --delivery
   adapter` refuses `--declarations` for the other families on the tool path; they ship
