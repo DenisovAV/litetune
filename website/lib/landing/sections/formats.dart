@@ -120,19 +120,20 @@ class Formats extends StatelessComponent {
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// one per execution provider (`onnx_convert.EXECUTION_PROVIDERS`) and recipe,
   /// fp32, fp16, int8 or int4, every recipe built for each provider it works
-  /// on (`cuda-fp32` and `cpu-fp16` are not); the nineteen sizes
+  /// on (`cuda-fp32` and `cpu-fp16` are not); the twenty-two sizes
   /// `onnx_convert.SIZES` takes, every other size and family refused, so every
-  /// size is named (the ten LFM ones by count); the nine models MEASUREMENTS.md
-  /// reports this path on, by
+  /// size is named (the ten LFM ones by count, the three picture models by
+  /// name); the twelve models MEASUREMENTS.md reports this path on, by
   /// name only.
   /// `/llms.txt` says the same.
   static const onnx =
       'an ONNX Runtime GenAI folder per execution provider (CPU, CUDA, '
       'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
       '270M/1B, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, Qwen3.5 '
-      '0.8B/2B/4B and ten LFM2 and LFM2.5 checkpoints, measured on Gemma 3 '
-      '270M, Qwen2.5 0.5B Instruct, Qwen3.5 0.8B/2B/4B, LFM2.5 230M/350M/2.6B '
-      'and LFM2 700M';
+      '0.8B/2B/4B, ten LFM2 and LFM2.5 checkpoints, and LFM2.5 VL 450M, '
+      'SmolVLM2 500M and InternVL3 1B with their pictures, measured on Gemma 3 '
+      '270M, Qwen2.5 0.5B Instruct, Qwen3.5 0.8B/2B/4B, LFM2.5 230M/350M/2.6B, '
+      'LFM2 700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B';
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
@@ -140,7 +141,8 @@ class Formats extends StatelessComponent {
       'Qwen3 0.6B/1.7B/8B, '
       'Qwen2.5 0.5B/1.5B Instruct, Qwen3.5, MiniCPM5 1B, Granite 4.1 3B, '
       'LFM2.5 230M/350M/1.2B Instruct/1.2B Thinking/1.2B JP/1.2B '
-      'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, FunctionGemma, '
+      'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, LFM2.5 VL 450M, SmolVLM2 '
+      '500M, InternVL3 1B, FunctionGemma, '
       'EmbeddingGemma 2 as a '
       "decider, SmolVLA as a LiteRT file for LiteRT's CompiledModel, and "
       'GR00T N1.7 as four LiteRT graphs';

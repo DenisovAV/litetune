@@ -38,25 +38,33 @@ const _all = [
 void main() {
   setUpAll(Jaspr.initializeApp);
 
-  test('every card has a family, the owner\'s eight and no other', () {
-    final families = {for (final run in _all) ModelFamily.of(run)};
-    expect(families, ModelFamily.values.toSet());
-    expect(ModelFamily.of(EmbeddingModels.embeddingGemma2), ModelFamily.gemma);
-    expect(ModelFamily.of(LlmModels.measured.first), ModelFamily.gemma);
-    expect(
-      [for (final f in ModelFamily.values) f.label],
-      [
-        'Gemma',
-        'Qwen',
-        'LFM',
-        'Nemotron',
-        'Granite',
-        'MiniCPM',
-        'SmolVLA',
-        'GR00T',
-      ],
-    );
-  });
+  test(
+    'every card has a family, the owner\'s eight, SmolVLM and InternVL, and no other',
+    () {
+      final families = {for (final run in _all) ModelFamily.of(run)};
+      expect(families, ModelFamily.values.toSet());
+      expect(
+        ModelFamily.of(EmbeddingModels.embeddingGemma2),
+        ModelFamily.gemma,
+      );
+      expect(ModelFamily.of(LlmModels.measured.first), ModelFamily.gemma);
+      expect(
+        [for (final f in ModelFamily.values) f.label],
+        [
+          'Gemma',
+          'Qwen',
+          'LFM',
+          'Nemotron',
+          'Granite',
+          'MiniCPM',
+          'SmolVLM',
+          'InternVL',
+          'SmolVLA',
+          'GR00T',
+        ],
+      );
+    },
+  );
 
   test('each family has its own hue, AA against the page and the card', () {
     expect(Brand.familyColors.keys.toSet(), {

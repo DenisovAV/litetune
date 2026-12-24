@@ -144,6 +144,9 @@ class FakeToolchain:
     calls: list[Call] = field(default_factory=list)
     # The repack's knobs.
     repack_toml: str | None = None  # what a pristine artifact unpacks to
+    # The graph shapes a section file unpacks to, by its file name, as
+    # `FAKE_TFLITE_SCHEMA` reads them: {"inputs": {name: shape}, "outputs": ...}.
+    repack_graphs: dict[str, dict] = field(default_factory=dict)
     repack_unpack_fails: bool = False
     repack_pack_fails: bool = False
     repack_pack_drifts: bool = False  # pack adds an unrequested key
@@ -342,6 +345,7 @@ class FakeToolchain:
                 metadata_extra=self.metadata_extra,
                 embedded_path=str(embedded),
                 pack_drops_binary=self.repack_pack_drops_binary,
+                graphs=self.repack_graphs,
             ),
             encoding="utf-8",
         )
@@ -354,6 +358,8 @@ class FakeToolchain:
         # The real layout constant (`litertlm_core.py`): where a bundle names its header's end;
         # and the one section type name the scripts look for.
         (shim / "litertlm_core.py").write_text(FAKE_CORE)
+        # The builder's TFLite schema, over the shapes `repack_graphs` gave a section file.
+        (shim / "tflite_schema_py_generated.py").write_text(FAKE_TFLITE_SCHEMA)
         # The builder's own proto and protobuf's text format, which the script
         # imports to read the LlmMetadata text `unpack` wrote.
         for package, module, source in (
@@ -403,6 +409,7 @@ PACK_REWRITES_TEMPLATE = {pack_rewrites_template}
 START_TOKEN = {start_token!r}
 METADATA_EXTRA = {metadata_extra!r}
 PACK_DROPS_BINARY = {pack_drops_binary}
+GRAPHS = {graphs!r}
 EMBEDDED = json.loads(Path({embedded_path!r}).read_text(encoding="utf-8"))
 # The LlmMetadata text of each bundle `pack` wrote, by path: kept beside the
 # fake rather than inside the bundle, so that a bundle's size stays the
@@ -461,7 +468,7 @@ def unpack(litertlm_path, output_dir, jinja_prompt_template_path=None):
         if name == METADATA:
             (out / name).write_text(metadata, encoding="utf-8")
         else:
-            (out / name).write_bytes(b"x")
+            (out / name).write_bytes(json.dumps(GRAPHS[name]).encode() if name in GRAPHS else b"x")
     return str(out / "model.toml")
 
 
@@ -633,6 +640,86 @@ def read_litertlm_header(path, output_stream):
 # `litertlm_core`, as far as the scripts read it: where a bundle names its header's end
 # (the real layout constant), and the name of the one section type this fake's header
 # gives a number (`FAKE_PEEK_HEADER`); any other number is one it does not name.
+# A stand-in for `litert_lm_builder.tflite_schema_py_generated`: the calls the repack's
+# `tensor_shapes` makes, over a section file holding `{"inputs": {name: shape},
+# "outputs": {name: shape}}` as JSON (`FakeToolchain.repack_graphs`). One signature over
+# subgraph 0, its tensors numbered inputs first.
+FAKE_TFLITE_SCHEMA = """
+import json
+
+
+class _Tensor:
+    def __init__(self, shape):
+        self._shape = shape
+
+    def ShapeLength(self):
+        return len(self._shape)
+
+    def ShapeAsNumpy(self):
+        return list(self._shape)
+
+
+class _Item:
+    def __init__(self, name, index):
+        self._name, self._index = name, index
+
+    def Name(self):
+        return self._name.encode("utf-8")
+
+    def TensorIndex(self):
+        return self._index
+
+
+class _Signature:
+    def __init__(self, graph):
+        names = list(graph["inputs"]) + list(graph["outputs"])
+        self._inputs = [_Item(n, i) for i, n in enumerate(graph["inputs"])]
+        self._outputs = [_Item(n, len(self._inputs) + i) for i, n in enumerate(graph["outputs"])]
+        self.tensors = [_Tensor(s) for s in [*graph["inputs"].values(), *graph["outputs"].values()]]
+        assert len(names) == len(self.tensors)
+
+    def SubgraphIndex(self):
+        return 0
+
+    def InputsLength(self):
+        return len(self._inputs)
+
+    def Inputs(self, i):
+        return self._inputs[i]
+
+    def OutputsLength(self):
+        return len(self._outputs)
+
+    def Outputs(self, i):
+        return self._outputs[i]
+
+
+class _Subgraph:
+    def __init__(self, tensors):
+        self._tensors = tensors
+
+    def Tensors(self, i):
+        return self._tensors[i]
+
+
+class Model:
+    def __init__(self, graph):
+        self._signature = _Signature(graph)
+
+    @classmethod
+    def GetRootAs(cls, buf, offset=0):
+        return cls(json.loads(bytes(buf).decode("utf-8")))
+
+    def SignatureDefsLength(self):
+        return 1
+
+    def SignatureDefs(self, i):
+        return self._signature
+
+    def Subgraphs(self, i):
+        return _Subgraph(self._signature.tensors)
+"""
+
 FAKE_CORE = """
 HEADER_END_LOCATION_BYTE_OFFSET = 24
 

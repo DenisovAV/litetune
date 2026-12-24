@@ -26,11 +26,14 @@ import '../theme/brand.dart';
 /// suffix it was not told of, and writes one it was told of to a file of that
 /// name rather than to `index.html` (jaspr 0.23.4 `server_handler.dart:83-92`,
 /// jaspr_cli 0.23.1 `build_command.dart:320-325`). `formats` is what the
-/// page's title says litetune converts the checkpoint to ([ModelFormat]).
+/// page's title says litetune converts the checkpoint to ([ModelFormat]);
+/// `inputs` is what litetune tunes and converts it for ([ModelInput]), in
+/// [ModelInput] order.
 typedef MeasuredRun = ({
   String name,
   String slug,
   List<ModelFormat> formats,
+  List<ModelInput> inputs,
   String what,
   String how,
   String hubId,
@@ -57,12 +60,116 @@ enum ModelFormat {
   final String label;
 }
 
+/// What litetune tunes and converts a checkpoint for, as the badges on its
+/// card and its page name it.
+///
+/// What the code takes, not what the model can do elsewhere
+/// (`model_inputs_test.dart` reads each from the code): [text] for every
+/// language model, and for EmbeddingGemma 2 (`embedding_tune.MODALITIES`);
+/// [images] for a language model `llm_images.PICTURE_SPECS` names by its id,
+/// for EmbeddingGemma 2 (`"image"` in `embedding_tune.MODALITIES`), and for a
+/// robot policy, whose converted graph takes camera images; [audio] for
+/// `llm_audio.AUDIO_MODEL`; [actions] for a robot policy, whose graph takes the
+/// robot's state and gives a chunk of actions. A robot policy is also [text]:
+/// its graph takes the instruction as token ids (`vla_convert.interface_block`
+/// `lang_tokens`, `vla_groot` `input_ids`).
+enum ModelInput {
+  text('Text'),
+  images('Images'),
+  audio('Audio'),
+  actions('Actions');
+
+  const ModelInput(this.label);
+
+  /// The badge's text.
+  final String label;
+
+  /// [inputs] in words, as a screen reader is told them on a card: "works with
+  /// Text and Images".
+  static String spoken(List<ModelInput> inputs) {
+    final labels = [for (final input in inputs) input.label];
+    final said = labels.length < 2
+        ? labels.join()
+        : '${labels.sublist(0, labels.length - 1).join(', ')} and ${labels.last}';
+    return 'works with $said';
+  }
+
+  /// [inputs] as badges, in the order given.
+  ///
+  /// [hidden] keeps them out of the accessible name of the card link they sit
+  /// in, as the family label is; the card says them once, in words, after the
+  /// model's name ([spoken]). On a page they are a list named for what it is.
+  static Component badges(List<ModelInput> inputs, {bool hidden = false}) {
+    final items = [
+      for (final input in inputs)
+        hidden
+            ? span(classes: 'input', [Component.text(input.label)])
+            : li(classes: 'input', [Component.text(input.label)]),
+    ];
+    return hidden
+        ? span(
+            classes: 'inputs',
+            attributes: const {'aria-hidden': 'true'},
+            items,
+          )
+        : ul(
+            classes: 'inputs',
+            attributes: const {'aria-label': 'Works with'},
+            items,
+          );
+  }
+
+  /// The badges' rules besides the pill they share with the family label
+  /// ([ModelFamily.styles]): the muted ink rather than a family's hue, so they
+  /// do not read as a second family.
+  static List<StyleRule> get styles => [
+    css('.inputs').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      gap: Gap.all(0.35.rem),
+      margin: Margin.zero,
+      padding: Padding.zero,
+      raw: const {'list-style': 'none'},
+    ),
+    css('.input').styles(color: Brand.muted),
+    // Read by a screen reader, not shown: the card's badges in words.
+    css('.visually-hidden').styles(
+      raw: const {
+        'position': 'absolute',
+        'width': '1px',
+        'height': '1px',
+        'margin': '-1px',
+        'padding': '0',
+        'overflow': 'hidden',
+        'clip': 'rect(0 0 0 0)',
+        'white-space': 'nowrap',
+        'border': '0',
+      },
+    ),
+    css('.model-tags').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      alignItems: AlignItems.center,
+      gap: Gap.all(0.35.rem),
+    ),
+  ];
+}
+
+/// A card's or a page's family label and its input badges, on one line.
+Component modelTags(MeasuredRun run, {bool hidden = false}) =>
+    div(classes: 'model-tags', [
+      ModelFamily.of(run).tag(hidden: hidden),
+      ModelInput.badges(run.inputs, hidden: hidden),
+    ]);
+
 /// The family a card's label names, read off the card's name.
 ///
 /// A label is text, coloured by [Brand.familyColors] under the label's CSS
 /// name; no vendor's logo. EmbeddingGemma and FunctionGemma are Gemmas;
 /// Nemotron 3.5 Bolt, though NVIDIA post-trained it from Gemma 4, is labelled
-/// by its own name, which is the one the card shows.
+/// by its own name, which is the one the card shows, and so are SmolVLM2 and
+/// InternVL3, whose text decoders are a Llama's and a Qwen2's; LFM2.5-VL is an
+/// LFM.
 enum ModelFamily {
   gemma('Gemma'),
   qwen('Qwen'),
@@ -70,6 +177,8 @@ enum ModelFamily {
   nemotron('Nemotron'),
   granite('Granite'),
   minicpm('MiniCPM'),
+  smolvlm('SmolVLM'),
+  internvl('InternVL'),
   smolvla('SmolVLA'),
   groot('GR00T');
 
@@ -91,6 +200,8 @@ enum ModelFamily {
       ('Nemotron', nemotron),
       ('Granite', granite),
       ('MiniCPM', minicpm),
+      ('SmolVLM', smolvlm),
+      ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
     ]) {
@@ -112,7 +223,9 @@ enum ModelFamily {
   /// The label's rules, one hue per family ([Brand.familyColors]). Shared by
   /// the cards and the model pages.
   static List<StyleRule> get styles => [
-    css('.family').styles(
+    // The pill, shared with the input badges ([ModelInput.styles]), which
+    // take the muted ink where a label takes its family's hue.
+    css('.family, .input').styles(
       fontFamily: Brand.fontMono,
       fontSize: 0.72.rem,
       letterSpacing: 0.04.em,
@@ -252,8 +365,12 @@ class MeasuredCards extends StatelessComponent {
 
   Component _card(MeasuredRun model) =>
       a(classes: 'measured-card', href: pagePath(page, model), [
-        ModelFamily.of(model).tag(hidden: true),
+        modelTags(model, hidden: true),
         span(classes: 'measured-card-model', [Component.text(model.name)]),
+        // The badges are hidden from the link's name; this says them.
+        span(classes: 'visually-hidden', [
+          Component.text(', ${ModelInput.spoken(model.inputs)}'),
+        ]),
         span(classes: 'measured-card-how', [Component.text(model.how)]),
         // What opening it gets you. It used to read `checkpoint`, which named
         // one row of the panel rather than the reason to open it.
@@ -354,6 +471,7 @@ class MeasuredCards extends StatelessComponent {
   @css
   static List<StyleRule> get styles => [
     ...ModelFamily.styles,
+    ...ModelInput.styles,
     // The page's `<h2>`, drawn as the plain line it was as a `<div>`.
     css('.measured-label').styles(
       color: Brand.muted,

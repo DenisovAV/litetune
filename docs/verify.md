@@ -130,6 +130,9 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `lfm2.5` (LFM2.5 230M, 350M, 1.2B Instruct, 1.2B Thinking and 1.2B JP) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2` (LFM2 700M, 2.6B and 2.6B Exp, LFM2.5 1.2B JP-202606) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with the list of tools between LFM2's markers if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-2.6b` (LFM2.5 2.6B) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with a generation prompt that opens a think block if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
+| `lfm2.5-vl` (LFM2.5-VL 450M) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with litetune's edits for LFM2.5-VL-450M; for a checkpoint tuned on pictures, the same file as `tune` kept it>`, `--extension_modules=<litetune's litert-torch module>`; for a checkpoint tuned on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
+| `smolvlm2` (SmolVLM2 500M) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
+| `internvl3` (InternVL3 1B) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
 
 A checkpoint `tune` trained with tool declarations, of a family with the runtime's tool path,
 is handed a different template: the one that renders the declarations as training did
@@ -138,15 +141,20 @@ its Qwen 2.5 template with one edit, its Qwen 3.5 template with litetune's edits
 rule's own; [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 `convert litertlm` also writes what the exporter leaves out of some families' bundles: the
 model type `lfm2` into every LFM bundle, and Qwen 3.5's `tool_call_config` and its
-`<|im_end|>` stop token ([What litetune puts into it](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
+`<|im_end|>` stop token; for LFM2.5-VL, SmolVLM2 and InternVL3 it hands the exporter a module
+of its own, which exports their vision encoder (a SmolVLM2 or InternVL3 bundle typed
+`fast_vlm`, which the pinned litert-torch has no module for) and, for text rows, gives the exporter the class the checkpoint loads with,
+`AutoModelForImageTextToText` ([What litetune puts into it](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
 
-**A LoRA scope keyed on model identity.** On a multimodal checkpoint the
+**A LoRA scope keyed on model identity.** On a multimodal Gemma 4 checkpoint the
 vision and audio towers use the same projection names as the text layers, so
 `--method lora` scoped by name alone reaches all three, and peft refuses the
 tower ones rather than adapting them -- transformers wraps those in
 `Gemma4ClippableLinear` and peft dispatches on a bare `nn.Linear` -- so such a
-run stops before its first step. For the Gemma 4
-families litetune restricts the run to modules under `language_model` and
+run stops before its first step. LFM2.5-VL, SmolVLM2 and InternVL3 have the opposite problem: their vision towers
+reuse some of the text decoder's projection names, and a run scoped by name would
+adapt the tower too. For the Gemma 4 families, LFM2.5-VL and InternVL3 litetune
+restricts the run to modules under `language_model` (`text_model` on SmolVLM2) and
 hands peft a regex rather than a name list, because peft matches a plain
 `target_modules` list by name suffix and a suffix cannot say "only under this
 container". `tune` reports it on the run, in plain output as well as

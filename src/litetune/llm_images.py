@@ -40,11 +40,18 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from litetune import jsonfile, models
+from litetune.fast_vlm_export import (
+    INTERNVL3_FILE,
+    INTERNVL3_SOURCE,
+    SMOLVLM2_FILE,
+    SMOLVLM2_SOURCE,
+)
+from litetune.lfm2_vl_export import EXTENSION_FILE, EXTENSION_SOURCE
 
 # The family `models.RULES` calls google/gemma-4-E2B-it, and the one model this
 # path trains: the family and size litetune trains on text, and the one the
@@ -212,6 +219,337 @@ EXPORT_FLAGS = (
     f"--gemma4_vision_max_soft_tokens={VISION_TOKENS}",
 )
 
+
+@dataclass(frozen=True)
+class PictureSpec:
+    """One model litetune trains on pictures, and what every stage holds it to.
+
+    `GEMMA4_E2B` is the constants above, gathered; `LFM25_VL_450M`, `SMOLVLM2_500M` and
+    `INTERNVL3_1B` are the others.
+    The training and reference scripts carry Gemma 4 E2B's behaviour as their
+    own: `script` holds what they do otherwise for another model, and is empty
+    for Gemma 4 E2B, whose scripts' specs stay what they were.
+    """
+
+    # The family `models.RULES` calls the model, the model's id, and the name a
+    # refusal calls the family by.
+    family: str
+    model: str
+    name: str
+    # Soft tokens per picture, at most; patches pooled into one; the placeholder the
+    # template renders for an image part and the processor expands; the markers
+    # around a picture's soft tokens, which the bundle's metadata must name.
+    vision_tokens: int
+    patches_per_soft_token: int
+    image_token: str
+    start_of_image: str
+    end_of_image: str
+    # The tensors the merge must leave as the base's (`FROZEN_PREFIXES`).
+    frozen_prefixes: tuple[str, ...]
+    # The bundle template `tune` trains with: `chat_template.jinja` of the repository
+    # the family's export rule names (`tune.bundle_template_repo`), at the pinned
+    # revision, refused unless its bytes hash to `template_sha256`.
+    template_revision: str
+    template_sha256: str
+    # What `convert` adds for a checkpoint trained on pictures, beside the template.
+    export_flags: tuple[str, ...]
+    # The families whose rows with a picture are refused by name, as of `model`'s
+    # (`IMAGE_FAMILIES`).
+    refused_families: tuple[str, ...]
+    # The sections a bundle that takes this model's pictures carries (`VISION_SECTIONS`).
+    vision_sections: tuple[str, ...] = VISION_SECTIONS
+    # The `llm_model_type` case whose image fields `convert` reads back from the bundle.
+    bundle_model_type: str = "gemma4"
+    # The image fields of that case the bundle must carry besides the markers and
+    # `max_num_patches`, by their proto names; empty where none is read.
+    bundle_image_fields: Mapping[str, Any] = field(default_factory=dict)
+    # The rows the vision encoder must give, which are the adapter's: LiteRT-LM v0.21.0
+    # copies only as many rows of the encoder's output as the adapter gives tokens
+    # (`lfm2_vl_export`). `None` where `convert` reads no graph shape.
+    encoder_rows: int | None = None
+    # The litert-torch extension `convert` exports the vision tower with
+    # (`lfm2_vl_export.EXTENSION_SOURCE`) and the file it is written to; `None`
+    # where the exporter's own is used.
+    vision_extension: str | None = None
+    vision_extension_file: str | None = None
+    # What the scripts do for this model in place of their built-in Gemma 4 E2B
+    # behaviour: `processor_settings`, the image processor's attributes to set
+    # (Gemma 4 E2B's is `max_soft_tokens`); `picture_size`, `[width, height]` a
+    # picture is resized to, bilinear, before the processor; `image_token`, the
+    # placeholder counted; `template_image`, what the bundle template renders for an
+    # image part, which the processor's text gets `image_token` in place of;
+    # `answer_prefix`, what the template puts between the turn's opening and the
+    # answer, which the completion is tokenized after; `vision_module`, the attribute
+    # of the loaded model that holds the vision tower. The class the checkpoint
+    # loads with is its rule's (`models.ModelRules.auto_model`), for text rows as
+    # for pictures.
+    script: Mapping[str, Any] = field(default_factory=dict)
+    # The bundle template's text, where it is no repository's `chat_template.jinja` and
+    # `tune` writes it as given (`SMOLVLM2_500M`'s is packaged, the checkpoint's own
+    # edited); `None` where `tune` fetches it. `template_source` then names where it is
+    # from, for the record, in place of the rule's repository.
+    template_text: str | None = None
+    template_source: str | None = None
+    # Whether the bundle's metadata names the markers and the patch budget
+    # (`start_of_image`, `end_of_image`, `max_num_patches`): Gemma 4's and LFM2's types
+    # do; `fast_vlm` names neither, and its template writes the markers.
+    bundle_markers: bool = True
+    # The tokens around a picture's soft tokens, which `picture_tokens` counts.
+    marker_tokens: int = 2
+    # Whether `convert`'s int4 GPTQ step calibrates the language model on the rows with their
+    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds` alone, the
+    # picture spliced in by the model's own code). Gemma 4 E2B's language model also takes
+    # `per_layer_inputs`, computed from the token ids (`Gemma4TextModel.forward`,
+    # transformers 5.27.1), which that seam does not carry: its GPTQ calibrates on its rows'
+    # text, as measured (MEASUREMENTS.md, "int4 by GPTQ").
+    gptq_pictures: bool = False
+
+    @property
+    def max_num_patches(self) -> int:
+        return self.vision_tokens * self.patches_per_soft_token
+
+    @property
+    def picture_tokens(self) -> int:
+        """The most tokens a picture adds to a row: its soft tokens and the markers."""
+        return self.vision_tokens + self.marker_tokens
+
+
+# Gemma 4 E2B, as this module's constants above describe it.
+GEMMA4_E2B = PictureSpec(
+    family=IMAGE_FAMILY,
+    model=IMAGE_MODEL,
+    name="Gemma 4",
+    vision_tokens=VISION_TOKENS,
+    patches_per_soft_token=PATCHES_PER_SOFT_TOKEN,
+    image_token=IMAGE_TOKEN,
+    start_of_image=START_OF_IMAGE,
+    end_of_image=END_OF_IMAGE,
+    frozen_prefixes=FROZEN_PREFIXES,
+    template_revision=TEMPLATE_REVISION,
+    template_sha256=TEMPLATE_SHA256,
+    export_flags=EXPORT_FLAGS,
+    refused_families=IMAGE_FAMILIES,
+)
+
+# LiquidAI/LFM2.5-VL-450M at fc6221ca597f3315e4f82fc2df606783267b34ba, `main` since
+# 2026-04-08 (the Hub's model API, read 2026-12-23) and the revision Google's
+# litert-samples PR #590 builds its bundles from (`build_lfm2_5_vl.py`, `MODELS`).
+#
+# - One 512 x 512 picture, 1,024 patches of 16 x 16, pooled 2 x 2 into 256 soft
+#   tokens: what LiteRT-LM v0.21.0's LFM2 processor gives a bundle whose metadata sets
+#   `image_tensor_height`/`width` 512 (`lfm2_data_processor.cc:72-90`: one tile, no
+#   splitting, resized straight, `stb_image_preprocessor.cc:443-470`), which `convert`
+#   writes (`lfm2_vl_export`). The checkpoint's own processor splits a picture into
+#   tiles by default (`processor_config.json`: `do_image_splitting` true), so `tune`
+#   and the reference turn that off and resize to 512 x 512 first, as the runtime does.
+# - `<image>` is the placeholder the template renders for an image part
+#   (`chat_template.jinja`, `parse_content`); `<|image_start|>` and `<|image_end|>` are
+#   the markers the processor puts around it (`tokenizer_config.json`), which Google's
+#   `_int8_ekv2048` bundle names (notes/lfm25-ekv2048-metadata.pbtext in the spike).
+# - The template is `LFM25_VL_TEMPLATE`, the one every LFM2.5-VL-450M bundle carries,
+#   text rows' and pictures' alike (`models.LFM2_VL_CANONICAL_TEMPLATE`): LiteRT-LM
+#   v0.20.0's LFM2 template with litetune's edits, sha256 below. A row with a picture
+#   renders through it, prompt and ending, as it rendered through the checkpoint's own
+#   `chat_template.jinja` (tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja,
+#   sha256 309e586e...), which `tune` trained the pictures with before it
+#   (tests/test_lfm_vl.py), so the picture runs measured with that one stand.
+#   `convert` reads the bundle's template back as the exporter writes it
+#   (`export.as_exporter_writes`), which leaves this one as it is.
+# - Frozen: the SigLIP2 vision tower and the projector, which sit beside
+#   `language_model` in `Lfm2VlModel` (transformers 5.27.1 `modeling_lfm2_vl.py`),
+#   and the token embeddings, which hold the markers' rows.
+LFM25_VL_TEMPLATE = models.canonical_template_text(models.LFM2_VL_CANONICAL_TEMPLATE)
+
+LFM25_VL_450M = PictureSpec(
+    family="lfm2.5-vl",
+    model="LiquidAI/LFM2.5-VL-450M",
+    name="LFM2.5-VL",
+    vision_tokens=256,
+    patches_per_soft_token=4,
+    image_token="<image>",
+    start_of_image="<|image_start|>",
+    end_of_image="<|image_end|>",
+    frozen_prefixes=(
+        "model.vision_tower.",
+        "model.multi_modal_projector.",
+        "model.language_model.embed_tokens.",
+    ),
+    # LiteRT-LM's tag v0.20.0, whose models/lfm2/chat_template.jinja the template edits.
+    template_revision="95df4c2a932b4917ace66fcfef6c154e8d2a6699",
+    template_sha256="fbb9ec40043d6d8ef9b71e8ed3234881d2ee429386cf26d0d41d06ef8f7c67e2",
+    export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
+    refused_families=("lfm2.5-vl",),
+    # litert-torch 0.11.1's `lfm2_vl` extension exports no end-of-image graph
+    # (`model_ext/lfm2_vl/extension.py`, `eoi_cls=None`), and Google's bundles carry
+    # none (notes/litert-community-files.md in the spike, section 2).
+    vision_sections=("vision_encoder", "vision_adapter"),
+    bundle_model_type="lfm2",
+    # As Google's `_int8_ekv2048` bundle sets them; mean, std and rescale are the
+    # checkpoint's `processor_config.json` (`image_mean`, `image_std`, `rescale_factor`).
+    bundle_image_fields={
+        "patch_width": 16,
+        "patch_height": 16,
+        "pooling_kernel_size": 2,
+        "image_tensor_height": 512,
+        "image_tensor_width": 512,
+        "normalization_mean": [0.5, 0.5, 0.5],
+        "normalization_std": [0.5, 0.5, 0.5],
+        "normalization_rescale_factor": 1.0 / 255.0,
+    },
+    encoder_rows=256,
+    vision_extension=EXTENSION_SOURCE,
+    vision_extension_file=EXTENSION_FILE,
+    script={
+        "processor_settings": {"do_image_splitting": False},
+        "picture_size": [512, 512],
+        "image_token": "<image>",
+    },
+    gptq_pictures=True,
+    template_text=LFM25_VL_TEMPLATE,
+    template_source="google-ai-edge/LiteRT-LM",
+)
+
+# The checkpoint's own chat template (`chat_template.json` of
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20) with an image part written as
+# its processor writes a picture around its soft tokens, `<image_soft_token>` where
+# LiteRT-LM's FastVLM processor puts them, in place of `<image>`. litert-community's
+# `SmolVLM2-500M.litertlm` (0243cfa30742) writes a picture the same way, and its template
+# otherwise differs from the checkpoint's: no newline after `<end_of_utterance>`, a space
+# before the text after a picture. Packaged as `models.SMOLVLM2_TEMPLATE_FILE`, which the
+# family's text bundles carry too, so a text row renders as `tune` trains it.
+SMOLVLM2_TEMPLATE = (
+    Path(models.packaged_template(models.SMOLVLM2_TEMPLATE_FILE)).read_bytes().decode("utf-8")
+)
+
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d208e19519c36917aa170fffc7e381aa0ad.
+#
+# - One 512 x 512 picture, 1,024 patches of 16 x 16, shuffled 4 x 4 into 64 soft tokens of
+#   12,288, projected to 960: what litert-community's bundle gives a picture
+#   (`fast_vlm` at 512 x 512; notes/litert-community-files.md in the spike) and what
+#   `fast_vlm_export` exports. LiteRT-LM v0.21.0's FastVLM processor resizes a picture
+#   straight to 512 x 512 (`fastvlm_data_processor.cc:51-67`), so `tune` and the reference
+#   resize it so, bilinear as for LFM2.5-VL-450M, and the checkpoint's processor runs with
+#   neither splitting nor its own resize (`processor_config.json`: `do_image_splitting`
+#   true, `size.longest_edge` 2048, `max_image_size.longest_edge` 512).
+# - The bundle template is `SMOLVLM2_TEMPLATE`. It writes an image part as
+#   `template_image`; the processor writes the picture `<image>` stands for as the same
+#   markers around 64 `<image>` tokens, so `tune` and the reference give it the template's
+#   rendering with `template_image` replaced by `<image>`.
+# - Its generation prompt ends `Assistant:`, and it writes an answer in a turn as
+#   `Assistant: <answer>`: the answer the model is trained to write after the prompt starts
+#   with a space (`answer_prefix`).
+# - Frozen: the vision tower and the connector, beside `text_model` in `SmolVLMModel`
+#   (transformers 5.27.1 `modeling_smolvlm.py`), and the token embeddings.
+SMOLVLM2_500M = PictureSpec(
+    family="smolvlm2",
+    model="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    name="SmolVLM2",
+    vision_tokens=64,
+    patches_per_soft_token=16,
+    image_token="<image>",
+    start_of_image="<fake_token_around_image><global-img>",
+    end_of_image="<fake_token_around_image>",
+    frozen_prefixes=(
+        "model.vision_model.",
+        "model.connector.",
+        "model.text_model.embed_tokens.",
+    ),
+    template_revision="4cde9d208e19519c36917aa170fffc7e381aa0ad",
+    template_sha256="14a2ec7e516f1486774641f628062aeee7de7943867ce7858fa8b7027d8bbd00",
+    export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
+    refused_families=("smolvlm2",),
+    vision_sections=("vision_encoder", "vision_adapter"),
+    bundle_model_type="fast_vlm",
+    bundle_image_fields={"image_tensor_height": 512, "image_tensor_width": 512},
+    encoder_rows=64,
+    vision_extension=SMOLVLM2_SOURCE,
+    vision_extension_file=SMOLVLM2_FILE,
+    script={
+        "processor_settings": {"do_image_splitting": False, "do_resize": False},
+        "picture_size": [512, 512],
+        "image_token": "<image>",
+        "template_image": (
+            "<fake_token_around_image><global-img><image_soft_token><fake_token_around_image>"
+        ),
+        "answer_prefix": " ",
+        "vision_module": "vision_model",
+    },
+    template_text=SMOLVLM2_TEMPLATE,
+    template_source="HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    bundle_markers=False,
+    marker_tokens=3,
+    gptq_pictures=True,
+)
+
+# The checkpoint's own chat template (`chat_template.jinja` of OpenGVLab/InternVL3-1B-hf at
+# 014c0583) with an image part written as its processor writes a picture around its soft
+# tokens, `<img><image_soft_token></img>`, `<image_soft_token>` where LiteRT-LM's FastVLM
+# processor puts them, in place of `<IMG_CONTEXT>`. litert-community's `InternVL3-1B.litertlm`
+# (11ebfbfb7673) writes a picture the same way, and its template otherwise differs from the
+# checkpoint's: a default system turn in Chinese and no newline after the picture. Packaged as
+# `models.INTERNVL3_TEMPLATE_FILE`, which the family's text bundles carry too.
+INTERNVL3_TEMPLATE = (
+    Path(models.packaged_template(models.INTERNVL3_TEMPLATE_FILE)).read_bytes().decode("utf-8")
+)
+
+# OpenGVLab/InternVL3-1B-hf at 014c0583a0d4bedf29fbe2dbff4f865eb998e171.
+#
+# - One 448 x 448 picture, 1,024 patches of 14 x 14, shuffled 2 x 2 into 256 soft tokens of
+#   4,096, projected to 896: what litert-community's bundle gives a picture (`fast_vlm` at
+#   448 x 448; notes/internvl-spike.md in the spike) and what `fast_vlm_export` exports.
+#   LiteRT-LM v0.21.0's FastVLM processor resizes a picture straight to 448 x 448, so `tune`
+#   and the reference resize it so, bilinear as for the other two, and the checkpoint's
+#   processor runs with neither tiling nor its own resize (`preprocessor_config.json`:
+#   `crop_to_patches` false, `size` 448 x 448, `resample` 3).
+# - The bundle template is `INTERNVL3_TEMPLATE`. It writes an image part as
+#   `template_image`; the processor writes the picture `<IMG_CONTEXT>` stands for as the
+#   same markers around 256 `<IMG_CONTEXT>` tokens (`processing_internvl.py`), so `tune` and
+#   the reference give it the template's rendering with `template_image` replaced by
+#   `<IMG_CONTEXT>`.
+# - Its generation prompt ends `<|im_start|>assistant\n` and an answer follows it directly.
+# - Frozen: the vision tower and the projector, beside `language_model` in `InternVLModel`
+#   (transformers 5.27.1 `modeling_internvl.py`), and the token embeddings.
+INTERNVL3_1B = PictureSpec(
+    family="internvl3",
+    model="OpenGVLab/InternVL3-1B-hf",
+    name="InternVL3",
+    vision_tokens=256,
+    patches_per_soft_token=4,
+    image_token="<IMG_CONTEXT>",
+    start_of_image="<img>",
+    end_of_image="</img>",
+    frozen_prefixes=(
+        "model.vision_tower.",
+        "model.multi_modal_projector.",
+        "model.language_model.embed_tokens.",
+    ),
+    template_revision="014c0583a0d4bedf29fbe2dbff4f865eb998e171",
+    template_sha256="0adce7294539e07ca41962349b32d5d62a8bac0e6b63878659d84f33995eb60c",
+    export_flags=("--task=image_text_to_text", "--export_vision_encoder=True"),
+    refused_families=("internvl3",),
+    vision_sections=("vision_encoder", "vision_adapter"),
+    bundle_model_type="fast_vlm",
+    bundle_image_fields={"image_tensor_height": 448, "image_tensor_width": 448},
+    encoder_rows=256,
+    vision_extension=INTERNVL3_SOURCE,
+    vision_extension_file=INTERNVL3_FILE,
+    script={
+        "processor_settings": {"crop_to_patches": False, "do_resize": False},
+        "picture_size": [448, 448],
+        "image_token": "<IMG_CONTEXT>",
+        "template_image": "<img><image_soft_token></img>",
+        "vision_module": "vision_tower",
+    },
+    template_text=INTERNVL3_TEMPLATE,
+    template_source="OpenGVLab/InternVL3-1B-hf",
+    bundle_markers=False,
+    marker_tokens=2,
+    gptq_pictures=True,
+)
+
+PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M, INTERNVL3_1B)
+
+
 # `convert` adds no `backend_constraint` to the sections a picture runs
 # through. Google's E2B bundle at b3ca0d2f constrains its vision adapter to the
 # CPU (its unpacked TOML); litetune does not copy that constraint. litert-torch
@@ -288,30 +626,52 @@ class ImageRowError(ValueError):
     """A split's picture or audio rows cannot be read as the split `prepare` wrote."""
 
 
-def is_image_model(model: str | None) -> bool:
-    """Whether `model` is `IMAGE_MODEL`, by id or as a checkpoint whose record names it.
+def named_model(model: str | None) -> str | None:
+    """The id `model` stands for: the base its `litetune.json` names, else `model` itself.
 
-    The id itself and nothing else of its family: the template, processor and
-    budget this path assumes are the instruction-tuned checkpoint's, and another
-    name the family's patterns match (a base checkpoint, a third party's copy)
-    may have others.
+    An unreadable record is read as none, as `is_image_model` always has.
     """
     if not model:
-        return False
+        return None
     try:
         read = models.read_training_record(str(model))
     except (OSError, ValueError):
         read = None
     named = read[0].get("base_model") if read is not None else model
-    return isinstance(named, str) and named.casefold() == IMAGE_MODEL.casefold()
+    return named if isinstance(named, str) else None
+
+
+def picture_spec_for(model: str | None) -> PictureSpec | None:
+    """The `PICTURE_SPECS` entry whose model `model` is, by id or through its record; or `None`.
+
+    The id itself and nothing else of its family: the template, processor and
+    budget a spec holds are that checkpoint's, and another name the family's
+    patterns match (a base checkpoint, a third party's copy) may have others.
+    """
+    named = named_model(model)
+    if named is None:
+        return None
+    return next((s for s in PICTURE_SPECS if named.casefold() == s.model.casefold()), None)
+
+
+def is_image_model(model: str | None) -> bool:
+    """Whether `model` is one litetune trains on pictures (`picture_spec_for`)."""
+    return picture_spec_for(model) is not None
+
+
+def image_family_spec(model: str | None) -> PictureSpec | None:
+    """The spec of whose `refused_families` `model` is, by its rule's family; or `None`."""
+    if not model:
+        return None
+    rules = models.identify(model)
+    if rules is None:
+        return None
+    return next((s for s in PICTURE_SPECS if rules.family in s.refused_families), None)
 
 
 def in_image_family(model: str | None) -> bool:
-    """Whether `model` is of `IMAGE_FAMILIES`, the families `is_image_model` takes one id of."""
-    if not model:
-        return False
-    rules = models.identify(model)
-    return rules is not None and rules.family in IMAGE_FAMILIES
+    """Whether `model` is of a family `is_image_model` takes one id of (`image_family_spec`)."""
+    return image_family_spec(model) is not None
 
 
 def has_image(obj: Mapping[str, Any]) -> bool:
@@ -523,11 +883,12 @@ def processor_digests(model_dir: Path) -> dict[str, str | None]:
     return out
 
 
-def image_record(reference: str | Path) -> dict[str, Any] | None:
+def image_record(reference: str | Path, base_model: str | None = None) -> dict[str, Any] | None:
     """The `images` record of a checkpoint `tune` trained on pictures; `None` for any other.
 
-    Raises `ImageRowError` for a record that names one and is not one this reads,
-    and lets `models.read_training_record`'s own errors through: an unreadable
+    Held to the spec of the model it is of (`checkpoint_spec`, with `base_model`, which is
+    `--base-model`). Raises `ImageRowError` for a record that names one and is not one this
+    reads, and lets `models.read_training_record`'s own errors through: an unreadable
     `litetune.json` is not a checkpoint without pictures.
     """
     read = models.read_training_record(str(reference))
@@ -536,29 +897,82 @@ def image_record(reference: str | Path) -> dict[str, Any] | None:
     record = read[0].get(RECORD_KEY)
     if record is None:
         return None
-    problem = record_problem(record)
+    base = read[0].get("base_model")
+    if isinstance(base, str):
+        spec = checkpoint_spec(base)
+    else:
+        spec = _spec_named(base_model) or GEMMA4_E2B
+    problem = record_problem(record, spec)
     if problem is not None:
+        if not isinstance(base, str) and _spec_named(base_model) is None:
+            # Not `problem`: it is measured against Gemma 4's spec, a fallback for records
+            # older than `base_model`, and would quote Gemma's settings to any other model.
+            raise ImageRowError(
+                f"{read[1]} names no base model, and its picture record is not "
+                f"{GEMMA4_E2B.model}'s, the model a record without one is read as. "
+                "Pass --base-model with the exact id of the model it was tuned from ("
+                + ", ".join(s.model for s in PICTURE_SPECS)
+                + ")"
+            )
         raise ImageRowError(f"{read[1]}: {problem}")
     return dict(record)
 
 
-def record_problem(record: Any) -> str | None:
-    """Why `record` is not an `images` record `tune` writes, or `None`."""
+def _spec_named(model: str | None) -> PictureSpec | None:
+    """The `PICTURE_SPECS` entry whose model is `model` itself, by id alone."""
+    if not model:
+        return None
+    return next((s for s in PICTURE_SPECS if model.casefold() == s.model.casefold()), None)
+
+
+def checkpoint_spec(model: str | None, base_model: str | None = None) -> PictureSpec:
+    """The spec a checkpoint's picture record is read against: its base's
+    (`picture_spec_for`); for a checkpoint whose `litetune.json` names no base,
+    the one `base_model` (`--base-model`) names by its exact id; and Gemma 4
+    E2B's otherwise -- the one this path read every record against before it
+    had a second."""
+    spec = picture_spec_for(model)
+    if spec is not None:
+        return spec
+    named = _spec_named(base_model)
+    if named is not None and model:
+        try:
+            read = models.read_training_record(str(model))
+        except (OSError, ValueError):
+            read = None
+        if read is not None and not isinstance(read[0].get("base_model"), str):
+            return named
+    return GEMMA4_E2B
+
+
+def pinned_template_sha256(spec: PictureSpec) -> str:
+    """The sha256 a record for `spec`'s model must carry.
+
+    Gemma 4 E2B's is `TEMPLATE_SHA256`, read when asked: the audio path
+    (`llm_audio.record_problem`) and `lora_export` read that constant, and a
+    picture record is held to the same one they are.
+    """
+    return TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256
+
+
+def record_problem(record: Any, spec: PictureSpec = GEMMA4_E2B) -> str | None:
+    """Why `record` is not an `images` record `tune` writes for `spec`'s model, or `None`."""
     if not isinstance(record, Mapping):
         return f"'{RECORD_KEY}' is {record!r}, not an object"
-    if record.get("vision_tokens") != VISION_TOKENS:
+    if record.get("vision_tokens") != spec.vision_tokens:
         return (
             f"'{RECORD_KEY}.vision_tokens' is {record.get('vision_tokens')!r}; this litetune "
-            f"trains and exports pictures at {VISION_TOKENS}"
+            f"trains and exports pictures at {spec.vision_tokens}"
         )
     template = record.get("template_sha256")
-    if template != TEMPLATE_SHA256:
+    pinned = pinned_template_sha256(spec)
+    if template != pinned:
         return (
             f"'{RECORD_KEY}.template_sha256' is {template!r}; this litetune trains and exports "
-            f"pictures with the template whose sha256 is {TEMPLATE_SHA256} only"
+            f"pictures with the template whose sha256 is {pinned} only"
         )
     frozen = record.get("frozen")
-    problem = frozen_problem(frozen)
+    problem = frozen_problem(frozen, spec.frozen_prefixes)
     if problem is not None:
         return f"'{RECORD_KEY}.frozen': {problem}"
     digests = record.get("processor_sha256")
@@ -573,8 +987,10 @@ def record_problem(record: Any) -> str | None:
     return None
 
 
-def frozen_problem(frozen: Any) -> str | None:
-    """Why `frozen` does not show the merge left every `FROZEN_PREFIXES` tensor alone, or `None`.
+def frozen_problem(frozen: Any, prefixes: Sequence[str] = FROZEN_PREFIXES) -> str | None:
+    """Why `frozen` does not show the merge left every tensor under `prefixes` alone, or `None`.
+
+    `prefixes` are the spec's (`PictureSpec.frozen_prefixes`), Gemma 4 E2B's unless named.
 
     It must have compared at least one tensor under each prefix, and found none
     changed and none missing: a prefix that matched nothing checked nothing.
@@ -585,13 +1001,20 @@ def frozen_problem(frozen: Any) -> str | None:
     if not isinstance(checked, int) or checked < 1:
         return f"{checked!r} tensors were compared"
     per_prefix = frozen.get("per_prefix")
-    if not isinstance(per_prefix, Mapping) or set(per_prefix) != set(FROZEN_PREFIXES):
-        return f"the comparison gives no count for each of {', '.join(FROZEN_PREFIXES)}"
-    empty = [p for p in FROZEN_PREFIXES if not isinstance(per_prefix[p], int) or per_prefix[p] < 1]
+    if not isinstance(per_prefix, Mapping) or set(per_prefix) != set(prefixes):
+        return f"the comparison gives no count for each of {', '.join(prefixes)}"
+    empty = [p for p in prefixes if not isinstance(per_prefix[p], int) or per_prefix[p] < 1]
     if empty:
         return f"no tensor under {', '.join(empty)} was compared"
-    changed = list(frozen.get("changed") or [])
-    missing = list(frozen.get("missing") or [])
+    # Lists, as `tune` writes them: anything else is no record of what the merge left, and
+    # read as one (`list(1)`) it raised past every refusal of a record.
+    changed, missing = frozen.get("changed"), frozen.get("missing")
+    if not isinstance(changed, list) or not isinstance(missing, list):
+        return " and ".join(
+            f"'{key}' is {value!r}, not a list of tensors"
+            for key, value in (("changed", changed), ("missing", missing))
+            if not isinstance(value, list)
+        )
     if changed or missing:
         return (
             f"{len(changed)} tensor(s) changed and {len(missing)} went missing in the merge "

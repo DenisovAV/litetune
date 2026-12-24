@@ -39,6 +39,23 @@ byte for byte at the revision its name abbreviates:
 | `lfm2.5-2.6b-7141b56.chat_template.jinja`, `lfm2.5-2.6b-7141b56.config.json` | `LiquidAI/LFM2.5-2.6B` | `7141b56cd4650af95c7c7b86983443aed050c96a` |
 | `lfm2-700m-86f49fc.chat_template.jinja`, `lfm2-700m-86f49fc.config.json` | `LiquidAI/LFM2-700M` | `86f49fc9a3800c3a325b7320bde179c318062583` |
 
+`lfm2.5-vl-450m-fc6221c.chat_template.jinja` is `LiquidAI/LFM2.5-VL-450M`'s
+`chat_template.jinja` at `fc6221ca597f3315e4f82fc2df606783267b34ba`, read from the Hub on
+2026-12-23 byte for byte (sha256 `309e586e2eda3d7f2db1e2a045bfb07f4c83798b23f7ac587954426302d508e9`);
+`test_lfm_vl.py` checks it.
+
+`smolvlm2-500m-4cde9d2.chat_template.jinja` is the `chat_template` string of
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`'s `chat_template.json` at
+`4cde9d208e19519c36917aa170fffc7e381aa0ad` (Apache-2.0), read 2026-12-23 (sha256
+`af80b984f1e7c2dff1bb2dc3ecbf83fe385ab1cf84118b810e4bf64e73b414b8`); the repository has no
+`chat_template.jinja`. `test_smolvlm2.py` checks it.
+
+`internvl3-1b-hf-014c058.chat_template.jinja` is `OpenGVLab/InternVL3-1B-hf`'s
+`chat_template.jinja` at `014c0583a0d4bedf29fbe2dbff4f865eb998e171`, read 2026-12-23 byte for
+byte (sha256 `b3e3fa7cdeceec1d3dfe0d17b77724baf3857714e688f3a700261567e96140eb`). The model
+card's metadata says `license: other` and `license_name: qwen`, and its text says "MIT
+License" with Qwen2.5 under the Qwen License. `test_internvl3.py` checks it.
+
 `LiquidAI/LFM2.5-1.2B-Thinking` at `fa4681e33c27d2861d1eacc9d29ccb68840344a0` ships
 the 350M's template bytes, and `LiquidAI/LFM2-2.6B` at
 `36ed799f7024ef169ba92ffe184821835e15cc66` and `LiquidAI/LFM2-2.6B-Exp` at

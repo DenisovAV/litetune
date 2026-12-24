@@ -101,7 +101,7 @@
   [The headline numbers](../MEASUREMENTS.md#the-headline-numbers),
   [A second family](../MEASUREMENTS.md#a-second-family-and-the-second-scorer) and
   [A fourth family](../MEASUREMENTS.md#a-fourth-family-and-the-first-that-is-not-gemma).
-- **Measured on twenty-two language models, all twenty-two fine-tuned here.**
+- **Measured on twenty-five language models, all twenty-five fine-tuned here.**
   `google/functiongemma-270m-it` with the tool-call scorer, and
   `google/gemma-3-270m-it`, `google/gemma-3-1b-it`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-8B`, `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`,
@@ -109,12 +109,14 @@
   `ibm-granite/granite-4.1-3b`, `LiquidAI/LFM2.5-230M`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M`, `LiquidAI/LFM2.5-2.6B`, `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it`,
   `google/gemma-4-31B-it` (its conversion cost on 50 rows),
-  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, each with a conversion
-  cost against its own float twin. The tool-call scorer through the runtime's tool path is
-  measured on eight of them besides FunctionGemma, each on one task, `google/mobile-actions`:
-  `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
-  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M` and
-  `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for were not run on it. All
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, and
+  `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
+  `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
+  conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
+  measured on ten of them besides FunctionGemma, each on one task, `google/mobile-actions`:
+  `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, `Qwen/Qwen3-0.6B`,
+  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
+  `LiquidAI/LFM2-700M` and `LiquidAI/LFM2.5-VL-450M` on text rows; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
@@ -132,7 +134,7 @@
   in runs of their own, beside the fine-tunes, in MEASUREMENTS.md. `gemma-4-E2B-it` carries a second,
   earlier run as well: two conversions of its untouched base weights against
   the float reference, on prompts that list all 77 labels rather than the
-  prompts the tuned runs use, so that figure is not comparable with the twenty
+  prompts the tuned runs use, so that figure is not comparable with the twenty-four
   above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
   onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
@@ -304,7 +306,9 @@
 
 - **Measured on five tuned models, one task, one draw of calibration rows** each
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)), and on Qwen3.5-4B on 300 of the same
-  held-out rows ([Qwen3.5-4B](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)). The rows GPTQ calibrates on are
+  held-out rows ([Qwen3.5-4B](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)), and on LFM2.5-VL-450M,
+  SmolVLM2-500M and InternVL3-1B on 300 held-out pictures each
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). The rows GPTQ calibrates on are
   the task's own training rows; a whole checkpoint calibrated on rows from elsewhere is not
   measured. LoRA bases, which are models litetune did not tune, were measured with four sources
   of rows (below).
@@ -313,9 +317,14 @@
   machine, and no `--calibration-data` (or fewer than 16 usable rows in it): the model writes
   up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
   on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A checkpoint trained on pictures or audio calibrates its language model on
-  the text of its rows, without the pictures or clips (measured on one Gemma 4 E2B tuned on
-  pictures; a checkpoint tuned on audio has not been converted this way). Where GPTQ cannot
+  been measured. A Gemma 4 E2B checkpoint trained on pictures or audio calibrates its
+  language model on the text of its rows, without the pictures or clips (measured on one
+  tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
+  LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
+  their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
+  300 held-out pictures), and never on rows it writes itself: with no rows with their pictures
+  its int4 recipes export nothing, and with fewer than 16 its int4 is rounded to nearest and
+  `int4-tuned` is not made. Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
   divide, a readback the exporter refuses, no stack of decoder layers, rows the model could not
   write), int4 is rounded to nearest and the export's line reads `!` instead of ✓.
@@ -339,7 +348,8 @@
   step takes longer (1,322 s and 20.0 GB on gemma-3-1b-it, against 561 s and 13.4 GB).
 - **GPTQ covers the language model only.** It computes the fully connected weights of the
   decoder layers and the output projection. Encoders beside them, Gemma 4's vision and audio
-  towers, keep the exporter's own quantization (int8 fully connected weights in Gemma 4 E2B's
+  towers and the vision encoders and projectors of LFM2.5-VL, SmolVLM2 and InternVL3, keep the
+  exporter's own quantization (int8 fully connected weights in Gemma 4 E2B's
   vision encoder), and the bundle check fails an int4 block-32 weight there. Where a
   checkpoint's config declares a constant the converter folds into some weights, Granite's
   `residual_multiplier` into o_proj and down_proj, those weights hold GPTQ's integers at
@@ -355,8 +365,14 @@
   Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
   `.litertlm` its own cost resolved, by 0.0200 on 300 rows, though on the same rows it did not
   separate from `int4`'s
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). A checkpoint trained
-  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it.
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). On an InternVL3-1B tuned
+  on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not;
+  each was compared with the float reference only, not with the other on the same rows. On
+  an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A Gemma 4 E2B trained
+  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;
+  LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B are tuned on their rows with the picture
+  ([the note](notes/vlm-pictures.md#int4-tuned)).
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.
@@ -383,7 +399,7 @@ Gemma 4 exports once you name the variant
 to pass if you want to choose the template yourself. It carries two numbers
 the others do not: an earlier conversion cost measured on its untouched base
 weights, which used prompts listing all 77 labels and so does not sit beside
-the other twenty models' runs, and a comparison of two LoRA runs that differ only in
+the other twenty-four models' runs, and a comparison of two LoRA runs that differ only in
 which projections they adapt — the seven litetune names against the two peft
 would have chosen, which is 24 points apart. On a multimodal checkpoint
 litetune keeps a LoRA run inside the text tower; `tune` says so in its own
@@ -436,10 +452,10 @@ bundle carries the litert-community template, which writes the text after. `veri
 check compares the bundle's template with the checkpoint's own on your rows' prompts, a user turn
 and the declarations, not the turns after a call; on the banking77 rows
 and the tool-call rows measured they gave the same token ids for every prompt
-([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Pictures and audio
-clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a Bolt E2B split with them
-and names that checkpoint, and leaves them out of a Bolt E4B split with a note, as for every
-model outside Gemma 4 E2B's family.
+([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Of Gemma 4's
+family, pictures and audio clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a
+Bolt E2B split with them and names that checkpoint, and leaves them out of a Bolt E4B split with a
+note, as for every model litetune does not train on them.
 
 ## LiquidAI LFM2 and LFM2.5
 
@@ -450,8 +466,10 @@ and `-1.2B-JP`; `lfm2` takes `LiquidAI/LFM2-700M`, `LFM2-2.6B`, `LFM2-2.6B-Exp` 
 -350M, LFM2-700M and LFM2.5-2.6B are measured on banking77
 ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
 [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b));
-the other six were converted as published and not scored. Another LFM checkpoint (a
--Base build, LFM2-350M or -1.2B, a VL, Audio or embedding model, LFM3) matches no
+the other six were converted as published and not scored. A fourth rule, `lfm2.5-vl`, takes
+`LiquidAI/LFM2.5-VL-450M`, on pictures and on text
+([Pictures](models.md#lfm25-vl-450m-tuned-on-pictures)). Another LFM checkpoint (a
+-Base build, LFM2-350M or -1.2B, another VL model, an Audio or embedding model, LFM3) matches no
 rule.
 
 LoRA runs adapt the eight linear projections Liquid AI's own recipe reaches
@@ -481,7 +499,10 @@ A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
 thread of an Apple M5 Pro's CPU for the 350M, where rewinding took 0.25 s and missed
 its float twin by 6.67 nats. An app has to score them the same way: the decision
-section `bundle` writes says so (`method` `fresh_engine`). A decision fine-tune of
+section `bundle` writes says so (`method` `fresh_engine`), and `verify` refuses such a
+decision on the GPU (`--backend cpu`). LFM2.5-VL-450M's text rows decide the same way,
+measured on emotion on the CPU ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+A decision fine-tune of
 LFM2.5-1.2B-Thinking, a checkpoint that thinks before it answers, scored its options
 this way too: the runtime's top option was the reference's on all 100 rows scored, at
 19 s a decision on four threads of a CPU; with 500 calibration rows no
@@ -489,7 +510,9 @@ abstain threshold was certified, so `verify` stopped at that gate and `bundle` w
 nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
 **Templates.** Each bundle carries LiteRT-LM's LFM2 template, which renders every
-single-turn case checked as the checkpoint's own does; the `lfm2` rule's encloses
+single-turn case checked as the checkpoint's own does, LFM2.5-VL-450M's every one without
+tools (with tools its own opens the system turn with the day's date, and the bundle's
+writes none); the `lfm2` rule's encloses
 the list of tools in `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
 templates do, and the `lfm2.5-2.6b` rule's ends the generation prompt with
 `<think>`, as LFM2.5-2.6B's does, and each writes a conversation's tool history as
@@ -507,8 +530,10 @@ argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 `convert litertlm` checks after the export; LiteRT-LM reads an LFM model's calls only in a bundle
 typed `lfm2`. That type has no grammar: with constrained decoding on, LiteRT-LM
 0.21.0 logs a warning and decodes without one, where 0.20 refused the conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
-measured, and the four checkpoints that ship one of their chat templates byte for
-byte; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
+measured, the four checkpoints that ship one of their chat templates byte for
+byte, and LFM2.5-VL-450M's text rows, measured, through the packaged template every
+LFM2.5-VL-450M bundle carries in place of the checkpoint's own, which writes nothing
+after a call alone; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
@@ -658,11 +683,11 @@ flags, and that bundle runs.
 - **The runtime's tool path for every family.** It is recorded for FunctionGemma,
   Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B
   and 1.5B Instruct, Qwen3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
-  and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
+  LFM2-700M, -2.6B and -2.6B-Exp, and LFM2.5-VL-450M's text rows. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma
   and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5
-  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, and every checkpoint no rule
-  claims record no call format
+  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, SmolVLM2-500M and
+  InternVL3-1B, and every checkpoint no rule claims record no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **Tool calls through a LoRA file on any family but FunctionGemma.** `tune --delivery
   adapter` refuses `--declarations` for the other families on the tool path; they ship

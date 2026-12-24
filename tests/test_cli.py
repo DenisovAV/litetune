@@ -941,7 +941,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     a GR00T N1.7 policy's export beside a SmolVLA one's, and --recipe's saying that with --npu
     the int8 and int4 choice is a language model's and a SmolVLA policy takes fp16, and
     --recipe's naming int4-tuned among the precision names and saying what it is, its biases
-    too, and --timeout-s's that it bounds int4-tuned's tuning too."""
+    too, --timeout-s's that it bounds int4-tuned's tuning too, and --calibration-data's that an
+    LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
+    pictures is never calibrated on rows it writes itself."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

@@ -51,6 +51,13 @@ from typing import Any
 
 from litetune import wheels
 from litetune.checks import Check, Outcome, worst
+from litetune.fast_vlm_export import (
+    INTERNVL3_FILE,
+    INTERNVL3_SOURCE,
+    SMOLVLM2_FILE,
+    SMOLVLM2_SOURCE,
+)
+from litetune.lfm2_vl_export import TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +339,18 @@ class ModelRules:
     # a structure that does not exist.
     lora_container: str | None = None
     lora_container_reason: str = ""
+    # The transformers auto class `tune`, the float reference, the decision scripts and
+    # `convert`'s int4 GPTQ and int4-tuned steps (`int4_gptq.loader_fields`) load this
+    # family's checkpoint with, where it is not `AutoModelForCausalLM`: a vision-language
+    # checkpoint whose architecture that class does not map. `None` for every family
+    # `AutoModelForCausalLM` loads.
+    auto_model: str | None = None
+    # A litert-torch extension module, as (file name, source), that `convert litertlm` writes
+    # into its output directory and names with `--extension_modules` for a checkpoint of this
+    # family exported without pictures or audio clips, and why. `None` for every family but
+    # lfm2.5-vl (`lfm2_vl_export.TEXT_EXTENSION_SOURCE`).
+    export_extension: tuple[str, str] | None = None
+    export_extension_reason: str = ""
 
     # How this family's base with LoRA input slots is exported, for `tune
     # --delivery adapter` and `convert litertlm --lora-slots` (`lora_export`): "gemma3",
@@ -391,6 +410,14 @@ class ModelRules:
     # composed one does not render -- LFM's, where this is the rule's own
     # canonical template. `None` where the rule's template is used as it is.
     tool_path_template: str | None = None
+    # The packaged chat template a `runtime_rendered` run with tool declarations renders its
+    # rows with -- in `prepare`, which measures them, and in `tune`, which trains them -- in
+    # place of the checkpoint's own, for a family whose own cannot train its tool path:
+    # LFM2.5-VL-450M's, which writes nothing after a call alone (`_LFM2_VL_TEMPLATE_REASON`).
+    # The checkpoint `tune` writes then carries it as its own, so the float reference, the
+    # rendering check and GPTQ's calibration render what was trained. `None` where the
+    # checkpoint's own template trains the rows.
+    declarations_train_template: str | None = None
     # The `llm_model_type` case a bundle of this family has to carry, which
     # `convert litertlm` writes into its LlmMetadata after the exporter has
     # written `generic_model` (`export.repack_bundle`), and refuses a bundle
@@ -571,12 +598,18 @@ class ModelRules:
             **{
                 key: value
                 for key, value in (
+                    ("auto_model", self.auto_model),
+                    (
+                        "export_extension",
+                        self.export_extension[0] if self.export_extension else None,
+                    ),
                     ("lora_targets", list(self.lora_targets)),
                     ("lora_targets_reason", self.lora_targets_reason),
                     ("lora_attention_names", list(self.lora_attention_names)),
                     ("rewind_refused_reason", self.rewind_refused_reason),
                     ("prompt_opens_reasoning", self.prompt_opens_reasoning),
                     ("tool_path_template", self.tool_path_template),
+                    ("declarations_train_template", self.declarations_train_template),
                     ("bundle_model_type", self.bundle_model_type),
                     ("tool_path_model_type", self.tool_path_model_type),
                     ("bundle_call_config", self.bundle_call_config),
@@ -1060,6 +1093,13 @@ LFM2_TOOL_LIST_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-tool-list-litetune.j
 of tools between `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
 templates write it."""
 
+LFM2_VL_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-vl-litetune.jinja"
+"""`LFM2_CANONICAL_TEMPLATE`'s upstream file with its five edits and one more: a message's
+content read as a string as well as a list of parts, as LFM2.5-VL-450M's own template
+reads it, so that transformers renders the rows `tune` trains through it as LiteRT-LM
+renders the bundle's prompts. Every LFM2.5-VL-450M bundle carries it, pictures or none
+(`_LFM2_VL_TEMPLATE_REASON`)."""
+
 LFM2_THINK_CANONICAL_TEMPLATE = "litert-lm-v0.20.0-lfm2-think-litetune.jinja"
 """`LFM2_CANONICAL_TEMPLATE`'s upstream file with `CANONICAL_EDITS`' edit: the
 generation prompt opens a think block, as LFM2.5-2.6B's own template does."""
@@ -1078,6 +1118,9 @@ CANONICAL_TEMPLATES = {
     ),
     LFM2_THINK_CANONICAL_TEMPLATE: (
         "9d092dae60d314328c065432b4ab48aeec154ba1bdce4478d5d12cb91695c05c"
+    ),
+    LFM2_VL_CANONICAL_TEMPLATE: (
+        "20b6022de83bde9889600beb8948b9b36c7b661516fb1bd766f5daa0358b7b5e"
     ),
     GEMMA4_TOOL_TEMPLATE: "c159efc75dd6a36b0298db251b8b76ad79a9ae7dad4c589847d44e991079afb6",
     QWEN25_TOOL_TEMPLATE: "b4a05ffe75395b05cd2c3e240507c1ac5ab7caf560daea4ab0ef7bc3fa9d1d28",
@@ -1167,6 +1210,22 @@ _LFM2_STRING_ARGS_REFUSED = (
     "string: parse arguments with json.loads() before applying the chat template') -}}\n"
     "        {%- endif -%}\n"
     "        {%- set tool_calls_ns.tool_calls",
+)
+# A message's content read as a string too, as LFM2.5-VL-450M's own template reads it
+# (`parse_content`): `tune` and the reference render through transformers, which hand the
+# template a text message's content as the string it is, and LiteRT-LM hands it a list of
+# parts (`_LFM2_VL_TEMPLATE_REASON`).
+_LFM2_STRING_CONTENT = (
+    "{%- macro format_content(content) -%}\n" "    {%- for item in content -%}",
+    "{%- macro format_content(content) -%}\n"
+    "    {%- if content is string -%}\n"
+    "        {{- content -}}\n"
+    "    {%- else -%}\n"
+    "    {%- for item in content -%}",
+)
+_LFM2_STRING_CONTENT_END = (
+    "    {%- endfor -%}\n{%- endmacro -%}\n\n{%- macro format_tool_content",
+    "    {%- endfor -%}\n    {%- endif -%}\n{%- endmacro -%}\n\n{%- macro format_tool_content",
 )
 _LFM2_HISTORY = (
     _LFM2_FORMAT_ARGS,
@@ -1401,6 +1460,12 @@ CANONICAL_EDITS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     LFM2_CANONICAL_TEMPLATE: (
         "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
         (*_LFM2_HISTORY, _LFM2_TOOL_RESPONSE),
+    ),
+    # LFM2.5-VL-450M's: LFM2.5's, and a message's content read as a string too
+    # (`_LFM2_STRING_CONTENT`), written as two pieces of one edit.
+    LFM2_VL_CANONICAL_TEMPLATE: (
+        "9a9e26c49f13fc5fd4db9e0e01f68d728d3a2605cb0335e990eb115eca7c0366",
+        (*_LFM2_HISTORY, _LFM2_TOOL_RESPONSE, _LFM2_STRING_CONTENT, _LFM2_STRING_CONTENT_END),
     ),
 }
 
@@ -1834,6 +1899,152 @@ _LFM2_REWIND_REASON = (
     "on every option of the four twin rows"
 )
 
+# Sourced: the checkpoint's `model.safetensors` at fc6221ca read 2026-12-23 (92 of the eight
+# names' modules under `model.language_model`, 48 under `model.vision_tower`), and
+# transformers 5.27.1's `modeling_lfm2_vl.py`.
+_LFM2_VL_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its SigLIP2 vision tower uses four of the projection "
+    "names its LFM2 text decoder does -- q_proj, k_proj, v_proj and out_proj -- so a "
+    "name-suffix match reaches both: 48 modules in the vision tower against 92 in the text one "
+    "on LiquidAI/LFM2.5-VL-450M at fc6221ca. Scoping to `language_model` adapts the text "
+    "decoder alone and leaves the tower the converted bundle's vision encoder is exported from "
+    "as the base's"
+)
+
+# Sourced: the fixture `lfm2.5-vl-450m-fc6221c.chat_template.jinja` (the checkpoint's own,
+# sha256 309e586e...; its assistant branch writes `<|im_end|>` inside `if message.content is
+# defined`, its `format_arg_value` writes a string between double quotes as it is, and with
+# tools it writes `strftime_now`'s date), and `prepare` on 60 google/mobile-actions rows with
+# its seven declarations in a private copy, which refused them for what follows a call
+# (lora_project/measurements/2026-12-23-vlm-tune-spike/part1b/). tests/test_lfm_vl.py renders
+# `LFM2_VL_CANONICAL_TEMPLATE` against the checkpoint's own through transformers -- a row with a
+# picture, its ending, and every single-turn case without tools, the same text -- and through
+# litetune's MiniJinja renderer.
+_LFM2_VL_TEMPLATE_REASON = (
+    "LFM2.5-VL-450M's own chat template closes a reply with `<|im_end|>` only where the reply "
+    "has text, so a call trained from it would never stop; it writes a string argument between "
+    "double quotes as it is, and with tools it opens the system turn with the date of the day it "
+    "renders. Every LFM2.5-VL-450M bundle, text rows' and pictures' alike, carries "
+    f"{LFM2_VL_CANONICAL_TEMPLATE} in its place, its sha256 pinned: LiteRT-LM v0.20.0's LFM2 "
+    "template with the five edits that write a conversation's tool history as LFM2.5-350M's own "
+    f"does ({_LFM2_HISTORY_SAID}), and one that reads a message's content as a string as well "
+    "as a list of parts, as the checkpoint's own does. It renders a prompt with a picture, the "
+    "ending after an answer, and every single-turn case without tools as the checkpoint's own "
+    "renders them through transformers; with tools it writes the list as LFM2.5's own templates "
+    "do, without the date, and ends a call with `<|im_end|>`. A run with tool declarations "
+    "renders its rows with it in `prepare` and `tune`, and the checkpoint `tune` writes carries "
+    "it as its own. Like the checkpoint's own it prints the BOS, so the exporter writes "
+    "`<|startoftext|>` as the bundle's start token"
+)
+
+# Sourced: LiquidAI/LFM2.5-VL-450M's int8 export for text alone on 2026-12-23, without the
+# module (`KeyError: 'AutoModelForImageTextToText'`) and with it (a bundle);
+# `lfm2_vl_export.TEXT_EXTENSION_SOURCE` cites the exporter's lines.
+_LFM2_VL_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 loads an lfm2_vl checkpoint exported for text by looking "
+    "AutoModelForImageTextToText up in transformers' module dictionary, where transformers' "
+    "lazy module puts it only once it has been read, and the export failed with KeyError "
+    "without it; this module reads it, and does nothing else"
+)
+
+# The packaged chat template every SmolVLM2-500M bundle carries: the checkpoint's own, from
+# `chat_template.json` at 4cde9d20 (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja),
+# with one edit: an image part is written as the processor writes a picture around its soft
+# tokens, `<image_soft_token>` where LiteRT-LM's FastVLM processor puts them, in place of
+# `<image>` (`llm_images.SMOLVLM2_TEMPLATE`).
+SMOLVLM2_TEMPLATE_FILE = "smolvlm2-500m-fast-vlm.jinja"
+
+# Sourced: the checkpoint's `model.safetensors` at 4cde9d20 read 2026-12-23 (32 of each of the
+# seven names under `model.text_model`; q_proj, k_proj and v_proj 12 each under
+# `model.vision_model`, beside out_proj, fc1 and fc2), and transformers 5.27.1's
+# `modeling_smolvlm.py`.
+_SMOLVLM2_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its SigLIP vision tower uses three of the projection names "
+    "its Llama text decoder does -- q_proj, k_proj and v_proj -- so a name-suffix match reaches "
+    "both: 36 modules in the vision tower beside 224 in the text one on "
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20. Scoping to `text_model` adapts the "
+    "text decoder alone and leaves the tower the converted bundle's vision encoder is exported "
+    "from as the base's"
+)
+
+# Sourced: the template's text, `llm_images.SMOLVLM2_TEMPLATE`, and the checkpoint's own
+# (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja), both rendered in
+# tests/test_smolvlm2.py.
+_SMOLVLM2_TEMPLATE_REASON = (
+    "the checkpoint's repository publishes its template as chat_template.json, and its "
+    "template writes an image part as `<image>`, which LiteRT-LM's FastVLM processor does not "
+    "read; its bundles carry the checkpoint's template packaged with litetune, with an image "
+    "part written as the processor writes a picture, `<image_soft_token>` where the runtime "
+    "puts its soft tokens. A text turn renders as the checkpoint's own renders it, and like "
+    "the checkpoint's own the template prints the BOS, `<|im_start|>`"
+)
+
+# Sourced: both templates rendered with `template_checks.TOOLS` and without in
+# tests/test_smolvlm2.py (`test_neither_template_reads_tools`), the same text either way.
+_SMOLVLM2_NO_TOOL_PATH_REASON = (
+    "SmolVLM2-500M's templates -- the checkpoint's own and the one its bundle carries -- never "
+    "read `tools`: given declarations they render the prompt they render without them, and "
+    "neither writes a tool call or a tool's response, so there is no rendering of a call to "
+    "train or for the runtime to read"
+)
+
+# Sourced: HuggingFaceTB/SmolVLM2-500M-Video-Instruct's int8 export for text alone through
+# `fast_vlm_export.SMOLVLM2_SOURCE` on 2026-12-23.
+_SMOLVLM2_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 has no extension for the smolvlm model type, and for text alone it "
+    "loads a checkpoint with AutoModelForCausalLM, which transformers 5.27.1 does not map to "
+    "SmolVLMForConditionalGeneration; this module names AutoModelForImageTextToText for it, "
+    "read first as for LFM2.5-VL"
+)
+
+# The packaged chat template every InternVL3-1B bundle carries: the checkpoint's own
+# `chat_template.jinja` at 014c0583 (tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja),
+# with one edit: an image part is written as the processor writes a picture around its soft
+# tokens, `<img><image_soft_token></img>`, `<image_soft_token>` where LiteRT-LM's FastVLM
+# processor puts them, in place of `<IMG_CONTEXT>` (`llm_images.INTERNVL3_TEMPLATE`).
+INTERNVL3_TEMPLATE_FILE = "internvl3-1b-fast-vlm.jinja"
+
+# Sourced: the checkpoint's `model.safetensors` at 014c0583 read 2026-12-23 (24 of each of the
+# seven names under `language_model`; q_proj, k_proj and v_proj 24 each under `vision_tower`,
+# beside projection_layer, fc1 and fc2), and transformers 5.27.1's `modeling_internvl.py`.
+_INTERNVL3_LORA_CONTAINER_REASON = (
+    "the checkpoint is multimodal and its InternViT vision tower uses three of the projection "
+    "names its Qwen2 text decoder does -- q_proj, k_proj and v_proj -- so a name-suffix match "
+    "reaches both: 72 modules in the vision tower beside 168 in the text one on "
+    "OpenGVLab/InternVL3-1B-hf at 014c0583. Scoping to `language_model` adapts the text "
+    "decoder alone and leaves the tower the converted bundle's vision encoder is exported "
+    "from as the base's"
+)
+
+# Sourced: the template's text, `llm_images.INTERNVL3_TEMPLATE`, and the checkpoint's own
+# (tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja), both rendered in
+# tests/test_internvl3.py.
+_INTERNVL3_TEMPLATE_REASON = (
+    "the checkpoint's template writes an image part as `<IMG_CONTEXT>`, which LiteRT-LM's "
+    "FastVLM processor does not read; its bundles carry the checkpoint's template packaged "
+    "with litetune, with an image part written as the processor writes a picture, "
+    "`<img><image_soft_token></img>`, `<image_soft_token>` where the runtime puts its soft "
+    "tokens. A text turn renders as the checkpoint's own renders it"
+)
+
+# Sourced: both templates rendered with `template_checks.TOOLS` and without in
+# tests/test_internvl3.py (`test_neither_template_reads_tools`), the same text either way.
+_INTERNVL3_NO_TOOL_PATH_REASON = (
+    "InternVL3-1B's templates -- the checkpoint's own and the one its bundle carries -- never "
+    "read `tools`: given declarations they render the prompt they render without them, and "
+    "neither writes a tool call or a tool's response, so there is no rendering of a call to "
+    "train or for the runtime to read"
+)
+
+# Sourced: transformers 5.27.1 maps `internvl` in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+# and in no causal-LM mapping (`models/auto/modeling_auto.py`).
+_INTERNVL3_TEXT_EXTENSION_REASON = (
+    "litert-torch 0.11.1 has no extension for the internvl model type, and for text alone it "
+    "loads a checkpoint with AutoModelForCausalLM, which transformers 5.27.1 does not map to "
+    "InternVLForConditionalGeneration; this module names AutoModelForImageTextToText for it, "
+    "read first as for LFM2.5-VL"
+)
+
 _LFM2_NO_CONTAINER = (
     "no container is needed: `Lfm2ForCausalLM` is a text-only decoder with no second tower, so "
     "the projection names alone decide what is adapted. Read off transformers 5.16.1's "
@@ -1942,6 +2153,9 @@ _QWEN35_CALL_CONFIG_REASON = (
     "into the bundle's metadata after the export"
 )
 
+# LFM2.5-VL-450M's id, a Hub snapshot's folder of it, or a local checkpoint of its type.
+_LFM2_VL_PATTERN = r"lfm-?2-5-vl-450m(?:-snapshots-[0-9a-f]{40})?(?:$|-lfm2-vl\b)"
+
 # After a name, what may follow it: a Hub snapshot's folder, and a local
 # checkpoint's `-lfm2-lfm2forcausallm` (not `-lfm2-vl`); anything else, a -Base,
 # -GGUF or -VL build among them, is not the checkpoint read.
@@ -1952,10 +2166,20 @@ def _lfm2_rule(
     *,
     family: str,
     patterns: tuple[str, ...],
-    template: str,
+    template: str | None,
     template_reason: str,
     prompt_opens_reasoning: bool = False,
     tool_path: tuple[str, ...] = (),
+    template_repo: str | None = None,
+    template_fixed: bool = False,
+    declarations_train_template: str | None = None,
+    lora_container: str | None = None,
+    lora_container_reason: str = _LFM2_NO_CONTAINER,
+    auto_model: str | None = None,
+    lora_slots: bool = True,
+    no_tool_path_reason: str = "",
+    export_extension: tuple[str, str] | None = None,
+    export_extension_reason: str = "",
 ) -> ModelRules:
     """A rule for LFM2-architecture checkpoints whose chat template is `template`'s
     format: everything but the names and the template is the architecture's.
@@ -1967,16 +2191,36 @@ def _lfm2_rule(
     of a checkpoint trained with declarations carries `template`, the one their
     other bundles carry, since the composed template a checkpoint trained with
     declarations would otherwise get does not render in MiniJinja.
+
+    `template_repo`, for a checkpoint whose own template the runtime renders as
+    transformers does: the repository whose `chat_template.jinja` the bundle
+    carries, in place of the canonical-or-composed one, and then no packaged
+    template is offered. `template_fixed`, for a rule whose every bundle carries
+    `template` itself, packaged, in place of that choice, and
+    `declarations_train_template` as `ModelRules` has it. `lora_container` and
+    `auto_model` for a vision-language checkpoint (`ModelRules`); `lora_slots`
+    False for one whose base with LoRA slots has not been exported.
+    `no_tool_path_reason`, for a rule with no `tool_path`: why none is recorded, which
+    the refusal of a call target names (`wire_format_for`). `export_extension` and its
+    reason as `ModelRules` has them.
     """
     return ModelRules(
         family=family,
-        lora_container_reason=_LFM2_NO_CONTAINER,
+        lora_container=lora_container,
+        lora_container_reason=lora_container_reason,
+        auto_model=auto_model,
+        export_extension=export_extension,
+        export_extension_reason=export_extension_reason,
         patterns=patterns,
         repack_guard=True,
         required_flags=(
             RequiredFlag(
                 name=TEMPLATE_FLAG,
-                value=CANONICAL_OR_COMPOSED_TEMPLATE,
+                value=(
+                    template_repo
+                    or (packaged_template(template) if template_fixed and template else None)
+                    or CANONICAL_OR_COMPOSED_TEMPLATE
+                ),
                 reason=template_reason,
             ),
         ),
@@ -1990,25 +2234,26 @@ def _lfm2_rule(
                 reason=_LFM2_SHORT_CONV_COMPOSITE_REFUSED,
             ),
         ),
-        canonical_template=template,
+        canonical_template=None if template_repo or template_fixed else template,
         lora_targets=LFM2_LORA_TARGETS,
         lora_targets_reason=_LFM2_LORA_TARGETS_REASON,
         # LoRA slots on the attention layers' q, k, v and out_proj, which the
         # runtime's `o` slot carries; the short-convolution layers' in_proj and
         # out_proj and every MLP get none (`kLoRAInputNamePattern`, LiteRT-LM
         # v0.20.0 and v0.21.0 runtime/util/lora_util.cc, names q, k, v and o only).
-        lora_slots_exporter="export_hf",
-        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED,
-        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj"),
+        lora_slots_exporter="export_hf" if lora_slots else None,
+        lora_mlp_refused=_LFM2_MLP_SLOTS_REFUSED if lora_slots else "",
+        lora_attention_names=("q_proj", "k_proj", "v_proj", "out_proj") if lora_slots else (),
         rewind_refused_reason=_LFM2_REWIND_REASON,
         prompt_opens_reasoning=prompt_opens_reasoning,
         bundle_model_type="lfm2",
         bundle_model_type_reason=_LFM2_MODEL_TYPE_REASON,
         renders_declarations=bool(tool_path),
         wire_format="lfm2" if tool_path else None,
-        tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else "",
+        tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else no_tool_path_reason,
         tool_path_template=template if tool_path else None,
         tool_path_patterns=tool_path,
+        declarations_train_template=declarations_train_template,
     )
 
 
@@ -2030,8 +2275,9 @@ _LFM2_TOOL_PATH_REASON = (
     "None as Python spells them (LiteRT-LM v0.21.0, lfm2_data_processor.cc, "
     "AntlrPythonParser.g4). It does so only in a bundle typed lfm2, which litetune writes into "
     "every LFM bundle. LiteRT-LM's LFM2 reader has no grammar: with constrained decoding on, "
-    "0.21.0 logs a warning and decodes without one. Measured on LFM2.5-350M and LFM2-700M "
-    "(MEASUREMENTS.md); "
+    "0.21.0 logs a warning and decodes without one. Measured on LFM2.5-350M, LFM2-700M and "
+    "LFM2.5-VL-450M's text rows, the last through the template every LFM2.5-VL-450M bundle "
+    "carries (MEASUREMENTS.md); "
     "recorded too for LFM2.5-1.2B-Instruct and -1.2B-Thinking, whose chat template is "
     "LFM2.5-350M's byte for byte, and LFM2-2.6B and -2.6B-Exp, whose is LFM2-700M's; no other "
     "LFM checkpoint records one"
@@ -2752,6 +2998,83 @@ RULES: tuple[ModelRules, ...] = (
         prompt_opens_reasoning=True,
         # Typed lfm2 like every LFM bundle, but no tool path recorded: its prompt
         # opens a think block, and a call trained after one has not been measured.
+    ),
+    # LiquidAI/LFM2.5-VL-450M: an LFM2 text decoder (`text_config.model_type` "lfm2",
+    # LFM2-350M's architecture) behind a SigLIP2 vision tower, `Lfm2VlForConditionalGeneration`
+    # (`config.json` at fc6221ca). Its rows with a picture are `llm_images.LFM25_VL_450M`'s;
+    # its text rows are an LFM2 checkpoint's, typed `lfm2` like every LFM bundle: the
+    # pinned exporter types an `lfm2_vl` checkpoint so (`build_llm_metadata`, `case 'lfm2' |
+    # 'lfm2_vl'`, litert-torch 0.11.1 `core/litert_lm_builder.py`) and exports its text
+    # alone through `AutoModelForImageTextToText` (`model_ext/lfm2_vl/extension.py`,
+    # `get_export_defaults`). The id alone, with LFM2's local tail for this architecture:
+    # LiquidAI publishes LFM2.5-VL-450M-Extract, -1.6B and -3B beside it, which nothing
+    # here has read. No base with LoRA slots: none has been exported for it. Every bundle
+    # carries `LFM2_VL_CANONICAL_TEMPLATE` (`_LFM2_VL_TEMPLATE_REASON`), and its text rows'
+    # tool path is LFM2's (`_LFM2_TOOL_PATH_REASON`), trained through that template. Its text
+    # rows export through `lfm2_vl_export.TEXT_EXTENSION_SOURCE`
+    # (`_LFM2_VL_TEXT_EXTENSION_REASON`).
+    _lfm2_rule(
+        family="lfm2.5-vl",
+        patterns=(_LFM2_VL_PATTERN,),
+        template=LFM2_VL_CANONICAL_TEMPLATE,
+        template_fixed=True,
+        template_reason=_LFM2_VL_TEMPLATE_REASON,
+        tool_path=(_LFM2_VL_PATTERN,),
+        declarations_train_template=LFM2_VL_CANONICAL_TEMPLATE,
+        lora_container="language_model",
+        lora_container_reason=_LFM2_VL_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        lora_slots=False,
+        export_extension=(TEXT_EXTENSION_FILE, TEXT_EXTENSION_SOURCE),
+        export_extension_reason=_LFM2_VL_TEXT_EXTENSION_REASON,
+    ),
+    # HuggingFaceTB/SmolVLM2-500M-Video-Instruct: a Llama text decoder behind a SigLIP vision
+    # tower, `SmolVLMForConditionalGeneration` (`config.json` at 4cde9d20). Its rows with a
+    # picture are `llm_images.SMOLVLM2_500M`'s; its text rows a text bundle's. The id alone,
+    # with a local checkpoint's tail for its type: HuggingFaceTB publishes -256M, -2.2B and
+    # the image-only SmolVLM-* beside it, which nothing here has read. No base with LoRA
+    # slots and no tool path (`_SMOLVLM2_NO_TOOL_PATH_REASON`).
+    ModelRules(
+        family="smolvlm2",
+        patterns=(r"smolvlm-?2-500m-video-instruct(?:-snapshots-[0-9a-f]{40})?(?:$|-smolvlm\b)",),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=packaged_template(SMOLVLM2_TEMPLATE_FILE),
+                reason=_SMOLVLM2_TEMPLATE_REASON,
+            ),
+        ),
+        lora_container="text_model",
+        lora_container_reason=_SMOLVLM2_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        tool_path_reason=_SMOLVLM2_NO_TOOL_PATH_REASON,
+        export_extension=(SMOLVLM2_FILE, SMOLVLM2_SOURCE),
+        export_extension_reason=_SMOLVLM2_TEXT_EXTENSION_REASON,
+    ),
+    # OpenGVLab/InternVL3-1B-hf: a Qwen2 text decoder behind an InternViT vision tower,
+    # `InternVLForConditionalGeneration` (`config.json` at 014c0583, transformers-native). Its
+    # rows with a picture are `llm_images.INTERNVL3_1B`'s; its text rows a text bundle's. The
+    # `-hf` id alone, with a local checkpoint's tail for its type: OpenGVLab/InternVL3-1B
+    # beside it loads only with remote code, and the other sizes nothing here has read. No
+    # base with LoRA slots and no tool path (`_INTERNVL3_NO_TOOL_PATH_REASON`).
+    ModelRules(
+        family="internvl3",
+        patterns=(r"internvl-?3-1b-hf(?:-snapshots-[0-9a-f]{40})?(?:$|-internvl\b)",),
+        repack_guard=True,
+        required_flags=(
+            RequiredFlag(
+                name=TEMPLATE_FLAG,
+                value=packaged_template(INTERNVL3_TEMPLATE_FILE),
+                reason=_INTERNVL3_TEMPLATE_REASON,
+            ),
+        ),
+        lora_container="language_model",
+        lora_container_reason=_INTERNVL3_LORA_CONTAINER_REASON,
+        auto_model="AutoModelForImageTextToText",
+        tool_path_reason=_INTERNVL3_NO_TOOL_PATH_REASON,
+        export_extension=(INTERNVL3_FILE, INTERNVL3_SOURCE),
+        export_extension_reason=_INTERNVL3_TEXT_EXTENSION_REASON,
     ),
     ModelRules(
         family="gemma3-text-unidentified",
@@ -3560,6 +3883,16 @@ def wire_format_for(model: str) -> WireFormat:
     return WireFormat(family=rules.family, name=rules.wire_format, reason=rules.tool_path_reason)
 
 
+def declarations_train_template_text(model: str) -> str | None:
+    """The packaged template a `runtime_rendered` run of `model` with tool declarations renders
+    its rows with (`ModelRules.declarations_train_template`), its text checked against its
+    pin; `None` where the checkpoint's own template renders them."""
+    rules = identify(model)
+    if rules is None or rules.declarations_train_template is None:
+        return None
+    return canonical_template_text(rules.declarations_train_template)
+
+
 def renders_declarations_for(model: str) -> tuple[bool, str]:
     """Whether this family's runtime puts tool declarations in the prompt, and why.
 
@@ -3764,7 +4097,7 @@ def plan_export(
     # exporter builds, and an override of its own takes that metadata's place.
     if any(required.value in WRITTEN_AT_EXPORT for required in rules.required_flags):
         override = table.get(flag_key(METADATA_OVERRIDE_FLAG))
-        if override is not None and override.value:
+        if override is not None and metadata_override_in_effect(override):
             reason = _METADATA_OVERRIDE_REASON if composes else _METADATA_OVERRIDE_OWN_REASON
             raise FlagRefused(f"{model}: litetune refuses {override.token!r}. {reason}")
 
@@ -3853,9 +4186,20 @@ _CALLER_TEMPLATE = (
     "verify's rendering check is what shows it"
 )
 
+
 # `package_model` takes a metadata override in place of the LlmMetadata it
 # would build (`litert_lm_builder.py`), and `build_llm_metadata` is the only place a
 # chat template is written into it.
+def metadata_override_in_effect(override: Any) -> bool:
+    """Whether a caller's `--litert_lm_llm_metadata_override` (`override`, its parsed flag or
+    None) replaces the metadata the exporter builds: a value that is neither empty nor `none`
+    in any case, as the pinned exporter reads it (litert-torch 0.11.1
+    `core/litert_lm_builder.py`, `if override and str(override).lower() != 'none'`)."""
+    if override is None or not override.value:
+        return False
+    return str(override.value).lower() != "none"
+
+
 _METADATA_OVERRIDE_REASON = (
     "The exporter puts a metadata override in the bundle in place of the LlmMetadata it builds, "
     "and the chat template litetune writes at export reaches the bundle only through the "

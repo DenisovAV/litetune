@@ -33,7 +33,7 @@ from typing import Any
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.evaluate import MeasurementPoint
 from litetune.events import EventStream
-from litetune.metrics import TERMINATORS, comparable_form, trim_terminator
+from litetune.metrics import active_terminators, comparable_form, trim_terminator
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,7 @@ def ends_with_terminator(text: str) -> bool:
     cannot have been cut by a token bound, whichever side's bound it was --
     which is what lets two points with different bounds still be compared.
     """
-    return text.strip() != "" and text.strip().endswith(TERMINATORS)
+    return text.strip() != "" and text.strip().endswith(active_terminators())
 
 
 def unterminated_count(point: MeasurementPoint) -> int:

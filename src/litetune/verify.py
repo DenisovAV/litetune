@@ -53,6 +53,7 @@ from litetune import (
     metrics,
     models,
     onnx_convert,
+    onnx_own_layout,
     onnx_verify,
     structured,
     verify_rows,
@@ -101,7 +102,6 @@ from litetune.liveness import (
 from litetune.metrics import (
     REASONING_BLOCKS,
     SCORERS,
-    TERMINATORS,
     Difference,
     Proportion,
     QualityMetrics,
@@ -832,8 +832,9 @@ def _picture_inputs(
         )
     if request.declarations is not None:
         return refused(
-            "the held-out rows carry pictures, and declarations were given. litetune trains Gemma "
-            "4 on pictures with text answers only"
+            "the held-out rows carry pictures, and declarations were given. litetune trains "
+            f"{llm_images.checkpoint_spec(request.reference).name} on pictures with text answers "
+            "only"
         )
     if request.prompt_mode is not PromptMode.RUNTIME_RENDERED:
         mode = request.prompt_mode.value if request.prompt_mode is not None else "not known"
@@ -1238,7 +1239,7 @@ def build_backends(
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
-        return _onnx_backends(request)
+        return _onnx_backends(request, pictures)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1249,6 +1250,11 @@ def build_backends(
         reference_env = envs.TRAIN_AUDIO
         template = audio.template
     clips = audio.clips if audio is not None else None
+    chat_template = (
+        _bundle_chat_template(request, rules)
+        if rendered is not None and pictures is None and audio is None
+        else None
+    )
     return BackendPair(
         candidate=_candidate_backend(request, declarations, pictures, audio),
         reference=HuggingFaceBackend(
@@ -1263,6 +1269,7 @@ def build_backends(
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
             audio=clips,
+            chat_template=chat_template,
         ),
         rendering=RenderingProbe(
             model=request.model,
@@ -1275,8 +1282,27 @@ def build_backends(
             audio=clips,
             lora_file=request.lora_file,
             lora_rank=request.lora_rank,
+            chat_template=chat_template,
         ),
     )
+
+
+def _bundle_chat_template(request: VerifyRequest, rules: models.ModelRules | None) -> str | None:
+    """The template the reference renders text rows with on the tool path, where the
+    bundle carries one the reference checkpoint does not, or `None` for its own.
+
+    A family whose own template cannot train calls trains a run with declarations
+    through the one its bundle carries (`ModelRules.declarations_train_template`), and
+    the checkpoint keeps it as its own. A reference that recorded no declarations -- the
+    base, or a run that trained plain text -- keeps the family's own, which LFM2.5-VL-450M
+    renders with the day's date where the bundle's renders none: both sides are given the
+    bundle's, so the rendering check compares the prompt the runtime is sent.
+    """
+    if rules is None or rules.declarations_train_template is None:
+        return None
+    if recorded_declarations_sha256(request.reference) is not None:
+        return None
+    return models.canonical_template_text(rules.declarations_train_template)
 
 
 def _limit_npu(run: Any, bundle: llm_npu.NpuBundle, candidate: GenerationBackend) -> None:
@@ -1372,27 +1398,39 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
     )
 
 
-def _onnx_backends(request: VerifyRequest) -> BackendPair:
+def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
-    (`onnx_verify`); the reference as on every path."""
+    (`onnx_verify`); the reference as on every path. Rows with a picture: the reference and the
+    rendering check's tokenizer in the environment with the image processor, given the pictures
+    and the template `tune` trained with, as for a bundle; the candidate the pictures' files."""
     provider = onnx_convert.provider_of(Path(request.model))
     if provider is None:
         # `_onnx_refusal` refuses such a folder before any backend is built.
         raise ValueError(f"{request.model}: its genai_config.json names no provider verify runs")
+    images = pictures.images if pictures is not None else None
+    template = pictures.template if pictures is not None else None
+    reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
     return BackendPair(
         candidate=onnx_verify.OnnxTextBackend(
             folder=Path(request.model),
             decode=request.decode,
             provider=provider,
             env=onnx_verify.RUNTIME_ENVS[provider],
+            images=images,
+            image_token=_folder_image_token(request) if pictures is not None else None,
+            vision_tokens=pictures.vision_tokens if pictures is not None else None,
+            reference_around=_reference_around(request)[0] if pictures is not None else None,
         ),
         reference=HuggingFaceBackend(
             model=request.reference,
             decode=request.decode,
-            env=envs.TRAIN,
+            env=reference_env,
             declared_prompt_mode=request.prompt_mode,
             enable_thinking=_rule_thinking(request),
             stop_tokens=_reference_stop_tokens(request),
+            images=images,
+            template=template,
+            vision_tokens=pictures.vision_tokens if pictures is not None else None,
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
@@ -1403,6 +1441,10 @@ def _onnx_backends(request: VerifyRequest) -> BackendPair:
             model=Path(request.model),
             reference=request.reference,
             enable_thinking=_rule_thinking(request),
+            reference_env=reference_env,
+            images=images,
+            template=template,
+            image_form=_own_image_form(request, pictures),
         ),
     )
 
@@ -1422,6 +1464,46 @@ def _reference_stop_tokens(request: VerifyRequest) -> tuple[str, ...]:
     onnxruntime-genai's builder adds to the folder's eos ids itself)."""
     rules = models.identify(request.reference)
     return rules.bundle_stop_tokens if rules is not None else ()
+
+
+def _folder_image_token(request: VerifyRequest) -> str:
+    """The placeholder the folder's tokenizer gives a picture's soft tokens: the checkpoint's,
+    under the name litetune's own layout renames it to (`onnx_own_layout.OwnLayout.renames`,
+    InternVL3's `<IMG_CONTEXT>` as `<image>`)."""
+    spec = llm_images.checkpoint_spec(request.reference)
+    layout = onnx_own_layout.layout_for(spec.family)
+    renames = layout.renames if layout is not None else {}
+    return renames.get(spec.image_token, spec.image_token)
+
+
+def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | None, str | None]:
+    """(the reference's ids for a picture's opening marker, soft token and closing marker, or
+    None, and why they were not read): the folder's names for them (`onnx_verify.PICTURE_MARKERS`
+    and `_folder_image_token`) in the checkpoint's own names (`onnx_own_layout.OwnLayout.renames`,
+    InternVL3's `<|image_start|>` as `<img>`), read from the reference's tokenizer.json
+    (`onnx_verify.reference_picture_ids`). The folder's processor is held to these, so that a
+    folder whose tokenizer moved a marker's name onto another id does not pass on its own word."""
+    spec = llm_images.checkpoint_spec(request.reference)
+    layout = onnx_own_layout.layout_for(spec.family)
+    theirs = {ours: name for name, ours in (layout.renames if layout is not None else {}).items()}
+    start, end = onnx_verify.PICTURE_MARKERS
+    names = [theirs.get(n, n) for n in (start, _folder_image_token(request), end)]
+    ids, unread = onnx_verify.reference_picture_ids(request.reference, names)
+    if ids is None:
+        return None, unread
+    return (ids[0], ids[1], ids[2]), None
+
+
+def _own_image_form(
+    request: VerifyRequest, pictures: PictureInputs | None
+) -> tuple[str, str] | None:
+    """For rows with a picture and a checkpoint whose folders are in litetune's own layout:
+    how the rendering check's reference writes the folder's image part
+    (`onnx_own_layout.OwnLayout.reference_image_form`); `None` otherwise."""
+    if pictures is None:
+        return None
+    layout = onnx_own_layout.layout_for(llm_images.checkpoint_spec(request.reference).family)
+    return layout.reference_image_form if layout is not None else None
 
 
 def _onnx_provenance(folder: onnx_convert.OnnxFolder) -> dict[str, Any]:
@@ -1478,7 +1560,7 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
         return onnx_verify.NPU_REFUSAL
     provider = folder.execution_provider
     if provider is None:
-        return onnx_verify.PROVIDER_REFUSAL.format(named=onnx_verify.named_providers(folder.path))
+        return onnx_verify.provider_refusal(folder.path)
     expected = onnx_convert.backend_for_provider(provider)
     if request.backend != expected:
         return onnx_verify.BACKEND_REFUSAL.format(
@@ -1743,6 +1825,7 @@ def _resolve_mode(request: VerifyRequest, split: Split) -> PromptModeDecision:
         declared=request.prompt_mode,
         contract=contract_mode,
         recorded=recorded_prompt_mode(request.reference),
+        family=rules.family if (rules := models.identify(request.reference)) is not None else None,
     )
 
 
@@ -1918,7 +2001,7 @@ class _Run:
             "harness": {
                 "decode_requested": self.request.decode.as_dict(),
                 "liveness_thresholds": self.request.thresholds.as_dict(),
-                "terminators": list(TERMINATORS),
+                "terminators": list(metrics.active_terminators()),
                 # Reasoning through the last closing marker is removed from both
                 # sides before scoring. Recorded for the same reason: two runs
                 # that removed different markers scored different text.
@@ -2439,7 +2522,29 @@ def run_verify(
         return _run_verify(request, events, backends)
 
 
+def _scored_family(reference: str) -> str | None:
+    """The family whose generations a run scores (`metrics.terminators_of`): the reference's,
+    or None where litetune has no rule for it or cannot read what it is."""
+    try:
+        rules = models.identify(reference)
+    except (OSError, ValueError):
+        return None
+    return rules.family if rules is not None else None
+
+
 def _run_verify(
+    request: VerifyRequest,
+    events: EventStream | None = None,
+    backends: BackendPair | None = None,
+) -> VerifyResult:
+    """`_verify_artifact`, its generations scored as its reference's family ends an answer: that
+    family's own markers (SmolVLM2's `<end_of_utterance>`, `metrics.FAMILY_TERMINATORS`) end
+    one too, and every other family's generations are scored as they were."""
+    with metrics.terminators_of(_scored_family(request.reference)):
+        return _verify_artifact(request, events, backends)
+
+
+def _verify_artifact(
     request: VerifyRequest,
     events: EventStream | None = None,
     backends: BackendPair | None = None,
@@ -2484,9 +2589,10 @@ def _run_verify(
             "family": npu_bundle.family,
         }
 
-    # -- a folder onnxruntime-genai loads runs there, on the CPU, as text ---------
+    # -- a folder onnxruntime-genai loads runs there ------------------------------
     # Before the routing by reference too, for the same reason: `convert onnx` wrote
-    # it (or something with its layout did), and only the text path has an ONNX runtime side.
+    # it (or something with its layout did), and only generation, on text or with a
+    # picture, has an ONNX runtime side.
     recipes_inside = onnx_convert.onnx_subfolders(Path(request.model))
     if recipes_inside:
         run.record(
@@ -2656,8 +2762,19 @@ def _run_verify(
         run.record(Check.failed("candidate", NPU_PICTURES))
         return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.images:
-        run.record(Check.failed("candidate", onnx_verify.PICTURES_REFUSAL))
-        return run.finish(Status.FAILED_HARNESS)
+        # A folder without its convert.json is taken for the reference's family, which the
+        # comparability check above has held it to where convert.json names one.
+        reference_rules = models.identify(request.reference)
+        refused = onnx_verify.picture_refusal(
+            onnx.path,
+            onnx.family or (reference_rules.family if reference_rules is not None else None),
+        )
+        if refused is None:
+            # What the folder's processor is held to around each picture: the reference's ids.
+            refused = _reference_around(request)[1]
+        if refused is not None:
+            run.record(Check.failed("candidate", refused))
+            return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.audio_clips:
         run.record(Check.failed("candidate", ONNX_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
@@ -2864,8 +2981,11 @@ def _run_verify(
         )
         run.record(accepted)
         run.manifest["harness"]["pictures"] = pictures.as_dict()
-        run.limitation(PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
-        run.limitation(PICTURE_PREFILL_UNCHECKED)
+        if onnx is not None:
+            run.limitation(onnx_verify.PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
+        else:
+            run.limitation(PICTURES_COMPARED.format(tokens=pictures.vision_tokens))
+            run.limitation(PICTURE_PREFILL_UNCHECKED)
 
     # -- rows with an audio clip -----------------------------------------------
     # The same, for clips: the record, the processor and the template `tune`
@@ -3200,7 +3320,9 @@ def _run_verify(
         _limit_gpu_reading(run, candidate.engine)
     _limit_runtime_named(run, candidate.engine)
     _limit_cpu_threads(run, pair.candidate)
-    if pictures is not None:
+    # litert-lm's: an ONNX folder's vision model runs on the folder's provider, which the
+    # limitation of its own above says (`onnx_verify.PICTURES_COMPARED`).
+    if pictures is not None and engine != onnx_verify.ENGINE:
         if candidate.engine.get("vision_backend") == "cpu":
             threads = candidate.engine.get("cpu_threads") or {}
             used = threads.get("threads") if isinstance(threads, Mapping) else None
@@ -3476,7 +3598,7 @@ def _run_verify(
                         "unterminated": unterminated,
                         "unterminated_share": round(share, 6),
                         "threshold": request.thresholds.max_unterminated_share,
-                        "terminators": list(TERMINATORS),
+                        "terminators": list(metrics.active_terminators()),
                         "first_unrecognised_tail": unrecognised[-24:],
                     },
                 )

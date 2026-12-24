@@ -237,12 +237,15 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "lfm2",
         "lfm2.5",
         "lfm2.5-2.6b",
+        "lfm2.5-vl",
         "minicpm5",
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
         "qwen-2.5",
         "qwen-3",
         "qwen-3.5",
+        "smolvlm2",
+        "internvl3",
     }, sorted(families)
     scoped = {r.family for r in models.RULES if r.lora_container}
     assert scoped == {
@@ -250,8 +253,11 @@ def test_only_a_multimodal_family_scopes_lora_at_all():
         "gemma-4-e4b",
         "gemma-4-31b",
         "gemma-4",
+        "lfm2.5-vl",
         "nemotron-3.5-bolt-e2b",
         "nemotron-3.5-bolt-e4b",
+        "smolvlm2",
+        "internvl3",
     }, sorted(scoped)
     # And every family says why, including the ones with no container. The
     # reason used to be asserted *empty* there, which made "examined, and it
@@ -447,9 +453,12 @@ def test_no_checkpoints_template_ships_in_the_package():
     carries litetune's block, FunctionGemma's template and LiteRT-LM's Qwen 3,
     MiniCPM5, Qwen 3.5 and LFM2 templates, MiniCPM5's, Qwen 3.5's and two of LFM2's
     edited (`CANONICAL_EDITS`), which their rules hand over only when they render
-    single turns as the checkpoint's own does, and LiteRT-LM's Gemma 4 E2B/E4B template,
+    single turns as the checkpoint's own does, LFM2's edited for LFM2.5-VL-450M, which
+    every bundle of that checkpoint carries, and LiteRT-LM's Gemma 4 E2B/E4B template,
     as it is and edited for Nemotron 3.5 Bolt, and its Qwen 2.5 template edited, which a
-    checkpoint trained with tool declarations is converted with."""
+    checkpoint trained with tool declarations is converted with, and SmolVLM2 500M's and
+    InternVL3 1B's own templates with their image part edited, which those checkpoints
+    convert with."""
     templates = Path(models.packaged_template(models.TEXT_PARTS_BLOCK)).parent
     assert sorted(p.name for p in templates.iterdir()) == sorted(
         [
@@ -460,10 +469,13 @@ def test_no_checkpoints_template_ships_in_the_package():
             models.QWEN25_TOOL_TEMPLATE,
             models.LFM2_CANONICAL_TEMPLATE,
             models.LFM2_THINK_CANONICAL_TEMPLATE,
+            models.LFM2_VL_CANONICAL_TEMPLATE,
             models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
             models.MINICPM5_CANONICAL_TEMPLATE,
             models.QWEN35_CANONICAL_TEMPLATE,
             models.QWEN3_CANONICAL_TEMPLATE,
+            models.SMOLVLM2_TEMPLATE_FILE,
+            models.INTERNVL3_TEMPLATE_FILE,
             models.TEXT_PARTS_BLOCK,
         ]
     )
@@ -1517,6 +1529,14 @@ def test_a_metadata_override_the_exporter_reads_as_none_is_not_one():
     """The last occurrence is empty, which the exporter reads as no override."""
     flags = ("--litert_lm_llm_metadata_override=meta.pbtext", "--litert_lm_llm_metadata_override=")
     plan = plan_export("Qwen/Qwen3-0.6B", flags, ())
+    assert f"--jinja_chat_template_override={models.CANONICAL_OR_COMPOSED_TEMPLATE}" in plan.added
+
+
+@pytest.mark.parametrize("value", ["none", "None", "NONE"])
+def test_a_metadata_override_spelled_none_is_not_one(value):
+    """litert-torch 0.11.1 reads `none` in any case as no override
+    (`litert_lm_builder.py`, `str(override).lower() != 'none'`)."""
+    plan = plan_export("Qwen/Qwen3-0.6B", (f"--litert_lm_llm_metadata_override={value}",), ())
     assert f"--jinja_chat_template_override={models.CANONICAL_OR_COMPOSED_TEMPLATE}" in plan.added
 
 

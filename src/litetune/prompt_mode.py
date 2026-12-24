@@ -135,13 +135,21 @@ TURN_OPENINGS: dict[str, re.Pattern[str]] = {
     "<|start_header_id|>": re.compile(r"[a-z]+<\|end_header_id\|>"),
 }
 
+# Openings one family's template writes besides those above, read only for that family (a
+# `models.ModelRules.family`), so that every other family's prompts read as they always have:
+# SmolVLM2's writes ChatML's marker, the role capitalised and a colon after it
+# (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja).
+FAMILY_TURN_OPENINGS: dict[str, dict[str, re.Pattern[str]]] = {
+    "smolvlm2": {"<|im_start|>": re.compile(r"(?:System|User|Assistant):")},
+}
+
 # What may stand on a line before a turn marker a template wrote: nothing, white
 # space, or other special tokens -- a BOS (`<bos>`, `<|startoftext|>`) or the
 # token that closed the turn before (Llama 3's `<|eot_id|>`).
 _BEFORE_A_MARKER = re.compile(r"(?:\s|<[^<>\s]{1,40}>)*")
 
 
-def rendered_markers(prompt: str) -> tuple[str, ...]:
+def rendered_markers(prompt: str, family: str | None = None) -> tuple[str, ...]:
     """The turn markers in `prompt` that open a turn the way a chat template writes one.
 
     At the start of the prompt or of a line, after nothing but white space and
@@ -149,14 +157,20 @@ def rendered_markers(prompt: str) -> tuple[str, ...]:
     (`TURN_OPENINGS`). `say <|start_of_role|> in a sentence`, or a line that
     begins `<|im_start|> marks a message`, carries none. A whole turn quoted in
     a prompt, role and separator included, is not told from a rendered one.
+    `family`, the model's (`models.ModelRules.family`), adds its own openings
+    (`FAMILY_TURN_OPENINGS`); without one, or for a family with none, the table
+    above is all that is read.
     """
     found: list[str] = []
+    extra = FAMILY_TURN_OPENINGS.get(family or "", {})
     for marker, opening in TURN_OPENINGS.items():
+        also = extra.get(marker)
         start = prompt.find(marker)
         while start != -1:
             line_start = prompt.rfind("\n", 0, start) + 1
-            if _BEFORE_A_MARKER.fullmatch(prompt, line_start, start) and opening.match(
-                prompt, start + len(marker)
+            after = start + len(marker)
+            if _BEFORE_A_MARKER.fullmatch(prompt, line_start, start) and (
+                opening.match(prompt, after) or (also is not None and also.match(prompt, after))
             ):
                 found.append(marker)
                 break
@@ -164,14 +178,17 @@ def rendered_markers(prompt: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def marker_share(prompts: Sequence[str]) -> tuple[float, tuple[str, ...]]:
-    """Share of prompts already carrying a control token, and which ones were seen."""
+def marker_share(
+    prompts: Sequence[str], family: str | None = None
+) -> tuple[float, tuple[str, ...]]:
+    """Share of prompts already carrying a control token, and which ones were seen
+    (`rendered_markers`, with `family`'s openings)."""
     if not prompts:
         return 0.0, ()
     seen: list[str] = []
     hits = 0
     for prompt in prompts:
-        found = rendered_markers(prompt)
+        found = rendered_markers(prompt, family)
         if found:
             hits += 1
             seen.extend(m for m in found if m not in seen)
@@ -200,9 +217,10 @@ class PromptEvidence:
         return None
 
 
-def prompt_evidence(prompts: Sequence[str]) -> PromptEvidence:
-    """The one classification `verify` and `tune` both use, so they cannot drift apart."""
-    share, seen = marker_share(prompts)
+def prompt_evidence(prompts: Sequence[str], family: str | None = None) -> PromptEvidence:
+    """The one classification `verify` and `tune` both use, so they cannot drift apart.
+    `family`: the model's, whose own turn openings are read too (`FAMILY_TURN_OPENINGS`)."""
+    share, seen = marker_share(prompts, family)
     return PromptEvidence(share=share, markers=seen, count=len(prompts))
 
 
@@ -215,6 +233,7 @@ def resolve_prompt_mode(
     declared: PromptMode | None = None,
     contract: PromptMode | None = None,
     recorded: PromptMode | None = None,
+    family: str | None = None,
 ) -> PromptModeDecision:
     """Decide the mode this measurement runs in. The training record always wins.
 
@@ -225,7 +244,7 @@ def resolve_prompt_mode(
     contract the artifact shipped with, then the prompts themselves. The last is
     a heuristic and is labelled as one: a prompt that already contains
     `<start_of_turn>` was rendered by whoever wrote the split, and templating it
-    again double-wraps it.
+    again double-wraps it. `family` is the reference's (`prompt_evidence`).
     """
     if recorded is not None:
         for name, other in (("the declared mode", declared), ("the bundle contract", contract)):
@@ -260,7 +279,7 @@ def resolve_prompt_mode(
             ),
         )
 
-    evidence = prompt_evidence(prompts)
+    evidence = prompt_evidence(prompts, family)
     share, seen = evidence.share, evidence.markers
     found = ", ".join(seen) if seen else "none"
     if evidence.mode is PromptMode.PRERENDERED:

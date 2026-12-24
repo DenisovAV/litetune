@@ -80,17 +80,19 @@ from litetune.llm_audio import (
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
+    GEMMA4_E2B,
     IMAGE_FAMILY,
-    IMAGE_MODEL,
+    PICTURE_SPECS,
     PROCESSOR_FILES,
     TEMPLATE_FILE,
     TEMPLATE_REVISION,
     TEMPLATE_SHA256,
-    VISION_TOKENS,
     ImageRowError,
+    PictureSpec,
+    checkpoint_spec,
     frozen_problem,
-    in_image_family,
-    is_image_model,
+    image_family_spec,
+    picture_spec_for,
     split_media,
 )
 from litetune.lora import ADAPTER_RECORD
@@ -501,17 +503,35 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     """Why rows with a picture cannot be trained by this request, or `None`."""
     observed = {"model": request.model, "method": request.method, "prompt_mode": mode.value}
     reason = None
-    if not is_image_model(request.model):
+    spec = picture_spec_for(request.model)
+    if spec is None:
+        kin = image_family_spec(request.model)
         family = (
-            f" It is of {IMAGE_MODEL}'s family, and only that checkpoint's template, processor "
+            f" It is of {kin.model}'s family, and only that checkpoint's template, processor "
             "and budget are the ones this path was built and measured on; name it as "
-            f"--model {IMAGE_MODEL}"
-            if in_image_family(request.model)
+            f"--model {kin.model}"
+            if kin is not None
             else ""
         )
         reason = (
-            f"the split's rows carry a picture, and {request.model} is not {IMAGE_MODEL}, the "
-            f"one model litetune trains on pictures with text answers.{family}"
+            f"the split's rows carry a picture, and {request.model} is not "
+            f"{_picture_models()}, the "
+            f"{'one model' if len(PICTURE_SPECS) == 1 else 'models'} litetune trains on "
+            f"pictures with text answers.{family}"
+        )
+    elif spec is not GEMMA4_E2B and spec.model.casefold() != request.model.casefold():
+        # A checkpoint of litetune's own, which its record names `spec.model` the base of. The
+        # new checkpoint's record would name this one's path as its base, and every stage after
+        # `tune` reads a picture checkpoint's model through one record only
+        # (`llm_images.named_model`): `convert` would read it against Gemma 4 E2B's spec, with
+        # Gemma 4's flags and no vision extension, and once the first checkpoint moved, its
+        # record would not pass. Gemma 4 E2B, the spec a record without a model is read
+        # against, trains from its own checkpoints as it did.
+        reason = (
+            f"the split's rows carry a picture, and {request.model} is a checkpoint trained from "
+            f"{spec.model}, not {spec.model} itself. litetune trains {spec.name} on pictures "
+            f"from the base only, as the checkpoint it writes then records the base it was "
+            f"trained from; train again from --model {spec.model}"
         )
     elif request.method != "lora":
         reason = (
@@ -528,8 +548,8 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
         )
     elif request.declarations is not None:
         reason = (
-            "the split's rows carry a picture, and declarations were given. litetune trains Gemma "
-            "4 on pictures with text answers only, never with a tool list"
+            "the split's rows carry a picture, and declarations were given. litetune trains "
+            f"{spec.name} on pictures with text answers only, never with a tool list"
         )
     elif request.decision is not None:
         reason = (
@@ -544,6 +564,12 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     if reason is None:
         return None
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
+
+
+def _picture_models() -> str:
+    """The models litetune trains on pictures, as a refusal names them."""
+    names = [s.model for s in PICTURE_SPECS]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def _media_check_name(path: Path, media: tuple[str, ...]) -> str:
@@ -738,11 +764,14 @@ def _adapter_revision_refusal(request: TuneRequest) -> str | None:
     return None
 
 
-def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check:
+def _frozen_check(
+    metrics: TrainingMetrics | None, audio: bool = False, spec: PictureSpec = GEMMA4_E2B
+) -> Check:
     """Whether the run left every frozen tensor as the base's, from what the script compared.
 
     `audio`: the run trained audio clips, and its comparison is in the `audio`
-    record rather than the `images` one.
+    record rather than the `images` one. `spec`: the pictures' model, whose
+    `frozen_prefixes` the comparison must cover.
     """
     record = (metrics.audio if audio else metrics.images) if metrics is not None else None
     frozen = record.get("frozen") if isinstance(record, Mapping) else None
@@ -760,7 +789,7 @@ def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check
         "changed": list(frozen.get("changed") or [])[:20],
         "missing": list(frozen.get("missing") or [])[:20],
     }
-    problem = frozen_problem(frozen)
+    problem = frozen_problem(frozen, spec.frozen_prefixes)
     if problem is not None:
         return Check.failed(
             FROZEN_CHECK,
@@ -768,11 +797,16 @@ def _frozen_check(metrics: TrainingMetrics | None, audio: bool = False) -> Check
             f"{problem}. The bundle's {tower} encoder is exported from them",
             observed=observed,
         )
+    frozen_parts = (
+        "the vision and audio towers, their embedders and the token embeddings"
+        if spec is GEMMA4_E2B
+        else "the vision tower, the projector and the token embeddings"
+    )
     return Check.passed(
         FROZEN_CHECK,
-        f"all {checked} tensors of the vision and audio towers, their embedders and the token "
-        "embeddings hash the same in the model the merge started from (the training load, or "
-        "with --delivery adapter the float32 base reloaded) and after the merge",
+        f"all {checked} tensors of {frozen_parts} hash the same in the model the merge started "
+        "from (the training load, or with --delivery adapter the float32 base reloaded) and "
+        "after the merge",
         observed=observed,
     )
 
@@ -1502,6 +1536,246 @@ def epoch_schedule(epochs: float, n_examples: int, batch_size: int) -> list[tupl
     return schedule
 
 
+# Rendering a row with a picture as training does (`build_image_examples`), shared with the
+# GPTQ step (`int4_gptq.gptq_script`), which calibrates on the rows `tune` trained on.
+PICTURE_EXAMPLES_SOURCE = r'''
+
+# The processor's outputs that run along the token sequence, padded with zeros
+# (a text token) over the completion and the batch's padding.
+TOKEN_TYPE_KEYS = ("mm_token_type_ids", "token_type_ids")
+
+
+def sha256_of(data):
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def bundle_template(images, media="pictures"):
+    """The template the converted bundle carries: its bytes, their sha256, their revision.
+
+    `chat_template.jinja` of the repository the family's export rule names, at
+    the pinned revision, refused unless its bytes hash to the pinned sha256. Kept
+    beside the checkpoint, where `convert` hands the exporter the file itself.
+    `images` is the spec's `images` or `audio`, and `media` what its rows give. A spec that
+    carries the template's text (`template_text`, `llm_images.PictureSpec`) is given it, and
+    nothing is fetched; its bytes are held to the same sha256.
+    """
+    if images.get("template_text") is not None:
+        raw = images["template_text"].encode("utf-8")
+    else:
+        from huggingface_hub import hf_hub_download
+
+        path = Path(hf_hub_download(
+            repo_id=images["template_repo"], filename="chat_template.jinja",
+            revision=images["template_revision"],
+        ))
+        raw = path.read_bytes()
+    if sha256_of(raw) != images["template_sha256"]:
+        raise RunRefused(
+            "%s at %s hashes to %s, not the %s this litetune trains %s with"
+            % (images["template_repo"], images["template_revision"], sha256_of(raw),
+               images["template_sha256"], media)
+        )
+    return raw, sha256_of(raw), images["template_revision"]
+
+
+def picture_terminator(tok, template):
+    """What the bundle template puts after an answer, refused unless the probe shows it.
+
+    `turn_terminator` falls back to the tokenizer's EOS when the probe cannot be
+    rendered, and takes everything after the probe's last occurrence -- the
+    whole rendering, when the probe is not in it. For rows with a picture or an
+    audio clip both are refusals: the runtime renders this template and nothing
+    else.
+    """
+    probe = "\u0000LITETUNE_ANSWER\u0000"
+    rendered = tok.apply_chat_template(
+        [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
+        chat_template=template, tokenize=False, add_generation_prompt=False,
+    )
+    if rendered.count(probe) != 1:
+        raise RunRefused(
+            "the bundle template renders an answer %d times where once was asked, so what it "
+            "puts after one cannot be read off it" % rendered.count(probe)
+        )
+    ids = list(tok(rendered.split(probe)[-1], add_special_tokens=False)["input_ids"])
+    if not ids:
+        raise RunRefused("the bundle template puts nothing after an answer, so none would stop")
+    return ids, "chat_template"
+
+
+def build_image_examples(
+    tok, processor, rows, data_dir, max_seq_length, template, vision_tokens, images=None
+):
+    """One (input_ids, labels, inputs) per row: the picture and the prompt masked, the answer not.
+
+    The prompt is one user turn whose content is the picture and then the text,
+    rendered with `template` -- the bundle's -- and expanded by the processor,
+    which replaces the template's image placeholder with the picture's soft
+    tokens. `inputs` holds what else the processor returned for the model
+    (`pixel_values`, `image_position_ids`, `mm_token_type_ids`). The picture is
+    decoded from the bytes `prepare` copied, checked against the row's digest,
+    and resized to the spec's `picture_size` where `images` names one
+    (`picture_image`).
+    """
+    images = images or {}
+    terminator, terminator_source = picture_terminator(tok, template)
+    prefix = picture_answer_prefix(tok, template, images.get("answer_prefix", ""))
+    image_id = tok.convert_tokens_to_ids(images.get("image_token", "<|image|>"))
+    examples = []
+    soft = []
+    supervised = 0
+    total = 0
+    for row in rows:
+        line = row.get("source_line", "?")
+        data = (Path(data_dir) / row["image"]).read_bytes()
+        if sha256_of(data) != row["image_sha256"]:
+            raise RunRefused(
+                "the picture of the row on source line %s hashes to %s, not the %s the row "
+                "names; it changed after prepare wrote the split" % (
+                    line, sha256_of(data), row["image_sha256"])
+            )
+        picture = picture_image(data, images.get("picture_size"))
+        messages = [{"role": "user", "content": [
+            {"type": "image"}, {"type": "text", "text": row["prompt"]}]}]
+        text = processor_text(tok.apply_chat_template(
+            messages, chat_template=template, tokenize=False, add_generation_prompt=True
+        ), images)
+        enc = processor(text=text, images=[picture], return_tensors="pt", add_special_tokens=False)
+        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
+        count = prompt_ids.count(image_id)
+        if not 0 < count <= vision_tokens:
+            raise RunRefused(
+                "the row on source line %s became %d image tokens, where a picture is between "
+                "one and %d" % (line, count, vision_tokens)
+            )
+        soft.append(count)
+        completion_ids = list(
+            tok(prefix + row["completion"], add_special_tokens=False)["input_ids"]
+        )
+        completion_ids += list(terminator)
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > max_seq_length:
+            raise RunRefused(
+                "row on source line %s is %d tokens with its picture, over max_seq_length %d. "
+                "Truncating it would drop the supervised span; fix the row or raise the limit"
+                % (line, len(input_ids), max_seq_length)
+            )
+        inputs = {}
+        for key, value in enc.items():
+            if key in ("input_ids", "attention_mask"):
+                continue
+            if key in TOKEN_TYPE_KEYS:
+                # The prompt's; `image_inputs` pads it with zeros (a text token)
+                # to the batch's width, the completion included.
+                inputs[key] = [int(v) for v in value[0].tolist()]
+            else:
+                inputs[key] = value
+        supervised += len(completion_ids)
+        total += len(input_ids)
+        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
+    return examples, supervised, total, {
+        "ids": list(terminator),
+        "source": terminator_source,
+        "text": tok.decode(terminator) if terminator else "",
+        "call": None,
+    }, soft
+
+
+def processor_text(text, images):
+    """The template's rendering as the processor is given it: where the spec names the text
+    the template writes for an image part (`template_image`), that text replaced by the
+    processor's placeholder, which it expands into the same markers around the soft tokens
+    (`llm_images.SMOLVLM2_500M`). Refused unless the rendering holds it exactly once."""
+    written = images.get("template_image")
+    if not written:
+        return text
+    if text.count(written) != 1:
+        raise RunRefused(
+            "the bundle template wrote an image part %d times as %r, where one picture was "
+            "given" % (text.count(written), written)
+        )
+    return text.replace(written, images["image_token"])
+
+
+def picture_answer_prefix(tok, template, prefix):
+    """What the bundle template writes between its generation prompt and an answer, as the
+    spec names it (`answer_prefix`); refused unless the template writes exactly that.
+
+    Empty for a spec that names none, and then nothing is asked of the template.
+    """
+    if not prefix:
+        return ""
+    probe = "\u0000LITETUNE_ANSWER\u0000"
+    asked = tok.apply_chat_template(
+        [{"role": "user", "content": "x"}],
+        chat_template=template, tokenize=False, add_generation_prompt=True,
+    )
+    rendered = tok.apply_chat_template(
+        [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
+        chat_template=template, tokenize=False, add_generation_prompt=False,
+    )
+    if not rendered.startswith(asked + prefix + probe):
+        raise RunRefused(
+            "the bundle template does not write %r between its generation prompt and an answer: "
+            "it renders %r after %r" % (prefix, rendered[len(asked):][:80], asked[-80:])
+        )
+    return prefix
+
+
+def picture_image(data, size=None):
+    """A picture's bytes decoded to RGB; resized straight to `size` (`[width, height]`),
+    bilinear, where one is given -- what LiteRT-LM's image preprocessor does to a picture
+    for a bundle whose metadata fixes its size (`llm_images.LFM25_VL_450M`)."""
+    import io
+
+    from PIL import Image
+
+    picture = Image.open(io.BytesIO(data))
+    picture.load()
+    picture = picture.convert("RGB")
+    if size:
+        picture = picture.resize((int(size[0]), int(size[1])), Image.BILINEAR)
+    return picture
+
+
+def set_processor(processor, settings):
+    """Set each of `settings` on the image processor, refused where it does not keep one."""
+    for name, value in settings.items():
+        setattr(processor.image_processor, name, value)
+        kept = getattr(processor.image_processor, name)
+        if kept != value:
+            raise RunRefused("the processor kept %s %r where %r was set" % (name, kept, value))
+
+
+def auto_model_class(spec):
+    """The transformers auto class the run loads its model with: `AutoModelForCausalLM`
+    unless the spec names another (`ModelRules.auto_model`,
+    `llm_images.PictureSpec.script`)."""
+    import transformers
+
+    return getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
+
+
+def image_inputs(chunk, width, torch, dtype):
+    """The processor's inputs for a batch of picture or audio examples, padded to `width`; `{}`
+    for text."""
+    if len(chunk[0]) < 3:
+        return {}
+    out = {}
+    for key in chunk[0][2]:
+        if key in TOKEN_TYPE_KEYS:
+            out[key] = torch.tensor(
+                [ex[2][key] + [0] * (width - len(ex[2][key])) for ex in chunk], dtype=torch.long
+            )
+        else:
+            value = torch.cat([ex[2][key] for ex in chunk], dim=0)
+            out[key] = value.to(dtype) if value.is_floating_point() else value
+    return out
+'''
+
+
 _TRAIN_SCRIPT = (
     r'''
 """Supervised fine-tuning with the loss masked to the completion.
@@ -1589,160 +1863,8 @@ def training_device(torch, given=None):
     return "cuda" if torch.cuda.is_available() else "cpu"
 '''
     + EXAMPLES_SOURCE
+    + PICTURE_EXAMPLES_SOURCE
     + r'''
-
-# The processor's outputs that run along the token sequence, padded with zeros
-# (a text token) over the completion and the batch's padding.
-TOKEN_TYPE_KEYS = ("mm_token_type_ids", "token_type_ids")
-
-
-def sha256_of(data):
-    import hashlib
-
-    return hashlib.sha256(data).hexdigest()
-
-
-def bundle_template(images, media="pictures"):
-    """The template the converted bundle carries: its bytes, their sha256, their revision.
-
-    `chat_template.jinja` of the repository the family's export rule names, at
-    the pinned revision, refused unless its bytes hash to the pinned sha256. Kept
-    beside the checkpoint, where `convert` hands the exporter the file itself.
-    `images` is the spec's `images` or `audio`, and `media` what its rows give.
-    """
-    from huggingface_hub import hf_hub_download
-
-    path = Path(hf_hub_download(
-        repo_id=images["template_repo"], filename="chat_template.jinja",
-        revision=images["template_revision"],
-    ))
-    raw = path.read_bytes()
-    if sha256_of(raw) != images["template_sha256"]:
-        raise RunRefused(
-            "%s at %s hashes to %s, not the %s this litetune trains %s with"
-            % (images["template_repo"], images["template_revision"], sha256_of(raw),
-               images["template_sha256"], media)
-        )
-    return raw, sha256_of(raw), images["template_revision"]
-
-
-def picture_terminator(tok, template):
-    """What the bundle template puts after an answer, refused unless the probe shows it.
-
-    `turn_terminator` falls back to the tokenizer's EOS when the probe cannot be
-    rendered, and takes everything after the probe's last occurrence -- the
-    whole rendering, when the probe is not in it. For rows with a picture or an
-    audio clip both are refusals: the runtime renders this template and nothing
-    else.
-    """
-    probe = "\u0000LITETUNE_ANSWER\u0000"
-    rendered = tok.apply_chat_template(
-        [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
-        chat_template=template, tokenize=False, add_generation_prompt=False,
-    )
-    if rendered.count(probe) != 1:
-        raise RunRefused(
-            "the bundle template renders an answer %d times where once was asked, so what it "
-            "puts after one cannot be read off it" % rendered.count(probe)
-        )
-    ids = list(tok(rendered.split(probe)[-1], add_special_tokens=False)["input_ids"])
-    if not ids:
-        raise RunRefused("the bundle template puts nothing after an answer, so none would stop")
-    return ids, "chat_template"
-
-
-def build_image_examples(tok, processor, rows, data_dir, max_seq_length, template, vision_tokens):
-    """One (input_ids, labels, inputs) per row: the picture and the prompt masked, the answer not.
-
-    The prompt is one user turn whose content is the picture and then the text,
-    rendered with `template` -- the bundle's -- and expanded by the processor,
-    which replaces the template's image placeholder with the picture's soft
-    tokens. `inputs` holds what else the processor returned for the model
-    (`pixel_values`, `image_position_ids`, `mm_token_type_ids`). The picture is
-    decoded from the bytes `prepare` copied, checked against the row's digest.
-    """
-    import io
-
-    from PIL import Image
-
-    terminator, terminator_source = picture_terminator(tok, template)
-    image_id = tok.convert_tokens_to_ids("<|image|>")
-    examples = []
-    soft = []
-    supervised = 0
-    total = 0
-    for row in rows:
-        line = row.get("source_line", "?")
-        data = (Path(data_dir) / row["image"]).read_bytes()
-        if sha256_of(data) != row["image_sha256"]:
-            raise RunRefused(
-                "the picture of the row on source line %s hashes to %s, not the %s the row "
-                "names; it changed after prepare wrote the split" % (
-                    line, sha256_of(data), row["image_sha256"])
-            )
-        picture = Image.open(io.BytesIO(data))
-        picture.load()
-        picture = picture.convert("RGB")
-        messages = [{"role": "user", "content": [
-            {"type": "image"}, {"type": "text", "text": row["prompt"]}]}]
-        text = tok.apply_chat_template(
-            messages, chat_template=template, tokenize=False, add_generation_prompt=True
-        )
-        enc = processor(text=text, images=[picture], return_tensors="pt", add_special_tokens=False)
-        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
-        count = prompt_ids.count(image_id)
-        if not 0 < count <= vision_tokens:
-            raise RunRefused(
-                "the row on source line %s became %d image tokens, where a picture is between "
-                "one and %d" % (line, count, vision_tokens)
-            )
-        soft.append(count)
-        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
-        completion_ids += list(terminator)
-        input_ids = prompt_ids + completion_ids
-        if len(input_ids) > max_seq_length:
-            raise RunRefused(
-                "row on source line %s is %d tokens with its picture, over max_seq_length %d. "
-                "Truncating it would drop the supervised span; fix the row or raise the limit"
-                % (line, len(input_ids), max_seq_length)
-            )
-        inputs = {}
-        for key, value in enc.items():
-            if key in ("input_ids", "attention_mask"):
-                continue
-            if key in TOKEN_TYPE_KEYS:
-                # The prompt's; `image_inputs` pads it with zeros (a text token)
-                # to the batch's width, the completion included.
-                inputs[key] = [int(v) for v in value[0].tolist()]
-            else:
-                inputs[key] = value
-        supervised += len(completion_ids)
-        total += len(input_ids)
-        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
-    return examples, supervised, total, {
-        "ids": list(terminator),
-        "source": terminator_source,
-        "text": tok.decode(terminator) if terminator else "",
-        "call": None,
-    }, soft
-
-
-def image_inputs(chunk, width, torch, dtype):
-    """The processor's inputs for a batch of picture or audio examples, padded to `width`; `{}`
-    for text."""
-    if len(chunk[0]) < 3:
-        return {}
-    out = {}
-    for key in chunk[0][2]:
-        if key in TOKEN_TYPE_KEYS:
-            out[key] = torch.tensor(
-                [ex[2][key] + [0] * (width - len(ex[2][key])) for ex in chunk], dtype=torch.long
-            )
-        else:
-            value = torch.cat([ex[2][key] for ex in chunk], dim=0)
-            out[key] = value.to(dtype) if value.is_floating_point() else value
-    return out
-
 
 def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
     """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
@@ -2421,15 +2543,18 @@ def main() -> int:
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(spec["model"], **from_kwargs)
-        processor.image_processor.max_soft_tokens = images["vision_tokens"]
-        if processor.image_processor.max_soft_tokens != images["vision_tokens"]:
-            raise RunRefused(
-                "the processor kept max_soft_tokens %r where %r was set"
-                % (processor.image_processor.max_soft_tokens, images["vision_tokens"])
-            )
+        set_processor(
+            processor,
+            images.get("processor_settings") or {"max_soft_tokens": images["vision_tokens"]},
+        )
         tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"], **from_kwargs)
+        if spec.get("chat_template"):
+            # The template the family's rows with declarations train through, in place of
+            # the checkpoint's own (`ModelRules.declarations_train_template`); the
+            # checkpoint written below carries it as its own.
+            tok.chat_template = spec["chat_template"]
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if pad_id is None:
         raise RunRefused("the tokenizer has neither a pad token nor an eos token to pad with")
@@ -2447,7 +2572,7 @@ def main() -> int:
         template_raw, template_sha256, template_revision = bundle_template(images)
         examples, supervised, total, terminator, soft = build_image_examples(
             tok, processor, rows, Path(spec["data"]).parent, spec["max_seq_length"],
-            template_raw.decode("utf-8"), images["vision_tokens"],
+            template_raw.decode("utf-8"), images["vision_tokens"], images,
         )
     elif audio:
         template_raw, template_sha256, template_revision = bundle_template(audio, "audio clips")
@@ -2468,10 +2593,11 @@ def main() -> int:
     masked = sum(1 for example in examples for label in example[1] if label == IGNORE_INDEX)
 
     quantized = bool(spec.get("quantization"))
+    model_class = auto_model_class(spec)
     if quantized:
-        model = load_quantized_base(AutoModelForCausalLM, spec, torch, **from_kwargs)
+        model = load_quantized_base(model_class, spec, torch, **from_kwargs)
     else:
-        model = AutoModelForCausalLM.from_pretrained(
+        model = model_class.from_pretrained(
             spec["model"],
             dtype=getattr(torch, spec["dtype"]),
             attn_implementation=spec["attn_implementation"],
@@ -2508,7 +2634,10 @@ def main() -> int:
         if p
     ]
     base = base_identity(model, spec["model"], written) if spec.get("checkpoint") else None
-    if images and getattr(getattr(model, "model", None), "vision_tower", None) is None:
+    # The module the spec names the vision tower (`vision_module`, SmolVLM2's `vision_model`),
+    # `vision_tower` where it names none.
+    tower = images.get("vision_module", "vision_tower") if images else None
+    if images and getattr(getattr(model, "model", None), tower, None) is None:
         raise RunRefused(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
@@ -2893,7 +3022,7 @@ def main() -> int:
                 torch.mps.empty_cache()
             # At the commit the training load resolved to and the records name: a Hub id
             # loaded again by `main` could have moved since.
-            base = AutoModelForCausalLM.from_pretrained(
+            base = model_class.from_pretrained(
                 spec["model"],
                 dtype=torch.float32,
                 attn_implementation=spec["attn_implementation"],
@@ -2912,7 +3041,7 @@ def main() -> int:
             del optimiser
             # The revision trained on, as above: a Hub id's `main` may have moved since.
             merged, quantization_record = merge_into_dequantized_base(
-                AutoModelForCausalLM,
+                model_class,
                 spec,
                 model,
                 adapter_dir,
@@ -3259,15 +3388,17 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 
 
-def _mixed_split_fix(prompts: Sequence[str], where: Sequence[str] | None) -> str:
+def _mixed_split_fix(
+    prompts: Sequence[str], where: Sequence[str] | None, family: str | None = None
+) -> str:
     """How to make a split that mixes rendered and bare prompts one convention, naming rows.
 
     `where` names each prompt's row (`path:line`); without it the rows are
     counted from one.
     """
     names = list(where) if where is not None else [f"row {i}" for i in range(1, len(prompts) + 1)]
-    rendered = [names[i] for i, p in enumerate(prompts) if rendered_markers(p)]
-    bare = [names[i] for i, p in enumerate(prompts) if not rendered_markers(p)]
+    rendered = [names[i] for i, p in enumerate(prompts) if rendered_markers(p, family)]
+    bare = [names[i] for i, p in enumerate(prompts) if not rendered_markers(p, family)]
     return (
         f"{len(rendered)} prompt(s) carry control tokens, the first at {rendered[0]}, and "
         f"{len(bare)} do not, the first at {bare[0]}. Render every prompt the same way: take the "
@@ -3282,6 +3413,7 @@ def decide_prompt_mode(
     declared: PromptMode | None,
     force: bool = False,
     where: Sequence[str] | None = None,
+    family: str | None = None,
 ) -> PromptModeDecision:
     """Which convention this run trains under. Raises `TuneError` rather than guess.
 
@@ -3296,9 +3428,10 @@ def decide_prompt_mode(
     runtime_rendered wraps the rendered ones in the template a second time. The
     check reads turn markers in the prompts (`rendered_markers`); it cannot see
     how an application will call the model, which is what `force` is for.
-    `where` names each prompt's row in a refusal (`path:line`).
+    `where` names each prompt's row in a refusal (`path:line`). `family` is the
+    model's, whose own turn openings are read too (`prompt_mode.FAMILY_TURN_OPENINGS`).
     """
-    evidence = prompt_evidence(prompts)
+    evidence = prompt_evidence(prompts, family)
     found = ", ".join(evidence.markers) if evidence.markers else "none"
     observed = (
         f"{evidence.share:.0%} of {evidence.count} training prompts contain control tokens "
@@ -3307,7 +3440,7 @@ def decide_prompt_mode(
 
     # Row by row, not by share: one rendered prompt among nine bare ones trains
     # twice-wrapped under runtime_rendered all the same.
-    rendered_rows = sum(1 for prompt in prompts if rendered_markers(prompt))
+    rendered_rows = sum(1 for prompt in prompts if rendered_markers(prompt, family))
     mixed_split = 0 < rendered_rows < len(prompts)
     unanimous = PromptMode.PRERENDERED if rendered_rows else PromptMode.RUNTIME_RENDERED
 
@@ -3331,7 +3464,7 @@ def decide_prompt_mode(
             raise TuneError(
                 f"{observed}: the split mixes rendered prompts and bare text, so no single prompt "
                 "mode fits it and litetune will not guess one for a training run. "
-                f"{_mixed_split_fix(prompts, where)}"
+                f"{_mixed_split_fix(prompts, where, family)}"
             )
         if unanimous is PromptMode.PRERENDERED:
             reason = "they were rendered before training, so the runtime must not template them"
@@ -3352,7 +3485,7 @@ def decide_prompt_mode(
         if not force:
             raise TuneError(
                 f"{declared.value} was declared, but {observed}: the split mixes rendered prompts "
-                f"and bare text, and {mixed}. {_mixed_split_fix(prompts, where)}. Pass "
+                f"and bare text, and {mixed}. {_mixed_split_fix(prompts, where, family)}. Pass "
                 f"{FORCE_PROMPT_MODE_FLAG} only if the application really sends both"
             )
         return decided(
@@ -3722,6 +3855,10 @@ class TuneRequest:
             # is still something to do about it.
             "lora_container": lora_container,
             **({"lora_attention_scoped": True} if self.attention_scoped else {}),
+            # The auto class the family's checkpoint loads with, where it is not
+            # AutoModelForCausalLM (`ModelRules.auto_model`). Absent for every other
+            # family, whose spec and checkpoint manifest stay what they were.
+            **({"auto_model": auto_model} if (auto_model := self.auto_model) else {}),
             "dtype": dtype.dtype,
             "dtype_source": dtype.source,
             "attn_implementation": self.attn_implementation,
@@ -3769,6 +3906,20 @@ class TuneRequest:
                 and decision.mode is PromptMode.RUNTIME_RENDERED
                 else None
             ),
+            # The template a run with declarations renders its rows through, where the
+            # family's rule names one in place of the checkpoint's own
+            # (`ModelRules.declarations_train_template`). Absent for every other run.
+            **(
+                {"chat_template": chat_template}
+                if (
+                    declarations is not None
+                    and decision is not None
+                    and decision.mode is PromptMode.RUNTIME_RENDERED
+                    and (chat_template := models.declarations_train_template_text(self.model))
+                    is not None
+                )
+                else {}
+            ),
             # What the chat template is handed as `enable_thinking` when it renders
             # a prompt, where the family's rule sets one (`ModelRules.enable_thinking`):
             # the serving runtime is asked for the same. Only in `runtime_rendered`,
@@ -3809,18 +3960,34 @@ class TuneRequest:
             "mps_out_of_memory": dict(mps_out_of_memory) if mps_out_of_memory is not None else None,
         }
 
+    @property
+    def auto_model(self) -> str | None:
+        """The family's `ModelRules.auto_model`, or `None`."""
+        rules = models.identify(self.model)
+        return rules.auto_model if rules is not None else None
+
     def picture_spec(self) -> dict[str, Any] | None:
-        """What the script needs to train rows with a picture; `None` for a text run."""
+        """What the script needs to train rows with a picture; `None` for a text run.
+
+        The model's `llm_images.PictureSpec`, and its `script` settings where it
+        has any: a Gemma 4 E2B run's is what it always was.
+        """
         if not self.trains_pictures:
             return None
+        spec = checkpoint_spec(self.model)
         return {
-            "vision_tokens": VISION_TOKENS,
-            "template_repo": bundle_template_repo(self.model),
-            "template_revision": TEMPLATE_REVISION,
-            "template_sha256": TEMPLATE_SHA256,
+            "vision_tokens": spec.vision_tokens,
+            "template_repo": spec.template_source or bundle_template_repo(self.model),
+            # Only where the spec carries the template itself, so that the other specs are
+            # what they were.
+            **({"template_text": spec.template_text} if spec.template_text is not None else {}),
+            "template_revision": spec.template_revision,
+            # Gemma 4 E2B's is `TEMPLATE_SHA256`, the constant `audio_spec` gives too.
+            "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
             "template_file": TEMPLATE_FILE,
             "processor_files": list(PROCESSOR_FILES),
-            "frozen_prefixes": list(FROZEN_PREFIXES),
+            "frozen_prefixes": list(spec.frozen_prefixes),
+            **{key: value for key, value in spec.script.items()},
         }
 
     def audio_spec(self) -> dict[str, Any] | None:
@@ -5328,6 +5495,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             request.prompt_mode,
             force=request.force_prompt_mode,
             where=[f"{request.data}:{row.lineno}" for row in rows],
+            family=rules.family if (rules := identify(request.model)) is not None else None,
         )
     except (TuneError, PrepareError, OSError) as exc:
         # Unchecked, as the output directory's refusal is: litetune refused to
@@ -5473,15 +5641,16 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             return _refused(result, events, refusal)
         request = replace(request, env=request.vision_env, trains_pictures=True)
         result.request = request
+        tokens = checkpoint_spec(request.model).vision_tokens
         seen = Check.passed(
             IMAGES_CHECK,
             f"{len(pictures)} rows, {len({p.sha256 for p in pictures})} pictures, each the bytes "
-            f"`prepare` copied; trained in {request.env.name} at {VISION_TOKENS} soft tokens per "
+            f"`prepare` copied; trained in {request.env.name} at {tokens} soft tokens per "
             "picture, on the bundle's template",
             observed={
                 "rows": len(pictures),
                 "pictures": len({p.sha256 for p in pictures}),
-                "vision_tokens": VISION_TOKENS,
+                "vision_tokens": tokens,
                 "environment": request.env.name,
             },
         )
@@ -6648,7 +6817,9 @@ def _train(
             _merge_check(request, result, events, finished=training.outcome is Outcome.PASSED)
         )
     if request.trains_pictures and result.model_dir is not None:
-        frozen = result.checks.add(_frozen_check(result.metrics))
+        frozen = result.checks.add(
+            _frozen_check(result.metrics, spec=checkpoint_spec(request.model))
+        )
         events.check(frozen)
     if request.trains_audio and result.model_dir is not None:
         frozen = result.checks.add(_frozen_check(result.metrics, audio=True))

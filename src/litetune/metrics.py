@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -1994,6 +1996,30 @@ TERMINATORS = (
     "<|tool_response>",
 )
 
+# Markers one family's generations end with besides `TERMINATORS`, read only while that
+# family's run is scored (`terminators_of`), so that every other family's generations are
+# scored as they always were: SmolVLM2's template closes a turn with `<end_of_utterance>`, and
+# its generation config's EOS is it.
+FAMILY_TERMINATORS: Mapping[str, tuple[str, ...]] = {"smolvlm2": ("<end_of_utterance>",)}
+_FAMILY: ContextVar[str | None] = ContextVar("litetune_scored_family", default=None)
+
+
+@contextmanager
+def terminators_of(family: str | None) -> Iterator[tuple[str, ...]]:
+    """Score generations of `family` (a `models.ModelRules.family`) while inside: its own
+    markers (`FAMILY_TERMINATORS`) end an answer as `TERMINATORS` do. `verify` holds a run's
+    scoring to its reference's family."""
+    token = _FAMILY.set(family)
+    try:
+        yield active_terminators()
+    finally:
+        _FAMILY.reset(token)
+
+
+def active_terminators() -> tuple[str, ...]:
+    """`TERMINATORS`, and the markers of the family being scored (`terminators_of`)."""
+    return TERMINATORS + FAMILY_TERMINATORS.get(_FAMILY.get() or "", ())
+
 
 # The markers reasoning is enclosed in, in the two shapes observed on 2026-09-14:
 # a conversation's thought channel arrives between `[thought]` and `[/thought]`
@@ -2080,9 +2106,10 @@ def _strip_terminators(text: str) -> tuple[str, tuple[str, ...]]:
     out = text.strip()
     removed: list[str] = []
     changed = True
+    terminators = active_terminators()
     while changed:
         changed = False
-        for token in TERMINATORS:
+        for token in terminators:
             if out.endswith(token):
                 out = out[: -len(token)].strip()
                 removed.append(token)

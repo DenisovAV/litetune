@@ -145,7 +145,10 @@ class FakeRun:
     def _build(self, args) -> subprocess.CompletedProcess:
         if self.builder_raises is not None:
             raise self.builder_raises
-        flags = dict(zip(args[3::2], args[4::2], strict=True))
+        # The flags up to the builder's `-c` pair up; `--extra_options` takes a list after them.
+        # (Qwen 3.5's launcher is `python -c <code>`, whose `-c` comes first.)
+        head = args[3 : args.index("-c", 3) + 2]
+        flags = dict(zip(head[::2], head[1::2], strict=True))
         out = Path(flags["-o"])
         if not self.builder_writes_nothing:
             out.mkdir(parents=True)
@@ -679,6 +682,38 @@ def test_the_provider_is_read_off_genai_config(tmp_path, config, provider):
 )
 def test_a_genai_config_of_the_wrong_shape_has_no_provider(tmp_path, config):
     assert onnx_convert.provider_of(_genai(tmp_path, config)) is None
+
+
+def _sessions(**options: Any) -> dict[str, Any]:
+    return {
+        "model": {
+            name: {"session_options": {"provider_options": value}}
+            for name, value in options.items()
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "config, provider",
+    [
+        (_sessions(decoder=[{"webgpu": {}}], vision=[{"webgpu": {"a": "1"}}]), "webgpu"),
+        (_sessions(decoder=[], vision=[], embedding=[]), "cpu"),
+        (_sessions(decoder=[{"webgpu": {}}], vision=[]), None),
+        (_sessions(decoder=[], embedding=[{"cuda": {}}]), None),
+        (_sessions(decoder=[], speech=[{"dml": {}}]), None),
+        (_sessions(decoder=[], vision="x"), None),
+    ],
+)
+def test_every_session_opens_on_the_provider_the_folder_is_named_for(tmp_path, config, provider):
+    # The runtime opens the vision, embedding and speech graphs on their own sections'
+    # providers: a folder whose vision runs on the CPU is not a WebGPU folder.
+    assert onnx_convert.provider_of(_genai(tmp_path, config)) == provider
+
+
+def test_the_sessions_providers_are_named_one_by_one(tmp_path):
+    folder = _genai(tmp_path, _sessions(decoder=[{"webgpu": {}}], vision=[]))
+    assert onnx_convert.session_providers(folder) == {"decoder": "webgpu", "vision": "cpu"}
+    assert onnx_convert._sessions_said(folder) == "different providers: decoder webgpu, vision cpu"
 
 
 def test_a_folder_without_genai_config_has_no_provider(tmp_path):
@@ -2022,3 +2057,324 @@ def test_a_qwen35_whose_text_config_is_another_size_is_refused(run, tmp_path):
         "model_type": "qwen3_5_text", "hidden_size": 2560, "num_hidden_layers": 32}}  # fmt: skip
     model = _checkpoint(tmp_path, None, name="Qwen3.5-0.8B", config=config)
     _refused(run, run_onnx_export(_request(model, tmp_path)), "it is not that model")
+
+
+# ---------------------------------------------------------------------------
+# LFM2.5-VL: a folder that takes a picture
+# ---------------------------------------------------------------------------
+
+VL = "LiquidAI/LFM2.5-VL-450M"
+VL_CONFIG = {
+    "model_type": "lfm2_vl",
+    "text_config": {"model_type": "lfm2", "hidden_size": 1024, "num_hidden_layers": 16},
+    "vision_config": {"hidden_size": 768, "num_hidden_layers": 12},
+}
+
+
+def _processor(smart_resize: int = 1, resizes: int = 1) -> dict[str, Any]:
+    """The processor_config.json builders/lfm2_vl.py writes (onnxruntime-genai 0.20.0)."""
+    resize = {
+        "operation": {
+            "name": "resize",
+            "type": "Resize",
+            "attrs": {
+                "height": 512,
+                "width": 512,
+                "interpolation": "LINEAR",
+                "smart_resize": smart_resize,
+                "min_pixels": 65536,
+                "max_pixels": 262144,
+                "patch_size": 16,
+                "merge_size": 2,
+            },
+        }
+    }
+    decode = {"operation": {"name": "decode_image", "type": "DecodeImage"}}
+    return {
+        "processor": {
+            "name": "lfm2_vl_image_processor",
+            "transforms": [decode] + [resize] * resizes,
+        }
+    }
+
+
+def _vl_build(
+    graphs: tuple[str, ...] = ("vision.onnx", "embeddings.onnx"),
+    vision: Any = "default",
+    processor: Any = "default",
+) -> Callable[[Path], None]:
+    """What the builder adds for an lfm2_vl checkpoint given exclude_embeds=true."""
+
+    def build(out: Path) -> None:
+        for name in graphs:
+            (out / name).write_bytes(b"graph")
+        config = json.loads((out / GENAI_CONFIG).read_text(encoding="utf-8"))
+        config["model"]["type"] = "lfm2_vl"
+        if vision == "default":
+            # On the decoder's provider, as onnxruntime-genai 0.20.0's builder writes it.
+            config["model"]["vision"] = {
+                "filename": "vision.onnx",
+                "config_filename": "processor_config.json",
+                "session_options": config["model"]["decoder"].get("session_options", {}),
+            }
+        elif vision is not None:
+            config["model"]["vision"] = vision
+        (out / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+        written = _processor() if processor == "default" else processor
+        if written is not None:
+            (out / "processor_config.json").write_text(
+                written if isinstance(written, str) else json.dumps(written), encoding="utf-8"
+            )
+
+    return build
+
+
+def _vl_checkpoint(tmp_path: Path, config: dict[str, Any] | None = None) -> Path:
+    return _checkpoint(tmp_path, _record(base_model=VL), config=config or VL_CONFIG)
+
+
+def test_a_family_s_builder_options_go_in_one_list_with_the_recipes():
+    assert onnx_convert.builder_options("fp32", "lfm2.5-vl") == (
+        "--extra_options",
+        "exclude_embeds=true",
+    )
+    assert onnx_convert.builder_options("int4", "lfm2.5-vl") == (
+        "--extra_options",
+        "algo_config=k_quant_last",
+        "exclude_embeds=true",
+    )
+    for family in (None, "gemma-3-text", "lfm2.5", "qwen-2.5"):
+        assert onnx_convert.builder_options("fp32", family) == ()
+        assert onnx_convert.builder_options("int4", family) == (
+            "--extra_options",
+            *onnx_convert.RECIPE_OPTIONS["int4"],
+        )
+
+
+def test_only_the_picture_families_and_qwen_35_have_options_of_their_own():
+    assert dict(onnx_convert.FAMILY_OPTIONS) == {
+        "qwen-3.5": ("exclude_mtp=true",),
+        "lfm2.5-vl": ("exclude_embeds=true",),
+        "smolvlm2": ("exclude_embeds=true",),
+        "internvl3": ("exclude_embeds=true",),
+    }
+    assert dict(onnx_convert.PICTURE_SIZES) == {
+        "lfm2.5-vl": (512, 512),
+        "smolvlm2": (512, 512),
+        "internvl3": (448, 448),
+    }
+
+
+def test_the_picture_size_is_the_one_tune_and_the_bundle_use():
+    from litetune.llm_images import LFM25_VL_450M
+
+    fields = LFM25_VL_450M.bundle_image_fields
+    assert onnx_convert.PICTURE_SIZES[LFM25_VL_450M.family] == (
+        fields["image_tensor_height"],
+        fields["image_tensor_width"],
+    )
+
+
+@pytest.mark.parametrize("recipe", ["fp32", "int4"])
+def test_an_lfm2_5_vl_checkpoint_is_built_with_its_vision_model_and_a_straight_resize(
+    run, tmp_path, recipe
+):
+    run.on_build = _vl_build()
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path, recipes=(recipe,)))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert result.family == "lfm2.5-vl"
+    options = list(onnx_convert.builder_options(recipe, "lfm2.5-vl"))
+    for build in run.builds:
+        assert build["argv"][-len(options) :] == options
+        assert build["argv"].count("--extra_options") == 1
+    variant = f"cpu-{recipe}"
+    folder = tmp_path / "out" / variant
+    resize = json.loads((folder / "processor_config.json").read_text(encoding="utf-8"))[
+        "processor"
+    ]["transforms"][1]["operation"]["attrs"]
+    assert resize["smart_resize"] == 0 and (resize["height"], resize["width"]) == (512, 512)
+    assert onnx_convert.picture_size_of(folder) == (512, 512)
+    report, _ = _report(tmp_path, variant)
+    assert report["builder"]["options"] == options
+    assert report["builder"]["argv"][-len(options) :] == options
+    assert (
+        report["files"]["processor_config.json"]
+        == (folder_digests(folder)[0].as_dict()["processor_config.json"])
+    )
+    assert _checks(result)[f"onnx pictures {variant}"] == "passed"
+    assert "512 x 512, straight" in _detail_of(result, f"onnx pictures {variant}")
+    assert "exclude_embeds=true" in _detail_of(result, f"onnx build {variant}")
+
+
+def test_no_other_family_gets_the_picture_check_or_options(run, tmp_path):
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert not any(name.startswith("onnx pictures") for name in _checks(result))
+    assert all("--extra_options" not in b["argv"] for b in run.builds)
+
+
+@pytest.mark.parametrize(
+    "build, said",
+    [
+        (_vl_build(graphs=("embeddings.onnx",)), "wrote no vision.onnx"),
+        (_vl_build(graphs=("vision.onnx",)), "wrote no embeddings.onnx"),
+        (_vl_build(processor=None), "wrote no processor_config.json"),
+        (_vl_build(vision=None), "names no vision model"),
+        (_vl_build(vision={"config_filename": "other.json"}), "names no vision model"),
+        (_vl_build(processor="not json"), "could not be read"),
+        (_vl_build(processor=_processor(resizes=2)), "2 Resize steps"),
+        (_vl_build(processor={"processor": {}}), "could not be read"),
+    ],
+)
+def test_a_vl_folder_without_what_a_picture_needs_fails_and_publishes_nothing(
+    run, tmp_path, build, said
+):
+    run.on_build = build
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED, result.as_dict()
+    assert _checks(result)["onnx pictures cpu-fp32"] == "failed"
+    assert said in _detail_of(result, "onnx pictures cpu-fp32")
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+def test_a_vl_folder_whose_vision_opens_on_another_provider_fails(run, tmp_path):
+    vision = {
+        "filename": "vision.onnx",
+        "config_filename": "processor_config.json",
+        "session_options": {"provider_options": [{"webgpu": {}}]},
+    }
+    run.on_build = _vl_build(vision=vision)
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED, result.as_dict()
+    assert _checks(result)["onnx build cpu-fp32"] == "failed"
+    assert _detail_of(result, "onnx build cpu-fp32").endswith(
+        "opens the session on different providers: decoder cpu, vision webgpu"
+    )
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+def test_a_run_without_int4_tuned_reads_no_tuning_records(run, tmp_path, monkeypatch):
+    # `tuning_env` reads the records of the checkpoint's training; a run that tunes nothing
+    # has no reason to, and a record it cannot read is no reason to stop it.
+    def unread(self):
+        raise AssertionError("tuning_env was read by a run without int4-tuned")
+
+    monkeypatch.setattr(onnx_convert.OnnxExportRequest, "tuning_env", property(unread))
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_vl_checkpoint_is_sized_by_its_text_config(run, tmp_path):
+    config = {**VL_CONFIG, "text_config": {"hidden_size": 2048, "num_hidden_layers": 16}}
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path, config), tmp_path))
+    _refused(run, result, "hidden_size 2048, 16 layers")
+    # The vision tower's shape at the top level is not what is compared.
+    top = {"model_type": "lfm2_vl", "hidden_size": 1024, "num_hidden_layers": 16}
+    assert (
+        onnx_convert.config_refusal(_vl_checkpoint(tmp_path / "top", top), _vl_size()) is not None
+    )
+
+
+def _vl_size() -> onnx_convert.Size:
+    size = onnx_convert.size_of(VL)
+    assert size is not None and size.text_config == "text_config"
+    return size
+
+
+def test_a_text_model_is_still_sized_at_the_top_level(tmp_path):
+    size = onnx_convert.size_of(GEMMA)
+    assert size is not None and size.text_config is None
+    model = _checkpoint(tmp_path, None, config={**GEMMA_CONFIG, "text_config": {}})
+    assert onnx_convert.config_refusal(model, size) is None
+
+
+@pytest.mark.parametrize(
+    "attrs, size",
+    [
+        ({"height": 512, "width": 512, "smart_resize": 0}, (512, 512)),
+        ({"height": 384, "width": 512}, (384, 512)),
+        ({"height": 512, "width": 512, "smart_resize": 1}, None),
+        ({"height": 512, "width": 512, "smart_resize": 0, "keep_aspect_ratio": 0}, (512, 512)),
+    ],
+)
+def test_the_size_a_processor_resizes_to_is_read_straight_or_not_at_all(tmp_path, attrs, size):
+    config = _processor()
+    config["processor"]["transforms"][1]["operation"]["attrs"] = attrs
+    (tmp_path / "processor_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert onnx_convert.picture_size_of(tmp_path) == size
+
+
+def test_a_resize_without_its_size_is_not_read(tmp_path):
+    config = _processor()
+    config["processor"]["transforms"][1]["operation"]["attrs"] = {"smart_resize": 0}
+    (tmp_path / "processor_config.json").write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="no height and width"):
+        onnx_convert.picture_size_of(tmp_path)
+
+
+def test_resizing_straight_touches_the_resize_alone(tmp_path):
+    (tmp_path / "processor_config.json").write_text(json.dumps(_processor()), encoding="utf-8")
+    onnx_convert.resize_straight(tmp_path, (512, 512))
+    written = json.loads((tmp_path / "processor_config.json").read_text(encoding="utf-8"))
+    expected = _processor(smart_resize=0)
+    assert written == expected
+
+
+def test_the_probe_loads_a_gpu_vl_folder_from_a_twin_naming_no_provider(tmp_path):
+    """A vision and an embedding model open their sessions on the decoder's providers, and
+    `clear_providers` clears the decoder's alone: such a folder is opened from a twin."""
+    folder = tmp_path / "webgpu-fp32"
+    folder.mkdir()
+    webgpu = {"session_options": {"provider_options": [{"webgpu": {}}]}}
+    config = {"model": {"decoder": webgpu, "vision": webgpu, "embedding": webgpu}}
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    (folder / "vision.onnx").write_bytes(b"vision")
+    got = _run_probe(tmp_path, folder=str(folder))
+    assert got["ok"] is True, got
+    opened = _og_calls(tmp_path)[0]["folder"]
+    assert opened != str(folder) and not Path(opened).exists()
+    assert json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8")) == config
+
+
+def test_the_probe_loads_a_text_gpu_folder_itself(tmp_path):
+    folder = tmp_path / "webgpu-fp32"
+    folder.mkdir()
+    webgpu = {"session_options": {"provider_options": [{"webgpu": {}}]}}
+    (folder / GENAI_CONFIG).write_text(json.dumps({"model": {"decoder": webgpu}}), "utf-8")
+    assert _run_probe(tmp_path, folder=str(folder))["ok"] is True
+    assert _og_calls(tmp_path)[0] == {"call": "Config", "folder": str(folder)}
+
+
+def test_the_twin_names_no_provider_and_links_every_other_file(tmp_path):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    webgpu = {"session_options": {"provider_options": [{"webgpu": {}}]}}
+    config = {"model": {"decoder": webgpu, "vision": webgpu, "embedding": webgpu}}
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    (folder / "vision.onnx").write_bytes(b"vision")
+    namespace: dict[str, Any] = {}
+    exec("import json, os, sys\n" + onnx_convert.CPU_CONFIG_SOURCE, namespace)  # noqa: S102
+    twin = Path(namespace["cpu_folder"](str(folder)))
+    written = json.loads((twin / GENAI_CONFIG).read_text(encoding="utf-8"))["model"]
+    assert written["vision"]["session_options"]["provider_options"] == []
+    assert written["embedding"]["session_options"]["provider_options"] == []
+    # The decoder's are the runtime's to clear (`clear_providers`), as for every folder.
+    assert written["decoder"] == webgpu
+    assert (twin / "vision.onnx").read_bytes() == b"vision"
+    assert sorted(p.name for p in twin.iterdir()) == sorted(p.name for p in folder.iterdir())
+    import atexit
+
+    atexit.unregister(namespace["_remove_twin"])
+    namespace["_remove_twin"](str(twin))
+    assert not twin.exists()
+
+
+def test_a_processor_the_rewrite_left_unstraight_fails(run, tmp_path, monkeypatch):
+    run.on_build = _vl_build()
+    monkeypatch.setattr(onnx_convert, "resize_straight", lambda folder, size: None)
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path))
+    assert _checks(result)["onnx pictures cpu-fp32"] == "failed"
+    assert "resizes to None, not (512, 512) straight" in _detail_of(
+        result, "onnx pictures cpu-fp32"
+    )
+    assert not (tmp_path / "out" / "cpu-fp32").exists()

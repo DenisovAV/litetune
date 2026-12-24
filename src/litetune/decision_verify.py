@@ -79,7 +79,7 @@ from litetune.evaluate import (
 )
 from litetune.events import EventStream
 from litetune.metrics import collapse_whitespace, paired_difference, resolved_cost_limitation
-from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE
+from litetune.prepare import DECISION_FAMILY, DECISION_MEASURED_ONCE, decision_measured_when
 from litetune.storage import hash_file
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,13 @@ class DecisionRows:
 
     def as_dict(self) -> dict[str, Any]:
         return {"path": str(self.path), "rows": len(self.prompts), "sha256": hash_file(self.path)}
+
+
+def _auto_model(reference: str) -> dict[str, str]:
+    """The reference script's `auto_model`, where the family's checkpoint loads with another
+    class than `AutoModelForCausalLM` (`ModelRules.auto_model`); empty for every other."""
+    rules = models.identify(reference)
+    return {"auto_model": rules.auto_model} if rules is not None and rules.auto_model else {}
 
 
 def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
@@ -1086,7 +1093,8 @@ def verify_decision(
             state.limitations.append(
                 f"decisions by option scoring on {job.family} were trained and verified for one "
                 f"task only: {' and '.join(measured)}, on an emotion question with six options "
-                "(2026-10-20); the float twin checks the runtime's method on this checkpoint"
+                f"({decision_measured_when(job.family or '')}); the float twin checks the "
+                "runtime's method on this checkpoint"
             )
     if job.twin_tolerance != TWIN_TOLERANCE:
         state.limitations.append(
@@ -1240,6 +1248,7 @@ def verify_decision(
                 # "The decision reference on MPS".
                 **({"row_batch": MPS_ROW_BATCH} if device == "mps" else {}),
                 **_thinking_spec(job.reference),
+                **_auto_model(job.reference),
             },
             timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * len(prompts),
             auto_provision=False,
@@ -2393,6 +2402,7 @@ def verify_lora_generation(
             "alone_for": list(range(n)),
             "device": "cpu",
             **_thinking_spec(job.reference),
+            **_auto_model(job.reference),
         },
         timeout=STARTUP_TIMEOUT_S + REFERENCE_ROW_TIMEOUT_S * n * k,
         auto_provision=job.auto_provision,

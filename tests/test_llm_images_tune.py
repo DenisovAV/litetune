@@ -367,8 +367,9 @@ from pathlib import Path
 
 import torch
 
+# `<image>` is LFM2.5-VL-450M's placeholder (tests/test_lfm_vl.py), id 396 in its tokenizer.
 SPECIAL = {"<bos>": 2, "<|image>": 255999, "<|image|>": 258880, "<image|>": 258882,
-           "<turn|>": 106}
+           "<turn|>": 106, "<image>": 396}
 
 
 def _log(record):
@@ -378,7 +379,7 @@ def _log(record):
 
 def _ids(text):
     out = []
-    for piece in re.split(r"(<bos>|<\\|image>|<\\|image\\|>|<image\\|>|<turn\\|>)", text):
+    for piece in re.split(r"(<bos>|<\\|image>|<\\|image\\|>|<image\\|>|<turn\\|>|<image>)", text):
         if piece in SPECIAL:
             out.append(SPECIAL[piece])
         else:
@@ -405,7 +406,8 @@ class _Tokenizer:
             out += content
         else:
             for part in content:
-                out += "\\n\\n<|image|>\\n\\n" if part["type"] == "image" else part["text"]
+                image = os.environ.get("LITETUNE_STUB_IMAGE_TOKEN", "<|image|>")
+                out += f"\\n\\n{image}\\n\\n" if part["type"] == "image" else part["text"]
         out += "<turn|>\\nmodel "
         if len(messages) > 1:
             answer = messages[1]["content"]
@@ -429,6 +431,16 @@ class _Tokenizer:
 
 class Gemma4ImageProcessor:
     _budget = 140
+    _splitting = True
+
+    @property
+    def do_image_splitting(self):
+        return self._splitting
+
+    @do_image_splitting.setter
+    def do_image_splitting(self, value):
+        if not os.environ.get("LITETUNE_STUB_STICKY_SPLIT"):
+            self._splitting = value
 
     @property
     def max_soft_tokens(self):
@@ -451,8 +463,10 @@ class _Processor:
         soft = int(os.environ.get("LITETUNE_STUB_SOFT", "4"))
         _log({"event": "processor", "text": text, "images": len(images),
               "max_soft_tokens": self.image_processor.max_soft_tokens,
+              "do_image_splitting": self.image_processor.do_image_splitting,
               "add_special_tokens": add_special_tokens})
         expanded = text.replace("<|image|>", "<|image>" + "<|image|>" * soft + "<image|>")
+        expanded = expanded.replace("<image>", "<image>" * soft)
         ids = _ids(expanded)
         pixels = torch._Tensor([[0.5] * 3])
         pixels.floating = True
@@ -541,6 +555,14 @@ def _state(tag):
     ]
     if os.environ.get("LITETUNE_STUB_NO_AUDIO"):
         names = [n for n in names if "audio" not in n]
+    if os.environ.get("LITETUNE_STUB_LFM"):
+        # LFM2.5-VL-450M's names (`llm_images.LFM25_VL_450M.frozen_prefixes`).
+        names = [
+            "model.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight",
+            "model.multi_modal_projector.linear_1.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+        ]
     out = {name: torch._Weight(name) for name in names}
     if tag == "merged" and os.environ.get("LITETUNE_STUB_CHANGE_FROZEN"):
         out[names[1]] = torch._Weight("changed")
@@ -599,10 +621,22 @@ class _Model:
 class AutoModelForCausalLM:
     @staticmethod
     def from_pretrained(model, **kwargs):
+        _log({"event": "load_model", "class": "AutoModelForCausalLM"})
+        return _Model("full")
+
+
+class AutoModelForImageTextToText:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        _log({"event": "load_model", "class": "AutoModelForImageTextToText"})
         return _Model("full")
 """
 
 _STUB_PIL = """
+import json
+import os
+
+
 class _Picture:
     def load(self):
         return None
@@ -610,8 +644,16 @@ class _Picture:
     def convert(self, mode):
         return self
 
+    def resize(self, size, resample=None):
+        with open(os.environ["LITETUNE_STUB_LOG"], "a", encoding="utf-8") as sink:
+            sink.write(json.dumps({"event": "resize", "size": list(size),
+                                   "resample": resample}) + "\\n")
+        return self
+
 
 class Image:
+    BILINEAR = 2
+
     @staticmethod
     def open(handle):
         handle.read()
@@ -849,3 +891,15 @@ def test_another_id_of_the_family_is_refused_naming_the_one(trainer, tmp_path):
     refused = check_named(result, IMAGES_CHECK)
     assert refused.outcome is Outcome.FAILED
     assert "name it as --model google/gemma-4-E2B-it" in refused.detail
+
+
+def test_a_gemma_4_checkpoint_of_its_own_trains_on_pictures_as_before(trainer, tmp_path):
+    # Gemma 4 E2B, the spec a record without a model is read against, trains from its own
+    # checkpoints as it did; the three other picture models train from their base only.
+    checkpoint = tmp_path / "earlier" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "litetune.json").write_text(json.dumps({"base_model": MODEL}), encoding="utf-8")
+    (checkpoint / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    result = run_tune(_request(tmp_path, model=str(checkpoint)))
+    assert check_named(result, IMAGES_CHECK).outcome is Outcome.PASSED
+    assert result.request.trains_pictures

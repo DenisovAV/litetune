@@ -392,7 +392,7 @@ def test_lfm25_and_lfm2_record_the_tool_path(model, template):
     assert rules.tool_path_template == template
     assert rules.bundle_model_type == "lfm2"
     assert models.wire_format_for(model).known
-    assert "LFM2.5-350M and LFM2-700M" in rules.tool_path_reason
+    assert "LFM2.5-350M, LFM2-700M and LFM2.5-VL-450M" in rules.tool_path_reason
 
 
 @pytest.mark.parametrize(

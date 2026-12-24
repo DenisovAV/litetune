@@ -20,7 +20,7 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
 GPUs, LoRA files, ONNX folders, `.litertlm` files with float32 and float16
-weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
+weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
@@ -380,8 +380,9 @@ checkpoint of its own, tuned separately from the others. Where a cell differs, t
 difference is inside the interval `verify` printed for it. LiteRT-LM 0.21.0 turns on its
 YNNPACK kernels on the CPU for models other than Gemma by default; these runs left that
 default as it was, and whether it ran in them is not recorded. Text generation, the tool
-path and decisions were re-measured, on the CPU; the GPU, pictures, sound and session
-LoRA were not. The binding probe `verify --lora-file` runs, on 0.21.0's PyPI wheel on this
+path and decisions were re-measured, on the CPU; the GPU, Gemma 4 E2B's pictures, sound and
+session LoRA were not. The three picture models of *Three picture models* were measured on
+0.21.0 alone, on the CPU and the GPU. The binding probe `verify --lora-file` runs, on 0.21.0's PyPI wheel on this
 Mac's CPU, moved the scores of gemma-3-270m-it's attention-slot base by up to 3.317 nats with
 a q, k, v, o file and by 0.0 between two sessions without it: the wheel applies the file.
 
@@ -2678,6 +2679,12 @@ and no int4 weight in the vision encoder's section, whose fully connected weight
 
 Both bundles are 3,013,053,776 bytes.
 
+LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B calibrate with their pictures: GPTQ gives
+their language model the training rows it draws, each with its picture, spliced in by the checkpoint's own
+vision tower and projector, where Gemma 4 E2B's calibration reads the text alone. Their int4,
+and the int4-tuned of LFM2.5-VL-450M and InternVL3-1B, are measured in
+[Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
+
 ### Limitations carried by these numbers
 
 - One tuning run per model, one draw of calibration rows, one task. The calibration rows
@@ -2741,6 +2748,11 @@ Tuning helped where int4 cost something: on Gemma 4 E2B int4's cost resolved and
 int4-tuned's did not, and the tuned file beat int4 on the same rows. Where int4 already cost
 nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), neither did
 int4-tuned, and tuning gained nothing that resolves against int4.
+
+LFM2.5-VL-450M and InternVL3-1B are tuned on their rows with the pictures, spliced in by the
+checkpoint's own vision tower and projector; their `int4-tuned`, as a `.litertlm` and, for
+LFM2.5-VL-450M, as an ONNX `cpu-int4-tuned` folder, is measured in
+[Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
 The int4-tuned bundles are 2,840,501,168 bytes on the E2B checkpoints, 4,588,493,744 on the E4B
 ones and 3,013,005,056 on the beans one, against int4's 2,840,468,400, 4,588,444,592 and
@@ -3197,6 +3209,34 @@ at int8, gave the same text on all 600 rows either way, and the same text as tha
 section's run on all 600 (0.7533 against 0.7533); LFM2-700M untuned, at int8, the same
 text on all 600 rows either way.
 
+**LFM2.5-VL-450M's text rows.** `LiquidAI/LFM2.5-VL-450M` (at fc6221ca), LoRA-tuned on the
+same rows, split and seven declarations in `runtime_rendered` (rank 16, 1 epoch, float32, max
+sequence 1024, 725 steps, on an Apple M5 Pro's GPU through MPS), trained and converted through
+the template every LFM2.5-VL-450M bundle carries
+(`litert-lm-v0.20.0-lfm2-vl-litetune.jinja`: LFM2.5-350M's packaged template with one more edit,
+a message's content read as a string as well as a list of parts). Converted at fp32, int8 and
+int4 (`dynamic_wi4b32_afp32`, by GPTQ on 256 rows of the training split, no layer rounded to
+nearest), each a text-only bundle typed `lfm2`, and measured through
+`create_conversation(tools=...)` on LiteRT-LM 0.21.0 on the same Mac, its CPU and, for int8, its
+GPU, against the tuned checkpoint in float32 in transformers on MPS, 2026-12-24. The rendering
+check found identical token ids on all 640 prompts in every run, and the runtime replied to
+every prompt.
+
+| | exact match | tool name | cost |
+|---|---|---|---|
+| Float reference | 0.9266 ±0.0202 | 0.9984 | |
+| fp32, CPU | 0.9266 | 0.9984 | 0.0000 *(no discordant row)* |
+| int8, CPU | 0.9250 | 0.9984 | +0.0016 ±0.0053 *(3 discordant)* |
+| int8, GPU | 0.9266 | 0.9984 | 0.0000 ±0.0047 *(2 discordant)* |
+| int4 (GPTQ), CPU | 0.9156 | 0.9891 | +0.0109 ±0.0110 *(13 discordant)* |
+
+None of these costs is resolved. With constrained decoding on, LiteRT-LM 0.21.0's LFM2 reader
+logs a warning and decodes without a grammar, so `verify` measures the grammar-off mode only.
+The same template renders a picture row as the checkpoint's own does: the beans run of
+[LFM2.5-VL-450M on beans pictures](#lfm25-vl-450m-on-beans-pictures) trained again through it
+ended on the same loss to every printed digit (0.05577095433492965), and its int8 bundle
+answered the first 20 held-out pictures as transformers did (0.7000 both, no discordant row).
+
 ## Qwen3 and Qwen2.5 through the runtime's tool path
 
 `Qwen/Qwen3-0.6B` at `c1899de` and `Qwen/Qwen2.5-0.5B-Instruct` at `7ae5576`,
@@ -3522,7 +3562,7 @@ rows:
 
 The emotion task again, from the same split, on one or two models of every
 family litetune had a rule for then (the LiquidAI checkpoints, added later, are measured on
-it in their own sections; Nemotron 3.5 Bolt was not), each from its Hub revision through the same
+it in their own sections, the three picture models below the table; Nemotron 3.5 Bolt was not), each from its Hub revision through the same
 five stages with the flags above: prepare, tune, convert, verify with the
 `none` file as `--float-twin`, bundle. Every family but Gemma 3 text needs that
 twin to be verified. Each model ran at `d686851` but Gemma 4, whose reference
@@ -3577,6 +3617,33 @@ model, the float checkpoint on an A100.
   bundle's own arithmetic. Each option is scored on an
   Engine of its own (`fresh_engine`, LiteRT-LM#3165): this verify loaded an
   Engine 1,813 times, and a decision took a median of 39,766.0 ms.
+
+On 2026-12-24 the three picture models, `LiquidAI/LFM2.5-VL-450M` at `fc6221ca`,
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20` and `OpenGVLab/InternVL3-1B-hf` at
+`014c0583`, were trained on the same rows and options with the tune flags above, on text rows,
+on an Apple M5 Pro Mac mini: `tune` on its GPU (MPS) in float32 and the reference on MPS, an int8 and
+an fp32 bundle each, verified on LiteRT-LM 0.21.0 on the Mac's CPU (one thread where four were
+asked, verify's rule on an SME2 CPU) and its GPU, the fp32 bundle as `--float-twin`, with no
+`bundle` stage. Their `prepare` keeps a repeated prompt on one side, which the one above did not:
+16,000 rows to train on, 2,000 to calibrate and 2,000 held out, the same split for all three,
+208 of whose held-out prompts are the ones above. Every bundle passed but LFM2.5-VL's on the
+GPU, which `verify` refuses before scoring anything: every LFM2 family scores each option on an
+Engine of its own (`fresh_engine`), and option scoring on the GPU is measured only with one
+Engine that rewinds. SmolVLM2 and InternVL3 rewind one session.
+
+| model @ revision, int8 bundle | verify | reference accuracy, 2,000 rows | runtime accuracy (reference), 300 rows | runtime's top option is the reference's | runtime's answer is the reference's | mean KL | ms per decision, median | float twin, largest per-token difference |
+|---|---|---|---|---|---|---|---|---|
+| SmolVLM2-500M @ 4cde9d20, CPU | passed | 0.9405 | 0.9367 (0.9333) | 0.9967 | 0.9733 | 2.65e-03 | 403.1 | 1.73e-04 |
+| SmolVLM2-500M @ 4cde9d20, GPU | passed | 0.9405 | 0.9367 (0.9333) | 0.9967 | 0.9733 | 2.28e-03 | 117.7 | 1.73e-04 |
+| InternVL3-1B @ 014c0583, CPU | passed | 0.9300 | 0.9233 (0.9267) | 0.9900 | 0.9867 | 7.49e-04 | 354.6 | 4.00e-04 |
+| InternVL3-1B @ 014c0583, GPU | passed | 0.9300 | 0.9233 (0.9267) | 0.9967 | 0.9933 | 1.63e-04 | 199.0 | 4.00e-04 |
+| LFM2.5-VL-450M @ fc6221ca, CPU | passed | 0.9355 | 0.9233 (0.9233) | 0.9933 | 1.0000 | 3.38e-04 | 1425.5 | 1.03e-04 |
+
+Every fp32 bundle of the three agreed with its reference on every one of the 300 rows, on
+each backend it ran on. The int8 bundles' runtime accuracy minus the reference's, on the same
+300 rows (verify's `accuracy_difference`, so a minus is a loss here): SmolVLM2 +0.0033 ±0.0100
+on the CPU and on the GPU (1 discordant each), InternVL3 −0.0033 ±0.0113 on the CPU (3) and
+−0.0033 ±0.0100 on the GPU (1), LFM2.5-VL +0.0000 ±0.0100 (2), none resolved. Every abstain threshold was certified.
 
 ### The three passing bundles on a phone
 
@@ -6252,6 +6319,105 @@ Gemma 4 E2B on sound clips, seed 0: 618 of 656 held-out clips right, 619 before:
 the Hub when it loads a model on an NVIDIA GPU, unless `USE_HUB_KERNELS=NO`. litetune sets that for
 every stage: those layers are outside the pinned environment. With them, the LFM2.5-350M tunes
 took 82 s; without them 59 s, against 60 s on the stack before under the same load.
+
+## Three picture models: LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B
+
+Measured 2026-12-23 with litetune's own stages on a Mac mini (Apple M5 Pro): `tune` on MPS in
+float32, `convert litertlm --recipe dynamic_wi8_afp32` and `convert onnx`, then `verify --scorer
+exact-text` on LiteRT-LM 0.21.0 (CPU text and CPU vision, or the Mac's GPU for text and the CPU for
+vision) and on onnxruntime-genai on the CPU. The rows are the second beans split of *Gemma 4 E2B
+tuned on pictures: beans*, 865 training and 300 held-out pictures, one question per picture asking
+for its label. Each reference is the tuned checkpoint in transformers, float32. LoRA on the text
+decoder only, lr 2e-4, 2 epochs, batch 8.
+
+The same checkpoints converted with `--recipe int4` (all three) and `--recipe int4-tuned`
+(LFM2.5-VL-450M and InternVL3-1B), on 2026-12-23 and 2026-12-24, are under each model below. GPTQ
+calibrates each on training rows with their pictures, and `int4-tuned` tunes on such rows, each
+picture spliced in by the checkpoint's own vision tower and projector; only the language model's
+weights go on the four-bit grid, and the vision encoder is the exporter's. The three
+were also trained to choose among options, under *Every family on emotion*.
+
+### LFM2.5-VL-450M on beans pictures
+
+`LiquidAI/LFM2.5-VL-450M` at `fc6221ca`, LoRA r16/α32 on the eight LFM2 projections, 256 soft tokens per
+picture. Tune took 11 m 55 s (218 steps); convert 80 s, a 531,155,136-byte bundle.
+
+| verify, 300 held-out pictures | float reference | `dynamic_wi8_afp32` bundle | cost of conversion (paired) |
+|---|---|---|---|
+| CPU text, CPU vision | 0.8267 | 0.8433 | −0.0167 ±0.0173, 7 discordant, unresolved |
+| Mac GPU text, CPU vision | 0.8267 | 0.8300 | −0.0033 ±0.0196, 9 discordant, unresolved |
+
+All 300 prompts rendered to the same token ids on both sides.
+
+These runs trained through the checkpoint's own chat template (sha256 309e586e…). Its picture rows now train
+through the template every LFM2.5-VL-450M bundle carries, which renders them the same: the tune above,
+run again through it, ended on the same loss to every printed digit, 0.05577095433492965
+([text rows](#lfm2-and-lfm25-through-the-runtimes-tool-path)).
+
+`--recipe int4` ran GPTQ on 256 of the training rows (76,528 tokens) in 1,161 s on the Mac's CPU
+and rounded no layer to nearest; the bundle check found its 93 int4 weights to be the 93 GPTQ
+wrote. `--recipe int4-tuned`, on 2026-12-24, tuned on MPS for 400 steps on 768 rows with 96 held
+back. On LiteRT it tuned 93 weights' block scales and 45 norms, the held-back KL went from 0.04904
+to 0.00861, and the bundle check found its 93 int4 weights to be the 93 the tuning wrote. On ONNX
+it tuned 92 weights and 45 norms, KL 0.01315 to 0.00152, written into 64 of 64 4-bit nodes of each
+folder and read back exactly. The ONNX rows are the held-out pictures re-encoded as PNG.
+
+| file, 300 held-out pictures | bytes | backend | score (float 0.8267) | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|---|
+| `int4` | 340,084,928 | CPU | 0.8233 | +0.0033 ±0.0196, 9 discordant, unresolved | 0.9700 |
+| `int4` | 340,084,928 | Mac GPU text, CPU vision | 0.8100 | +0.0167 ±0.0173, 7 discordant, unresolved | 0.9767 |
+| `int4-tuned` | 340,084,928 | CPU | 0.8333 | −0.0067 ±0.0226, 12 discordant, unresolved | 0.9600 |
+| `int4-tuned` | 340,084,928 | Mac GPU text, CPU vision | 0.8267 | 0.0000 ±0.0185, 8 discordant, unresolved | 0.9733 |
+| ONNX `cpu-int4-tuned` | 945,096,837 | onnxruntime-genai CPU | 0.8333 | −0.0067 ±0.0131, 4 discordant, unresolved | 0.9867 |
+
+### SmolVLM2-500M on beans pictures
+
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20`, LoRA on the text model, 64 soft tokens
+per picture. Tune took 32 minutes.
+
+| verify, 300 held-out pictures | float reference | candidate | cost of conversion (paired) |
+|---|---|---|---|
+| LiteRT-LM `dynamic_wi8_afp32` (523,563,360 bytes), CPU text, CPU vision | 0.8267 | 0.8167 | +0.0100 ±0.0196, unresolved |
+| the same bundle, Mac GPU text, CPU vision | 0.8267 | 0.8300 | −0.0033 ±0.0113, unresolved |
+| ONNX `cpu-int8` folder (948 MB), onnxruntime-genai on the CPU | 0.8267 | 0.8233 | +0.0033 ±0.0146, unresolved |
+
+Every verify rendered the same prompt token ids on all 300 rows. The ONNX folder decodes the
+held-out JPEGs with onnxruntime-genai's own decoder, so its row includes any difference in decoding.
+
+`--recipe int4` on the same checkpoint, on 2026-12-24, GPTQ on the training rows with their
+pictures:
+
+| file, 300 held-out pictures | bytes | backend | score (float 0.8267) | cost of conversion (paired) |
+|---|---|---|---|---|
+| `int4` | 337,195,360 | CPU | 0.8367 | −0.0100 ±0.0236, unresolved |
+| `int4` | 337,195,360 | Mac GPU text, CPU vision | 0.8433 | −0.0167 ±0.0146, resolved, above the reference |
+
+### InternVL3-1B on beans pictures
+
+`OpenGVLab/InternVL3-1B-hf` at `014c0583`, LoRA on the language model, 256 soft tokens per picture.
+Tune took 2,466 s.
+
+| verify, 300 held-out pictures | float reference | candidate | cost of conversion (paired) |
+|---|---|---|---|
+| LiteRT-LM `dynamic_wi8_afp32` (961,662,784 bytes), CPU text, CPU vision | 0.8600 | 0.8600 | 0.0000 ±0.0207, unresolved |
+| the same bundle, Mac GPU text, CPU vision | 0.8600 | 0.8633 | −0.0033 ±0.0196, unresolved |
+| ONNX `cpu-int8` folder (2.2 GB), onnxruntime-genai on the CPU | 0.8600 | 0.8633 | −0.0033 ±0.0173, unresolved |
+
+Every verify rendered the same prompt token ids on all 300 rows.
+
+`--recipe int4` on the same checkpoint, on 2026-12-24, GPTQ on the training rows with their
+pictures. `--recipe int4-tuned`, also on 2026-12-24, tuned 169 weights' block scales, 49 norms
+and the 72 q/k/v biases on MPS; the held-back KL went from 0.10559 to 0.01893, and the bundle
+check found its 169 int4 weights to be the 169 the tuning wrote. Each tuned norm and bias went
+under its own key: no two of the checkpoint's 121 language-model norms and biases hold equal
+values.
+
+| file, 300 held-out pictures | bytes | backend | score (float 0.8600) | cost of conversion (paired) |
+|---|---|---|---|---|
+| `int4` | 675,630,912 | CPU | 0.8400 | +0.0200 ±0.0226, unresolved |
+| `int4` | 675,630,912 | Mac GPU text, CPU vision | 0.8267 | +0.0333 ±0.0244, resolved |
+| `int4-tuned` | 675,630,912 | CPU | 0.8533 | +0.0067 ±0.0185, 8 discordant, unresolved |
+| `int4-tuned` | 675,630,912 | Mac GPU text, CPU vision | 0.8467 | +0.0133 ±0.0207, 10 discordant, unresolved |
 
 ## A robot policy: SmolVLA in LIBERO
 

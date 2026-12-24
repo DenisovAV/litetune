@@ -99,13 +99,14 @@ from litetune.llm_audio import (
     runtime_tokens,
 )
 from litetune.llm_images import (
+    GEMMA4_E2B,
     IMAGE_MODEL,
-    PICTURE_TOKENS,
-    VISION_TOKENS,
+    PICTURE_SPECS,
+    PictureSpec,
     has_image,
-    in_image_family,
-    is_image_model,
+    image_family_spec,
     media_mix_problem,
+    picture_spec_for,
     sha256_hex,
 )
 from litetune.metrics import (
@@ -133,9 +134,11 @@ from litetune.metrics import (
     reproduces_target,
     rows_to_resolve,
     runtime_calls,
+    terminators_of,
 )
 from litetune.models import (
     WireFormat,
+    declarations_train_template_text,
     hint_for,
     identify,
     renders_declarations_for,
@@ -258,7 +261,9 @@ DECISION_MEASURED_MODEL = "google/gemma-3-270m-it"
 
 # The families whose decisions were trained and passed `verify`, float twin
 # included, on one task: an emotion question with six options, 2,000 held-out
-# rows, on 2026-10-20 and 21 (MEASUREMENTS.md). They are accepted with
+# rows, on 2026-10-20 and 21, and the three picture models' on 2026-12-24
+# (MEASUREMENTS.md, "Every family on emotion"; LFM2.5-VL-450M's on the CPU, where
+# `verify` takes its `fresh_engine` method). They are accepted with
 # `DECISION_FAMILY_MEASURED_ONCE`, every other one with `DECISION_FAMILY_UNMEASURED`.
 DECISION_MEASURED_ONCE = {
     "functiongemma": ("google/functiongemma-270m-it",),
@@ -268,7 +273,24 @@ DECISION_MEASURED_ONCE = {
     "granite-4.1": ("ibm-granite/granite-4.1-3b",),
     "minicpm5": ("openbmb/MiniCPM5-1B",),
     "qwen-3.5": ("Qwen/Qwen3.5-0.8B",),
+    "lfm2.5-vl": ("LiquidAI/LFM2.5-VL-450M",),
+    "smolvlm2": ("HuggingFaceTB/SmolVLM2-500M-Video-Instruct",),
+    "internvl3": ("OpenGVLab/InternVL3-1B-hf",),
 }
+# When each family in `DECISION_MEASURED_ONCE` was measured, where not 2026-10-20.
+DECISION_MEASURED_ON = {
+    "lfm2.5-vl": "2026-12-24",
+    "smolvlm2": "2026-12-24",
+    "internvl3": "2026-12-24",
+}
+# Where those measurements are written up, which every message naming them points at.
+DECISION_MEASURED_WHERE = 'MEASUREMENTS.md, "Every family on emotion"'
+
+
+def decision_measured_when(family: str) -> str:
+    """The date and the section of `family`'s one-task decision measurement."""
+    return f"{DECISION_MEASURED_ON.get(family, '2026-10-20')}; {DECISION_MEASURED_WHERE}"
+
 
 # Out-of-scope calibration rows below which the threshold rule answers none of them.
 THIN_CALIBRATION_OOS = 10
@@ -309,7 +331,7 @@ DECISION_FAMILY_UNMEASURED = (
 
 DECISION_FAMILY_MEASURED_ONCE = (
     "{model} is {family}, a family decisions by option scoring were trained and verified on "
-    "for one task only: {measured}, on an emotion question with six options (2026-10-20). "
+    "for one task only: {measured}, on an emotion question with six options ({when}). "
     "Other tasks, option counts and models of the family are not measured. `verify` refuses "
     "its decision without --float-twin, the float32 export that checks the runtime's scoring "
     "method on the checkpoint"
@@ -356,7 +378,10 @@ def decision_model_limitation(model: str) -> str | None:
         return None
     if (measured := DECISION_MEASURED_ONCE.get(rules.family)) is not None:
         return DECISION_FAMILY_MEASURED_ONCE.format(
-            model=model, family=rules.family, measured=" and ".join(measured)
+            model=model,
+            family=rules.family,
+            measured=" and ".join(measured),
+            when=decision_measured_when(rules.family),
         )
     if rules.family != DECISION_FAMILY:
         return DECISION_FAMILY_UNMEASURED.format(model=model, family=rules.family)
@@ -1270,7 +1295,8 @@ def refuse_calls_without_declarations(rows: Sequence[Row], base_model: str) -> N
     renders, reason = renders_declarations_for(base_model)
     if not renders:
         return
-    if prompt_evidence([row.prompt for row in rows]).mode is not PromptMode.RUNTIME_RENDERED:
+    prompts = [row.prompt for row in rows]
+    if prompt_evidence(prompts, _family_of(base_model)).mode is not PromptMode.RUNTIME_RENDERED:
         return
     for row in rows:
         if isinstance(row.target, ToolCall):
@@ -1544,17 +1570,31 @@ def _refuse_disagreeing_answers(path: Path, rows: Sequence[Row], *, calls_read: 
             raise PrepareError(f"{path}:{row.lineno}: {problem}")
 
 
-def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row]) -> None:
+def _family_of(model: str | None) -> str | None:
+    """The family of `model`, `--base-model`, whose own turn openings the prompts are read with
+    (`prompt_mode.FAMILY_TURN_OPENINGS`) and whose own markers end an answer
+    (`metrics.terminators_of`); None without a model or a rule for it. `prepare` knows the family
+    from `--base-model` alone: without it a SmolVLM2 opening is read as bare text here, and a split
+    that mixes it with bare prompts is refused by `tune`, which is given the model."""
+    rules = identify(model) if model else None
+    return rules.family if rules is not None else None
+
+
+def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row], family: str | None = None) -> None:
     """Refuse prompts that mix rendered and bare text, as `tune` refuses them, in its words.
 
     `prepare` takes no `--prompt-mode`, so this is `tune.decide_prompt_mode`
-    with none declared, naming each row by its line in `path`.
+    with none declared, naming each row by its line in `path`. `family` is
+    `--base-model`'s (`_family_of`), and None without one.
     """
     from litetune.tune import TuneError, decide_prompt_mode
 
     try:
         decide_prompt_mode(
-            [row.prompt for row in rows], None, where=[f"{path}:{row.lineno}" for row in rows]
+            [row.prompt for row in rows],
+            None,
+            where=[f"{path}:{row.lineno}" for row in rows],
+            family=family,
         )
     except TuneError as exc:
         raise PrepareError(
@@ -2094,7 +2134,8 @@ def image_rows(
 # -- Gemma 4 rows that carry a picture (`llm_images`) ---------------------------
 
 LLM_IMAGE_ROWS_FOR = (
-    f"rows with an 'image' are read as pictures for --base-model {IMAGE_MODEL} (with the "
+    "rows with an 'image' are read as pictures for --base-model "
+    f"{' or '.join(s.model for s in PICTURE_SPECS)} (with the "
     f"prompt and completion) and {EMBEDDING_MODEL} (in place of the prompt)"
 )
 
@@ -2111,22 +2152,68 @@ IMAGES_WITHOUT_A_MODEL = (
     "the model"
 )
 
-IMAGES_FOR_ANOTHER_ID = (
-    "{model} is of " + IMAGE_MODEL + "'s family, and the rows carry an 'image'. litetune reads "
-    "pictures for " + IMAGE_MODEL + " itself only, the one checkpoint whose template, processor "
-    "and budget this path was built and measured on; pass --base-model " + IMAGE_MODEL
+# `{model}` is the id named, `{image_model}` the one of its family pictures are read for.
+IMAGES_FOR_ANOTHER_ID_OF = (
+    "{model} is of {image_model}'s family, and the rows carry an 'image'. litetune reads "
+    "pictures for {image_model} itself only, the one checkpoint whose template, processor "
+    "and budget this path was built and measured on; pass --base-model {image_model}"
 )
+
+IMAGES_FOR_ANOTHER_ID = IMAGES_FOR_ANOTHER_ID_OF.replace("{image_model}", IMAGE_MODEL)
+
+# What a picture split's report says the `image` fields became, by the model read for;
+# for one whose picture path came later, the release before it, which left them out
+# as for any model it did not read pictures for (`IMAGES_IGNORED`).
+LLM_IMAGES_READ_SINCE = {
+    "LiquidAI/LFM2.5-VL-450M": (
+        "the rows' 'image' fields are read as pictures: for LiquidAI/LFM2.5-VL-450M litetune "
+        "0.13.0 and earlier left them out and trained each row as its text"
+    ),
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": (
+        "the rows' 'image' fields are read as pictures: for "
+        "HuggingFaceTB/SmolVLM2-500M-Video-Instruct litetune 0.13.0 and earlier left them out "
+        "and trained each row as its text"
+    ),
+    "OpenGVLab/InternVL3-1B-hf": (
+        "the rows' 'image' fields are read as pictures: for OpenGVLab/InternVL3-1B-hf litetune "
+        "0.13.0 and earlier left them out and trained each row as its text"
+    ),
+}
 
 LLM_IMAGES_READ = (
     "the rows' 'image' fields are read as pictures: for " + IMAGE_MODEL + " litetune 0.7.3 and "
     "earlier ignored them and trained each row as its text"
 )
 
-LLM_IMAGE_LENGTHS = (
-    f"each row with a picture is measured as its text plus {PICTURE_TOKENS} tokens, the most a "
-    f"picture becomes ({VISION_TOKENS} soft tokens and the two markers around them); `tune` "
+# `{picture_tokens}` and `{vision_tokens}` are the spec's, `{markers}` its marker count in
+# words (`llm_image_lengths`).
+LLM_IMAGE_LENGTHS_OF = (
+    "each row with a picture is measured as its text plus {picture_tokens} tokens, the most a "
+    "picture becomes ({vision_tokens} soft tokens and the {markers} markers around them); `tune` "
     "counts the real number with the processor and refuses a row over --max-seq-length"
 )
+
+_MARKER_WORDS = {2: "two", 3: "three"}
+
+LLM_IMAGE_LENGTHS = LLM_IMAGE_LENGTHS_OF.format(
+    picture_tokens=GEMMA4_E2B.picture_tokens,
+    vision_tokens=GEMMA4_E2B.vision_tokens,
+    markers=_MARKER_WORDS[GEMMA4_E2B.marker_tokens],
+)
+
+
+def llm_images_read(spec: PictureSpec) -> str:
+    """The limitation a picture split's report says the `image` fields became."""
+    return LLM_IMAGES_READ_SINCE.get(spec.model, LLM_IMAGES_READ)
+
+
+def llm_image_lengths(spec: PictureSpec) -> str:
+    """The limitation that says how a row with a picture is measured, for `spec`'s model."""
+    return LLM_IMAGE_LENGTHS_OF.format(
+        picture_tokens=spec.picture_tokens,
+        vision_tokens=spec.vision_tokens,
+        markers=_MARKER_WORDS[spec.marker_tokens],
+    )
 
 
 def llm_image_rows(
@@ -2134,15 +2221,17 @@ def llm_image_rows(
     objects: Sequence[tuple[int, dict[str, Any]]],
     rows: Sequence[Row],
     inspector: ImageInspector,
+    spec: PictureSpec = GEMMA4_E2B,
 ) -> tuple[list[Row], ImageStats]:
     """`locate_llm_images`, then `open_llm_images`: the rows with their pictures."""
-    return open_llm_images(path, rows, locate_llm_images(path, objects, rows), inspector)
+    return open_llm_images(path, rows, locate_llm_images(path, objects, rows, spec), inspector)
 
 
 def locate_llm_images(
     path: Path,
     objects: Sequence[tuple[int, dict[str, Any]]],
     rows: Sequence[Row],
+    spec: PictureSpec = GEMMA4_E2B,
 ) -> list[Path]:
     """Gemma 4 rows with their pictures: each opened, refused if it cannot be trained.
 
@@ -2167,7 +2256,7 @@ def locate_llm_images(
         if isinstance(value, list):
             raise PrepareError(
                 f"{where}: 'image' gives {len(value)} pictures. A row here is one picture and "
-                "one text; litetune has not trained Gemma 4 on several pictures in one turn"
+                f"one text; litetune has not trained {spec.name} on several pictures in one turn"
             )
         if not isinstance(value, str) or not value.strip():
             raise PrepareError(
@@ -2177,7 +2266,7 @@ def locate_llm_images(
         if isinstance(row.target, ToolCall):
             raise PrepareError(
                 f"{where}: this row's target is a tool call, and it gives a picture. litetune "
-                "trains Gemma 4 on pictures with text answers only"
+                f"trains {spec.name} on pictures with text answers only"
             )
         file = _image_path(path, value)
         if not file.exists():
@@ -2890,6 +2979,9 @@ def sequences(tok, job):
     `template: False` rather than counted some other way.
     """
     runtime_rendered = bool(job["runtime_rendered"])
+    if job.get("chat_template"):
+        # The template `tune` trains these rows through, in place of the checkpoint's own.
+        tok.chat_template = job["chat_template"]
     if runtime_rendered and not getattr(tok, "chat_template", None):
         return {"template": False, "counts": None}
     tools, probe, note = job.get("tools"), job.get("call_probe"), None
@@ -3038,6 +3130,15 @@ class HuggingFaceTokenCounter:
                 "runtime_rendered": runtime_rendered,
                 "tools": tools,
                 "call_probe": dict(call_probe) if call_probe is not None else None,
+                # The template `tune` renders a run with declarations through, where the
+                # family's rule names one (`ModelRules.declarations_train_template`).
+                **(
+                    {"chat_template": template}
+                    if runtime_rendered
+                    and tools is not None
+                    and (template := declarations_train_template_text(self.model)) is not None
+                    else {}
+                ),
                 # As `tune` renders the prompt (`ModelRules.enable_thinking`).
                 "enable_thinking": _thinking_for(self.model) if runtime_rendered else None,
             },
@@ -4536,18 +4637,20 @@ def _prepare(
     if embedding:
         refuse_image_and_prompt(request.data, objects)
     image_mode = embedding and rows_are_images(request.data, objects)
+    picture_spec = picture_spec_for(request.base_model)
     llm_images = (
-        not embedding
-        and is_image_model(request.base_model)
-        and any(has_image(obj) for _, obj in objects)
+        not embedding and picture_spec is not None and any(has_image(obj) for _, obj in objects)
     )
+    spec = picture_spec or GEMMA4_E2B
     ignored_images = (
         0 if embedding or llm_images else sum(1 for _, obj in objects if has_image(obj))
     )
     if ignored_images and request.base_model is None:
         raise PrepareError(IMAGES_WITHOUT_A_MODEL.format(count=ignored_images))
-    if ignored_images and in_image_family(request.base_model):
-        raise PrepareError(IMAGES_FOR_ANOTHER_ID.format(model=request.base_model))
+    if ignored_images and (kin := image_family_spec(request.base_model)) is not None:
+        raise PrepareError(
+            IMAGES_FOR_ANOTHER_ID_OF.format(model=request.base_model, image_model=kin.model)
+        )
     # Audio rows exist on one path, Gemma 4 E2B's (`llm_audio`); for every other
     # model an `audio` key is ignored as it always was, and the report says so.
     llm_audio = (
@@ -4600,14 +4703,14 @@ def _prepare(
     if llm_images and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give pictures and are read as decisions (labels, or --questions). "
-            f"litetune trains {IMAGE_MODEL} on pictures with a text answer per row: give each row "
+            f"litetune trains {spec.model} on pictures with a text answer per row: give each row "
             "a 'completion', or train decisions on pictures with --base-model "
             f"{EMBEDDING_MODEL}"
         )
     if llm_images and request.declarations is not None:
         raise PrepareError(
-            "these rows give pictures, and --declarations was given. litetune trains Gemma 4 on "
-            "pictures with text answers only, never with a tool list"
+            f"these rows give pictures, and --declarations was given. litetune trains {spec.name} "
+            "on pictures with text answers only, never with a tool list"
         )
     if has_schema(objects):
         if image_mode or llm_images or llm_audio:
@@ -4676,9 +4779,10 @@ def _prepare(
         rows = _rows_from(request.data, objects, wire)
         # Before the media are located or opened: `tune` refuses such a split
         # before training, and with these words.
-        _refuse_mixed_prompt_modes(request.data, rows)
+        family = _family_of(request.base_model)
+        _refuse_mixed_prompt_modes(request.data, rows, family)
         if llm_images:
-            if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
+            if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
                     "these rows give pictures, and their prompts already carry turn markers. A "
                     "picture goes into the prompt through the template the runtime renders, so "
@@ -4689,10 +4793,12 @@ def _prepare(
             # was given; and only for rows that fit, opening the pictures, which
             # provisions an environment. The lengths are measured once and the
             # length check below reports this measurement.
-            picture_files = locate_llm_images(request.data, objects, rows)
+            picture_files = locate_llm_images(request.data, objects, rows, spec)
             if request.tokens is not None and context_length is not None:
                 try:
-                    lengths = measure_lengths(rows, request.tokens, context_length, PICTURE_TOKENS)
+                    lengths = measure_lengths(
+                        rows, request.tokens, context_length, spec.picture_tokens
+                    )
                 except TokenCountUnavailable as exc:
                     # Reported by the length check's guard, as for text rows.
                     length_failure = exc
@@ -4704,7 +4810,7 @@ def _prepare(
                     request.images or PillowImageInspector(env=envs.TRAIN_VISION),
                 )
         if llm_audio:
-            if prompt_evidence([row.prompt for row in rows]).mode is PromptMode.PRERENDERED:
+            if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
                     "these rows give audio clips, and their prompts already carry turn markers. "
                     "A clip goes into the prompt through the template the runtime renders, so "
@@ -4725,11 +4831,14 @@ def _prepare(
     # never offer is a row that cannot be trained, and saying so after a split
     # has been written means the caller re-runs the stage to learn it.
     declarations_sha256 = None
-    evidence = prompt_evidence([row.prompt for row in rows]).mode
+    evidence = prompt_evidence([row.prompt for row in rows], _family_of(request.base_model)).mode
     tune_read_the_calls = False
     if request.base_model is not None and not embedding and evidence is not None:
         tune_read_the_calls = _refuse_what_tune_refuses(request, request.base_model, evidence, rows)
-    _refuse_disagreeing_answers(request.data, rows, calls_read=tune_read_the_calls)
+    # Compared as `verify` scores the family named: SmolVLM2's `<end_of_utterance>` ends an
+    # answer there (`metrics.terminators_of`), and every other family's as it always was.
+    with terminators_of(_family_of(request.base_model)):
+        _refuse_disagreeing_answers(request.data, rows, calls_read=tune_read_the_calls)
     # The format the calls in a completion are read in: the family's, else
     # FunctionGemma's when no model was named, as the rows are rendered.
     calls_wire = wire.name if wire is not None else None
@@ -4815,9 +4924,9 @@ def _prepare(
             IMAGES_IGNORED.format(count=ignored_images, model=request.base_model or "no model")
         )
     if llm_images:
-        result.limitation(LLM_IMAGES_READ)
+        result.limitation(llm_images_read(spec))
         if request.tokens is not None:
-            result.limitation(LLM_IMAGE_LENGTHS)
+            result.limitation(llm_image_lengths(spec))
     if ignored_audio:
         result.limitation(ignored_note)
     if audio_stats is not None:
@@ -4846,7 +4955,7 @@ def _prepare(
             declarations_sha256,
             evidence,
             events,
-            PICTURE_TOKENS if llm_images else CLIP_TOKENS if llm_audio else 0,
+            spec.picture_tokens if llm_images else CLIP_TOKENS if llm_audio else 0,
             lengths,
             tools,
             _call_probe(request.base_model, evidence),

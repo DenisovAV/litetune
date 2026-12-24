@@ -72,8 +72,10 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   invalid replies while the engine reported success. A bundle that could not be repacked
   is named in the limitations
   ([Limits on the numbers](limitations.md#limits-on-the-numbers));
-- for a Gemma 4 E2B tuned on pictures or audio clips, its vision or audio
-  encoder ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
+- for a checkpoint tuned on pictures (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M,
+  InternVL3-1B), its vision encoder, and for a Gemma 4 E2B tuned on audio clips, its audio
+  encoder; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
+  litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
 **What travels beside it.** A bundle is model, contract and report, and for a
 tool-calling model its declarations, because none of them can be recovered from
@@ -164,10 +166,17 @@ size do not change. How:
   this machine. 256 rows are drawn at random (seed 0) and become the sequences
   training built from them, by training's own code: the prompt rendered with the
   chat template and the tool declarations `tune` was given, the completion tokenized
-  on its own and closed with the turn's terminator. Without either -- a checkpoint
+  on its own and closed with the turn's terminator. An LFM2.5-VL-450M, SmolVLM2-500M or
+  InternVL3-1B row with a picture is rendered with its picture, as `tune` trained on it, and
+  the language model is calibrated on that input, the picture spliced in by the
+  checkpoint's own vision tower; Gemma 4 E2B's rows calibrate on their text. Without either -- a checkpoint
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
+  Not for an LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures,
+  whose rows the model would write as text: with no rows with their pictures its int4
+  recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
+  to nearest and `int4-tuned` is not made.
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
@@ -197,7 +206,8 @@ exports keep theirs. While the step runs, `convert` reports each decoder layer i
 finishes and the time the remaining layers would take at that pace.
 
 GPTQ takes the fully connected weights of the module that holds the decoder layers, and
-the output projection. Encoders beside it (Gemma 4's audio and vision towers) are left as
+the output projection. Encoders beside it (Gemma 4's audio and vision towers, the vision
+towers and projectors of LFM2.5-VL, SmolVLM2 and InternVL3) are left as
 they are and counted in `exports[].int4.linears_outside_it`: a text bundle does not hold
 them, and a bundle that does -- a checkpoint trained on pictures or audio, a LoRA base that
 keeps its encoders -- holds them as the exporter quantizes them itself (int8 fully
@@ -283,7 +293,11 @@ toward the float model's answers:
   768 to fit and 96 held back (an eighth of the rows, for a smaller split; fewer than 64 and 8
   is no tuning). The rows are held back from the tuning, not from GPTQ. The loss is
   KL(float || int4) of the next-token distribution over the whole vocabulary, at every token of
-  a row but the last, so no label is read. The schedule is 160 steps at 2e-4, then 240 at
+  a row but the last, so no label is read. A checkpoint whose GPTQ calibrates on pictures
+  (LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) is tuned on its rows with the picture: the
+  language model gets the row's embeddings with the picture spliced in by the float model's own
+  vision tower and projector, for teacher and student alike, and the KL is taken from the
+  picture's last soft token on. The schedule is 160 steps at 2e-4, then 240 at
   1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
   format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
@@ -308,7 +322,9 @@ model's checkpoint. A LoRA base, `--npu`, an embedding checkpoint and a VLA poli
 GPTQ, the tuning has no time limit unless `--timeout-s` is given, and `convert` reports its
 progress. `exports[].int4.tuning` records the device, the steps, the step kept, the KL before
 and after, and what was trained, whether or not the tuning was kept. The measurements are in
-[MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models).
+[MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models), and those of checkpoints
+tuned on pictures under
+[Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
@@ -416,12 +432,15 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Writes** one folder per recipe and execution provider, `onnx/<provider>-<recipe>/`
   (`cpu-int8`, `cuda-fp16`, `webgpu-int8`, ...), laid out the way onnxruntime-genai's model
   builder lays it out: `genai_config.json`, `model.onnx`,
-  `model.onnx.data`, the tokenizer files and the chat template, plus a `convert.json` with
+  `model.onnx.data`, the tokenizer files and the chat template (and, for a picture model,
+  `vision.onnx`, `embeddings.onnx` and the processor's config), plus a `convert.json` with
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
+  For SmolVLM2-500M and InternVL3-1B, which the builder has no model for, it builds the
+  decoder and litetune writes the rest in its own layout (*Families*, below).
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -456,8 +475,14 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
   Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M, -1.2B-Instruct,
   -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and -2.6B-Exp, and
-  Qwen3.5-0.8B, -2B and -4B, from a local directory, each checked
-  against its own `config.json`. Refused with the reason: MiniCPM5 (onnxruntime-genai's
+  Qwen3.5-0.8B, -2B and -4B, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, from a local
+  directory, each checked
+  against its own `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
+  models and a processor that resizes every picture to 512 x 512, as `tune` trained on it
+  ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
+  litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
+  ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
+  folder likewise, with a processor at 448 x 448. Refused with the reason: MiniCPM5 (onnxruntime-genai's
   tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
   declarations (onnxruntime-genai's template engine fails on tools), Qwen3.5-9B, -27B and
   -35B-A3B (not built at those sizes), Gemma 4
@@ -513,8 +538,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   provider, which is verify's to do. Decoding is greedy, every search setting of the folder pinned to its greedy value,
   the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
-  onnxruntime-genai's decoder drops special tokens. `--backend npu`, decision, embedding, tool
-  and picture checks are refused for a folder. Rows that give a schema are scored
+  onnxruntime-genai's decoder drops special tokens. A row with a picture goes through the folder's
+  own processor, for a folder that has a vision model. `--backend npu`, decision, embedding and
+  tool checks are refused for a folder, and so are pictures for a folder without a vision model. Rows that give a schema are scored
   `json-schema` with no constrained run, which is LiteRT-LM's only; no structured-output
   folder has been measured.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600
@@ -525,8 +551,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   LFM2.5-2.6B +0.0183, both resolved, and every other int8 and int4 cost did not resolve
   ([MEASUREMENTS.md](../MEASUREMENTS.md#liquidai-lfm25),
   [More LiquidAI checkpoints](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
-  gemma-3-1b, Qwen 3, Qwen2.5-1.5B and the other LFM checkpoints were not measured on this
-  path, and no LFM folder has been run on CUDA or WebGPU. Per provider, two other
+  SmolVLM2-500M and InternVL3-1B tuned on beans pictures, `cpu-int8` on 300 held-out
+  pictures: neither cost resolved
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)).
+  Per provider, two other
   fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, on WebGPU on a Mac and on CUDA and WebGPU on an NVIDIA T4 under
   Linux: fp32 on WebGPU gave the reference's text on every row, fp16 and int8 cost nothing
   resolved, and int4 cost gemma-3-270m-it 0.35 to 0.36 everywhere and Qwen2.5-0.5B-Instruct
@@ -540,7 +568,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   gemma-3-270m-it and Qwen2.5-0.5B-Instruct on a Mac's CPU, cost neither anything that 600
   rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved; on Qwen3.5-0.8B
   both cost 0.0100, neither resolved on 300 rows
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)).
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)); nor did LFM2.5-VL-450M's
+  `cpu-int4-tuned` folder, tuned on beans pictures, on 300 held-out pictures
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
   are not refused on Windows, and none has been run there. On a Panther Lake
@@ -565,7 +595,7 @@ merged through the slotted base's converter (`--lora-slots 0`) are 284.3 MB, so
 the smaller size of one task is the exporter's doing. What LoRA delivery saves
 is every further task's copy of about 285 MB. Accepted for FunctionGemma 270M
 and Gemma 3 270M and 1B, exported through litert-torch's Gemma 3 builder, and
-for Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5, LFM2 and LFM2.5, exported through `export_hf` as
+for Qwen 3, Qwen 2.5, MiniCPM5, Qwen 3.5, and the LFM2 and LFM2.5 text checkpoints, exported through `export_hf` as
 `convert litertlm` exports them (measured on Qwen3-0.6B, Qwen2.5-0.5B-Instruct and
 MiniCPM5-1B on Linux: float32 parity within 2.7e-4 nats, where Gemma 3 1B's was
 2.8e-4; Qwen3.5-0.8B's, within 5.7e-5 nats, was measured with the spike's own slots
@@ -595,7 +625,8 @@ app ([Pictures](models.md#pictures)). NVIDIA's Nemotron 3.5 Bolt E2B
 (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`), post-trained from it, exports the same way and
 was measured with a text adapter ([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)).
 Other families are refused by name: Gemma 4 E4B, Nemotron 3.5 Bolt E4B and the
-larger variants, and Granite 4.1, have not been exported with slots.
+larger variants, Granite 4.1, and the picture models LFM2.5-VL-450M, SmolVLM2-500M and
+InternVL3-1B, have not been exported with slots; those train merged, `tune`'s default.
 
 ```bash
 # Once per base model, recipe and rank: a base with LoRA inputs. Its revision

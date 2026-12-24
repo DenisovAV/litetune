@@ -782,6 +782,76 @@ def test_the_reference_script_renders_the_declarations_the_spec_carries(tmp_path
     assert written[0]["ids"] == [2, 11, 12, 13, 14]
 
 
+def _picture_transformers() -> Any:
+    """A tokenizer whose template writes a picture's part as `<a><img><b>`, then the text."""
+
+    class Tokenizer:
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [len(word) for word in text.split()]}
+
+        def apply_chat_template(
+            self, messages, chat_template=None, tokenize=False, add_generation_prompt=False
+        ):
+            assert chat_template == "bundle"
+            return "User: <a><img><b> " + messages[0]["content"][1]["text"] + " Assistant:"
+
+    module: Any = types.ModuleType("transformers")
+    module.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda model: Tokenizer())
+    return module
+
+
+def test_the_reference_script_writes_the_image_part_the_folder_writes(tmp_path, monkeypatch):
+    """A folder in litetune's own layout writes a picture's part otherwise than the bundle
+    template `tune` trained with, and the spec's `image_form` is how the reference side
+    gives the ids that folder gives."""
+    written = _run_script(
+        _REFERENCE_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"transformers": _picture_transformers()},
+        {
+            "model": "org/reference",
+            "prompts": ["q"],
+            "template": "bundle",
+            "image_form": ["<a><img><b>", "<b> <img>"],
+        },
+    )
+    assert written[0]["rendered"] == "User: <b> <img> q Assistant:"
+    assert written[0]["ids"] == [5, 3, 5, 1, 10]
+
+
+def test_the_reference_script_leaves_the_image_part_alone_without_a_form(tmp_path, monkeypatch):
+    written = _run_script(
+        _REFERENCE_SCRIPT,
+        tmp_path,
+        monkeypatch,
+        {"transformers": _picture_transformers()},
+        {"model": "org/reference", "prompts": ["q"], "template": "bundle"},
+    )
+    assert written[0]["rendered"] == "User: <a><img><b> q Assistant:"
+
+
+@pytest.mark.parametrize("part", ["<missing>", "><"])
+def test_the_reference_script_refuses_a_form_whose_part_is_not_written_once(
+    tmp_path, monkeypatch, part
+):
+    """A part the template does not write, or writes more than once, would leave a
+    rendering that compares equal by accident or replaces text that is not the picture."""
+    with pytest.raises(ValueError, match="wrote the image part [02] times"):
+        _run_script(
+            _REFERENCE_SCRIPT,
+            tmp_path,
+            monkeypatch,
+            {"transformers": _picture_transformers()},
+            {
+                "model": "org/reference",
+                "prompts": ["q"],
+                "template": "bundle",
+                "image_form": [part, "x"],
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # The probe, against a fake environment
 # ---------------------------------------------------------------------------

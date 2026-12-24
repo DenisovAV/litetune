@@ -60,11 +60,13 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath
@@ -75,6 +77,19 @@ from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.onnx_own_layout import (
+    EMBED_WEIGHT,
+    EMBEDDINGS_GRAPH,
+    PARITY_TOLERANCE,
+    PARTS_META,
+    PARTS_SCRIPT_NAME,
+    PARTS_SOURCE,
+    TEXT_DIR,
+    VISION_GRAPH,
+    OwnLayout,
+    finish_folder,
+    layout_for,
+)
 from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 
@@ -127,8 +142,21 @@ RECIPE_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 # the builder then stops on it (`No 'mtp.*' weights found`, builder 0.20.0, 2026-12-23).
 # Without the option the builder writes mtp.onnx and turns it on in genai_config.json (`mtp`,
 # `enabled: true`) for a checkpoint that has the head (Qwen/Qwen3.5-0.8B at 2fc0636).
+# LFM2.5-VL's `exclude_embeds=true` routes `Lfm2VlForConditionalGeneration` to the builder's
+# `LFM2VLModel`, which writes the vision and embedding graphs and genai_config.json's `vision`
+# and `embedding` sections (onnxruntime-genai 0.20.0 builder.py:803-806,
+# builders/lfm2_vl.py:621-662); without it the folder is the decoder alone (builder.py:807-810).
+# The builder reads one `--extra_options` list (`nargs="+"`, builder.py:1009-1012), so a
+# family's and a recipe's go in one.
+# SmolVLM2's decoder is built from its text decoder saved as a Llama (`onnx_own_layout`), and
+# `exclude_embeds=true` makes it take `inputs_embeds`, which litetune's embeddings graph gives.
 FAMILY_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
-    {"qwen-3.5": ("exclude_mtp=true",)}
+    {
+        "qwen-3.5": ("exclude_mtp=true",),
+        "lfm2.5-vl": ("exclude_embeds=true",),
+        "smolvlm2": ("exclude_embeds=true",),
+        "internvl3": ("exclude_embeds=true",),
+    }
 )
 
 # Fully connected weights the builder keeps in float whatever the precision, by the end of their
@@ -265,6 +293,10 @@ class Size:
     model_type: str
     hidden_size: int
     num_hidden_layers: int
+    # Where config.json holds `hidden_size` and `num_hidden_layers`, for a checkpoint that
+    # nests its decoder's under a key (a vision-language one's `text_config`); `None` for the
+    # top level.
+    text_config: str | None = None
 
 
 # Each claimed by `models.RULES`'s patterns for its family. The shapes are from config.json of:
@@ -300,13 +332,22 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("qwen-3.5", "Qwen3.5-0.8B", r"qwen-?3-5-0-8b", "qwen3_5_text", 1024, 24),
     Size("qwen-3.5", "Qwen3.5-2B", r"qwen-?3-5-2b", "qwen3_5_text", 2048, 24),
     Size("qwen-3.5", "Qwen3.5-4B", r"qwen-?3-5-4b", "qwen3_5_text", 2560, 32),
+    # LiquidAI/LFM2.5-VL-450M at fc6221ca: `model_type` lfm2_vl, its LFM2 decoder's shape
+    # under `text_config` (LFM2.5-350M's).
+    Size("lfm2.5-vl", "LFM2.5-VL-450M", r"lfm-?2-5-vl-450m", "lfm2_vl", 1024, 16, "text_config"),
+    # HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d20: `model_type` smolvlm, its Llama
+    # decoder's shape under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
+    Size("smolvlm2", "SmolVLM2-500M", r"smolvlm-?2-500m-video", "smolvlm", 960, 32, "text_config"),
+    # OpenGVLab/InternVL3-1B-hf at 014c0583: `model_type` internvl, its Qwen2 decoder's shape
+    # under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
+    Size("internvl3", "InternVL3-1B-hf", r"internvl-?3-1b-hf", "internvl", 896, 24, "text_config"),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B"
+    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -317,6 +358,8 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "lfm2.5": r"lfm-?2-5",
         "lfm2": r"lfm-?2(?!-?5(?![\d]))(?![\d])",
         "qwen-3.5": r"qwen-?3-5(?![\d])",
+        "smolvlm2": r"smolvlm-?2",
+        "internvl3": r"internvl-?3",
     }
 )
 
@@ -354,6 +397,30 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "LFM2.5-2.6B tuned on banking77, 600 held-out rows, fp32 the same answer as the "
             "float reference on every row, int8 cost +0.0017 ±0.0033, unresolved, and int4 "
             "+0.0183 ±0.0150, resolved"
+        ),
+        "lfm2.5-vl": (
+            "measured through convert onnx and verify (2026-12-24, MEASUREMENTS.md, "
+            "LFM2.5-VL-450M on beans pictures): an LFM2.5-VL-450M tuned on 865 beans pictures, "
+            "300 held-out pictures, the cpu-int4-tuned folder 0.8333 against the float "
+            "reference's 0.8267, cost -0.0067 ±0.0131, unresolved; fp32 on the CPU and on WebGPU "
+            "and int8 and int4 on the CPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md); fp16 was built, not measured, on this path"
+        ),
+        "smolvlm2": (
+            "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
+            "through convert onnx and verify (2026-12-23, MEASUREMENTS.md, SmolVLM2-500M on beans "
+            "pictures): a SmolVLM2-500M tuned on 865 beans pictures, 300 held-out pictures, the "
+            "cpu-int8 folder 0.8233 against the float reference's 0.8267, cost +0.0033 ±0.0146, "
+            "unresolved; the other recipes and WebGPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md)"
+        ),
+        "internvl3": (
+            "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
+            "through convert onnx and verify (2026-12-23, MEASUREMENTS.md, InternVL3-1B on beans "
+            "pictures): an InternVL3-1B tuned on 865 beans pictures, 300 held-out pictures, the "
+            "cpu-int8 folder 0.8633 against the float reference's 0.8600, cost -0.0033 ±0.0173, "
+            "unresolved; the other recipes and WebGPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md)"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
@@ -412,6 +479,8 @@ BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
+PICTURE_CHECK: Final = "onnx pictures {recipe}"
+PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
 NOT_VERIFIED: Final = (
@@ -773,6 +842,21 @@ class OnnxExportRequest:
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
+    def tuning_env(self) -> envs.StageEnv:
+        """Where `int4-tuned`'s GPTQ step and tuning run: `build_env`, but for a checkpoint `tune`
+        trained on pictures (`int4_gptq.checkpoint_pictures`) `envs.EXPORT_VISION`. Both read each
+        row's picture through the checkpoint's processor, whose Pillow and torchvision the build
+        environment does not hold; `convert litertlm`'s GPTQ step calibrates the same rows there.
+        Asked only for a run with `int4-tuned`. A picture record that cannot be read, or that the
+        records beside it contradict, is the GPTQ step's to refuse; its environment is then the
+        one a picture checkpoint's would be."""
+        try:
+            pictures = int4_gptq.checkpoint_pictures(self.model, self.base_model)
+        except int4_gptq.PictureRecordError:
+            return envs.EXPORT_VISION
+        return envs.EXPORT_VISION if pictures is not None else self.build_env
+
+    @property
     def variants(self) -> tuple[tuple[str, str], ...]:
         """The (provider, recipe) pairs this request builds."""
         return variants(self.recipes)
@@ -1127,6 +1211,47 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+def picture_record_refusal(model: str, base_model: str | None = None) -> str | None:
+    """Why the picture record of the checkpoint at `model` does not hold for the files beside
+    it, or None, as `convert litertlm` holds it (`export._recorded_images`): a record that is not
+    one `tune` writes, records that disagree on whether it was trained on pictures
+    (`int4_gptq.picture_evidence_problem`), a kept template whose bytes are not the recorded
+    ones (`llm_images.checked_template`) and processor or tokenizer files that are not the
+    recorded ones (`llm_images.processor_mismatch`). Asked before anything is built: every
+    folder carries that processor and tokenizer, and `int4-tuned` calibrates and tunes through
+    them. The files are named by name alone, as the rest of a refusal names them."""
+    from litetune import llm_images
+
+    folder = str(Path(model))
+    shown = shareable_name(model)
+
+    def said(text: str) -> str:
+        return text.replace(folder, shown)
+
+    try:
+        record = llm_images.image_record(model, base_model)
+    except (OSError, ValueError) as exc:  # llm_images.ImageRowError among them
+        return said(f"its picture record cannot be read: {exc}")
+    problem = int4_gptq.picture_evidence_problem(
+        record, int4_gptq.picture_evidence(model, base_model)
+    )
+    if problem is not None:
+        return problem
+    if record is None:
+        return None
+    try:
+        llm_images.checked_template(model, record)
+        mismatch = llm_images.processor_mismatch(model, record)
+    except llm_images.ImageRowError as exc:
+        return said(str(exc))
+    except (OSError, ValueError) as exc:
+        return said(
+            "its processor files could not be compared with the ones `tune` recorded "
+            f"({type(exc).__name__}: {exc})"
+        )
+    return said(mismatch) if mismatch is not None else None
+
+
 def _normalised(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower())
 
@@ -1167,12 +1292,22 @@ def config_refusal(model: Path, size: Size) -> str | None:
         return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
     if not isinstance(config, dict):
         return "the checkpoint's config.json is not an object"
-    # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
-    # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other
-    # family's config is read there.
-    text = config.get("text_config") if size.family == "qwen-3.5" else None
-    shapes = text if isinstance(text, dict) else config
-    seen = (shapes.get("model_type"), shapes.get("hidden_size"), shapes.get("num_hidden_layers"))
+    if size.family == "qwen-3.5":
+        # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
+        # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other
+        # family's config is read there.
+        text = config.get("text_config")
+        shapes = text if isinstance(text, dict) else config
+        seen = (
+            shapes.get("model_type"),
+            shapes.get("hidden_size"),
+            shapes.get("num_hidden_layers"),
+        )
+    else:
+        shape = config.get(size.text_config) if size.text_config is not None else config
+        if not isinstance(shape, dict):
+            shape = {}
+        seen = (config.get("model_type"), shape.get("hidden_size"), shape.get("num_hidden_layers"))
     wanted = (size.model_type, size.hidden_size, size.num_hidden_layers)
     if seen != wanted:
         return (
@@ -1245,7 +1380,9 @@ def run_onnx_export(
     except (OSError, ValueError) as exc:
         return _refuse(result, events, f"its litetune.json cannot be read: {type(exc).__name__}")
     record = read[0] if read else None
-    refused = record_refusal(model, record)
+    refused = record_refusal(model, record) or picture_record_refusal(
+        request.model, request.base_model
+    )
     if refused:
         return _refuse(result, events, refused)
     rules, identity, refused = _identify(request)
@@ -1301,6 +1438,18 @@ def run_onnx_export(
         return _env_failed(result, events, f"{env.name}: {type(exc).__name__}: {exc}")
     if not env.ready:
         return _env_failed(result, events, f"environment {env.name!r} {env.unready_detail}")
+    tuning = request.tuning_env if TUNED_RECIPE in request.recipes else env
+    if tuning is not env:
+        try:
+            if request.auto_provision:
+                tuning.provision(events=events)
+        except Exception as exc:  # noqa: BLE001 -- a provisioning failure is a check, not a crash
+            logger.exception("provisioning %s failed", tuning.name)
+            return _env_failed(result, events, f"{tuning.name}: {type(exc).__name__}: {exc}")
+        if not tuning.ready:
+            return _env_failed(
+                result, events, f"environment {tuning.name!r} {tuning.unready_detail}"
+            )
     _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
     result.toolchain = resolve_toolchain(env)
     if not result.toolchain.available:
@@ -1321,6 +1470,10 @@ def run_onnx_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
     work: Path | None = None
+    layout = layout_for(result.family)
+    # Made below (`tempfile.mkdtemp`: a name no other run has) for `_own_parts` to write into,
+    # and removed when the run ends only once it is there.
+    parts: Path | None = None
     try:
         if TUNED_RECIPE in request.recipes:
             # A folder of this run's own (`owned.fresh_dir`: never through a link, never one an
@@ -1349,6 +1502,22 @@ def run_onnx_export(
                 result.limitations.append(int4_tune.tuned_limitation(refused))
                 events.stage_finished(result.outcome.value, attempted=0)
                 return result
+        if layout is not None:
+            try:
+                parts = Path(tempfile.mkdtemp(prefix=".parts.partial-", dir=request.output_dir))
+            except OSError as exc:
+                _add(
+                    result.checks,
+                    events,
+                    Check.unchecked(PARTS_CHECK, f"the parts' folder could not be made: {exc}"),
+                )
+                result.not_attempted = tuple(request.recipes)
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
+            if not _own_parts(request, result, events, layout, parts):
+                result.not_attempted = tuple(request.recipes)
+                events.stage_finished(result.outcome.value, attempted=0)
+                return result
         for provider, recipe in request.variants:
             export = OnnxExport(
                 recipe=recipe,
@@ -1357,8 +1526,10 @@ def run_onnx_export(
                 family=result.family,
             )
             result.exports.append(export)
-            _build_one(request, result, export, events)
+            _build_one(request, result, export, events, parts)
     finally:
+        if parts is not None:
+            _remove_staging(result, _Staging(parts))
         # GPTQ's codes and the tuned file are inputs of the folders, not part of them.
         if work is not None and work.exists():
             shutil.rmtree(work, ignore_errors=True)
@@ -1366,6 +1537,131 @@ def run_onnx_export(
                 work.parent.rmdir()
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
+
+
+def _run_parts_script(
+    request: OnnxExportRequest, work: Path, spec: dict[str, Any], name: str
+) -> tuple[dict[str, Any] | None, str]:
+    """`onnx_own_layout.PARTS_SOURCE` in the build environment: (its answer, or None, and
+    what to say when there is none)."""
+    script, spec_path = work / PARTS_SCRIPT_NAME, work / f"{name}_spec.json"
+    answer = work / f"{name}_answer.json"
+    try:
+        # Written in the output directory, where the disk may be full: a script that could not
+        # be written is one that did not run, said as such.
+        script.write_text(PARTS_SOURCE, encoding="utf-8")
+        spec_path.write_text(json.dumps({**spec, "answer": str(answer)}), encoding="utf-8")
+    except OSError as exc:
+        return None, f"the script could not be written: {type(exc).__name__}: {exc}"
+    try:
+        proc = request.build_env.run(
+            ["python", str(script), str(spec_path)],
+            timeout=request.timeout_s,
+            env={"HF_HUB_OFFLINE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"no result within {request.timeout_s}s"
+    except OSError as exc:
+        return None, f"the script could not be started: {type(exc).__name__}: {exc}"
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        return None, f"{reading.describe('the script')}: {said}"
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"the script exited {proc.returncode} with no readable answer ({exc}): {said}"
+    if not isinstance(got, dict):
+        return None, f"the script's answer is not an object: {got!r:.200}"
+    return got, said
+
+
+# The parts' three comparisons with the checkpoint, each a difference relative to the larger
+# output (`onnx_own_layout.PARTS_SOURCE`).
+PARITY_GAPS: Final = ("wrapper_vs_transformers", "graph_vs_wrapper", "text_decoder_vs_checkpoint")
+
+
+def _own_parts(
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    events: EventStream,
+    layout: OwnLayout,
+    parts: Path,
+) -> bool:
+    """Write, once for every recipe, what the builder does not for `layout`'s family: the text
+    decoder as a checkpoint the builder takes, the vision graph and the embedding table
+    (`onnx_own_layout`), into `parts`, a new empty folder of this run's. Whether they were
+    written; a check either way."""
+    events.note(f"writing the vision graph and text decoder of {layout.family}")
+    spec = {
+        "mode": "parts",
+        "family": layout.family,
+        "model": str(Path(request.model).absolute()),
+        "out": str(parts),
+    }
+    got, said = _run_parts_script(request, parts, spec, "parts")
+    if got is None:
+        _add(result.checks, events, Check.unchecked(PARTS_CHECK, said))
+        return False
+    if got.get("ok") is not True:
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK, f"the parts were not written: {str(got.get('reason'))[-600:]}"
+            ),
+        )
+        return False
+    gaps = {k: got.get(k) for k in PARITY_GAPS}
+    off = [
+        f"{k} {v!r}"
+        for k, v in gaps.items()
+        if isinstance(v, bool)
+        or not isinstance(v, int | float)
+        or not math.isfinite(v)
+        or v > PARITY_TOLERANCE
+    ]
+    if off:
+        # The script holds each to the bound itself (`onnx_own_layout.held`); an answer that
+        # says otherwise is not taken on its word.
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK,
+                f"the parts' agreement with the checkpoint is not within {PARITY_TOLERANCE:g} of "
+                f"the largest value: {', '.join(off)}",
+                observed=gaps,
+            ),
+        )
+        return False
+    rows = got.get("tokens_per_picture")
+    if rows != layout.tokens_per_picture:
+        _add(
+            result.checks,
+            events,
+            Check.failed(
+                PARTS_CHECK,
+                f"{VISION_GRAPH} gives {rows!r} rows for a picture, where {layout.family} is "
+                f"trained at {layout.tokens_per_picture}",
+            ),
+        )
+        return False
+    _add(
+        result.checks,
+        events,
+        Check.passed(
+            PARTS_CHECK,
+            f"{VISION_GRAPH} (fp32 at every recipe) gives {rows} rows for a picture, at most "
+            f"{got['wrapper_vs_transformers']:.2g} of their largest value from transformers' "
+            f"get_image_features and {got['graph_vs_wrapper']:.2g} from the module it was "
+            "exported from, on one random picture; the text decoder saved for the builder "
+            f"gives logits {got['text_decoder_vs_checkpoint']:.2g} of their largest from the "
+            "checkpoint's on one prompt",
+            observed=gaps,
+        ),
+    )
+    return True
 
 
 def _env_failed(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxExportResult:
@@ -1409,9 +1705,14 @@ def _needles(
 
 
 def _build_one(
-    request: OnnxExportRequest, result: OnnxExportResult, export: OnnxExport, events: EventStream
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    export: OnnxExport,
+    events: EventStream,
+    parts: Path | None = None,
 ) -> None:
-    """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`."""
+    """Build, probe, scrub and publish one recipe. Every outcome is a check on `export`.
+    `parts` is what `_own_parts` wrote, for a family in litetune's own layout."""
     recipe = export.variant
     staging = _Staging(request.output_dir / f".{recipe}.partial-{os.getpid()}")
     try:
@@ -1435,7 +1736,10 @@ def _build_one(
                     int4_tune.tuned_limitation(result.tuned_reason or "no tuned weights"),
                 ),
             )
-        _build(request, export, events, staging)
+        _build(request, export, events, staging, result.family, parts)
+        if parts is not None:
+            _own_folder(request, export, events, staging, result.family, parts)
+        _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
@@ -1473,7 +1777,7 @@ def _tuned_int4(
     tuning that made no file leaves `result.tuned_reason` and the folders unbuilt."""
     from litetune import devices
 
-    env = request.build_env
+    env = request.tuning_env
     try:
         setting = devices.device_setting(os.environ)
     except devices.DeviceSettingError as exc:
@@ -1503,6 +1807,7 @@ def _tuned_int4(
         events=events,
         grid=int4_gptq.ONNX_GRID,
         dense=FAMILY_DENSE.get(result.family or "", ()),
+        base_model=request.base_model,
     )
     if not gptq.gptq:
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
@@ -1518,6 +1823,7 @@ def _tuned_int4(
         timeout=request.tune_timeout_s,
         events=events,
         target=int4_gptq.ONNX_GRID,
+        base_model=request.base_model,
     )
     result.tuning = (tuned.report or {}).get("tuning")
     if not tuned.gptq or tuned.checkpoint is None:
@@ -1619,11 +1925,16 @@ def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
 
 
 def _build(
-    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    family: str | None = None,
+    parts: Path | None = None,
 ) -> None:
     name = BUILD_CHECK.format(recipe=export.variant)
     argv = builder_argv(
-        Path(request.model).absolute(),
+        (parts / TEXT_DIR) if parts is not None else Path(request.model).absolute(),
         staging.out,
         staging.cache,
         export.execution_provider,
@@ -1678,8 +1989,7 @@ def _build(
             Check.failed(
                 name,
                 f"the builder was asked for -e {export.execution_provider} and its "
-                f"{GENAI_CONFIG} opens the session on "
-                f"{written or 'a provider list it cannot read'}",
+                f"{GENAI_CONFIG} opens the session on {written or _sessions_said(staging.out)}",
             ),
         )
     options = " ".join(builder_options(export.recipe, export.family))
@@ -1692,6 +2002,50 @@ def _build(
             + (f" {options}" if options else ""),
         ),
     )
+
+
+def _own_folder(
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    family: str | None,
+    parts: Path,
+) -> None:
+    """The builder's decoder folder made one in litetune's own layout: the embeddings graph at
+    the decoder's dtype, the vision graph, the processor, the renamed tokens and the folder's
+    template (`onnx_own_layout.finish_folder`)."""
+    layout = layout_for(family)
+    assert layout is not None
+    name = PICTURE_CHECK.format(recipe=export.variant)
+    meta = json.loads((parts / PARTS_META).read_text(encoding="utf-8"))
+    spec = {
+        "mode": "embeddings",
+        "decoder": str(staging.out / "model.onnx"),
+        "weight": str(parts / EMBED_WEIGHT),
+        "out": str(staging.out / EMBEDDINGS_GRAPH),
+        "image_token_id": meta["image_token_id"],
+    }
+    got, said = _run_parts_script(request, staging.root, spec, "embeddings")
+    if got is None:
+        _stop(export.checks, events, Check.unchecked(name, f"{EMBEDDINGS_GRAPH}: {said}"))
+    if got.get("ok") is not True:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name, f"{EMBEDDINGS_GRAPH} was not written: {str(got.get('reason'))[-600:]}"
+            ),
+        )
+    try:
+        shutil.copyfile(parts / VISION_GRAPH, staging.out / VISION_GRAPH)
+        finish_folder(staging.out, layout)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the folder could not be laid out for pictures: {exc}"),
+        )
 
 
 def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[str, list[str]]:
@@ -1740,6 +2094,129 @@ def _close_thinking(
             "enable_thinking is unset, and the checkpoint was trained with thinking off: "
             "written with that block closed by default, Qwen/Qwen3.5-0.8B's template byte for "
             f"byte (sha256 {QWEN35_SMALL_TEMPLATE_SHA256[:12]})",
+        ),
+    )
+
+
+# -- a folder that takes a picture -----------------------------------------------------------------
+
+PROCESSOR_CONFIG: Final = "processor_config.json"
+PICTURE_GRAPHS: Final = ("vision.onnx", "embeddings.onnx")
+# The size a family's picture is resized to, straight, as `tune` and the LiteRT bundle give it
+# (`llm_images.LFM25_VL_450M`'s `image_tensor_height`/`width`).
+PICTURE_SIZES: Final[Mapping[str, tuple[int, int]]] = MappingProxyType(
+    {"lfm2.5-vl": (512, 512), "smolvlm2": (512, 512), "internvl3": (448, 448)}
+)
+# The builder writes the checkpoint's processor as onnxruntime-extensions' `Resize` with
+# `smart_resize` 1 (builders/lfm2_vl.py:568-603), which keeps a picture's aspect and snaps it to
+# the patch grid; with 0 it resizes to `height` x `width` (onnxruntime-extensions 172c72d,
+# shared/api/image_transforms.hpp:178-192, read 2026-12-23). An 800 x 400 picture took 242
+# image tokens as built and 256 with 0, and with 0 its pixels, sent as a PNG, matched the trained
+# processor's to 1.2e-7 (onnxruntime-genai 0.20.0, the lora_project tree's
+# measurements/2026-12-23-vlm-tune-spike/part1b/onnx/resize-and-pixels.log).
+STRAIGHT_RESIZE: Final = {"smart_resize": 0}
+
+
+def picture_size_of(folder: Path) -> tuple[int, int] | None:
+    """The size the folder's processor resizes a picture to, straight, or None where it does not
+    resize every picture to one size. Raises `OSError`/`ValueError` for a file not readable, or
+    not of the shape onnxruntime-extensions reads."""
+    data = json.loads((folder / PROCESSOR_CONFIG).read_text(encoding="utf-8"))
+    processor = data.get("processor") if isinstance(data, dict) else None
+    transforms = processor.get("transforms") if isinstance(processor, dict) else None
+    if not isinstance(transforms, list):
+        raise ValueError(f"{PROCESSOR_CONFIG} lists no transforms")
+    resizes = []
+    for step in transforms:
+        operation = step.get("operation") if isinstance(step, dict) else None
+        if isinstance(operation, dict) and operation.get("type") == "Resize":
+            attrs = operation.get("attrs", {})
+            if attrs is None:
+                attrs = {}
+            if not isinstance(attrs, dict):
+                raise ValueError(f"{PROCESSOR_CONFIG}'s Resize gives its attrs as {attrs!r:.80}")
+            resizes.append(attrs)
+    if len(resizes) != 1:
+        raise ValueError(f"{PROCESSOR_CONFIG} has {len(resizes)} Resize steps, not one")
+    attrs = resizes[0]
+    # With `smart_resize` 0 the target is `height` x `width` and `keep_aspect_ratio`'s scale
+    # comes to 1 (image_transforms.hpp:184-192 above), so it does not change the size.
+    if attrs.get("smart_resize", 0) != 0:
+        return None
+    height, width = attrs.get("height"), attrs.get("width")
+    if not (isinstance(height, int) and isinstance(width, int)):
+        raise ValueError(f"{PROCESSOR_CONFIG}'s Resize names no height and width")
+    return height, width
+
+
+def vision_config_problem(folder: Path) -> str | None:
+    """Why the folder's genai_config.json does not name a vision model that reads
+    `PROCESSOR_CONFIG`, the processor `convert onnx` writes and checks, or None. Raises
+    `OSError`/`ValueError` for a file not readable or not an object."""
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError(f"{GENAI_CONFIG} has no model object")
+    vision = model.get("vision")
+    if not isinstance(vision, dict) or vision.get("config_filename") != PROCESSOR_CONFIG:
+        return f"{GENAI_CONFIG} names no vision model reading {PROCESSOR_CONFIG}"
+    return None
+
+
+def resize_straight(folder: Path, size: tuple[int, int]) -> None:
+    """Rewrite the folder's processor to resize every picture to `size`, straight."""
+    path = folder / PROCESSOR_CONFIG
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for step in data["processor"]["transforms"]:
+        operation = step["operation"]
+        if operation.get("type") == "Resize":
+            operation.setdefault("attrs", {}).update(
+                {"height": size[0], "width": size[1], **STRAIGHT_RESIZE}
+            )
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _picture_folder(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """For a family that takes a picture: the folder has the graphs and processor the runtime
+    reads one with, and its processor gives a picture as `tune` trained on it."""
+    size = PICTURE_SIZES.get(family or "")
+    if size is None:
+        return
+    name = PICTURE_CHECK.format(recipe=export.variant)
+    missing = [n for n in (*PICTURE_GRAPHS, PROCESSOR_CONFIG) if not (staging.out / n).is_file()]
+    if missing:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the builder wrote no {', '.join(missing)}; a picture cannot run"),
+        )
+    try:
+        problem = vision_config_problem(staging.out)
+        if problem is not None:
+            _stop(export.checks, events, Check.failed(name, problem))
+        resize_straight(staging.out, size)
+        resized = picture_size_of(staging.out)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"the builder's {PROCESSOR_CONFIG} could not be read: {exc}"),
+        )
+    if resized != size:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{PROCESSOR_CONFIG} resizes to {resized}, not {size} straight"),
+        )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{', '.join(PICTURE_GRAPHS)} written; {PROCESSOR_CONFIG} resizes every picture to "
+            f"{size[0]} x {size[1]}, straight, as tune trained on it",
         ),
     )
 
@@ -1808,7 +2285,7 @@ class ProbeSpec(TypedDict):
 
 
 # Where a probe stopped, and which of those are statements about the folder.
-PROBE_PHASES: Final = ("import", "hf_tokenizer", "og_load", "og_render", "compare")
+PROBE_PHASES: Final = ("import", "hf_tokenizer", "cpu_twin", "og_load", "og_render", "compare")
 FOLDER_PHASES: Final = frozenset({"og_load", "og_render", "compare"})
 
 
@@ -2140,19 +2617,17 @@ class OnnxFolder:
         return self.report is not None
 
 
-def provider_options(folder: Path) -> list[dict[str, Any]] | None:
-    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
-    none, None when the file cannot be read or any step of that path is not what the builder
-    writes (an object, then a list of objects)."""
-    try:
-        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+# The models of a folder besides its decoder, each with a session of its own where the folder
+# has it (onnxruntime-genai 0.20.0's `model.vision`, `model.embedding`, `model.speech`).
+OTHER_SESSIONS: Final = ("vision", "embedding", "speech")
+
+
+def _section_options(section: Any) -> list[dict[str, Any]] | None:
+    """A model section's `session_options.provider_options`: [] where it names none, None where
+    a step of that path is not what the builder writes (an object, then a list of objects)."""
+    if not isinstance(section, dict):
         return None
-    node: Any = config
-    for key in ("model", "decoder", "session_options"):
-        if not isinstance(node, dict):
-            return None
-        node = node.get(key, {})
+    node = section.get("session_options", {})
     if not isinstance(node, dict):
         return None
     options = node.get("provider_options", [])
@@ -2161,20 +2636,76 @@ def provider_options(folder: Path) -> list[dict[str, Any]] | None:
     return options
 
 
-def provider_of(folder: Path) -> str | None:
-    """The execution provider genai_config.json opens the folder's session on: "cpu" when it names
-    none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise (another
-    provider, more than one, or a file that cannot be read). The runtime reads this file, so it
-    is what decides where the folder runs, whatever convert.json says."""
-    options = provider_options(folder)
-    if options is None:
+def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
+    """Each session's `provider_options` in genai_config.json -- the decoder's and those of the
+    models beside it the folder has (`OTHER_SESSIONS`) -- [] for one that names none; None when
+    the file cannot be read or any of them is not what the builder writes."""
+    try:
+        config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return None
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        return None
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name in ("decoder", *OTHER_SESSIONS):
+        if name not in model and name != "decoder":
+            continue
+        options = _section_options(model.get(name, {}))
+        if options is None:
+            return None
+        out[name] = options
+    return out
+
+
+def provider_options(folder: Path) -> list[dict[str, Any]] | None:
+    """genai_config.json's `model.decoder.session_options.provider_options`: [] when the file names
+    none, None when the file cannot be read or any step of that path is not what the builder
+    writes (an object, then a list of objects)."""
+    sessions = session_options(folder)
+    return sessions["decoder"] if sessions is not None else None
+
+
+def _named(options: list[dict[str, Any]]) -> str | None:
     named = [name for entry in options for name in entry]
     if not named:
         return "cpu"
     if len(named) == 1 and named[0] in EXECUTION_PROVIDERS:
         return named[0]
     return None
+
+
+def session_providers(folder: Path) -> dict[str, str | None] | None:
+    """The execution provider each of the folder's sessions opens on (`provider_of`'s reading,
+    session by session); None when genai_config.json cannot be read."""
+    sessions = session_options(folder)
+    if sessions is None:
+        return None
+    return {name: _named(options) for name, options in sessions.items()}
+
+
+def _sessions_said(folder: Path) -> str:
+    """Where genai_config.json opens each session, for a refusal when they are not all on one
+    provider `provider_of` names."""
+    providers = session_providers(folder)
+    if providers is None or len(set(providers.values())) <= 1:
+        return "a provider list it cannot read"
+    return "different providers: " + ", ".join(
+        f"{name} {provider or 'another'}" for name, provider in providers.items()
+    )
+
+
+def provider_of(folder: Path) -> str | None:
+    """The execution provider genai_config.json opens the folder's sessions on: "cpu" when it
+    names none, the one it names when that is one of `EXECUTION_PROVIDERS`, None otherwise
+    (another provider, more than one, a file that cannot be read, or a vision, embedding or
+    speech session on another provider than the decoder's: `convert onnx` writes every session
+    on the same one). The runtime reads this file, so it is what decides where the folder runs,
+    whatever convert.json says."""
+    providers = session_providers(folder)
+    if providers is None or len(set(providers.values())) != 1:
+        return None
+    return providers["decoder"]
 
 
 def is_onnx_folder(path: Path) -> bool:
@@ -2260,11 +2791,84 @@ def summarise(result: OnnxExportResult) -> list[str]:
 # Runs inside envs.ONNX_EXPORT. Spec: `ProbeSpec`. Writes the answer:
 #   {"ok": true, "versions", "same_text", "same_ids", "og_ids", "hf_ids", "og_tail", "hf_tail"}
 #   or {"ok": false, "phase": one of PROBE_PHASES, "reason"}; exits 0 once it is written.
+# The scripts' `cpu_config`: the folder's config with every execution provider cleared, so a
+# folder built for CUDA or WebGPU loads on the CPU. onnxruntime-genai 0.20.0's
+# `Config.clear_providers` clears the decoder's alone (src/config.cpp:3800-3802 at v0.20.0), and
+# a picture folder's vision and embedding models open their sessions on the decoder's providers
+# (builders/lfm2_vl.py:625-660): a webgpu-fp32 LFM2.5-VL folder stopped at load with "WebGPU
+# execution provider is not supported in this build" on the CPU environment (2026-12-23, the
+# lora_project tree's measurements/2026-12-23-vlm-tune-spike/part1b/onnx/
+# convert-before-twin.log). Such a folder is loaded from a twin, a temporary folder whose
+# genai_config.json names no provider for any model and whose other files are links to the
+# folder's; any other folder as it is.
+CPU_CONFIG_SOURCE: Final = r'''
+import atexit as _atexit
+import shutil as _shutil
+import tempfile as _tempfile
+
+_OTHER_MODELS = ("vision", "embedding", "speech")
+
+
+def _named_elsewhere(model):
+    named = []
+    for name in _OTHER_MODELS:
+        section = model.get(name)
+        options = ((section or {}).get("session_options") or {}).get("provider_options")
+        if isinstance(section, dict) and options:
+            named.append(name)
+    return named
+
+
+def _remove_twin(twin):
+    try:
+        _shutil.rmtree(twin)
+    except OSError as exc:
+        sys.stderr.write("the CPU twin %s was not removed: %s\n" % (twin, exc))
+
+
+def cpu_folder(folder):
+    """`folder`, or a twin of it that names no provider for any model."""
+    source = os.path.abspath(folder)
+    try:
+        with open(os.path.join(source, "genai_config.json"), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        # Not this function's to judge: the runtime's own load reads the file and says why.
+        return folder
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        return folder
+    named = _named_elsewhere(model)
+    if not named:
+        return folder
+    twin = _tempfile.mkdtemp(prefix="litetune-cpu-twin-")
+    _atexit.register(_remove_twin, twin)
+    for name in os.listdir(source):
+        if name == "genai_config.json":
+            continue
+        try:
+            os.symlink(os.path.join(source, name), os.path.join(twin, name))
+        except OSError:
+            os.link(os.path.join(source, name), os.path.join(twin, name))
+    for name in named:
+        model[name]["session_options"]["provider_options"] = []
+    with open(os.path.join(twin, "genai_config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    return twin
+
+
+def cpu_config(og, folder):
+    config = og.Config(cpu_folder(folder))
+    config.clear_providers()
+    return config
+'''
+
 _PROBE_SCRIPT = (
     r'''
 """Load an onnxruntime-genai folder as an app does and render one message through it."""
 import importlib.metadata
 import json
+import os
 import sys
 import traceback
 
@@ -2302,11 +2906,9 @@ def phase(name, fn):
 # loads on the CPU, which is all the rendering needs (a gemma-3-270m cuda-fp16 and webgpu-int4
 # folder and a Qwen2.5-0.5B webgpu-fp16 one, Mac, 2026-12-08, the lora_project tree's
 # measurements/2026-12-08-onnx-accel/mac/cpu_load_probe.log). Nothing runs on the CPU here.
-def cpu_config(og, folder):
-    config = og.Config(folder)
-    config.clear_providers()
-    return config
-
+"""
+    + CPU_CONFIG_SOURCE
+    + r"""
 
 def main(spec):
     og = phase("import", lambda: __import__("onnxruntime_genai"))
@@ -2317,7 +2919,8 @@ def main(spec):
         hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
-    tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, spec["folder"]))))
+    folder = phase("cpu_twin", lambda: cpu_folder(spec["folder"]))
+    tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, folder))))
     messages = json.dumps([{"role": "user", "content": SENTINEL}])
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))

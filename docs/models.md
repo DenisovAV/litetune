@@ -3,7 +3,8 @@
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
-for Gemma 4 E2B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B. Two of the models are
+for Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B and EmbeddingGemma 2, and an
+audio clip, for Gemma 4 E2B. Two of the models are
 not language models but robot policies, [SmolVLA](#robot-policies-smolvla) and
 [GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
@@ -18,7 +19,7 @@ what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 
 One row per family and size litetune has rules for, and what each path accepts
 as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
-with that checkpoint's conversion cost; the twenty-two are listed under
+with that checkpoint's conversion cost; the twenty-five are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
 | model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
@@ -49,16 +50,20 @@ with that checkpoint's conversion cost; the twenty-two are listed under
 | LFM2 700M | [yes][measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b] | yes | yes | attention only | no | no | no |
 | LFM2 2.6B | no | yes | yes | attention only | no | no | no |
 | LFM2 2.6B Exp | no | yes | yes | attention only | no | no | no |
+| LFM2.5 VL 450M | [yes][measurements/lfm25-vl-450m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `LiquidAI/LFM2.5-VL-450M` only | no |
+| SmolVLM2 500M | [yes][measurements/smolvlm2-500m-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` only | no |
+| InternVL3 1B | [yes][measurements/internvl3-1b-on-beans-pictures] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `OpenGVLab/InternVL3-1B-hf` only | no |
 
 - **`convert litertlm`**: the export flags each family needs are in the table
   under [What it knows](verify.md#what-it-knows-that-a-shell-script-does-not). The Gemma 3,
-  Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2 and LFM2.5 rules name their sizes, and another size of
+  Qwen3, Qwen2.5, MiniCPM5, Granite, LFM2, LFM2.5, SmolVLM2 and InternVL3 rules name their
+  sizes, and another size of
   those families matches no rule and exports under the unknown-family note; the
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
   block-32 weights computed by GPTQ and the embedding table at int4 too
-  ([int4 by GPTQ](formats.md#int4-by-gptq)). `--recipe int4-tuned` writes the same file with its scales and
-  norms tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). `--recipe int4-tuned` writes the same file with its scales,
+  norms and biases tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
   not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
   a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
@@ -70,11 +75,12 @@ with that checkpoint's conversion cost; the twenty-two are listed under
   for byte, and Gemma 4 31B, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
   byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
+  LFM2.5-VL-450M's text rows, through the template its bundles carry,
   Qwen3 0.6B, 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
   smaller ones' chat templates byte for byte, and Qwen3.5-0.8B and -2B, whose chat template
   is the 0.8B's byte for byte, and -4B, -9B, -27B and -35B-A3B, whose template renders as the
   0.8B's with thinking off, as they are trained; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
-  LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and Qwen3.5-4B are measured. Every other model records no call format
+  LFM2-700M, LFM2.5-VL-450M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and Qwen3.5-4B are measured. Every other model records no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** is session-level LoRA on a `.litertlm` base, not how `tune --method lora`
   adapts a model: with the default merged delivery, LFM2 and LFM2.5 train all eight of their
@@ -86,9 +92,11 @@ with that checkpoint's conversion cost; the twenty-two are listed under
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
-- **Pictures and audio**: rows that carry them are trained for
-  `google/gemma-4-E2B-it` and checkpoints tuned from it; another id of the
-  family is refused ([Pictures](#pictures), [Audio clips](#audio-clips)).
+- **Pictures and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
+  `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
+  `OpenGVLab/InternVL3-1B-hf` and checkpoints tuned from them, rows with an audio clip
+  for `google/gemma-4-E2B-it` alone; another id of those families is refused
+  ([Pictures](#pictures), [Audio clips](#audio-clips)).
 
 ### EmbeddingGemma 2: an embedding model
 
@@ -235,7 +243,11 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   that share a picture in the same half of the split. It refuses a picture it cannot
   decode, a format other than PNG or JPEG, more than one picture in a row, rows with
   and without pictures in one file, and rows with pictures when `--base-model` is not
-  given: pictures are used for `google/gemma-4-E2B-it` and for EmbeddingGemma 2 only.
+  given: pictures are used for `google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-VL-450M`
+  ([below](#lfm25-vl-450m-tuned-on-pictures)),
+  `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
+  ([below](#smolvlm2-500m-tuned-on-pictures)), `OpenGVLab/InternVL3-1B-hf`
+  ([below](#internvl3-1b-tuned-on-pictures)) and EmbeddingGemma 2 only.
   For any other model an `image` field is left out and the report says so.
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
@@ -284,6 +296,103 @@ flutter_edge_ai: an app that passes no sampler samples. `verify` sends top_k 1 i
 its place, so its number is for an app that passes top_k 1 itself; for a label like
 the one above, pass it. What has been measured is in
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans).
+
+### LFM2.5-VL-450M tuned on pictures
+
+`LiquidAI/LFM2.5-VL-450M` takes the same rows and the same four commands, with its
+id as `--base-model` and `--model`. What differs is the model's:
+
+- **tune** renders each row with the template every LFM2.5-VL-450M bundle carries,
+  LiteRT-LM's LFM2 template with litetune's edits (sha256 `fbb9ec40...`), which renders a
+  row with a picture as the checkpoint's own template at `fc6221ca` does. It resizes every picture straight to 512 x 512
+  and turns off the processor's tiling, which is what LiteRT-LM does to a picture for
+  this bundle, so each picture is 256 soft tokens. LoRA covers the text decoder's
+  eight LFM2 projections. The vision tower, the projector and the token embeddings
+  are frozen and checked unchanged after the merge.
+- **convert litertlm** exports the vision tower through litetune's own litert-torch
+  extension. It moves the projector's 2 x 2 unshuffle into the encoder, so the
+  encoder gives the adapter all 256 rows of a picture
+  ([LiteRT-LM#3246](https://github.com/google-ai-edge/LiteRT-LM/issues/3246)).
+  The bundle is read back for its `lfm2` image fields and for the rows of its two
+  vision graphs, and refused when either differs.
+- **convert onnx** builds the folder with onnxruntime-genai's builder, which writes a
+  vision model, an embeddings model and the decoder, and sets its processor to resize
+  every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows ([the note](notes/vlm-pictures.md#int4-tuned));
+  the vision graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
+- Rows with a picture and a tool call, declarations or a decision are refused, as
+  for Gemma 4 E2B. The model's text rows train and convert as an LFM2
+  checkpoint's, tool calls through the runtime included, trained and served through
+  the same packaged template ([the note](notes/vlm-pictures.md#text-rows)); a decision
+  on text rows is scored on the CPU, as for every LFM2 family
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+
+Its model card gives its licence as the LFM Open License v1.0 (`lfm1.0`).
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures).
+
+### SmolVLM2-500M tuned on pictures
+
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct` takes the same rows and the same four
+commands, with its id as `--base-model` and `--model`. What differs is the model's:
+
+- **tune** renders each row with the checkpoint's own chat template, pinned at
+  `4cde9d20`, with its image part written as LiteRT-LM's FastVLM processor reads
+  it. It resizes every picture straight to 512 x 512 and turns off the
+  processor's tiling, so each picture is 64 soft tokens. LoRA covers the text
+  decoder's seven projections. The vision tower, the connector and the token
+  embeddings are frozen and checked unchanged after the merge.
+- **convert litertlm** exports the vision tower through litetune's own litert-torch
+  extension into a `fast_vlm` bundle at 512 x 512, with the processor's
+  normalisation and the connector's pixel shuffle in the encoder, so the encoder
+  gives the adapter all 64 rows of a picture. The bundle is read back for its type,
+  its image fields and the rows of its two vision graphs, and refused when any
+  differs.
+- **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
+  vision model, an embeddings model and the builder's decoder, with a processor
+  that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
+  are quantized by the exporter.
+- Rows with a picture and a tool call, declarations or a decision are refused, as
+  for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
+  templates do not read declarations. A decision on text rows is measured
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+
+Its model card gives its licence as Apache 2.0.
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures).
+
+### InternVL3-1B tuned on pictures
+
+`OpenGVLab/InternVL3-1B-hf` takes the same rows and the same four commands, with its
+id as `--base-model` and `--model`. What differs is the model's:
+
+- **tune** renders each row with the checkpoint's own chat template, pinned at
+  `014c0583`, with its image part written as LiteRT-LM's FastVLM processor reads
+  it. It resizes every picture straight to 448 x 448 and turns off the
+  processor's tiling, so each picture is 256 soft tokens between `<img>` and
+  `</img>`. LoRA covers the Qwen2 text decoder's seven projections. The vision
+  tower, the projector and the token embeddings are frozen and checked unchanged
+  after the merge.
+- **convert litertlm** exports the vision tower through litetune's own litert-torch
+  extension into a `fast_vlm` bundle at 448 x 448, with the processor's
+  normalisation and the projector's pixel shuffle in the encoder, so the encoder
+  gives the adapter all 256 rows of a picture. The bundle is read back for its type,
+  its image fields and the rows of its two vision graphs, and refused when any
+  differs.
+- **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
+  processor that resizes every picture to 448 x 448
+  ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
+  are quantized by the exporter.
+- Rows with a picture and a tool call, declarations or a decision are refused, as
+  for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
+  templates do not read declarations. A decision on text rows is measured
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+
+Its model card names its licence as `other` (`qwen`) in its metadata and MIT in its text.
+What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#internvl3-1b-on-beans-pictures).
 
 ### EmbeddingGemma 2 on images
 
@@ -562,3 +671,6 @@ float32 bundle 0.0183 below it.
 [measurements/liquidai-lfm25]: ../MEASUREMENTS.md#liquidai-lfm25
 [measurements/nvidia-nemotron-35-bolt-e2b-and-e4b]: ../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b
 [measurements/more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b]: ../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b
+[measurements/lfm25-vl-450m-on-beans-pictures]: ../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures
+[measurements/smolvlm2-500m-on-beans-pictures]: ../MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures
+[measurements/internvl3-1b-on-beans-pictures]: ../MEASUREMENTS.md#internvl3-1b-on-beans-pictures

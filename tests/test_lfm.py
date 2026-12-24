@@ -45,6 +45,8 @@ CLAIMED = {
     "LiquidAI/LFM2.5-2.6B": ("lfm2.5-2.6b", models.LFM2_THINK_CANONICAL_TEMPLATE),
 }
 LFM_FAMILIES = {"lfm2.5", "lfm2", "lfm2.5-2.6b"}
+# LFM2.5-VL-450M's text rows, a rule of their own (tests/test_lfm_vl.py).
+LFM_VL = "lfm2.5-vl"
 
 
 @pytest.mark.parametrize("model", list(CLAIMED))
@@ -68,7 +70,6 @@ def test_their_siblings_are_not_claimed():
         "LiquidAI/LFM2.5-1.2B-Instruct-MLX-8bit",
         "LiquidAI/LFM2.5-1.2B-Instruct-DSpark",
         "LiquidAI/LFM2.5-350M-Base",
-        "LiquidAI/LFM2.5-VL-450M",
         "LiquidAI/LFM2-VL-1.6B",
         "LiquidAI/LFM2-350M",
         "LiquidAI/LFM2-1.2B",
@@ -175,7 +176,7 @@ def test_a_projection_set_asked_for_is_kept():
 def test_every_family_naming_its_own_targets_says_why():
     for rules in models.RULES:
         assert bool(rules.lora_targets) == bool(rules.lora_targets_reason), rules.family
-    assert {r.family for r in models.RULES if r.lora_targets} == LFM_FAMILIES
+    assert {r.family for r in models.RULES if r.lora_targets} == LFM_FAMILIES | {LFM_VL}
 
 
 def test_the_targets_reason_names_what_all_linear_reaches_and_leaves():
@@ -280,6 +281,7 @@ EDITED_LFM = (
     models.LFM2_CANONICAL_TEMPLATE,
     models.LFM2_TOOL_LIST_CANONICAL_TEMPLATE,
     models.LFM2_THINK_CANONICAL_TEMPLATE,
+    models.LFM2_VL_CANONICAL_TEMPLATE,
 )
 
 
@@ -302,7 +304,7 @@ def test_every_pinned_lfm_template_has_its_fixture():
     pinned = {
         digest: canonical
         for canonical in EDITED_LFM
-        for digest in models.CANONICAL_UPSTREAM[canonical]
+        for digest in models.CANONICAL_UPSTREAM.get(canonical, {})
     }
     assert pinned == {digest: canonical for digest, canonical, _ in OWN.values()}
 
@@ -889,7 +891,7 @@ MAIN_RULE_KEYS = {
 def test_every_other_familys_rule_reads_as_on_main():
     for rules in models.RULES:
         keys = set(rules.as_dict())
-        if rules.family in LFM_FAMILIES:
+        if rules.family in LFM_FAMILIES | {LFM_VL}:
             assert keys > MAIN_RULE_KEYS
             assert {"lora_targets", "rewind_refused_reason"} <= keys
         elif rules.bundle_call_config is not None:
@@ -911,6 +913,9 @@ def test_every_other_familys_rule_reads_as_on_main():
         elif rules.tool_path_template is not None:
             # Gemma 4 E2B and E4B, whose tool path carries a template of its own.
             assert keys == MAIN_RULE_KEYS | {"tool_path_template"}, rules.family
+        elif rules.family in ("smolvlm2", "internvl3"):
+            # Not on main: the class it loads with and the export module it is given.
+            assert keys == MAIN_RULE_KEYS | {"auto_model", "export_extension"}, rules.family
         else:
             assert keys == MAIN_RULE_KEYS, rules.family
 

@@ -32,6 +32,8 @@ abstract final class Brand {
     'nemotron': '#A6D96A',
     'granite': '#F2A65A',
     'minicpm': '#F59C92',
+    'smolvlm': '#FFD3A8',
+    'internvl': '#A8E6FF',
     'smolvla': '#F2D366',
     'groot': '#F0A3D6',
   };

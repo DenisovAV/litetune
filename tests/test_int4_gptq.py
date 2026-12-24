@@ -14,6 +14,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -2784,3 +2785,87 @@ def test_a_module_with_values_of_its_own_takes_its_key_whatever_its_name():
 def test_one_module_whose_values_two_keys_hold_alike_is_not_placed():
     found, left = gptq_core.key_of_each({"a.x": "d"}, [("p.x.weight", "d"), ("q.x.weight", "d")])
     assert found == {} and left == ["a.x"]
+
+
+class _Module:
+    def __init__(self, *children):
+        self.children_ = list(children)
+
+    def modules(self):
+        yield self
+        for child in self.children_:
+            yield from child.modules()
+
+
+class _Linear(_Module):
+    pass
+
+
+class _ModuleList(_Module):
+    def __len__(self):
+        return len(self.children_)
+
+    def __iter__(self):
+        return iter(self.children_)
+
+
+class _Model(_Module):
+    def __init__(self, tower, decoder):
+        super().__init__(tower, decoder)
+        self.decoder = decoder
+
+    def get_decoder(self):
+        return self.decoder
+
+
+_FAKE_TORCH = SimpleNamespace(nn=SimpleNamespace(ModuleList=_ModuleList, Linear=_Linear))
+
+
+def _stack(n):
+    return _ModuleList(*(_Module(_Linear()) for _ in range(n)))
+
+
+def test_gptq_takes_the_decoders_stack_when_a_tower_is_as_deep(gptq_script_module):
+    """InternVL3-1B: InternViT's 24 layers come first and are as many as Qwen2's 24."""
+    tower, layers = _stack(24), _stack(24)
+    model = _Model(_Module(tower), _Module(layers))
+
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is layers
+
+
+def test_gptq_takes_the_decoders_stack_when_a_tower_is_deeper(gptq_script_module):
+    tower, layers = _stack(12), _stack(32)
+    assert gptq_script_module.decoder_layers(_Model(tower, layers), _FAKE_TORCH) is layers
+    tower, layers = _stack(32), _stack(12)
+    assert gptq_script_module.decoder_layers(_Model(tower, layers), _FAKE_TORCH) is layers
+
+
+def test_gptq_finds_no_stack_where_the_decoder_holds_none(gptq_script_module):
+    # A tower beside a decoder with no stack in it: not the tower in the decoder's place, and
+    # the decoder missed, which `main` ends unfinished rather than rounds.
+    model = _Model(_stack(24), _Module(_Linear()))
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is True
+
+
+def test_gptq_finds_no_stack_where_get_decoder_gives_none(gptq_script_module):
+    model = _Model(_stack(24), None)
+    model.children_ = [model.children_[0]]
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is True
+
+
+def test_a_model_with_no_stack_anywhere_is_no_decoder_missed(gptq_script_module):
+    # Rounded to nearest, as it always was: GPTQ found nothing it applies to.
+    model = _Model(_Module(_Linear()), _Module(_Linear()))
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+    assert gptq_script_module.decoder_missed(model, _FAKE_TORCH) is False
+    assert gptq_script_module.decoder_missed(_Module(_Linear()), _FAKE_TORCH) is False
+
+
+def test_gptq_takes_the_longest_stack_without_a_decoder_to_ask(gptq_script_module):
+    first, second = _stack(24), _stack(32)
+    assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is second
+    first, second = _stack(24), _stack(24)
+    assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is first
+    assert gptq_script_module.decoder_layers(_Module(_Linear()), _FAKE_TORCH) is None

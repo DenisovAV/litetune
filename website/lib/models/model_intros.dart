@@ -222,6 +222,34 @@ const Map<String, ModelIntro> kModelIntros = {
     ],
     headline: "int4 (rounded to nearest): +0.0267 ±0.0185",
   ),
+  "lfm2-5-vl-450m": (
+    text:
+        "LFM2.5 VL 450M is Liquid AI's vision-language model: a SigLIP2 vision tower and a projector in front of an LFM2 text decoder, here at revision `fc6221ca`. Fine-tuned with LoRA on its text decoder on 865 pictures of bean leaves, each with its label, the float model answered 0.8267 of 300 held-out pictures exactly in transformers. Converted with `dynamic_wi8_afp32` to a 531,155,136-byte bundle, it cost −0.0167 ±0.0173 on LiteRT-LM 0.21.0 with text and vision on the CPU and −0.0033 ±0.0196 with text on the Mac's GPU, neither resolved. Fine-tuned on text rows of `google/mobile-actions` with seven tool declarations, it takes tool calls through LiteRT-LM's tool path: the float model made 0.9266 of 640 held-out calls exactly, and its int8 bundle cost +0.0016 ±0.0053 on the CPU, unresolved. litetune converts it to LiteRT-LM and to ONNX, and the bundle has run on an Apple M5 Pro's CPU and GPU.",
+    sources: [
+      "lfm25-vl-450m-on-beans-pictures",
+      "lfm2-and-lfm25-through-the-runtimes-tool-path",
+      "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",
+    ],
+    headline: "int8 (dynamic_wi8_afp32, CPU): −0.0167 ±0.0173",
+  ),
+  "smolvlm2-500m": (
+    text:
+        "SmolVLM2 500M is Hugging Face's vision-language model: a SigLIP vision tower and a connector in front of a Llama text decoder, here at revision `4cde9d20`. Fine-tuned with LoRA on its text decoder on 865 pictures of bean leaves, each with its label, the float model answered 0.8267 of 300 held-out pictures exactly in transformers. Converted with `dynamic_wi8_afp32`, the bundle cost +0.0100 ±0.0196 on LiteRT-LM 0.21.0 with text and vision on the CPU and −0.0033 ±0.0113 with text on the Mac's GPU, and the ONNX `cpu-int8` folder +0.0033 ±0.0146 on onnxruntime-genai's CPU, none of them resolved. litetune converts it to LiteRT-LM and to ONNX, and both have run on an Apple M5 Pro.",
+    sources: [
+      "smolvlm2-500m-on-beans-pictures",
+      "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",
+    ],
+    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0100 ±0.0196",
+  ),
+  "internvl3-1b": (
+    text:
+        "InternVL3 1B is OpenGVLab's vision-language model: an InternViT vision tower and a projector in front of a Qwen2 text decoder, here at revision `014c0583`. Fine-tuned with LoRA on its language model on 865 pictures of bean leaves, each with its label, the float model answered 0.8600 of 300 held-out pictures exactly in transformers. Converted with `dynamic_wi8_afp32`, the bundle cost 0.0000 ±0.0207 on LiteRT-LM 0.21.0 with text and vision on the CPU and −0.0033 ±0.0196 with text on the Mac's GPU, and the ONNX `cpu-int8` folder −0.0033 ±0.0173 on onnxruntime-genai's CPU, none of them resolved. litetune converts it to LiteRT-LM and to ONNX, and both have run on an Apple M5 Pro.",
+    sources: [
+      "internvl3-1b-on-beans-pictures",
+      "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",
+    ],
+    headline: "int8 (dynamic_wi8_afp32, CPU): 0.0000 ±0.0207",
+  ),
   "embeddinggemma-2": (
     text:
         "EmbeddingGemma 2 is Google's embedding model; litetune fine-tunes its text tower and writes the weights into Google's own `embeddinggemma-2-text-270m.litertlm`, which an app uses through flutter_edge_ai's `EmbeddingModel.createDecider` to answer with the option whose centroid of examples is nearest. Fine-tuned on banking77 intent classification (77 labels) over 9,158 training rows, the float32 fine-tune's 10-shot centroid decider scored 0.9312 on 2,617 held-out rows. In that run, on LiteRT-LM 0.18.0, the int8 file cost −0.0002 (per draw 0 to −0.0011, intervals up to ±0.0021) and the int4 file, which `convert litertlm` writes by default, cost +0.0037 (per draw +0.0019 to +0.0050, intervals about ±0.004), three of its five draws resolved. litetune converts it to LiteRT-LM, and the int8 file has run on an x86 CPU, an Apple M5 Pro's CPU and GPU, and a Galaxy S25 Ultra's CPU and, compiled ahead of time, its Qualcomm SM8750 NPU, where it cost −0.0004, unresolved in 5 of 5 draws.",

@@ -3922,12 +3922,18 @@ TRAIN_QLORA = StageEnv(
 # torch>=2.14.0 (https://pypi.org/pypi/torchvision/0.29.2/json) and was published on the day
 # torch 2.15.0, TRAIN's pin, was. Pillow at the 12.3.0 that spike trained and measured with:
 # Pillow decodes every picture the model is trained on.
+#
+# num2words because transformers 5.27.1's `SmolVLMProcessor`, the processor
+# HuggingFaceTB/SmolVLM2-500M-Video-Instruct names, raises `ImportError: Package
+# `num2words` is required to run SmolVLM processor` in its `__init__` without it
+# (`processing_smolvlm.py:126-129`). At the version VLA pins.
 TRAIN_VISION = StageEnv(
     name="train-vision",
     requirements=(
         *TRAIN.requirements,
         "torchvision==0.29.2",
         "pillow==13.0.0",
+        "num2words==0.5.14",
     ),
 )
 
@@ -3942,6 +3948,7 @@ TRAIN_AUDIO = StageEnv(
         *TRAIN.requirements,
         "torchvision==0.29.2",
         "pillow==13.0.0",
+        "num2words==0.5.14",
     ),
 )
 
@@ -3957,9 +3964,14 @@ TRAIN_AUDIO = StageEnv(
 # nothing else changed, the same command exported. 0.29.2 requires torch>=2.14.0
 # (https://pypi.org/pypi/torchvision/0.29.2/json), which EXPORT leaves to
 # litert-torch; that spike's EXPORT resolved torch 2.14.1.
+#
+# num2words for the GPTQ step of `--recipe int4`, which runs in this environment and renders
+# the rows of a checkpoint `tune` trained on pictures with the checkpoint's own processor
+# (`int4_gptq.picture_rows`): SmolVLM2's raises the ImportError above without it, as in
+# TRAIN_VISION. At TRAIN_VISION's version.
 EXPORT_VISION = StageEnv(
     name="export-vision",
-    requirements=(*EXPORT.requirements, "torchvision==0.29.2"),
+    requirements=(*EXPORT.requirements, "torchvision==0.29.2", "num2words==0.5.14"),
     system_requirements=EXPORT.system_requirements,
 )
 

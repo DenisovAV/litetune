@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs, llm_audio, llm_reference_cache, structured
+from litetune import devices, envs, llm_audio, llm_reference_cache, models, structured
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
@@ -59,6 +59,7 @@ from litetune.llm_images import (
     ImageRef,
     ImageRowError,
     MediaRef,
+    checkpoint_spec,
     split_media,
 )
 from litetune.metrics import ToolCall, read_row_target
@@ -3660,12 +3661,16 @@ def greedy_generation_config(checkpoint):
     return type(checkpoint)(**kept), left_out
 
 
-def picture_inputs(tok, processor, prompt, picture, template):
+def picture_inputs(tok, processor, prompt, picture, template, size=None, script=None):
     """The processor's inputs for one user turn: the picture, then the text, in `template`.
 
     The same rendering `tune` trains rows with a picture on: the bundle's
     template, and the processor's expansion of its image placeholder. The
-    picture is decoded from its file's bytes, checked against its digest.
+    picture is decoded from its file's bytes, checked against its digest, and
+    resized straight to `size` (`[width, height]`), bilinear, where the spec
+    names one, as `tune`'s `picture_image` does. Where `script` names the text the
+    template writes for an image part (`template_image`), the processor is given the
+    placeholder in its place, as `tune`'s `processor_text` gives it.
     """
     import hashlib
     import io
@@ -3681,11 +3686,21 @@ def picture_inputs(tok, processor, prompt, picture, template):
     image = Image.open(io.BytesIO(data))
     image.load()
     image = image.convert("RGB")
+    if size:
+        image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
     messages = [{"role": "user", "content": [
         {"type": "image"}, {"type": "text", "text": prompt}]}]
     text = tok.apply_chat_template(
         messages, chat_template=template, tokenize=False, add_generation_prompt=True
     )
+    written = (script or {}).get("template_image")
+    if written:
+        if text.count(written) != 1:
+            raise ValueError(
+                "the bundle template wrote an image part %d times as %r, where one picture was "
+                "given" % (text.count(written), written)
+            )
+        text = text.replace(written, script["image_token"])
     return processor(text=text, images=[image], return_tensors="pt", add_special_tokens=False)
 
 
@@ -3727,9 +3742,13 @@ def main() -> int:
     spec = json.loads(Path(sys.argv[1]).read_text())
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import transformers
+    from transformers import AutoTokenizer
 
     pictures = spec.get("images")
+    # What `tune` did for these pictures in place of Gemma 4 E2B's, where the spec
+    # says (`llm_images.PictureSpec.script`).
+    picture = spec.get("picture") or {}
     clips = spec.get("audio")
     processor = None
     if pictures:
@@ -3737,12 +3756,12 @@ def main() -> int:
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(spec["model"])
-        processor.image_processor.max_soft_tokens = spec["vision_tokens"]
-        if processor.image_processor.max_soft_tokens != spec["vision_tokens"]:
-            raise ValueError(
-                "the processor kept max_soft_tokens %r where %r was set"
-                % (processor.image_processor.max_soft_tokens, spec["vision_tokens"])
-            )
+        settings = picture.get("processor_settings") or {"max_soft_tokens": spec["vision_tokens"]}
+        for name, value in settings.items():
+            setattr(processor.image_processor, name, value)
+            kept = getattr(processor.image_processor, name)
+            if kept != value:
+                raise ValueError("the processor kept %s %r where %r was set" % (name, kept, value))
         tok = processor.tokenizer
     elif clips:
         # The checkpoint's processor, whose feature extractor reads the clips,
@@ -3753,17 +3772,24 @@ def main() -> int:
         tok = processor.tokenizer
     else:
         tok = AutoTokenizer.from_pretrained(spec["model"])
+    if spec.get("chat_template") is not None:
+        # The template the bundle carries, where it is not the checkpoint's own.
+        tok.chat_template = spec["chat_template"]
     # Named, not left to transformers' per-model default, so the float
     # reference is one stated computation. `HuggingFaceBackend` sends eager;
     # the training attention is not threaded here, and does not need to be:
     # it is not in the checkpoint, and the export builds LiteRT's own.
-    model = AutoModelForCausalLM.from_pretrained(
+    # The class `tune` loaded the checkpoint with (`ModelRules.auto_model`).
+    model_class = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
+    model = model_class.from_pretrained(
         spec["model"],
         torch_dtype=torch.float32,
         attn_implementation=spec["attn_implementation"],
     )
     model.eval()
-    if pictures and getattr(getattr(model, "model", None), "vision_tower", None) is None:
+    # The module the spec names the vision tower (`vision_module`), as `tune` reads it.
+    tower = picture.get("vision_module", "vision_tower")
+    if pictures and getattr(getattr(model, "model", None), tower, None) is None:
         raise ValueError(
             "%s loaded as %s, which has no vision tower: the rows' pictures would reach nothing"
             % (spec["model"], type(model).__name__)
@@ -3824,7 +3850,10 @@ def main() -> int:
     with Path(spec["out"]).open("w", encoding="utf-8") as sink:
         for i, prompt in enumerate(spec["prompts"]):
             if pictures:
-                enc = picture_inputs(tok, processor, prompt, pictures[i], spec["template"])
+                enc = picture_inputs(
+                    tok, processor, prompt, pictures[i], spec["template"],
+                    picture.get("picture_size"), picture,
+                )
                 enc = enc.to(device)
                 enc["pixel_values"] = enc["pixel_values"].to(torch.float32)
             elif clips:
@@ -3922,6 +3951,10 @@ class HuggingFaceBackend:
     # Rows with an audio clip: each prompt's clip as `{"path", "sha256"}`, in
     # prompt order, rendered with `template` as pictures are. `None` otherwise.
     audio: tuple[Mapping[str, str], ...] | None = None
+    # Text rows: the chat template the tokenizer renders with in place of the
+    # checkpoint's own, where the bundle carries another (`verify._bundle_chat_template`).
+    # `None` keeps the checkpoint's own, and the spec and its cache key what they were.
+    chat_template: str | None = None
     # From this call's run report, for rows with an audio clip: what
     # `check_audio_padding` returned (`llm_audio`), and the soft tokens the
     # processor gave each clip.
@@ -4097,6 +4130,13 @@ class HuggingFaceBackend:
                 if (self.images is not None or self.audio is not None) and self.template is not None
                 else None
             ),
+            # Text rows rendered with the bundle's template in place of the checkpoint's
+            # own: its digest. Absent where the checkpoint's own renders them.
+            **(
+                {"chat_template_sha256": hashlib.sha256(self.chat_template.encode()).hexdigest()}
+                if self.chat_template
+                else {}
+            ),
             # Rows with an audio clip: how many, and what the script's attention
             # checks and processor said. Absent for text and pictures.
             **(
@@ -4247,6 +4287,15 @@ class HuggingFaceBackend:
                 self._cache_failed("not cached", exc)
         return generations
 
+    def _picture_script(self) -> Mapping[str, Any]:
+        """The checkpoint's picture spec's `script` settings (`llm_images.PictureSpec`)."""
+        return checkpoint_spec(self.model).script
+
+    def _auto_model(self) -> str | None:
+        """The auto class the family's checkpoint loads with (`ModelRules.auto_model`)."""
+        rules = models.identify(self.model)
+        return rules.auto_model if rules is not None else None
+
     def _cache_failed(self, what: str, exc: Exception) -> None:
         if self.reference_cache is None:
             self.reference_cache = {"source": "run"}
@@ -4268,6 +4317,7 @@ class HuggingFaceBackend:
                 else {}
             ),
             **({"stop_tokens": list(self.stop_tokens)} if self.stop_tokens else {}),
+            **({"chat_template": self.chat_template} if self.chat_template else {}),
             "attn_implementation": self.attn_implementation,
             **(
                 {
@@ -4276,10 +4326,13 @@ class HuggingFaceBackend:
                     ],
                     "template": self.template,
                     "vision_tokens": self.vision_tokens,
+                    # Only where the spec has any, so a Gemma 4 E2B spec is what it was.
+                    **({"picture": dict(script)} if (script := self._picture_script()) else {}),
                 }
                 if self.images is not None
                 else {}
             ),
+            **({"auto_model": auto} if (auto := self._auto_model()) else {}),
             **(
                 {
                     "audio": [
