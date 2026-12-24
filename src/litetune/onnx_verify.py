@@ -159,6 +159,12 @@ PICTURE_SIZE_REFUSAL: Final = (
     "each resized to {height} x {width}, straight: the runtime would send the model pictures it "
     "was not trained on. Convert the checkpoint again with this litetune"
 )
+# What onnxruntime-genai 0.20.0's LFM2-VL processor writes around each placeholder of a prompt,
+# the soft tokens between them (`lfm2_vl_image_processor.h:14-16`): read from the processor's
+# ids on a beans picture for an LFM2.5-VL-450M, a SmolVLM2-500M and an InternVL3-1B folder,
+# each `<|image_start|>`, the run of `<image>` and `<|image_end|>` (2026-12-24). Under the
+# folder's names: `verify` reads the reference's ids for them (`reference_picture_ids`).
+PICTURE_MARKERS: Final = ("<|image_start|>", "<|image_end|>")
 # What the two sides do with a picture, beside the score.
 PICTURES_COMPARED: Final = (
     "the held-out rows carry pictures. The reference reads each through the checkpoint's own "
@@ -206,6 +212,9 @@ class GenerateSpec(TypedDict):
     # the processor's are counted by.
     images: NotRequired[list[dict[str, str]]]
     image_token: NotRequired[str]
+    # The reference's ids for a picture's opening marker, its soft token and its closing marker
+    # (`reference_picture_ids`), which the folder's processor must give around each picture.
+    reference_around: NotRequired[list[int]]
 
 
 class DecodeSpec(TypedDict):
@@ -452,6 +461,10 @@ class OnnxTextBackend:
     images: tuple[Mapping[str, str], ...] | None = None
     image_token: str | None = None
     vision_tokens: int | None = None
+    # The reference's ids for the opening marker, the soft token and the closing marker of a
+    # picture (`reference_picture_ids`): what the folder's processor is held to around each one,
+    # not the ids the folder's own tokenizer gives its markers.
+    reference_around: tuple[int, int, int] | None = None
     report: OnnxRunReport | None = field(default=None, init=False)
     rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
 
@@ -478,8 +491,13 @@ class OnnxTextBackend:
             raise ValueError(
                 f"an ONNX candidate is measured greedily only; {self.decode.as_dict()} is not"
             )
-        if self.images is not None and (self.image_token is None or self.vision_tokens is None):
-            raise ValueError("rows with a picture need the placeholder and the soft tokens")
+        if self.images is not None and (
+            self.image_token is None or self.vision_tokens is None or self.reference_around is None
+        ):
+            raise ValueError(
+                "rows with a picture need the placeholder, the soft tokens and the reference's "
+                "ids around a picture"
+            )
 
     @property
     def prompt_mode(self) -> PromptMode:
@@ -597,6 +615,8 @@ class OnnxTextBackend:
                     {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
                 ]
                 spec["image_token"] = str(self.image_token)
+                assert self.reference_around is not None
+                spec["reference_around"] = [int(i) for i in self.reference_around]
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             if events:
                 events.note(
@@ -731,6 +751,37 @@ def _special_ids(ref: Path, texts: Sequence[str]) -> tuple[frozenset[int], list[
         if isinstance(t, dict) and isinstance(t.get("content"), str) and _count(t.get("id"))
     }
     return frozenset(ids[t] for t in texts if t in ids), [t for t in texts if t not in ids]
+
+
+def reference_picture_ids(
+    reference: str, names: Sequence[str]
+) -> tuple[tuple[int, ...] | None, str | None]:
+    """(the ids the reference's tokenizer.json gives `names`, in order, as added tokens; or None,
+    and why they were not read). The ids a picture's markers and soft token have in the model
+    `tune` trained, which a folder's processor must give around each picture: the folder's own
+    tokenizer names them too, and a folder whose names were moved onto other ids gives those."""
+    read = _read_json(Path(reference) / "tokenizer.json")
+    added = read.get("added_tokens") if isinstance(read, dict) else None
+    if not isinstance(added, list):
+        return (
+            None,
+            "the reference's tokenizer.json could not be read as one that lists added tokens",
+        )
+    ids: dict[str, list[int]] = {}
+    for token in added:
+        if (
+            isinstance(token, dict)
+            and isinstance(token.get("content"), str)
+            and _count(token.get("id"))
+        ):
+            ids.setdefault(token["content"], []).append(token["id"])
+    unnamed = [n for n in names if len(ids.get(n, [])) != 1]
+    if unnamed:
+        return None, (
+            f"the reference's tokenizer.json does not name {', '.join(unnamed)} once as an "
+            "added token"
+        )
+    return tuple(ids[n][0] for n in names), None
 
 
 def _eos_ids(value: Any) -> frozenset[int] | None:
@@ -1119,13 +1170,6 @@ def run_render(spec, og):
     Path(spec["out"]).write_text(json.dumps(rows), encoding="utf-8")
 
 
-# What onnxruntime-genai 0.20.0's LFM2-VL processor writes around each placeholder of a prompt,
-# the soft tokens between them (`lfm2_vl_image_processor.h:14-16`): read from the processor's
-# ids on a beans picture for an LFM2.5-VL-450M, a SmolVLM2-500M and an InternVL3-1B folder,
-# each `<|image_start|>`, the run of `<image>` and `<|image_end|>` (2026-12-24).
-PICTURE_MARKERS = ("<|image_start|>", "<|image_end|>")
-
-
 def collapse(ids, placeholder):
     "`ids` with every run of `placeholder` as one."
     out = []
@@ -1176,11 +1220,10 @@ def run_generate(spec, og):
         if len(placeholder) != 1:
             raise ValueError("the folder encodes %r as %s, not one id"
                              % (spec["image_token"], placeholder))
-        markers = [[int(i) for i in tok.encode(m)] for m in PICTURE_MARKERS]
-        if any(len(m) != 1 for m in markers):
-            raise ValueError("the folder encodes %s as %s, not one id each"
-                             % (", ".join(PICTURE_MARKERS), markers))
-        around = [markers[0][0], placeholder[0], markers[1][0]]
+        # The reference's ids for the markers and the soft token, not the ones the folder's own
+        # tokenizer gives its names: a folder whose names sit on other ids gives those, and its
+        # processor would write them too.
+        around = [int(i) for i in spec["reference_around"]]
     if provider != "cpu":
         report["device"] = {"at_engine": device_report()}
         write_report()
@@ -1199,8 +1242,9 @@ def run_generate(spec, og):
                     given = given.as_numpy() if hasattr(given, "as_numpy") else np.asarray(given)
                     ids = [int(i) for i in given.reshape(-1)]
                     # The rendering check compares the rendered ids; the model is given these.
-                    # With the picture's run of soft tokens as one and its markers taken as the
-                    # processor writes them, they must be the rendered ones, id for id.
+                    # With the picture's run of soft tokens as one, they must be the rendered
+                    # ones, id for id, the placeholder written as the reference's markers around
+                    # its soft token.
                     expected = expand(rendered_ids, placeholder[0], around)
                     if collapse(ids, placeholder[0]) != expected:
                         raise ValueError(

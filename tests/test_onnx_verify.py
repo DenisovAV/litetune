@@ -2084,13 +2084,24 @@ def _pictures(tmp_path: Path, n: int = 2, *, wrong: int | None = None) -> list[d
     return out
 
 
-def _picture_backend(folder: Path, pictures: list[dict[str, str]], tokens: int = 4):
+# The reference's ids for `<|image_start|>`, `<image>` and `<|image_end|>`: the fake processor's
+# (`_FAKE_OG`, each word's length, the placeholder 396).
+REFERENCE_AROUND = (15, 396, 13)
+
+
+def _picture_backend(
+    folder: Path,
+    pictures: list[dict[str, str]],
+    tokens: int = 4,
+    around: tuple[int, int, int] = REFERENCE_AROUND,
+):
     return onnx_verify.OnnxTextBackend(
         folder=folder,
         decode=DecodeConfig(max_tokens=8),
         images=tuple(pictures),
         image_token="<image>",
         vision_tokens=tokens,
+        reference_around=around,
     )
 
 
@@ -2171,9 +2182,9 @@ def test_a_prompt_the_processor_gives_otherwise_than_the_rendering_is_not_run(
 def test_collapse_and_expand_are_each_others_reading():
     namespace: dict[str, Any] = {}
     source = onnx_verify.RUNTIME_SCRIPT
-    start = source.index("PICTURE_MARKERS = ")
+    start = source.index("def collapse(")
     exec(source[start : source.index("def run_generate", start)], namespace)  # noqa: S102
-    assert namespace["PICTURE_MARKERS"] == ("<|image_start|>", "<|image_end|>")
+    assert onnx_verify.PICTURE_MARKERS == ("<|image_start|>", "<|image_end|>")
     assert namespace["collapse"]([1, 9, 9, 9, 2, 9, 3], 9) == [1, 9, 2, 9, 3]
     assert namespace["expand"]([1, 9, 2], 9, [7, 9, 8]) == [1, 7, 9, 8, 2]
 
@@ -2267,11 +2278,28 @@ def test_a_folder_without_a_vision_model_or_a_picture_family_is_refused(tmp_path
 def _vl_reference(tmp_path: Path) -> Path:
     from test_lfm_vl import _vl_checkpoint
 
+    from litetune.llm_images import processor_digests
+
     reference = _vl_checkpoint(tmp_path)
     (reference / "generation_config.json").write_text(
         json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
     )
+    # Its markers and soft token at the ids the fake processor gives them (`REFERENCE_AROUND`),
+    # and the record's digests of the files as they now are.
+    _reference_tokenizer(reference)
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    sidecar["images"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
     return reference
+
+
+def _reference_tokenizer(
+    reference: Path,
+    names: tuple[str, str, str] = ("<|image_start|>", "<image>", "<|image_end|>"),
+    ids: tuple[int, int, int] = REFERENCE_AROUND,
+) -> None:
+    added = [{"id": i, "content": n, "special": True} for n, i in zip(names, ids, strict=True)]
+    (reference / "tokenizer.json").write_text(json.dumps({"added_tokens": added}), encoding="utf-8")
 
 
 def _picture_split(tmp_path: Path) -> Path:
@@ -2319,6 +2347,7 @@ def test_verify_measures_a_vl_folder_on_pictures(runs, tmp_path):
             images=tuple({"path": str(i.file), "sha256": i.sha256} for i in split.images),
             image_token=LFM25_VL_450M.image_token,
             vision_tokens=4,
+            reference_around=REFERENCE_AROUND,
         ),
         reference=FakeBackend(
             texts=["t10.<end_of_turn>"] * 3, prompt_mode=PromptMode.RUNTIME_RENDERED
@@ -2354,6 +2383,7 @@ def test_a_cpu_picture_run_names_no_litert_lm_thread_setting(runs, tmp_path):
             images=tuple({"path": str(i.file), "sha256": i.sha256} for i in split.images),
             image_token=LFM25_VL_450M.image_token,
             vision_tokens=4,
+            reference_around=REFERENCE_AROUND,
         ),
         reference=FakeBackend(
             texts=["t10.<end_of_turn>"] * 3, prompt_mode=PromptMode.RUNTIME_RENDERED
@@ -2434,7 +2464,12 @@ def test_a_folder_whose_sessions_are_on_different_providers_is_refused(tmp_path,
 def test_a_folder_whose_sessions_agree_runs_on_their_provider(tmp_path, provider):
     folder = _folder(tmp_path, family="lfm2.5-vl", provider=provider, processor=_resize())
     assert onnx_convert.provider_of(folder) == provider
-    assert set(onnx_convert.session_providers(folder) or {}) == {"decoder", "vision", "embedding"}
+    # Each session by name, the vision model's on the folder's provider (WebGPU's among them).
+    assert onnx_convert.session_providers(folder) == {
+        "decoder": provider,
+        "vision": provider,
+        "embedding": provider,
+    }
 
 
 def test_verify_refuses_pictures_for_a_folder_resized_unlike_training(tmp_path):
@@ -2482,3 +2517,95 @@ def test_a_text_folder_or_a_cpu_vl_folder_is_rendered_from_itself(runs, tmp_path
         probe = onnx_verify.OnnxRenderingProbe(model=folder, reference=str(_reference(tmp_path)))
         probe.observe(["which bean"])
     assert [c["config_folder"] for c in _configs(tmp_path)] == [str(f) for f in folders]
+
+
+# ---------------------------------------------------------------------------
+# A picture's markers held to the reference's ids, not the folder's own
+# ---------------------------------------------------------------------------
+
+
+def test_a_folder_whose_markers_sit_on_other_ids_than_the_references_is_not_run(runs, tmp_path):
+    # The folder's processor writes its `<|image_start|>` and `<|image_end|>` where its own
+    # tokenizer puts them (15 and 13 here); the reference's are the other way round.
+    backend = _picture_backend(_vl_folder(tmp_path), _pictures(tmp_path), around=(13, 396, 15))
+    out = backend.generate(["which bean"])
+    assert out[0].harness_error is not None
+    assert "the rendering gives [8, 13, 396, 15, 5, 11]" in out[0].harness_error
+    assert not [c for c in _calls(tmp_path) if c["call"] == "set_inputs"]
+
+
+def test_a_folder_whose_soft_token_is_not_the_references_is_not_run(runs, tmp_path):
+    backend = _picture_backend(_vl_folder(tmp_path), _pictures(tmp_path), around=(15, 395, 13))
+    out = backend.generate(["which bean"])
+    assert out[0].harness_error is not None and "395" in out[0].harness_error
+
+
+def test_the_references_ids_are_read_in_order_and_each_once(tmp_path):
+    _reference_tokenizer(tmp_path, ("<img>", "<IMG_CONTEXT>", "</img>"), (7, 9, 8))
+    assert onnx_verify.reference_picture_ids(str(tmp_path), ["</img>", "<img>"]) == ((8, 7), None)
+    ids, unread = onnx_verify.reference_picture_ids(str(tmp_path), ["<img>", "<image>"])
+    assert ids is None and "does not name <image> once" in str(unread)
+    twice = json.loads((tmp_path / "tokenizer.json").read_text(encoding="utf-8"))
+    twice["added_tokens"].append({"id": 10, "content": "<img>"})
+    (tmp_path / "tokenizer.json").write_text(json.dumps(twice), encoding="utf-8")
+    ids, unread = onnx_verify.reference_picture_ids(str(tmp_path), ["<img>"])
+    assert ids is None and "does not name <img> once" in str(unread)
+    ids, unread = onnx_verify.reference_picture_ids("org/not-here", ["<img>"])
+    assert ids is None and "could not be read" in str(unread)
+
+
+@pytest.mark.parametrize(
+    "base, names",
+    [
+        ("LiquidAI/LFM2.5-VL-450M", ("<|image_start|>", "<image>", "<|image_end|>")),
+        (
+            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            ("<global-img>", "<image>", "<fake_token_around_image>"),
+        ),
+        ("OpenGVLab/InternVL3-1B-hf", ("<img>", "<IMG_CONTEXT>", "</img>")),
+    ],
+)
+def test_verify_reads_each_familys_markers_under_the_checkpoints_own_names(tmp_path, base, names):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "litetune.json").write_text(json.dumps({"base_model": base}), encoding="utf-8")
+    _reference_tokenizer(reference, names, (101, 102, 103))
+    request = _request(tmp_path, model=_vl_folder(tmp_path), reference=reference)
+    assert verify_module._reference_around(request) == ((101, 102, 103), None)
+    _reference_tokenizer(reference, ("<a>", "<b>", "<c>"), (101, 102, 103))
+    around, unread = verify_module._reference_around(request)
+    assert around is None and names[0] in str(unread)
+
+
+def test_verify_hands_the_candidate_the_references_ids_around_a_picture(tmp_path):
+    folder = _vl_folder(tmp_path)
+    request = _request(tmp_path, model=folder, reference=_vl_reference(tmp_path))
+    pictures = verify_module.PictureInputs(
+        images=tuple(_pictures(tmp_path)),
+        template="the template",
+        vision_tokens=256,
+        template_sha256="a" * 64,
+    )
+    candidate = verify_module.build_backends(request, None, pictures).candidate
+    assert isinstance(candidate, onnx_verify.OnnxTextBackend)
+    assert candidate.reference_around == REFERENCE_AROUND
+    # Read from the reference each time, not the fake processor's ids.
+    _reference_tokenizer(Path(request.reference), ids=(31, 32, 33))
+    candidate = verify_module.build_backends(request, None, pictures).candidate
+    assert isinstance(candidate, onnx_verify.OnnxTextBackend)
+    assert candidate.reference_around == (31, 32, 33)
+
+
+def test_verify_refuses_pictures_where_the_references_markers_cannot_be_read(tmp_path):
+    folder = _vl_folder(tmp_path)
+    reference = _vl_reference(tmp_path)
+    _reference_tokenizer(reference, ("<a>", "<b>", "<c>"))
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    from litetune.llm_images import processor_digests
+
+    sidecar["images"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    request = _request(tmp_path, model=folder, reference=reference, data=_picture_split(tmp_path))
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert "does not name <|image_start|>" in _detail(result, "candidate")

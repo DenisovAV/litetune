@@ -891,3 +891,15 @@ def test_another_id_of_the_family_is_refused_naming_the_one(trainer, tmp_path):
     refused = check_named(result, IMAGES_CHECK)
     assert refused.outcome is Outcome.FAILED
     assert "name it as --model google/gemma-4-E2B-it" in refused.detail
+
+
+def test_a_gemma_4_checkpoint_of_its_own_trains_on_pictures_as_before(trainer, tmp_path):
+    # Gemma 4 E2B, the spec a record without a model is read against, trains from its own
+    # checkpoints as it did; the three other picture models train from their base only.
+    checkpoint = tmp_path / "earlier" / "model"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "litetune.json").write_text(json.dumps({"base_model": MODEL}), encoding="utf-8")
+    (checkpoint / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    result = run_tune(_request(tmp_path, model=str(checkpoint)))
+    assert check_named(result, IMAGES_CHECK).outcome is Outcome.PASSED
+    assert result.request.trains_pictures

@@ -1394,6 +1394,7 @@ def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None
             images=images,
             image_token=_folder_image_token(request) if pictures is not None else None,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
+            reference_around=_reference_around(request)[0] if pictures is not None else None,
         ),
         reference=HuggingFaceBackend(
             model=request.reference,
@@ -1448,6 +1449,24 @@ def _folder_image_token(request: VerifyRequest) -> str:
     layout = onnx_own_layout.layout_for(spec.family)
     renames = layout.renames if layout is not None else {}
     return renames.get(spec.image_token, spec.image_token)
+
+
+def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | None, str | None]:
+    """(the reference's ids for a picture's opening marker, soft token and closing marker, or
+    None, and why they were not read): the folder's names for them (`onnx_verify.PICTURE_MARKERS`
+    and `_folder_image_token`) in the checkpoint's own names (`onnx_own_layout.OwnLayout.renames`,
+    InternVL3's `<|image_start|>` as `<img>`), read from the reference's tokenizer.json
+    (`onnx_verify.reference_picture_ids`). The folder's processor is held to these, so that a
+    folder whose tokenizer moved a marker's name onto another id does not pass on its own word."""
+    spec = llm_images.checkpoint_spec(request.reference)
+    layout = onnx_own_layout.layout_for(spec.family)
+    theirs = {ours: name for name, ours in (layout.renames if layout is not None else {}).items()}
+    start, end = onnx_verify.PICTURE_MARKERS
+    names = [theirs.get(n, n) for n in (start, _folder_image_token(request), end)]
+    ids, unread = onnx_verify.reference_picture_ids(request.reference, names)
+    if ids is None:
+        return None, unread
+    return (ids[0], ids[1], ids[2]), None
 
 
 def _own_image_form(
@@ -2725,6 +2744,9 @@ def _verify_artifact(
             onnx.path,
             onnx.family or (reference_rules.family if reference_rules is not None else None),
         )
+        if refused is None:
+            # What the folder's processor is held to around each picture: the reference's ids.
+            refused = _reference_around(request)[1]
         if refused is not None:
             run.record(Check.failed("candidate", refused))
             return run.finish(Status.FAILED_HARNESS)

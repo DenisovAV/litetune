@@ -134,6 +134,7 @@ from litetune.metrics import (
     reproduces_target,
     rows_to_resolve,
     runtime_calls,
+    terminators_of,
 )
 from litetune.models import (
     WireFormat,
@@ -1569,8 +1570,11 @@ def _refuse_disagreeing_answers(path: Path, rows: Sequence[Row], *, calls_read: 
 
 
 def _family_of(model: str | None) -> str | None:
-    """The family of `model`, whose own turn openings the prompts are read with
-    (`prompt_mode.FAMILY_TURN_OPENINGS`); None without a model or a rule for it."""
+    """The family of `model`, `--base-model`, whose own turn openings the prompts are read with
+    (`prompt_mode.FAMILY_TURN_OPENINGS`) and whose own markers end an answer
+    (`metrics.terminators_of`); None without a model or a rule for it. `prepare` knows the family
+    from `--base-model` alone: without it a SmolVLM2 opening is read as bare text here, and a split
+    that mixes it with bare prompts is refused by `tune`, which is given the model."""
     rules = identify(model) if model else None
     return rules.family if rules is not None else None
 
@@ -1579,7 +1583,8 @@ def _refuse_mixed_prompt_modes(path: Path, rows: Sequence[Row], family: str | No
     """Refuse prompts that mix rendered and bare text, as `tune` refuses them, in its words.
 
     `prepare` takes no `--prompt-mode`, so this is `tune.decide_prompt_mode`
-    with none declared, naming each row by its line in `path`.
+    with none declared, naming each row by its line in `path`. `family` is
+    `--base-model`'s (`_family_of`), and None without one.
     """
     from litetune.tune import TuneError, decide_prompt_mode
 
@@ -4817,7 +4822,10 @@ def _prepare(
     tune_read_the_calls = False
     if request.base_model is not None and not embedding and evidence is not None:
         tune_read_the_calls = _refuse_what_tune_refuses(request, request.base_model, evidence, rows)
-    _refuse_disagreeing_answers(request.data, rows, calls_read=tune_read_the_calls)
+    # Compared as `verify` scores the family named: SmolVLM2's `<end_of_utterance>` ends an
+    # answer there (`metrics.terminators_of`), and every other family's as it always was.
+    with terminators_of(_family_of(request.base_model)):
+        _refuse_disagreeing_answers(request.data, rows, calls_read=tune_read_the_calls)
     # The format the calls in a completion are read in: the family's, else
     # FunctionGemma's when no model was named, as the rows are rendered.
     calls_wire = wire.name if wire is not None else None
