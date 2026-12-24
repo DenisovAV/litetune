@@ -509,3 +509,328 @@ def test_convert_onnx_reads_the_picture_record_with_its_base_model(own_run, tmp_
     assert result.outcome is Outcome.UNCHECKED
     assert "disagrees on whether" in _detail_of(result, onnx_convert.REQUEST_CHECK)
     assert own_run.builds == []
+
+
+# ---------------------------------------------------------------------------
+# Round 3, 1: the request in tune.json is evidence as train_config.json is
+# ---------------------------------------------------------------------------
+
+
+def _request_records_pictures(tmp_path: Path) -> Path:
+    """A SmolVLM2 picture checkpoint that kept its base and tune.json and lost the rest: no
+    `images` in its litetune.json, no kept template, no train_config.json. tune.json's request
+    still records the split and the `images` `tune` trained with."""
+    model, split = _tuned(tmp_path, SMOL, template=False)
+    _drop_images(model)
+    (model.parent / "train_config.json").unlink()
+    report = {
+        "request": {"model_dir": str(model), "data": str(split), "images": _beside(SMOLVLM2_500M)}
+    }
+    (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+    return model
+
+
+def test_a_tune_request_that_records_pictures_is_picture_evidence(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    evidence = int4_gptq.picture_evidence(str(model))
+    assert [path.name for path in evidence.beside_pictures()] == ["tune.json"]
+    with pytest.raises(int4_gptq.PictureRecordError, match="disagrees on whether") as raised:
+        int4_gptq.checkpoint_pictures(str(model))
+    assert "the tune.json beside it (its request) records 'images' as the spec" in str(raised.value)
+
+
+def test_a_tune_request_without_an_images_key_says_nothing(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    report = json.loads((model.parent / "tune.json").read_text(encoding="utf-8"))
+    del report["request"]["images"]
+    (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    assert int4_gptq.checkpoint_pictures(str(model)) is None
+
+
+def test_a_tune_request_whose_pictures_disagree_with_the_record_is_refused(tmp_path):
+    model, split = _tuned(tmp_path, SMOL, records=False)
+    images = {**_beside(SMOLVLM2_500M), "vision_tokens": 81}
+    report = {"request": {"model_dir": str(model), "data": str(split), "images": images}}
+    (model.parent / "tune.json").write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(int4_gptq.PictureRecordError, match="records images.vision_tokens 81"):
+        int4_gptq.checkpoint_pictures(str(model))
+
+
+def test_the_gptq_step_does_not_calibrate_a_tune_request_of_pictures_on_text(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    source = int4_gptq.calibration_source(str(model), None)
+    assert source.origin == int4_gptq.FROM_TUNE
+    weights = int4_gptq.run_gptq(
+        _ScriptMustNotRun(),
+        str(model),
+        source,
+        tmp_path / "work",
+        rendering={},
+        untie_head=False,
+        timeout=None,
+    )
+    assert weights.unfinished and "disagrees on whether" in str(weights.reason)
+
+
+def test_convert_litertlm_does_not_plan_text_for_a_tune_request_of_pictures(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    images, problem = export._recorded_images(str(model))
+    assert images is None and "disagrees on whether" in str(problem)
+    request = export.ExportRequest(
+        model=str(model), output_dir=tmp_path / "out", recipes=("dynamic_wi8_afp32",)
+    )
+    assert "disagrees on whether" in str(request._images_problem)
+
+
+def test_convert_onnx_refuses_a_tune_request_of_pictures(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    assert "disagrees on whether" in str(onnx_convert.picture_record_refusal(str(model)))
+
+
+def test_an_unreadable_record_beside_a_tune_request_of_pictures_is_refused(tmp_path):
+    model = _request_records_pictures(tmp_path)
+    (model / "litetune.json").write_text("{", encoding="utf-8")
+    with pytest.raises(int4_gptq.PictureRecordError, match="tune.json beside it"):
+        int4_gptq.checkpoint_pictures(str(model))
+    _, problem = export._recorded_images(str(model))
+    assert "the tune.json beside" in str(problem)
+
+
+# ---------------------------------------------------------------------------
+# Round 3, 2: a text export never opens the records beside the checkpoint
+# ---------------------------------------------------------------------------
+
+
+_DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+
+def _gemma_with_deep_records(tmp_path: Path) -> Path:
+    """A valid text Gemma 3 270M checkpoint whose tune.json and train_config.json beside it are
+    nested past the interpreter's recursion limit."""
+    from test_onnx_convert import _checkpoint
+    from test_onnx_convert import _record as onnx_record
+
+    model = _checkpoint(tmp_path / "gemma", onnx_record())
+    for name in ("tune.json", "train_config.json"):
+        (model.parent / name).write_text(_DEEP_JSON, encoding="utf-8")
+    return model
+
+
+def test_a_text_checkpoints_picture_evidence_opens_no_record_beside_it(tmp_path, monkeypatch):
+    model = _gemma_with_deep_records(tmp_path)
+
+    def opened(model_: Path) -> Any:
+        raise AssertionError(f"the records beside {model_} were read")
+
+    monkeypatch.setattr(int4_gptq, "_tune_records", opened)
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    assert int4_gptq.picture_evidence(str(model), GEMMA).beside == ()
+    assert int4_gptq.checkpoint_pictures(str(model), GEMMA) is None
+    assert export._recorded_images(str(model), GEMMA) == (None, None)
+    assert onnx_convert.picture_record_refusal(str(model), GEMMA) is None
+
+
+def test_convert_litertlm_int8_of_a_text_checkpoint_with_deep_records_is_planned(tmp_path):
+    model = _gemma_with_deep_records(tmp_path)
+    request = export.ExportRequest(
+        model=str(model), output_dir=tmp_path / "out", recipes=("dynamic_wi8_afp32",)
+    )
+    assert request._images_problem is None
+
+
+def test_convert_onnx_fp32_of_a_text_checkpoint_with_deep_records_builds(run, tmp_path):  # noqa: F811
+    model = _gemma_with_deep_records(tmp_path)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_records_nested_too_deeply_are_unread_not_a_crash(tmp_path):
+    model, _ = _tuned(tmp_path, SMOL)
+    for name in ("tune.json", "train_config.json"):
+        (model.parent / name).write_text(_DEEP_JSON, encoding="utf-8")
+    records, said = int4_gptq._tune_records(model)
+    assert records == [] and "nested too deeply" in said
+    assert int4_gptq.recorded_paths(str(model))[0] == model.parent
+    # Its record and kept template agree; nothing beside it says otherwise.
+    assert int4_gptq.checkpoint_pictures(str(model)) is not None
+
+
+# ---------------------------------------------------------------------------
+# Round 3, 3: a record beside the checkpoint that is provably of another is no vote
+# ---------------------------------------------------------------------------
+
+
+def _copied_beside_a_stale_config(tmp_path: Path, *, original: bool = True, **config: Any) -> Path:
+    """A SmolVLM2 picture checkpoint copied to /B/model with its record and template; beside it
+    a train_config.json of a text run on another checkpoint, /A/model (on this machine when
+    `original`), with `config` over it."""
+    copied, _ = _tuned(tmp_path / "B", SMOL, records=False)
+    other = tmp_path / "A" / "model"
+    if original:
+        other.mkdir(parents=True)
+    stale = {"model_dir": str(other), "images": None, **config}
+    (copied.parent / "train_config.json").write_text(json.dumps(stale), encoding="utf-8")
+    return copied
+
+
+def _of_another(model: Path) -> str | None:
+    records, _ = int4_gptq._tune_records(model)
+    config = next(record for path, record in records if path.name == "train_config.json")
+    return int4_gptq._record_of_another(model, config)
+
+
+def test_a_config_naming_another_checkpoint_on_this_machine_is_no_vote(tmp_path):
+    model = _copied_beside_a_stale_config(tmp_path)
+    assert "is on this machine and is not" in str(_of_another(model))
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    assert int4_gptq.checkpoint_pictures(str(model)) is not None
+
+
+def test_a_config_naming_another_base_is_no_vote(tmp_path):
+    model = _copied_beside_a_stale_config(tmp_path, original=False, model=GEMMA)
+    assert f"is the record of a run on {GEMMA}" in str(_of_another(model))
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    assert int4_gptq.checkpoint_pictures(str(model)) is not None
+
+
+def test_a_config_whose_checkpoint_moved_is_still_read(tmp_path):
+    # The original path is gone and the base is the same: the records moved with the checkpoint.
+    model = _copied_beside_a_stale_config(tmp_path, original=False, model=SMOL)
+    assert _of_another(model) is None
+    assert [path.name for path, _ in int4_gptq.picture_evidence(str(model)).beside] == [
+        "train_config.json"
+    ]
+    with pytest.raises(int4_gptq.PictureRecordError, match="null, as `tune` writes"):
+        int4_gptq.checkpoint_pictures(str(model))
+
+
+def test_a_config_naming_this_checkpoint_by_another_path_is_read(tmp_path):
+    model = _copied_beside_a_stale_config(tmp_path, original=False)
+    link = tmp_path / "link"
+    link.symlink_to(model.parent, target_is_directory=True)
+    config = json.loads((model.parent / "train_config.json").read_text(encoding="utf-8"))
+    config["model_dir"] = str(link / "model")
+    (model.parent / "train_config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert _of_another(model) is None
+
+
+def test_convert_litertlm_and_onnx_take_a_copy_beside_another_checkpoints_config(tmp_path):
+    model = _copied_beside_a_stale_config(tmp_path)
+    _, problem = export._recorded_images(str(model))
+    assert problem is None or "disagrees on whether" not in problem
+    refused = onnx_convert.picture_record_refusal(str(model))
+    assert refused is None or "disagrees on whether" not in refused
+
+
+@pytest.mark.parametrize("original", [True, False])
+def test_a_text_gemma_with_an_unreadable_record_ignores_a_stale_picture_config(tmp_path, original):
+    # On this machine, the config is provably another checkpoint's; gone, nothing proves it, and
+    # `--base-model` naming a text family keeps it unread.
+    model = _gemma_with_a_cut_record(tmp_path)
+    other = tmp_path / "A" / "model"
+    if original:
+        other.mkdir(parents=True)
+    stale = {"model_dir": str(other), "images": _beside(SMOLVLM2_500M)}
+    (model.parent / "train_config.json").write_text(json.dumps(stale), encoding="utf-8")
+    assert export._recorded_images(str(model), GEMMA) == (None, None)
+    assert int4_gptq.checkpoint_pictures(str(model), GEMMA) is None
+    # Without `--base-model`, which model it is of is unknown, and the config is read.
+    if not original:
+        _, problem = export._recorded_images(str(model))
+        assert "records the pictures it was trained on" in str(problem)
+
+
+def test_a_kept_template_opens_the_records_beside_any_checkpoint(tmp_path):
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", beside={"vision_tokens": 64})
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    (model / TEMPLATE_FILE).write_text("t", encoding="utf-8")
+    beside = int4_gptq.picture_evidence(str(model)).beside
+    assert [path.name for path, _ in beside] == ["train_config.json"]
+
+
+# ---------------------------------------------------------------------------
+# Round 3, 4: a record that names no base is read by --base-model's exact id
+# ---------------------------------------------------------------------------
+
+
+def _smol_picture_checkpoint_without_its_base(tmp_path: Path) -> Path:
+    model = _smol_picture_checkpoint(tmp_path)
+    sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    del sidecar["base_model"]
+    (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return model
+
+
+def test_a_record_naming_no_base_is_read_by_the_exact_base_model(tmp_path):
+    model = _smol_picture_checkpoint_without_its_base(tmp_path)
+    assert llm_images.image_record(str(model), SMOL) is not None
+    assert llm_images.checkpoint_spec(str(model), SMOL) is SMOLVLM2_500M
+    assert llm_images.checkpoint_spec(str(model)) is llm_images.GEMMA4_E2B
+    with pytest.raises(llm_images.ImageRowError, match="names no base model") as raised:
+        llm_images.image_record(str(model))
+    said = str(raised.value)
+    assert "pass --base-model with that model's exact id" in said and SMOL in said
+
+
+def test_a_record_naming_no_base_is_not_read_by_a_base_model_of_its_family(tmp_path):
+    from test_smolvlm2 import SNAPSHOT
+
+    model = _smol_picture_checkpoint_without_its_base(tmp_path)
+    assert llm_images.checkpoint_spec(str(model), SNAPSHOT) is llm_images.GEMMA4_E2B
+    with pytest.raises(llm_images.ImageRowError, match="names no base model"):
+        llm_images.image_record(str(model), SNAPSHOT)
+
+
+def test_a_record_naming_its_base_is_not_read_by_base_model(tmp_path):
+    model = _smol_picture_checkpoint(tmp_path)
+    assert llm_images.checkpoint_spec(str(model), "OpenGVLab/InternVL3-1B-hf") is SMOLVLM2_500M
+    # A base it names that is no picture model's is not replaced either.
+    sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    (model / "litetune.json").write_text(json.dumps(sidecar | {"base_model": GEMMA}), "utf-8")
+    assert llm_images.checkpoint_spec(str(model), SMOL) is llm_images.GEMMA4_E2B
+
+
+def test_the_gptq_step_reads_a_record_naming_no_base_by_base_model(tmp_path):
+    model = _smol_picture_checkpoint_without_its_base(tmp_path)
+    built = int4_gptq.checkpoint_pictures(str(model), SMOL)
+    assert built is not None and built["vision_tokens"] == SMOLVLM2_500M.vision_tokens
+    with pytest.raises(int4_gptq.PictureRecordError, match="names no base model"):
+        int4_gptq.checkpoint_pictures(str(model))
+
+
+def test_convert_litertlm_plans_a_record_naming_no_base_by_base_model(tmp_path):
+    model = _smol_picture_checkpoint_without_its_base(tmp_path)
+    images, problem = export._recorded_images(str(model), SMOL)
+    assert images is not None and problem is None
+    request = export.ExportRequest(
+        model=str(model),
+        base_model=SMOL,
+        output_dir=tmp_path / "out",
+        recipes=("dynamic_wi8_afp32",),
+    )
+    assert request._images_problem is None
+    assert request._picture is SMOLVLM2_500M
+    _, unnamed = export._recorded_images(str(model))
+    assert "names no base model" in str(unnamed)
+
+
+def test_convert_onnx_builds_a_record_naming_no_base_by_base_model(own_run, tmp_path):  # noqa: F811
+    model = _smol_picture_checkpoint_without_its_base(tmp_path)
+    assert onnx_convert.picture_record_refusal(str(model), SMOL) is None
+    said = str(onnx_convert.picture_record_refusal(str(model)))
+    assert "names no base model" in said and "280" not in said.split("names no base model")[0]
+    result = run_onnx_export(_request(model, tmp_path, base_model=SMOL))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+
+
+def test_a_copied_runs_split_is_still_found_beside_another_checkpoints_record(tmp_path):
+    # The split is found as before pictures were: a copied run's records name the original.
+    model, split = _tuned(tmp_path / "B", "Qwen/Qwen3-0.6B")
+    (tmp_path / "A" / "model").mkdir(parents=True)
+    for name in ("tune.json", "train_config.json"):
+        record = json.loads((model.parent / name).read_text(encoding="utf-8"))
+        inner = record.get("request", record)
+        inner["model_dir"] = str(tmp_path / "A" / "model")
+        (model.parent / name).write_text(json.dumps(record), encoding="utf-8")
+    assert int4_gptq.calibration_source(str(model), None).path == split

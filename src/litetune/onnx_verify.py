@@ -795,7 +795,8 @@ def _eos_ids(value: Any) -> frozenset[int] | None:
 def _read_json(path: Path) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError: nested past the interpreter's limit, as unreadable as `models` reads it.
         return None
 
 

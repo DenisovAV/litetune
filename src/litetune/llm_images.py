@@ -874,11 +874,12 @@ def processor_digests(model_dir: Path) -> dict[str, str | None]:
     return out
 
 
-def image_record(reference: str | Path) -> dict[str, Any] | None:
+def image_record(reference: str | Path, base_model: str | None = None) -> dict[str, Any] | None:
     """The `images` record of a checkpoint `tune` trained on pictures; `None` for any other.
 
-    Raises `ImageRowError` for a record that names one and is not one this reads,
-    and lets `models.read_training_record`'s own errors through: an unreadable
+    Held to the spec of the model it is of (`checkpoint_spec`, with `base_model`, which is
+    `--base-model`). Raises `ImageRowError` for a record that names one and is not one this
+    reads, and lets `models.read_training_record`'s own errors through: an unreadable
     `litetune.json` is not a checkpoint without pictures.
     """
     read = models.read_training_record(str(reference))
@@ -888,17 +889,49 @@ def image_record(reference: str | Path) -> dict[str, Any] | None:
     if record is None:
         return None
     base = read[0].get("base_model")
-    problem = record_problem(record, checkpoint_spec(base if isinstance(base, str) else None))
+    if isinstance(base, str):
+        spec = checkpoint_spec(base)
+    else:
+        spec = _spec_named(base_model) or GEMMA4_E2B
+    problem = record_problem(record, spec)
     if problem is not None:
+        if not isinstance(base, str) and _spec_named(base_model) is None:
+            raise ImageRowError(
+                f"{read[1]} names no base model, so its picture record is read as "
+                f"{GEMMA4_E2B.model}'s, and {problem}. If the checkpoint is of another model, "
+                "pass --base-model with that model's exact id ("
+                + ", ".join(s.model for s in PICTURE_SPECS if s is not GEMMA4_E2B)
+                + ")"
+            )
         raise ImageRowError(f"{read[1]}: {problem}")
     return dict(record)
 
 
-def checkpoint_spec(model: str | None) -> PictureSpec:
+def _spec_named(model: str | None) -> PictureSpec | None:
+    """The `PICTURE_SPECS` entry whose model is `model` itself, by id alone."""
+    if not model:
+        return None
+    return next((s for s in PICTURE_SPECS if model.casefold() == s.model.casefold()), None)
+
+
+def checkpoint_spec(model: str | None, base_model: str | None = None) -> PictureSpec:
     """The spec a checkpoint's picture record is read against: its base's
-    (`picture_spec_for`), and Gemma 4 E2B's for a base that names none -- the
-    one this path read every record against before it had a second."""
-    return picture_spec_for(model) or GEMMA4_E2B
+    (`picture_spec_for`); for a checkpoint whose `litetune.json` names no base,
+    the one `base_model` (`--base-model`) names by its exact id; and Gemma 4
+    E2B's otherwise -- the one this path read every record against before it
+    had a second."""
+    spec = picture_spec_for(model)
+    if spec is not None:
+        return spec
+    named = _spec_named(base_model)
+    if named is not None and model:
+        try:
+            read = models.read_training_record(str(model))
+        except (OSError, ValueError):
+            read = None
+        if read is not None and not isinstance(read[0].get("base_model"), str):
+            return named
+    return GEMMA4_E2B
 
 
 def pinned_template_sha256(spec: PictureSpec) -> str:

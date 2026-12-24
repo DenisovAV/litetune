@@ -1229,7 +1229,7 @@ def picture_record_refusal(model: str, base_model: str | None = None) -> str | N
         return text.replace(folder, shown)
 
     try:
-        record = llm_images.image_record(model)
+        record = llm_images.image_record(model, base_model)
     except (OSError, ValueError) as exc:  # llm_images.ImageRowError among them
         return said(f"its picture record cannot be read: {exc}")
     problem = int4_gptq.picture_evidence_problem(

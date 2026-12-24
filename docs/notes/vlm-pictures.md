@@ -25,7 +25,10 @@ The spec is found by the id, or through the base named in a checkpoint's
 `litetune.json`. It is never found by the family's patterns, because the
 template, processor and budget belong to that checkpoint
 (`picture_spec_for`). A record whose base names no spec is read against
-Gemma 4 E2B's spec (`checkpoint_spec`), as every record was read before.
+Gemma 4 E2B's spec (`checkpoint_spec`), as every record was read before. A
+`litetune.json` that names no base at all is read against the spec whose exact
+id `--base-model` gives, if it gives one; a record that then does not hold is
+refused with a message that says the base is missing.
 
 Two kinds of field are optional and empty for Gemma, which keeps its configs,
 specs and reports byte-identical:
@@ -190,9 +193,15 @@ became `bean_rust`. The fp16 folders were built and not measured.
 - `convert litertlm` and `convert onnx` refuse a picture checkpoint whose kept
   bundle template, processor or tokenizer files are not the ones `tune`
   recorded, and one whose records disagree on whether it was trained on
-  pictures: its `litetune.json`, the template kept beside it and the
-  `train_config.json` beside it. The GPTQ step and `int4-tuned` refuse the
-  same records, so its int4 is not calibrated on text.
+  pictures: its `litetune.json`, the template kept beside it, and the
+  `images` of the `train_config.json` and of the `tune.json` request beside it.
+  A record beside it is ignored where it is provably another checkpoint's: its
+  `model_dir` is still on this machine and is not this checkpoint, or it names
+  another base than the checkpoint's `litetune.json`. A checkpoint that keeps
+  no bundle template, records no `images`, and whose `litetune.json` or
+  `--base-model` names a model `tune` does not train on pictures is converted
+  without reading those records. The GPTQ step and `int4-tuned` refuse the same records, so its int4
+  is not calibrated on text.
 
 ### int4 on LiteRT
 

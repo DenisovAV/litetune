@@ -2609,3 +2609,31 @@ def test_verify_refuses_pictures_where_the_references_markers_cannot_be_read(tmp
     result = run_verify(request, EventStream())
     assert result.status is Status.FAILED_HARNESS
     assert "does not name <|image_start|>" in _detail(result, "candidate")
+
+
+# A tokenizer.json nested past the interpreter's recursion limit: as unreadable as one that is not
+# JSON, said the same way, not a RecursionError.
+_DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+
+def test_a_reference_tokenizer_nested_too_deeply_is_unread_not_a_crash(tmp_path):
+    (tmp_path / "tokenizer.json").write_text(_DEEP_JSON, encoding="utf-8")
+    ids, unread = onnx_verify.reference_picture_ids(str(tmp_path), ["<img>"])
+    assert ids is None and "could not be read" in str(unread)
+
+
+def test_verify_refuses_a_reference_tokenizer_nested_too_deeply(tmp_path):
+    folder = _vl_folder(tmp_path)
+    reference = _vl_reference(tmp_path)
+    (reference / "tokenizer.json").write_text(_DEEP_JSON, encoding="utf-8")
+    from litetune.llm_images import processor_digests
+
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    sidecar["images"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    request = _request(tmp_path, model=folder, reference=reference, data=_picture_split(tmp_path))
+    around, unread = verify_module._reference_around(request)
+    assert around is None and "could not be read" in str(unread)
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert "could not be read" in _detail(result, "candidate")

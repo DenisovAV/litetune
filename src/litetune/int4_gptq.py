@@ -56,6 +56,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -146,6 +147,43 @@ class CalibrationSource:
         }
 
 
+def _recorded_base(model: Path) -> str | None:
+    """The base the checkpoint's own `litetune.json` names, or None where it names none or
+    cannot be read."""
+    try:
+        read = models.read_training_record(str(model))
+    except (OSError, ValueError):
+        return None
+    base = read[0].get("base_model") if read is not None else None
+    return base if isinstance(base, str) and base else None
+
+
+def _record_of_another(model: Path, record: Mapping[str, Any]) -> str | None:
+    """Why `record`, read beside the checkpoint at `model` (`_tune_records`), is provably of
+    another checkpoint, or None: its `model_dir`, an absolute path still on this machine, is
+    not this checkpoint, or it and the checkpoint's `litetune.json` name different bases. A
+    `model_dir` no longer there proves nothing: a checkpoint moved with the records beside it
+    is read from them. Asked of the records read as evidence of pictures
+    (`picture_evidence`); the training split is found as before pictures were
+    (`_recorded_split`)."""
+    model_dir = record.get("model_dir")
+    if isinstance(model_dir, str):
+        recorded = Path(model_dir)
+        if recorded.is_absolute():
+            try:
+                same = os.path.samefile(recorded, model)
+            except OSError:
+                # Not there (or not to be looked at): nothing proves it is another checkpoint.
+                same = True
+            if not same:
+                return f"is the record of {model_dir}, which is on this machine and is not {model}"
+    trained = record.get("model")
+    base = _recorded_base(model)
+    if isinstance(trained, str) and trained and base and trained.casefold() != base.casefold():
+        return f"is the record of a run on {trained}, and {model}'s litetune.json names {base}"
+    return None
+
+
 def _tune_records(model: Path) -> tuple[list[tuple[Path, dict[str, Any]]], str]:
     """What `tune` wrote beside the checkpoint at `model`: its config and its report's request,
     each with the file it came from, those that belong to this checkpoint; or why there are none.
@@ -161,6 +199,10 @@ def _tune_records(model: Path) -> tuple[list[tuple[Path, dict[str, Any]]], str]:
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+        except RecursionError:
+            # Nested past the interpreter's limit: unreadable, as `models` reads it.
+            said.append(f"{path} could not be read: it is nested too deeply")
+            continue
         except (OSError, ValueError) as exc:
             said.append(f"{path} could not be read: {exc}")
             continue
@@ -214,7 +256,7 @@ def recorded_paths(model: str) -> list[Path]:
         named.append(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         record = data.get("request") if name == TUNE_REPORT and isinstance(data, dict) else data
         if not isinstance(record, dict):
@@ -239,10 +281,9 @@ class PictureRecordError(ValueError):
 UNPINNED_PICTURE_FIELDS = frozenset({"processor_files", "frozen_prefixes"})
 
 
-def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None:
-    """The spec of a model whose GPTQ calibrates on pictures (`PictureSpec.gptq_pictures`) that
-    `model` is, by its record's base or its id, or `base_model` names, by id or family; else
-    None. Gemma 4 E2B's is not one: its GPTQ calibrates on its rows' text."""
+def _picture_spec_of(model: str, base_model: str | None) -> PictureSpec | None:
+    """The spec of a model `tune` trains on pictures that `model` is, by its record's base or
+    its id, or `base_model` names, by id or family; else None. Gemma 4 E2B's among them."""
     from litetune import llm_images
 
     for name in (model, base_model):
@@ -252,27 +293,42 @@ def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None
             spec = llm_images.picture_spec_for(name) or llm_images.image_family_spec(name)
         except (OSError, ValueError):
             spec = None
-        if spec is not None and spec.gptq_pictures:
+        if spec is not None:
             return spec
     return None
+
+
+def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None:
+    """`_picture_spec_of`, where it is the spec of a model whose GPTQ calibrates on pictures
+    (`PictureSpec.gptq_pictures`); else None. Gemma 4 E2B's is not one: its GPTQ calibrates on
+    its rows' text."""
+    spec = _picture_spec_of(model, base_model)
+    return spec if spec is not None and spec.gptq_pictures else None
+
+
+def _beside_name(path: Path, checkpoint: str = "it") -> str:
+    """How a record beside the checkpoint is named where it says something of pictures."""
+    request = " (its request)" if path.name == TUNE_REPORT else ""
+    return f"the {path.name} beside {checkpoint}{request}"
 
 
 @dataclass(frozen=True)
 class PictureEvidence:
     """What says whether the checkpoint at `model` was trained on pictures, apart from its
     `litetune.json` `images`: the bundle template `tune` keeps beside a picture run's
-    checkpoint (`llm_images.template_file`), the `images` of the `train_config.json` that
-    belongs to it (`_tune_records`; `None` there is a text run, absent is nothing said), and
+    checkpoint (`llm_images.template_file`), the `images` of each record beside it that belongs
+    to it and is not provably another's (`_tune_records`, `_record_of_another`: the
+    `train_config.json`, and the request in `tune.json`, which `tune` writes the same; `None`
+    there is a text run, an absent key is nothing said), and
     the spec of a model whose GPTQ calibrates on pictures, where it is one."""
 
     kept_template: bool
-    config_path: Path | None
-    config_images: Any
+    beside: tuple[tuple[Path, Any], ...]
     spec: PictureSpec | None
 
-    @property
-    def config_says(self) -> bool:
-        return self.config_path is not None
+    def beside_pictures(self) -> list[Path]:
+        """The records beside the checkpoint whose `images` are not null."""
+        return [path for path, images in self.beside if images is not None]
 
     def of_pictures(self) -> list[str]:
         """Each piece of this that says the checkpoint is of a picture run, said."""
@@ -284,27 +340,52 @@ class PictureEvidence:
                 f"it keeps {llm_images.TEMPLATE_FILE}, which `tune` writes for a run on "
                 "pictures or audio"
             )
-        if self.config_says and self.config_images is not None:
-            said.append(f"the {TRAIN_CONFIG} beside it records 'images'")
+        said += [f"{_beside_name(path)} records 'images'" for path in self.beside_pictures()]
         if self.spec is not None:
             said.append(f"it is of {self.spec.model}'s family, which `tune` trains on pictures")
         return said
 
 
+def _may_be_of_pictures(model: str, base_model: str | None, *, kept: bool) -> bool:
+    """Whether the checkpoint at `model` may be of a picture run, so that the records beside it
+    are read: it keeps the bundle template, or is of a model `tune` trains on pictures
+    (`_picture_spec_of`, which a checkpoint whose `litetune.json` records `images` names
+    through its base); or its `litetune.json` cannot be read and `--base-model` (`base_model`)
+    names no family litetune knows, so that which model it is of is unknown."""
+    if kept or _picture_spec_of(model, base_model) is not None:
+        return True
+    try:
+        models.read_training_record(model)
+    except (OSError, ValueError):
+        if not base_model:
+            return True
+        try:
+            return models.identify(base_model) is None
+        except (OSError, ValueError):
+            return True
+    return False
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
-    """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`."""
+    """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
+
+    The records beside the checkpoint are read only where it may be of pictures
+    (`_may_be_of_pictures`). A text checkpoint of any other model is converted without opening
+    them, as before pictures were."""
     from litetune import llm_images
 
-    config_path: Path | None = None
-    config_images: Any = None
-    records, _ = _tune_records(Path(model))
-    for path, config in records:
-        if path.name == TRAIN_CONFIG and "images" in config:
-            config_path, config_images = path, config["images"]
+    kept = llm_images.template_file(model).is_file()
+    beside: tuple[tuple[Path, Any], ...] = ()
+    if _may_be_of_pictures(model, base_model, kept=kept):
+        records, _ = _tune_records(Path(model))
+        beside = tuple(
+            (path, said["images"])
+            for path, said in records
+            if "images" in said and _record_of_another(Path(model), said) is None
+        )
     return PictureEvidence(
-        kept_template=llm_images.template_file(model).is_file(),
-        config_path=config_path,
-        config_images=config_images,
+        kept_template=kept,
+        beside=beside,
         spec=_gptq_picture_spec(model, base_model),
     )
 
@@ -314,20 +395,19 @@ def picture_evidence_problem(
 ) -> str | None:
     """Why what is recorded of a checkpoint of a model whose GPTQ calibrates on pictures
     disagrees on whether it was trained on them, or None: its `litetune.json` `images`
-    (`record`, read; None for none), the template kept beside it, and the `images` of the
-    `train_config.json` that belongs to it, where it says. For any other model, None: a kept
+    (`record`, read; None for none), the template kept beside it, and the `images` of each
+    record beside it that belongs to it, where it says. For any other model, None: a kept
     template there may be an audio run's (`llm_audio`), and its records are read as before."""
     from litetune import llm_images
 
     if evidence.spec is None:
         return None
-    if evidence.config_says and not (
-        evidence.config_images is None or isinstance(evidence.config_images, dict)
-    ):
-        return (
-            f"the {TRAIN_CONFIG} beside the checkpoint records 'images' as "
-            f"{evidence.config_images!r}, neither the spec of a run on pictures nor null"
-        )
+    for path, images in evidence.beside:
+        if not (images is None or isinstance(images, dict)):
+            return (
+                f"{_beside_name(path, 'the checkpoint')} records 'images' as "
+                f"{images!r}, neither the spec of a run on pictures nor null"
+            )
     votes = [
         (
             f"its litetune.json {'records' if record is not None else 'records no'} 'images'",
@@ -338,16 +418,16 @@ def picture_evidence_problem(
             evidence.kept_template,
         ),
     ]
-    if evidence.config_says:
+    for path, images in evidence.beside:
         votes.append(
             (
-                f"the {TRAIN_CONFIG} beside it records 'images' as "
+                f"{_beside_name(path)} records 'images' as "
                 + (
                     "the spec of a run on pictures"
-                    if evidence.config_images is not None
+                    if images is not None
                     else "null, as `tune` writes for a run on text"
                 ),
-                evidence.config_images is not None,
+                images is not None,
             )
         )
     if len({pictures for _, pictures in votes}) == 1:
@@ -373,17 +453,17 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
     (`TuneRequest.picture_spec`). Everything else that says whether it was trained on pictures
     is read first (`picture_evidence`), and refused where it disagrees
     (`picture_evidence_problem`, `PictureRecordError`), before text or pictures is chosen. A
-    `train_config.json` beside the checkpoint that belongs to it may repeat the settings, and
-    only ones that agree; beyond them it may hold `UNPINNED_PICTURE_FIELDS` alone, which are
-    not given to the rows. A record that cannot be read is refused, as is a `litetune.json`
-    that cannot be read beside any evidence of pictures; with none, the checkpoint is
-    calibrated on text, as before pictures were.
+    record beside the checkpoint that belongs to it may repeat the settings, and only ones
+    that agree; beyond them it may hold `UNPINNED_PICTURE_FIELDS` alone, which are not given to
+    the rows. A record that cannot be read is refused, as is a `litetune.json` that cannot be
+    read beside any evidence of pictures; with none, the checkpoint is calibrated on text, as
+    before pictures were.
     """
     from litetune import llm_images
 
     unreadable: Exception | None = None
     try:
-        record = llm_images.image_record(model)
+        record = llm_images.image_record(model, base_model)
     except llm_images.ImageRowError as exc:
         raise PictureRecordError(
             f"{model}: its picture record could not be read ({type(exc).__name__}: {exc})"
@@ -408,7 +488,7 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
         raise PictureRecordError(f"{model}: {problem}")
     if record is None:
         return None
-    spec = llm_images.checkpoint_spec(model)
+    spec = llm_images.checkpoint_spec(model, base_model)
     if not spec.gptq_pictures:
         return None
     built: dict[str, Any] = json.loads(
@@ -424,9 +504,9 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
             }
         )
     )
-    beside = evidence.config_images
-    if evidence.config_path is not None and isinstance(beside, dict):
-        path = evidence.config_path
+    for path, beside in evidence.beside:
+        if not isinstance(beside, dict):
+            continue
         for key in sorted(set(beside) & set(built)):
             if beside[key] != built[key]:
                 raise PictureRecordError(
