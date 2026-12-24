@@ -2680,7 +2680,7 @@ and no int4 weight in the vision encoder's section, whose fully connected weight
 Both bundles are 3,013,053,776 bytes.
 
 LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B calibrate with their pictures: GPTQ gives
-their language model each training row with its picture, spliced in by the checkpoint's own
+their language model the training rows it draws, each with its picture, spliced in by the checkpoint's own
 vision tower and projector, where Gemma 4 E2B's calibration reads the text alone. Their int4
 and int4-tuned are measured in
 [Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
@@ -2748,6 +2748,11 @@ Tuning helped where int4 cost something: on Gemma 4 E2B int4's cost resolved and
 int4-tuned's did not, and the tuned file beat int4 on the same rows. Where int4 already cost
 nothing that resolves (both Bolt checkpoints, Gemma 4 E4B, the beans checkpoint), neither did
 int4-tuned, and tuning gained nothing that resolves against int4.
+
+LFM2.5-VL-450M and InternVL3-1B are tuned on their rows with the pictures, spliced in by the
+checkpoint's own vision tower and projector; their `int4-tuned`, as a `.litertlm` and, for
+LFM2.5-VL-450M, as an ONNX `cpu-int4-tuned` folder, is measured in
+[Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
 The int4-tuned bundles are 2,840,501,168 bytes on the E2B checkpoints, 4,588,493,744 on the E4B
 ones and 3,013,005,056 on the beans one, against int4's 2,840,468,400, 4,588,444,592 and
@@ -3607,9 +3612,10 @@ Engine that rewinds. SmolVLM2 and InternVL3 rewind one session.
 | LFM2.5-VL-450M @ fc6221ca, CPU | passed | 0.9355 | 0.9233 (0.9233) | 0.9933 | 1.0000 | 3.38e-04 | 1425.5 | 1.03e-04 |
 
 Every fp32 bundle of the three agreed with its reference on every one of the 300 rows, on
-each backend it ran on. The int8 bundles' accuracy against the reference: SmolVLM2 +0.0033
-±0.0100 (1 discordant), InternVL3 −0.0033 ±0.0113 on the CPU (3) and −0.0033 ±0.0100 on the
-GPU (1), LFM2.5-VL +0.0000 ±0.0100 (2), none resolved. Every abstain threshold was certified.
+each backend it ran on. The int8 bundles' runtime accuracy minus the reference's, on the same
+300 rows (verify's `accuracy_difference`, so a minus is a loss here): SmolVLM2 +0.0033 ±0.0100
+on the CPU and on the GPU (1 discordant each), InternVL3 −0.0033 ±0.0113 on the CPU (3) and
+−0.0033 ±0.0100 on the GPU (1), LFM2.5-VL +0.0000 ±0.0100 (2), none resolved. Every abstain threshold was certified.
 
 ### The three passing bundles on a phone
 
@@ -6296,10 +6302,11 @@ tuned on pictures: beans*, 865 training and 300 held-out pictures, one question 
 for its label. Each reference is the tuned checkpoint in transformers, float32. LoRA on the text
 decoder only, lr 2e-4, 2 epochs, batch 8.
 
-The same checkpoints converted with `--recipe int4` and `--recipe int4-tuned`, on 2026-12-23 and
-2026-12-24, are under each model below. GPTQ calibrates each of the three on its training rows with
-their pictures, each picture spliced in by the checkpoint's own vision tower and projector, and only
-the language model's weights go on the four-bit grid; the vision encoder is the exporter's. The three
+The same checkpoints converted with `--recipe int4` (all three) and `--recipe int4-tuned`
+(LFM2.5-VL-450M and InternVL3-1B), on 2026-12-23 and 2026-12-24, are under each model below. GPTQ
+calibrates each on training rows with their pictures, and `int4-tuned` tunes on such rows, each
+picture spliced in by the checkpoint's own vision tower and projector; only the language model's
+weights go on the four-bit grid, and the vision encoder is the exporter's. The three
 were also trained to choose among options, under *Every family on emotion*.
 
 ### LFM2.5-VL-450M on beans pictures
