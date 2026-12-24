@@ -1379,3 +1379,20 @@ def test_the_rendering_check_renders_the_reference_with_the_template_it_is_sent(
             _REFERENCE_SCRIPT, tmp_path, monkeypatch, {"transformers": module}, spec
         )
         assert written[0]["rendered"] == rendered
+
+
+def test_the_rendering_check_sends_the_reference_the_template_only_where_it_has_one(
+    monkeypatch, tmp_path
+):
+    from dataclasses import replace
+
+    from test_rendering import _answering_run, _probe
+
+    for template in (BUNDLE_TEMPLATE, None):
+        seen: list[dict] = []
+        probe = replace(_probe(monkeypatch, tmp_path, _answering_run(seen)), chat_template=template)
+        probe.observe(["hi"])
+        runtime, reference = seen
+        assert "chat_template" not in runtime, "the runtime renders with the bundle's own"
+        assert reference.get("chat_template") == template
+        assert ("chat_template" in reference) is (template is not None)
