@@ -1532,6 +1532,14 @@ def test_a_metadata_override_the_exporter_reads_as_none_is_not_one():
     assert f"--jinja_chat_template_override={models.CANONICAL_OR_COMPOSED_TEMPLATE}" in plan.added
 
 
+@pytest.mark.parametrize("value", ["none", "None", "NONE"])
+def test_a_metadata_override_spelled_none_is_not_one(value):
+    """litert-torch 0.11.1 reads `none` in any case as no override
+    (`litert_lm_builder.py`, `str(override).lower() != 'none'`)."""
+    plan = plan_export("Qwen/Qwen3-0.6B", (f"--litert_lm_llm_metadata_override={value}",), ())
+    assert f"--jinja_chat_template_override={models.CANONICAL_OR_COMPOSED_TEMPLATE}" in plan.added
+
+
 def test_a_metadata_override_on_a_rule_that_does_not_compose_is_left_alone():
     flags = ("--litert_lm_llm_metadata_override=meta.pbtext",)
     assert plan_export(FUNCTIONGEMMA, flags, ()).flags[0] == flags[0]

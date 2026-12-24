@@ -4097,7 +4097,7 @@ def plan_export(
     # exporter builds, and an override of its own takes that metadata's place.
     if any(required.value in WRITTEN_AT_EXPORT for required in rules.required_flags):
         override = table.get(flag_key(METADATA_OVERRIDE_FLAG))
-        if override is not None and override.value:
+        if override is not None and metadata_override_in_effect(override):
             reason = _METADATA_OVERRIDE_REASON if composes else _METADATA_OVERRIDE_OWN_REASON
             raise FlagRefused(f"{model}: litetune refuses {override.token!r}. {reason}")
 
@@ -4186,9 +4186,20 @@ _CALLER_TEMPLATE = (
     "verify's rendering check is what shows it"
 )
 
+
 # `package_model` takes a metadata override in place of the LlmMetadata it
 # would build (`litert_lm_builder.py`), and `build_llm_metadata` is the only place a
 # chat template is written into it.
+def metadata_override_in_effect(override: Any) -> bool:
+    """Whether a caller's `--litert_lm_llm_metadata_override` (`override`, its parsed flag or
+    None) replaces the metadata the exporter builds: a value that is neither empty nor `none`
+    in any case, as the pinned exporter reads it (litert-torch 0.11.1
+    `core/litert_lm_builder.py`, `if override and str(override).lower() != 'none'`)."""
+    if override is None or not override.value:
+        return False
+    return str(override.value).lower() != "none"
+
+
 _METADATA_OVERRIDE_REASON = (
     "The exporter puts a metadata override in the bundle in place of the LlmMetadata it builds, "
     "and the chat template litetune writes at export reaches the bundle only through the "

@@ -794,7 +794,7 @@ class ExportRequest:
             # (`models._METADATA_OVERRIDE_OWN_REASON`): with one, the bundle would carry the
             # override's template, which no check compares to the packaged one.
             override = caller_set.get(models.flag_key(models.METADATA_OVERRIDE_FLAG))
-            if override is not None and override.value:
+            if override is not None and models.metadata_override_in_effect(override):
                 raise models.FlagRefused(
                     f"{self.model}: litetune refuses {override.token}: this checkpoint was "
                     "trained with tool declarations, and its bundle carries the template "

@@ -875,7 +875,9 @@ def _text_checkpoint(tmp_path: Path, record: dict[str, Any]) -> Path:
     model.mkdir(parents=True)
     config = {"model_type": "lfm2_vl", "_name_or_path": VL}
     (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    (model / TEMPLATE_FILE).write_bytes(BUNDLE_TEMPLATE.encode())
+    # A text run keeps its training template as the checkpoint's own `chat_template.jinja`;
+    # `TEMPLATE_FILE` is a picture run's, which a checkpoint with no picture record must not keep.
+    (model / "chat_template.jinja").write_bytes(BUNDLE_TEMPLATE.encode())
     sidecar = {"base_model": VL, "prompt_mode": "runtime_rendered", **record}
     (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
     return model
@@ -891,9 +893,13 @@ def test_a_metadata_override_is_refused_for_a_checkpoint_trained_with_declaratio
     assert models.METADATA_OVERRIDE_FLAG in str(refused.value)
 
 
-def test_an_empty_metadata_override_is_not_refused(tmp_path):
+@pytest.mark.parametrize("value", ["", "none", "None", "NONE"])
+def test_a_metadata_override_the_exporter_reads_as_off_is_not_refused(tmp_path, value):
     model = _text_checkpoint(tmp_path, {"declarations_sha256": "sha256:ab"})
-    request = _export_request(tmp_path, model, extra_flags=(f"{models.METADATA_OVERRIDE_FLAG}=",))
+    request = _export_request(
+        tmp_path, model, extra_flags=(f"{models.METADATA_OVERRIDE_FLAG}={value}",)
+    )
+    assert request.images_problem is None
     template = [f for f in request.extra_flags if f.startswith(models.TEMPLATE_FLAG + "=")]
     assert template == [
         f"{models.TEMPLATE_FLAG}={models.packaged_template(models.LFM2_VL_CANONICAL_TEMPLATE)}"
