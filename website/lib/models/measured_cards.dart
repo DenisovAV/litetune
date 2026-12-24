@@ -181,22 +181,41 @@ enum ModelType {
       '${[for (final input in run.inputs) input.label].join(', ')} '
       '→ ${run.output.label}';
 
-  /// The badge: `<span class="kind">`, its abbreviation shown and written out
-  /// for a screen reader ([spoken]). [hidden] keeps it out of the accessible
-  /// name of the card link it sits in; the card says it once, in words, after
-  /// the model's name.
+  /// The id of the popover a page's badge opens ([badge]); one badge a page.
+  static const popoverId = 'kind-name';
+
+  /// The badge, its abbreviation the only thing shown.
+  ///
+  /// On a card ([hidden]) it is a `<span>` kept out of the accessible name of
+  /// the card link it sits in -- a button inside a link is not valid HTML, so
+  /// it opens nothing there; the card says the kind once, written out, after
+  /// the model's name. On a page it is a button that opens the written-out
+  /// name ([spoken]) in a popover (the HTML `popover` attribute, no script),
+  /// and a screen reader is told that name as the button's.
   Component badge({bool hidden = false}) => hidden
       ? span(
           classes: 'kind',
           attributes: const {'aria-hidden': 'true'},
           [Component.text(label)],
         )
-      : span(classes: 'kind', [
-          span(
-            attributes: const {'aria-hidden': 'true'},
-            [Component.text(label)],
+      : span(classes: 'kind-wrap', [
+          button(
+            type: ButtonType.button,
+            classes: 'kind',
+            attributes: const {'popovertarget': popoverId},
+            [
+              span(
+                attributes: const {'aria-hidden': 'true'},
+                [Component.text(label)],
+              ),
+              span(classes: 'visually-hidden', [Component.text(spoken)]),
+            ],
           ),
-          span(classes: 'visually-hidden', [Component.text(spoken)]),
+          span(
+            classes: 'kind-name',
+            attributes: const {'id': popoverId, 'popover': ''},
+            [Component.text(spoken)],
+          ),
         ]);
 
   /// [takesAndGives] as the page shows it: the arrow drawn and hidden from a
@@ -219,6 +238,24 @@ enum ModelType {
   /// does not read as a second family.
   static List<StyleRule> get styles => [
     css('.kind').styles(color: Brand.muted),
+    // A page's badge is a button, drawn as the pill a card's span is.
+    css('button.kind').styles(
+      raw: const {'background': 'none', 'cursor': 'pointer', 'margin': '0'},
+    ),
+    css('button.kind:focus-visible').styles(
+      raw: const {'outline': '2px solid currentColor', 'outline-offset': '2px'},
+    ),
+    // The written-out name, shown only once the badge is pressed.
+    css('.kind-name').styles(
+      raw: const {
+        'padding': '0.35rem 0.6rem',
+        'border': '1px solid var(--lt-line)',
+        'border-radius': '6px',
+        'background': 'var(--lt-surface)',
+        'color': 'var(--lt-body)',
+        'font-size': '0.85rem',
+      },
+    ),
     // Read by a screen reader, not shown: the card's badge in words.
     css('.visually-hidden').styles(
       raw: const {

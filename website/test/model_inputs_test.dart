@@ -457,14 +457,38 @@ void main() {
         );
         final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
         final kind = ModelType.ofRun(entry.run);
-        // The abbreviation shown, hidden from a screen reader, and written
-        // out for it.
+        // A button showing the abbreviation alone: a screen reader is told
+        // the written-out name as the button's, and pressing it opens that
+        // name in a popover, with no script.
         expect(
           flat,
           contains(
-            '<span class="kind"><span aria-hidden="true">${kind.label}</span>'
-            '<span class="visually-hidden">${kind.spoken}</span></span>',
+            '<button class="kind" popovertarget="${ModelType.popoverId}" '
+            'type="button"><span aria-hidden="true">${kind.label}</span>'
+            '<span class="visually-hidden">${kind.spoken}</span></button>'
+            '<span class="kind-name" id="${ModelType.popoverId}" popover>'
+            '${kind.spoken}</span>',
           ),
+          reason: entry.run.name,
+        );
+        // The written-out name is nowhere else on the page, so nothing shows it
+        // until the badge is pressed: the hidden span is not drawn, and a
+        // closed popover is not displayed.
+        final shown = flat
+            .replaceAll(
+              '<span class="visually-hidden">${kind.spoken}</span>',
+              '',
+            )
+            .replaceAll(
+              '<span class="kind-name" id="${ModelType.popoverId}" popover>'
+                  '${kind.spoken}</span>',
+              '',
+            );
+        expect(shown, isNot(contains(kind.spoken)), reason: entry.run.name);
+        // One popover a page, so the id its button names is unique.
+        expect(
+          RegExp('id="${ModelType.popoverId}"').allMatches(flat),
+          hasLength(1),
           reason: entry.run.name,
         );
         final line = RegExp(
