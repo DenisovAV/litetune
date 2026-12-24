@@ -789,6 +789,20 @@ class ExportRequest:
                     f"{models.TEMPLATE_FLAG} for it itself, so that the bundle renders the "
                     "declarations as training rendered them"
                 )
+            # The exporter writes a metadata override in place of the LlmMetadata it builds,
+            # and the template flag set below reaches the bundle only through that metadata
+            # (`models._METADATA_OVERRIDE_OWN_REASON`): with one, the bundle would carry the
+            # override's template, which no check compares to the packaged one.
+            override = caller_set.get(models.flag_key(models.METADATA_OVERRIDE_FLAG))
+            if override is not None and override.value:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {override.token}: this checkpoint was "
+                    "trained with tool declarations, and its bundle carries the template "
+                    f"`convert litertlm` sets with {models.TEMPLATE_FLAG}, which renders the "
+                    "declarations as training rendered them. The exporter puts a metadata "
+                    "override in place of the metadata that template is written into, so the "
+                    "bundle would carry the override's template instead. Leave the override out"
+                )
             ours = f"{models.TEMPLATE_FLAG}={tool_template}"
             requested.append(ours)
             media_flags[ours] = (
