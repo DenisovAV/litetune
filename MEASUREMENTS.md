@@ -2681,8 +2681,8 @@ Both bundles are 3,013,053,776 bytes.
 
 LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B calibrate with their pictures: GPTQ gives
 their language model the training rows it draws, each with its picture, spliced in by the checkpoint's own
-vision tower and projector, where Gemma 4 E2B's calibration reads the text alone. Their int4
-and int4-tuned are measured in
+vision tower and projector, where Gemma 4 E2B's calibration reads the text alone. Their int4,
+and the int4-tuned of LFM2.5-VL-450M and InternVL3-1B, are measured in
 [Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
 ### Limitations carried by these numbers

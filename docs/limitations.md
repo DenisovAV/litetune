@@ -364,7 +364,8 @@
   `.litertlm` its own cost resolved, by 0.0200 on 300 rows, though on the same rows it did not
   separate from `int4`'s
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). On an InternVL3-1B tuned
-  on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not; on
+  on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not;
+  each was compared with the float reference only, not with the other on the same rows. On
   an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
   ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A Gemma 4 E2B trained
   on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;

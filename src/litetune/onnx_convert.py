@@ -399,26 +399,28 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "+0.0183 ±0.0150, resolved"
         ),
         "lfm2.5-vl": (
-            "measured through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): "
-            "an LFM2.5-VL-450M tuned on 40 beans pictures, 20 held-out pictures, fp32 on the CPU "
-            "and on WebGPU and int8 on the CPU each 0.75 against the float reference's 0.70, the "
-            "same answer on 19 of 20, the one row that differs the same in each, and with its "
-            "JPEG decoded by PIL it gave the reference's answer; int4 0.70, the same answer on "
-            "12 of 20; fp16 was built, not measured, on this path"
+            "measured through convert onnx and verify (2026-12-24, MEASUREMENTS.md, "
+            "LFM2.5-VL-450M on beans pictures): an LFM2.5-VL-450M tuned on 865 beans pictures, "
+            "300 held-out pictures, the cpu-int4-tuned folder 0.8333 against the float "
+            "reference's 0.8267, cost -0.0067 ±0.0131, unresolved; fp32 on the CPU and on WebGPU "
+            "and int8 and int4 on the CPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md); fp16 was built, not measured, on this path"
         ),
         "smolvlm2": (
             "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
-            "through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): a "
-            "SmolVLM2-500M tuned on 40 beans pictures, 20 held-out pictures, against the float "
-            "reference's 0.65: fp32 on the CPU and on WebGPU and int8 on the CPU and on WebGPU "
-            "each 0.65, fp16 on WebGPU 0.60, int4 0.40 on both, every cost unresolved"
+            "through convert onnx and verify (2026-12-23, MEASUREMENTS.md, SmolVLM2-500M on beans "
+            "pictures): a SmolVLM2-500M tuned on 865 beans pictures, 300 held-out pictures, the "
+            "cpu-int8 folder 0.8233 against the float reference's 0.8267, cost +0.0033 ±0.0146, "
+            "unresolved; the other recipes and WebGPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md)"
         ),
         "internvl3": (
             "built in litetune's own layout, typed lfm2_vl (onnx_own_layout), and measured "
-            "through convert onnx and verify (2026-12-23, docs/notes/vlm-pictures.md): an "
-            "InternVL3-1B tuned on 40 beans pictures, 20 held-out pictures, against the float "
-            "reference's 0.60: fp32, int8 and int4 on the CPU and fp32, fp16, int8 and int4 on "
-            "WebGPU each 0.55, with the same generated ids on every row, every cost unresolved"
+            "through convert onnx and verify (2026-12-23, MEASUREMENTS.md, InternVL3-1B on beans "
+            "pictures): an InternVL3-1B tuned on 865 beans pictures, 300 held-out pictures, the "
+            "cpu-int8 folder 0.8633 against the float reference's 0.8600, cost -0.0033 ±0.0173, "
+            "unresolved; the other recipes and WebGPU were measured on a 20-picture smoke only "
+            "(docs/notes/vlm-pictures.md)"
         ),
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "

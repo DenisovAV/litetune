@@ -339,10 +339,11 @@ class ModelRules:
     # a structure that does not exist.
     lora_container: str | None = None
     lora_container_reason: str = ""
-    # The transformers auto class `tune`, the float reference and the decision scripts
-    # load this family's checkpoint with, where it is not `AutoModelForCausalLM`: a
-    # vision-language checkpoint whose architecture that class does not map. `None`
-    # for every family `AutoModelForCausalLM` loads.
+    # The transformers auto class `tune`, the float reference, the decision scripts and
+    # `convert`'s int4 GPTQ and int4-tuned steps (`int4_gptq.loader_fields`) load this
+    # family's checkpoint with, where it is not `AutoModelForCausalLM`: a vision-language
+    # checkpoint whose architecture that class does not map. `None` for every family
+    # `AutoModelForCausalLM` loads.
     auto_model: str | None = None
     # A litert-torch extension module, as (file name, source), that `convert litertlm` writes
     # into its output directory and names with `--extension_modules` for a checkpoint of this

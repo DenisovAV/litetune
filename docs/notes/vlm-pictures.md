@@ -1,7 +1,7 @@
 # Pictures for more than one model: the per-family picture spec
 
-Until this change `litetune` trained, converted and verified pictures for one
-checkpoint, `google/gemma-4-E2B-it`, and its constants sat at the top of
+`litetune` first trained, converted and verified pictures for one checkpoint,
+`google/gemma-4-E2B-it`, with its constants at the top of
 `src/litetune/llm_images.py`. This note describes how a second model,
 `LiquidAI/LFM2.5-VL-450M`, a third, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`, and a
 fourth, `OpenGVLab/InternVL3-1B-hf`, were added without changing Gemma 4 E2B's path.
@@ -37,8 +37,9 @@ specs and reports byte-identical:
   reads back or writes.
 
 `ModelRules.auto_model` names the transformers class a family loads with. It
-is set for LFM2.5-VL, SmolVLM2 and InternVL3. The training script, the float reference and the
-decision reference read it, and fall back to `AutoModelForCausalLM`.
+is set for LFM2.5-VL, SmolVLM2 and InternVL3. The training script, the float reference, the
+decision reference and `convert`'s int4 GPTQ and int4-tuned steps (`int4_gptq.loader_fields`, from
+the family `--base-model` names where it is given) read it, and fall back to `AutoModelForCausalLM`.
 
 ## LFM2.5-VL-450M
 
@@ -120,6 +121,9 @@ on MPS, converted at int8 and at fp32, then verified on 20 held-out and 16
 calibration rows on the CPU. The runtime scored an Engine per option, as for
 every LFM bundle. It agreed with the reference on 0.95 of rows, the float twin
 was within 1.65e-4 nats, and accuracy was 0.65 against the reference's 0.70.
+On emotion (16,000 training rows, 300 verified) the int8 bundle passed on the CPU, and the fp32
+bundle agreed with the reference on every row; on the GPU `verify` refuses an LFM2 family's decision by design
+([Every family on emotion](../../MEASUREMENTS.md#every-family-on-emotion)).
 
 ### ONNX
 
@@ -181,12 +185,12 @@ became `bean_rust`. The fp16 folders were built and not measured.
 
 - Rows with a picture and declarations, or a picture and a decision, are
   refused, as they are for Gemma 4 E2B.
-- GPTQ for an int4 recipe loads the checkpoint with the rule's `auto_model`
-  (`int4_gptq.py`), since transformers 5.27.1 maps `lfm2_vl` to
-  `AutoModelForImageTextToText` alone.
 
 ### int4 on LiteRT
 
+GPTQ for an int4 recipe loads the checkpoint with the rule's `auto_model`
+(`int4_gptq.loader_fields`), since transformers 5.27.1 maps `lfm2_vl` to
+`AutoModelForImageTextToText` alone.
 `--recipe int4` runs GPTQ on the training rows with their pictures: each row
 rendered as `tune` trained it (`build_image_examples`, the bundle template kept
 beside the checkpoint, the checkpoint's processor), and the language model given
@@ -320,6 +324,9 @@ by `rewind` in mode `plain`, picked by its self-check. The float twin was within
   0.65 share of the majority answer: this smoke's tuned model is not a usable
   decider.
 
+On emotion (16,000 training rows, 300 verified) the int8 bundle passed on the CPU and on the
+GPU, and the fp32 bundle agreed with the reference on every row ([Every family on emotion](../../MEASUREMENTS.md#every-family-on-emotion)).
+
 ### ONNX: litetune's own layout
 
 onnxruntime-genai 0.20.0's builder has no SmolVLM2 model. A SmolVLM2 folder is
@@ -447,7 +454,7 @@ nearest.
 
 On a beans checkpoint (865 training pictures; 300 held out, float reference 0.8600),
 `--recipe int4` cost +0.0200 ±0.0226 on the CPU and +0.0333 ±0.0244 on the GPU, the
-latter resolved (lora_project/measurements/2026-12-24-vlm-int4-full). `--recipe
+latter resolved ([InternVL3-1B on beans pictures](../../MEASUREMENTS.md#internvl3-1b-on-beans-pictures)). `--recipe
 int4-tuned` on the same checkpoint, measured on 2026-12-24, tuned 169 weights' block scales,
 49 norms and the 72 q/k/v biases on MPS; the held-back KL went from 0.10559 to 0.01893. The
 bundle check found its 169 int4 weights to be the 169 the tuning wrote. Each tuned norm and
@@ -475,6 +482,9 @@ On the held-out rows the reference's accuracy was 0.70; 12 of the 20 are "yes".
 - The int8 bundle agreed on 0.90 of rows (mean KL 2.08e-2), and verify refused it at
   the 0.95 gate. Its accuracy was 0.60, 2 rows discordant, which 20 rows do not
   resolve.
+
+On emotion (16,000 training rows, 300 verified) the int8 bundle passed on the CPU and on the
+GPU, and the fp32 bundle agreed with the reference on every row ([Every family on emotion](../../MEASUREMENTS.md#every-family-on-emotion)).
 
 ### ONNX: the same layout at 448 x 448
 
