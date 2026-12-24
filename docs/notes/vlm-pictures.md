@@ -153,7 +153,9 @@ different code.
 `verify` sends a picture row's file through `og.Images.open` and the folder's
 multimodal processor, and gives the generator the processor's ids. It refuses
 a folder whose processor does not resize to 512 x 512 straight. It counts each
-row's soft tokens from those ids and says so if any is not 256. The rendering
+row's soft tokens from those ids and says so if any is not 256. It holds the
+ids the processor writes around each picture to the reference tokenizer's ids
+for the two markers and the soft token, not to the folder's own. The rendering
 check renders the turn with its image part on both sides.
 
 onnxruntime-genai's `clear_providers` clears the decoder's providers alone,
@@ -185,6 +187,12 @@ became `bean_rust`. The fp16 folders were built and not measured.
 
 - Rows with a picture and declarations, or a picture and a decision, are
   refused, as they are for Gemma 4 E2B.
+- `convert litertlm` and `convert onnx` refuse a picture checkpoint whose kept
+  bundle template, processor or tokenizer files are not the ones `tune`
+  recorded, and one whose records disagree on whether it was trained on
+  pictures: its `litetune.json`, the template kept beside it and the
+  `train_config.json` beside it. The GPTQ step and `int4-tuned` refuse the
+  same records, so its int4 is not calibrated on text.
 
 ### int4 on LiteRT
 

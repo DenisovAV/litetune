@@ -173,6 +173,10 @@ size do not change. How:
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
+  Not for an LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures,
+  whose rows the model would write as text: with no rows with their pictures its int4
+  recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
+  to nearest and `int4-tuned` is not made.
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
