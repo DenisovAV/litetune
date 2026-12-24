@@ -113,8 +113,8 @@
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
   conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
-  measured on nine of them besides FunctionGemma, each on one task, `google/mobile-actions`:
-  `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
+  measured on ten of them besides FunctionGemma, each on one task, `google/mobile-actions`:
+  `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M` and `LiquidAI/LFM2.5-VL-450M` on text rows; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
@@ -510,7 +510,9 @@ abstain threshold was certified, so `verify` stopped at that gate and `bundle` w
 nothing ([MEASUREMENTS.md](../MEASUREMENTS.md#more-liquidai-checkpoints-lfm25-230m-lfm2-700m-and-lfm25-26b)).
 
 **Templates.** Each bundle carries LiteRT-LM's LFM2 template, which renders every
-single-turn case checked as the checkpoint's own does; the `lfm2` rule's encloses
+single-turn case checked as the checkpoint's own does, LFM2.5-VL-450M's every one without
+tools (with tools its own opens the system turn with the day's date, and the bundle's
+writes none); the `lfm2` rule's encloses
 the list of tools in `<|tool_list_start|>` and `<|tool_list_end|>`, as LFM2's own
 templates do, and the `lfm2.5-2.6b` rule's ends the generation prompt with
 `<think>`, as LFM2.5-2.6B's does, and each writes a conversation's tool history as

@@ -124,8 +124,13 @@ LFM2.5's own templates do, without the date. Without tools it renders every
 single-turn case as the checkpoint's own does. A run with `--declarations` renders
 its rows through it in `prepare` and `tune` (`ModelRules.declarations_train_template`),
 and the checkpoint `tune` writes carries it as its own `chat_template.jinja`, so the
-float reference, the rendering check and GPTQ render what was trained. Rows with a
-picture and declarations stay refused. The measurement is in
+float reference, the rendering check and GPTQ render what was trained. A reference
+that recorded no declarations, the base or a run on plain text, verified with them is
+rendered through the packaged template too (`verify._bundle_chat_template`), the prompt
+its bundle is sent; its own would add the day's date. For a checkpoint trained with
+declarations `convert` refuses a metadata override, which would replace the template
+the bundle carries. Rows
+with a picture and declarations stay refused. The measurement is in
 [MEASUREMENTS.md](../../MEASUREMENTS.md#lfm2-and-lfm25-through-the-runtimes-tool-path).
 
 Decisions on text rows take the same paths as the other LFM families. Their
