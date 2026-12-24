@@ -409,35 +409,84 @@ void main() {
   group('rendered', () {
     setUpAll(Jaspr.initializeApp);
 
-    test('on a card, kept out of the link\'s accessible name', () async {
+    test('on a card, a button beside the link, opening its own popover', () async {
       for (final MapEntry(key: tab, value: runs) in tabs.entries) {
         final html = await _render(ModelsPage(version: '0.0.0', tab: tab));
+        final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');
         final cards = RegExp(
-          r'<a class="measured-card"[^>]*>(.*?)</a>',
-          dotAll: true,
-        ).allMatches(html).toList();
+          r'<article class="measured-card"[^>]*>(.*?)</article>',
+        ).allMatches(flat).toList();
         expect(cards, hasLength(runs.length));
-        for (final (i, card) in cards.indexed) {
-          final kind = ModelType.ofRun(runs[i]).label;
+        // Every popover id on the page once, so each button opens its own.
+        final ids = [
+          for (final m in RegExp(r'popovertarget="([^"]+)"').allMatches(flat))
+            m.group(1)!,
+        ];
+        expect(ids.toSet(), hasLength(ids.length), reason: tab.label);
+        for (final id in ids) {
           expect(
-            card.group(1),
-            contains('<span class="kind" aria-hidden="true">$kind</span>'),
-            reason: runs[i].name,
-          );
-          expect(
-            RegExp('class="kind"').allMatches(card.group(1)!),
+            RegExp('id="${RegExp.escape(id)}"').allMatches(flat),
             hasLength(1),
-            reason: runs[i].name,
+            reason: id,
           );
-          // Hidden from the link's name, so the card says it in words.
+        }
+        // No button inside a link, anywhere on the page.
+        for (final link in RegExp(r'<a [^>]*>(.*?)</a>').allMatches(flat)) {
+          expect(link.group(1), isNot(contains('<button')), reason: tab.label);
+        }
+        for (final (i, card) in cards.indexed) {
+          final run = runs[i];
+          final kind = ModelType.ofRun(run);
+          final id = MeasuredCards.cardPopoverId(run);
+          final body = card.group(1)!;
           expect(
-            card.group(1),
+            body,
             contains(
-              '<span class="visually-hidden">, '
-              '${ModelType.ofRun(runs[i]).spoken}</span>',
+              '<button class="kind" popovertarget="$id" type="button">'
+              '<span aria-hidden="true">${kind.label}</span>'
+              '<span class="visually-hidden">${kind.spoken}</span></button>'
+              '<span class="kind-name" id="$id" popover>${kind.spoken}</span>',
             ),
-            reason: runs[i].name,
+            reason: run.name,
           );
+          // The card's one link, to its page, named as the whole card was:
+          // the model, its kind written out, what was measured.
+          final links = RegExp(
+            r'<a class="measured-card-link" href="([^"]+)">(.*?)</a>',
+          ).allMatches(body).toList();
+          expect(links, hasLength(1), reason: run.name);
+          expect(
+            links.single.group(1),
+            MeasuredCards.pagePath(tab.path, run),
+            reason: run.name,
+          );
+          final name = links.single
+              .group(2)!
+              .replaceAll(RegExp('<[^>]+>'), ' ')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim();
+          expect(
+            name,
+            '${run.name} , ${kind.spoken} ${run.how} '
+            'what it is, and what was measured',
+            reason: run.name,
+          );
+          // The written-out name shows nowhere until the badge is pressed:
+          // only in hidden text and in the closed popover.
+          final shown = body
+              .replaceAll(
+                '<span class="visually-hidden">${kind.spoken}</span>',
+                '',
+              )
+              .replaceAll(
+                '<span class="visually-hidden">, ${kind.spoken}</span>',
+                '',
+              )
+              .replaceAll(
+                '<span class="kind-name" id="$id" popover>${kind.spoken}</span>',
+                '',
+              );
+          expect(shown, isNot(contains(kind.spoken)), reason: run.name);
         }
       }
     });

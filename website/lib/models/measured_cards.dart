@@ -181,42 +181,34 @@ enum ModelType {
       '${[for (final input in run.inputs) input.label].join(', ')} '
       '→ ${run.output.label}';
 
-  /// The id of the popover a page's badge opens ([badge]); one badge a page.
+  /// The id of the popover a model page's badge opens ([badge]); one badge a
+  /// page. A card's badge opens one of its own ([cardPopoverId]).
   static const popoverId = 'kind-name';
 
-  /// The badge, its abbreviation the only thing shown.
-  ///
-  /// On a card ([hidden]) it is a `<span>` kept out of the accessible name of
-  /// the card link it sits in -- a button inside a link is not valid HTML, so
-  /// it opens nothing there; the card says the kind once, written out, after
-  /// the model's name. On a page it is a button that opens the written-out
-  /// name ([spoken]) in a popover (the HTML `popover` attribute, no script),
-  /// and a screen reader is told that name as the button's.
-  Component badge({bool hidden = false}) => hidden
-      ? span(
-          classes: 'kind',
+  /// The badge, its abbreviation the only thing shown: a button that opens
+  /// the written-out name ([spoken]) in the popover [id] (the HTML `popover`
+  /// attribute, no script). A screen reader is told that name as the
+  /// button's. On a card it sits outside the card's link, as a button inside
+  /// a link is not valid HTML, and above the link's overlay ([MeasuredCards]).
+  Component badge({String id = popoverId}) => span(classes: 'kind-wrap', [
+    button(
+      type: ButtonType.button,
+      classes: 'kind',
+      attributes: {'popovertarget': id},
+      [
+        span(
           attributes: const {'aria-hidden': 'true'},
           [Component.text(label)],
-        )
-      : span(classes: 'kind-wrap', [
-          button(
-            type: ButtonType.button,
-            classes: 'kind',
-            attributes: const {'popovertarget': popoverId},
-            [
-              span(
-                attributes: const {'aria-hidden': 'true'},
-                [Component.text(label)],
-              ),
-              span(classes: 'visually-hidden', [Component.text(spoken)]),
-            ],
-          ),
-          span(
-            classes: 'kind-name',
-            attributes: const {'id': popoverId, 'popover': ''},
-            [Component.text(spoken)],
-          ),
-        ]);
+        ),
+        span(classes: 'visually-hidden', [Component.text(spoken)]),
+      ],
+    ),
+    span(
+      classes: 'kind-name',
+      attributes: {'id': id, 'popover': ''},
+      [Component.text(spoken)],
+    ),
+  ]);
 
   /// [takesAndGives] as the page shows it: the arrow drawn and hidden from a
   /// screen reader, which is told "to" in its place.
@@ -280,11 +272,15 @@ enum ModelType {
 }
 
 /// A card's or a page's family label and its kind ([ModelType]), on one line.
-Component modelTags(MeasuredRun run, {bool hidden = false}) =>
-    div(classes: 'model-tags', [
-      ModelFamily.of(run).tag(hidden: hidden),
-      ModelType.ofRun(run).badge(hidden: hidden),
-    ]);
+/// [popover] is the id the kind badge's popover takes.
+Component modelTags(
+  MeasuredRun run, {
+  bool hidden = false,
+  String popover = ModelType.popoverId,
+}) => div(classes: 'model-tags', [
+  ModelFamily.of(run).tag(hidden: hidden),
+  ModelType.ofRun(run).badge(id: popover),
+]);
 
 /// The family a card's label names, read off the card's name.
 ///
@@ -487,21 +483,32 @@ class MeasuredCards extends StatelessComponent {
   static String slugFor(MeasuredRun model) =>
       'measured-${model.hubId.split('/').last.toLowerCase()}';
 
-  Component _card(MeasuredRun model) =>
-      a(classes: 'measured-card', href: pagePath(page, model), [
-        modelTags(model, hidden: true),
-        span(classes: 'measured-card-model', [Component.text(model.name)]),
-        // The badge is hidden from the link's name; this says it.
-        span(classes: 'visually-hidden', [
-          Component.text(', ${ModelType.ofRun(model).spoken}'),
-        ]),
-        span(classes: 'measured-card-how', [Component.text(model.how)]),
-        // What opening it gets you. It used to read `checkpoint`, which named
-        // one row of the panel rather than the reason to open it.
-        span(classes: 'measured-card-more', [
-          Component.text('what it is, and what was measured'),
-        ]),
-      ]);
+  /// The id the popover of [model]'s card badge takes: unique on the page,
+  /// as each card is.
+  static String cardPopoverId(MeasuredRun model) => '${slugFor(model)}-kind';
+
+  /// A card: its labels, then the link to its page, which a `::after`
+  /// stretches over the whole card so a click anywhere on it follows the
+  /// link. The kind badge is a button and so cannot sit inside the link; it
+  /// sits before it, above the overlay, and opens its own popover. The link's
+  /// name is what it was when the whole card was the link: the model, its
+  /// kind written out, what was measured, and what opening it gets you.
+  Component _card(MeasuredRun model) => article(classes: 'measured-card', [
+    modelTags(model, hidden: true, popover: cardPopoverId(model)),
+    a(classes: 'measured-card-link', href: pagePath(page, model), [
+      span(classes: 'measured-card-model', [Component.text(model.name)]),
+      // The badge is outside the link; this says the kind in its name.
+      span(classes: 'visually-hidden', [
+        Component.text(', ${ModelType.ofRun(model).spoken}'),
+      ]),
+      span(classes: 'measured-card-how', [Component.text(model.how)]),
+      // What opening it gets you. It used to read `checkpoint`, which named
+      // one row of the panel rather than the reason to open it.
+      span(classes: 'measured-card-more', [
+        Component.text('what it is, and what was measured'),
+      ]),
+    ]),
+  ]);
 
   /// Where [run]'s own page is, for a card on the page at [page]:
   /// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`.
@@ -621,8 +628,38 @@ class MeasuredCards extends StatelessComponent {
       radius: BorderRadius.circular(0.6.rem),
       border: Border.all(color: Brand.line, width: 1.px),
       cursor: Cursor.pointer,
-      raw: const {'text-decoration': 'none'},
+      raw: const {'position': 'relative'},
     ),
+    // The link, laid out as the card's lines were, and stretched over the
+    // card by its `::after`, so the whole card follows it.
+    css('.measured-card-link').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(0.3.rem),
+      raw: const {'text-decoration': 'none', 'color': 'inherit'},
+    ),
+    css('.measured-card-link::after').styles(
+      raw: const {
+        'content': "''",
+        'position': 'absolute',
+        'inset': '0',
+        'border-radius': 'inherit',
+      },
+    ),
+    css(
+      '.measured-card-link:focus-visible',
+    ).styles(raw: const {'outline': 'none'}),
+    css('.measured-card:has(.measured-card-link:focus-visible)').styles(
+      raw: const {
+        'outline': '2px solid var(--lt-muted)',
+        'outline-offset': '2px',
+      },
+    ),
+    // The kind badge above the link's overlay, so a press opens the name
+    // rather than the page.
+    css(
+      '.measured-card .kind',
+    ).styles(raw: const {'position': 'relative', 'z-index': '1'}),
     // The affordance, as a line of the card rather than a generated
     // `::after`: the old one hung off `summary` and its text was read out on
     // top of the platform's own expanded/collapsed announcement. A link needs
