@@ -143,7 +143,8 @@ rule's own; [Tool calling through the runtime](tasks.md#tool-calling-through-the
 model type `lfm2` into every LFM bundle, and Qwen 3.5's `tool_call_config` and its
 `<|im_end|>` stop token; for LFM2.5-VL, SmolVLM2 and InternVL3 it hands the exporter a module
 of its own, which exports their vision encoder (a SmolVLM2 or InternVL3 bundle typed
-`fast_vlm`, which the pinned litert-torch has no module for) and loads their text rows ([What litetune puts into it](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
+`fast_vlm`, which the pinned litert-torch has no module for) and, for text rows, gives the exporter the class the checkpoint loads with,
+`AutoModelForImageTextToText` ([What litetune puts into it](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
 
 **A LoRA scope keyed on model identity.** On a multimodal Gemma 4 checkpoint the
 vision and audio towers use the same projection names as the text layers, so

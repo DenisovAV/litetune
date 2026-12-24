@@ -306,7 +306,9 @@
 
 - **Measured on five tuned models, one task, one draw of calibration rows** each
   ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-by-gptq)), and on Qwen3.5-4B on 300 of the same
-  held-out rows ([Qwen3.5-4B](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)). The rows GPTQ calibrates on are
+  held-out rows ([Qwen3.5-4B](../MEASUREMENTS.md#qwen35-4b-with-thinking-off)), and on LFM2.5-VL-450M,
+  SmolVLM2-500M and InternVL3-1B on 300 held-out pictures each
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). The rows GPTQ calibrates on are
   the task's own training rows; a whole checkpoint calibrated on rows from elsewhere is not
   measured. LoRA bases, which are models litetune did not tune, were measured with four sources
   of rows (below).
@@ -319,8 +321,8 @@
   language model on the text of its rows, without the pictures or clips (measured on one
   tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
-  their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one LFM2.5-VL on
-  300 held-out pictures and on smoke checkpoints of the other two, 40 training pictures each). Where GPTQ cannot
+  their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
+  300 held-out pictures). Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
   divide, a readback the exporter refuses, no stack of decoder layers, rows the model could not
   write), int4 is rounded to nearest and the export's line reads `!` instead of ✓.
@@ -361,7 +363,10 @@
   Qwen3.5-0.8B as an ONNX folder) it gained nothing that resolves. On Qwen3.5-0.8B's
   `.litertlm` its own cost resolved, by 0.0200 on 300 rows, though on the same rows it did not
   separate from `int4`'s
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). A Gemma 4 E2B trained
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)). On an InternVL3-1B tuned
+  on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not; on
+  an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A Gemma 4 E2B trained
   on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;
   LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B are tuned on their rows with the picture
   ([the note](notes/vlm-pictures.md#int4-tuned)).
@@ -491,7 +496,10 @@ A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
 thread of an Apple M5 Pro's CPU for the 350M, where rewinding took 0.25 s and missed
 its float twin by 6.67 nats. An app has to score them the same way: the decision
-section `bundle` writes says so (`method` `fresh_engine`). A decision fine-tune of
+section `bundle` writes says so (`method` `fresh_engine`), and `verify` refuses such a
+decision on the GPU (`--backend cpu`). LFM2.5-VL-450M's text rows decide the same way,
+measured on emotion on the CPU ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+A decision fine-tune of
 LFM2.5-1.2B-Thinking, a checkpoint that thinks before it answers, scored its options
 this way too: the runtime's top option was the reference's on all 100 rows scored, at
 19 s a decision on four threads of a CPU; with 500 calibration rows no

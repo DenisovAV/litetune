@@ -318,7 +318,9 @@ model's checkpoint. A LoRA base, `--npu`, an embedding checkpoint and a VLA poli
 GPTQ, the tuning has no time limit unless `--timeout-s` is given, and `convert` reports its
 progress. `exports[].int4.tuning` records the device, the steps, the step kept, the KL before
 and after, and what was trained, whether or not the tuning was kept. The measurements are in
-[MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models).
+[MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models), and those of checkpoints
+tuned on pictures under
+[Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
@@ -562,7 +564,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   gemma-3-270m-it and Qwen2.5-0.5B-Instruct on a Mac's CPU, cost neither anything that 600
   rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved; on Qwen3.5-0.8B
   both cost 0.0100, neither resolved on 300 rows
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)).
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models)); nor did LFM2.5-VL-450M's
+  `cpu-int4-tuned` folder, tuned on beans pictures, on 300 held-out pictures
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures)).
 - **Windows:** `convert onnx` and `verify` of its CPU folders run on Windows x64, unlike
   `convert litertlm`: every pin of their environments installs there. CUDA and WebGPU folders
   are not refused on Windows, and none has been run there. On a Panther Lake

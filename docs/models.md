@@ -62,8 +62,8 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   FunctionGemma and Qwen 3.5 rules take any size; a bare `gemma-4` is refused
   until you name `E2B`, `E4B` or `31B`. `--recipe int4` is `dynamic_wi4b32_afp32`, its
   block-32 weights computed by GPTQ and the embedding table at int4 too
-  ([int4 by GPTQ](formats.md#int4-by-gptq)). `--recipe int4-tuned` writes the same file with its scales and
-  norms tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
+  ([int4 by GPTQ](formats.md#int4-by-gptq)). `--recipe int4-tuned` writes the same file with its scales,
+  norms and biases tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
   not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
   a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
@@ -316,11 +316,13 @@ id as `--base-model` and `--model`. What differs is the model's:
 - **convert onnx** builds the folder with onnxruntime-genai's builder, which writes a
   vision model, an embeddings model and the decoder, and sets its processor to resize
   every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)).
-- **`--recipe int4`** runs GPTQ on the training rows with their pictures; the vision
-  graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows ([the note](notes/vlm-pictures.md#int4-tuned));
+  the vision graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert as an LFM2
-  checkpoint's, with no tool calls.
+  checkpoint's, with no tool calls; a decision on text rows is scored on the CPU, as for
+  every LFM2 family ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 
 Its model card gives its licence as the LFM Open License v1.0 (`lfm1.0`).
 What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures).
@@ -345,11 +347,13 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
   vision model, an embeddings model and the builder's decoder, with a processor
   that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
-- **`--recipe int4`** runs GPTQ on the training rows with their pictures, as for
-  LFM2.5-VL-450M; the vision graphs are quantized by the exporter.
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
+  are quantized by the exporter.
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
-  templates do not read declarations.
+  templates do not read declarations. A decision on text rows is measured
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 
 Its model card gives its licence as Apache 2.0.
 What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-beans-pictures).
@@ -375,11 +379,13 @@ id as `--base-model` and `--model`. What differs is the model's:
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
   processor that resizes every picture to 448 x 448
   ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)).
-- **`--recipe int4`** runs GPTQ on the training rows with their pictures, as for
-  LFM2.5-VL-450M; the vision graphs are quantized by the exporter.
+- **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
+  `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
+  are quantized by the exporter.
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert with no tool calls: its
-  templates do not read declarations.
+  templates do not read declarations. A decision on text rows is measured
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 
 Its model card's metadata gives its licence as `other`, named `qwen` and linking
 the Qwen2.5 licence; its text says the project is released under the MIT License and
