@@ -300,8 +300,7 @@ def _picture_spec_of(model: str, base_model: str | None) -> PictureSpec | None:
 
 def _gptq_picture_spec(model: str, base_model: str | None) -> PictureSpec | None:
     """`_picture_spec_of`, where it is the spec of a model whose GPTQ calibrates on pictures
-    (`PictureSpec.gptq_pictures`); else None. Gemma 4 E2B's is not one: its GPTQ calibrates on
-    its rows' text."""
+    (`PictureSpec.gptq_pictures`); else None."""
     spec = _picture_spec_of(model, base_model)
     return spec if spec is not None and spec.gptq_pictures else None
 
@@ -1577,6 +1576,11 @@ def picture_rows(model, torch, language_model, examples):
 
     def take(mod, args, kwargs):
         grab["embeds"] = kwargs.get("inputs_embeds")
+        # Gemma 4's per-layer inputs, which its multimodal model computes from the token ids
+        # with the picture's placeholders as padding (`Gemma4Model.forward`, transformers
+        # 5.27.1) and hands the language model beside `inputs_embeds`: given `inputs_embeds`
+        # alone, it would recover the ids from them, which a spliced picture does not match.
+        grab["per_layer"] = kwargs.get("per_layer_inputs")
         raise Stop()
 
     rows = []
@@ -1600,7 +1604,10 @@ def picture_rows(model, torch, language_model, examples):
                     raise ValueError(
                         "the language model was not given inputs_embeds for a row with a picture"
                     )
-                rows.append({"ids": ids, "embeds": embeds.detach().float()})
+                row = {"ids": ids, "embeds": embeds.detach().float()}
+                if grab.get("per_layer") is not None:
+                    row["per_layer"] = grab["per_layer"].detach().float()
+                rows.append(row)
     finally:
         hook.remove()
     return rows
@@ -1623,7 +1630,15 @@ def model_inputs(torch, chunk, pad):
         for j, c in enumerate(chunk):
             embeds[j, : len(c["ids"])] = c["embeds"][0]
             mask[j, : len(c["ids"])] = 1
-        return {"inputs_embeds": embeds, "attention_mask": mask}, mask
+        inputs = {"inputs_embeds": embeds, "attention_mask": mask}
+        if "per_layer" in chunk[0]:
+            # Padded with zeros too, under the same mask (`picture_rows`).
+            shape = chunk[0]["per_layer"].shape[2:]
+            per_layer = torch.zeros((len(chunk), width, *shape), dtype=chunk[0]["per_layer"].dtype)
+            for j, c in enumerate(chunk):
+                per_layer[j, : len(c["ids"])] = c["per_layer"][0]
+            inputs["per_layer_inputs"] = per_layer
+        return inputs, mask
     ids = torch.full((len(chunk), width), pad, dtype=torch.long)
     for j, c in enumerate(chunk):
         ids[j, : len(c)] = torch.tensor(c)

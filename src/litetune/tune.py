@@ -565,6 +565,20 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
 
 
+def picture_skip_modules(model: str) -> tuple[str, ...]:
+    """What a run on pictures keeps out of the 4 bits: the modules under the spec's frozen
+    prefixes that hold linear layers, by their last name (`vision_tower`, `embed_vision`,
+    `audio_tower`, `embed_audio`; the token embeddings are no linear layer), and the output
+    head, transformers' own default that naming any module replaces."""
+    spec = checkpoint_spec(model)
+    names = [
+        prefix.rstrip(".").rsplit(".", 1)[-1]
+        for prefix in spec.frozen_prefixes
+        if not prefix.rstrip(".").endswith(("embed_tokens", "embed_tokens_per_layer"))
+    ]
+    return (*names, "lm_head")
+
+
 def _picture_models() -> str:
     """The models litetune trains on pictures, as a refusal names them."""
     names = [s.model for s in PICTURE_SPECS]
@@ -3053,6 +3067,10 @@ def main() -> int:
             # weights are read back out of it.
             del optimiser
             # The revision trained on, as above: a Hub id's `main` may have moved since.
+            # The frozen tensors are checked against the base the adapter merges into, as
+            # for the float32 merge above: the training load holds them in float32
+            # (`prepare_model_for_kbit_training`), the merge in the training dtype.
+            read_before = {}
             merged, quantization_record = merge_into_dequantized_base(
                 model_class,
                 spec,
@@ -3060,12 +3078,21 @@ def main() -> int:
                 adapter_dir,
                 container,
                 torch,
+                before=(
+                    (lambda b: read_before.update(
+                        digests=frozen_digests(b, media["frozen_prefixes"], torch)
+                    ))
+                    if frozen_before is not None
+                    else None
+                ),
                 **(
                     {**from_kwargs, "revision": resolved_revision}
                     if resolved_revision
                     else from_kwargs
                 )
             )
+            if frozen_before is not None:
+                frozen_before = read_before["digests"]
             merge_dtype = spec["dtype"]
         else:
             merged = model.merge_and_unload()
@@ -3633,6 +3660,8 @@ class TuneRequest:
     quantized_base: str = field(default=AUTO, kw_only=True)
     # Where it then trains: TRAIN plus bitsandbytes. `run_tune` swaps it in for `env`.
     qlora_env: envs.StageEnv = field(default=envs.TRAIN_QLORA, kw_only=True)
+    # The environment a run on pictures trains in when its base goes into 4 bits.
+    vision_qlora_env: envs.StageEnv = field(default=envs.TRAIN_VISION_QLORA, kw_only=True)
     # Continue from the checkpoint a stopped run left in `checkpoint_dir`,
     # given the same arguments as that run (`checkpoint_manifest`). Without
     # it, a checkpoint there is refused rather than overwritten or resumed.
@@ -5349,12 +5378,14 @@ def _needs_cuda(device: str | None) -> Check:
     )
 
 
-def _may_go_into_4_bits(request: TuneRequest, media: bool) -> bool:
-    """Whether this run is one 4 bits are chosen for: merged LoRA on text, in their dtype."""
+def _may_go_into_4_bits(request: TuneRequest, audio: bool) -> bool:
+    """Whether this run is one 4 bits are chosen for: merged LoRA on text or on pictures, in
+    their dtype. Not on audio clips: every checkpoint litetune trains on them fits an A100
+    40GB in bfloat16, and none was trained in 4 bits."""
     return (
         request.method == "lora"
         and request.delivery == "merged"
-        and not media
+        and not audio
         and request.dtype in (None, COMPUTE_DTYPE)
     )
 
@@ -5364,7 +5395,7 @@ def _decide_quantized_base(
     result: TuneResult,
     events: EventStream,
     device: str | None,
-    media: bool,
+    audio: bool,
 ) -> Check | None:
     """Settle `result.quantized_base` before anything is downloaded, or say why the run stops.
 
@@ -5374,7 +5405,7 @@ def _decide_quantized_base(
     asked = request.quantized_base
     if asked == NF4 and device != "cuda":
         return _needs_cuda(device)
-    if device != "cuda" or not _may_go_into_4_bits(request, media):
+    if device != "cuda" or not _may_go_into_4_bits(request, audio=audio):
         return None
     size, unknown = (
         (None, "") if asked == NONE else read_size(request.env, request.model, request.revision)
@@ -5778,15 +5809,18 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
 
     # A base asked for in 4 bits trains in the environment that can load one, which
     # also answers everything asked before the run; `auto` finds out below.
+    # The environment a 4-bit base trains in: the picture one with bitsandbytes for a run on
+    # pictures, `qlora_env` for text.
+    qlora_env = request.vision_qlora_env if pictures is not None else request.qlora_env
     if request.quantized_base == NF4:
-        if clips is not None or pictures is not None:
+        if clips is not None:
             return _refused(
                 result,
                 events,
                 Check.failed(
                     QUANTIZED_BASE_CHECK,
-                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text rows only, and this split's "
-                    "rows carry pictures or audio clips; leave it out",
+                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text and picture rows only, and "
+                    "this split's rows carry audio clips; leave it out",
                     observed={"asked": NF4},
                 ),
             )
@@ -5796,17 +5830,17 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             return _refused(
                 result, events, _needs_cuda("cpu" if setting == "cpu" else "mps or the CPU")
             )
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
     elif (
         request.quantized_base == AUTO
         and setting != "cpu"
         and sys.platform != "darwin"
-        and _may_go_into_4_bits(request, media=clips is not None or pictures is not None)
+        and _may_go_into_4_bits(request, audio=clips is not None)
         and _resumed_in_4_bits(request)
     ):
         # The checkpoint already answers `auto`: one environment to build, not two.
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
 
     # -- can this run at all? ---------------------------------------------
@@ -5918,18 +5952,16 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     result.host = devices.host_record(probe)
 
     # -- does the base fit this GPU? -----------------------------------------
-    refusal = _decide_quantized_base(
-        request, result, events, device, media=clips is not None or pictures is not None
-    )
+    refusal = _decide_quantized_base(request, result, events, device, audio=clips is not None)
     if refusal is not None:
         return _refused(result, events, refusal)
     if (
         result.quantized_base is not None
         and result.quantized_base.quantized
-        and request.env != request.qlora_env
+        and request.env != qlora_env
     ):
         # `auto`, decided in the environment the run would otherwise train in.
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
         if not _provisioned(request, result, events):
             if not request.auto_provision:
@@ -6312,7 +6344,11 @@ def _train(
         dtype_decision=dtype,
         micro_batch_decision=micro_batch,
         quantization=(
-            QUANTIZATION
+            (
+                {**QUANTIZATION, "skip_modules": list(picture_skip_modules(request.model))}
+                if request.trains_pictures
+                else QUANTIZATION
+            )
             if result.quantized_base is not None and result.quantized_base.quantized
             else None
         ),
