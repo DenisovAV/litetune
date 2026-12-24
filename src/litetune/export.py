@@ -1067,6 +1067,10 @@ class ExportRequest:
             environ=_cpu_only_environ(),
             events=events,
             may_generate=self.self_calibration,
+            # The records are the checkpoint's, not its repaired copy's; the class it loads with
+            # is the family the export is planned for (`--base-model`'s where given).
+            record_of=self.model,
+            base_model=self.base_model,
         )
         object.__setattr__(self, "_int4", weights)
         return weights
@@ -1100,6 +1104,8 @@ class ExportRequest:
             device_setting=devices.device_setting(os.environ),
             timeout=self.gptq_timeout_s,
             events=events,
+            record_of=self.model,
+            base_model=self.base_model,
         )
         object.__setattr__(self, "_int4_tuned", weights)
         return weights

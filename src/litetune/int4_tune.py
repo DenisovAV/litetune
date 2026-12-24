@@ -206,6 +206,8 @@ def run_tune(
     timeout: int | None,
     events: EventStream | None = None,
     target: str = int4_gptq.LITERT_GRID,
+    record_of: str | None = None,
+    base_model: str | None = None,
 ) -> int4_gptq.Int4Weights:
     """Tune GPTQ's weights (`gptq`, a GPTQ result with its checkpoint) on the GPU.
 
@@ -216,6 +218,10 @@ def run_tune(
     -- with the tuning's record in the report under "tuning"; or, where no tuned file is to be
     made, `int4_gptq.unfinished` with the reason (not tuned, failed, out of time). The rows are
     drawn from the training split GPTQ calibrated on, by a draw of their own.
+
+    `record_of` and `base_model` are `int4_gptq.run_gptq`'s: the checkpoint whose records say
+    how it was trained, where `model` is a repaired copy, and `--base-model`. A checkpoint
+    trained on pictures is tuned on rows with their pictures or not at all, as GPTQ was.
     """
     assert gptq.gptq and gptq.checkpoint is not None and gptq.report_path is not None
     out = work / CHECKPOINT_NAME
@@ -231,6 +237,20 @@ def run_tune(
         data = str(gptq.calibration.path)
     if data is None:
         return int4_gptq.unfinished("no calibration rows to tune on", gptq.calibration)
+    trained = str(record_of or model)
+    try:
+        pictures = int4_gptq.checkpoint_pictures(trained)
+    except int4_gptq.PictureRecordError as exc:
+        return int4_gptq.unfinished(str(exc), gptq.calibration)
+    if pictures is not None:
+        rows = int4_gptq.CalibrationSource(
+            None if isinstance(report.get("generated"), dict) else Path(data),
+            gptq.calibration.origin if gptq.calibration is not None else None,
+            f"the rows GPTQ calibrated on, {data}",
+        )
+        problem = int4_gptq.picture_rows_problem(trained, rows)
+        if problem is not None:
+            return int4_gptq.unfinished(problem, gptq.calibration)
     try:
         if out.exists():
             shutil.rmtree(out)
@@ -256,8 +276,8 @@ def run_tune(
                 "target": target,
                 # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
                 # GPTQ calibrated on them, and loaded with the family's own class.
-                **int4_gptq.picture_fields(str(model), data),
-                **int4_gptq.loader_fields(str(model)),
+                **int4_gptq.picture_fields(pictures, data),
+                **int4_gptq.loader_fields(trained, base_model),
             },
         )
         result.unlink(missing_ok=True)
@@ -848,7 +868,7 @@ def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     examples, _, _ = picture_examples(spec, tok, processor, rows[:wanted])
     embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
     fit, choose = split_rows(embedded, settings)
-    image_id = tok.convert_tokens_to_ids(spec["images"].get("image_token", "<|image|>"))
+    image_id = tok.convert_tokens_to_ids(spec["images"]["image_token"])
 
     def as_row(row):
         return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == image_id))
@@ -890,6 +910,12 @@ def tune_main(spec, result_path):
     # A checkpoint `tune` trained on pictures is tuned on its rows with the picture, by its own
     # processor and its family's class (`int4_gptq.picture_fields`, `loader_fields`), as GPTQ was.
     pictures = has_pictures(spec, rows_of(spec["data"]))
+    if spec.get("images") and not pictures:
+        # The parent never gives such rows (`int4_gptq.picture_rows_problem`); tuned on text,
+        # the scales would be fitted to rows the checkpoint was not trained on.
+        finish(result_path, method="unfinished",
+               reason="the checkpoint was trained on pictures, and the rows to tune on carry none",
+               tuning=record)
     processor = picture_processor(spec) if pictures else None
     tok = processor.tokenizer if pictures else AutoTokenizer.from_pretrained(spec["model"])
     loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")

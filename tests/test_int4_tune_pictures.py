@@ -17,9 +17,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from test_int4_gptq_pictures import IMAGES, _np_torch, _tuned
+from test_int4_gptq_pictures import IMAGES, _expected, _np_torch, _picture_rows, _tuned
 
-from litetune import envs, int4_gptq, int4_tune, models, tune
+from litetune import envs, int4_gptq, int4_tune, llm_images, tune
 from litetune.onnx_convert import OnnxExportRequest
 
 
@@ -213,17 +213,120 @@ def test_a_picture_checkpoint_is_tuned_by_its_processor_and_its_familys_class(
     assert seen == {"processor": "m", "model": "AutoModelForImageTextToText"}
 
 
-@pytest.mark.parametrize(
-    "extra, row",
-    [
-        ({}, '{"prompt": "p", "completion": "c"}\n'),
-        # A picture checkpoint's rows without a picture: text rows, its tokenizer.
-        ({"images": IMAGES, "data_dir": "/split"}, '{"prompt": "p", "completion": "c"}\n'),
-    ],
-)
-def test_a_text_checkpoint_is_tuned_as_it_was(script, tmp_path, monkeypatch, extra, row):
-    seen = _tune_main_loads(script, tmp_path, monkeypatch, extra, row)
+def test_a_text_checkpoint_is_tuned_as_it_was(script, tmp_path, monkeypatch):
+    seen = _tune_main_loads(
+        script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n'
+    )
     assert seen == {"tokenizer": "AutoTokenizer", "model": "AutoModelForCausalLM"}
+
+
+def test_a_picture_checkpoints_text_rows_are_not_tuned_on(script, tmp_path, monkeypatch):
+    # The parent never gives such rows (`int4_gptq.picture_rows_problem`); the step refuses too.
+    result = tmp_path / "result.json"
+    with pytest.raises(SystemExit):
+        _tune_main_loads(
+            script,
+            tmp_path,
+            monkeypatch,
+            {"images": IMAGES, "data_dir": "/split"},
+            '{"prompt": "p", "completion": "c"}\n',
+        )
+    report = json.loads(result.read_text(encoding="utf-8"))
+    assert report["method"] == "unfinished"
+    assert "carry none" in report["reason"]
+
+
+class _FakeModel:
+    def eval(self):
+        return self
+
+    def parameters(self):
+        return []
+
+    def get_output_embeddings(self):
+        return None
+
+
+def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
+    """`tune_main` from the model's load to the tuning, every step a stand-in: the order they
+    ran in."""
+    order = []
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return _FakeModel()
+
+    torch = types.ModuleType("torch")
+    torch.manual_seed = lambda seed: None
+    torch.float32 = "float32"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: "tok")
+    transformers.AutoModelForCausalLM = Loader
+    transformers.AutoModelForImageTextToText = Loader
+    safetensors = types.ModuleType("safetensors")
+    safetensors.safe_open = None
+    safetensors.numpy = types.ModuleType("safetensors.numpy")
+    safetensors.numpy.load_file = safetensors.numpy.save_file = None
+    for name, module in (
+        ("torch", torch),
+        ("transformers", transformers),
+        ("safetensors", safetensors),
+        ("safetensors.numpy", safetensors.numpy),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(script, "tuning_device", lambda torch, setting, need: ("cuda", 0))
+    monkeypatch.setattr(
+        script, "picture_processor", lambda spec: types.SimpleNamespace(tokenizer="ptok")
+    )
+    monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: [])
+    monkeypatch.setattr(
+        script, "picture_rows_for", lambda *a: order.append("picture rows") or "picture"
+    )
+    monkeypatch.setattr(script, "rows_for", lambda *a: order.append("text rows") or "text")
+    monkeypatch.setattr(script, "place", lambda *a: order.append("place"))
+
+    def tune_int4(torch, np, core, model, rows, *args):
+        order.append(f"tune on {rows}")
+        raise _Stop
+
+    monkeypatch.setattr(script, "tune_int4", tune_int4)
+    data = tmp_path / "rows.jsonl"
+    data.write_text(row * 4, encoding="utf-8")
+    report = tmp_path / "gptq.json"
+    report.write_text(
+        json.dumps({"language_model": "model.language_model", "grid_keys": {}}), encoding="utf-8"
+    )
+    (tmp_path / "gptq").mkdir()
+    spec = {
+        "model": "m",
+        "data": str(data),
+        "gptq_report": str(report),
+        "gptq_checkpoint": str(tmp_path / "gptq"),
+        "rendering": {},
+        "settings": dict(int4_tune.TUNING) | {"device": None},
+        **spec_extra,
+    }
+    with pytest.raises(_Stop):
+        script.tune_main(spec, str(tmp_path / "result.json"))
+    return order
+
+
+def test_picture_rows_are_made_before_the_language_model_goes_to_the_gpu(
+    script, tmp_path, monkeypatch
+):
+    # The vision tower stays on the CPU, and the rows are made through it first.
+    row = '{"prompt": "p", "completion": "c", "image": "images/a.png", "image_sha256": "x"}\n'
+    extra = {"images": IMAGES, "data_dir": "/split", "auto_model": "AutoModelForImageTextToText"}
+    order = _tune_main_order(script, tmp_path, monkeypatch, extra, row)
+    assert order == ["picture rows", "place", "tune on picture"]
+
+
+def test_text_rows_are_made_after_the_model_is_placed_as_they_were(script, tmp_path, monkeypatch):
+    order = _tune_main_order(
+        script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n'
+    )
+    assert order == ["place", "text rows", "tune on text"]
 
 
 # -- the host side ---------------------------------------------------------------------------------
@@ -240,8 +343,8 @@ class _Env:
         return subprocess.CompletedProcess(args, 1, "", "stopped by the test")
 
 
-def _spec_tuned(tmp_path, model):
-    source = int4_gptq.calibration_source(str(model), None)
+def _spec_tuned(tmp_path, model, data=None, **kwargs):
+    source = int4_gptq.calibration_source(str(model), data)
     checkpoint = tmp_path / "gptq" / "checkpoint"
     checkpoint.mkdir(parents=True)
     report = tmp_path / "gptq" / "gptq.json"
@@ -255,24 +358,51 @@ def _spec_tuned(tmp_path, model):
     )
     env = _Env()
     weights = int4_tune.run_tune(
-        env, str(model), gptq, tmp_path / "tuned", rendering={}, device_setting=None, timeout=None
+        env,
+        str(model),
+        gptq,
+        tmp_path / "tuned",
+        rendering={},
+        device_setting=None,
+        timeout=None,
+        **kwargs,
     )
     assert weights.unfinished
-    return env.specs[0]
+    return env.specs[0] if env.specs else weights
 
 
 def test_the_tuning_of_a_picture_checkpoint_is_given_its_picture_spec_and_class(tmp_path):
-    model, split = _tuned(tmp_path, IMAGES)
-    (model / "config.json").write_text(json.dumps({"model_type": "lfm2_vl"}), encoding="utf-8")
-    spec = _spec_tuned(tmp_path, model)
-    assert spec["images"] == IMAGES and spec["data_dir"] == str(split.parent)
-    rules = models.identify(str(model))
-    assert rules is not None and rules.auto_model is not None
-    assert spec["auto_model"] == rules.auto_model
+    model, _ = _tuned(tmp_path, records=False)
+    data = _picture_rows(tmp_path)
+    spec = _spec_tuned(tmp_path, model, data)
+    assert spec["images"] == _expected(llm_images.LFM25_VL_450M)
+    assert spec["data_dir"] == str(data.parent)
+    assert spec["auto_model"] == "AutoModelForImageTextToText"
+
+
+def test_the_tuning_reads_the_checkpoints_records_and_its_base_models_family(tmp_path):
+    model, _ = _tuned(tmp_path, records=False)
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    spec = _spec_tuned(tmp_path, shadow, _picture_rows(tmp_path), record_of=str(model))
+    assert spec["images"] == _expected(llm_images.LFM25_VL_450M)
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    spec = _spec_tuned(
+        tmp_path / "b", custom, _picture_rows(tmp_path), base_model="LiquidAI/LFM2.5-VL-450M"
+    )
+    assert spec["auto_model"] == "AutoModelForImageTextToText" and "images" not in spec
+
+
+def test_a_picture_checkpoint_is_not_tuned_on_text_rows(tmp_path):
+    model, _ = _tuned(tmp_path)
+    weights = _spec_tuned(tmp_path, model, _picture_rows(tmp_path, text=True, rows=20))
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert "carry none" in str(weights.reason)
 
 
 def test_the_tuning_of_a_text_checkpoint_is_given_what_it_was(tmp_path):
-    model, _ = _tuned(tmp_path, None, "Qwen/Qwen3-0.6B")
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B")
     spec = _spec_tuned(tmp_path, model)
     assert not {"images", "data_dir", "auto_model"} & set(spec)
 
@@ -280,9 +410,23 @@ def test_the_tuning_of_a_text_checkpoint_is_given_what_it_was(tmp_path):
 def test_convert_onnx_tunes_a_picture_checkpoint_where_its_processor_runs(tmp_path):
     # The build environment holds no Pillow or torchvision; `convert litertlm`'s GPTQ step
     # calibrates the same rows in EXPORT_VISION.
-    model, _ = _tuned(tmp_path, IMAGES)
+    model, _ = _tuned(tmp_path)
     picture = OnnxExportRequest(model=str(model), output_dir=tmp_path / "o", recipes=("int4",))
     assert picture.tuning_env is envs.EXPORT_VISION
-    text, _ = _tuned(tmp_path / "text", None, "Qwen/Qwen3-0.6B")
+    text, _ = _tuned(tmp_path / "text", "Qwen/Qwen3-0.6B")
     plain = OnnxExportRequest(model=str(text), output_dir=tmp_path / "o", recipes=("int4",))
     assert plain.tuning_env is plain.build_env
+
+
+@pytest.mark.parametrize("held", ["[]", "null", '"text"'])
+def test_records_beside_that_are_not_objects_are_no_crash(tmp_path, held):
+    # A tune.json or train_config.json that holds another JSON value is no record of this
+    # checkpoint's training; reading it is no AttributeError.
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B")
+    for name in ("tune.json", "train_config.json"):
+        (model.parent / name).write_text(held, encoding="utf-8")
+    records, said = int4_gptq._tune_records(model)
+    assert records == [] and "not an object" in said
+    assert int4_gptq.checkpoint_pictures(str(model)) is None
+    request = OnnxExportRequest(model=str(model), output_dir=tmp_path / "o", recipes=("int4",))
+    assert request.tuning_env is request.build_env

@@ -839,12 +839,17 @@ class OnnxExportRequest:
     @property
     def tuning_env(self) -> envs.StageEnv:
         """Where `int4-tuned`'s GPTQ step and tuning run: `build_env`, but for a checkpoint `tune`
-        trained on pictures (`int4_gptq.recorded_images`) `envs.EXPORT_VISION`. Both read each
+        trained on pictures (`int4_gptq.checkpoint_pictures`) `envs.EXPORT_VISION`. Both read each
         row's picture through the checkpoint's processor, whose Pillow and torchvision the build
-        environment does not hold; `convert litertlm`'s GPTQ step calibrates the same rows there."""
-        if int4_gptq.recorded_images(self.model) is not None:
+        environment does not hold; `convert litertlm`'s GPTQ step calibrates the same rows there.
+        Asked only for a run with `int4-tuned`. A picture record that cannot be read, or that the
+        records beside it contradict, is the GPTQ step's to refuse; its environment is then the
+        one a picture checkpoint's would be."""
+        try:
+            pictures = int4_gptq.checkpoint_pictures(self.model)
+        except int4_gptq.PictureRecordError:
             return envs.EXPORT_VISION
-        return self.build_env
+        return envs.EXPORT_VISION if pictures is not None else self.build_env
 
     @property
     def variants(self) -> tuple[tuple[str, str], ...]:
@@ -1385,8 +1390,8 @@ def run_onnx_export(
         return _env_failed(result, events, f"{env.name}: {type(exc).__name__}: {exc}")
     if not env.ready:
         return _env_failed(result, events, f"environment {env.name!r} {env.unready_detail}")
-    tuning = request.tuning_env
-    if TUNED_RECIPE in request.recipes and tuning is not env:
+    tuning = request.tuning_env if TUNED_RECIPE in request.recipes else env
+    if tuning is not env:
         try:
             if request.auto_provision:
                 tuning.provision(events=events)
@@ -1717,6 +1722,7 @@ def _tuned_int4(
         events=events,
         grid=int4_gptq.ONNX_GRID,
         dense=FAMILY_DENSE.get(result.family or "", ()),
+        base_model=request.base_model,
     )
     if not gptq.gptq:
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
@@ -1732,6 +1738,7 @@ def _tuned_int4(
         timeout=request.tune_timeout_s,
         events=events,
         target=int4_gptq.ONNX_GRID,
+        base_model=request.base_model,
     )
     result.tuning = (tuned.report or {}).get("tuning")
     if not tuned.gptq or tuned.checkpoint is None:

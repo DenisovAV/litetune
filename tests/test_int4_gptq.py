@@ -2833,11 +2833,22 @@ def test_gptq_takes_the_decoders_stack_when_a_tower_is_as_deep(gptq_script_modul
     assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is layers
 
 
-def test_gptq_takes_the_longest_stack_as_before(gptq_script_module):
+def test_gptq_takes_the_decoders_stack_when_a_tower_is_deeper(gptq_script_module):
     tower, layers = _stack(12), _stack(32)
     assert gptq_script_module.decoder_layers(_Model(tower, layers), _FAKE_TORCH) is layers
     tower, layers = _stack(32), _stack(12)
-    assert gptq_script_module.decoder_layers(_Model(tower, layers), _FAKE_TORCH) is tower
+    assert gptq_script_module.decoder_layers(_Model(tower, layers), _FAKE_TORCH) is layers
+
+
+def test_gptq_finds_no_stack_where_the_decoder_holds_none(gptq_script_module):
+    # A tower beside a decoder with no stack in it: not the tower in the decoder's place.
+    model = _Model(_stack(24), _Module(_Linear()))
+    assert gptq_script_module.decoder_layers(model, _FAKE_TORCH) is None
+
+
+def test_gptq_takes_the_longest_stack_without_a_decoder_to_ask(gptq_script_module):
+    first, second = _stack(24), _stack(32)
+    assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is second
     first, second = _stack(24), _stack(24)
     assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is first
     assert gptq_script_module.decoder_layers(_Module(_Linear()), _FAKE_TORCH) is None

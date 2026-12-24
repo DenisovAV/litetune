@@ -160,6 +160,9 @@ def _tune_records(model: Path) -> tuple[list[tuple[Path, dict[str, Any]]], str]:
         except (OSError, ValueError) as exc:
             said.append(f"{path} could not be read: {exc}")
             continue
+        if not isinstance(data, dict):
+            said.append(f"{path} holds {type(data).__name__} JSON, not an object")
+            continue
         record = data.get("request") if name == TUNE_REPORT else data
         if not isinstance(record, dict):
             said.append(f"{path} records no request")
@@ -219,23 +222,71 @@ def recorded_paths(model: str) -> list[Path]:
     return named
 
 
-def recorded_images(model: str) -> dict[str, Any] | None:
-    """The picture spec `tune` trained the checkpoint at `model` with (its `train_config.json`'s
-    `images`: the budget, the bundle template, the processor settings), for a model whose GPTQ
+class PictureRecordError(ValueError):
+    """The checkpoint says it was trained on pictures and how cannot be read, or the records
+    beside it say otherwise: its int4 is not made, rather than calibrated on text."""
+
+
+def checkpoint_pictures(model: str) -> dict[str, Any] | None:
+    """The picture spec the checkpoint at `model` was trained with, for a model whose GPTQ
     calibrates on pictures (`llm_images.PictureSpec.gptq_pictures`); None for any other, which
-    calibrates on its rows' text. The GPTQ step renders rows with a picture by it, as training
-    did (`tune.build_image_examples`)."""
+    calibrates on its rows' text. The GPTQ step and the tuning render rows with a picture by it,
+    as training did (`tune.build_image_examples`).
+
+    Read where `convert` reads it: the checkpoint's own `litetune.json` `images`
+    (`llm_images.image_record`, held to its model's spec) and that model's `PictureSpec`
+    (`llm_images.checkpoint_spec`), whose `script` settings `tune` trained with
+    (`TuneRequest.picture_spec`). A `train_config.json` beside the checkpoint that belongs to it
+    may add settings, and only ones that agree: one that contradicts the record is refused
+    (`PictureRecordError`), as is a record that cannot be read.
+    """
     from litetune import llm_images
 
-    spec = llm_images.picture_spec_for(model)
-    if spec is None or not spec.gptq_pictures:
+    try:
+        record = llm_images.image_record(model)
+    except (OSError, ValueError) as exc:  # llm_images.ImageRowError among them
+        raise PictureRecordError(
+            f"{model}: its picture record could not be read ({type(exc).__name__}: {exc})"
+        ) from exc
+    if record is None:
         return None
+    spec = llm_images.checkpoint_spec(model)
+    if not spec.gptq_pictures:
+        return None
+    built: dict[str, Any] = json.loads(
+        json.dumps(
+            {
+                "vision_tokens": record["vision_tokens"],
+                "template_repo": record.get("template_repo"),
+                "template_revision": record.get("template_revision"),
+                "template_file": record.get("template_file") or llm_images.TEMPLATE_FILE,
+                "template_sha256": record["template_sha256"],
+                **({"template_text": spec.template_text} if spec.template_text is not None else {}),
+                **dict(spec.script),
+            }
+        )
+    )
     records, _ = _tune_records(Path(model))
-    for _, record in records:
-        images = record.get("images")
-        if isinstance(images, dict) and images:
-            return images
-    return None
+    for path, config in records:
+        if path.name != TRAIN_CONFIG:
+            continue
+        beside = config.get("images")
+        if beside is None:
+            continue
+        if not isinstance(beside, dict):
+            raise PictureRecordError(
+                f"{path} records 'images' as {beside!r}, and {model}'s litetune.json records "
+                "that it was trained on pictures"
+            )
+        for key in sorted(set(beside) & set(built)):
+            if beside[key] != built[key]:
+                raise PictureRecordError(
+                    f"{path} records images.{key} {beside[key]!r}, and {model}'s litetune.json "
+                    f"and {spec.model}'s picture spec give {built[key]!r}: the records beside "
+                    "the checkpoint are not of the run that wrote it"
+                )
+        built = {**beside, **built}
+    return built
 
 
 def calibration_source(
@@ -503,6 +554,8 @@ def run_gptq(
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
+    record_of: str | None = None,
+    base_model: str | None = None,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
 
@@ -524,20 +577,26 @@ def run_gptq(
 
     Whatever it leaves when it does not succeed -- a checkpoint half written, one written
     before the step failed -- is removed: only a GPTQ result carries a checkpoint.
+
+    `record_of`: the checkpoint whose records say how it was trained, where `model` is a
+    repaired copy of it (`export.repaired_checkpoint`); `model` itself when not named.
+    `base_model`: `--base-model`, which names the family of a checkpoint whose path and records
+    may not, for the class it loads with (`loader_fields`). A checkpoint trained on pictures
+    (`checkpoint_pictures`) is calibrated on its rows with their pictures or not at all: rows
+    without one, or none but the model's own, export nothing rather than calibrate on text.
     """
     if source.path is None and source.origin != SELF_GENERATED:
         return rounded(f"no calibration rows: {source.detail}", source)
-    if source.path is not None and recorded_images(str(model)) is not None:
-        # The script reads each row's picture under the file's directory. The file may be one
-        # `tune` never read (`--calibration-data`), so its rows are held here to what `tune`
-        # holds a split to (`llm_images.split_media`): every picture a relative path inside the
-        # file's directory, there, and with its row's sha256.
-        from litetune import llm_images
-
-        try:
-            llm_images.split_media(source.path)
-        except (llm_images.ImageRowError, OSError) as exc:
-            return unfinished(f"the calibration rows' pictures were refused: {exc}", source)
+    trained = str(record_of or model)
+    try:
+        pictures = checkpoint_pictures(trained)
+    except PictureRecordError as exc:
+        return unfinished(str(exc), source)
+    if pictures is not None:
+        problem = picture_rows_problem(trained, source)
+        if problem is not None:
+            return unfinished(problem, source)
+        may_generate = False
     checkpoint = work / CHECKPOINT_DIR_NAME
     script = work / "litetune_gptq.py"
     spec = work / "gptq_spec.json"
@@ -561,6 +620,8 @@ def run_gptq(
             grid=grid,
             block=block,
             dense=dense,
+            pictures=pictures,
+            auto_model=loader_fields(trained, base_model),
         )
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be set up: {exc}", source)
@@ -599,21 +660,50 @@ def _set_up(
     return fresh_progress_file(progress_out) if progress_out is not None else None
 
 
-def picture_fields(model: str, data: Path | str | None) -> dict[str, Any]:
-    """What a script that renders `model`'s rows needs beyond a text checkpoint's spec: the
-    picture spec `tune` trained it with (`recorded_images`) and the directory the rows' `image`
-    paths are relative to (the file's, as `tune` reads a split). Empty for any other checkpoint,
-    or with no file of rows, so a text checkpoint's spec is what it was."""
-    images = recorded_images(model)
+def picture_rows_problem(model: str, source: CalibrationSource) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model`, which `tune` trained
+    on pictures (`checkpoint_pictures`), or None: they are none but the model's own, they carry
+    no picture, or they are not held to what `tune` holds a split to (`llm_images.split_media`:
+    every picture a relative path inside the file's directory, there, and with its row's
+    sha256). The file may be one `tune` never read (`--calibration-data`), and the script reads
+    each row's picture under its directory."""
+    from litetune import llm_images
+
+    if source.path is None:
+        return (
+            f"{model} was trained on pictures, and there are no rows with their pictures to "
+            f"calibrate it on ({source.detail}); rows the model writes itself are text, which "
+            "it was not trained on. Pass the training split with --calibration-data"
+        )
+    try:
+        refs = llm_images.split_media(source.path)
+    except (OSError, ValueError) as exc:  # ImageRowError, and a file that is not UTF-8
+        return f"the calibration rows' pictures were refused: {exc}"
+    if refs is None:
+        return (
+            f"{model} was trained on pictures, and the calibration rows ({source.detail}) carry "
+            "none: calibrated on text, its int4 would be fitted to rows it was not trained on. "
+            "Pass rows with their pictures, such as the training split `tune` recorded"
+        )
+    return None
+
+
+def picture_fields(images: dict[str, Any] | None, data: Path | str | None) -> dict[str, Any]:
+    """What a script that renders a picture checkpoint's rows needs beyond a text checkpoint's
+    spec: the picture spec `tune` trained it with (`checkpoint_pictures`) and the directory the
+    rows' `image` paths are relative to (the file's, as `tune` reads a split). Empty for any
+    other checkpoint, or with no file of rows, so a text checkpoint's spec is what it was."""
     if images is None or data is None:
         return {}
     return {"images": images, "data_dir": str(Path(data).parent)}
 
 
-def loader_fields(model: str) -> dict[str, Any]:
+def loader_fields(model: str, base_model: str | None = None) -> dict[str, Any]:
     """The transformers class the family's checkpoint loads with where it is not
-    `AutoModelForCausalLM` (`models.ModelRules.auto_model`); empty otherwise."""
-    rules = models.identify(model)
+    `AutoModelForCausalLM` (`models.ModelRules.auto_model`); empty otherwise. The family is the
+    one `convert` plans the export for: `--base-model`'s where it is given, else the
+    checkpoint's."""
+    rules = models.identify(base_model or model)
     auto_model = rules.auto_model if rules is not None else None
     return {"auto_model": auto_model} if auto_model else {}
 
@@ -633,6 +723,8 @@ def _write_spec(
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
     dense: tuple[str, ...] = (),
+    pictures: dict[str, Any] | None = None,
+    auto_model: dict[str, Any] | None = None,
 ) -> None:
     spec.write_text(
         json.dumps(
@@ -654,14 +746,14 @@ def _write_spec(
                 # Rows with a picture: the spec they were trained with, and the directory their
                 # `image` paths are relative to (the split's, as `tune` reads it). Only for a
                 # checkpoint `tune` trained on pictures; a text one's spec is what it was.
-                **picture_fields(str(model), source.path),
+                **picture_fields(pictures, source.path),
                 "untie_head": untie_head,
                 "keep_tied_head": keep_tied_head,
                 "progress_out": str(progress_out) if progress_out is not None else None,
                 "grid": grid,
                 "block": block,
                 "dense": list(dense),
-                **loader_fields(str(model)),
+                **(auto_model if auto_model is not None else loader_fields(str(model))),
             }
         ),
         encoding="utf-8",
@@ -1299,22 +1391,26 @@ def model_inputs(torch, chunk, pad):
 
 
 def decoder_layers(model, torch):
+    "The decoder stack GPTQ puts on the grid: the longest `ModuleList` of layers that hold fully "
+    "connected weights, inside the module transformers' `get_decoder` returns where the model has "
+    "one; None where there is none. A vision tower is such a stack too, as deep as the decoder "
+    "or deeper: InternVL3-1B's InternViT has 24 layers, as its Qwen2 decoder has, and comes "
+    "first; taken, GPTQ put the tower on the grid and left the decoder float (2026-12-23)."
+    inside = None
+    if hasattr(model, "get_decoder"):
+        decoder = model.get_decoder()
+        inside = {id(m) for m in decoder.modules()} if decoder is not None else set()
     stacks = []
     for module in model.modules():
+        if inside is not None and id(module) not in inside:
+            continue
         if isinstance(module, torch.nn.ModuleList) and len(module) > 1:
             linear = torch.nn.Linear
             if all(any(isinstance(m, linear) for m in child.modules()) for child in module):
                 stacks.append(module)
     if not stacks:
         return None
-    longest = [s for s in stacks if len(s) == max(len(s) for s in stacks)]
-    # A tie is a tower as deep as the decoder: InternVL3-1B's InternViT has 24 layers, as its
-    # Qwen2 decoder has, and comes first; taken, GPTQ put the tower on the grid and left the
-    # decoder float (2026-12-23). The decoder is the stack transformers' `get_decoder` holds.
-    if len(longest) > 1 and hasattr(model, "get_decoder"):
-        inside = {id(m) for m in model.get_decoder().modules()}
-        longest = [s for s in longest if id(s) in inside] or longest
-    return longest[0]
+    return max(stacks, key=len)
 
 
 def digest(array):
@@ -1345,6 +1441,12 @@ def main(spec_path, result_path):
         if (refused or template) and not resource_failure(exc):
             rounded(said)
         unfinished(said)
+
+    def seam_failed(what, exc):
+        "litetune's own picture path failing -- the processor set as `tune` set it, a row "
+        "rendered with its picture, the language model given `inputs_embeds` -- is no finding "
+        "that GPTQ does not apply to the checkpoint: it exports nothing, never rounds."
+        unfinished(f"{what}: {type(exc).__name__}: {exc}")
 
     rows = None
     instead_of = None
@@ -1377,13 +1479,22 @@ def main(spec_path, result_path):
     # own processor and its tokenizer.
     images = spec.get("images")
     pictures = has_pictures(spec, rows)
+    if images and not pictures:
+        # The parent holds the rows to this before the step runs (`picture_rows_problem`); here
+        # for rows it did not see, such as none left to read.
+        unfinished("the checkpoint was trained on pictures, and its calibration rows carry none: "
+                   "calibrated on text, its int4 would be fitted to rows it was not trained on")
     processor = None
-    try:
-        if pictures:
+    if pictures:
+        try:
             processor = picture_processor(spec)
-            tok = processor.tokenizer
-        else:
-            tok = AutoTokenizer.from_pretrained(spec["model"])
+        except Exception as exc:  # noqa: BLE001 -- the picture path's own
+            seam_failed("the checkpoint's processor could not be loaded and set as `tune` set "
+                        "it", exc)
+    try:
+        tok = processor.tokenizer if processor is not None else (
+            AutoTokenizer.from_pretrained(spec["model"])
+        )
         model = loader.from_pretrained(spec["model"], dtype=torch.float32)
     except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
         failed("the checkpoint did not load as a causal LM", exc)
@@ -1418,17 +1529,21 @@ def main(spec_path, result_path):
         rendering["runtime_rendered"] = True
         rendering["source"] = "chat template (rows the model wrote)"
     soft = examples = None
-    try:
-        if pictures:
+    if pictures:
+        try:
             examples, terminator, soft = picture_examples(spec, tok, processor, rows)
-            rendering["source"] = "bundle template (rows with a picture)"
-            rendering["runtime_rendered"] = True
-        else:
+        except Exception as exc:  # noqa: BLE001 -- the picture path's own
+            seam_failed("the rows with a picture could not be rendered as training renders "
+                        "them", exc)
+        rendering["source"] = "bundle template (rows with a picture)"
+        rendering["runtime_rendered"] = True
+    else:
+        try:
             # Training's own: prompt rendered and tokenized, completion tokenized on its own and
             # closed by the template's terminator; no length limit there, rows cut here instead.
             calib, terminator = calibration_ids(tok, rows, rendering, spec["max_tokens"])
-    except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
-        failed("the calibration rows could not be rendered as training renders them", exc)
+        except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
+            failed("the calibration rows could not be rendered as training renders them", exc)
     pad = tok.pad_token_id if tok.pad_token_id is not None else 0
 
     def batches():
@@ -1453,8 +1568,8 @@ def main(spec_path, result_path):
     if pictures:
         try:
             calib = picture_rows(model, torch, model.get_submodule(owner), examples)
-        except Exception as exc:  # noqa: BLE001 -- sorted by `failed`
-            failed("the rows with a picture could not be run through the model", exc)
+        except Exception as exc:  # noqa: BLE001 -- the picture path's own
+            seam_failed("the rows with a picture could not be run through the model", exc)
         examples = None
         mark = timed("pictures", mark)
     calib = sorted(calib, key=row_length)
