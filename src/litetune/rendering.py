@@ -372,6 +372,14 @@ def main():
                 audio_turn(prompt), chat_template=template, tokenize=False,
                 add_generation_prompt=True,
             )
+            # A runtime that writes its own text around each clip (`onnx_verify.TrainedIds`):
+            # the clip's placeholder as that runtime gives it.
+            form = spec.get("audio_form")
+            if form is not None:
+                if text.count(form[0]) != 1:
+                    raise ValueError("the template wrote the audio part %d times as %r"
+                                     % (text.count(form[0]), form[0]))
+                text = text.replace(form[0], form[1])
             add_special = False
         elif template is not None:
             # A row with a picture, as `tune` renders it: one user turn, the
