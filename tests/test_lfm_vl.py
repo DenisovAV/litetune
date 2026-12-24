@@ -191,9 +191,7 @@ def _hf(template: str) -> jinja2.Template:
 
 
 def _through_transformers(template: str, messages: list, gen: bool, **context: Any) -> str:
-    return _hf(template).render(
-        messages=messages, add_generation_prompt=gen, **SPECIAL, **context
-    )
+    return _hf(template).render(messages=messages, add_generation_prompt=gen, **SPECIAL, **context)
 
 
 PICTURE_TURN = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "q"}]}]
@@ -984,8 +982,7 @@ def test_the_script_trains_and_keeps_the_template_it_is_handed(tmp_path):
         saved,
         saved
         + "\n        if getattr(self, 'chat_template', None):\n"
-        + "            (Path(path) / 'chat_template.jinja').write_text(self.chat_template)\n"
-        + "        _log({'event': 'saved_template', 'template': getattr(self, 'chat_template', None)})",
+        + "            (Path(path) / 'chat_template.jinja').write_text(self.chat_template)\n",
     )
     (stubs / "transformers.py").write_text(
         transformers + "\n\nAutoModelForImageTextToText = AutoModelForCausalLM\n", "utf-8"
@@ -1002,6 +999,23 @@ def test_the_script_trains_and_keeps_the_template_it_is_handed(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert (request.model_dir / "chat_template.jinja").read_text() == BUNDLE_TEMPLATE
+
+
+def test_a_prerendered_run_with_declarations_is_handed_no_template(tmp_path):
+    """Its prompts never go through a chat template: the spec carries none."""
+    from litetune.prompt_mode import PromptMode, PromptModeDecision
+
+    request = _tune(tmp_path, data=_call_split(tmp_path), declarations=_tools(tmp_path))
+    decided = {
+        mode: request.config(
+            tmp_path / "metrics.json",
+            decision=PromptModeDecision(mode, "given", mode.value),
+            declarations=json.loads(_tools(tmp_path).read_text()),
+        )
+        for mode in (PromptMode.PRERENDERED, PromptMode.RUNTIME_RENDERED)
+    }
+    assert "chat_template" not in decided[PromptMode.PRERENDERED]
+    assert decided[PromptMode.RUNTIME_RENDERED]["chat_template"] == BUNDLE_TEMPLATE
 
 
 def test_a_text_run_without_declarations_trains_through_the_checkpoints_own(trainer, tmp_path):

@@ -2253,7 +2253,7 @@ def _lfm2_rule(
         tool_path_reason=_LFM2_TOOL_PATH_REASON if tool_path else no_tool_path_reason,
         tool_path_template=template if tool_path else None,
         tool_path_patterns=tool_path,
-        declarations_train_template=declarations_train_template if tool_path else None,
+        declarations_train_template=declarations_train_template,
     )
 
 
@@ -3889,8 +3889,6 @@ def declarations_train_template_text(model: str) -> str | None:
     pin; `None` where the checkpoint's own template renders them."""
     rules = identify(model)
     if rules is None or rules.declarations_train_template is None:
-        return None
-    if not rules.claims_tool_path(model):
         return None
     return canonical_template_text(rules.declarations_train_template)
 

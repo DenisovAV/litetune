@@ -56,9 +56,16 @@ Training follows what the converted bundle does to a picture:
   `image_tensor_height` and `image_tensor_width`.
 - Each picture becomes 256 `<image>` tokens.
 
-The rows are rendered with the checkpoint's own `chat_template.jinja` at
-`fc6221ca`. That template is pinned by sha256, and
-`tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja` holds it.
+The rows are rendered with the template every LFM2.5-VL-450M bundle carries,
+`litert-lm-v0.20.0-lfm2-vl-litetune.jinja`, pinned by sha256 (`fbb9ec40...`):
+LiteRT-LM v0.20.0's LFM2 template with the five edits of LFM2.5's packaged template
+and one that reads a message's content as a string as well as a list of parts. Until
+2026-12-24 they were rendered with the checkpoint's own `chat_template.jinja` at
+`fc6221ca` (sha256 `309e586e...`,
+`tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja`). Through transformers
+the two give a row with a picture the same prompt and the same ending after its
+answer (`tests/test_lfm_vl.py`), so the picture runs measured before stand. A
+checkpoint whose record names the old digest is refused by `convert`; train it again.
 
 LoRA uses LFM2's eight projection names and is scoped to `language_model`. The
 merge must leave the vision tower, the projector and the token embeddings
@@ -89,7 +96,7 @@ int8 recipe is the family's default (`dynamic_wi8_afp32`).
 ### Text rows
 
 The checkpoint's text rows are an LFM2 checkpoint's, typed `lfm2`. Their bundle
-carries the checkpoint's own template, from its repository.
+carries the same packaged template as a picture bundle.
 
 They export through a second litert-torch module,
 `lfm2_vl_export.TEXT_EXTENSION_SOURCE`, named by the rule
@@ -100,22 +107,26 @@ there only once it has been read, so without the module the export failed with
 `KeyError: 'AutoModelForImageTextToText'`. The module reads it and does nothing
 else.
 
-No tool path is recorded for them (`_LFM2_VL_NO_TOOL_PATH_REASON`):
+Tool calls take LFM2's tool path (`_LFM2_TOOL_PATH_REASON`) through that template.
+The checkpoint's own template could not train one:
 
-- The template closes a reply with `<|im_end|>` only where the reply has text.
-  After a call alone it writes nothing, so `tune`'s check of what follows a call
-  refuses it. With the tool path enabled in a private copy, `prepare` refused
-  60 google/mobile-actions rows on that ground.
+- It closes a reply with `<|im_end|>` only where the reply has text. After a call
+  alone it writes nothing, so `tune`'s check of what follows a call refuses it.
+  With the tool path enabled on it in a private copy, `prepare` refused 60
+  google/mobile-actions rows on that ground.
 - It writes a string argument between double quotes as it stands
-  (`format_arg_value`), which is why LFM2.5-230M's tool path is not claimed
-  either.
+  (`format_arg_value`), and with tools it opens the system turn with the date of
+  the day it renders (`strftime_now`).
 
-The runtime itself reads this checkpoint's calls. Through LiteRT-LM 0.21.0's
-tool path, the untuned checkpoint's int8 bundle rendered the seven declarations
-with that template (`strftime_now` included) and returned calls on 17 of 20
-prompts, the one expected call exactly on 10.
-
-So declarations are refused, and the refusal names the reason.
+The packaged template ends a call with `<|im_end|>`, writes a string argument
+quoted and escaped as LFM2.5-350M's own does, and writes the list of tools as
+LFM2.5's own templates do, without the date. Without tools it renders every
+single-turn case as the checkpoint's own does. A run with `--declarations` renders
+its rows through it in `prepare` and `tune` (`ModelRules.declarations_train_template`),
+and the checkpoint `tune` writes carries it as its own `chat_template.jinja`, so the
+float reference, the rendering check and GPTQ render what was trained. Rows with a
+picture and declarations stay refused. The measurement is in
+[MEASUREMENTS.md](../../MEASUREMENTS.md#lfm2-and-lfm25-through-the-runtimes-tool-path).
 
 Decisions on text rows take the same paths as the other LFM families. Their
 reference loads through `auto_model`. A smoke ran on 2026-12-23: a banking77

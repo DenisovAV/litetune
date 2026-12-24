@@ -113,10 +113,10 @@
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
   conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
-  measured on eight of them besides FunctionGemma, each on one task, `google/mobile-actions`:
+  measured on nine of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `Qwen/Qwen3-0.6B`,
-  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M` and
-  `LiquidAI/LFM2-700M`; the other checkpoints the tool path is recorded for were not run on it. All
+  `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
+  `LiquidAI/LFM2-700M` and `LiquidAI/LFM2.5-VL-450M` on text rows; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
@@ -528,8 +528,10 @@ argument unescaped and a list argument Python-style; LFM2.5-1.2B-JP's and
 `convert litertlm` checks after the export; LiteRT-LM reads an LFM model's calls only in a bundle
 typed `lfm2`. That type has no grammar: with constrained decoding on, LiteRT-LM
 0.21.0 logs a warning and decodes without one, where 0.20 refused the conversation. The tool path is recorded for LFM2.5-350M and LFM2-700M, which were
-measured, and the four checkpoints that ship one of their chat templates byte for
-byte; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
+measured, the four checkpoints that ship one of their chat templates byte for
+byte, and LFM2.5-VL-450M's text rows, measured, through the packaged template every
+LFM2.5-VL-450M bundle carries in place of the checkpoint's own, which writes nothing
+after a call alone; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no call format
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
@@ -679,10 +681,10 @@ flags, and that bundle runs.
 - **The runtime's tool path for every family.** It is recorded for FunctionGemma,
   Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B
   and 1.5B Instruct, Qwen3.5 0.8B, 2B, 4B, 9B, 27B and 35B-A3B, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking,
-  and LFM2-700M, -2.6B and -2.6B-Exp. Gemma 3 270M and 1B have none, because their chat
+  LFM2-700M, -2.6B and -2.6B-Exp, and LFM2.5-VL-450M's text rows. Gemma 3 270M and 1B have none, because their chat
   template has no call format, and a call target on them is refused with FunctionGemma
   and the families above named instead; Granite 4.1, MiniCPM5, the other Qwen 3.5
-  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2.5-VL-450M, SmolVLM2-500M and
+  sizes, LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B, SmolVLM2-500M and
   InternVL3-1B, and every checkpoint no rule claims record no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **Tool calls through a LoRA file on any family but FunctionGemma.** `tune --delivery

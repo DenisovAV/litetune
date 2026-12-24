@@ -117,12 +117,17 @@ litetune verify --model artifacts/<recipe>/<name>.litertlm \
 
 These models have this path: FunctionGemma; Gemma 4 E2B, E4B and 31B; NVIDIA's Nemotron 3.5 Bolt E2B and
 E4B, post-trained from them; LFM2.5-350M,
--1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; Qwen3 0.6B,
+-1.2B-Instruct and -1.2B-Thinking and LFM2-700M, -2.6B and -2.6B-Exp; LFM2.5-VL-450M, on
+text rows; Qwen3 0.6B,
 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct; and Qwen3.5-0.8B, -2B, -4B, -9B, -27B
 and -35B-A3B
 (`google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-350M`, `Qwen/Qwen3-0.6B` or
 `Qwen/Qwen3.5-0.8B` in the commands above, the rest
-unchanged). Every other model records no call format and refuses call targets on
+unchanged). LFM2.5-VL-450M's own chat template writes nothing after a call alone, so
+its rows with `--declarations` are rendered in `prepare` and `tune` through the template
+every LFM2.5-VL-450M bundle carries, LiteRT-LM's LFM2 template with litetune's edits, and
+the tuned checkpoint carries it as its own; rows with a picture and declarations are
+refused. Every other model records no call format and refuses call targets on
 it, the other LFM checkpoints among them: LFM2.5-230M's own chat template writes a
 call otherwise than LFM2.5-350M's, and LFM2.5-1.2B-JP's and -1.2B-JP-202606's write
 none. Gemma 3 270M and 1B have none either: their own chat template, the same bytes

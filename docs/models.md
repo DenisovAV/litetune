@@ -75,11 +75,12 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   for byte, and Gemma 4 31B, Nemotron 3.5 Bolt E2B and E4B, whose E4B template is Bolt E2B's byte for
   byte, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking, and LFM2-700M, -2.6B and
   -2.6B-Exp, whose chat templates are LFM2.5-350M's and LFM2-700M's byte for byte,
+  LFM2.5-VL-450M's text rows, through the template its bundles carry,
   Qwen3 0.6B, 1.7B and 8B and Qwen2.5 0.5B and 1.5B Instruct, whose larger sizes ship the
   smaller ones' chat templates byte for byte, and Qwen3.5-0.8B and -2B, whose chat template
   is the 0.8B's byte for byte, and -4B, -9B, -27B and -35B-A3B, whose template renders as the
   0.8B's with thinking off, as they are trained; FunctionGemma, E2B, Bolt E2B and E4B, LFM2.5-350M,
-  LFM2-700M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and Qwen3.5-4B are measured. Every other model records no call format
+  LFM2-700M, LFM2.5-VL-450M, Qwen3 0.6B, Qwen2.5 0.5B, Qwen3.5-0.8B and Qwen3.5-4B are measured. Every other model records no call format
   ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 - **LoRA files** is session-level LoRA on a `.litertlm` base, not how `tune --method lora`
   adapts a model: with the default merged delivery, LFM2 and LFM2.5 train all eight of their
@@ -301,8 +302,9 @@ the one above, pass it. What has been measured is in
 `LiquidAI/LFM2.5-VL-450M` takes the same rows and the same four commands, with its
 id as `--base-model` and `--model`. What differs is the model's:
 
-- **tune** renders each row with the checkpoint's own chat template, pinned at
-  `fc6221ca` (sha256 `309e586e...`). It resizes every picture straight to 512 x 512
+- **tune** renders each row with the template every LFM2.5-VL-450M bundle carries,
+  LiteRT-LM's LFM2 template with litetune's edits (sha256 `fbb9ec40...`), which renders a
+  row with a picture as the checkpoint's own template at `fc6221ca` does. It resizes every picture straight to 512 x 512
   and turns off the processor's tiling, which is what LiteRT-LM does to a picture for
   this bundle, so each picture is 256 soft tokens. LoRA covers the text decoder's
   eight LFM2 projections. The vision tower, the projector and the token embeddings
@@ -321,8 +323,10 @@ id as `--base-model` and `--model`. What differs is the model's:
   the vision graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
 - Rows with a picture and a tool call, declarations or a decision are refused, as
   for Gemma 4 E2B. The model's text rows train and convert as an LFM2
-  checkpoint's, with no tool calls; a decision on text rows is scored on the CPU, as for
-  every LFM2 family ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
+  checkpoint's, tool calls through the runtime included, trained and served through
+  the same packaged template ([the note](notes/vlm-pictures.md#text-rows)); a decision
+  on text rows is scored on the CPU, as for every LFM2 family
+  ([Every family on emotion](../MEASUREMENTS.md#every-family-on-emotion)).
 
 Its model card gives its licence as the LFM Open License v1.0 (`lfm1.0`).
 What has been measured is in [MEASUREMENTS.md](../MEASUREMENTS.md#lfm25-vl-450m-on-beans-pictures).
