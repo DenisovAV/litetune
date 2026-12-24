@@ -224,7 +224,7 @@ const Map<String, ModelIntro> kModelIntros = {
   ),
   "lfm2-5-vl-450m": (
     text:
-        "LFM2.5 VL 450M is Liquid AI's vision-language model: a SigLIP2 vision tower and a projector in front of an LFM2 text decoder. Fine-tuned with LoRA on its text decoder on 865 pictures of bean leaves, each with its label, the float model answered 0.8267 of 300 held-out pictures exactly in transformers. Converted with `dynamic_wi8_afp32` to a 531,155,136-byte bundle, it cost −0.0167 ±0.0173 on LiteRT-LM 0.21.0 with text and vision on the CPU and −0.0033 ±0.0196 with text on the Mac's GPU, neither resolved. litetune converts it to LiteRT-LM and to ONNX, and the bundle has run on an Apple M5 Pro's CPU and GPU.",
+        "LFM2.5 VL 450M is Liquid AI's vision-language model: a SigLIP2 vision tower and a projector in front of an LFM2 text decoder, here at revision `fc6221ca`. Fine-tuned with LoRA on its text decoder on 865 pictures of bean leaves, each with its label, the float model answered 0.8267 of 300 held-out pictures exactly in transformers. Converted with `dynamic_wi8_afp32` to a 531,155,136-byte bundle, it cost −0.0167 ±0.0173 on LiteRT-LM 0.21.0 with text and vision on the CPU and −0.0033 ±0.0196 with text on the Mac's GPU, neither resolved. litetune converts it to LiteRT-LM and to ONNX, and the bundle has run on an Apple M5 Pro's CPU and GPU.",
     sources: [
       "lfm25-vl-450m-on-beans-pictures",
       "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",

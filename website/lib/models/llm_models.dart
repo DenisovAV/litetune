@@ -571,7 +571,7 @@ class LlmModels extends StatelessComponent {
           'and read as 256 soft tokens. Its '
           'model card gives its licence as the LFM Open License v1.0.',
       hubId: 'LiquidAI/LFM2.5-VL-450M',
-      revision: null,
+      revision: 'fc6221ca',
       anchor: _lfmVl,
       runtimes: [
         (target: RunTarget.cpu, anchor: _lfmVl),
