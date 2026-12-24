@@ -508,6 +508,6 @@ def test_its_pictures_are_measured_with_its_spec_in_the_reference():
     assert spec["picture"] == dict(INTERNVL3_1B.script)
 
 
-def test_llm_images_names_four_picture_models():
+def test_llm_images_names_eight_picture_models():
     assert llm_images.PICTURE_SPECS[-1] is INTERNVL3_1B
-    assert len(llm_images.PICTURE_SPECS) == 4
+    assert len(llm_images.PICTURE_SPECS) == 8
