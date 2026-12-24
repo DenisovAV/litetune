@@ -549,10 +549,12 @@ def test_a_reason_the_records_give_stays_out_of_a_published_report(run, tmp_path
     (tmp_path / int4_gptq.TRAIN_CONFIG).write_text(config, encoding="utf-8")
     result = run_onnx_export(_request(model, tmp_path, recipes=("int4", "int4-tuned")))
 
-    assert any(quoted in t for t in result.limitations)
+    # As the record spells it, or as `Path` does on this system (Windows: backslashes).
+    spellings = {quoted, str(Path(quoted))}
+    assert any(q in t for q in spellings for t in result.limitations)
     assert any(str(tmp_path) in t for t in result.limitations)
     _, text = _report(tmp_path, "cpu-int4")
-    assert quoted not in text
+    assert not any(q in text or json.dumps(q)[1:-1] in text for q in spellings)
     assert str(tmp_path) not in text
     assert onnx_convert.PATH_LEFT_OUT in json.loads(text)["limitations"]
 
