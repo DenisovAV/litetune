@@ -380,7 +380,7 @@ def _run(
             else f"exited {proc.returncode}"
         )
         weights = int4_gptq.unfinished(
-            f"the tuning step {how}: {int4_gptq._last_line(stderr)}", source
+            f"the tuning step {how}: {int4_gptq.failure_line(stderr)}", source
         )
         weights.returncode, weights.stderr_tail = proc.returncode, stderr[-2000:]
         return weights

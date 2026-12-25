@@ -669,6 +669,8 @@ class GptqFake:
         self.compares: list[dict] = []
         self.gptq_returncode = 0
         self.gptq_raises: BaseException | None = None
+        # What a GPTQ step that exits non-zero says on stderr.
+        self.gptq_stderr = "Traceback\nBoom"
         self.gptq_report: dict = {
             "method": "gptq",
             "rows": 256,
@@ -708,7 +710,7 @@ class GptqFake:
                 raise self.gptq_raises
             if self.gptq_returncode:
                 code = self.gptq_returncode
-                return subprocess.CompletedProcess(args, code, "", "Traceback\nBoom")
+                return subprocess.CompletedProcess(args, code, "", self.gptq_stderr)
             if self.write_checkpoint and self.gptq_report.get("method") == "gptq":
                 Path(spec["out"]).mkdir(parents=True)
                 (Path(spec["out"]) / "config.json").write_text("{}", encoding="utf-8")
@@ -1422,6 +1424,50 @@ def test_a_failed_gptq_step_exports_nothing_and_records_its_exit(gptq_fake, requ
     int4 = refused_for_want_of_gptq(result, gptq_fake)
     assert "exited 3: Boom" in int4["reason"] and int4["returncode"] == 3
     assert not gptq_fake.toolchain.exports
+
+
+GPTQ_TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    '  File "/work/gptq/litetune_gptq.py", line 1598, in <module>\n'
+    "    main(sys.argv[1], sys.argv[2])\n"
+    '  File "/work/gptq/litetune_gptq.py", line 1481, in main\n'
+    '    report["linears_outside_it"] = list(report["linears_outside_it"]) + [name]\n'
+    "                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    "TypeError: 'int' object is not iterable\n"
+)
+GPTQ_RAISED = "TypeError: 'int' object is not iterable (litetune_gptq.py line 1481, in main)"
+
+
+def test_a_gptq_step_that_raised_says_where_in_its_reason(gptq_fake, request_for, split):  # noqa: F811
+    """The exception alone does not find the line; the work directory the traceback was
+    written in may be gone by the time the reason is read. The file is named without its
+    directory, which is this machine's."""
+    gptq_fake.gptq_returncode = 1
+    gptq_fake.gptq_stderr = GPTQ_TRACEBACK
+    result = run_export(gptq_request(request_for, split))
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert int4["reason"] == f"the GPTQ step exited 1: {GPTQ_RAISED}"
+
+
+@pytest.mark.parametrize(
+    "stderr, said",
+    [
+        (GPTQ_TRACEBACK, GPTQ_RAISED),
+        # No traceback: the last line, as it always was.
+        ("loading\nKilled\n", "Killed"),
+        ("", "no stderr"),
+        # A frame in a library: named by its file too.
+        (
+            'Traceback (most recent call last):\n  File "C:\\env\\Lib\\torch\\nn\\m.py", line 7, '
+            "in forward\nRuntimeError: shapes\n",
+            "RuntimeError: shapes (m.py line 7, in forward)",
+        ),
+        # Text after the traceback (a warning printed at exit): the traceback's own exception.
+        (GPTQ_TRACEBACK + "warning: leaked semaphore\n", GPTQ_RAISED),
+    ],
+)
+def test_a_failed_steps_stderr_is_said_with_the_line_that_raised(stderr, said):
+    assert int4_gptq.failure_line(stderr) == said
 
 
 def test_a_gptq_step_that_cannot_start_exports_nothing(gptq_fake, request_for, split):  # noqa: F811
