@@ -5,7 +5,7 @@ that these quotes print (`test/model_intros_test.dart`); this script is what
 says the quotes are the cards' own. For every checkpoint it downloads
 `README.md` and `config.json` at the fixture's revision and fails on a quote
 that is not in the file, compared with runs of whitespace collapsed, and on a
-`license` that is not the card's `license:` field. Run from `website/`; a gated
+`license` that is not the card's `license:` field. Run from anywhere; a gated
 checkpoint needs a token in `HF_TOKEN` or `~/.cache/huggingface/token`:
 
     python3 tool/check_model_cards.py
@@ -20,7 +20,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-FIXTURES = Path("test/fixtures/model_cards")
+FIXTURES = Path(__file__).resolve().parent.parent / "test" / "fixtures" / "model_cards"
 
 
 def _token() -> str | None:
@@ -47,21 +47,31 @@ def main() -> int:
     models = {}
     for path in sorted(FIXTURES.glob("*.json")):
         models.update(json.loads(path.read_text())["models"])
+    if not models:
+        print(f"no fixtures under {FIXTURES}", file=sys.stderr)
+        return 1
     token = _token()
     failures = []
     for hub_id, entry in models.items():
         # The revision field may carry a note after the hash.
         revision = entry["revision"].split()[0]
-        files = {
-            "card": _fetch(hub_id, revision, "README.md", token),
-            "config": _fetch(hub_id, revision, "config.json", token),
-        }
+        try:
+            files = {
+                "card": _fetch(hub_id, revision, "README.md", token),
+                "config": _fetch(hub_id, revision, "config.json", token),
+            }
+        except OSError as error:  # urllib's HTTPError and URLError included
+            failures.append(f"{hub_id}@{revision}: not read ({error})")
+            continue
         for kind, text in files.items():
             for quote in entry.get(kind, []):
                 if _flat(quote) not in _flat(text):
                     failures.append(f"{hub_id} {kind}: {quote!r}")
-        front = re.match(r"---\n(.*?)\n---", files["card"], re.S)
-        field = front and re.search(r"^license:\s*(\S+)", front.group(1), re.M)
+        card = files["card"].replace("\r\n", "\n")
+        front = re.match(r"---\n(.*?)\n---", card, re.S)
+        field = front and re.search(
+            r"^license:\s*[\"']?([^\s\"']+)", front.group(1), re.M
+        )
         if not field or field.group(1) != entry["license"]:
             failures.append(f"{hub_id}: license is not {entry['license']!r}")
         print(f"{hub_id}@{revision}: read")

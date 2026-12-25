@@ -75,7 +75,8 @@
         "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
         "The \"E\" in E2B and E4B stands for \"effective\" parameters.",
         "PLE gives each decoder layer its own small embedding for every token.",
-        "maintains multilingual support in over 140 languages"
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
       ],
       "config": [
         "\"audio_config\": {",
@@ -98,7 +99,8 @@
         "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
         "The \"E\" in E2B and E4B stands for \"effective\" parameters.",
         "PLE gives each decoder layer its own small embedding for every token.",
-        "maintains multilingual support in over 140 languages"
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
       ],
       "config": [
         "\"audio_config\": {",
@@ -120,7 +122,8 @@
         "| **Context Length** | 128K tokens | 128K tokens | 256K tokens | 256K tokens |",
         "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
         "| **Vision Encoder Parameters** | *~150M* | *~150M* | - | *~550M* |",
-        "maintains multilingual support in over 140 languages"
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
       ],
       "config": [
         "\"audio_config\": null",

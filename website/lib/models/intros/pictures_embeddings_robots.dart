@@ -5,7 +5,7 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   "lfm2-5-vl-450m": (
     about:
-        "LFM2.5-VL-450M is Liquid AI's refreshed version of its first vision-language model, LFM2-VL-450M, built on the LFM2.5-350M backbone, and takes text and images. Its vision encoder is SigLIP2 NaFlex, 86M parameters; it reads images up to 512×512 pixels as they are and splits larger ones into 512×512 tiles with a thumbnail for global context. Its context length is 32,768 tokens, its languages are English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish, and it supports function calling for text-only input. Licence: lfm1.0.",
+        "LFM2.5-VL-450M is Liquid AI's refreshed version of LFM2-VL-450M, built on the LFM2.5-350M backbone; it takes text and images. Its vision encoder is SigLIP2 NaFlex, 86M parameters; it handles images up to 512×512 pixels without upscaling and splits larger ones into 512×512 tiles with a thumbnail for global context. Its context length is 32,768 tokens, its languages are English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish, and it supports function calling for text-only input. Licence: lfm1.0.",
     tasks: [
       (
         text:
@@ -81,7 +81,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
       ),
       (
         text:
-            "Fine-tuned with LoRA on the single-call rows of google/mobile-actions with the dataset's seven tool declarations and asked through LiteRT-LM's tool path, the float model made 0.9266 of 640 held-out calls exactly.",
+            "Fine-tuned with LoRA on the single-call rows of google/mobile-actions with the dataset's seven tool declarations, converted as text-only bundles and asked through LiteRT-LM's tool path, the float model scored 0.9266 exact match on 640 held-out calls.",
         sources: ["lfm2-and-lfm25-through-the-runtimes-tool-path"],
         rows: [
           (
@@ -123,7 +123,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "smolvlm2-500m": (
     about:
-        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes videos, images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its text model's native context is 8192 tokens, and the card lists English as its language. Licence: Apache 2.0.",
+        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -184,7 +184,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "internvl3-1b": (
     about:
-        "InternVL3-1B-hf is the Hugging Face Transformers implementation of OpenGVLab's InternVL3-1B, a multimodal large language model of the InternVL3 series that takes interleaved image, video and text inputs. Its language component is initialised from a pre-trained Qwen2.5 base model: its config pairs an `internvl_vision` encoder with a `qwen2` text model of 24 layers and a native context of 32768 tokens. The card tags it multilingual. Licence: MIT License for the project, with its Qwen2.5 component under the Qwen License.",
+        "InternVL3-1B-hf is the Hugging Face Transformers implementation of OpenGVLab's InternVL3-1B, a multimodal large language model of the InternVL3 series, which takes images and text. Its language component is initialised from a pre-trained Qwen2.5 base model: its config pairs an `internvl_vision` encoder with a `qwen2` text model of 24 layers and a context of 32,768 tokens. The card tags it multilingual. Licence: MIT License for the project, with its Qwen2.5 component under the Qwen License.",
     tasks: [
       (
         text:
@@ -263,7 +263,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "embeddinggemma-2": (
     about:
-        "EmbeddingGemma 2 is an open multimodal embedding model built by Google DeepMind that maps text (code included), images, video and audio, and combinations of them, into one 768-dimensional vector space. It has 740M parameters in all: a text model of 270M parameters, a 130M transformer and a 140M embedder, with vision (170M) and audio (300M) encoders that load separately. Its context window is 8,192 tokens, and it understands 100+ languages. Licence: Apache 2.0.",
+        "EmbeddingGemma 2 is an open multimodal embedding model built by Google DeepMind that maps text (code included), images and audio, and combinations of them, into one 768-dimensional vector space. It has 740M parameters in all: a 270M text model (a 130M transformer plus a 140M embedder), with vision (170M) and audio (300M) encoders that can be loaded only when needed. Its context window is 8,192 tokens, and it understands 100+ languages. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -390,7 +390,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
       ),
       (
         text:
-            "Fine-tuned on six banking77 intents, 712 training rows and 204 held out, to show that the NPU commands run where they are documented to: the float model and every file scored 0.9902 on the held-out rows.",
+            "Fine-tuned on six banking77 intents, 712 training rows and 204 held out, to show that the NPU commands run where they are documented to: the float model and every file litetune converted scored 0.9902 on the held-out rows.",
         sources: [
           "embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags",
         ],
@@ -433,7 +433,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
     tasks: [
       (
         text:
-            "LeRobot's own fine-tune, converted and measured by task success in LIBERO, 400 episodes a side; LeRobot trained it on all of lerobot/libero, so this measures conversion. The float policy ran twice, in torch on the CPU: it succeeded in 0.8200 of its episodes in the run the fp32, fp16 and int8 files were measured against, and in 0.8350 in the run the int4 files were, and every cost below is against the float run of its own row.",
+            "LeRobot's own fine-tune, converted and measured by task success in LIBERO, 400 episodes a side; LeRobot trained it on all of lerobot/libero, so this measures conversion. The float policy ran three times, in torch on the CPU: it succeeded in 0.8200 of its episodes in each of the two runs the fp32, fp16 and int8 files were measured against (one for the LiteRT files, one for the ONNX file), and in 0.8350 in the run the int4 files were, and every cost below is against the float run of its own row.",
         sources: ["a-robot-policy-smolvla-in-libero"],
         rows: [
           (

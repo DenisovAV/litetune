@@ -4,7 +4,7 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kGemmaIntros = {
   "functiongemma-270m": (
     about:
-        "FunctionGemma is a lightweight, open model from Google, built as a foundation for creating your own specialized function calling models. It is built on the Gemma 3 270M model and has the same architecture as Gemma 3, 18 layers of the `gemma3_text` model type, with a different chat format. Its card calls it well suited for text-only function calling, with a total input context of 32K tokens. Licence: Gemma, under Google's terms of use.",
+        "FunctionGemma is a lightweight, open model from Google, built as a foundation for creating your own specialized function calling models. It is built on Gemma 3 270M and has the same architecture as Gemma 3 but a different chat format; its config declares the `gemma3_text` model type with 18 layers. It takes text: its card calls it well suited for text-only function calling, with a total input context of 32K tokens. Licence: Gemma, under Google's terms of use.",
     tasks: [
       (
         text:
@@ -27,7 +27,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         sources: ["the-headline-numbers"],
         rows: [
           (
-            runtime: "LiteRT-LM 0.16.1, CPU",
+            runtime: "LiteRT-LM, CPU",
             precision: "int8, `dynamic_wi8_afp32`",
             float: "0.9172",
             cost: "+0.0156 ±0.0162",
@@ -35,7 +35,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
             source: "the-headline-numbers",
           ),
           (
-            runtime: "LiteRT-LM 0.16.1, CPU",
+            runtime: "LiteRT-LM, CPU",
             precision: "int8, `weight_only_wi8_afp32`",
             float: "0.9172",
             cost: "+0.0125 ±0.0123",
@@ -49,7 +49,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-3-270m": (
     about:
-        "Gemma 3 270M is the 270M size of Gemma, a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 18 layers, and the 1B and 270M sizes have a total input context of 32K tokens. The 270M was trained with 6 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
+        "Gemma 3 270M is the 270M size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 18 layers, and its total input context is 32K tokens. The 270M was trained with 6 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
     tasks: [
       (
         text:
@@ -66,6 +66,8 @@ const Map<String, ModelIntro> kGemmaIntros = {
           "the-same-checkpoints-as-onnx-folders",
           "onnx-folders-per-execution-provider",
           "as-an-onnx-folder",
+          "cuda-and-webgpu-on-linux-and-the-cpus-int4",
+          "webgpu-on-a-mac",
         ],
         rows: [
           (
@@ -86,7 +88,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision: "int4, rounded to nearest, `dynamic_wi4b32_afp32`",
+            precision: "int4, `dynamic_wi4b32_afp32`",
             float: "0.6717",
             cost: "+0.3650 ±0.0518",
             verdict: CostVerdict.loss,
@@ -94,8 +96,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision:
-                "int4, rounded to nearest, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
+            precision: "int4, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
             float: "0.6717",
             cost: "+0.4067 ±0.0529",
             verdict: CostVerdict.loss,
@@ -392,7 +393,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-3-1b": (
     about:
-        "Gemma 3 1B is the 1B size of Gemma, a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 26 layers, and the 1B size has a total input context of 32K tokens. The 1B was trained with 2 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
+        "Gemma 3 1B is the 1B size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 26 layers, and its total input context is 32K tokens. The 1B was trained with 2 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
     tasks: [
       (
         text:
@@ -423,7 +424,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision: "int4, rounded to nearest, `dynamic_wi4b32_afp32`",
+            precision: "int4, `dynamic_wi4b32_afp32`",
             float: "0.7533",
             cost: "+0.0833 ±0.0296",
             verdict: CostVerdict.loss,
@@ -431,8 +432,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision:
-                "int4, rounded to nearest, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
+            precision: "int4, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
             float: "0.7533",
             cost: "+0.0783 ±0.0283",
             verdict: CostVerdict.loss,
@@ -492,7 +492,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-e2b": (
     about:
-        "Gemma 4 E2B is a model of Gemma 4, a family of open models built by Google DeepMind that handle text and image input, with audio on E2B, E4B and 12B, and generate text. It has 2.3B effective parameters (5.1B with embeddings) in 35 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family keeps multilingual support in over 140 languages. Licence: Apache 2.0.",
+        "Gemma 4 E2B is the E2B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 2.3B effective parameters (5.1B with embeddings) in 35 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -503,6 +503,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           "nvidia-nemotron-35-bolt-e2b-and-e4b",
           "int4-by-gptq",
           "int4-tuned-on-language-models",
+          "as-a-litertlm",
         ],
         rows: [
           (
@@ -593,7 +594,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
             source: "gemma-4-e2b-through-the-runtimes-tool-path",
           ),
           (
-            runtime: "LiteRT-LM 0.20.0, GPU on an NVIDIA A100",
+            runtime: "LiteRT-LM 0.20.0, GPU on an A100 (Vulkan)",
             precision: "int8, `dynamic_wi8_afp32`",
             float: "0.9359",
             cost: "+0.0016 ±0.0047",
@@ -604,11 +605,12 @@ const Map<String, ModelIntro> kGemmaIntros = {
       ),
       (
         text:
-            "Fine-tuned with LoRA on beans leaf pictures at revision 3e22461f, one question per picture asking for its label, 865 pictures to tune on and 300 held out, in three runs. The float model scored 0.8633 on one split and 0.8800 and 0.9600 on another (seeds 0 and 1); every cost below is against the float model of its own run.",
+            "Fine-tuned with LoRA on beans leaf pictures at revision 3e22461f, one question per picture asking for its label, 865 pictures to tune on and 300 held out, in four runs. The float model scored 0.8633 on one split and 0.8800, 0.9600 and 0.9500 on another (seeds 0, 1 and 2); every cost below is against the float model of its own run.",
         sources: [
           "gemma-4-e2b-tuned-on-pictures-beans",
           "int4-by-gptq",
           "int4-tuned-on-language-models",
+          "as-a-litertlm",
         ],
         rows: [
           (
@@ -637,8 +639,15 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, CPU",
-            precision:
-                "int4, rounded to nearest, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
+            precision: "int8, `dynamic_wi8_afp32`",
+            float: "0.9500",
+            cost: "+0.0067 ±0.0100",
+            verdict: CostVerdict.noise,
+            source: "gemma-4-e2b-tuned-on-pictures-beans",
+          ),
+          (
+            runtime: "LiteRT-LM 0.18.0, CPU",
+            precision: "int4, int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
             float: "0.8800",
             cost: "+0.0900 ±0.0364",
             verdict: CostVerdict.loss,
@@ -706,7 +715,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-e4b": (
     about:
-        "Gemma 4 E4B is a model of Gemma 4, a family of open models built by Google DeepMind that handle text and image input, with audio on E2B, E4B and 12B, and generate text. It has 4.5B effective parameters (8B with embeddings) in 42 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family keeps multilingual support in over 140 languages. Licence: Apache 2.0.",
+        "Gemma 4 E4B is the E4B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 4.5B effective parameters (8B with embeddings) in 42 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -714,6 +723,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         sources: [
           "nvidia-nemotron-35-bolt-e2b-and-e4b",
           "int4-tuned-on-language-models",
+          "as-a-litertlm",
         ],
         rows: [
           (
@@ -755,7 +765,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-31b": (
     about:
-        "Gemma 4 31B is the dense 31B model of Gemma 4, a family of open models built by Google DeepMind; it takes text and images and generates text. It has 30.7B parameters in 60 layers, with a vision encoder of about 550M parameters, and a context length of 256K tokens. The family keeps multilingual support in over 140 languages. Licence: Apache 2.0.",
+        "Gemma 4 31B is the dense 31B model of Gemma 4, open models built by Google DeepMind; it takes text and images and generates text. It has 30.7B parameters in 60 layers, with a vision encoder of about 550M parameters, and a context length of 256K tokens. The family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -777,7 +787,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "nemotron-3-5-bolt-e2b": (
     about:
-        "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 is a small language model further post-trained from Gemma-4-E2B-it by NVIDIA, the full-precision (BF16) release. It has 5B parameters (2B effective) and the Gemma-4-E2B architecture, whose vision and audio towers its config.json keeps, so it takes text, images and audio, though the card lists text as its input type. Its maximum context length is up to 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
+        "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 is a small language model further post-trained from Gemma-4-E2B-it by NVIDIA, the full-precision (BF16) release. It has 5B parameters (2B effective) and the Gemma-4-E2B architecture; its config.json keeps the vision and audio configs, so the checkpoint takes text, images and audio, while the card lists text as its input type. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
     tasks: [
       (
         text:
@@ -785,6 +795,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         sources: [
           "nvidia-nemotron-35-bolt-e2b-and-e4b",
           "int4-tuned-on-language-models",
+          "as-a-litertlm",
         ],
         rows: [
           (
@@ -866,7 +877,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "nemotron-3-5-bolt-e4b": (
     about:
-        "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 is a small language model further post-trained from Gemma-4-E4B-it by NVIDIA, the full-precision (BF16) release. It has 8B parameters (4B effective) and the Gemma-4-E4B architecture, whose vision and audio towers its config.json keeps, so it takes text, images and audio, though the card lists text as its input type. Its maximum context length is up to 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
+        "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 is a small language model further post-trained from Gemma-4-E4B-it by NVIDIA, the full-precision (BF16) release. It has 8B parameters (4B effective) and the Gemma-4-E4B architecture; its config.json keeps the vision and audio configs, so the checkpoint takes text, images and audio, while the card lists text as its input type. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
     tasks: [
       (
         text:
@@ -874,6 +885,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         sources: [
           "nvidia-nemotron-35-bolt-e2b-and-e4b",
           "int4-tuned-on-language-models",
+          "as-a-litertlm",
         ],
         rows: [
           (

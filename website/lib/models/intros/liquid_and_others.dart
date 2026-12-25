@@ -4,7 +4,7 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   "minicpm5-1b": (
     about:
-        "MiniCPM5-1B is the first model in OpenBMB's MiniCPM5 series: a dense 1B Transformer built for on-device and local deployment, which takes text. It is a causal language model of the standard `LlamaForCausalLM` architecture, with 1,080,632,832 parameters in 24 layers and grouped-query attention, 16 heads for Q and 2 for KV. Its context length is 131,072 tokens, one checkpoint serves both its Think and No Think chat modes, switched by `enable_thinking`, and its card lists English and Chinese. Licence: Apache 2.0.",
+        "MiniCPM5-1B is a model of OpenBMB's MiniCPM5 series: a dense 1B Transformer built for on-device and local deployment, which takes text. It uses the standard `LlamaForCausalLM` architecture, with 1,080,632,832 parameters in 24 layers and grouped-query attention, 16 heads for Q and 2 for KV. Its context length is 131,072 tokens, one checkpoint serves both its Think and No Think chat modes, switched by `enable_thinking`, and its card lists English and Chinese. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -57,7 +57,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   ),
   "granite-4-1-3b": (
     about:
-        "Granite-4.1-3B is a 3B parameter long-context instruct model from the Granite Team at IBM, which takes text: it was fine-tuned from Granite-4.1-3B-Base by supervised finetuning and reinforcement learning alignment. It is built on a decoder-only dense transformer architecture with GQA, RoPE, an MLP with SwiGLU, RMSNorm and shared input/output embeddings, in 40 layers. Its native context is 131072 tokens, and it supports English, German, Spanish, French, Japanese, Portuguese, Arabic, Czech, Italian, Korean, Dutch and Chinese. Licence: Apache 2.0.",
+        "Granite-4.1-3B is a 3B parameter long-context instruct model from the Granite Team at IBM, fine-tuned from Granite-4.1-3B-Base by supervised finetuning and reinforcement learning alignment; it takes text. It is built on a decoder-only dense transformer architecture with GQA, RoPE, an MLP with SwiGLU, RMSNorm and shared input/output embeddings, in 40 layers. Its sequence length is 131,072 tokens, and it supports English, German, Spanish, French, Japanese, Portuguese, Arabic, Czech, Italian, Korean, Dutch and Chinese. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -87,7 +87,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   ),
   "lfm2-5-350m": (
     about:
-        "LFM2.5-350M is a general-purpose, text-only instruction-tuned model of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment, which builds on the LFM2 architecture. It has 350M parameters in 16 layers, 10 double-gated convolution blocks and 6 GQA blocks, and a vocabulary of 65,536. Its context length is 32,768 tokens, and it covers English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish. Licence: lfm1.0.",
+        "LFM2.5-350M is a general-purpose, text-only instruction-tuned model of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment; LFM2.5 builds on the LFM2 architecture. It has 350M parameters in 16 layers, 10 double-gated convolution blocks and 6 GQA blocks, and a vocabulary of 65,536. Its context length is 32,768 tokens, and it covers English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish. Licence: lfm1.0.",
     tasks: [
       (
         text:
@@ -243,7 +243,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   ),
   "lfm2-5-230m": (
     about:
-        "LFM2.5-230M is a general-purpose, text-only instruction-tuned model of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment, distilled from LFM2.5-350M and refined with multi-stage reinforcement learning. It has 230M parameters in 14 layers, 8 double-gated convolution blocks and 6 GQA blocks, and a vocabulary of 65,536. Its context length is 32,768 tokens, and it covers English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese and Spanish. Licence: lfm1.0.",
+        "LFM2.5-230M is a general-purpose, text-only instruction-tuned model of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment. It was distilled from LFM2.5-350M and refined with multi-stage reinforcement learning, and has 230M parameters in 14 layers, 8 double-gated convolution blocks and 6 GQA blocks, and a vocabulary of 65,536. Its context length is 32,768 tokens, and it covers English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese and Spanish. Licence: lfm1.0.",
     tasks: [
       (
         text:
@@ -376,7 +376,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   ),
   "lfm2-700m": (
     about:
-        "LFM2-700M is one of four post-trained checkpoints of LFM2, a generation of hybrid models developed by Liquid AI for edge AI and on-device deployment, with multiplicative gates and short convolutions; it takes text. It has 742,489,344 parameters in 16 layers, 10 convolution and 6 attention, a vocabulary of 65,536 and bfloat16 weights. Its context length is 32,768 tokens, and it supports English, Arabic, Chinese, French, German, Japanese, Korean and Spanish. Licence: LFM Open License v1.0.",
+        "LFM2-700M is one of four post-trained checkpoints of LFM2, Liquid AI's hybrid models for edge AI and on-device deployment, with multiplicative gates and short convolutions; it takes text. It has 742,489,344 parameters in 16 layers, 10 convolution and 6 attention, a vocabulary of 65,536 and bfloat16 weights. Its context length is 32,768 tokens, and it supports English, Arabic, Chinese, French, German, Japanese, Korean and Spanish. Licence: LFM Open License v1.0.",
     tasks: [
       (
         text:
@@ -503,7 +503,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
   ),
   "lfm2-5-2-6b": (
     about:
-        "LFM2.5-2.6B is part of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment, built on the LFM2 architecture and post-trained for agentic workloads. It is a text-only reasoning model that always thinks before it answers: its chat template adds a `<think>` tag when starting an assistant answer. It has 2.69B parameters in 30 layers, 22 double-gated short convolution blocks and 8 GQA, and a vocabulary of 128,000. Its context length is 131,072 tokens, and it covers English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese, Spanish, Vietnamese, Thai, Indonesian, Hindi, Russian and Polish. Licence: lfm1.0.",
+        "LFM2.5-2.6B is part of LFM2.5, Liquid AI's family of hybrid models designed for on-device deployment, built on the LFM2 architecture and post-trained for agentic workloads. It is a text-only reasoning model that always thinks before it answers: its chat template adds a `<think>` tag when starting an assistant answer. It has 2.69B parameters in 30 layers, 22 double-gated short convolution blocks and 8 GQA blocks, and a vocabulary of 128,000. Its context length is 131,072 tokens, and it covers English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese, Spanish, Vietnamese, Thai, Indonesian, Hindi, Russian and Polish. Licence: lfm1.0.",
     tasks: [
       (
         text:

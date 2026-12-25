@@ -105,13 +105,17 @@ final List<ModelPageEntry> kModelPages = [
 ///
 /// The card carries no score, and its panel none either (`llm_models.dart`
 /// says why); this page is where a reader who followed the card finds the
-/// numbers. They are not copied here: the section is cut out of
-/// `MEASUREMENTS.md` at build time ([RepoMarkdown.section]) with every value,
-/// interval and refusal as written there, its headings carrying the ids they
-/// have on `/measurements`, so a number on this page is the number on that
-/// one by construction. A section that measured several checkpoints shows
-/// them all, as `/measurements` does: a table cut down to one row would be a
-/// second copy with its context gone.
+/// numbers. It opens with what the checkpoint's own card and `config.json`
+/// say about the model, then a table of what litetune measured, one row per
+/// measurement ([kModelIntros]). Those rows are copied, so
+/// `test/model_intros_test.dart` checks every cell against the section of
+/// `MEASUREMENTS.md` the row links to. Under them the measuring sections
+/// themselves are cut out of `MEASUREMENTS.md` at build time
+/// ([RepoMarkdown.section]) with every value, interval and refusal as written
+/// there, their headings carrying the ids they have on `/measurements`. A
+/// section that measured several checkpoints shows them all, as
+/// `/measurements` does: a table cut down to one row would be a second copy
+/// with its context gone.
 class ModelPage extends StatelessComponent {
   const ModelPage({
     required this.version,
@@ -173,34 +177,40 @@ class ModelPage extends StatelessComponent {
 
   /// [task]'s rows as a table, each row's runtime linking the section of
   /// `/measurements` its numbers come from.
-  static Component costTable(MeasuredTask task, {required String reference}) =>
-      table(classes: 'model-page-costs', [
-        thead([
+  /// It scrolls inside its own box where the page is too narrow for it, as
+  /// the section's tables do.
+  static Component costTable(
+    MeasuredTask task, {
+    required String reference,
+  }) => div(classes: 'model-page-costs-scroll', [
+    table(classes: 'model-page-costs', [
+      thead([
+        tr([
+          for (final heading in costColumns(reference))
+            th(attributes: const {'scope': 'col'}, [Component.text(heading)]),
+        ]),
+      ]),
+      tbody([
+        for (final row in task.rows)
           tr([
-            for (final heading in costColumns(reference))
-              th(attributes: const {'scope': 'col'}, [Component.text(heading)]),
+            for (final (i, cell) in [
+              [
+                a(href: '/measurements#${row.source}', [
+                  Component.text(row.runtime),
+                ]),
+              ],
+              introComponents(row.precision),
+              [Component.text(row.float)],
+              [Component.text(row.cost)],
+              [Component.text(row.verdict.label)],
+            ].indexed)
+              // On a phone each row is a block of its own, every cell
+              // labelled by its column (`data-label`, read by the CSS).
+              td(attributes: {'data-label': costColumns(reference)[i]}, cell),
           ]),
-        ]),
-        tbody([
-          for (final row in task.rows)
-            tr([
-              for (final (i, cell) in [
-                [
-                  a(href: '/measurements#${row.source}', [
-                    Component.text(row.runtime),
-                  ]),
-                ],
-                introComponents(row.precision),
-                [Component.text(row.float)],
-                [Component.text(row.cost)],
-                [Component.text(row.verdict.label)],
-              ].indexed)
-                // On a phone each row is a block of its own, every cell
-                // labelled by its column (`data-label`, read by the CSS).
-                td(attributes: {'data-label': costColumns(reference)[i]}, cell),
-            ]),
-        ]),
-      ]);
+      ]),
+    ]),
+  ]);
 
   @override
   Component build(BuildContext context) {
@@ -393,11 +403,20 @@ class ModelPage extends StatelessComponent {
       margin: Margin.only(bottom: 0.75.rem),
       raw: const {'width': '100%', 'display': 'table'},
     ),
-    // The runtime is the one long cell; it wraps so the cost and its verdict
-    // stay on screen beside it.
+    css(
+      '.model-page-costs-scroll',
+    ).styles(raw: const {'overflow-x': 'auto', 'max-width': '100%'}),
+    // The runtime and the precision are the long cells; they wrap so the
+    // cost and its verdict stay on screen beside them.
     css(
       '.model-page-costs td:first-child',
-    ).styles(raw: const {'white-space': 'normal', 'min-width': '14rem'}),
+    ).styles(raw: const {'white-space': 'normal', 'min-width': '12rem'}),
+    css(
+      '.model-page-costs td:nth-child(2)',
+    ).styles(raw: const {'white-space': 'normal', 'min-width': '10rem'}),
+    css(
+      '.model-page-costs td code',
+    ).styles(raw: const {'overflow-wrap': 'anywhere'}),
     css.media(MediaQuery.screen(maxWidth: 640.px), [
       css('.model-page-costs thead').styles(display: Display.none),
       css(

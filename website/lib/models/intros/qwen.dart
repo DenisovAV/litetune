@@ -4,14 +4,15 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kQwenIntros = {
   "qwen3-5-0-8b": (
     about:
-        "Qwen3.5 0.8B is a model of the Qwen 3.5 family: a causal language model with a vision encoder, trained by early fusion on multimodal tokens, so it takes text and images. Its language model has 0.8B parameters in 24 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, and the family covers 201 languages and dialects. Licence: Apache 2.0.",
+        "Qwen3.5 0.8B is a model of the Qwen3.5 family: a causal language model with a vision encoder, which takes text and images. Its language model has 0.8B parameters in 24 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, and the family covers 201 languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
-            "Fine-tuned with LoRA on banking77 intent classification, three times. The float model scored 0.7800 on 600 held-out rows in one run and 0.8300 on 300 in each of the other two; every cost below is against the float model of its own run.",
+            "Fine-tuned with LoRA on banking77 intent classification, three times. The float model scored 0.7800 on 600 held-out rows in the first run, and 0.8300 on the same 300 held-out rows in a run tuned on a Mac's GPU and in a run tuned on an NVIDIA A100; the CUDA rows are the A100 run, the other ONNX and the LiteRT-LM 0.21.0 rows the Mac run. Every cost below is against the float model of its own run.",
         sources: [
           "three-more-families-granite-41-minicpm5-and-qwen-35",
           "qwen-35-as-onnx-folders",
+          "int4-tuned-on-language-models",
         ],
         rows: [
           (
@@ -172,7 +173,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen3-0-6b": (
     about:
-        "Qwen3-0.6B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within the one model between a thinking mode and a non-thinking mode. It has 0.6B parameters, 0.44B of them outside the embeddings, in 28 layers, with 16 attention heads for Q and 8 for KV. Its context length is 32,768 tokens, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
+        "Qwen3-0.6B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within a single model between a thinking mode and a non-thinking mode. It has 0.6B parameters, 0.44B of them outside the embeddings, in 28 layers, with 16 attention heads for Q and 8 for KV. Its context length is 32,768 tokens, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -181,10 +182,14 @@ const Map<String, ModelIntro> kQwenIntros = {
           "a-fourth-family-and-the-first-that-is-not-gemma",
           "int4-by-gptq",
           "verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05",
+          "what-four-bits-cost",
+          "qwen3-06b-on-litert-lm-0171",
+          "the-same-fine-tunes-exported-by-litert-torch-0111-2026-12-21",
+          "int4-embeddings",
         ],
         rows: [
           (
-            runtime: "LiteRT-LM, Galaxy S24 CPU (Qualcomm SM8650)",
+            runtime: "LiteRT-LM, Galaxy S24 CPU (SM8650)",
             precision: "int8, `dynamic_wi8_afp32`",
             float: "0.6983",
             cost: "+0.0167 ±0.0146",
@@ -192,7 +197,7 @@ const Map<String, ModelIntro> kQwenIntros = {
             source: "what-four-bits-cost",
           ),
           (
-            runtime: "LiteRT-LM, Galaxy S24 CPU (Qualcomm SM8650)",
+            runtime: "LiteRT-LM, Galaxy S24 CPU (SM8650)",
             precision:
                 "int4 in blocks of 32 with int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
             float: "0.6983",
@@ -201,7 +206,7 @@ const Map<String, ModelIntro> kQwenIntros = {
             source: "what-four-bits-cost",
           ),
           (
-            runtime: "LiteRT-LM, Galaxy S24 GPU (Qualcomm SM8650)",
+            runtime: "LiteRT-LM, Galaxy S24 GPU (SM8650)",
             precision: "int8, `dynamic_wi8_afp32`",
             float: "0.6983",
             cost: "+0.0483 ±0.0259",
@@ -209,7 +214,7 @@ const Map<String, ModelIntro> kQwenIntros = {
             source: "what-four-bits-cost",
           ),
           (
-            runtime: "LiteRT-LM, Galaxy S24 GPU (Qualcomm SM8650)",
+            runtime: "LiteRT-LM, Galaxy S24 GPU (SM8650)",
             precision:
                 "int4 in blocks of 32 with int8 embeddings, `dynamic_wi4b32_emb8_afp32`",
             float: "0.6983",
@@ -235,8 +240,7 @@ const Map<String, ModelIntro> kQwenIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision:
-                "int4 in blocks of 32, rounded to nearest, `dynamic_wi4b32_afp32`",
+            precision: "int4 in blocks of 32, `dynamic_wi4b32_afp32`",
             float: "0.6983",
             cost: "+0.0283 ±0.0242",
             verdict: CostVerdict.loss,
@@ -362,7 +366,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen3-1-7b": (
     about:
-        "Qwen3-1.7B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within the one model between a thinking mode and a non-thinking mode. It has 1.7B parameters, 1.4B of them outside the embeddings, in 28 layers, with 16 attention heads for Q and 8 for KV. Its context length is 32,768 tokens, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
+        "Qwen3-1.7B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within a single model between a thinking mode and a non-thinking mode. It has 1.7B parameters, 1.4B of them outside the embeddings, in 28 layers, with 16 attention heads for Q and 8 for KV. Its context length is 32,768 tokens, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -392,7 +396,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen3-8b": (
     about:
-        "Qwen3-8B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within the one model between a thinking mode and a non-thinking mode. It has 8.2B parameters, 6.95B of them outside the embeddings, in 36 layers, with 32 attention heads for Q and 8 for KV. Its native context is 32,768 tokens, 131,072 with YaRN, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
+        "Qwen3-8B is a causal language model of Qwen3, the generation of Qwen large language models that spans dense and mixture-of-experts models. It takes text, and switches within a single model between a thinking mode and a non-thinking mode. It has 8.2B parameters, 6.95B of them outside the embeddings, in 36 layers, with 32 attention heads for Q and 8 for KV. Its native context is 32,768 tokens, 131,072 with YaRN, and the generation supports 100+ languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -430,7 +434,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen2-5-0-5b-instruct": (
     about:
-        "Qwen2.5-0.5B-Instruct is the instruction-tuned 0.5B model of Qwen2.5, a series of Qwen large language models: a causal language model that takes text. It is a transformer with RoPE, SwiGLU, RMSNorm, attention QKV bias and tied word embeddings, 0.49B parameters, 0.36B of them outside the embeddings, in 24 layers, with 14 attention heads for Q and 2 for KV. Its full context is 32,768 tokens, of which it generates up to 8192. The series supports over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai and Arabic. Licence: Apache 2.0.",
+        "Qwen2.5-0.5B-Instruct is the instruction-tuned 0.5B model of Qwen2.5, a series of Qwen large language models: a causal language model that takes text. It is a transformer with RoPE, SwiGLU, RMSNorm, attention QKV bias and tied word embeddings, with 0.49B parameters (0.36B non-embedding) in 24 layers and 14 attention heads for Q and 2 for KV. Its full context is 32,768 tokens, and it generates up to 8,192. The series supports over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai and Arabic. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -442,6 +446,12 @@ const Map<String, ModelIntro> kQwenIntros = {
           "the-same-checkpoints-as-onnx-folders",
           "onnx-folders-per-execution-provider",
           "int4-tuned-on-language-models",
+          "qwen25-05b-on-litert-lm-0171",
+          "what-four-bits-cost",
+          "the-same-fine-tunes-exported-by-litert-torch-0111-2026-12-21",
+          "int4-embeddings",
+          "cuda-and-webgpu-on-linux-and-the-cpus-int4",
+          "webgpu-on-a-mac",
         ],
         rows: [
           (
@@ -479,8 +489,7 @@ const Map<String, ModelIntro> kQwenIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.17.1, CPU",
-            precision:
-                "int4 in blocks of 32, rounded to nearest, `dynamic_wi4b32_afp32`",
+            precision: "int4 in blocks of 32, `dynamic_wi4b32_afp32`",
             float: "0.7700",
             cost: "+0.0767 ±0.0253",
             verdict: CostVerdict.loss,
@@ -786,7 +795,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen2-5-1-5b-instruct": (
     about:
-        "Qwen2.5-1.5B-Instruct is the instruction-tuned 1.5B model of Qwen2.5, a series of Qwen large language models: a causal language model that takes text. It is a transformer with RoPE, SwiGLU, RMSNorm, attention QKV bias and tied word embeddings, 1.54B parameters, 1.31B of them outside the embeddings, in 28 layers, with 12 attention heads for Q and 2 for KV. Its full context is 32,768 tokens, of which it generates up to 8192. The series supports over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai and Arabic. Licence: Apache 2.0.",
+        "Qwen2.5-1.5B-Instruct is the instruction-tuned 1.5B model of Qwen2.5, a series of Qwen large language models: a causal language model that takes text. It is a transformer with RoPE, SwiGLU, RMSNorm, attention QKV bias and tied word embeddings, with 1.54B parameters (1.31B non-embedding) in 28 layers and 12 attention heads for Q and 2 for KV. Its full context is 32,768 tokens, and it generates up to 8,192. The series supports over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai and Arabic. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -816,7 +825,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen3-5-2b": (
     about:
-        "Qwen3.5 2B is a model of the Qwen 3.5 family: a causal language model with a vision encoder, trained by early fusion on multimodal tokens, so it takes text and images. Its language model has 2B parameters in 24 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, and the family covers 201 languages and dialects. Its card names prototyping and task-specific fine-tuning among its intended uses. Licence: Apache 2.0.",
+        "Qwen3.5 2B is a model of the Qwen3.5 family: a causal language model with a vision encoder, which takes text and images. Its language model has 2B parameters in 24 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, and the family covers 201 languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
@@ -929,7 +938,7 @@ const Map<String, ModelIntro> kQwenIntros = {
   ),
   "qwen3-5-4b": (
     about:
-        "Qwen3.5 4B is a model of the Qwen 3.5 family: a causal language model with a vision encoder, trained by early fusion on multimodal tokens, so it takes text and images. Its language model has 4B parameters in 32 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, extensible up to 1,010,000, and the family covers 201 languages and dialects. Licence: Apache 2.0.",
+        "Qwen3.5 4B is a model of the Qwen3.5 family: a causal language model with a vision encoder, which takes text and images. Its language model has 4B parameters in 32 layers, three Gated DeltaNet layers of linear attention to every layer of gated full attention. Its native context is 262,144 tokens, extensible up to 1,010,000, and the family covers 201 languages and dialects. Licence: Apache 2.0.",
     tasks: [
       (
         text:
