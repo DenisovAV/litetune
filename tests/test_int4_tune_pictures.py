@@ -276,8 +276,19 @@ class _FakeModel:
     def parameters(self):
         return []
 
+    table = object()
+
     def get_output_embeddings(self):
         return None
+
+    def get_input_embeddings(self):
+        return self.table
+
+    def named_modules(self):
+        return [("", self), ("model.embed_tokens", self.table), ("model.norm", object())]
+
+
+RECORDS: list[dict] = []
 
 
 def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
@@ -321,6 +332,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
 
     def tune_int4(torch, np, core, model, rows, *args):
         order.append(f"tune on {rows}")
+        RECORDS.append(args[-1])
         raise _Stop
 
     monkeypatch.setattr(script, "tune_int4", tune_int4)
@@ -360,6 +372,34 @@ def test_text_rows_are_made_after_the_model_is_placed_as_they_were(script, tmp_p
         script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n'
     )
     assert order == ["place", "text rows", "tune on text"]
+
+
+def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, monkeypatch):
+    # The token table is not GPTQ's to put on the grid: the student reads it in float, where the
+    # file holds the exporter's rounding of it, and the record says so.
+    RECORDS.clear()
+    _tune_main_order(script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n')
+    assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
+
+
+def test_the_tuning_says_its_kl_is_on_the_rows_that_chose_the_step():
+    said = {
+        "tuned": True,
+        "device": "cuda",
+        "steps": 400,
+        "fit_rows": 768,
+        "layers": 2,
+        "norms": 1,
+        "biases": 0,
+        "choose_rows": 96,
+        "kl_before": 0.1,
+        "kl_after": 0.02,
+        "student_in_float": ["lm_head", "model.embed_tokens"],
+    }
+    text = int4_tune.tuning_said({"tuning": said})
+    assert "the 96 held-back rows that chose the step" in text
+    assert "with lm_head, model.embed_tokens in float" in text
+    assert "in float" not in int4_tune.tuning_said({"tuning": said | {"student_in_float": []}})
 
 
 # -- the host side ---------------------------------------------------------------------------------
