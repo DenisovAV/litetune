@@ -2716,6 +2716,35 @@ def test_a_run_that_never_started_keeps_its_own_reason():
     assert backend.rows == {}
 
 
+class _EndedBadly(_Texts):
+    """Every row answered, then the batch exited non-zero."""
+
+    def generate(self, prompts, events=None):
+        return [
+            Generation(i, p, text=a, returncode=0, stderr="boom", batch_returncode=-11)
+            for i, (p, a) in enumerate(zip(prompts, self.answers, strict=True))
+        ]
+
+
+def test_a_batch_that_ended_badly_after_its_last_row_still_says_so():
+    text = _EndedBadly(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL, "No."]
+    backend = onnx_verify.OnnxToolPathBackend(
+        model=Path("f"), declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+    gens = backend.generate(["a", "b"])
+    assert [(g.batch_returncode, g.stderr) for g in gens] == [(-11, "boom")] * 2
+    assert [g.text for g in gens] == [CALL, "No."]
+
+
+def test_the_tool_backend_needs_its_familys_call_format():
+    text = _Texts(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL]
+    backend = onnx_verify.OnnxToolPathBackend(model=Path("f"), declarations=DECLARATIONS, text=text)
+    with pytest.raises(ValueError, match="call format"):
+        backend.generate(["a"])
+
+
 def test_the_tool_backend_needs_a_text_backend_given_the_declarations():
     backend = onnx_verify.OnnxToolPathBackend(model=Path("f"), declarations=DECLARATIONS)
     with pytest.raises(ValueError, match="text backend"):
@@ -2864,3 +2893,5 @@ def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp
     assert trimmed["generations_trimmed"] == len(rows_)
     assert not any("did not consume" in t for t in result.manifest["limitations"])
     assert any("CPU execution provider" in t for t in result.manifest["limitations"])
+    # What an app has to set to get the text the calls were read from is said in the report.
+    assert onnx_verify.CALLS_READ_BY in result.manifest["limitations"]

@@ -519,9 +519,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
             "MiniCPM5-1B tuned on banking77, 600 held-out rows, fp32 the same answer as the float "
             "reference on every row on the CPU and WebGPU; int8 cost +0.0083 ±0.0073 on the CPU "
-            "and +0.0033 ±0.0080 on WebGPU, int4 +0.0267 ±0.0222 and +0.0333 ±0.0226, each int4 "
-            "cost resolved; on CUDA on an NVIDIA A100, fp16 cost 0.0000 ±0.0050 and int4-tuned "
-            "-0.0033 ±0.0131, and the cpu-int4-tuned folder -0.0017 ±0.0135, each unresolved"
+            "and +0.0033 ±0.0080 on WebGPU, int4 +0.0267 ±0.0222 and +0.0333 ±0.0226, the CPU "
+            "int8 and each int4 cost resolved; on CUDA on an NVIDIA A100, fp16 cost 0.0000 "
+            "±0.0050 and int4-tuned -0.0033 ±0.0131, and the cpu-int4-tuned folder on that host's "
+            "CPU -0.0017 ±0.0135, each unresolved"
         ),
         "granite-4.1": (
             "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
@@ -529,7 +530,7 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "answer as the float reference on every row, int8 cost -0.0017 ±0.0057 and int4 "
             "+0.0083 ±0.0127, both unresolved; on CUDA on an NVIDIA A100, fp16 the same answer "
             "as the float reference on every row, int4-tuned 0.0000 ±0.0065, and the "
-            "cpu-int4-tuned folder 0.0000 ±0.0080, both unresolved"
+            "cpu-int4-tuned folder on that host's CPU 0.0000 ±0.0080, both unresolved"
         ),
         "functiongemma": (
             "measured through convert onnx and verify on the tool path (2026-12-25, "
@@ -538,7 +539,7 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "every row on the CPU and WebGPU; int4 cost +0.1703 ±0.0331 on the CPU and "
             "+0.1797 ±0.0342 on WebGPU, both resolved; on CUDA on an NVIDIA A100 fp16 scored as "
             "the float reference on every row and int4-tuned cost +0.0156 ±0.0130, resolved, the "
-            "cpu-int4-tuned folder the same"
+            "cpu-int4-tuned folder on that host's CPU the same"
         ),
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
@@ -1227,7 +1228,8 @@ class OnnxExportResult:
     family: str | None = None
     identity: str | None = None
     # Whether litetune reads calls of the checkpoint's family (`has_tool_path`), decided once on
-    # the identity as it was read (a snapshot path included), before `identity` is shortened.
+    # the identity as it was read (a snapshot path included), not on `identity`, which is
+    # shortened.
     tool_path: bool = False
     prompt_mode: PromptMode | None = None
     toolchain: Toolchain | None = None
@@ -2232,9 +2234,17 @@ def _write_template(
     any other family's is left as the builder (or `_close_thinking`) wrote it. The probe then
     renders it against the checkpoint's own through transformers."""
     path = staging.out / CHAT_TEMPLATE
-    if not path.is_file():
-        return
     name = ENGINE_TEMPLATE_CHECK.format(recipe=export.variant)
+    if not path.is_file():
+        if family in onnx_templates.PRELUDES or family in (
+            onnx_templates.REWRITES_IN | onnx_templates.REWRITES_DICTSORT
+        ):
+            _stop(
+                export.checks,
+                events,
+                Check.failed(name, f"the builder wrote no {CHAT_TEMPLATE} for convert to write"),
+            )
+        return
     try:
         text = path.read_bytes().decode("utf-8")
     except (OSError, ValueError) as exc:
@@ -2503,7 +2513,8 @@ def _probe(
     tools: bool = False,
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
-    that with transformers' rendering of the checkpoint's own tokenizer."""
+    that with transformers' rendering of the checkpoint's own tokenizer; then render
+    `onnx_templates.probe_cases(tools)` both ways and fail the folder on any difference."""
     name = PROBE_CHECK.format(recipe=export.variant)
     script = staging.root / PROBE_SCRIPT_NAME
     spec_path, answer = staging.root / "probe_spec.json", staging.root / "probe_answer.json"
@@ -3185,9 +3196,6 @@ def main(spec):
     })
 
 
-# Each case rendered by transformers through the checkpoint's template and by
-# onnxruntime-genai through the folder's, with its declarations: how many gave the same text
-# and the same ids, and the first that did not.
 def references(hf, cases, thinking):
     # Each case as transformers renders it through the checkpoint's template, the declarations
     # handed over as an app hands them and the thinking setting the checkpoint trained with, as
@@ -3205,7 +3213,9 @@ def references(hf, cases, thinking):
 
 
 def conversations(hf, tok, cases, refs):
-    # Each case rendered by the folder, compared with its reference, text and ids.
+    # Each case rendered by onnxruntime-genai through the folder's template, with its
+    # declarations, against transformers' render of it: how many gave the same text and the same
+    # ids, and the first that did not.
     if not cases:
         return None
     same, first = 0, None
@@ -3214,9 +3224,16 @@ def conversations(hf, tok, cases, refs):
         out = tok.apply_chat_template(
             json.dumps(case["messages"]), add_generation_prompt=case["add_generation_prompt"],
             **given)
-        ok = out == ref and [int(t) for t in tok.encode(out)] == ref_ids
+        ids = [int(t) for t in tok.encode(out)]
+        ok = out == ref and ids == ref_ids
         same += ok
-        if not ok and first is None:
+        if not ok and first is None and out == ref:
+            # The same text, other ids: where the ids part.
+            at = next((k for k in range(min(len(ids), len(ref_ids))) if ids[k] != ref_ids[k]),
+                      min(len(ids), len(ref_ids)))
+            first = {"case": i, "id_at": at, "og_ids": ids[max(0, at - 8):at + 8],
+                     "hf_ids": ref_ids[max(0, at - 8):at + 8]}
+        elif not ok and first is None:
             at = next((k for k in range(min(len(out), len(ref))) if out[k] != ref[k]),
                       min(len(out), len(ref)))
             first = {"case": i, "at": at, "og": out[max(0, at - 60):at + 60],

@@ -111,12 +111,16 @@ folder. No folder has been run in flutter_edge_ai
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
 A folder of a model trained with tool declarations takes them as onnxruntime-genai's
-`apply_chat_template(messages, tools=...)` hands them over, the same JSON `tune` was given;
+`apply_chat_template(messages, tools=...)` hands them over, the same JSON `tune` was given,
+passed as a JSON string (`tools=json.dumps(declarations)`, as `messages` is);
 its template renders them as training did. onnxruntime-genai returns text and parses no
 calls: the app reads them out of the reply by the family's call format, as verify does
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx),
 *Tool calls*). Set the tokenizer option `skip_special_tokens` to `false` before decoding:
 with the default, an LFM2-700M or LFM2.5-VL-450M reply loses its call markers.
+Template variables reach the template only as the tokenizer option `chat_template_kwargs`, a
+JSON object written as a string (`'{"enable_thinking": false}'`); a folder carries none
+([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx), *Qwen 3.5*).
 
 ## What the app has to do itself
 

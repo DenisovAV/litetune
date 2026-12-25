@@ -2695,6 +2695,9 @@ def test_probe_script_counts_a_case_whose_ids_differ(tmp_path, monkeypatch):
     got = _conv_probe(tmp_path, [_case("a"), _case("xZZ")])
     assert got["conversations"]["same"] == 1 and got["conversations"]["n"] == 2
     assert got["conversations"]["first_difference"]["case"] == 1
+    first = got["conversations"]["first_difference"]
+    # The same text, so the difference is shown where the ids part, not as two equal texts.
+    assert "og" not in first and first["og_ids"] != first["hf_ids"]
 
 
 def test_a_probe_answer_for_fewer_conversations_than_it_was_given_is_not_published(run, tmp_path):
@@ -2717,6 +2720,17 @@ def test_a_template_with_a_test_the_rewrite_cannot_write_whole_is_not_published(
     result = run_onnx_export(_request(model, tmp_path))
     assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
     assert "not in" in _detail_of(result, "onnx template engine cpu-fp32")
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_folder_without_the_template_its_family_needs_written_is_not_published(run, tmp_path):
+    # Qwen3 needs its `in` tests written; a builder that wrote no chat_template.jinja leaves
+    # nothing to write them into.
+    run.on_build = lambda out: (out / "chat_template.jinja").unlink(missing_ok=True)
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3-0.6B"), config=QWEN3_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
+    assert "wrote no chat_template.jinja" in _detail_of(result, "onnx template engine cpu-fp32")
     assert list((tmp_path / "out").iterdir()) == []
 
 

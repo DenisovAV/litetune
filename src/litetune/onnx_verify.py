@@ -44,7 +44,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, get_args
 
@@ -741,6 +741,8 @@ class OnnxToolPathBackend(ToolPathBackend):
     def _text(self) -> OnnxTextBackend:
         if self.text is None or self.text.declarations is None:
             raise ValueError("an ONNX tool-path backend needs its text backend, given declarations")
+        if self.wire is None:
+            raise ValueError("an ONNX tool-path backend needs its family's call format")
         return self.text
 
     @property
@@ -789,10 +791,11 @@ class OnnxToolPathBackend(ToolPathBackend):
             return [Generation(i, p, harness_error=ended) for i, p in enumerate(prompts)]
         self.rows["unconstrained"] = rows
         self.unavailable["constrained"] = GRAMMAR_UNAVAILABLE
-        return [
-            Generation(index=r.index, prompt=prompts[r.index], text=r.text, returncode=0)
-            for r in rows
-        ]
+        # Each row as the text path returned it -- its batch's return code and stderr kept, so a
+        # run that ended badly after its last row still says so -- with the text the calls were
+        # read from.
+        by_index = {g.index: g for g in generations}
+        return [replace(by_index[r.index], text=r.text) for r in rows]
 
 
 @dataclass

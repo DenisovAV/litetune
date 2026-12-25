@@ -203,3 +203,83 @@ def test_each_family_gets_exactly_its_macros_and_rewrites(family, macros, raw, s
     assert sorted(re.findall(r"macro (\w+)\(", written)) == sorted(macros)
     assert ("tool.function" in written) is raw
     assert (".split('</think>')" in written) is split
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{% if a == 'x' in y %}{% endif %}",
+        "{% if a != 'x' in y %}{% endif %}",
+        "{% if '' in y %}{% endif %}",
+        "{% if role in 'user,assistant' %}{% endif %}",
+        "{{ '}}' }}{% if 'x' in y %}{% endif %}",
+        "{% if 'x'in y %}{% endif %}",
+        "{% if 'x' in (y) %}{% endif %}",
+    ],
+)
+def test_a_test_minja_would_answer_otherwise_is_refused(text):
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.in_by_split(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["{% for c in 'abc' %}{{ c }}{% endfor %}", "{% if 'a' in ['a', 'b'] %}y{% endif %}"]
+)
+def test_a_literal_minja_reads_as_jinja2_does_is_left_alone(text):
+    assert onnx_templates.in_by_split(text) == (text, 0)
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {"label": 1, "Zone": 2, "time": 3},
+        {"eventDate": 1, "event_name": 2, "ID": 3, "amount": 4},
+        {"b": 1, "B": 2, "a": 3},
+        {},
+    ],
+)
+def test_a_dictsort_loop_written_over_sorted_keys_renders_as_dictsort(mapping):
+    text = (
+        "{%- for k, v in d | dictsort -%}{{ k }}={{ v }}{{ ',' if not loop.last }}"
+        "{%- for k2, v2 in {'Q': 1, 'p': 2} | dictsort %}[{{ k2 }}]{% endfor -%}{%- endfor -%}"
+    )
+    written, n = onnx_templates.dictsort_by_sort(text)
+    assert n == 2
+    assert "| dictsort" not in written
+    assert _render(written, d=mapping) == _render(text, d=mapping)
+
+
+def test_a_dictsort_in_another_shape_is_refused():
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.dictsort_by_sort("{{ d | dictsort | first }}")
+
+
+def test_only_functiongemma_gets_its_dictsort_loops_written():
+    text = "{% for k, v in d | dictsort %}{{ k }}{% endfor %}"
+    got = onnx_templates.folder_template("functiongemma", text)
+    assert got is not None
+    assert "| dictsort" not in got[0]
+    assert "1 dictsort loops written over sorted keys" in got[1]
+    assert onnx_templates.folder_template("granite-4.1", text) is None
+
+
+@pytest.mark.parametrize(
+    "value, want",
+    [(["string", "null"], "['STRING', 'NULL']"), (7, "7"), ([], "[]")],
+)
+def test_the_upper_macro_writes_a_list_and_an_integer_as_upper_does(value, want):
+    got = _render(onnx_templates.UPPER + "{{ upper(v) }}", v=value)
+    assert got == want == str(value).upper()
+
+
+@pytest.mark.parametrize("value", [True, 2.5, {"a": 1}, ["it's"], [1]])
+def test_the_upper_macro_raises_on_a_value_it_would_write_otherwise(value):
+    env = _env()
+    env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(ValueError(m))
+    with pytest.raises(ValueError, match="upper"):
+        env.from_string(onnx_templates.UPPER + "{{ upper(v) }}").render(v=value)
+
+
+def test_the_probe_declarations_hold_names_dictsort_orders_by_case():
+    names = list(onnx_templates.TOOL_DECLARATIONS[0]["function"]["parameters"]["properties"])
+    assert sorted(names) != sorted(names, key=str.lower)

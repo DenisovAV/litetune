@@ -3185,6 +3185,8 @@ def _verify_artifact(
     if isinstance(onnx_text, onnx_verify.OnnxTextBackend):
         for text in onnx_verify.limitations(onnx_text):
             run.limitation(text)
+    if isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend):
+        run.limitation(onnx_verify.CALLS_READ_BY)
     if pictures is not None:
         given_vision = candidate.engine.get("vision_backend")
         constraints = candidate.engine.get("vision_backend_constraints")

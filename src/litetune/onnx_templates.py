@@ -21,9 +21,14 @@ meet. Each is answered here in the template text alone, with nothing an app has 
   one-character `old`, the only kind these templates pass; `STRING` writes a float through
   `tojson`, which is Python's `str` for floats outside [1e15, 1e16).
 - **`'text' in a_string` is always false** (minja.hpp:1985-1988, `Value::contains` 544-557), so
-  Qwen's, LFM2's and MiniCPM5's `'</think>' in content` never strips a think block. No macro
-  reaches an operator: `in_by_split` writes each such test inside a tag as `split` does it, and
-  refuses one it cannot write whole (`not in`, or a test a filter, call or index follows).
+  Qwen3's, Qwen 3.5's, LFM2.5's and MiniCPM5's `'</think>' in content` never strips a think
+  block. No macro reaches an operator: `in_by_split` writes each such test inside a tag as `split`
+  does it, and refuses one it cannot write whole (`not in`, an empty literal, a literal on the
+  right, a comparison or a filter, call or index beside it, a tag whose string holds its end).
+- **`dictsort` is case-sensitive** (minja.hpp:3798-3808), Jinja2's is not, so FunctionGemma's
+  declarations with `Zone` beside `label` came out in another order. `dictsort_by_sort` writes
+  each such loop over the keys sorted by minja's `sort`, which lower-cases ASCII and is stable as
+  Jinja2's is; keys with upper-case letters beyond ASCII may still sort otherwise.
 
 Measured 2026-12-25 with onnxruntime-genai 0.20.0 and transformers 5.27.1 over `probe_cases`
 (lora_project/measurements/2026-12-25-onnx-every-family/multiturn/): every case rendered through
@@ -32,7 +37,8 @@ the same ids, on gemma-3-270m-it, FunctionGemma-270m-it, Qwen2.5-0.5B-Instruct, 
 Qwen3.5-0.8B and -4B, LFM2-700M, LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -2.6B,
 litetune's LFM2.5-VL template, MiniCPM5-1B, granite-4.1-3b and InternVL3-1B-hf, with thinking
 left unset. Without the `in` rewrite LFM2.5-350M and -1.2B-Thinking rendered 18 of 21 (the think
-block of an earlier turn kept), LFM2.5-2.6B 3 of 5 and Qwen3.5-0.8B 15 of 21. `convert onnx`
+block of an earlier turn kept), as did LFM2.5-1.2B-Instruct, LFM2.5-2.6B 3 of 5, and Qwen3-0.6B,
+Qwen3.5-0.8B and -4B 15 of 21; FunctionGemma without the dictsort rewrite 5 of 21. `convert onnx`
 renders the same cases against every folder it writes, so a template they do not hold for is not
 published; they are a sample of conversations, not every one an app may send.
 """
@@ -59,8 +65,17 @@ UPPER: Final = (
     "{%- set lt_upper_ns = namespace(out='') -%}{%- for c in lt_upper_text -%}"
     "{%- set lt_upper_ns.out = lt_upper_ns.out ~ {" + _ASCII_UPPER + "}.get(c, c) -%}"
     "{%- endfor -%}{{- lt_upper_ns.out -}}"
-    "{%- elif lt_upper_text is defined -%}{{- lt_upper_text | string -}}{%- endif -%}"
-    "{%- endmacro -%}\n"
+    "{%- elif lt_upper_text is not defined -%}"
+    "{%- elif lt_upper_text is sequence and lt_upper_text is not mapping -%}["
+    "{%- for lt_upper_x in lt_upper_text -%}"
+    '{%- if lt_upper_x is not string or lt_upper_x.split("\'")|length > 1 '
+    "or lt_upper_x.split('\\\\')|length > 1 -%}"
+    "{{- raise_exception('upper: a list holding something other than a plain string') -}}"
+    "{%- endif -%}'{{- upper(lt_upper_x) -}}'{{- ', ' if not loop.last -}}{%- endfor -%}]"
+    "{%- elif lt_upper_text is integer -%}{{- lt_upper_text -}}"
+    "{%- else -%}"
+    "{{- raise_exception('upper: not a string, a list of strings or an integer') -}}"
+    "{%- endif -%}{%- endmacro -%}\n"
 )
 REPLACE: Final = (
     "{#- onnxruntime-extensions' minja has no replace filter: one for a one-character old -#}\n"
@@ -85,7 +100,7 @@ _TAG: Final = re.compile(r"\{%.*?%\}|\{\{.*?\}\}", re.S)
 # a keyword or a bracket before it; the tag's end, a boolean operator, a closing bracket or a comma
 # after it. Anything else (`~`, `+`, a filter, a call, an index) binds tighter than `in` in Jinja
 # and would bind to the rewritten test here.
-_BEFORE_TEST: Final = re.compile(r"(?:\{%-?|\{\{-?|\b(?:if|elif|and|or|not)|[(,=])\s*$")
+_BEFORE_TEST: Final = re.compile(r"(?:\{%-?|\{\{-?|\b(?:if|elif|and|or|not)|[(,]|(?<![=!<>])=)\s*$")
 _AFTER_TEST: Final = re.compile(r"\s*(?:-?%\}|-?\}\}|\)|,|\b(?:or|and|else|if)\b)")
 
 
@@ -120,17 +135,32 @@ def in_by_split(text: str) -> tuple[str, int]:
     def tag(t: re.Match[str]) -> str:
         nonlocal count
         body, out, last = t.group(0), [], 0
-        for start, end in _string_spans(body):
+        spans = _string_spans(body)
+        if spans and spans[-1][1] > len(body):
+            # The tag ends inside a string, so `_TAG` cut it at a `%}` or `}}` the string holds.
+            raise UnwrittenTest(f"a tag whose string holds its own end: {body[:60]}")
+        for start, end in spans:
             if start < last:
                 continue
             literal = body[start:end]
+            if re.search(r"\bin\s*$", body[last:start]) and not re.match(r"\{%-?\s*for\b", body):
+                raise UnwrittenTest(
+                    f"a test against a string literal, which minja answers false: "
+                    f"{body[max(0, start - 12) : end]}"
+                )
             if _NOT_IN.match(body, end):
                 raise UnwrittenTest(
                     f"a `not in` test minja answers otherwise: {body[start:end + 12]}"
                 )
             m = _IN_NAME.match(body, end)
             if m is None:
+                # A list or mapping literal on the right is one minja's `in` answers as Jinja2.
+                if re.match(r"\s*in\b", body[end:]) and not re.match(r"\s*in\s*[\[{]", body[end:]):
+                    raise UnwrittenTest(f"a test in a shape not written: {body[start:end + 16]}")
                 continue
+            if end - start == 2:
+                # minja's split never ends on an empty separator (minja.hpp:2065-2077).
+                raise UnwrittenTest(f"a test of an empty string: {body[start:end + 12]}")
             if not _BEFORE_TEST.search(body, 0, start) or not _AFTER_TEST.match(body, m.end()):
                 around = body[max(0, start - 8) : m.end() + 8]
                 raise UnwrittenTest(f"a test whose neighbours bind to its parts: {around}")
@@ -146,6 +176,41 @@ def in_by_split(text: str) -> tuple[str, int]:
     return _TAG.sub(tag, text), count
 
 
+# `{% for k, v in X | dictsort %}`, the whole tag. minja's dictsort orders the keys by
+# `std::sort`, case-sensitively (minja.hpp:3798-3808); Jinja2's lower-cases them first. minja's
+# `sort` filter does lower-case ASCII and is stable (minja.hpp:3809-3845), and a for over a
+# mapping yields its keys (minja.hpp:417-423), so the keys are gathered and sorted by it.
+_DICTSORT: Final = re.compile(
+    r"\{%(-?)\s*for\s+(\w+)\s*,\s*(\w+)\s+in\s+(.+?)\s*\|\s*dictsort\s*(-?)%\}", re.S
+)
+
+
+def dictsort_by_sort(text: str) -> tuple[str, int]:
+    """`text` with each `for k, v in X | dictsort` written as a loop over X's keys sorted by
+    minja's `sort`, which orders them as Jinja2's dictsort does for ASCII keys, and how many were
+    written. Raises `UnwrittenTest` for a dictsort in any other shape."""
+    count = 0
+
+    def loop(m: re.Match[str]) -> str:
+        nonlocal count
+        left, key, value, mapping, right = m.groups()
+        keys = f"lt_dictsort_{count}"
+        count += 1
+        return (
+            f"{{%{left} set {keys} = namespace(k=[]) -%}}"
+            f"{{%- for lt_dictsort_key in ({mapping}) -%}}"
+            f"{{%- set {keys}.k = {keys}.k + [lt_dictsort_key] -%}}{{%- endfor -%}}"
+            f"{{%- for {key} in {keys}.k | sort -%}}"
+            f"{{%- set {value} = ({mapping})[{key}] {right}%}}"
+        )
+
+    out = _DICTSORT.sub(loop, text)
+    for t in _TAG.finditer(out):
+        if re.search(r"\bdictsort\b", t.group(0)):
+            raise UnwrittenTest(f"a dictsort minja orders otherwise: {t.group(0)[:80]}")
+    return out, count
+
+
 # What each family's folder template is given: the macros before it, and whether its `in` tests
 # are rewritten. Families not named here keep the template the builder copied.
 PRELUDES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
@@ -158,6 +223,7 @@ PRELUDES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "lfm2.5-vl": (REPLACE, STRING),
     }
 )
+REWRITES_DICTSORT: Final = frozenset({"functiongemma"})
 REWRITES_IN: Final = frozenset(
     {"qwen-3", "qwen-3.5", "minicpm5", "lfm2", "lfm2.5", "lfm2.5-2.6b", "lfm2.5-vl"}
 )
@@ -172,6 +238,10 @@ def folder_template(family: str | None, text: str) -> tuple[str, list[str]] | No
         out, n = in_by_split(out)
         if n:
             notes.append(f"{n} `'text' in name` tests written by split")
+    if family in REWRITES_DICTSORT:
+        out, n = dictsort_by_sort(out)
+        if n:
+            notes.append(f"{n} dictsort loops written over sorted keys")
     if preludes:
         out = "".join(preludes) + out
         names = [p.split("macro ", 1)[1].split("(", 1)[0] for p in preludes if "macro " in p]
@@ -191,8 +261,8 @@ def _fn(name: str, description: str, parameters: dict[str, Any]) -> dict[str, An
 
 # The cases the convert probe renders both ways for a family with a tool path: each of these
 # declarations, in shapes every family's declarations reader takes (every property described, no
-# empty object, lower-case types), alone and all together, over conversations with a call, its
-# response and a think block.
+# empty object, lower-case types; property names in both cases), alone and all together, over
+# conversations with a call, its response and a think block.
 TOOL_DECLARATIONS: Final = (
     _fn(
         "set_alarm",
@@ -202,6 +272,10 @@ TOOL_DECLARATIONS: Final = (
             "properties": {
                 "time": {"type": "string", "description": "HH:MM"},
                 "label": {"type": "string", "description": "which", "enum": ["work", "home"]},
+                # Names a case-sensitive sort orders otherwise than Jinja2's dictsort.
+                "Zone": {"type": "string", "description": "time zone"},
+                "eventDate": {"type": "string", "description": "day"},
+                "event_name": {"type": "string", "description": "what"},
             },
             "required": ["time"],
         },
@@ -224,7 +298,10 @@ TOOL_DECLARATIONS: Final = (
 )
 _CALL: Final = {
     "type": "function",
-    "function": {"name": "set_alarm", "arguments": {"time": "07:00", "label": "work"}},
+    "function": {
+        "name": "set_alarm",
+        "arguments": {"time": "07:00", "label": "work", "Zone": "UTC", "eventDate": "mon"},
+    },
 }
 _CALL_ESCAPED: Final = {
     "type": "function",

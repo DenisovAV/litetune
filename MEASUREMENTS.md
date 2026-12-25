@@ -6274,7 +6274,8 @@ int4 16; LFM2-700M int8 1, int4 7. Replies the call format reads as no reply: LF
 Each family's folder template, as convert writes it, rendered through onnxruntime-genai 0.20.0
 and the checkpoint's own template through transformers 5.27.1, over the conversations
 convert's probe renders: five plain ones, and for a family with a tool path sixteen more with
-declarations, calls and their responses. Thinking left unset; text and token ids compared.
+declarations (property names in both cases), calls and their responses. Thinking left unset;
+text and token ids compared.
 
 | checkpoint | conversations | same text and ids |
 |---|---|---|
@@ -6295,9 +6296,14 @@ declarations, calls and their responses. Thinking left unset; text and token ids
 | OpenGVLab/InternVL3-1B-hf | 5 | 5 |
 
 Without the rewrite of the templates' substring tests, which the runtime's engine evaluates as
-false on a string, LFM2.5-350M and LFM2.5-1.2B-Thinking gave the same render on 18 of 21,
-LFM2.5-2.6B on 3 of 5 and Qwen3.5-0.8B on 15 of 21: every difference is an earlier assistant
-turn whose think block the folder kept and transformers drops.
+false on a string, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking gave the same render on 18
+of 21, LFM2.5-2.6B on 3 of 5, and Qwen3-0.6B, Qwen3.5-0.8B and Qwen3.5-4B on 15 of 21: every
+difference is an earlier assistant turn whose think block the folder kept and transformers
+drops. FunctionGemma's template without the rewrite of its `dictsort` loops, which the runtime's
+engine orders case-sensitively, gave the same render on 5 of 21: every case with declarations
+differs, their property names in both cases (`Zone` beside `label`) coming out in another order.
+The declarations of the FunctionGemma run above have lower-case property names only, which both
+orders agree on.
 
 Decoding a reply that holds one call in the family's format with onnxruntime-genai's default
 options, which skip special tokens, drops LFM2-700M's and LFM2.5-VL-450M's call markers, and no
