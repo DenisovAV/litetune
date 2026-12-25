@@ -2773,3 +2773,16 @@ def test_the_tool_path_candidate_is_built_for_a_run_with_declarations(tmp_path):
     assert pair.rendering is not None and pair.rendering.declarations == DECLARATIONS
     text = verify_module._onnx_backends(request, None, None)
     assert isinstance(text.candidate, onnx_verify.OnnxTextBackend)
+
+
+def test_an_onnx_tool_path_carries_no_litert_lm_source_caveat():
+    from litetune.toolpath import GRAMMAR_OFF_BY_DEFAULT_IN, ToolPathBackend
+
+    assert onnx_verify.OnnxToolPathBackend.grammar_default_read_from is None
+    assert ToolPathBackend.grammar_default_read_from == GRAMMAR_OFF_BY_DEFAULT_IN
+    said: list[str] = []
+    run = types.SimpleNamespace(limitation=said.append)
+    backend = _tool_backend([CALL])
+    backend.generate(["a"])
+    verify_module._runtime_version_limitation(run, backend)
+    assert said == []

@@ -184,7 +184,7 @@ _CALL_ESCAPED: Final = {
         },
     },
 }
-TOOL_CONVERSATIONS: Final = (
+TOOL_CONVERSATIONS: Final[tuple[tuple[list[dict[str, Any]], bool], ...]] = (
     ([{"role": "user", "content": "Wake me at 7"}], True),
     (
         [

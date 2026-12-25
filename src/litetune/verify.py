@@ -136,7 +136,6 @@ from litetune.toolpath import (
     DISAGREEING_MODES,
     GRAMMAR_HELPED,
     GRAMMAR_HURT,
-    GRAMMAR_OFF_BY_DEFAULT_IN,
     ToolPathBackend,
     ToolPathRow,
 )
@@ -527,7 +526,7 @@ def _score_tool_path(
             if isinstance(grammar, Difference)
             else {}
         ),
-        "default_established_on": GRAMMAR_OFF_BY_DEFAULT_IN,
+        "default_established_on": backend.grammar_default_read_from,
     }
     # Only the grammar-on run can be unmeasured here: without the grammar-off
     # one nothing is scored.
@@ -634,11 +633,12 @@ def _runtime_version_limitation(run: Any, backend: ToolPathBackend) -> None:
     At the first exit a tool-path run can take, not at scoring: a reply worded
     differently is exactly what ends a run at liveness.
     """
-    if backend.runtime_version != GRAMMAR_OFF_BY_DEFAULT_IN:
+    read_from = backend.grammar_default_read_from
+    if read_from is not None and backend.runtime_version != read_from:
         run.limitation(
             "that the runtime leaves constrained decoding off unless an application enables it, "
             "and the log sentences a missing reply's kind is read from, were read from litert-lm "
-            f"{GRAMMAR_OFF_BY_DEFAULT_IN}'s source; this run used "
+            f"{read_from}'s source; this run used "
             f"{backend.runtime_version or 'a version it could not name'}, where they were not "
             "checked, so calling the grammar-off run the default is an assumption here, and a "
             "reply the runtime words differently leaves its mode unmeasured rather than scored"

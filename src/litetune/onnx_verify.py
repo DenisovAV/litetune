@@ -733,6 +733,7 @@ class OnnxToolPathBackend(ToolPathBackend):
     # The family's call format (`models.wire_format_for(...).name`).
     wire: str | None = None
     name = "onnxruntime-genai tool path"
+    grammar_default_read_from = None
 
     def _text(self) -> OnnxTextBackend:
         if self.text is None or self.text.declarations is None:

@@ -53,7 +53,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from litetune import devices, envs
 from litetune.evaluate import (
@@ -1150,6 +1150,10 @@ class ToolPathBackend:
     runtime_versions: list[str | None] = field(default_factory=list, init=False)
 
     name = "litert-lm tool path"
+    # The runtime version whose source says the grammar is off unless an application enables
+    # it, and words the log sentences a missing reply's kind is read from; `None` for a runtime
+    # with no grammar built from declarations and no log read.
+    grammar_default_read_from: ClassVar[str | None] = GRAMMAR_OFF_BY_DEFAULT_IN
 
     @property
     def model_ref(self) -> str:
