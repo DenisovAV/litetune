@@ -47,7 +47,8 @@ not one of those: rounding to nearest in its place would ship a worse
 file than the same command makes on a machine that finishes. Such a step is `GPTQ_UNFINISHED`,
 and the recipe is not exported at all (`export.export_recipe`). By default the step has no time
 limit (`export.ExportRequest.gptq_timeout_s`); it reports each decoder layer as it finishes
-(`GptqProgressWatcher`), so a long one is seen to move.
+(`GptqProgressWatcher`), so a long one is seen to move. A step an earlier attempt of the same
+convert finished, with the same inputs, is not run again (`int4_resume`).
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from litetune import envs, models
+from litetune import envs, int4_resume, models, owned
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -695,6 +696,13 @@ class Int4Weights:
     report_path: Path | None = None
     returncode: int | None = None
     stderr_tail: str = ""
+    # The store entry the step ran in or was taken from (`int4_resume`), and its key and
+    # completion record's sha256 where the result is recorded there; `reused`: taken from an
+    # earlier attempt, not run. `kept`: the entries a convert clears when it ends (`settle`).
+    resume_key: str | None = None
+    resume_record: str | None = None
+    reused: bool = False
+    kept: tuple[Path, ...] = ()
 
     @property
     def gptq(self) -> bool:
@@ -746,7 +754,21 @@ class Int4Weights:
             "tuning": report.get("tuning"),
             "returncode": self.returncode,
             "stderr_tail": self.stderr_tail or None,
+            # Where a rerun finds this result (`int4_resume`), and whether it came from an
+            # earlier attempt rather than this one.
+            "resume": (
+                {"key": self.resume_key, "reused": self.reused}
+                if self.resume_key is not None
+                else None
+            ),
         }
+
+
+def reused_said(weights: Int4Weights) -> str:
+    """What a passed check adds where GPTQ's result was taken from an earlier attempt."""
+    if not weights.reused or weights.resume_key is None:
+        return ""
+    return f"; GPTQ's result reused from an earlier attempt (key {weights.resume_key[:12]})"
 
 
 def rounded_limitation(reason: str) -> str:
@@ -872,7 +894,7 @@ def run_gptq(
     env: envs.StageEnv,
     model: str,
     source: CalibrationSource,
-    work: Path,
+    work: Path | None,
     *,
     rendering: dict[str, Any],
     untie_head: bool,
@@ -886,8 +908,14 @@ def run_gptq(
     dense: tuple[str, ...] = (),
     record_of: str | None = None,
     base_model: str | None = None,
+    store: int4_resume.Store | None = None,
 ) -> Int4Weights:
     """Run the GPTQ script in `env` on `model`; the checkpoint lands in `work/checkpoint`.
+
+    `store`: where a step that can be resumed (`model` a folder) runs instead of `work`, in
+    its entry (`int4_resume`); a step an earlier attempt finished there with the same inputs is
+    not run again, and its result says so (`Int4Weights.reused`). `work` None: a new folder of
+    the store's output folder (`owned.fresh_dir`) where the step cannot be resumed.
 
     `grid`: `LITERT_GRID`, the on-grid float checkpoint `convert litertlm` exports; or
     `ONNX_GRID`, the decoder layers' codes, scales and zero points in blocks of `block` (the
@@ -938,6 +966,36 @@ def run_gptq(
         if problem is not None:
             return unfinished(problem, source)
         may_generate = False
+    fields: dict[str, Any] = {
+        "source": source,
+        "rendering": rendering,
+        "untie_head": untie_head,
+        "keep_tied_head": keep_tied_head,
+        "may_generate": may_generate,
+        "grid": grid,
+        "block": block,
+        "dense": dense,
+        "pictures": pictures,
+        "audio": audio,
+        "auto_model": loader_fields(trained, base_model),
+    }
+    key = None
+    try:
+        if store is not None and (folder := int4_resume.local_model(model)) is not None:
+            # A step that can be resumed runs in its entry of the store, keyed by everything
+            # that decides its result; one an earlier attempt finished is taken as it is. Only
+            # whole: a resume inside the layer loop would need every calibration row's hidden
+            # state after each layer, which each next layer is solved on.
+            key = gptq_key(fields, model=folder, rows=source.path, trained=trained)
+            if (record := int4_resume.completed(store, key)) is not None:
+                return _reused(store, key, record, source, events)
+            work = int4_resume.open_entry(store, key)
+        elif work is None:
+            if store is None:
+                raise ValueError("run_gptq needs a work folder or a store")
+            work = owned.fresh_dir(store.root, WORK_DIR_NAME, "run.")
+    except OSError as exc:  # owned.OwnedPathError among them: a link is refused, not followed
+        return unfinished(f"the GPTQ step could not be set up: {exc}", source)
     checkpoint = work / CHECKPOINT_DIR_NAME
     script = work / "litetune_gptq.py"
     spec = work / "gptq_spec.json"
@@ -950,20 +1008,10 @@ def run_gptq(
         _write_spec(
             spec,
             model=model,
-            source=source,
             work=work,
             checkpoint=checkpoint,
-            rendering=rendering,
-            untie_head=untie_head,
-            keep_tied_head=keep_tied_head,
             progress_out=progress_out,
-            may_generate=may_generate,
-            grid=grid,
-            block=block,
-            dense=dense,
-            pictures=pictures,
-            audio=audio,
-            auto_model=loader_fields(trained, base_model),
+            **fields,
         )
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be set up: {exc}", source)
@@ -982,10 +1030,78 @@ def run_gptq(
         )
         with watcher:
             weights = _run(env, script, spec, result, checkpoint, source, timeout, environ, grid)
+        if store is not None and key is not None:
+            weights.kept = (work,)
+            if weights.gptq:
+                weights = _published(store, key, work, weights)
     finally:
         if (weights is None or not weights.gptq) and checkpoint.exists():
             shutil.rmtree(checkpoint, ignore_errors=True)
     return weights
+
+
+def gptq_key(fields: Mapping[str, Any], *, model: Path, rows: Path | None, trained: str) -> str:
+    """The store key of a GPTQ step with `run_gptq`'s spec `fields` (`_spec_dict`): the spec as
+    the script reads it, but for the paths of its own folder (named relative to it) and of the
+    model (a repaired copy is a new folder each run), whose files' content is hashed instead."""
+    spec = _spec_dict(
+        model="",
+        work=Path("."),
+        checkpoint=Path(CHECKPOINT_DIR_NAME),
+        progress_out=None,
+        **fields,
+    )
+    del spec["model"]
+    return int4_resume.gptq_key(
+        spec, model=model, rows=rows, script=gptq_script(), core=CORE_FILE, trained=trained
+    )
+
+
+def _published(store: int4_resume.Store, key: str, work: Path, weights: Int4Weights) -> Int4Weights:
+    """`weights`, with the completion record of its entry written. One that cannot be written
+    leaves a result that is not resumed, said in the log: the step's answer stands."""
+    names = [CHECKPOINT_DIR_NAME, REPORT_NAME]
+    if (work / GENERATED_NAME).is_file():
+        names.append(GENERATED_NAME)
+    try:
+        weights.resume_record = int4_resume.publish(store, key, work, names)
+    except OSError:
+        logger.exception("GPTQ's result in %s was not recorded for a rerun to reuse", work)
+        return weights
+    weights.resume_key = key
+    return weights
+
+
+def _reused(
+    store: int4_resume.Store,
+    key: str,
+    record: str,
+    source: CalibrationSource,
+    events: EventStream | None,
+) -> Int4Weights:
+    """The result an earlier attempt's GPTQ step left in its entry for `key`."""
+    entry = store.entry(key)
+    result = entry / REPORT_NAME
+    try:
+        report = json.loads(result.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return unfinished(f"the GPTQ step's report {result} could not be read: {exc}", source)
+    if not isinstance(report, dict) or report.get("method") != GPTQ:
+        return unfinished(f"the GPTQ step's report {result} is not a GPTQ result", source)
+    if events is not None:
+        events.note(f"int4: GPTQ's result reused from an earlier attempt (key {key[:12]})")
+    return Int4Weights(
+        method=GPTQ,
+        calibration=source,
+        checkpoint=entry / CHECKPOINT_DIR_NAME,
+        report=report,
+        report_path=result,
+        returncode=0,
+        resume_key=key,
+        resume_record=record,
+        reused=True,
+        kept=(entry,),
+    )
 
 
 def _set_up(
@@ -1078,38 +1194,75 @@ def _write_spec(
 ) -> None:
     spec.write_text(
         json.dumps(
-            {
-                "model": str(model),
-                "data": str(source.path) if source.path is not None else None,
-                "generate": (
-                    GENERATE | {"out": str(work / GENERATED_NAME)}
-                    if source.origin == SELF_GENERATED or may_generate
-                    else None
-                ),
-                "out": str(checkpoint),
-                "rows": CALIBRATION_ROWS,
-                "min_rows": MIN_ROWS,
-                "seed": SEED,
-                "max_tokens": MAX_TOKENS,
-                "batch": BATCH,
-                "rendering": rendering,
-                # Rows with a picture: the spec they were trained with, and the directory their
-                # `image` paths are relative to (the split's, as `tune` reads it). Only for a
-                # checkpoint `tune` trained on pictures; a text one's spec is what it was.
-                **picture_fields(pictures, source.path),
-                # Rows with an audio clip, as for pictures (`checkpoint_audio`).
-                **audio_fields(audio, source.path),
-                "untie_head": untie_head,
-                "keep_tied_head": keep_tied_head,
-                "progress_out": str(progress_out) if progress_out is not None else None,
-                "grid": grid,
-                "block": block,
-                "dense": list(dense),
-                **(auto_model if auto_model is not None else loader_fields(str(model))),
-            }
+            _spec_dict(
+                model=model,
+                source=source,
+                work=work,
+                checkpoint=checkpoint,
+                rendering=rendering,
+                untie_head=untie_head,
+                keep_tied_head=keep_tied_head,
+                progress_out=progress_out,
+                may_generate=may_generate,
+                grid=grid,
+                block=block,
+                dense=dense,
+                pictures=pictures,
+                audio=audio,
+                auto_model=auto_model,
+            )
         ),
         encoding="utf-8",
     )
+
+
+def _spec_dict(
+    *,
+    model: str,
+    source: CalibrationSource,
+    work: Path,
+    checkpoint: Path,
+    rendering: dict[str, Any],
+    untie_head: bool,
+    keep_tied_head: bool,
+    progress_out: Path | None,
+    may_generate: bool = False,
+    grid: str = LITERT_GRID,
+    block: int = ONNX_BLOCK,
+    dense: tuple[str, ...] = (),
+    pictures: dict[str, Any] | None = None,
+    audio: dict[str, Any] | None = None,
+    auto_model: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "model": str(model),
+        "data": str(source.path) if source.path is not None else None,
+        "generate": (
+            GENERATE | {"out": str(work / GENERATED_NAME)}
+            if source.origin == SELF_GENERATED or may_generate
+            else None
+        ),
+        "out": str(checkpoint),
+        "rows": CALIBRATION_ROWS,
+        "min_rows": MIN_ROWS,
+        "seed": SEED,
+        "max_tokens": MAX_TOKENS,
+        "batch": BATCH,
+        "rendering": rendering,
+        # Rows with a picture: the spec they were trained with, and the directory their
+        # `image` paths are relative to (the split's, as `tune` reads it). Only for a
+        # checkpoint `tune` trained on pictures; a text one's spec is what it was.
+        **picture_fields(pictures, source.path),
+        # Rows with an audio clip, as for pictures (`checkpoint_audio`).
+        **audio_fields(audio, source.path),
+        "untie_head": untie_head,
+        "keep_tied_head": keep_tied_head,
+        "progress_out": str(progress_out) if progress_out is not None else None,
+        "grid": grid,
+        "block": block,
+        "dense": list(dense),
+        **(auto_model if auto_model is not None else loader_fields(str(model))),
+    }
 
 
 def _run(

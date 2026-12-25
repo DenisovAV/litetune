@@ -46,7 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, int4_gptq
+from litetune import envs, int4_gptq, int4_resume
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 
@@ -218,8 +218,13 @@ def run_tune(
     target: str = int4_gptq.LITERT_GRID,
     record_of: str | None = None,
     base_model: str | None = None,
+    store: int4_resume.Store | None = None,
 ) -> int4_gptq.Int4Weights:
     """Tune GPTQ's weights (`gptq`, a GPTQ result with its checkpoint) on the GPU.
+
+    `store`: where GPTQ's result is recorded for a rerun (`gptq.resume_record`), the tuning runs
+    in an entry of the store in place of `work`, saves its state there at each check, and in a
+    rerun continues from the last one saved (`int4_resume`); its record says from which step.
 
     `target`: the grid GPTQ was run on (`int4_gptq.LITERT_GRID`, or `ONNX_GRID`, whose result is
     one file, `TUNED_ONNX_NAME`, for `int4_onnx` to write into the builder's graph).
@@ -234,9 +239,6 @@ def run_tune(
     trained on pictures is tuned on rows with their pictures or not at all, as GPTQ was.
     """
     assert gptq.gptq and gptq.checkpoint is not None and gptq.report_path is not None
-    out = work / CHECKPOINT_NAME
-    result = work / REPORT_NAME
-    progress_out = work / PROGRESS_FILE_NAME if events is not None else None
     report = gptq.report or {}
     data = (
         report.get("generated", {}).get("file")
@@ -268,40 +270,67 @@ def run_tune(
         problem = check(trained, rows)
         if problem is not None:
             return int4_gptq.unfinished(problem, gptq.calibration)
+    fields: dict[str, Any] = {
+        "mode": "tune",
+        "data": data,
+        # How training rendered a row (`int4_gptq.rendering_of`), as GPTQ was given it; a
+        # file of rows the model wrote is rendered by its chat template, as GPTQ did.
+        "rendering": (
+            rendering | {"runtime_rendered": True}
+            if isinstance(report.get("generated"), dict)
+            else rendering
+        ),
+        "settings": tuning_spec(device_setting),
+        "target": target,
+        # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
+        # GPTQ calibrated on them, and loaded with the family's own class.
+        **int4_gptq.picture_fields(pictures, data),
+        # Likewise for one trained on audio clips (`int4_gptq.checkpoint_audio`).
+        **int4_gptq.audio_fields(audio, data),
+        **int4_gptq.loader_fields(trained, base_model),
+    }
+    resume: dict[str, Any] = {}
+    kept = gptq.kept
     try:
+        if store is not None and gptq.resume_record is not None:
+            # GPTQ's result is recorded in the store: the tuning runs in an entry of its own,
+            # keyed by that record and its spec, and resumes from the state its last check
+            # saved there in an earlier attempt.
+            key = int4_resume.tune_key(
+                gptq.resume_record, fields, script=tune_script(), core=int4_gptq.CORE_FILE
+            )
+            work = int4_resume.tune_entry(store, key)
+            kept = (*kept, work)
+            resume = {"resume_state": str(work / int4_resume.STATE_NAME), "resume_key": key}
+            if int4_resume.saved_state(store, work) is not None and events is not None:
+                events.note(
+                    f"int4-tuned: resuming from the state an earlier attempt saved ({key[:12]})"
+                )
+        out = work / CHECKPOINT_NAME
+        result = work / REPORT_NAME
+        progress_out = work / PROGRESS_FILE_NAME if events is not None else None
         if out.exists():
             shutil.rmtree(out)
         progress_out = fresh_progress_file(progress_out) if progress_out is not None else None
         script, spec = _write(
             work,
             {
-                "mode": "tune",
+                **fields,
                 "model": str(model),
                 "gptq_checkpoint": str(gptq.checkpoint),
                 "gptq_report": str(gptq.report_path),
-                "data": data,
-                # How training rendered a row (`int4_gptq.rendering_of`), as GPTQ was given it; a
-                # file of rows the model wrote is rendered by its chat template, as GPTQ did.
-                "rendering": (
-                    rendering | {"runtime_rendered": True}
-                    if isinstance(report.get("generated"), dict)
-                    else rendering
-                ),
                 "out": str(out),
-                "settings": tuning_spec(device_setting),
                 "progress_out": str(progress_out) if progress_out is not None else None,
-                "target": target,
-                # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
-                # GPTQ calibrated on them, and loaded with the family's own class.
-                **int4_gptq.picture_fields(pictures, data),
-                # Likewise for one trained on audio clips (`int4_gptq.checkpoint_audio`).
-                **int4_gptq.audio_fields(audio, data),
-                **int4_gptq.loader_fields(trained, base_model),
+                **resume,
             },
         )
         result.unlink(missing_ok=True)
-    except OSError as exc:
-        return int4_gptq.unfinished(f"the tuning step could not be set up: {exc}", gptq.calibration)
+    except OSError as exc:  # owned.OwnedPathError among them: a link is refused, not followed
+        failed = int4_gptq.unfinished(
+            f"the tuning step could not be set up: {exc}", gptq.calibration
+        )
+        failed.kept = kept
+        return failed
     if events is not None:
         limit = "no time limit" if timeout is None else f"at most {timeout} s"
         events.note(f"int4-tuned: tuning GPTQ's scales and norms on the GPU ({limit})")
@@ -314,6 +343,7 @@ def run_tune(
     try:
         with watcher:
             weights = _run(env, script, spec, result, out, gptq, timeout, target)
+        weights.kept = kept
     finally:
         if (weights is None or not weights.gptq) and out.exists():
             shutil.rmtree(out, ignore_errors=True)
@@ -392,6 +422,11 @@ def tuning_said(report: Mapping[str, Any] | None) -> str:
         f"{said.get('norms')} norms, {said.get('biases')} biases): KL to the float model on "
         f"the {said.get('choose_rows')} held-back rows that chose the step, "
         f"{said.get('kl_before'):.5f} before, {said.get('kl_after'):.5f} after"
+        + (
+            f", resumed from step {said['resumed_from_step']} of an earlier attempt"
+            if said.get("resumed_from_step") is not None
+            else ""
+        )
         + (
             f", with {', '.join(said['student_in_float'])} in float as the tuning computed them"
             if said.get("student_in_float")
@@ -652,8 +687,42 @@ def gained(before, after, min_gain):
     return after <= before * (1 - min_gain)
 
 
+def save_state(torch, path, state):
+    """`state` saved to `path` by `torch.save` into a new file beside it, flushed to disk, then
+    renamed over it: a kill leaves the state of the last check or of the one before, whole."""
+    import os
+    import tempfile
+
+    path = Path(path)
+    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=".litetune-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            torch.save(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def load_state(torch, resume):
+    """The state an earlier attempt saved at `resume["path"]`, or None where there is none. One
+    saved for another key is refused: the host keys the folder, so it is not this tuning's."""
+    path = Path(resume["path"])
+    if not path.is_file():
+        return None
+    state = torch.load(str(path), map_location="cpu", weights_only=True)
+    if state.get("key") != resume["key"]:
+        raise ValueError("the tuning state at %s was saved for another tuning" % path)
+    return state
+
+
 def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="litert",
-              report=None):
+              report=None, resume=None):
     """Tune the int4 `weights` of `model` to its own float outputs.
 
     `model`: the float model, with the language model's modules on the GPU and its embedding
@@ -666,6 +735,12 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
     filled in as the step goes, so a caller has it either way. `target` "onnx" (blocks of
     `int4_gptq.ONNX_BLOCK` with zero points, MatMulNBits' int8 input simulated): `weights` and
     the scales returned are {name: (codes, scales, zero points)}.
+
+    `resume`, where given, is {"path", "key"}: the state at each check -- the parameters, the
+    best step's, the checks, the optimizer's moments, the row order and its generator -- is saved
+    there (`save_state`), and a state found there when the tuning starts is continued from, so
+    that the result is the one an uninterrupted run gives; the record says from which step
+    ("resumed_from_step"). GPTQ's weights and the rows are the caller's, as they were.
     """
     import math
 
@@ -732,19 +807,49 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         if value < best["kl"]:
             best.update(kl=value, step=step, params=[p.detach().cpu().clone() for p in params])
 
+    def save(phase, i, done, order, generator, optimizer):
+        if resume is None:
+            return
+        save_state(torch, resume["path"], {
+            "key": resume["key"], "phase": phase, "i": i, "done": done, "order": list(order),
+            "generator": generator.get_state(), "optimizer": optimizer.state_dict(),
+            "params": [p.detach().cpu().clone() for p in params],
+            "best": dict(best), "checks": checks, "elapsed": time.time() - started,
+        })
+
+    saved = load_state(torch, resume) if resume is not None else None
     try:
-        check(0)
+        if saved is None:
+            check(0)
+        else:
+            checks.extend(saved["checks"])
+            best.update(saved["best"])
+            started -= saved["elapsed"]
+            record["resumed_from_step"] = saved["done"] + saved["i"]
         if best["params"] is None:
             raise NotTuned(f"the KL to the float model on {len(choose)} held-back rows is not a "
                            f"number before tuning ({checks[0][1]})")
         generator = torch.Generator().manual_seed(settings["seed"])
         order, done, stopped = [], 0, None
-        for steps, rate in settings["phases"]:
+        start_phase, start_i = 0, 0
+        if saved is not None:
+            generator.set_state(saved["generator"])
+            order, done = list(saved["order"]), saved["done"]
+            start_phase, start_i = saved["phase"], saved["i"]
+            if start_i == settings["phases"][start_phase][0]:
+                # Saved at the check that ended its phase: the next one starts from the best.
+                done, start_phase, start_i = done + start_i, start_phase + 1, 0
+        for phase, (steps, rate) in enumerate(settings["phases"]):
+            if phase < start_phase:
+                continue
+            mid = saved is not None and phase == start_phase and start_i > 0
             with torch.no_grad():
-                for p, v in zip(params, best["params"]):
+                for p, v in zip(params, saved["params"] if mid else best["params"]):
                     p.copy_(v.to(device))
             optimizer = torch.optim.AdamW(params, lr=rate, weight_decay=0, betas=(0.9, 0.95))
-            for i in range(1, steps + 1):
+            if mid:
+                optimizer.load_state_dict(saved["optimizer"])
+            for i in range(start_i + 1 if mid else 1, steps + 1):
                 for group in optimizer.param_groups:
                     cosine = 0.5 * (1 + math.cos(math.pi * i / steps))
                     group["lr"] = rate * (0.05 + 0.95 * cosine) * min(1.0, i / 10)
@@ -763,6 +868,7 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
                 optimizer.step()
                 if i % settings["check_every"] == 0 or i == steps:
                     check(done + i)
+                    save(phase, i, done, order, generator, optimizer)
             done += i
             if stopped:
                 break
@@ -1070,9 +1176,13 @@ def tune_main(spec, result_path):
                        tuning=record)
         if not (pictures or clips):
             rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
+        # The state an earlier attempt saved at its last check, and where this one saves its
+        # own (`int4_resume`): the host names the file only where GPTQ's result is the same.
+        resume = ({"path": spec["resume_state"], "key": spec["resume_key"]}
+                  if spec.get("resume_state") else None)
         scales, normed, biases, record = tune_int4(
             torch, np, core, model, rows, weights, norms, settings,
-            target, record)
+            target, record, resume=resume)
     except NotTuned as exc:
         not_tuned(str(exc))
     except RuntimeError as exc:
