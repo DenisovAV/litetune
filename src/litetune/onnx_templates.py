@@ -40,8 +40,8 @@ LFM2.5-VL template, MiniCPM5-1B, granite-4.1-3b and InternVL3-1B-hf, with thinki
 Without the `in` rewrite LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -1.2B-JP rendered 18
 of 21 (the think block of an earlier turn kept), LFM2.5-2.6B 3 of 5, and LFM2.5-230M, Qwen3-0.6B
 and -1.7B, Qwen3.5-0.8B, -2B and -4B 15 of 21; FunctionGemma without the dictsort rewrite 5 of
-21. `convert onnx` renders the same cases against every folder it writes, so a template they do not hold for is not
-published; they are a sample of conversations, not every one an app may send.
+21. `convert onnx` renders the same cases against every folder it writes, so a template they do
+not hold for is not published; they are a sample of conversations, not every one an app may send.
 """
 
 from __future__ import annotations
