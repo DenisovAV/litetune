@@ -424,6 +424,12 @@ List<StyleRule> repoMarkdownStyles(String body) => [
     backgroundColor: Brand.surface,
     padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
   ),
+  // Inline code in prose, `<|im_start|>user\n<|im_end|>…` or a class name,
+  // has no space to break at; it breaks anywhere rather than widen the page
+  // on a phone. In a table it stays whole: the table scrolls.
+  css(
+    '$body p code, $body li code',
+  ).styles(raw: const {'overflow-wrap': 'anywhere'}),
   // A fenced block is a command a reader copies: it scrolls on its own
   // rather than wrapping, because a wrapped shell line is a different line.
   css('$body pre').styles(

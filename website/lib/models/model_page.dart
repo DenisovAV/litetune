@@ -350,7 +350,14 @@ class ModelPage extends StatelessComponent {
       color: Brand.body,
       fontSize: 1.05.rem,
       margin: Margin.zero,
-      raw: const {'line-height': '1.65', 'max-width': '62ch'},
+      // A checkpoint id such as `nvidia/gr00t17-lerobot-libero_spatial-640`
+      // has no space to break at; it breaks anywhere rather than widen the
+      // page on a phone.
+      raw: const {
+        'line-height': '1.65',
+        'max-width': '62ch',
+        'overflow-wrap': 'anywhere',
+      },
     ),
     css('.model-page-what code').styles(
       fontFamily: Brand.fontMono,
