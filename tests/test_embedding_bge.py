@@ -502,6 +502,8 @@ class FakeExport:
     fail: dict[str, str] = field(default_factory=dict)
     stop: str | None = None
     leak: str | None = None
+    # A path the script's record of each precision carries, as a rules file's would.
+    recipe_path: str | None = None
     specs: list[dict[str, Any]] = field(default_factory=list)
     envs_run: list[str] = field(default_factory=list)
     # Whether gptq_core.py sat beside each script when it ran.
@@ -537,7 +539,7 @@ class FakeExport:
                     "ok": True,
                     "parity": {"rows": 3, "finite": True, "cos_min": least, "cos_mean": least},
                     "audit": {},
-                    "recipe": {},
+                    "recipe": {} if self.recipe_path is None else {"quantizer": self.recipe_path},
                     "bytes": len(body),
                     "seconds": 0.1,
                 }
@@ -1004,3 +1006,28 @@ def test_the_gptq_groups_are_every_fully_connected_weight_of_a_layer_once():
     assert groups[0] == ("query", "key", "value")
     flat = [name for group in groups for name in group]
     assert sorted(flat) == ["attn_out", "inter", "key", "out", "query", "value"]
+
+
+def test_a_report_that_would_name_a_home_path_is_not_published(export, tmp_path):
+    export.recipe_path = str(Path.home() / "rules" / "weight_only_wf16_afp32.json")
+    result = _export(tmp_path, recipes=("fp16",))
+    assert result.outcome is Outcome.FAILED
+    assert "would name a local path" in json.dumps(result.checks.as_dict())
+    assert not (tmp_path / "out" / "fp16").exists()
+
+
+@pytest.mark.parametrize("fmt", ["onnx", "litertlm"])
+def test_no_written_file_names_the_home_or_working_folders(export, tmp_path, fmt):
+    result = _export(tmp_path, fmt)
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    needles = [str(Path.home()).encode(), str(tmp_path).encode()]
+    written = [p for p in (tmp_path / "out").rglob("*") if p.is_file()]
+    assert written
+    for path in written:
+        assert not [n for n in needles if n in path.read_bytes()], path
+
+
+def test_the_litert_script_records_a_rules_file_by_its_name_only():
+    source = embedding_encoder.export_script("litertlm")
+    assert '"quantizer": Path(argument).name if argument else None' in source
+    assert '"quantizer": argument,' not in source

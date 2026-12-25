@@ -1290,7 +1290,10 @@ def main():
                 check = parity(np, got, ref, spec["parity_floors"][recipe])
                 answer["recipes"][recipe] = {
                     "ok": True, "parity": check, "audit": audit,
-                    "recipe": {"quantizer": argument, "name": spec["recipe_names"][recipe],
+                    # A rules file by its name: its path is this machine's, and the report
+                    # is published.
+                    "recipe": {"quantizer": Path(argument).name if argument else None,
+                               "name": Path(spec["recipe_names"][recipe]).name,
                                "gptq": gptq,
                                "signatures": spec["signatures"],
                                "prefer_activation_type": spec["activation_type"],
@@ -1652,7 +1655,19 @@ def _publish(
             artifact.stat().st_size,
             digests.as_dict(),
         )
-        (staged / REPORT_NAME).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        text = json.dumps(report, indent=2) + "\n"
+        # The report is published too: searched as the files are (`folder_digests` skips it).
+        named = sorted({n.decode("utf-8", "replace") for n in needles if n in text.encode()})
+        if named:
+            _add(
+                result,
+                events,
+                Check.failed(
+                    name, f"{REPORT_NAME} would name a local path: {named}", observed=named
+                ),
+            )
+            return
+        (staged / REPORT_NAME).write_text(text, encoding="utf-8")
         target = request.dir_for(recipe)
         how = rename_no_replace(staged, target)
     except (OSError, FileExistsError) as exc:
