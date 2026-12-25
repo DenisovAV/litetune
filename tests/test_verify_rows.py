@@ -224,23 +224,33 @@ def test_without_the_flag_nothing_is_written_and_the_manifest_has_no_rows_entry(
     assert [p.name for p in tmp_path.iterdir()] == ["heldout.jsonl"]
 
 
-def test_a_run_that_ends_before_scoring_says_why_there_are_no_rows(write_split, tmp_path):
+def test_a_run_that_ends_at_liveness_writes_the_rows_it_ran_unscored(write_split, tmp_path):
+    # Which rows came back empty is what a reader needs to find why; the manifest names only
+    # the count. The reference never ran, so nothing is scored and its side is null.
     rows = text_rows(10)
+    texts = [r["target"] for r in rows]
+    # Row 7 is empty after decoding: a turn terminator and nothing else.
+    texts[3], texts[7] = "", "<end_of_turn>"
     dump = tmp_path / "rows.jsonl"
     result = _run(
         write_split,
         rows,
-        FakeBackend(texts=[""]),
+        FakeBackend(texts=texts),
         FakeBackend(model="org/reference", texts=[r["target"] for r in rows]),
         dump,
         scorer="exact-text",
     )
 
     assert result.status is Status.FAILED_SMOKE
-    assert not dump.exists()
+    lines = _lines(dump)
+    assert [line["index"] for line in lines] == list(range(10))
+    assert [i for i, line in enumerate(lines) if line["candidate"]["empty"]] == [3, 7]
+    assert [line["candidate"]["text"] for line in lines] == texts
+    assert all(line["reference"] is None and line["candidate_wrong"] is None for line in lines)
     block = result.manifest["rows_file"]
-    assert block["written"] is False
-    assert "failed_smoke before both sides were scored" in block["reason"]
+    assert block["written"] is True
+    assert (block["rows"], block["candidate_scored"], block["candidate_wrong"]) == (10, 0, 0)
+    assert "none scored" in verify_rows.pointer(block)
 
 
 # -- never over a file, never half a file ------------------------------------------
