@@ -56,9 +56,10 @@ RAW_TOOLS: Final = (
     "unchanged -#}\n"
 )
 _ASCII_UPPER: Final = ",".join(f"'{c}':'{c.upper()}'" for c in string.ascii_lowercase)
-# The characters Python's repr writes as they are inside a single-quoted string: printable ASCII
-# but the quote and the backslash. A list element holding any other is refused, since Jinja2's
-# upper on a list upper-cases the list's repr, which escapes it.
+# The characters a list element may hold for the macro to write what Jinja2's upper writes, which
+# upper-cases the list's repr: printable ASCII but the quote and the backslash. repr escapes a
+# control character and the backslash and changes its quotes for a quote, and upper here changes
+# only ASCII letters, so an element holding any other character is refused.
 _REPR_PLAIN: Final = ",".join(f"'{chr(c)}':1" for c in range(0x20, 0x7F) if chr(c) not in "'\\")
 # minja sets a macro's arguments on the context the macro was defined in (minja.hpp:1532-1552),
 # where the template's own variables and an app's `chat_template_kwargs` also live: the names are
@@ -74,7 +75,7 @@ UPPER: Final = (
     "{%- for lt_upper_x in lt_upper_text -%}"
     "{%- set lt_upper_ok = namespace(v=lt_upper_x is string) -%}"
     "{%- if lt_upper_ok.v -%}{%- for c in lt_upper_x -%}"
-    "{%- if {" + _REPR_PLAIN + "}.get(c) is none -%}{%- set lt_upper_ok.v = false -%}{%- endif -%}"
+    "{%- if {" + _REPR_PLAIN + "}.get(c, 0) == 0 -%}{%- set lt_upper_ok.v = false -%}{%- endif -%}"
     "{%- endfor -%}{%- endif -%}"
     "{%- if not lt_upper_ok.v -%}"
     "{{- raise_exception('upper: a list holding something other than a plain string') -}}"
@@ -214,11 +215,17 @@ def dictsort_by_sort(text: str) -> tuple[str, int]:
         keys = f"lt_dictsort_{count}"
         count += 1
         return (
-            f"{{%{left} set {keys} = namespace(k=[]) -%}}"
+            # The pairs are built before the loop runs, as dictsort builds them: minja gives a
+            # macro call no scope of its own (minja.hpp:1532-1539), so a recursive call inside
+            # the loop, as FunctionGemma's format_parameters makes, resets the mapping's name
+            # and this namespace's, but not the list the loop already iterates.
+            f"{{%{left} set {keys} = namespace(k=[], p=[]) -%}}"
             f"{{%- for lt_dictsort_key in ({mapping}) -%}}"
             f"{{%- set {keys}.k = {keys}.k + [lt_dictsort_key] -%}}{{%- endfor -%}}"
-            f"{{%- for {key} in {keys}.k | sort -%}}"
-            f"{{%- set {value} = ({mapping})[{key}] {right}%}}"
+            f"{{%- for lt_dictsort_key in {keys}.k | sort -%}}"
+            f"{{%- set {keys}.p = {keys}.p + [[lt_dictsort_key, ({mapping})[lt_dictsort_key]]] -%}}"
+            f"{{%- endfor -%}}"
+            f"{{%- for {key}, {value} in {keys}.p {right}%}}"
         )
 
     out = _DICTSORT.sub(loop, text)
@@ -289,6 +296,16 @@ TOOL_DECLARATIONS: Final = (
             "properties": {
                 "time": {"type": "string", "description": "HH:MM"},
                 "label": {"type": "string", "description": "which", "enum": ["work", "home"]},
+                # An object with another property after it: a template that formats it by calling
+                # its own macro again must still render the properties that follow.
+                "repeat": {
+                    "type": "object",
+                    "description": "when again",
+                    "properties": {
+                        "days": {"type": "string", "description": "which days"},
+                        "every": {"type": "integer", "description": "weeks"},
+                    },
+                },
                 # Names a case-sensitive sort orders otherwise than Jinja2's dictsort.
                 "Zone": {"type": "string", "description": "time zone"},
                 "eventDate": {"type": "string", "description": "day"},
@@ -317,7 +334,13 @@ _CALL: Final = {
     "type": "function",
     "function": {
         "name": "set_alarm",
-        "arguments": {"time": "07:00", "label": "work", "Zone": "UTC", "eventDate": "mon"},
+        "arguments": {
+            "time": "07:00",
+            "repeat": {"days": "mon", "every": 1},
+            "label": "work",
+            "Zone": "UTC",
+            "eventDate": "mon",
+        },
     },
 }
 _CALL_ESCAPED: Final = {

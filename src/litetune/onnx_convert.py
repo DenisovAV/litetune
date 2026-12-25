@@ -566,10 +566,10 @@ GEMMA4_REFUSAL: Final = (
 UNKNOWN_FAMILY_REFUSAL: Final = (
     f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
 )
-# A checkpoint `tune` trained with declarations, of a family whose calls litetune does not read.
+# A checkpoint `tune` trained with declarations, of a model litetune records no tool path for.
 TOOLS_RECORD_REFUSAL: Final = (
-    "the checkpoint records tool declarations, and litetune reads no calls of {family}: an "
-    "app could not be handed what the model was trained to call"
+    "the checkpoint records tool declarations, and litetune records no tool path for {model}: "
+    "an app could not be handed what the model was trained to call"
 )
 # A family litetune has a rule for (Granite 4.1, say), but not on this path.
 NO_ONNX_RULE_REFUSAL: Final = (
@@ -1505,7 +1505,7 @@ def run_onnx_export(
         return _refuse(result, events, refused)
     result.tool_path = has_tool_path(identity)
     if (record or {}).get("declarations_sha256") and not result.tool_path:
-        return _refuse(result, events, TOOLS_RECORD_REFUSAL.format(family=result.family))
+        return _refuse(result, events, TOOLS_RECORD_REFUSAL.format(model=result.identity))
     size = size_of(identity)
     assert size is not None
     refused = config_refusal(model, size)

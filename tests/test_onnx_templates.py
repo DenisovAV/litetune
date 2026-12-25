@@ -89,6 +89,18 @@ def test_dictsort_by_sort_stays_inside_one_tag():
     assert _render(written, **kw) == _render(text, **kw)
 
 
+def test_dictsort_by_sort_keeps_each_value_through_a_recursive_macro():
+    text = (
+        "{% macro f(m) %}{% for k, v in m | dictsort %}{{ k }}="
+        "{% if v is mapping %}({{ f(v) }}){% else %}{{ v }}{% endif %};{% endfor %}{% endmacro %}"
+        "{{ f(d) }}"
+    )
+    written, n = onnx_templates.dictsort_by_sort(text)
+    assert n == 1
+    d = {"b": "3", "a": {"y": "2", "X": "1"}}
+    assert _render(written, d=d) == _render(text, d=d) == "a=(X=1;y=2;);b=3;"
+
+
 def test_dictsort_by_sort_refuses_a_loop_filter():
     with pytest.raises(onnx_templates.UnwrittenTest):
         onnx_templates.dictsort_by_sort("{% for k, v in m | dictsort if k %}{% endfor %}")

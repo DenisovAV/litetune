@@ -508,15 +508,15 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   raw. convert writes the folder's template so that minja renders it as transformers renders
   the checkpoint's: the filters as macros of the same name, each `'text' in name` test as a
   `split` test, and for FunctionGemma a comment that makes the tools reach it unchanged and each
-  `dictsort` loop over keys sorted as Jinja2 sorts them (minja's own is case-sensitive). It
+  `dictsort` loop over keys sorted as Jinja2 sorts ASCII keys (minja's own is case-sensitive). It
   writes nothing into a template it cannot write whole, and fails the folder instead. One
   difference stays: a float of magnitude from 1e15 up to 1e16 in a call's arguments, which minja writes in
   exponent form (`1e+15`) where Python writes `1000000000000000.0`. Every
   folder's probe then renders a set of conversations both ways (several turns, think blocks,
   long numbers, and for a family with a tool path, declarations, calls and their results) and
   publishes the folder only when every one gives the same text and ids. Those are rendered with
-  the generation prompt added and no template variables beyond the thinking setting convert
-  wrote. A MiniCPM5 or Granite folder is given no declarations: litetune records no tool path
+  the generation prompt added; the folder's side is given no template variables, and the
+  transformers side the thinking setting the checkpoint trained with. A MiniCPM5 or Granite folder is given no declarations: litetune records no tool path
   for either, and an app that passes tools to one gets a template nothing here rendered.
 - **FunctionGemma.** Its `config.json` says `gemma3_text`, as Gemma 3's does, so convert reads
   which it is from the checkpoint's `litetune.json` (`tune` writes it) or from `--base-model`.
