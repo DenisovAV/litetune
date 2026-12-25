@@ -3421,6 +3421,14 @@ def _verify_artifact(
     if live.outcome is Outcome.UNCHECKED:
         return run.finish(Status.FAILED_HARNESS)
     if live.outcome is Outcome.FAILED:
+        # The rows it ran, unscored, where they were asked for: which rows were empty or ran
+        # on is what a reader needs to find why, and the manifest names only counts.
+        if request.dump_rows is not None and not pair.candidate.scores_structurally:
+            _dump_rows(
+                run,
+                request.dump_rows,
+                lambda: verify_rows.unscored_rows(split.examples, candidate.generations),
+            )
         return run.finish(Status.FAILED_SMOKE)
 
     # -- do we need the reference? ----------------------------------------

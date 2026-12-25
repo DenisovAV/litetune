@@ -81,6 +81,15 @@ scores were counted from. To see the converted model's misses:
 jq -c 'select(.candidate_wrong)' rows.jsonl
 ```
 
+A run that stops at the liveness checks (`failed_smoke`: empty answers, say) scores nothing,
+and the file then holds the converted model's answer on every row it ran, unscored:
+`candidate` has `text`, `empty` and `returncode`, and the reference's side is `null`. To see
+the empty ones:
+
+```bash
+jq -c 'select(.candidate.empty)' rows.jsonl
+```
+
 The file stays local: the manifest records its path, sha256 and counts, and the
 summary prints one line pointing at it. Before anything runs, `verify` refuses
 a path that already exists (a dangling link included) or whose directory does

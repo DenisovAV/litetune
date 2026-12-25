@@ -50,6 +50,11 @@ scores every held-out row and the runtime `--engine-rows` of them, so
 
 An embedding checkpoint is refused (`EMBEDDING_REFUSAL`).
 
+A text-path run that ends at the liveness tier (`failed_smoke`) scored nothing and never ran
+the reference; it writes the candidate's generations alone (`unscored_rows`): `candidate`
+holds `text`, `empty` (empty after decoding, as the non-empty check reads it) and
+`returncode`, and `reference`, `same_answer`, `same_verdict` and `candidate_wrong` are null.
+
 The file is published as `towers` publishes a bundle: written whole under a
 temporary name beside the target, then hard-linked to its name, which fails if
 that name exists -- so nothing is ever written over a file, and a reader never
@@ -69,13 +74,14 @@ from pathlib import Path
 from typing import Any
 
 from litetune import structured
-from litetune.evaluate import Example
+from litetune.evaluate import Example, Generation
 from litetune.metrics import (
     QualityMetrics,
     ToolCall,
     comparable_form,
     read_json_output,
     same_answer,
+    trim_terminator,
 )
 from litetune.structured import StructuredTarget
 from litetune.toolpath import ToolPathRow
@@ -143,6 +149,38 @@ def _text_side(text: str, scored: str, metrics: QualityMetrics, j: int) -> dict[
         side["conforms"] = metrics.conforms[j]
     side["correct"] = metrics.correct[j]
     return side
+
+
+def unscored_rows(
+    examples: Sequence[Example], generations: Sequence[Generation]
+) -> list[dict[str, Any]]:
+    """One line per row the candidate ran on, for a run that ended at the liveness tier
+    (`failed_smoke`): nothing was scored and the reference never ran, so each line holds the
+    candidate's generation alone -- its text, whether it is empty after decoding as the
+    non-empty check reads it (`liveness.non_empty_check`) and its exit status -- and
+    `reference`, `same_answer`, `same_verdict` and `candidate_wrong` are null.
+
+    `generations` are aligned with `examples`, every row of the split, as `evaluate` ran them.
+    """
+    if len(examples) != len(generations):
+        raise ValueError(
+            f"rows of different lengths cannot be paired: {len(examples)} rows, "
+            f"{len(generations)} generations"
+        )
+    out = []
+    for example, generation in zip(examples, generations, strict=True):
+        row = _base(example)
+        row["candidate"] = {
+            "text": generation.text,
+            "empty": not trim_terminator(generation.text),
+            "returncode": generation.returncode,
+        }
+        row["reference"] = None
+        row["same_answer"] = None
+        row["same_verdict"] = None
+        row["candidate_wrong"] = None
+        out.append(row)
+    return out
 
 
 def text_rows(
@@ -361,6 +399,11 @@ def pointer(block: Any) -> str | None:
     """The one console line about the rows file; `None` when none was asked for."""
     if not isinstance(block, Mapping):
         return None
+    if block.get("written") is True and not block.get("candidate_scored") and block.get("rows"):
+        return (
+            f"  rows: {block.get('rows')} candidate generations, none scored (verification "
+            f"ended before the reference ran); rows in {block.get('path')}"
+        )
     if block.get("written") is True:
         return (
             f"  rows: {block.get('candidate_wrong', '?')} of {block.get('candidate_scored', '?')} "
