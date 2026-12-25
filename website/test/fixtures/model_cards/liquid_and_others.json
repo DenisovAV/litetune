@@ -1,0 +1,141 @@
+{
+  "_comment": "Quotes from each card's model card (README.md) and config.json on the Hugging Face Hub, read 2026-12-25 at the card's revision, verbatim; `tool/check_model_cards.py` re-reads them. A model page's 'About the model' paragraph may use a number, or a name with a digit in it, only where these quotes, the licence or the card itself print it (model_intros_test.dart). `license` is the card's own `license:` field; `licence` is how the page names it. One file per file of lib/models/intros/.",
+  "models": {
+    "openbmb/MiniCPM5-1B": {
+      "revision": "87179e5c",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "the first model in the **MiniCPM5** series",
+        "It is a dense 1B Transformer built for on-device, local deployment",
+        "**Type**: Causal Language Model",
+        "**Architecture**: Standard `LlamaForCausalLM`",
+        "**Number of Parameters**: 1,080,632,832",
+        "**Number of Layers**: 24",
+        "**Number of Attention Heads (GQA)**: 16 for Q and 2 for KV",
+        "**Context Length**: 131,072",
+        "both Think / No Think chat modes through the same checkpoint",
+        "switch via `enable_thinking`",
+        "language: - en - zh",
+        "MiniCPM model weights are released under the [Apache-2.0]"
+      ],
+      "config": [
+        "\"architectures\": [ \"LlamaForCausalLM\" ]",
+        "\"max_position_embeddings\": 131072",
+        "\"num_hidden_layers\": 24",
+        "\"num_attention_heads\": 16",
+        "\"num_key_value_heads\": 2"
+      ]
+    },
+    "ibm-granite/granite-4.1-3b": {
+      "revision": "c0650403",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "Granite-4.1-3B is a 3B parameter long-context instruct model finetuned from *Granite-4.1-3B-Base*",
+        "including supervised finetuning and reinforcement learning alignment",
+        "**Developers:** Granite Team, IBM",
+        "**License:** [Apache 2.0]",
+        "English, German, Spanish, French, Japanese, Portuguese, Arabic, Czech, Italian, Korean, Dutch, and Chinese.",
+        "Granite-4.1-3B baseline is built on a decoder-only dense transformer architecture. Core components of this architecture are: GQA, RoPE, MLP with SwiGLU, RMSNorm, and shared input/output embeddings."
+      ],
+      "config": [
+        "\"max_position_embeddings\": 131072",
+        "\"num_hidden_layers\": 40"
+      ]
+    },
+    "LiquidAI/LFM2.5-350M": {
+      "revision": "9921cd4d",
+      "license": "other",
+      "licence": "lfm1.0",
+      "card": [
+        "license_name: lfm1.0",
+        "You are a helpful assistant trained by Liquid AI.",
+        "LFM2.5 is a new family of hybrid models designed for **on-device deployment**. It builds on the LFM2 architecture",
+        "LFM2.5-350M is a general-purpose text-only model",
+        "| [**LFM2.5-350M**](https://huggingface.co/LiquidAI/LFM2.5-350M) | 350M | General-purpose instruction-tuned model |",
+        "**Number of parameters**: 350M",
+        "**Number of layers**: 16 (10 double-gated convolution blocks + 6 GQA blocks)",
+        "**Context length**: 32,768 tokens",
+        "**Vocabulary size**: 65,536",
+        "**Languages**: English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese, Spanish"
+      ],
+      "config": [
+        "\"model_type\": \"lfm2\"",
+        "\"num_hidden_layers\": 16",
+        "\"vocab_size\": 65536"
+      ]
+    },
+    "LiquidAI/LFM2.5-230M": {
+      "revision": "40cb2ad3",
+      "license": "other",
+      "licence": "lfm1.0",
+      "card": [
+        "license_name: lfm1.0",
+        "You are a helpful assistant trained by Liquid AI.",
+        "LFM2.5 is a family of hybrid models designed for **on-device deployment**. It builds on the LFM2 architecture",
+        "Distilled from LFM2.5-350M and refined with multi-stage reinforcement learning",
+        "LFM2.5-230M is a general-purpose text-only model",
+        "| [**LFM2.5-230M**](https://huggingface.co/LiquidAI/LFM2.5-230M) | 230M | General-purpose instruction-tuned model |",
+        "**Number of parameters**: 230M",
+        "**Number of layers**: 14 (8 double-gated convolution blocks + 6 GQA blocks)",
+        "**Context length**: 32,768 tokens",
+        "**Vocabulary size**: 65,536",
+        "**Languages**: English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese, Spanish"
+      ],
+      "config": [
+        "\"model_type\": \"lfm2\"",
+        "\"num_hidden_layers\": 14",
+        "\"vocab_size\": 65536"
+      ]
+    },
+    "LiquidAI/LFM2-700M": {
+      "revision": "86f49fc9",
+      "license": "other",
+      "licence": "LFM Open License v1.0",
+      "card": [
+        "license_name: lfm1.0",
+        "LFM Open License v1.0",
+        "LFM2 is a new generation of hybrid models developed by [Liquid AI](https://www.liquid.ai/), specifically designed for edge AI and on-device deployment.",
+        "We're releasing the weights of four post-trained checkpoints with 350M, 700M, 1.2B, and 2.6B parameters.",
+        "LFM2 is a new hybrid Liquid model with multiplicative gates and short convolutions.",
+        "742,489,344",
+        "16 (10 conv + 6 attn)",
+        "32,768 tokens",
+        "65,536",
+        "bfloat16",
+        "**Supported languages**: English, Arabic, Chinese, French, German, Japanese, Korean, and Spanish."
+      ],
+      "config": [
+        "\"model_type\": \"lfm2\"",
+        "\"num_hidden_layers\": 16",
+        "\"vocab_size\": 65536"
+      ]
+    },
+    "LiquidAI/LFM2.5-2.6B": {
+      "revision": "7141b56c",
+      "license": "other",
+      "licence": "lfm1.0",
+      "card": [
+        "license_name: lfm1.0",
+        "You are a helpful assistant trained by Liquid AI.",
+        "LFM2.5-2.6B is part of LFM2.5, a family of hybrid models designed for **on-device deployment**. It builds on the LFM2 architecture",
+        "Post-trained for agentic workloads",
+        "LFM2.5-2.6B is a general-purpose text-only model",
+        "LFM2.5-2.6B is a pure reasoning model that always thinks before it answers. It adds a `<think>` tag directly in the",
+        "when starting an assistant answer",
+        "**Total parameters**: 2.69B",
+        "**Number of layers**: 30 (22 double-gated short convolution blocks + 8 GQA)",
+        "**Vocabulary size**: 128,000",
+        "**Context length**: 131,072 tokens",
+        "**Languages**: English, Arabic, Chinese, French, German, Italian, Japanese, Korean, Portuguese, Spanish, Vietnamese, Thai, Indonesian, Hindi, Russian, Polish"
+      ],
+      "config": [
+        "\"model_type\": \"lfm2\"",
+        "\"num_hidden_layers\": 30",
+        "\"max_position_embeddings\": 131072",
+        "\"vocab_size\": 128000"
+      ]
+    }
+  }
+}

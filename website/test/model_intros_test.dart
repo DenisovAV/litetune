@@ -1,6 +1,11 @@
-// Each model page's intro: its numbers are its sources' own, each source is
-// about the card's checkpoint, and the paragraph is not the section it sits
-// above.
+// Each model page's intro. "About the model" says only what the checkpoint's
+// own model card and config.json print (pinned in
+// `test/fixtures/model_cards/`), and nothing litetune measured. "What
+// litetune measured" says only what `MEASUREMENTS.md` prints: every number
+// of a task's sentence is one of its sources', and every cell of a row is
+// one of that row's own section, its cost as the section writes it and its
+// verdict the one the cost and interval give.
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:litetune_website/measurements/measurements_page.dart';
@@ -17,6 +22,26 @@ File _measurements() {
   throw StateError('cannot find MEASUREMENTS.md');
 }
 
+/// The models of every file in `test/fixtures/model_cards/`, by checkpoint.
+Map<String, dynamic> _cards() {
+  for (final candidate in [Directory.current, Directory('website')]) {
+    final dir = Directory('${candidate.path}/test/fixtures/model_cards');
+    if (!dir.existsSync()) continue;
+    final models = <String, dynamic>{};
+    for (final file in dir.listSync().whereType<File>()) {
+      if (!file.path.endsWith('.json')) continue;
+      final json = jsonDecode(file.readAsStringSync()) as Map;
+      for (final MapEntry(:key, :value)
+          in (json['models'] as Map<String, dynamic>).entries) {
+        if (models.containsKey(key)) throw StateError('$key pinned twice');
+        models[key] = value;
+      }
+    }
+    return models;
+  }
+  throw StateError('cannot find test/fixtures/model_cards/');
+}
+
 /// Every number in [text] as written, sign included: `+0.0050`, `−0.0017`,
 /// `2,400`, `0.20.0`. A digit run inside a word (`banking77`, `Qwen3`,
 /// `SM8750`, `E2B`) is part of a name, not a number, and is left to the
@@ -26,25 +51,84 @@ Iterable<String> numbersIn(String text) => RegExp(
 ).allMatches(text).map((m) => m.group(0)!.replaceFirst(RegExp(r'[.,]$'), ''));
 
 /// Every word carrying a digit, `SM8750`, `M5`, `x86-64`, `fp32`: a name the
-/// intro may only use where a source or the card uses it.
+/// text may only use where its source uses it.
 Iterable<String> namesIn(String text) => RegExp(
   r'[A-Za-z_][\w.\-]*\d[\w.\-]*|\d+[A-Za-z][\w.\-]*',
 ).allMatches(text).map((m) => m.group(0)!.replaceFirst(RegExp(r'[.,\-]$'), ''));
 
-/// Words with a digit that name a number format or a machine class, not a
-/// claim: any intro may use them.
+/// Words with a digit that name a number format, not a claim: any text may
+/// use them.
 const _generic = {'int8', 'int4', 'fp32', 'fp16', 'float32', 'float16'};
 
 /// The held-out split of the banking77 runs.
 const _banking77Split = '0c7505b2b6f69ab1';
+
+/// A minus is a minus: the file writes some as `-`, some as `−`, and the
+/// site shows them all as `−`. Bold sits between a figure and its interval
+/// (`**−0.0117** ±0.0098`).
+String _normal(String text) =>
+    text.replaceAll('**', '').replaceAll(RegExp(r'(?<![\w.])-(?=\d)'), '−');
+
+/// The numbers and digit-carrying names of [text] that [allowed] does not
+/// print.
+List<String> unsourced(String text, String allowed) => [
+  for (final number in numbersIn(text))
+    if (!allowed.contains(number)) number,
+  for (final name in namesIn(text))
+    if (!_generic.contains(name) &&
+        !allowed.contains(name) &&
+        // banking77 by name, or by the split every banking77 section of the
+        // file records (a section that defers to another for its task names
+        // the split rather than the dataset).
+        !(name == 'banking77' && allowed.contains(_banking77Split)))
+      name,
+];
+
+/// The verdict [cost] gives: resolved where the interval leaves out zero,
+/// a loss when the converted model scored lower. `null` where the cost has
+/// no single interval to read, or sits on its interval's edge.
+Set<CostVerdict>? verdictsOf(String cost) {
+  final m = RegExp(
+    r'^([+−]?)(\d+\.\d+)(?: ±(\d+\.\d+))?$',
+  ).firstMatch(cost.trim());
+  if (m == null) return null;
+  final value = double.parse(m.group(2)!);
+  final interval = m.group(3) == null ? null : double.parse(m.group(3)!);
+  if (value == 0) return {CostVerdict.same, CostVerdict.noise};
+  if (interval == null) return null;
+  // A cost equal to its interval is the section's call either way.
+  if (value == interval) return null;
+  if (value < interval) return {CostVerdict.noise};
+  return {m.group(1) == '−' ? CostVerdict.gain : CostVerdict.loss};
+}
 
 String _family(MeasuredRun run) => run.name.split(' ').first.toLowerCase();
 
 bool _onlyOfItsFamily(MeasuredRun run) =>
     kModelPages.where((e) => _family(e.run) == _family(run)).length == 1;
 
+/// How a section says a converted model answered every row as the float
+/// model did: `300/300` of the same text, no discordant row.
+final _noRowChanged = RegExp(
+  r"\b(\d+)/\1\b|no discordant|0 discordant|float model's text",
+);
+
+/// Words that mean the paragraph is about something other than the model.
+final _notAbout = RegExp(
+  r'banking77|litetune|LiteRT|ONNX|±|%|benchmark|MMLU|outperform|'
+  r'state-of-the-art|best-in-class|leading',
+  caseSensitive: false,
+);
+
+/// What the paragraph must and must not say the model takes.
+const _inputWords = {
+  ModelInput.images: r'image|picture|vision|visual|camera',
+  ModelInput.audio: r'audio|speech|sound',
+};
+
 void main() {
   final measurements = _measurements().readAsStringSync();
+  final cards = _cards();
 
   /// The text of each source: the section from its heading to the next
   /// heading of its level or higher, as `MEASUREMENTS.md` writes it.
@@ -67,8 +151,10 @@ void main() {
         .skip(at + 1)
         .firstWhere((h) => h.$2 <= level, orElse: () => (lines.length, 0))
         .$1;
-    // Bold sits between a figure and its interval (`**−0.0117** ±0.0098`).
-    return lines.sublist(start, end).join('\n').replaceAll('**', '');
+    // A cell is one line; the file wraps a figure and its interval apart.
+    return _normal(
+      lines.sublist(start, end).join('\n'),
+    ).replaceAll(RegExp(r'\s+'), ' ');
   }
 
   test('every model page has an intro, and no intro lacks a page', () {
@@ -77,104 +163,169 @@ void main() {
     });
   });
 
+  test('every checkpoint in the fixture has a page', () {
+    expect(cards.keys.toSet(), {for (final e in kModelPages) e.run.hubId});
+  });
+
   for (final entry in kModelPages) {
     final run = entry.run;
+    // A page without an intro fails the first test above, by name.
+    final intro = kModelIntros[run.slug];
+    if (intro == null) continue;
     group(run.slug, () {
-      final intro = introOf(run);
-      final sources = [for (final anchor in intro.sources) source(anchor)];
       final card = '${run.name} ${run.hubId} ${run.revision ?? ''} ${run.what}';
 
-      test('its sources are about this checkpoint', () {
-        expect(intro.sources, isNotEmpty);
-        // The checkpoint's name, or that name without the variant suffix the
-        // file often drops (`gemma-3-270m`, `Qwen2.5-0.5B`, `Bolt-E2B`).
+      /// Whether [anchor]'s section is about this checkpoint: it names it,
+      /// or the name without the variant suffix the file often drops
+      /// (`gemma-3-270m`, `Qwen2.5-0.5B`, `Bolt-E2B`).
+      void aboutThisCheckpoint(String anchor) {
+        final text = source(anchor).toLowerCase();
         final checkpoint = run.hubId.split('/').last.toLowerCase();
         final short = checkpoint.replaceFirst(
-          RegExp(r'-(it|instruct|bf16)$'),
+          RegExp(r'-(it|instruct|bf16|hf)$'),
           '',
         );
-        for (final (i, text) in sources.indexed) {
-          expect(
-            text.toLowerCase(),
-            anyOf([
-              contains(checkpoint),
-              contains(short),
-              contains(run.name.toLowerCase()),
-              // A family with one card in it is named by the family alone
-              // (`FunctionGemma`), which can mean only that checkpoint.
-              if (_onlyOfItsFamily(run)) contains(_family(run)),
-            ]),
-            reason: '${intro.sources[i]} does not name ${run.hubId}',
-          );
-        }
-      });
+        expect(
+          text,
+          anyOf([
+            contains(checkpoint),
+            contains(short),
+            contains(run.name.toLowerCase()),
+            // A family with one card in it is named by the family alone
+            // (`FunctionGemma`), which can mean only that checkpoint.
+            if (_onlyOfItsFamily(run)) contains(_family(run)),
+          ]),
+          reason: '$anchor does not name ${run.hubId}',
+        );
+      }
 
-      test('every number is one its sources or its card print', () {
-        // A minus is a minus: the file writes some as `-`, some as `−`, and
-        // an intro shows them all as `−`.
-        final allowed = [
-          ...sources,
-          card,
-        ].join('\n').replaceAll(RegExp(r'(?<![\w.])-(?=\d)'), '−');
-        for (final text in [intro.text, intro.headline]) {
-          for (final number in numbersIn(text)) {
-            expect(
-              allowed.contains(number),
-              isTrue,
-              reason: '"$number" occurs in no source of ${run.slug}',
-            );
-          }
-          for (final name in namesIn(text)) {
-            if (_generic.contains(name)) continue;
-            // banking77 by name, or by the split every banking77 section of
-            // the file records (a section that defers to another for its task
-            // names the split rather than the dataset).
-            if (name == 'banking77' && allowed.contains(_banking77Split)) {
-              continue;
+      group('about the model', () {
+        final pinned = cards[run.hubId] as Map<String, dynamic>?;
+
+        test('says only what its card and config print', () {
+          expect(pinned, isNotNull, reason: 'no fixture for ${run.hubId}');
+          final allowed = [
+            ...(pinned!['card'] as List).cast<String>(),
+            ...(pinned['config'] as List).cast<String>(),
+            pinned['license'] as String,
+            pinned['licence'] as String,
+            card,
+          ].join('\n');
+          expect(unsourced(intro.about, allowed), isEmpty);
+        });
+
+        test('names its licence', () {
+          expect(intro.about, contains(pinned!['licence'] as String));
+        });
+
+        test('measures nothing and ranks nothing', () {
+          expect(intro.about, isNot(contains(_notAbout)));
+        });
+
+        test('says what the model takes, as the badge does', () {
+          for (final MapEntry(key: input, value: words)
+              in _inputWords.entries) {
+            final says = RegExp(words, caseSensitive: false);
+            if (run.inputs.contains(input)) {
+              expect(intro.about, contains(says), reason: input.label);
+            } else {
+              expect(intro.about, isNot(contains(says)), reason: input.label);
             }
-            expect(
-              allowed.contains(name),
-              isTrue,
-              reason: '"$name" occurs in no source of ${run.slug}',
-            );
           }
+        });
+
+        test('two to five sentences', () {
+          final sentences = intro.about.split(
+            RegExp(r'(?<=\.)\s+(?=[A-Za-z`])'),
+          );
+          expect(
+            sentences.length,
+            inInclusiveRange(2, 5),
+            reason: '$sentences',
+          );
+        });
+      });
+
+      test('it measured something', () {
+        expect(intro.tasks, isNotEmpty);
+        for (final task in intro.tasks) {
+          expect(task.rows, isNotEmpty, reason: task.text);
+          expect(task.sources, isNotEmpty, reason: task.text);
         }
       });
 
-      test(
-        'the headline is a cost with an interval, and the intro says it',
-        () {
-          expect(intro.headline, contains('±'));
-          for (final number in numbersIn(intro.headline)) {
-            expect(intro.text, contains(number), reason: intro.headline);
-          }
-          final figure = RegExp(
-            r'[+−-]?\d+\.\d+ ±\d+\.\d+$',
-          ).firstMatch(intro.headline)?.group(0);
-          if (figure != null) {
-            expect(sources.join('\n'), contains(figure));
-            expect(intro.text, contains(figure));
-          }
-        },
-      );
+      for (final (t, task) in intro.tasks.indexed) {
+        group('task $t', () {
+          test('its sources are about this checkpoint', () {
+            for (final anchor in task.sources) {
+              aboutThisCheckpoint(anchor);
+            }
+          });
 
-      test('three to five sentences, none of them the section\'s', () {
-        final sentences = intro.text
-            .split(RegExp(r'(?<=[.;:!?])\s+(?=[A-Z`])'))
-            .where((s) => s.trim().isNotEmpty)
-            .toList();
-        // A sentence here may open with `litetune` or `int8`, lower case.
-        final full = intro.text.split(RegExp(r'(?<=\.)\s+(?=[A-Za-z`])'));
-        expect(full.length, inInclusiveRange(3, 5), reason: '$full');
-        final section = sources.first.replaceAll(RegExp(r'\s+'), ' ');
-        for (final sentence in sentences) {
-          final words = sentence.trim().split(' ');
-          // No run of twelve words is copied from the section.
-          for (var i = 0; i + 12 <= words.length; i++) {
-            final run = words.sublist(i, i + 12).join(' ');
-            expect(section.contains(run), isFalse, reason: run);
+          test('every number is one its sources or its card print', () {
+            final allowed = [
+              for (final anchor in task.sources) source(anchor),
+              _normal(card),
+            ].join('\n');
+            expect(unsourced(task.text, allowed), isEmpty);
+          });
+
+          for (final (r, row) in task.rows.indexed) {
+            final label = '${row.runtime} | ${row.precision}';
+            group('row $r ($label)', () {
+              test('its source is about this checkpoint', () {
+                aboutThisCheckpoint(row.source);
+              });
+
+              test('every cell is its source\'s', () {
+                final text = source(row.source);
+                for (final cell in [row.runtime, row.precision]) {
+                  expect(unsourced(cell, text), isEmpty, reason: cell);
+                }
+                expect(text, contains(row.float), reason: 'float');
+                expect(text, contains(row.cost), reason: 'cost');
+              });
+
+              test('the verdict is the one its cost gives', () {
+                final verdicts = verdictsOf(row.cost);
+                if (verdicts != null) {
+                  expect(verdicts, contains(row.verdict), reason: row.cost);
+                }
+                if (row.verdict == CostVerdict.same) {
+                  // Same score is not same answers: the section has to say
+                  // no row changed.
+                  expect(verdicts, isNotNull, reason: row.cost);
+                  expect(
+                    source(row.source),
+                    contains(_noRowChanged),
+                    reason: '${row.source} says no row was the same',
+                  );
+                }
+              });
+            });
           }
-        }
+        });
+      }
+
+      test('the headline is a row\'s cost, with an interval', () {
+        expect(intro.headline, contains('±'));
+        final allowed = [
+          for (final task in intro.tasks)
+            for (final row in task.rows) source(row.source),
+          _normal(card),
+        ].join('\n');
+        expect(unsourced(intro.headline, allowed), isEmpty);
+        final figure = RegExp(
+          r'[+−]?\d+\.\d+(?: ±\d+\.\d+)?',
+        ).allMatches(intro.headline).map((m) => m.group(0)!).first;
+        expect(
+          [
+            for (final task in intro.tasks)
+              for (final row in task.rows) row.cost,
+          ].any((cost) => cost.startsWith(figure)),
+          isTrue,
+          reason: intro.headline,
+        );
       });
     });
   }
@@ -182,14 +333,24 @@ void main() {
   test('an invented number fails', () {
     final run = kModelPages.first.run;
     final allowed = [
-      for (final anchor in introOf(run).sources) source(anchor),
+      for (final task in introOf(run).tasks)
+        for (final row in task.rows) source(row.source),
     ].join('\n');
-    expect(allowed.contains('+0.0123 ±0.0456'), isFalse);
+    expect(unsourced('cost +0.0123 ±0.0456', allowed), isNotEmpty);
     expect(numbersIn('cost +0.0123 ±0.0456 on 2,400 rows, 0.20.0.'), [
       '+0.0123',
       '0.0456',
       '2,400',
       '0.20.0',
     ]);
+  });
+
+  test('a cost gives its verdict', () {
+    expect(verdictsOf('+0.0200 ±0.0160'), {CostVerdict.loss});
+    expect(verdictsOf('−0.0117 ±0.0098'), {CostVerdict.gain});
+    expect(verdictsOf('+0.0100 ±0.0236'), {CostVerdict.noise});
+    expect(verdictsOf('0.0000 ±0.0100'), {CostVerdict.same, CostVerdict.noise});
+    expect(verdictsOf('−0.0002, intervals up to ±0.0021'), isNull);
+    expect(verdictsOf('+0.0150 ±0.0150'), isNull);
   });
 }

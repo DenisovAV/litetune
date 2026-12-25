@@ -1,0 +1,175 @@
+{
+  "_comment": "Quotes from each card's model card (README.md) and config.json on the Hugging Face Hub, read 2026-12-25 at the card's revision, verbatim; `tool/check_model_cards.py` re-reads them. A model page's 'About the model' paragraph may use a number, or a name with a digit in it, only where these quotes, the licence or the card itself print it (model_intros_test.dart). `license` is the card's own `license:` field; `licence` is how the page names it. One file per file of lib/models/intros/.",
+  "models": {
+    "Qwen/Qwen3.5-0.8B": {
+      "revision": "2fc06364",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "Type: Causal Language Model with Vision Encoder",
+        "Early fusion training on multimodal tokens",
+        "Number of Parameters: 0.8B",
+        "Number of Layers: 24",
+        "Hidden Layout: 6 × (3 × (Gated DeltaNet → FFN) → 1 × (Gated Attention → FFN))",
+        "Context Length: 262,144 natively",
+        "Expanded support to 201 languages and dialects"
+      ],
+      "config": [
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 262144",
+        "\"num_hidden_layers\": 24"
+      ]
+    },
+    "Qwen/Qwen3-0.6B": {
+      "revision": "c1899de2",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "pipeline_tag: text-generation",
+        "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
+        "seamless switching between thinking mode",
+        "non-thinking mode",
+        "Type: Causal Language Models",
+        "Number of Parameters: 0.6B",
+        "Number of Paramaters (Non-Embedding): 0.44B",
+        "Number of Layers: 28",
+        "Number of Attention Heads (GQA): 16 for Q and 8 for KV",
+        "Context Length: 32,768",
+        "Support of 100+ languages and dialects"
+      ],
+      "config": [
+        "\"num_hidden_layers\": 28",
+        "\"model_type\": \"qwen3\""
+      ]
+    },
+    "Qwen/Qwen3-1.7B": {
+      "revision": "70d244cc",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "pipeline_tag: text-generation",
+        "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
+        "seamless switching between thinking mode",
+        "non-thinking mode",
+        "Type: Causal Language Models",
+        "Number of Parameters: 1.7B",
+        "Number of Paramaters (Non-Embedding): 1.4B",
+        "Number of Layers: 28",
+        "Number of Attention Heads (GQA): 16 for Q and 8 for KV",
+        "Context Length: 32,768",
+        "Support of 100+ languages and dialects"
+      ],
+      "config": [
+        "\"num_hidden_layers\": 28",
+        "\"model_type\": \"qwen3\""
+      ]
+    },
+    "Qwen/Qwen3-8B": {
+      "revision": "b968826d",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "pipeline_tag: text-generation",
+        "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
+        "seamless switching between thinking mode",
+        "non-thinking mode",
+        "Type: Causal Language Models",
+        "Number of Parameters: 8.2B",
+        "Number of Paramaters (Non-Embedding): 6.95B",
+        "Number of Layers: 36",
+        "Number of Attention Heads (GQA): 32 for Q and 8 for KV",
+        "Context Length: 32,768 natively and [131,072 tokens with YaRN]",
+        "Support of 100+ languages and dialects"
+      ],
+      "config": [
+        "\"num_hidden_layers\": 36",
+        "\"model_type\": \"qwen3\""
+      ]
+    },
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "revision": "7ae55760",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "pipeline_tag: text-generation",
+        "Qwen2.5 is the latest series of Qwen large language models",
+        "This repo contains the instruction-tuned 0.5B Qwen2.5 model",
+        "Type: Causal Language Models",
+        "Architecture: transformers with RoPE, SwiGLU, RMSNorm, Attention QKV bias and tied word embeddings",
+        "Number of Parameters: 0.49B",
+        "Number of Paramaters (Non-Embedding): 0.36B",
+        "Number of Layers: 24",
+        "Number of Attention Heads (GQA): 14 for Q and 2 for KV",
+        "Context Length: Full 32,768 tokens and generation 8192 tokens",
+        "Multilingual support** for over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai, Arabic, and more"
+      ],
+      "config": [
+        "\"num_hidden_layers\": 24",
+        "\"max_position_embeddings\": 32768",
+        "\"tie_word_embeddings\": true"
+      ]
+    },
+    "Qwen/Qwen2.5-1.5B-Instruct": {
+      "revision": "989aa798",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "pipeline_tag: text-generation",
+        "Qwen2.5 is the latest series of Qwen large language models",
+        "This repo contains the instruction-tuned 1.5B Qwen2.5 model",
+        "Type: Causal Language Models",
+        "Architecture: transformers with RoPE, SwiGLU, RMSNorm, Attention QKV bias and tied word embeddings",
+        "Number of Parameters: 1.54B",
+        "Number of Paramaters (Non-Embedding): 1.31B",
+        "Number of Layers: 28",
+        "Number of Attention Heads (GQA): 12 for Q and 2 for KV",
+        "Context Length: Full 32,768 tokens and generation 8192 tokens",
+        "Multilingual support** for over 29 languages, including Chinese, English, French, Spanish, Portuguese, German, Italian, Russian, Japanese, Korean, Vietnamese, Thai, Arabic, and more"
+      ],
+      "config": [
+        "\"num_hidden_layers\": 28",
+        "\"max_position_embeddings\": 32768",
+        "\"tie_word_embeddings\": true"
+      ]
+    },
+    "Qwen/Qwen3.5-2B": {
+      "revision": "15852e8c",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "Type: Causal Language Model with Vision Encoder",
+        "Early fusion training on multimodal tokens",
+        "Number of Parameters: 2B",
+        "Number of Layers: 24",
+        "Hidden Layout: 6 × (3 × (Gated DeltaNet → FFN) → 1 × (Gated Attention → FFN))",
+        "Context Length: 262,144 natively",
+        "Expanded support to 201 languages and dialects",
+        "the intended use cases are prototyping, task-specific fine-tuning, and other research or development purposes"
+      ],
+      "config": [
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 262144",
+        "\"num_hidden_layers\": 24"
+      ]
+    },
+    "Qwen/Qwen3.5-4B": {
+      "revision": "851bf6e8",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "Type: Causal Language Model with Vision Encoder",
+        "Early fusion training on multimodal tokens",
+        "Number of Parameters: 4B",
+        "Number of Layers: 32",
+        "Hidden Layout: 8 × (3 × (Gated DeltaNet → FFN) → 1 × (Gated Attention → FFN))",
+        "Context Length: 262,144 natively and extensible up to 1,010,000 tokens",
+        "Expanded support to 201 languages and dialects"
+      ],
+      "config": [
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 262144",
+        "\"num_hidden_layers\": 32"
+      ]
+    }
+  }
+}

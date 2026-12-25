@@ -1,0 +1,129 @@
+{
+  "_comment": "Quotes from each card's model card (README.md) and config.json on the Hugging Face Hub, read 2026-12-25 at the card's revision, verbatim; `tool/check_model_cards.py` re-reads them. A model page's 'About the model' paragraph may use a number, or a name with a digit in it, only where these quotes, the licence or the card itself print it (model_intros_test.dart). `license` is the card's own `license:` field; `licence` is how the page names it. One file per file of lib/models/intros/.",
+  "models": {
+    "LiquidAI/LFM2.5-VL-450M": {
+      "revision": "fc6221ca",
+      "license": "other",
+      "licence": "lfm1.0",
+      "card": [
+        "license_name: lfm1.0",
+        "refreshed version of the first vision-language model, [LFM2-VL-450M]",
+        "built on an updated backbone [LFM2.5-350M]",
+        "[**LFM2.5-VL-450M**]",
+        "SigLIP2 NaFlex shape‑optimized 86M",
+        "**Context length**: 32,768 tokens",
+        "**Languages**: English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese, and Spanish",
+        "handles images up to 512*512 pixels without upscaling",
+        "splits large images into non-overlapping 512×512 patches and includes thumbnail encoding for global context",
+        "**Function calling support** for text-only input."
+      ],
+      "config": [
+        "\"model_type\": \"lfm2_vl\"",
+        "\"model_type\": \"siglip2_vision_model\"",
+        "\"vision_config\": {",
+        "\"tile_size\": 512"
+      ]
+    },
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": {
+      "revision": "4cde9d20",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "SmolVLM2-500M-Video is a lightweight multimodal model designed to analyze video content.",
+        "The model processes videos, images, and text inputs to generate text outputs",
+        "**Developed by:** Hugging Face",
+        "**Language(s) (NLP):** English",
+        "**Architecture:** Based on [Idefics3]",
+        "SmolVLM2 is built upon [SigLIP]",
+        "as image encoder and [SmolLM2]",
+        "We release the SmolVLM2 checkpoints under the Apache 2.0 license."
+      ],
+      "config": [
+        "\"vision_config\": {",
+        "\"model_type\": \"smolvlm_vision\"",
+        "\"max_position_embeddings\": 8192"
+      ]
+    },
+    "OpenGVLab/InternVL3-1B-hf": {
+      "revision": "014c0583",
+      "license": "other",
+      "licence": "Qwen License",
+      "card": [
+        "license_name: qwen",
+        "This repository contains the Hugging Face 🤗 Transformers implementation for the [OpenGVLab/InternVL3-1B]",
+        "We introduce InternVL3, an advanced multimodal large language model (MLLM) series",
+        "interleaved image, video, and text inputs",
+        "Qwen2.5 Chat models, whose corresponding pre-trained base models are employed as the initialization of the langauge component in InternVL3",
+        "This project is released under the MIT License. This project uses the pre-trained Qwen2.5 as a component, which is licensed under the Qwen License.",
+        "- multilingual"
+      ],
+      "config": [
+        "\"vision_config\": {",
+        "\"model_type\": \"internvl_vision\"",
+        "\"model_type\": \"qwen2\"",
+        "\"max_position_embeddings\": 32768",
+        "\"num_hidden_layers\": 24"
+      ]
+    },
+    "google/embeddinggemma-2": {
+      "revision": "914f7f89",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "**EmbeddingGemma 2** is an open multimodal embedding model built by Google DeepMind which maps text (incl. code), images, video, and audio inputs",
+        "into a single, unified 768-dimensional vector space",
+        "The model has 740M total parameters, combining a 270M parameter text model with modular vision (170M) and audio (300M) encoders.",
+        "Combines a 270M parameter text backbone (130M transformer \\+ 140M embedder) with selectively loadable vision (170M) and audio (300M) encoders",
+        "| **Context Window** | 8,192 tokens |",
+        "EmbeddingGemma 2 understands 100+ languages",
+        "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>"
+      ],
+      "config": [
+        "\"audio_config\": {",
+        "\"vision_config\": {",
+        "\"embedding_dim\": 768"
+      ]
+    },
+    "lerobot/smolvla_libero": {
+      "revision": "1611e7bf",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "base_model: lerobot/smolvla_base",
+        "datasets: lerobot/libero",
+        "is a compact, efficient vision-language-action model",
+        "This policy has been trained and pushed to the Hub using [LeRobot]",
+        "- **License:** apache-2.0"
+      ],
+      "config": [
+        "\"observation.state\": { \"type\": \"STATE\", \"shape\": [ 8 ] }",
+        "\"observation.images.camera1\": { \"type\": \"VISUAL\", \"shape\": [ 3, 256, 256 ] }",
+        "\"observation.images.camera2\": { \"type\": \"VISUAL\", \"shape\": [ 3, 256, 256 ] }",
+        "\"action\": { \"type\": \"ACTION\", \"shape\": [ 7 ] }",
+        "\"chunk_size\": 50",
+        "\"vlm_model_name\": \"HuggingFaceTB/SmolVLM2-500M-Video-Instruct\"",
+        "\"num_vlm_layers\": 16"
+      ]
+    },
+    "nvidia/gr00t17-lerobot-libero_spatial-640": {
+      "revision": "main (2026-12-25; the card pins none)",
+      "license": "apache-2.0",
+      "licence": "Apache 2.0",
+      "card": [
+        "datasets: IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot",
+        "is an open, cross-embodiment foundation model from NVIDIA for generalized humanoid robot reasoning and skills.",
+        "It uses a Cosmos-Reason2/Qwen3-VL backbone and a flow-matching action transformer to predict actions conditioned on vision, language, and proprioception.",
+        "This policy has been trained and pushed to the Hub using [LeRobot]",
+        "| `observation.images.wrist_image` | VISUAL | `(256, 256, 3)` |",
+        "| `observation.images.image` | VISUAL | `(256, 256, 3)` |",
+        "| `observation.state` | STATE | `(8,)` |",
+        "| `action` | ACTION | `(7,)` |",
+        "- **License:** apache-2.0"
+      ],
+      "config": [
+        "\"chunk_size\": 16",
+        "models--nvidia--GR00T-N1.7-3B"
+      ]
+    }
+  }
+}

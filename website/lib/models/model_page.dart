@@ -41,10 +41,12 @@ class ModelPageEntry {
     ogFormats,
     introOf(run).headline,
     ModelFamily.of(run).label,
-    'conversion cost against the float $_reference',
+    'conversion cost against the float $reference',
   ];
 
-  String get _reference => tab == ModelsTab.robots ? 'policy' : 'model';
+  /// What a cost is measured against: the float model, or on the robots tab
+  /// the float policy.
+  String get reference => tab == ModelsTab.robots ? 'policy' : 'model';
 
   /// The label's hue on the share image ([Brand.familyColors]).
   String get ogHue => Brand.familyColors[ModelFamily.of(run).name]!;
@@ -63,7 +65,7 @@ class ModelPageEntry {
   /// The image's alt text: what it says, in a sentence.
   String get ogImageAlt =>
       '${run.name} ${ogFormats.replaceFirst('→', 'to')}: '
-      '${introOf(run).headline}, against the float $_reference. litetune.';
+      '${introOf(run).headline}, against the float $reference. litetune.';
 }
 
 /// The drawing every share image comes out of: FNV-1a of `tool/og_models.py`,
@@ -160,9 +162,50 @@ class ModelPage extends StatelessComponent {
 
   static const _newTab = {'target': '_blank', 'rel': 'noopener'};
 
+  /// The cost table's column headings.
+  static List<String> costColumns(String reference) => [
+    'Runtime, device',
+    'Precision',
+    'Float $reference',
+    'Cost against float',
+    'In plain words',
+  ];
+
+  /// [task]'s rows as a table, each row's runtime linking the section of
+  /// `/measurements` its numbers come from.
+  static Component costTable(MeasuredTask task, {required String reference}) =>
+      table(classes: 'model-page-costs', [
+        thead([
+          tr([
+            for (final heading in costColumns(reference))
+              th(attributes: const {'scope': 'col'}, [Component.text(heading)]),
+          ]),
+        ]),
+        tbody([
+          for (final row in task.rows)
+            tr([
+              for (final (i, cell) in [
+                [
+                  a(href: '/measurements#${row.source}', [
+                    Component.text(row.runtime),
+                  ]),
+                ],
+                introComponents(row.precision),
+                [Component.text(row.float)],
+                [Component.text(row.cost)],
+                [Component.text(row.verdict.label)],
+              ].indexed)
+                // On a phone each row is a block of its own, every cell
+                // labelled by its column (`data-label`, read by the CSS).
+                td(attributes: {'data-label': costColumns(reference)[i]}, cell),
+            ]),
+        ]),
+      ]);
+
   @override
   Component build(BuildContext context) {
     final run = entry.run;
+    final intro = introOf(run);
     final rendered = section(run, measurements);
     final full = '/measurements#${run.anchor}';
     return div(classes: 'page', [
@@ -180,7 +223,19 @@ class ModelPage extends StatelessComponent {
           ]),
           modelTags(run),
           h1(classes: 'model-page-title', [Component.text(heading)]),
-          p(classes: 'model-page-what', introComponents(introOf(run).text)),
+          h2(classes: 'model-page-heading', [
+            Component.text('About the model'),
+          ]),
+          p(classes: 'model-page-what', [
+            ...introComponents(intro.about),
+            Component.text(' Model card: '),
+            a(
+              href: 'https://huggingface.co/${run.hubId}',
+              attributes: _newTab,
+              [Component.text(run.hubId)],
+            ),
+            Component.text('.'),
+          ]),
           dl(classes: 'model-page-facts', [
             dt([Component.text('Checkpoint')]),
             dd(classes: 'model-page-id', [Component.text(run.hubId)]),
@@ -213,14 +268,15 @@ class ModelPage extends StatelessComponent {
                 ],
               ]),
             ],
-            dt([Component.text('Links')]),
-            dd([
-              a(
-                href: 'https://huggingface.co/${run.hubId}',
-                attributes: _newTab,
-                [Component.text('On Hugging Face')],
-              ),
-            ]),
+          ]),
+          h2(classes: 'model-page-heading', [
+            Component.text('What litetune measured'),
+          ]),
+          div(classes: 'model-page-measured', [
+            for (final task in intro.tasks) ...[
+              p(classes: 'model-page-task', introComponents(task.text)),
+              costTable(task, reference: entry.reference),
+            ],
           ]),
           p(classes: 'model-page-source', [
             Component.text(
@@ -289,6 +345,20 @@ class ModelPage extends StatelessComponent {
       backgroundColor: Brand.surface,
       padding: Padding.symmetric(horizontal: 0.3.rem, vertical: 0.1.rem),
     ),
+    css('.model-page-heading').styles(
+      fontSize: 1.25.rem,
+      fontWeight: FontWeight.w600,
+      color: Brand.ink,
+      raw: const {'margin': '0.75rem 0 0'},
+    ),
+    css('.model-page-task').styles(
+      color: Brand.body,
+      margin: Margin.zero,
+      raw: const {'line-height': '1.65', 'max-width': '62ch'},
+    ),
+    css(
+      '.model-page-task code, .model-page-costs code',
+    ).styles(fontFamily: Brand.fontMono, fontSize: 0.85.em, color: Brand.ink),
     css('.model-page-facts').styles(
       display: Display.grid,
       gap: Gap(row: 0.4.rem, column: 1.5.rem),
@@ -310,7 +380,52 @@ class ModelPage extends StatelessComponent {
       raw: const {'line-height': '1.55'},
     ),
     ...repoMarkdownStyles('.model-page-body'),
+    // The measured costs are tables of the same kind as the section's, so
+    // they scroll and read the same way.
+    ...repoMarkdownStyles('.model-page-measured'),
+    css('.model-page-measured').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(0.75.rem),
+      raw: const {'max-width': '100%'},
+    ),
+    css('.model-page-measured table').styles(
+      margin: Margin.only(bottom: 0.75.rem),
+      raw: const {'width': '100%', 'display': 'table'},
+    ),
+    // The runtime is the one long cell; it wraps so the cost and its verdict
+    // stay on screen beside it.
+    css(
+      '.model-page-costs td:first-child',
+    ).styles(raw: const {'white-space': 'normal', 'min-width': '14rem'}),
     css.media(MediaQuery.screen(maxWidth: 640.px), [
+      css('.model-page-costs thead').styles(display: Display.none),
+      css(
+        '.model-page-costs, .model-page-costs tbody, .model-page-costs tr, '
+        '.model-page-costs td',
+      ).styles(raw: const {'display': 'block', 'width': '100%'}),
+      css('.model-page-costs tr').styles(
+        margin: Margin.only(bottom: 0.75.rem),
+        raw: const {'border': '1px solid var(--lt-line)'},
+      ),
+      css('.model-page-costs td').styles(
+        raw: const {
+          'border': 'none',
+          'white-space': 'normal',
+          'min-width': '0',
+          'padding': '0.05rem 0.6rem',
+          'line-height': '1.4',
+        },
+      ),
+      css('.model-page-costs tr').styles(raw: const {'padding': '0.4rem 0'}),
+      // The runtime heads its block; it needs no label.
+      css(
+        '.model-page-costs td:first-child::before',
+      ).styles(raw: const {'content': 'none'}),
+      css('.model-page-costs td::before').styles(
+        color: Brand.muted,
+        raw: const {'content': 'attr(data-label) ": "'},
+      ),
       css('.model-page').styles(padding: Padding.only(top: 1.5.rem)),
       css('.model-page-title').styles(fontSize: 1.5.rem),
       css(
