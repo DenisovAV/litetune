@@ -902,7 +902,9 @@ def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     examples, _, _ = picture_examples(spec, tok, processor, rows[:wanted])
     embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
     fit, choose = split_rows(embedded, settings)
-    image_id = tok.convert_tokens_to_ids(spec["images"]["image_token"])
+    # Gemma 4's picture spec names no `image_token` (its processor's own `<|image|>`), as
+    # `build_image_examples` reads it.
+    image_id = tok.convert_tokens_to_ids(spec["images"].get("image_token", "<|image|>"))
 
     def as_row(row):
         return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == image_id))

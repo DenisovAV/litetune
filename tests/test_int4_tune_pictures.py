@@ -85,7 +85,7 @@ def test_picture_rows_are_split_as_text_rows_are(script):
 
 class _Tok:
     def convert_tokens_to_ids(self, token):
-        return {"<image>": 99}[token]
+        return {"<image>": 99, "<|image|>": 99}[token]
 
 
 class _Model:
@@ -142,6 +142,39 @@ def test_picture_rows_are_drawn_rendered_and_split_as_text_rows_are(script, tmp_
         assert set(row) == {"inputs_embeds", "attention_mask", "positions"}
         # From the picture's last soft token to the last but one.
         assert row["positions"].tolist() == [[False, False, True, True, True, False]]
+
+
+def test_a_gemma_4_picture_spec_without_an_image_token_reads_its_processors_own(
+    script, tmp_path, monkeypatch
+):
+    # Gemma 4's picture spec carries no `image_token`; its soft tokens are `<|image|>`, as
+    # `build_image_examples` reads them (int4-tuned failed with KeyError: 'image_token').
+    data = tmp_path / "train.jsonl"
+    rows = [{"prompt": f"p{i}", "completion": "c", "image": "a.png"} for i in range(100)]
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    images = {k: v for k, v in IMAGES.items() if k != "image_token"}
+    spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path), "images": images}
+    settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    monkeypatch.setattr(
+        script,
+        "picture_examples",
+        lambda spec_, tok, proc, drawn: (
+            [([1, 99, 99, 4, 5, 6], None, {}) for _ in drawn],
+            [6],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        script,
+        "picture_rows",
+        lambda model, torch, lm, examples: [
+            {"ids": e[0], "embeds": np.zeros((1, 6, 2), np.float32)} for e in examples
+        ],
+    )
+    got = script.picture_rows_for(
+        _torch(), _Model(), "model.language_model", _Tok(), "proc", spec, settings
+    )
+    assert got("fit")[0]["positions"].tolist() == [[False, False, True, True, True, False]]
 
 
 class _Stop(Exception):
