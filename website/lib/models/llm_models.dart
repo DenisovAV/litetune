@@ -44,7 +44,12 @@ import 'measured_cards.dart';
 /// both, *LiquidAI LFM2.5*, which ran its fine-tune as a `.litertlm` and as ONNX
 /// folders on a Mac's CPU. The three picture models link their own subsections
 /// of *Three picture models*: the CPU and a Mac's GPU for each, and ONNX on the
-/// CPU for each (LFM2.5 VL's from its int4-tuned folder).
+/// CPU for each (LFM2.5 VL's from its int4-tuned folder). FunctionGemma,
+/// MiniCPM5 1B and Granite 4.1 3B link *MiniCPM5, Granite 4.1, FunctionGemma
+/// and the tool path as ONNX folders* for their ONNX folders: the CPU for
+/// each, a Mac's GPU through WebGPU for MiniCPM5, and an NVIDIA A100 under
+/// Linux for all three. Qwen3 0.6B links the same section for the CPU, where
+/// its tool-call fine-tune ran as ONNX folders.
 ///
 /// Nothing follows the cards: what each run covered is on its model page,
 /// and the numbers are on `/measurements`.
@@ -105,12 +110,18 @@ class LlmModels extends StatelessComponent {
   /// MEASUREMENTS.md's section on Qwen3.5 0.8B, 2B and 4B as ONNX folders.
   static const _qwen35Onnx = 'qwen-35-as-onnx-folders';
 
+  /// *MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX
+  /// folders*: the ONNX folders of those three checkpoints, on the CPU, on a
+  /// Mac's GPU through WebGPU and on an NVIDIA A100 under Linux.
+  static const _newOnnx =
+      'minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders';
+
   /// The runs, in the order the cards show them.
   static const measured = <MeasuredRun>[
     (
       name: 'FunctionGemma 270M',
       slug: 'functiongemma-270m',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text],
       output: ModelOutput.text,
       how: 'tool-call scoring, 640 held-out rows',
@@ -125,7 +136,9 @@ class LlmModels extends StatelessComponent {
       anchor: 'the-headline-numbers',
       runtimes: [
         (target: RunTarget.cpu, anchor: 'the-headline-numbers'),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.macGpu, anchor: _mac),
+        (target: RunTarget.linuxGpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuFunctionGemma),
       ],
     ),
@@ -193,6 +206,7 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-fourth-family-and-the-first-that-is-not-gemma',
         ),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
       ],
     ),
@@ -352,7 +366,7 @@ class LlmModels extends StatelessComponent {
     (
       name: 'MiniCPM5 1B',
       slug: 'minicpm5-1b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -369,13 +383,16 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
+        (target: RunTarget.macGpu, anchor: _newOnnx),
+        (target: RunTarget.linuxGpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
       ],
     ),
     (
       name: 'Granite 4.1 3B',
       slug: 'granite-4-1-3b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -391,6 +408,8 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
+        (target: RunTarget.linuxGpu, anchor: _newOnnx),
       ],
     ),
     (

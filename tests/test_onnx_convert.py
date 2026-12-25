@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from conftest import buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert
+from litetune import cli, envs, onnx_convert, onnx_templates
 from litetune.checks import Outcome
 from litetune.onnx_convert import (
     BUILDER_MODULE,
@@ -188,6 +188,9 @@ class FakeRun:
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.probe_specs.append(spec)
         answer = OK_PROBE if self.probe_answer is None else self.probe_answer
+        if self.probe_answer is None and spec.get("conversations"):
+            n = len(spec["conversations"])
+            answer = {**answer, "conversations": {"same": n, "n": n, "first_difference": None}}
         if self.probe_writes and self.probe_returncode >= 0:
             Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, self.probe_returncode, "", "")
@@ -538,7 +541,7 @@ def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path
     [
         (lambda r: {**r, "schema": "other/1"}, "not one `convert onnx` wrote"),
         (lambda r: {**r, "recipe": "int3"}, "names recipe 'int3'"),
-        (lambda r: {**r, "family": "minicpm5"}, "names family 'minicpm5'"),
+        (lambda r: {**r, "family": "granite-4"}, "names family 'granite-4'"),
         (lambda r: {**r, "files": {"a": {"bytes": -1, "sha256": "x"}}}, "no readable file"),
     ],
 )
@@ -891,6 +894,46 @@ def test_a_checkpoint_this_folder_would_not_serve_as_trained_is_refused(
     assert provisions == []
 
 
+def test_a_checkpoint_trained_on_declarations_is_refused_naming_its_model(run, tmp_path):
+    model = _checkpoint(tmp_path, _record(declarations_sha256="sha256:ab"))
+    result = run_onnx_export(_request(model, tmp_path))
+    _refused(run, result, "records no tool path for " + result.identity)
+
+
+FUNCTIONGEMMA = "google/functiongemma-270m-it"
+
+
+def test_a_functiongemma_trained_on_declarations_is_built_with_tools_kept_raw(run, tmp_path):
+    record = _record(base_model=FUNCTIONGEMMA, declarations_sha256="sha256:ab")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, record), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert result.family == "functiongemma"
+    written = onnx_templates.folder_template("functiongemma", "{{ messages }}")
+    assert written is not None
+    folders = [e.folder for e in result.exports if e.folder is not None]
+    assert folders
+    for folder in folders:
+        assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == written[0]
+    assert run.probe_specs
+    for spec in run.probe_specs:
+        assert spec["conversations"] == onnx_templates.probe_cases(True)
+
+
+def test_a_functiongemma_named_by_base_model_is_built(run, tmp_path):
+    model = _checkpoint(tmp_path, None)
+    result = run_onnx_export(_request(model, tmp_path, base_model=FUNCTIONGEMMA))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+
+
+def test_a_family_without_a_tool_path_is_probed_without_declarations(run, tmp_path):
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert run.probe_specs
+    for spec in run.probe_specs:
+        assert spec["conversations"] == onnx_templates.probe_cases(False)
+        assert all(case["tools"] is None for case in spec["conversations"])
+
+
 def test_a_lora_adapter_directory_is_refused(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
     (model / "adapter_config.json").write_text("{}", encoding="utf-8")
@@ -900,14 +943,11 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
 @pytest.mark.parametrize(
     "base, said",
     [
-        ("openbmb/MiniCPM5-1B", "Invalid regex"),
-        ("google/functiongemma-270m-it", "Trying to access property 'name' on null!"),
         ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
-        ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
         ("google/gemma-3-4b-it", "convert onnx has not been built for this size"),
         ("google/gemma-3-27b-it", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3-4B", "convert onnx has not been built for this size"),
@@ -1106,10 +1146,10 @@ def test_one_failed_recipe_does_not_stop_the_next(run, tmp_path):
 def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_path, monkeypatch):
     real = onnx_convert._probe
 
-    def flaky(request, export, events, staging):
+    def flaky(request, export, events, staging, tools=False):
         if export.recipe == "int8":
             raise RuntimeError("something nobody expected")
-        return real(request, export, events, staging)
+        return real(request, export, events, staging, tools)
 
     monkeypatch.setattr(onnx_convert, "_probe", flaky)
     model = _checkpoint(tmp_path, _record())
@@ -1404,6 +1444,36 @@ def test_the_probe_script_says_an_import_it_could_not_make(tmp_path):
     got = json.loads(answer.read_text(encoding="utf-8"))
     assert got["ok"] is False and got["phase"] == "import" and "no og here" in got["reason"]
     assert probe_verdict("p", got).outcome is Outcome.UNCHECKED
+
+
+def test_a_folder_that_renders_every_tool_case_alike_passes():
+    got = {**OK_PROBE, "conversations": {"same": 10, "n": 10, "first_difference": None}}
+    assert probe_verdict("p", got).outcome is Outcome.PASSED
+
+
+def test_a_folder_that_renders_one_tool_case_otherwise_is_not_published():
+    first = {"case": 3, "hf": "a", "og": "b"}
+    got = {**OK_PROBE, "conversations": {"same": 9, "n": 10, "first_difference": first}}
+    check = probe_verdict("p", got)
+    assert check.outcome is Outcome.FAILED
+    assert "1 of 10 conversations otherwise" in check.detail
+    assert check.observed == {"first_difference": first}
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        {"same": 0, "n": 0},
+        {"same": 11, "n": 10},
+        {"same": True, "n": 1},
+        {"same": "10", "n": 10},
+        {"same": -1, "n": 3},
+        {"n": 10},
+        [10, 10],
+    ],
+)
+def test_a_tool_case_answer_that_does_not_count_is_not_a_verdict(tools):
+    assert probe_verdict("p", {**OK_PROBE, "conversations": tools}).outcome is Outcome.UNCHECKED
 
 
 # ---------------------------------------------------------------------------
@@ -1943,6 +2013,15 @@ def test_a_longer_path_split_across_chunks_is_named(tmp_path, monkeypatch, split
     assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
 
 
+def _engine_template(text: str) -> str:
+    """`text` as the folder of a Qwen 3.5 checkpoint carries it (`onnx_templates`)."""
+    from litetune import onnx_templates
+
+    written = onnx_templates.folder_template("qwen-3.5", text)
+    assert written is not None
+    return written[0]
+
+
 def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):
     monkeypatch.setattr(onnx_convert, "QWEN35_SMALL_TEMPLATE_SHA256", "0" * 64)
     assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) is None
@@ -1954,7 +2033,9 @@ def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder
     assert result.outcome is Outcome.PASSED, result.as_dict()
     for variant in ("cpu-fp32", "webgpu-fp32"):
         folder = tmp_path / "out" / variant
-        assert (folder / "chat_template.jinja").read_bytes() == QWEN35_08B_TEMPLATE.encode()
+        assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+            QWEN35_08B_TEMPLATE
+        ).encode()
         assert "Qwen/Qwen3.5-0.8B's template byte for byte" in _detail_of(
             result, f"onnx template {variant}"
         )
@@ -1978,7 +2059,9 @@ def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder
 def test_a_template_not_the_4bs_bytes_is_left_to_the_probe(run, tmp_path, written):
     run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(written)
     result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
-    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == written
+    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == (
+        _engine_template(written.decode("utf-8")).encode("utf-8")
+    )
     assert "onnx template cpu-fp32" not in _checks(result)
 
 
@@ -1998,7 +2081,9 @@ def test_a_4b_trained_with_thinking_on_keeps_the_builders_template(run, tmp_path
     )
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
     folder = tmp_path / "out" / "cpu-fp32"
-    assert (folder / "chat_template.jinja").read_bytes() == QWEN35_4B_TEMPLATE.encode()
+    assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+        QWEN35_4B_TEMPLATE
+    ).encode()
     assert "onnx template cpu-fp32" not in _checks(result)
 
 
@@ -2015,7 +2100,9 @@ def test_a_checkpoint_trained_with_its_thinking_unset_keeps_the_builders_templat
     )
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
     folder = tmp_path / "out" / "cpu-fp32"
-    assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == QWEN35_4B_TEMPLATE
+    assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+        QWEN35_4B_TEMPLATE
+    ).encode()
     assert "onnx template cpu-fp32" not in _checks(result)
 
 
@@ -2378,3 +2465,322 @@ def test_a_processor_the_rewrite_left_unstraight_fails(run, tmp_path, monkeypatc
         result, "onnx pictures cpu-fp32"
     )
     assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+# -- MiniCPM5's tokenizer.json, rewritten for onnxruntime-extensions ---------------------------
+
+MINICPM5_CONFIG = {"model_type": "llama", "hidden_size": 1536, "num_hidden_layers": 24}
+GRANITE_CONFIG = {"model_type": "granite", "hidden_size": 2560, "num_hidden_layers": 40}
+
+
+def _minicpm5_tokenizer() -> dict[str, Any]:
+    """openbmb/MiniCPM5-1B's tokenizer.json at 87179e5, its pre-tokenizer as published and the
+    rest cut down to what the rewrite must leave alone."""
+    return {
+        "version": "1.0",
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": "\\p{N}{1,3}"},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "Split",
+                    "pattern": {
+                        "Regex": (
+                            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?"
+                            "[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                        )
+                    },
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        },
+        "model": {"type": "BPE", "vocab": {"é": 0, "日": 1}},
+    }
+
+
+# Llama 3's pre-tokenizer pattern, which onnxruntime-extensions ff54fe1 has code for whole
+# (operators/tokenizer/bpe_utils.hpp:790-830, each alternative there).
+LLAMA3_PATTERN = (
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+"
+    "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+)
+
+
+def test_minicpm5s_second_split_is_rewritten_to_llama3s_and_nothing_else_changes():
+    data = _minicpm5_tokenizer()
+    out = onnx_convert.rewritten_pre_tokenizer(data)
+    assert out is not None
+    assert out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] == LLAMA3_PATTERN
+    out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = data["pre_tokenizer"][
+        "pretokenizers"
+    ][1]["pattern"]["Regex"]
+    assert out == data
+    assert data == _minicpm5_tokenizer()  # the input is not edited in place
+
+
+def _edited(edit: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    data = _minicpm5_tokenizer()
+    edit(data)
+    return data
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][0]["pattern"].update(Regex="\\p{N}")),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][0].update(behavior="Removed")),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][1].update(invert=True)),
+        _edited(
+            lambda d: d["pre_tokenizer"]["pretokenizers"][1]["pattern"].update(Regex=LLAMA3_PATTERN)
+        ),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"].pop(0)),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"].pop()),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][2].update(add_prefix_space=True)),
+        _edited(lambda d: d["pre_tokenizer"].update(type="Split")),
+        _edited(lambda d: d.update(pre_tokenizer=None)),
+        _edited(lambda d: d.pop("pre_tokenizer")),
+        [],
+    ],
+)
+def test_a_pre_tokenizer_other_than_the_measured_one_is_not_rewritten(data):
+    assert onnx_convert.rewritten_pre_tokenizer(data) is None
+
+
+def _write_minicpm5_tokenizer(out: Path) -> None:
+    (out / "tokenizer.json").write_text(json.dumps(_minicpm5_tokenizer()), encoding="utf-8")
+
+
+def test_a_minicpm5_folder_carries_the_rewritten_tokenizer(run, tmp_path):
+    run.on_build = _write_minicpm5_tokenizer
+    model = _checkpoint(tmp_path, None, config=MINICPM5_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="openbmb/MiniCPM5-1B"))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert _checks(result)["onnx tokenizer cpu-fp32"] == "passed"
+    for variant in ("cpu-fp32", "webgpu-fp32"):
+        data = json.loads((tmp_path / "out" / variant / "tokenizer.json").read_text("utf-8"))
+        assert data["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] == LLAMA3_PATTERN
+        assert data["model"]["vocab"] == {"é": 0, "日": 1}
+
+
+def test_a_minicpm5_folder_whose_tokenizer_is_not_the_measured_one_is_not_published(run, tmp_path):
+    def write(out: Path) -> None:
+        data = _minicpm5_tokenizer()
+        data["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = "\\p{N}+"
+        (out / "tokenizer.json").write_text(json.dumps(data), encoding="utf-8")
+
+    run.on_build = write
+    model = _checkpoint(tmp_path, None, config=MINICPM5_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="openbmb/MiniCPM5-1B"))
+    assert _checks(result)["onnx tokenizer cpu-fp32"] == "failed"
+    assert "does not pre-tokenize as openbmb/MiniCPM5-1B's does" in _detail_of(
+        result, "onnx tokenizer cpu-fp32"
+    )
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+    assert run.probes == []
+
+
+def test_another_familys_tokenizer_is_left_as_the_builder_wrote_it(run, tmp_path):
+    run.on_build = _write_minicpm5_tokenizer
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED
+    assert "onnx tokenizer cpu-fp32" not in _checks(result)
+    data = json.loads((tmp_path / "out" / "cpu-fp32" / "tokenizer.json").read_text("utf-8"))
+    assert data == _minicpm5_tokenizer()
+
+
+def test_granite_4_1_is_built_as_the_builder_routes_it(run, tmp_path):
+    model = _checkpoint(tmp_path, None, config=GRANITE_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="ibm-granite/granite-4.1-3b"))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert result.family == "granite-4.1"
+    assert "onnx tokenizer cpu-fp32" not in _checks(result)
+
+
+@pytest.mark.parametrize(
+    "base, config",
+    [
+        ("openbmb/MiniCPM5-1B", {**MINICPM5_CONFIG, "num_hidden_layers": 32}),
+        ("ibm-granite/granite-4.1-3b", {**GRANITE_CONFIG, "hidden_size": 4096}),
+        ("ibm-granite/granite-4.1-8b", GRANITE_CONFIG),
+        ("openbmb/MiniCPM5-4B", MINICPM5_CONFIG),
+    ],
+)
+def test_a_minicpm5_or_granite_checkpoint_that_is_not_the_measured_size_is_refused(
+    run, tmp_path, base, config
+):
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, None, config=config), tmp_path, base_model=base)
+    )
+    assert result.outcome is not Outcome.PASSED
+    assert run.builds == []
+
+
+# ---- proposed tests (coverage review) ----
+
+
+def test_a_probe_answer_without_conversations_is_not_published(run, tmp_path):
+    run.probe_answer = OK_PROBE
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
+    assert "how it rendered the" in _last(result)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+_CONV_OG = _FAKE_OG.replace(
+    """    def apply_chat_template(self, messages, add_generation_prompt=False):
+        text = "".join(m["content"] for m in json.loads(messages))
+        return "<bos>" + text + RENDER_SUFFIX
+    def encode(self, text):
+        return [len(w) for w in text.split()]""",
+    """    def apply_chat_template(self, messages, add_generation_prompt=False, tools=None):
+        text = "".join(m["content"] for m in json.loads(messages))
+        if tools is not None:
+            text += " T" + str(len(json.loads(tools)))
+        return "<bos>" + text + RENDER_SUFFIX
+    def encode(self, text):
+        return [99 if "ZZ" in w else len(w) for w in text.split()]""",
+)
+_CONV_TRANSFORMERS = _FAKE_TRANSFORMERS.replace(
+    """    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        return "<bos>" + messages[0]["content"] + "|"
+""",
+    """    def apply_chat_template(self, messages, tools=None, tokenize=False,
+                            add_generation_prompt=False, enable_thinking=None):
+        text = "".join(m["content"] for m in messages)
+        if tools is not None:
+            text += " T" + str(len(tools))
+        return "<bos>" + text + ("|off" if enable_thinking is False else "|")
+""",
+)
+
+
+def _case(content, tools=None):
+    return {
+        "messages": [{"role": "user", "content": content}],
+        "tools": tools,
+        "add_generation_prompt": True,
+    }
+
+
+def _conv_probe(tmp_path, cases, suffix="|", thinking=None):
+    assert "ZZ" in _CONV_OG and "enable_thinking" in _CONV_TRANSFORMERS
+    shim = tmp_path / "shim"
+    (shim / "onnxruntime_genai").mkdir(parents=True, exist_ok=True)
+    got = _run_probe(
+        tmp_path,
+        suffix=suffix,
+        transformers=_CONV_TRANSFORMERS,
+        conversations=cases,
+        enable_thinking=thinking,
+    )
+    return got
+
+
+def test_probe_script_renders_conversations_with_tools_and_thinking(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    tools = [onnx_templates.TOOL_DECLARATIONS[0]]
+    got = _conv_probe(tmp_path, [_case("a"), _case("b", tools)], suffix="|off", thinking=False)
+    assert got["ok"] is True, got
+    assert got["conversations"] == {"same": 2, "n": 2, "first_difference": None}
+
+
+def test_probe_script_counts_a_case_whose_ids_differ(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    got = _conv_probe(tmp_path, [_case("a"), _case("xZZ")])
+    assert got["conversations"]["same"] == 1 and got["conversations"]["n"] == 2
+    assert got["conversations"]["first_difference"]["case"] == 1
+    first = got["conversations"]["first_difference"]
+    # The same text, so the difference is shown where the ids part, not as two equal texts.
+    assert "og" not in first and first["og_ids"] != first["hf_ids"]
+    # Each window starts at most 8 ids before the part, so its first difference sits at id_at.
+    og_ids, hf_ids, at = first["og_ids"], first["hf_ids"], first["id_at"]
+    start = max(0, at - 8)
+    parted = next(
+        (k for k in range(min(len(og_ids), len(hf_ids))) if og_ids[k] != hf_ids[k]),
+        min(len(og_ids), len(hf_ids)),
+    )
+    assert start + parted == at
+
+
+def test_a_probe_answer_for_fewer_conversations_than_it_was_given_is_not_published(run, tmp_path):
+    def short(spec_n: int) -> dict[str, Any]:
+        return {**OK_PROBE, "conversations": {"same": spec_n - 1, "n": spec_n - 1}}
+
+    run.probe_answer = short(len(onnx_templates.probe_cases(False)))
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
+    assert "conversations it was given" in _last(result)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+QWEN3_CONFIG = {"model_type": "qwen3", "hidden_size": 1024, "num_hidden_layers": 28}
+
+
+def test_a_template_with_a_test_the_rewrite_cannot_write_whole_is_not_published(run, tmp_path):
+    run.on_build = _writes_template("{% if '</think>' not in content %}{{ content }}{% endif %}")
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3-0.6B"), config=QWEN3_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
+    assert "not in" in _detail_of(result, "onnx template engine cpu-fp32")
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_folder_of_a_family_with_nothing_to_write_needs_no_template(run, tmp_path):
+    # Gemma 3's template is kept as the builder copied it, so a builder that wrote none is no
+    # failure of the template step.
+    run.on_build = lambda out: (out / "chat_template.jinja").unlink(missing_ok=True)
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result).get("onnx template engine cpu-fp32") != "failed", _checks(result)
+
+
+def test_a_folder_without_the_template_its_family_needs_written_is_not_published(run, tmp_path):
+    # Qwen3 needs its `in` tests written; a builder that wrote no chat_template.jinja leaves
+    # nothing to write them into.
+    run.on_build = lambda out: (out / "chat_template.jinja").unlink(missing_ok=True)
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3-0.6B"), config=QWEN3_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
+    assert "wrote no chat_template.jinja" in _detail_of(result, "onnx template engine cpu-fp32")
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_functiongemma_named_by_its_snapshot_path_is_probed_on_its_tool_path(run, tmp_path):
+    # The tool path is decided on the name as given, not on the shortened one a report carries
+    # (a snapshot's last component is its revision).
+    snapshot = tmp_path / "hub" / "models--google--functiongemma-270m-it" / "snapshots" / "39eccb0"
+    snapshot.mkdir(parents=True)
+    record = _record(base_model=str(snapshot), declarations_sha256="sha256:ab")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, record), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert result.tool_path is True
+    assert run.probe_specs
+    assert all(s["conversations"] == onnx_templates.probe_cases(True) for s in run.probe_specs)
+
+
+def test_a_reference_that_cannot_render_a_conversation_is_not_the_folders_fault(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    raising = _CONV_TRANSFORMERS.replace(
+        '        text = "".join(m["content"] for m in messages)\n',
+        '        text = "".join(m["content"] for m in messages)\n'
+        '        if text == "boom":\n'
+        '            raise ValueError("the checkpoint template failed")\n',
+    )
+    assert raising != _CONV_TRANSFORMERS
+    got = _run_probe(tmp_path, transformers=raising, conversations=[_case("boom")])
+    assert got["ok"] is False and got["phase"] == "hf_tokenizer", got
+    assert probe_verdict("p", got).outcome is Outcome.UNCHECKED

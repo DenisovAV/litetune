@@ -267,9 +267,10 @@ void main() {
     // gpu` on an NVIDIA T4 under Linux, and *Qwen 3.5 as ONNX folders* the
     // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux, and
     // *Gemma 4 E2B tuned on pictures: beans* the beans bundle through
-    // `verify --backend gpu` on an NVIDIA A100 under Linux; no other language
-    // model card has a checkpoint-named Windows or Linux GPU
-    // run.
+    // `verify --backend gpu` on an NVIDIA A100 under Linux, and *MiniCPM5,
+    // Granite 4.1, FunctionGemma and the tool path as ONNX folders*
+    // those three checkpoints' CUDA folders on an NVIDIA A100 under Linux; no other
+    // language model card has a checkpoint-named Windows or Linux GPU run.
     for (final model in LlmModels.measured) {
       expect(
         model.runtimes.map((run) => run.target),
@@ -281,6 +282,9 @@ void main() {
                   'Qwen/Qwen3.5-0.8B',
                   'Qwen/Qwen3.5-2B',
                   'Qwen/Qwen3.5-4B',
+                  'google/functiongemma-270m-it',
+                  'openbmb/MiniCPM5-1B',
+                  'ibm-granite/granite-4.1-3b',
                 }.contains(model.hubId)
                 ? RunTarget.windowsGpu
                 : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),
@@ -309,7 +313,8 @@ void main() {
     // checkpoints, *LiquidAI LFM2.5* a third, *More LiquidAI checkpoints*
     // three more, *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes and *Three
     // picture models* LFM2.5-VL (its int4-tuned folder), SmolVLM2 and
-    // InternVL3, each in its own subsection;
+    // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
+    // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B;
     // docs/formats.md says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -318,11 +323,15 @@ void main() {
           model.hubId,
     ];
     expect(withOnnx, [
+      'google/functiongemma-270m-it',
       'google/gemma-3-270m-it',
+      'Qwen/Qwen3-0.6B',
       'Qwen/Qwen2.5-0.5B-Instruct',
       'Qwen/Qwen3.5-0.8B',
       'Qwen/Qwen3.5-2B',
       'Qwen/Qwen3.5-4B',
+      'openbmb/MiniCPM5-1B',
+      'ibm-granite/granite-4.1-3b',
       'LiquidAI/LFM2.5-350M',
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
@@ -342,6 +351,13 @@ void main() {
             'Qwen/Qwen3.5-0.8B' ||
             'Qwen/Qwen3.5-2B' ||
             'Qwen/Qwen3.5-4B' => anchorFor('Qwen 3.5 as ONNX folders'),
+            'google/functiongemma-270m-it' ||
+            'Qwen/Qwen3-0.6B' ||
+            'openbmb/MiniCPM5-1B' ||
+            'ibm-granite/granite-4.1-3b' => anchorFor(
+              'MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX '
+              'folders',
+            ),
             'LiquidAI/LFM2.5-350M' => anchorFor('LiquidAI LFM2.5'),
             'LiquidAI/LFM2.5-230M' ||
             'LiquidAI/LFM2-700M' ||

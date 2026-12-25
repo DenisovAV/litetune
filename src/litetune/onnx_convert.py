@@ -73,7 +73,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, owned
+from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, onnx_templates, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -169,6 +169,62 @@ FAMILY_DENSE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {"qwen-3.5": ("linear_attn.in_proj_a", "linear_attn.in_proj_b")}
 )
 
+# MiniCPM5's tokenizer.json (openbmb/MiniCPM5-1B at 87179e5) pre-tokenizes in two Split steps:
+# runs of one to three digits, isolated, then a GPT-4-style pattern with `\p{N}+` among its
+# alternatives. onnxruntime-extensions ff54fe1, which onnxruntime-genai 0.20.0 builds on, matches
+# the alternatives it has code for by their text and hands what is left to std::regex, which has
+# no `\p{N}` (operators/tokenizer/bpe_utils.hpp:790-873); `\p{N}+` is not among them, so the
+# folder does not load (`Invalid regex: \p{N}+`). Every piece the second step is given is either
+# a run of one to three digits or holds no digit at all, so `\p{N}{1,3}` there splits every piece
+# as `\p{N}+` does, and the second pattern becomes Llama 3's, which onnxruntime-extensions has
+# code for whole. Measured 2026-12-25 on 172,784 texts -- every vocabulary entry decoded, the 13,069
+# banking77 messages, each of the 1,831 code points of category N in five contexts, and 20,000
+# random strings (lora_project/measurements/2026-12-25-onnx-every-family/minicpm5-tokenizer/):
+# HF tokenizers gave the same ids for the file as published and as rewritten on every text, and
+# onnxruntime-genai's ids differed from them on 53, each a NUL or a digit from a script newer than
+# onnxruntime-extensions' Unicode tables (Kawi, Tangsa, Kaktovik). Built the same way from its own
+# vocabulary, Qwen2.5-0.5B-Instruct's 193,889 texts differed between transformers and a folder
+# `convert onnx` already builds on 323.
+TOKENIZER_JSON: Final = "tokenizer.json"
+MINICPM5_DIGITS: Final = r"\p{N}{1,3}"
+MINICPM5_WORDS: Final = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+MINICPM5_WORDS_REWRITTEN: Final = MINICPM5_WORDS.replace(r"|\p{N}+|", r"|\p{N}{1,3}|", 1)
+TOKENIZER_REWRITE_FAMILIES: Final = frozenset({"minicpm5"})
+
+
+def rewritten_pre_tokenizer(data: Any) -> dict[str, Any] | None:
+    """`data`, a tokenizer.json, with MiniCPM5's second Split pattern rewritten as above, or None
+    when its pre-tokenizer is not MiniCPM5's two Split steps and byte-level step exactly."""
+    if not isinstance(data, dict):
+        return None
+    pre = data.get("pre_tokenizer")
+    steps = pre.get("pretokenizers") if isinstance(pre, dict) else None
+    if not (isinstance(pre, dict) and pre.get("type") == "Sequence" and isinstance(steps, list)):
+        return None
+    expected = (
+        {
+            "type": "Split",
+            "pattern": {"Regex": MINICPM5_DIGITS},
+            "behavior": "Isolated",
+            "invert": False,
+        },
+        {
+            "type": "Split",
+            "pattern": {"Regex": MINICPM5_WORDS},
+            "behavior": "Isolated",
+            "invert": False,
+        },
+        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+    )
+    if tuple(steps) != expected:
+        return None
+    out = json.loads(json.dumps(data))
+    out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = MINICPM5_WORDS_REWRITTEN
+    return out
+
 
 def builder_options(recipe: str, family: str | None = None) -> tuple[str, ...]:
     """What follows the builder's `-c`: one `--extra_options` with the recipe's pairs and then
@@ -214,9 +270,10 @@ def builder_launcher(family: str | None) -> list[str]:
 
 
 # Qwen3.5-4B, -9B, -27B and -35B-A3B ship one chat template (`models.QWEN35_4B_TEMPLATE_SHA256`)
-# that opens a think block when `enable_thinking` is unset, and onnxruntime-genai's
-# `Tokenizer.apply_chat_template` takes no template variables (0.20.0: messages, template_str,
-# tools, add_generation_prompt), so an app cannot ask it for thinking off. A checkpoint trained
+# that opens a think block when `enable_thinking` is unset, and a folder carries no template
+# variables: onnxruntime-genai 0.20.0 takes them from the app alone, as the tokenizer option
+# `chat_template_kwargs` (ort_genai_c.h:965), so an app that does not set it gets thinking on.
+# A checkpoint trained
 # with thinking off gets, in its folder, that template with its last block swapped for the
 # 0.8B's, which closes an empty block unless thinking is asked for: the 0.8B's template byte for
 # byte (`QWEN35_SMALL_TEMPLATE_SHA256`). Rendered by onnxruntime-genai 0.20.0 it gave the same
@@ -312,6 +369,10 @@ class Size:
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
+    # google/functiongemma-270m-it at 39eccb0: Gemma 3 270M's shape, named by --base-model or
+    # the checkpoint's record (its config.json says only gemma3_text). Its template is written
+    # so that onnxruntime-genai renders declarations as transformers does (`onnx_templates`).
+    Size("functiongemma", "functiongemma-270m", r"functiongemma-270m", "gemma3_text", 640, 18),
     Size("qwen-3", "Qwen3-0.6B", r"qwen-?3-0-6b", "qwen3", 1024, 28),
     Size("qwen-3", "Qwen3-1.7B", r"qwen-?3-1-7b", "qwen3", 2048, 28),
     Size("qwen-2.5", "Qwen2.5-0.5B-Instruct", r"qwen-?2-5-0-5b-instruct", "qwen2", 896, 24),
@@ -341,18 +402,28 @@ SIZES: Final[tuple[Size, ...]] = (
     # OpenGVLab/InternVL3-1B-hf at 014c0583: `model_type` internvl, its Qwen2 decoder's shape
     # under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
     Size("internvl3", "InternVL3-1B-hf", r"internvl-?3-1b-hf", "internvl", 896, 24, "text_config"),
+    # openbmb/MiniCPM5-1B at 87179e5: a Llama decoder (`LlamaForCausalLM`), which the builder
+    # routes to its LlamaModel; its tokenizer.json is rewritten in the folder
+    # (`rewritten_pre_tokenizer`).
+    Size("minicpm5", "MiniCPM5-1B", r"minicpm-?5-1b", "llama", 1536, 24),
+    # ibm-granite/granite-4.1-3b at c065040: `GraniteForCausalLM`, dense, no hybrid layers,
+    # which the builder routes to its GraniteModel (builder.py:790-791 in onnxruntime-genai
+    # 0.20.0).
+    Size("granite-4.1", "granite-4.1-3b", r"granite-?4-1-3b", "granite", 2560, 40),
 )
 ACCEPTED: Final = (
-    "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
+    "gemma-3-270m and gemma-3-1b (Gemma 3 text), functiongemma-270m-it, Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf"
+    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf, MiniCPM5-1B "
+    "and granite-4.1-3b"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
     {
         "gemma-3-text": r"gemma-?3(?![\d])",
+        "functiongemma": r"functiongemma",
         "qwen-3": r"qwen-?3(?!-?5(?![\d]))(?![\d])",
         "qwen-2.5": r"qwen-?2-5",
         "lfm2.5": r"lfm-?2-5",
@@ -360,6 +431,8 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-3.5": r"qwen-?3-5(?![\d])",
         "smolvlm2": r"smolvlm-?2",
         "internvl3": r"internvl-?3",
+        "minicpm5": r"minicpm-?5",
+        "granite-4.1": r"granite-?4-1",
     }
 )
 
@@ -377,6 +450,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "a Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text "
             "as the float reference on every row, int8 cost -0.0017 ±0.0057, unresolved; the "
             "1.5B was not measured on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), a Qwen2.5-0.5B-Instruct tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost -0.0016 ±0.0047 and int4 +0.0063 "
+            "±0.0123, both unresolved"
         ),
         "lfm2.5": (
             "measured through convert onnx and verify (MEASUREMENTS.md): banking77 fine-tunes, "
@@ -384,6 +461,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "LFM2.5-350M (2026-12-10) int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, both "
             "unresolved; LFM2.5-230M (2026-12-13) int8 +0.0050 ±0.0098, unresolved, and int4 "
             "+0.0367 ±0.0207, resolved; the 1.2B models were built, not measured, on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), an LFM2.5-350M tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost 0.0000 ±0.0047 and int4 +0.0094 ±0.0123, "
+            "both unresolved"
         ),
         "lfm2": (
             "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
@@ -391,6 +472,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "reference on every row, int8 cost +0.0050 ±0.0057 and int4 +0.0133 ±0.0167, both "
             "unresolved; LFM2-2.6B, LFM2-2.6B-Exp and LFM2.5-1.2B-JP-202606 were built, not "
             "measured, on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), an LFM2-700M tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost +0.0016 ±0.0047 and int4 -0.0016 "
+            "±0.0081, both unresolved"
         ),
         "lfm2.5-2.6b": (
             "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
@@ -425,7 +510,36 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
-            "one prompt; no conversion cost was measured on this path"
+            "one prompt; on the tool path (2026-12-25, MEASUREMENTS.md), a Qwen3-0.6B tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost +0.0031 ±0.0047 and int4 +0.0016 "
+            "±0.0092, both unresolved"
+        ),
+        "minicpm5": (
+            "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
+            "MiniCPM5-1B tuned on banking77, 600 held-out rows, fp32 the same answer as the float "
+            "reference on every row on the CPU and WebGPU; int8 cost +0.0083 ±0.0073 on the CPU "
+            "and +0.0033 ±0.0080 on WebGPU, int4 +0.0267 ±0.0222 and +0.0333 ±0.0226, the CPU "
+            "int8 and each int4 cost resolved; on CUDA on an NVIDIA A100, fp16 cost 0.0000 "
+            "±0.0050 and int4-tuned -0.0033 ±0.0131, and the cpu-int4-tuned folder on that host's "
+            "CPU -0.0017 ±0.0135, each unresolved"
+        ),
+        "granite-4.1": (
+            "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
+            "granite-4.1-3b tuned on banking77, 600 held-out rows on the CPU, fp32 the same "
+            "answer as the float reference on every row, int8 cost -0.0017 ±0.0057 and int4 "
+            "+0.0083 ±0.0127, both unresolved; on CUDA on an NVIDIA A100, fp16 the same answer "
+            "as the float reference on every row, int4-tuned 0.0000 ±0.0065, and the "
+            "cpu-int4-tuned folder on that host's CPU 0.0000 ±0.0080, both unresolved"
+        ),
+        "functiongemma": (
+            "measured through convert onnx and verify on the tool path (2026-12-25, "
+            "MEASUREMENTS.md): a functiongemma-270m-it tuned on mobile-actions with its "
+            "declarations, 640 held-out rows, fp32 and int8 scored as the float reference on "
+            "every row on the CPU and WebGPU; int4 cost +0.1703 ±0.0331 on the CPU and "
+            "+0.1797 ±0.0342 on WebGPU, both resolved; on CUDA on an NVIDIA A100 fp16 scored as "
+            "the float reference on every row and int4-tuned cost +0.0156 ±0.0130, resolved, the "
+            "cpu-int4-tuned folder on that host's CPU the same"
         ),
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
@@ -438,15 +552,6 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "minicpm5": (
-            "onnxruntime-genai 0.20.0's tokenizer refuses MiniCPM5's (`Invalid regex: "
-            "\\p{N}+`, measured 2026-12-06), and an app tokenizes with it"
-        ),
-        "functiongemma": (
-            "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
-            "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the "
-            "tool path cannot be served from this folder"
-        ),
         "gemma3-text-unidentified": (
             "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
             "names which this is: pass --base-model"
@@ -460,6 +565,11 @@ GEMMA4_REFUSAL: Final = (
 )
 UNKNOWN_FAMILY_REFUSAL: Final = (
     f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
+)
+# A checkpoint `tune` trained with declarations, of a model litetune records no tool path for.
+TOOLS_RECORD_REFUSAL: Final = (
+    "the checkpoint records tool declarations, and litetune records no tool path for {model}: "
+    "an app could not be handed what the model was trained to call"
 )
 # A family litetune has a rule for (Granite 4.1, say), but not on this path.
 NO_ONNX_RULE_REFUSAL: Final = (
@@ -478,6 +588,8 @@ OUTPUT_CHECK: Final = "onnx output folder"
 BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
+TOKENIZER_CHECK: Final = "onnx tokenizer {recipe}"
+ENGINE_TEMPLATE_CHECK: Final = "onnx template engine {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
@@ -1115,6 +1227,10 @@ class OnnxExportResult:
     checks: CheckSet = field(default_factory=lambda: CheckSet(name="convert:onnx"))
     family: str | None = None
     identity: str | None = None
+    # Whether litetune reads calls of the checkpoint's family (`has_tool_path`), decided once on
+    # the identity as it was read (a snapshot path included), not on `identity`, which is
+    # shortened.
+    tool_path: bool = False
     prompt_mode: PromptMode | None = None
     toolchain: Toolchain | None = None
     exports: list[OnnxExport] = field(default_factory=list)
@@ -1194,12 +1310,6 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
         return (
             "the checkpoint records that `tune` delivered an adapter; convert onnx builds a "
             "whole checkpoint"
-        )
-    if record.get("declarations_sha256"):
-        return (
-            "the checkpoint records tool declarations: onnxruntime-genai 0.20.0's template "
-            "engine failed on a template given tools (FunctionGemma's, measured 2026-12-06), and "
-            "no tool path is measured on ONNX"
         )
     mode = record.get("prompt_mode")
     if mode is not None and mode != PromptMode.RUNTIME_RENDERED.value:
@@ -1393,6 +1503,9 @@ def run_onnx_export(
     refused = family_refusal(result.family, identity)
     if refused:
         return _refuse(result, events, refused)
+    result.tool_path = has_tool_path(identity)
+    if (record or {}).get("declarations_sha256") and not result.tool_path:
+        return _refuse(result, events, TOOLS_RECORD_REFUSAL.format(model=result.identity))
     size = size_of(identity)
     assert size is not None
     refused = config_refusal(model, size)
@@ -1743,8 +1856,10 @@ def _build_one(
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
+        _rewrite_tokenizer(export, events, staging, result.family)
         _close_thinking(request, export, events, staging)
-        probe = _probe(request, export, events, staging)
+        _write_template(export, events, staging, result.family)
+        probe = _probe(request, export, events, staging, result.tool_path)
         needles = _needles(request, staging, result)
         files = _checked_files(export, events, staging, scrubbed, needles)
         report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
@@ -2062,6 +2177,104 @@ def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[s
         )
 
 
+def _rewrite_tokenizer(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """For MiniCPM5, the folder's tokenizer.json with its second Split pattern rewritten
+    (`rewritten_pre_tokenizer`). A pre-tokenizer that is not the one measured stops the recipe:
+    onnxruntime-genai would not load it, and nothing here has measured another rewrite."""
+    if family not in TOKENIZER_REWRITE_FAMILIES:
+        return
+    name = TOKENIZER_CHECK.format(recipe=export.variant)
+    path = staging.out / TOKENIZER_JSON
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {TOKENIZER_JSON} could not be read: {exc}"),
+        )
+    rewritten = rewritten_pre_tokenizer(data)
+    if rewritten is None:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"its {TOKENIZER_JSON} does not pre-tokenize as openbmb/MiniCPM5-1B's does, the "
+                "one whose rewrite for onnxruntime-extensions was measured; nothing was published",
+            ),
+        )
+    path.write_text(
+        json.dumps(rewritten, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline=""
+    )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{TOKENIZER_JSON}'s second Split pattern written with `{MINICPM5_DIGITS}` where it "
+            "had `\\p{N}+`, which onnxruntime-extensions cannot compile; after the first step, "
+            "which isolates runs of one to three digits, the two split every text alike",
+        ),
+    )
+
+
+def has_tool_path(identity: str | None) -> bool:
+    """Whether litetune serves the checkpoint named `identity` through a tool path: its rule
+    names a wire format and the template it was measured with (`models.wire_format_for`)."""
+    return identity is not None and models.wire_format_for(identity).name is not None
+
+
+def _write_template(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """The folder's chat template as `onnx_templates.folder_template` writes it for `family`;
+    any other family's is left as the builder (or `_close_thinking`) wrote it. The probe then
+    renders it against the checkpoint's own through transformers."""
+    path = staging.out / CHAT_TEMPLATE
+    name = ENGINE_TEMPLATE_CHECK.format(recipe=export.variant)
+    if not path.is_file():
+        if family in onnx_templates.PRELUDES or family in (
+            onnx_templates.REWRITES_IN | onnx_templates.REWRITES_DICTSORT
+        ):
+            _stop(
+                export.checks,
+                events,
+                Check.failed(name, f"the builder wrote no {CHAT_TEMPLATE} for convert to write"),
+            )
+        return
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {CHAT_TEMPLATE} could not be read: {exc}"),
+        )
+    try:
+        written = onnx_templates.folder_template(family, text)
+    except onnx_templates.UnwrittenTest as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {CHAT_TEMPLATE} holds {exc}"),
+        )
+    if written is None:
+        return
+    path.write_text(written[0], encoding="utf-8", newline="")
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{CHAT_TEMPLATE} written for onnxruntime-extensions' template engine: "
+            + "; ".join(written[1]),
+        ),
+    )
+
+
 def _close_thinking(
     request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
 ) -> None:
@@ -2282,6 +2495,9 @@ class ProbeSpec(TypedDict):
     answer: str
     # What the checkpoint's training handed its chat template (`models.trained_thinking`).
     enable_thinking: bool | None
+    # The conversations rendered both ways beside the one message, with their declarations for a
+    # family with a tool path (`onnx_templates.probe_cases`).
+    conversations: list[dict[str, Any]]
 
 
 # Where a probe stopped, and which of those are statements about the folder.
@@ -2290,10 +2506,15 @@ FOLDER_PHASES: Final = frozenset({"og_load", "og_render", "compare"})
 
 
 def _probe(
-    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    tools: bool = False,
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
-    that with transformers' rendering of the checkpoint's own tokenizer."""
+    that with transformers' rendering of the checkpoint's own tokenizer; then render
+    `onnx_templates.probe_cases(tools)` both ways and fail the folder on any difference."""
     name = PROBE_CHECK.format(recipe=export.variant)
     script = staging.root / PROBE_SCRIPT_NAME
     spec_path, answer = staging.root / "probe_spec.json", staging.root / "probe_answer.json"
@@ -2303,6 +2524,7 @@ def _probe(
         "checkpoint": str(Path(request.model).absolute()),
         "answer": str(answer),
         "enable_thinking": models.trained_thinking(request.model, request.base_model),
+        "conversations": onnx_templates.probe_cases(tools),
     }
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     try:
@@ -2342,6 +2564,14 @@ def _probe(
             Check.unchecked(name, f"the probe exited 0 with no readable answer ({exc}): {said}"),
         )
     check = probe_verdict(name, got)
+    if check.outcome is Outcome.PASSED and (
+        not got.get("conversations") or got["conversations"]["n"] != len(spec["conversations"])
+    ):
+        check = Check.unchecked(
+            name,
+            "the probe's answer does not say how it rendered the "
+            f"{len(spec['conversations'])} conversations it was given",
+        )
     if check.outcome is not Outcome.PASSED:
         _stop(export.checks, events, check)
     _add(export.checks, events, check)
@@ -2349,6 +2579,7 @@ def _probe(
         "versions": got.get("versions"),
         "sentinel_tokens": len(got["og_ids"]),
         "rendering_matches_transformers": True,
+        "conversations_identical": got.get("conversations"),
     }
 
 
@@ -2356,6 +2587,10 @@ def _ids(value: Any) -> bool:
     return isinstance(value, list) and all(
         isinstance(i, int) and not isinstance(i, bool) for i in value
     )
+
+
+def _count_of(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def probe_verdict(name: str, got: Any) -> Check:
@@ -2376,14 +2611,34 @@ def probe_verdict(name: str, got: Any) -> Check:
         _ids(got.get("og_ids")) and _ids(got.get("hf_ids"))
     ):
         return Check.unchecked(name, "the probe's answer does not say what it compared")
+    tools = got.get("conversations")
+    if tools is not None:
+        if not (
+            isinstance(tools, dict)
+            and _count_of(tools.get("same"))
+            and _count_of(tools.get("n"))
+            and 0 < tools["n"]
+            and tools["same"] <= tools["n"]
+        ):
+            return Check.unchecked(name, "the probe's answer does not say what it compared")
+        if tools["same"] != tools["n"]:
+            return Check.failed(
+                name,
+                f"onnxruntime-genai renders {tools['n'] - tools['same']} of {tools['n']} "
+                "conversations otherwise than transformers with the "
+                "checkpoint's template, text or ids; an app would send the model a prompt it was "
+                "not trained on",
+                observed={"first_difference": tools.get("first_difference")},
+            )
     if same_text is True and same_ids is True:
         versions = got.get("versions")
         version = versions.get("onnxruntime-genai") if isinstance(versions, dict) else None
         return Check.passed(
             name,
             f"onnxruntime-genai {version} loaded the folder with its execution providers cleared, "
-            "on the CPU, and rendered one message as transformers does, text and ids; nothing "
-            "ran on the provider the folder is built for, which verify measures",
+            "on the CPU, and rendered one message as transformers does, text and ids"
+            + (f", and {tools['n']} conversations" if isinstance(tools, dict) else "")
+            + "; nothing ran on the provider the folder is built for, which verify measures",
         )
     return Check.failed(
         name,
@@ -2919,13 +3174,17 @@ def main(spec):
         hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
+    refs = phase("hf_tokenizer", lambda: references(
+        hf, spec.get("conversations"), spec.get("enable_thinking")))
     folder = phase("cpu_twin", lambda: cpu_folder(spec["folder"]))
     tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, folder))))
     messages = json.dumps([{"role": "user", "content": SENTINEL}])
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))
     og_ids = phase("og_render", lambda: [int(i) for i in tok.encode(og_text)])
+    tools = phase("og_render", lambda: conversations(hf, tok, spec.get("conversations"), refs))
     return phase("compare", lambda: {
+        "conversations": tools,
         "ok": True,
         "versions": versions(),
         "same_text": og_text == hf_text,
@@ -2935,6 +3194,51 @@ def main(spec):
         "og_tail": og_text[-120:],
         "hf_tail": hf_text[-120:],
     })
+
+
+def references(hf, cases, thinking):
+    # Each case as transformers renders it through the checkpoint's template, the declarations
+    # handed over as an app hands them and the thinking setting the checkpoint trained with, as
+    # the one message is. A failure here is the reference's, not the folder's.
+    if not cases:
+        return None
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    out = []
+    for case in cases:
+        text = hf.apply_chat_template(
+            case["messages"], tools=case["tools"], tokenize=False,
+            add_generation_prompt=case["add_generation_prompt"], **extra)
+        out.append((text, [int(t) for t in hf(text, add_special_tokens=False)["input_ids"]]))
+    return out
+
+
+def conversations(hf, tok, cases, refs):
+    # Each case rendered by onnxruntime-genai through the folder's template, with its
+    # declarations, against transformers' render of it: how many gave the same text and the same
+    # ids, and the first that did not.
+    if not cases:
+        return None
+    same, first = 0, None
+    for i, (case, (ref, ref_ids)) in enumerate(zip(cases, refs)):
+        given = {} if case["tools"] is None else {"tools": json.dumps(case["tools"])}
+        out = tok.apply_chat_template(
+            json.dumps(case["messages"]), add_generation_prompt=case["add_generation_prompt"],
+            **given)
+        ids = [int(t) for t in tok.encode(out)]
+        ok = out == ref and ids == ref_ids
+        same += ok
+        if not ok and first is None and out == ref:
+            # The same text, other ids: where the ids part.
+            at = next((k for k in range(min(len(ids), len(ref_ids))) if ids[k] != ref_ids[k]),
+                      min(len(ids), len(ref_ids)))
+            first = {"case": i, "id_at": at, "og_ids": ids[max(0, at - 8):at + 8],
+                     "hf_ids": ref_ids[max(0, at - 8):at + 8]}
+        elif not ok and first is None:
+            at = next((k for k in range(min(len(out), len(ref))) if out[k] != ref[k]),
+                      min(len(out), len(ref)))
+            first = {"case": i, "at": at, "og": out[max(0, at - 60):at + 60],
+                     "hf": ref[max(0, at - 60):at + 60]}
+    return {"same": same, "n": len(cases), "first_difference": first}
 
 
 if __name__ == "__main__":

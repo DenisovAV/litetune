@@ -109,7 +109,9 @@ class Tokenizer:
     def __init__(self, model):
         pass
 
-    def apply_chat_template(self, messages, add_generation_prompt=False):
+    def apply_chat_template(self, messages, add_generation_prompt=False, tools=None):
+        if tools is not None:
+            _log({"call": "apply_chat_template", "tools": json.loads(tools)})
         content = json.loads(messages)[0]["content"]
         if "unrenderable" in content_text(content):
             raise RuntimeError("template failed")
@@ -609,10 +611,8 @@ def test_a_candidate_that_is_not_greedy_cannot_be_built():
         onnx_verify.OnnxTextBackend(folder=Path("f"), decode=DecodeConfig(temperature=0.7))
 
 
-def test_the_rendering_check_takes_no_tools_and_no_audio():
-    with pytest.raises(ValueError, match="no tools and no audio"):
-        onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", declarations=[{}])
-    with pytest.raises(ValueError, match="no tools and no audio"):
+def test_the_rendering_check_takes_no_audio():
+    with pytest.raises(ValueError, match="no audio"):
         onnx_verify.OnnxRenderingProbe(
             model=Path("f"), reference="r", audio=({"path": "a", "sha256": "b"},)
         )
@@ -2637,3 +2637,278 @@ def test_verify_refuses_a_reference_tokenizer_nested_too_deeply(tmp_path):
     result = run_verify(request, EventStream())
     assert result.status is Status.FAILED_HARNESS
     assert "could not be read" in _detail(result, "candidate")
+
+
+# ---------------------------------------------------------------------------
+# The tool path
+# ---------------------------------------------------------------------------
+
+DECLARATIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_alarm",
+            "description": "Set an alarm",
+            "parameters": {
+                "type": "object",
+                "properties": {"time": {"type": "string", "description": "HH:MM"}},
+                "required": ["time"],
+            },
+        },
+    }
+]
+CALL = "<start_function_call>call:set_alarm{time:<escape>07:00<escape>}<end_function_call>"
+
+
+class _Texts(onnx_verify.OnnxTextBackend):
+    """The text backend answering what a test gives it, a string or a harness error each row."""
+
+    answers: list[str | Exception] = []
+
+    def generate(self, prompts, events=None):
+        return [
+            Generation(i, p, harness_error=str(a))
+            if isinstance(a, Exception)
+            else Generation(i, p, text=a, returncode=0)
+            for i, (p, a) in enumerate(zip(prompts, self.answers, strict=True))
+        ]
+
+
+def _tool_backend(answers: list[str | Exception]) -> onnx_verify.OnnxToolPathBackend:
+    text = _Texts(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = answers
+    return onnx_verify.OnnxToolPathBackend(
+        model=Path("f"), declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+
+
+def test_each_reply_is_read_as_calls_by_the_familys_format():
+    backend = _tool_backend([CALL, "No alarm needed.", CALL.replace("<escape>}", "")])
+    gens = backend.generate(["a", "b", "c"])
+    rows = backend.rows["unconstrained"]
+    assert [r.calls for r in rows[:2]] == [
+        ({"name": "set_alarm", "arguments": {"time": "07:00"}},),
+        (),
+    ]
+    assert rows[2].kind == "parse" and rows[2].refused
+    assert [g.text for g in gens] == [CALL, "No alarm needed.", CALL.replace("<escape>}", "")]
+    assert backend.scores_structurally
+    assert sorted(backend.rows) == ["unconstrained"]
+    assert backend.unavailable == {"constrained": onnx_verify.GRAMMAR_UNAVAILABLE}
+    described = backend.describe()
+    assert described["path"] == "tool path"
+    assert described["calls_read_by"] == onnx_verify.CALLS_READ_BY
+    assert described["engine"] == onnx_verify.ENGINE
+
+
+def test_a_row_the_runtime_could_not_answer_leaves_the_mode_unmeasured():
+    backend = _tool_backend([CALL, RuntimeError("out of memory"), CALL])
+    gens = backend.generate(["a", "b", "c"])
+    assert backend.rows == {}
+    assert all(g.harness_error is not None for g in gens)
+    assert "out of memory" in backend.unavailable["unconstrained"]
+
+
+def test_a_run_that_never_started_keeps_its_own_reason():
+    backend = _tool_backend([RuntimeError("no env"), RuntimeError("no env")])
+    gens = backend.generate(["a", "b"])
+    assert [g.harness_error for g in gens] == ["no env", "no env"]
+    assert backend.rows == {}
+
+
+class _EndedBadly(_Texts):
+    """Every row answered, then the batch exited non-zero."""
+
+    def generate(self, prompts, events=None):
+        return [
+            Generation(i, p, text=a, returncode=0, stderr="boom", batch_returncode=-11)
+            for i, (p, a) in enumerate(zip(prompts, self.answers, strict=True))
+        ]
+
+
+def test_a_batch_that_ended_badly_after_its_last_row_still_says_so():
+    text = _EndedBadly(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL, "No."]
+    backend = onnx_verify.OnnxToolPathBackend(
+        model=Path("f"), declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+    gens = backend.generate(["a", "b"])
+    assert [(g.batch_returncode, g.stderr) for g in gens] == [(-11, "boom")] * 2
+    assert [g.text for g in gens] == [CALL, "No."]
+
+
+def test_the_tool_backend_needs_its_familys_call_format():
+    text = _Texts(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL]
+    backend = onnx_verify.OnnxToolPathBackend(model=Path("f"), declarations=DECLARATIONS, text=text)
+    with pytest.raises(ValueError, match="call format"):
+        backend.generate(["a"])
+
+
+def test_the_tool_backend_needs_a_text_backend_given_the_declarations():
+    backend = onnx_verify.OnnxToolPathBackend(model=Path("f"), declarations=DECLARATIONS)
+    with pytest.raises(ValueError, match="text backend"):
+        backend.generate(["a"])
+    text = onnx_verify.OnnxTextBackend(folder=Path("f"))
+    backend = onnx_verify.OnnxToolPathBackend(model=Path("f"), declarations=DECLARATIONS, text=text)
+    with pytest.raises(ValueError, match="given declarations"):
+        backend.generate(["a"])
+
+
+def test_every_prompt_is_rendered_with_the_declarations_an_app_hands_over(runs, tmp_path):
+    backend = onnx_verify.OnnxTextBackend(folder=_folder(tmp_path), declarations=DECLARATIONS)
+    gens = backend.generate(["hi there", "Card lost"])
+    assert all(g.ok for g in gens)
+    rendered = [e for e in _calls(tmp_path) if e["call"] == "apply_chat_template"]
+    assert [e["tools"] for e in rendered] == [DECLARATIONS, DECLARATIONS]
+
+
+def test_a_text_prompt_is_rendered_with_no_declarations(runs, tmp_path):
+    backend = onnx_verify.OnnxTextBackend(folder=_folder(tmp_path))
+    backend.generate(["hi there"])
+    assert not [e for e in _calls(tmp_path) if e["call"] == "apply_chat_template"]
+
+
+def test_the_rendering_check_renders_the_declarations_on_both_sides(runs, tmp_path):
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_folder(tmp_path), reference=str(_reference(tmp_path)), declarations=DECLARATIONS
+    )
+    probe.observe(["hi there"])
+    rendered = [e for e in _calls(tmp_path) if e["call"] == "apply_chat_template"]
+    assert [e["tools"] for e in rendered] == [DECLARATIONS]
+
+
+def test_a_family_whose_calls_litetune_reads_is_not_refused_for_its_declarations(tmp_path):
+    reference = _reference(tmp_path, base_model="google/functiongemma-270m-it")
+    request = _request(tmp_path, reference=reference)
+    folder = onnx_convert.onnx_folder(Path(request.model))
+    assert folder is not None
+    assert verify_module._onnx_refusal(request, folder) is None
+    request = _request(
+        tmp_path, model=request.model, reference=reference, declarations=Path("tools.json")
+    )
+    assert verify_module._onnx_refusal(request, folder) is None
+
+
+def test_the_tool_path_candidate_is_built_for_a_run_with_declarations(tmp_path):
+    reference = _reference(tmp_path, base_model="google/functiongemma-270m-it")
+    request = _request(tmp_path, reference=reference)
+    pair = verify_module._onnx_backends(request, None, DECLARATIONS)
+    assert isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+    assert pair.candidate.wire == "functiongemma"
+    assert pair.candidate.text is not None
+    assert pair.candidate.text.declarations == DECLARATIONS
+    assert pair.reference.declarations == DECLARATIONS
+    assert pair.rendering is not None and pair.rendering.declarations == DECLARATIONS
+    text = verify_module._onnx_backends(request, None, None)
+    assert isinstance(text.candidate, onnx_verify.OnnxTextBackend)
+
+
+class _Versioned(_Texts):
+    @property
+    def runtime_version(self) -> str | None:
+        return "0.20.0"
+
+
+def test_an_onnx_tool_path_carries_no_litert_lm_source_caveat():
+    from litetune.toolpath import GRAMMAR_OFF_BY_DEFAULT_IN, ToolPathBackend
+
+    assert onnx_verify.OnnxToolPathBackend.grammar_default_read_from is None
+    assert ToolPathBackend.grammar_default_read_from == GRAMMAR_OFF_BY_DEFAULT_IN
+    said: list[str] = []
+    run = types.SimpleNamespace(limitation=said.append)
+    # A version the runtime reports, as a real run's does: a caveat read from litert-lm's source
+    # would differ from it, and is still not said.
+    text = _Versioned(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL]
+    backend = onnx_verify.OnnxToolPathBackend(
+        model=Path("f"), declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+    backend.generate(["a"])
+    assert backend.runtime_version == "0.20.0"
+    verify_module._runtime_version_limitation(run, backend)
+    assert said == []
+
+
+# ---- proposed tests (coverage review) ----
+
+_HF_LOGS_TOOLS = r"""
+import json as _json, os as _os
+_orig_act = _Tok.apply_chat_template
+def _logged_act(self, messages, *a, **kw):
+    with open(_os.environ["FAKE_OG_LOG"], "a", encoding="utf-8") as f:
+        f.write(_json.dumps({"call": "hf_apply_chat_template", "tools": kw.get("tools")}) + "\n")
+    return _orig_act(self, messages, *a, **kw)
+_Tok.apply_chat_template = _logged_act
+"""
+
+
+def test_the_reference_side_of_the_rendering_check_gets_the_declarations(runs, tmp_path, shim):
+    with (shim / "transformers" / "__init__.py").open("a", encoding="utf-8") as f:
+        f.write(_HF_LOGS_TOOLS)
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_folder(tmp_path), reference=str(_reference(tmp_path)), declarations=DECLARATIONS
+    )
+    probe.observe(["hi there"])
+    hf = [e for e in _calls(tmp_path) if e["call"] == "hf_apply_chat_template"]
+    assert hf and all(e["tools"] == DECLARATIONS for e in hf)
+
+
+def test_a_call_inside_a_closed_think_block_is_not_read_as_a_call():
+    backend = _tool_backend(
+        ["<think>\n" + CALL + "\n</think>\nNo alarm.", "<think>x</think>" + CALL]
+    )
+    backend.generate(["a", "b"])
+    rows = backend.rows["unconstrained"]
+    assert rows[0].calls == ()
+    assert rows[1].calls == ({"name": "set_alarm", "arguments": {"time": "07:00"}},)
+
+
+def test_build_backends_measures_an_onnx_folder_through_the_tool_path(tmp_path):
+    reference = _reference(tmp_path, base_model="google/functiongemma-270m-it")
+    request = _request(tmp_path, reference=reference, prompt_mode=PromptMode.RUNTIME_RENDERED)
+    pair = verify_module.build_backends(request, DECLARATIONS)
+    assert isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+    assert pair.candidate.text.declarations == DECLARATIONS
+
+
+def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp_path):
+    # Its text is decoded with special tokens kept, as the text path's is, so a stop token at the
+    # end of a reply is the one it generated, not one a runtime failed to consume.
+    rows_ = [
+        {"prompt": f"p{i}", "target": {"name": "set_alarm", "args": {"time": "07:00"}}}
+        for i in range(4)
+    ]
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    folder = _folder(tmp_path, family="functiongemma")
+    text = _Texts(folder=folder, declarations=DECLARATIONS)
+    text.answers = [CALL + "<end_of_turn>"] * len(rows_)
+    candidate = onnx_verify.OnnxToolPathBackend(
+        model=folder, declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+    request = VerifyRequest(
+        model=folder,
+        reference="google/functiongemma-270m-it",
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    reference = FakeBackend(
+        model="google/functiongemma-270m-it",
+        texts=[CALL] * len(rows_),
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
+    assert result.status is not Status.ERROR, [
+        c for c in result.manifest["checks"] if c.get("outcome") != "passed"
+    ]
+    trimmed = result.manifest["measurements"]["candidate"]["terminators_trimmed"]
+    assert trimmed["generations_trimmed"] == len(rows_)
+    assert not any("did not consume" in t for t in result.manifest["limitations"])
+    assert any("CPU execution provider" in t for t in result.manifest["limitations"])
+    # What an app has to set to get the text the calls were read from is said in the report.
+    assert onnx_verify.CALLS_READ_BY in result.manifest["limitations"]
+    # The text backend's caveats reach the report through the tool path too.
+    said = result.manifest["limitations"]
+    assert any("did not report which onnxruntime-genai" in t for t in said)
+    assert result.manifest["tool_path"]["default_established_on"] is None
