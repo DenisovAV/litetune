@@ -490,6 +490,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   student's inputs int8 in blocks of 32 as onnxruntime's CPU provider computes MatMulNBits.
   A weight the builder keeps in float at every precision (Qwen 3.5's linear-attention gates,
   `in_proj_a` and `in_proj_b`) is left out of GPTQ and the tuning, as the folder computes it.
+  So are Gemma 4's per-layer projection and its norm, which mobius builds into `embedding/`
+  from the float checkpoint, the projection at 8 bits: the student computes the projection in
+  float and leaves the norm as it is, and the record names both (`student_in_float`,
+  `norms_untuned`).
   The CUDA and WebGPU folders hold the same tuned values; the tuning does not model their
   arithmetic, and their checks say so. The
   builder builds `int4`'s graph, and convert writes the tuned codes, scales, zero points, norms

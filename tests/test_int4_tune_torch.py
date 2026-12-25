@@ -451,6 +451,8 @@ def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_p
         tmp_path, monkeypatch, int4_gptq.ONNX_GRID, dense=("self_attn.k_proj",)
     )
     assert report["dense"] == ["model.layers.0.self_attn.k_proj", "model.layers.1.self_attn.k_proj"]
+    # The endings themselves, for the tuning to leave a norm among them untuned.
+    assert report["dense_endings"] == ["self_attn.k_proj"]
     codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
     on_grid = {k.rsplit(".", 1)[0] for k in codes}
     assert not any(n.endswith("k_proj") for n in on_grid)
