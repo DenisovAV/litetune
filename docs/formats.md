@@ -301,9 +301,13 @@ toward the float model's answers:
   language model gets the row's embeddings with the picture spliced in by the float model's own
   vision tower and projector, for teacher and student alike, and the KL is taken from the
   picture's last soft token on. The schedule is 160 steps at 2e-4, then 240 at
-  1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
+  1e-4, batch 8. The step kept is the one whose held-back KL is least, and the 10% below and
+  the KL the record reports are measured on those same rows: they are the kept step's own, not
+  a measurement on rows the choice did not see. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
-  format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
+  format the bundle stores. The token table, and on ONNX the output projection, which the
+  builder stores in 8 bits, are computed in float, so the KL leaves their rounding out; the
+  record names them (`student_in_float`). A norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's

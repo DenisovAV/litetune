@@ -185,7 +185,10 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
         name = int4_onnx.WRITE_CHECK.format(variant=variant)
         detail = next(c["detail"] for c in report["checks"] if c["name"] == name)
         assert detail.startswith("72 of the graph's 72 4-bit MatMulNBits nodes")
-        assert "KL to the float model on 96 held-back rows 0.30000 before, 0.10000 after" in detail
+        assert (
+            "KL to the float model on the 96 held-back rows that chose the step, "
+            "0.30000 before, 0.10000 after"
+        ) in detail
         # The tuning modelled the CPU provider's arithmetic; a GPU folder's check says so.
         assert ("CPU provider's arithmetic" in detail) is (variant != "cpu-int4-tuned")
     assert result.as_dict()["tuning"] == TUNING

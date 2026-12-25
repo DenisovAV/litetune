@@ -23,7 +23,9 @@ It needs a GPU (CUDA, or a Mac's through MPS) with room for the float model's la
 and the machine room for the whole float model besides (it is loaded on the CPU first): without
 a GPU, `int4-tuned` is refused, with the reason, before GPTQ runs (`probe`). Where the tuning
 does not bring the held-back KL at least `TUNING["min_gain"]` nearer, nothing is exported for the
-recipe, and the report says so: `int4` is that file already.
+recipe, and the report says so: `int4` is that file already. The gate and the KL the record keeps
+are measured on the rows that chose the step, so they are the chosen step's own: no row the
+choice did not see measures them.
 
 `TUNE_SOURCE` runs inside the export environment, after `int4_gptq.GPTQ_SCRIPT`, whose helpers
 (the rows, their rendering, the report) it uses. `tune_int4` in it is the step itself, apart from
@@ -69,7 +71,8 @@ PROBE_NAME: Final = "probe.json"
 # recorded, `int4_gptq.calibration_source`), some to fit on and others, never fitted, to choose
 # the step by. The phases are SmolVLA's measured ones (`vla_int4_tune.TUNING`, 4e-4 diverged
 # there): each is (steps, learning rate) and starts from the best step so far, on a cosine with
-# ten steps of warm-up. A tuning that does not bring the held-back KL `min_gain` nearer is not kept.
+# ten steps of warm-up. A tuning that does not bring the held-back KL `min_gain` nearer is not kept;
+# that KL is the one on the rows that chose the step.
 TUNING: Final[Mapping[str, Any]] = {
     "fit_rows": 768,
     "choose_rows": 96,
@@ -387,8 +390,13 @@ def tuning_said(report: Mapping[str, Any] | None) -> str:
         f"; tuned on {said.get('device')} for {said.get('steps')} steps on "
         f"{said.get('fit_rows')} rows ({said.get('layers')} weights' block scales, "
         f"{said.get('norms')} norms, {said.get('biases')} biases): KL to the float model on "
-        f"{said.get('choose_rows')} held-back rows {said.get('kl_before'):.5f} before, "
-        f"{said.get('kl_after'):.5f} after"
+        f"the {said.get('choose_rows')} held-back rows that chose the step, "
+        f"{said.get('kl_before'):.5f} before, {said.get('kl_after'):.5f} after"
+        + (
+            f", with {', '.join(said['student_in_float'])} in float as the tuning computed them"
+            if said.get("student_in_float")
+            else ""
+        )
     )
 
 
@@ -767,6 +775,8 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         "device": device, "steps": done, "best_step": best["step"], "checks": checks,
         "stopped": stopped, "kl_before": before, "kl_after": after,
         "fit_rows": len(fit), "choose_rows": len(choose), "layers": len(duals),
+        "kl_rows": "the choose rows: they chose best_step, and kl_after and the min_gain gate "
+                   "are measured on them",
         "norms": len(forms), "norms_left": skipped,
         "biases": sum(1 for d in duals.values() if d.shift is not None),
         "loss": "KL(float || int4) of the next-token distribution over the vocabulary, at "
@@ -774,8 +784,8 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         "phases": settings["phases"], "batch": settings["batch"],
     })
     if not gained(before, after, settings["min_gain"]):
-        raise NotTuned(f"tuning moved the KL to the float model on {len(choose)} held-back rows "
-                       f"from {before:.5f} to {after:.5f}, less than "
+        raise NotTuned(f"tuning moved the KL to the float model on the {len(choose)} held-back "
+                       f"rows that chose the step from {before:.5f} to {after:.5f}, less than "
                        f"{settings['min_gain']:.0%} nearer")
     with torch.no_grad():
         for p, v in zip(params, best["params"]):
@@ -1029,6 +1039,14 @@ def tune_main(spec, result_path):
             record["rows"] = "with their audio clips, the KL from the clip's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
+        # What the student computes in float that the file stores as the exporter quantizes it:
+        # the token table, and an output projection GPTQ left off the grid (ONNX's, the
+        # builder's 8 bits). The KL leaves their rounding out.
+        table = model.get_input_embeddings()
+        record["student_in_float"] = sorted(
+            n for n, m in model.named_modules()
+            if n and (m is table or (m is head and head_name not in weights))
+        )
         if head is not None and head_name not in weights:
             # The output projection is not tuned (ONNX: the builder's 8 bits): its own copy on
             # the GPU, apart from the table it may share, which stays on the CPU.
