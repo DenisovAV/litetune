@@ -538,7 +538,7 @@ def test_the_published_folder_is_recognised_and_its_report_matched(run, tmp_path
     [
         (lambda r: {**r, "schema": "other/1"}, "not one `convert onnx` wrote"),
         (lambda r: {**r, "recipe": "int3"}, "names recipe 'int3'"),
-        (lambda r: {**r, "family": "minicpm5"}, "names family 'minicpm5'"),
+        (lambda r: {**r, "family": "granite-4"}, "names family 'granite-4'"),
         (lambda r: {**r, "files": {"a": {"bytes": -1, "sha256": "x"}}}, "no readable file"),
     ],
 )
@@ -900,14 +900,12 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
 @pytest.mark.parametrize(
     "base, said",
     [
-        ("openbmb/MiniCPM5-1B", "Invalid regex"),
         ("google/functiongemma-270m-it", "Trying to access property 'name' on null!"),
         ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),
         ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
-        ("ibm-granite/granite-4.1-3b", "granite-4.1: litetune has a rule for this family but none"),
         ("google/gemma-3-4b-it", "convert onnx has not been built for this size"),
         ("google/gemma-3-27b-it", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3-4B", "convert onnx has not been built for this size"),
@@ -2378,3 +2376,164 @@ def test_a_processor_the_rewrite_left_unstraight_fails(run, tmp_path, monkeypatc
         result, "onnx pictures cpu-fp32"
     )
     assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
+# -- MiniCPM5's tokenizer.json, rewritten for onnxruntime-extensions ---------------------------
+
+MINICPM5_CONFIG = {"model_type": "llama", "hidden_size": 1536, "num_hidden_layers": 24}
+GRANITE_CONFIG = {"model_type": "granite", "hidden_size": 2560, "num_hidden_layers": 40}
+
+
+def _minicpm5_tokenizer() -> dict[str, Any]:
+    """openbmb/MiniCPM5-1B's tokenizer.json at 87179e5, its pre-tokenizer as published and the
+    rest cut down to what the rewrite must leave alone."""
+    return {
+        "version": "1.0",
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": "\\p{N}{1,3}"},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "Split",
+                    "pattern": {
+                        "Regex": (
+                            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?"
+                            "[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                        )
+                    },
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        },
+        "model": {"type": "BPE", "vocab": {"é": 0, "日": 1}},
+    }
+
+
+# Llama 3's pre-tokenizer pattern, which onnxruntime-extensions ff54fe1 has code for whole
+# (operators/tokenizer/bpe_utils.hpp:790-830, each alternative there).
+LLAMA3_PATTERN = (
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+"
+    "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+)
+
+
+def test_minicpm5s_second_split_is_rewritten_to_llama3s_and_nothing_else_changes():
+    data = _minicpm5_tokenizer()
+    out = onnx_convert.rewritten_pre_tokenizer(data)
+    assert out is not None
+    assert out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] == LLAMA3_PATTERN
+    out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = data["pre_tokenizer"][
+        "pretokenizers"
+    ][1]["pattern"]["Regex"]
+    assert out == data
+    assert data == _minicpm5_tokenizer()  # the input is not edited in place
+
+
+def _edited(edit: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    data = _minicpm5_tokenizer()
+    edit(data)
+    return data
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][0]["pattern"].update(Regex="\\p{N}")),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][0].update(behavior="Removed")),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][1].update(invert=True)),
+        _edited(
+            lambda d: d["pre_tokenizer"]["pretokenizers"][1]["pattern"].update(Regex=LLAMA3_PATTERN)
+        ),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"].pop(0)),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"].pop()),
+        _edited(lambda d: d["pre_tokenizer"]["pretokenizers"][2].update(add_prefix_space=True)),
+        _edited(lambda d: d["pre_tokenizer"].update(type="Split")),
+        _edited(lambda d: d.update(pre_tokenizer=None)),
+        _edited(lambda d: d.pop("pre_tokenizer")),
+        [],
+    ],
+)
+def test_a_pre_tokenizer_other_than_the_measured_one_is_not_rewritten(data):
+    assert onnx_convert.rewritten_pre_tokenizer(data) is None
+
+
+def _write_minicpm5_tokenizer(out: Path) -> None:
+    (out / "tokenizer.json").write_text(json.dumps(_minicpm5_tokenizer()), encoding="utf-8")
+
+
+def test_a_minicpm5_folder_carries_the_rewritten_tokenizer(run, tmp_path):
+    run.on_build = _write_minicpm5_tokenizer
+    model = _checkpoint(tmp_path, None, config=MINICPM5_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="openbmb/MiniCPM5-1B"))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert _checks(result)["onnx tokenizer cpu-fp32"] == "passed"
+    for variant in ("cpu-fp32", "webgpu-fp32"):
+        data = json.loads((tmp_path / "out" / variant / "tokenizer.json").read_text("utf-8"))
+        assert data["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] == LLAMA3_PATTERN
+        assert data["model"]["vocab"] == {"é": 0, "日": 1}
+
+
+def test_a_minicpm5_folder_whose_tokenizer_is_not_the_measured_one_is_not_published(run, tmp_path):
+    def write(out: Path) -> None:
+        data = _minicpm5_tokenizer()
+        data["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = "\\p{N}+"
+        (out / "tokenizer.json").write_text(json.dumps(data), encoding="utf-8")
+
+    run.on_build = write
+    model = _checkpoint(tmp_path, None, config=MINICPM5_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="openbmb/MiniCPM5-1B"))
+    assert _checks(result)["onnx tokenizer cpu-fp32"] == "failed"
+    assert "does not pre-tokenize as openbmb/MiniCPM5-1B's does" in _detail_of(
+        result, "onnx tokenizer cpu-fp32"
+    )
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+    assert run.probes == []
+
+
+def test_another_familys_tokenizer_is_left_as_the_builder_wrote_it(run, tmp_path):
+    run.on_build = _write_minicpm5_tokenizer
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED
+    assert "onnx tokenizer cpu-fp32" not in _checks(result)
+    data = json.loads((tmp_path / "out" / "cpu-fp32" / "tokenizer.json").read_text("utf-8"))
+    assert data == _minicpm5_tokenizer()
+
+
+def test_granite_4_1_is_built_as_the_builder_routes_it(run, tmp_path):
+    model = _checkpoint(tmp_path, None, config=GRANITE_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path, base_model="ibm-granite/granite-4.1-3b"))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert result.family == "granite-4.1"
+    assert "onnx tokenizer cpu-fp32" not in _checks(result)
+
+
+@pytest.mark.parametrize(
+    "base, config",
+    [
+        ("openbmb/MiniCPM5-1B", {**MINICPM5_CONFIG, "num_hidden_layers": 32}),
+        ("ibm-granite/granite-4.1-3b", {**GRANITE_CONFIG, "hidden_size": 4096}),
+        ("ibm-granite/granite-4.1-8b", GRANITE_CONFIG),
+        ("openbmb/MiniCPM5-4B", MINICPM5_CONFIG),
+    ],
+)
+def test_a_minicpm5_or_granite_checkpoint_that_is_not_the_measured_size_is_refused(
+    run, tmp_path, base, config
+):
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, None, config=config), tmp_path, base_model=base)
+    )
+    assert result.outcome is not Outcome.PASSED
+    assert run.builds == []

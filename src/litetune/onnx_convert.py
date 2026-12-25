@@ -169,6 +169,62 @@ FAMILY_DENSE: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {"qwen-3.5": ("linear_attn.in_proj_a", "linear_attn.in_proj_b")}
 )
 
+# MiniCPM5's tokenizer.json (openbmb/MiniCPM5-1B at 87179e5) pre-tokenizes in two Split steps:
+# runs of one to three digits, isolated, then a GPT-4-style pattern with `\p{N}+` among its
+# alternatives. onnxruntime-extensions ff54fe1, which onnxruntime-genai 0.20.0 builds on, matches
+# the alternatives it has code for by their text and hands what is left to std::regex, which has
+# no `\p{N}` (operators/tokenizer/bpe_utils.hpp:790-873); `\p{N}+` is not among them, so the
+# folder does not load (`Invalid regex: \p{N}+`). Every piece the second step is given is either
+# a run of one to three digits or holds no digit at all, so `\p{N}{1,3}` there splits every piece
+# as `\p{N}+` does, and the second pattern becomes Llama 3's, which onnxruntime-extensions has
+# code for whole. Measured 2026-12-25 on 172,784 texts -- every vocabulary entry decoded, the 13,069
+# banking77 messages, each of the 1,831 code points of category N in five contexts, and 20,000
+# random strings (lora_project/measurements/2026-12-25-onnx-every-family/minicpm5-tokenizer/):
+# HF tokenizers gave the same ids for the file as published and as rewritten on every text, and
+# onnxruntime-genai's ids differed from them on 53, each a NUL or a digit from a script newer than
+# onnxruntime-extensions' Unicode tables (Kawi, Tangsa, Kaktovik). Built the same way from its own
+# vocabulary, Qwen2.5-0.5B-Instruct's 193,889 texts differed between transformers and a folder
+# `convert onnx` already builds on 323.
+TOKENIZER_JSON: Final = "tokenizer.json"
+MINICPM5_DIGITS: Final = r"\p{N}{1,3}"
+MINICPM5_WORDS: Final = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+MINICPM5_WORDS_REWRITTEN: Final = MINICPM5_WORDS.replace(r"|\p{N}+|", r"|\p{N}{1,3}|", 1)
+TOKENIZER_REWRITE_FAMILIES: Final = frozenset({"minicpm5"})
+
+
+def rewritten_pre_tokenizer(data: Any) -> dict[str, Any] | None:
+    """`data`, a tokenizer.json, with MiniCPM5's second Split pattern rewritten as above, or None
+    when its pre-tokenizer is not MiniCPM5's two Split steps and byte-level step exactly."""
+    if not isinstance(data, dict):
+        return None
+    pre = data.get("pre_tokenizer")
+    steps = pre.get("pretokenizers") if isinstance(pre, dict) else None
+    if not (isinstance(pre, dict) and pre.get("type") == "Sequence" and isinstance(steps, list)):
+        return None
+    expected = (
+        {
+            "type": "Split",
+            "pattern": {"Regex": MINICPM5_DIGITS},
+            "behavior": "Isolated",
+            "invert": False,
+        },
+        {
+            "type": "Split",
+            "pattern": {"Regex": MINICPM5_WORDS},
+            "behavior": "Isolated",
+            "invert": False,
+        },
+        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+    )
+    if tuple(steps) != expected:
+        return None
+    out = json.loads(json.dumps(data))
+    out["pre_tokenizer"]["pretokenizers"][1]["pattern"]["Regex"] = MINICPM5_WORDS_REWRITTEN
+    return out
+
 
 def builder_options(recipe: str, family: str | None = None) -> tuple[str, ...]:
     """What follows the builder's `-c`: one `--extra_options` with the recipe's pairs and then
@@ -341,13 +397,22 @@ SIZES: Final[tuple[Size, ...]] = (
     # OpenGVLab/InternVL3-1B-hf at 014c0583: `model_type` internvl, its Qwen2 decoder's shape
     # under `text_config`. Built in litetune's own layout (`onnx_own_layout`).
     Size("internvl3", "InternVL3-1B-hf", r"internvl-?3-1b-hf", "internvl", 896, 24, "text_config"),
+    # openbmb/MiniCPM5-1B at 87179e5: a Llama decoder (`LlamaForCausalLM`), which the builder
+    # routes to its LlamaModel; its tokenizer.json is rewritten in the folder
+    # (`rewritten_pre_tokenizer`).
+    Size("minicpm5", "MiniCPM5-1B", r"minicpm-?5-1b", "llama", 1536, 24),
+    # ibm-granite/granite-4.1-3b at c065040: `GraniteForCausalLM`, dense, no hybrid layers,
+    # which the builder routes to its GraniteModel (builder.py:790-791 in onnxruntime-genai
+    # 0.20.0).
+    Size("granite-4.1", "granite-4.1-3b", r"granite-?4-1-3b", "granite", 2560, 40),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf"
+    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf, MiniCPM5-1B "
+    "and granite-4.1-3b"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -360,6 +425,8 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-3.5": r"qwen-?3-5(?![\d])",
         "smolvlm2": r"smolvlm-?2",
         "internvl3": r"internvl-?3",
+        "minicpm5": r"minicpm-?5",
+        "granite-4.1": r"granite-?4-1",
     }
 )
 
@@ -427,6 +494,8 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
             "one prompt; no conversion cost was measured on this path"
         ),
+        "minicpm5": "MEASUREMENT PENDING",
+        "granite-4.1": "MEASUREMENT PENDING",
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
             "ONNX folders): a Qwen3.5-0.8B, -2B and -4B each tuned on banking77, 300 held-out "
@@ -438,10 +507,6 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "minicpm5": (
-            "onnxruntime-genai 0.20.0's tokenizer refuses MiniCPM5's (`Invalid regex: "
-            "\\p{N}+`, measured 2026-12-06), and an app tokenizes with it"
-        ),
         "functiongemma": (
             "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
             "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the "
@@ -478,6 +543,7 @@ OUTPUT_CHECK: Final = "onnx output folder"
 BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
+TOKENIZER_CHECK: Final = "onnx tokenizer {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
@@ -1743,6 +1809,7 @@ def _build_one(
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
+        _rewrite_tokenizer(export, events, staging, result.family)
         _close_thinking(request, export, events, staging)
         probe = _probe(request, export, events, staging)
         needles = _needles(request, staging, result)
@@ -2060,6 +2127,50 @@ def _scrub(export: OnnxExport, events: EventStream, staging: _Staging) -> dict[s
                 f"the builder's {TOKENIZER_CONFIG} could not be read: {exc}",
             ),
         )
+
+
+def _rewrite_tokenizer(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """For MiniCPM5, the folder's tokenizer.json with its second Split pattern rewritten
+    (`rewritten_pre_tokenizer`). A pre-tokenizer that is not the one measured stops the recipe:
+    onnxruntime-genai would not load it, and nothing here has measured another rewrite."""
+    if family not in TOKENIZER_REWRITE_FAMILIES:
+        return
+    name = TOKENIZER_CHECK.format(recipe=export.variant)
+    path = staging.out / TOKENIZER_JSON
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {TOKENIZER_JSON} could not be read: {exc}"),
+        )
+    rewritten = rewritten_pre_tokenizer(data)
+    if rewritten is None:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"its {TOKENIZER_JSON} does not pre-tokenize as openbmb/MiniCPM5-1B's does, the "
+                "one whose rewrite for onnxruntime-extensions was measured; nothing was published",
+            ),
+        )
+    path.write_text(
+        json.dumps(rewritten, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline=""
+    )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{TOKENIZER_JSON}'s second Split pattern written with `{MINICPM5_DIGITS}` where it "
+            "had `\\p{N}+`, which onnxruntime-extensions cannot compile; after the first step, "
+            "which isolates runs of one to three digits, the two split every text alike",
+        ),
+    )
 
 
 def _close_thinking(
