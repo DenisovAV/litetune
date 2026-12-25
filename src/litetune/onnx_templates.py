@@ -56,6 +56,10 @@ RAW_TOOLS: Final = (
     "unchanged -#}\n"
 )
 _ASCII_UPPER: Final = ",".join(f"'{c}':'{c.upper()}'" for c in string.ascii_lowercase)
+# The characters Python's repr writes as they are inside a single-quoted string: printable ASCII
+# but the quote and the backslash. A list element holding any other is refused, since Jinja2's
+# upper on a list upper-cases the list's repr, which escapes it.
+_REPR_PLAIN: Final = ",".join(f"'{chr(c)}':1" for c in range(0x20, 0x7F) if chr(c) not in "'\\")
 # minja sets a macro's arguments on the context the macro was defined in (minja.hpp:1532-1552),
 # where the template's own variables and an app's `chat_template_kwargs` also live: the names are
 # ones no template here uses.
@@ -68,8 +72,11 @@ UPPER: Final = (
     "{%- elif lt_upper_text is not defined -%}"
     "{%- elif lt_upper_text is sequence and lt_upper_text is not mapping -%}["
     "{%- for lt_upper_x in lt_upper_text -%}"
-    '{%- if lt_upper_x is not string or lt_upper_x.split("\'")|length > 1 '
-    "or lt_upper_x.split('\\\\')|length > 1 -%}"
+    "{%- set lt_upper_ok = namespace(v=lt_upper_x is string) -%}"
+    "{%- if lt_upper_ok.v -%}{%- for c in lt_upper_x -%}"
+    "{%- if {" + _REPR_PLAIN + "}.get(c) is none -%}{%- set lt_upper_ok.v = false -%}{%- endif -%}"
+    "{%- endfor -%}{%- endif -%}"
+    "{%- if not lt_upper_ok.v -%}"
     "{{- raise_exception('upper: a list holding something other than a plain string') -}}"
     "{%- endif -%}'{{- upper(lt_upper_x) -}}'{{- ', ' if not loop.last -}}{%- endfor -%}]"
     "{%- elif lt_upper_text is integer -%}{{- lt_upper_text -}}"
@@ -155,6 +162,9 @@ def in_by_split(text: str) -> tuple[str, int]:
                 raise UnwrittenTest(
                     f"a `not in` test minja answers otherwise: {body[start:end + 12]}"
                 )
+            if re.match(r"""\s*[~+]\s*[\w.\[\]'"]+\s+in\b""", body[end:]):
+                # `'a' ~ b in c` tests `'a' ~ b`, a string minja's `in` answers false.
+                raise UnwrittenTest(f"a test of a joined string: {body[start:end + 16]}")
             m = _IN_NAME.match(body, end)
             if m is None:
                 # A list or mapping literal on the right is one minja's `in` answers as Jinja2.
@@ -184,7 +194,8 @@ def in_by_split(text: str) -> tuple[str, int]:
 # `sort` filter does lower-case ASCII and is stable (minja.hpp:3809-3845), and a for over a
 # mapping yields its keys (minja.hpp:417-423), so the keys are gathered and sorted by it.
 _DICTSORT: Final = re.compile(
-    r"\{%(-?)\s*for\s+(\w+)\s*,\s*(\w+)\s+in\s+(.+?)\s*\|\s*dictsort\s*(-?)%\}", re.S
+    r"\{%(-?)\s*for\s+(\w+)\s*,\s*(\w+)\s+in\s+((?:(?!%\}).)+?)\s*\|\s*dictsort\s*(-?)%\}",
+    re.S,
 )
 
 
@@ -197,6 +208,9 @@ def dictsort_by_sort(text: str) -> tuple[str, int]:
     def loop(m: re.Match[str]) -> str:
         nonlocal count
         left, key, value, mapping, right = m.groups()
+        if re.search(r"\bif\b", mapping):
+            # A loop filter: `X if c | dictsort` sorts what the filter gives, not X.
+            raise UnwrittenTest(f"a dictsort loop with a filter: {m.group(0)[:80]}")
         keys = f"lt_dictsort_{count}"
         count += 1
         return (

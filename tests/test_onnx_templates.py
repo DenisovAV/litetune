@@ -71,6 +71,33 @@ def test_in_by_split_leaves_a_loop_over_a_literal():
     assert onnx_templates.in_by_split(text) == (text, 0)
 
 
+def test_in_by_split_refuses_a_test_of_a_joined_string():
+    for text in ("{% if 'a' ~ b in c %}{% endif %}", "{% if 'a' + b in c %}{% endif %}"):
+        with pytest.raises(onnx_templates.UnwrittenTest):
+            onnx_templates.in_by_split(text)
+
+
+def test_dictsort_by_sort_stays_inside_one_tag():
+    text = (
+        "{% for a, b in pairs %}{{ a }}{% endfor %}"
+        "{% for k, v in d | dictsort %}{{ k }}={{ v }};{% endfor %}"
+    )
+    written, n = onnx_templates.dictsort_by_sort(text)
+    assert n == 1
+    assert "for a, b in pairs %}" in written
+    kw = {"pairs": [(1, 2)], "d": {"b": 1, "A": 2}}
+    assert _render(written, **kw) == _render(text, **kw)
+
+
+def test_dictsort_by_sort_refuses_a_loop_filter():
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.dictsort_by_sort("{% for k, v in m | dictsort if k %}{% endfor %}")
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.dictsort_by_sort(
+            "{% for k, v in m.items() if k in x | dictsort %}{% endfor %}"
+        )
+
+
 def test_in_by_split_rewrites_an_index_inside_a_rewritten_name_once():
     text = "{% if 'a' in m['b'] %}y{% endif %}"
     written, n = onnx_templates.in_by_split(text)
@@ -300,7 +327,9 @@ def test_the_upper_macro_writes_a_list_and_an_integer_as_upper_does(value, want)
     assert got == want == str(value).upper()
 
 
-@pytest.mark.parametrize("value", [True, 2.5, {"a": 1}, ["it's"], [1]])
+@pytest.mark.parametrize(
+    "value", [True, 2.5, {"a": 1}, ["it's"], [1], ["a\\b"], ["a\nb"], ["x\tz"], ["\u00e9"]]
+)
 def test_the_upper_macro_raises_on_a_value_it_would_write_otherwise(value):
     env = _env()
     env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(ValueError(m))
