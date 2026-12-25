@@ -655,16 +655,20 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
   graph, exported by `torch.onnx` at opset 18. fp16 stores the larger initializers in float16
   read through a Cast, so every operator still computes in float32; int8 and int4 write each
   weight's MatMul as `MatMulNBits` in blocks of 32 (int4 rounded to nearest). The tokenizer files
-  carry no truncation and a `model_max_length` of 512: a longer text gives more ids than the
-  graph has positions, and onnxruntime refuses it. The token table
+  carry no truncation and a `model_max_length` of 512, and `convert.json` records
+  `max_input_tokens` 512: a runner refuses a longer text before the session, as `verify` does,
+  and the graph itself fails one with onnxruntime's `InvalidArgument` at an `Expand` ("invalid
+  expand shape"), the error `convert` requires of it. The token table
   stays float32 in int8, so that file is larger than fp16's. It is not an onnxruntime-genai
   folder: there is no `genai_config.json`, and it runs on onnxruntime alone.
 - **Parity, before writing**: each precision embeds 256 held-out texts against
   sentence-transformers' vectors of the float checkpoint and is kept only when every vector is
   finite with a norm above zero and the least cosine clears 0.9999 (fp32), 0.999 (fp16), 0.99
-  (int8) or 0.9 (int4). Each file also embeds the held-out texts joined to 300 tokens or more,
-  held to the same floor against sentence-transformers' vector of the whole text, and must
-  refuse them joined to 600 or more; the ONNX graph is also run on a right-padded batch of 8
+  (int8) or 0.9 (int4). Each file also embeds a long input of 284 to 300 tokens, decoded from
+  the held-out texts' token ids, held to the same floor against sentence-transformers' vector
+  of the whole text, and must refuse one of 600 or more with its runtime's error for a text
+  past its positions (LiteRT-LM's `LiteRtLmError` "exceeds maximum supported signature length",
+  onnxruntime's `InvalidArgument` "invalid expand shape"); any other error fails the file; the ONNX graph is also run on a right-padded batch of 8
   against each text alone, held to the same floor. A file is refused unless all 72 encoder
   weights are in its precision's type (float32, float16, 8-bit or 4-bit).
 - **Refused**: `--npu`, `--calibration-data` and the language-model flags of each format, with

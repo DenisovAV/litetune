@@ -197,7 +197,10 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
   tokenizer saved with no truncation.
 - **The input limit is 512 tokens everywhere**, the prefix and the special tokens included: the
   tokenizer shipped with each file cuts nothing, a text of up to 512 tokens is embedded whole,
-  and a longer one is refused by the runtime rather than cut.
+  and a longer one is refused rather than cut: LiteRT-LM's engine and the ONNX graph each
+  refuse it with their own error, which `convert` checks by type and message, and `verify`
+  refuses an ONNX text past the `max_input_tokens` its `convert.json` records before the
+  session runs.
 - **convert litertlm** writes `<output-dir>/<precision>/model.litertlm`: a token table and a
   text encoder with one signature per input length, 16 to 512, and the checkpoint's tokenizer.
   The recipes are the language models' fp16, int8 and int4 ([Recipes](formats.md#recipes)); int4's encoder weights are computed by
@@ -210,13 +213,15 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
 - Each precision is compared with sentence-transformers' vectors of the float checkpoint on 256
   held-out texts before it is written, and kept only when every vector is finite with a norm
   above zero and the least cosine clears its floor (0.9999 for fp32, 0.999 for fp16, 0.99 for
-  int8, 0.9 for int4). Each file must also embed a held-out text of 300 or more tokens whole, to
-  the same floor, refuse one of 600 or more, and hold every one of its 72 encoder weights in its
-  precision's type. `convert.json` beside the file records the comparison, the versions and the
+  int8, 0.9 for int4). Each file must also embed a long input of 284 to 300 tokens whole, to
+  the same floor, refuse one of 600 or more with its runtime's error for a text past its
+  positions (any other error fails the file), and hold every one of its 72 encoder weights in its
+  precision's type. Both inputs are decoded from the held-out texts' token ids, cut to length. `convert.json` beside the file records the comparison, the versions and the
   sha256 of every file in the folder.
 - **verify** takes the `.litertlm` on LiteRT-LM's CPU or, with `--backend gpu`, the GPU, and
-  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider, refusing a GPU
-  run where a weight's MatMul ran on the CPU; the gate is EmbeddingGemma 2's. With the
+  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider; a GPU run
+  passes only when onnxruntime's profiler shows every MatMul and MatMulNBits `convert.json`'s
+  audit counts in the graph on WebGPU, none elsewhere. The gate is EmbeddingGemma 2's. With the
   `convert.json` beside the file it refuses a folder whose tokenizer files are not the ones
   convert wrote, and an ONNX folder whose tokenizer gives other ids than the checkpoint's.
   `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is no Google file of

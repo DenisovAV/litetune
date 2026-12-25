@@ -9,9 +9,9 @@
   `convert onnx` and `convert litertlm` of it run at fp32 in the real export environments
   (provisioned already, or provisioned here, which needs the network), and every precision has
   to pass its own parity check against sentence-transformers and publish no local path. Each
-  file embeds a long input (300 tokens or more) to the floor against sentence-transformers'
-  vector of the whole text and refuses one past the model's 512 positions; the checkpoint and
-  the tokenizer shipped cut no text.
+  file embeds a long input (284 to 300 tokens) to the floor against sentence-transformers'
+  vector of the whole text and refuses one past the model's 512 positions with its runtime's
+  error for it (`OVER_REFUSALS`); the checkpoint and the tokenizer shipped cut no text.
 
     LITETUNE_BGE_BASE=<snapshot> LITETUNE_BGE_TUNED=<tune-dir>/model \
         pytest tests/test_embedding_bge_real.py
@@ -84,10 +84,14 @@ def test_a_real_export_passes_its_parity_and_names_no_local_path(fmt, tmp_path):
     assert report["parity"]["cos_min"] >= floor
     long, over = report["parity"]["inputs"]["long"], report["parity"]["inputs"]["over"]
     assert long["within"] is True and long["cos"] >= floor
-    assert isinstance(over["refused"], str)
+    kind, part = embedding_encoder.OVER_REFUSALS[fmt]
+    assert over["refused"].startswith(f"{kind}: ") and part in over["refused"], over
+    assert "error" not in over
     if fmt == "onnx":
-        assert embedding_encoder.LONG_INPUT_TOKENS <= long["tokens"] <= 512
+        least = embedding_encoder.LONG_INPUT_TOKENS - embedding_encoder.LONG_INPUT_SLACK
+        assert least <= long["tokens"] <= embedding_encoder.LONG_INPUT_TOKENS
         assert over["tokens"] >= embedding_encoder.OVER_INPUT_TOKENS
+        assert over["past_limit"] is True and report["max_input_tokens"] == 512
         assert embedding_tokenizer.cut_problem(folder, 512) is None
         assert report["parity"]["padded"]["cos_min"] >= floor
         assert report["audit"]["weights"] == {"FLOAT": 72}

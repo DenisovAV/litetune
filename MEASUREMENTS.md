@@ -4173,8 +4173,11 @@ onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. E
 - `tune` took 369.0 s, two epochs (354.7 s of training); the throwaway head scored 0.9075 on the
   held-out rows. It trains at 128 tokens and writes the checkpoint's tokenizer with no
   truncation and a `model_max_length` of 512, the model's own limit.
-- `convert litertlm` of the four precisions took 505.9 s, 419.6 s of it int4's GPTQ;
-  `convert onnx` took 32.1 s. Before writing, each file embedded 256 held-out texts against
+- `convert litertlm` of the four precisions took 276.5 s, 213.0 s of it the int4 recipe, which
+  is GPTQ's arithmetic (169.4 s), the GPTQ encoder's export (28.5 s), quantizing, packing and
+  parity; `convert onnx` took 32.4 s. The Mac ran other jobs at the same time (a load average
+  of 18 at one reading during `verify`), so these and the times below are not a benchmark.
+  Before writing, each file embedded 256 held-out texts against
   sentence-transformers' vectors of the checkpoint (least / mean cosine):
 
   | precision | `.litertlm` bytes | cosine | ONNX bytes | cosine |
@@ -4189,12 +4192,15 @@ onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. E
   weights in its precision's type (float32, float16, 8-bit, 4-bit; counted once per buffer in
   the `.litertlm`, whose six signatures share them). The ONNX graph run on a padded batch of 8
   was at a cosine of at least 0.99991 to each text alone, at every precision.
-- The input limit: each file embedded the held-out texts joined to 305 tokens, prefix and
-  special tokens included, at a cosine to sentence-transformers' vector of the whole text of
-  1.000000 (fp32 and fp16), 0.999488 (`.litertlm` int8), 0.999903 (ONNX int8), 0.994436
-  (`.litertlm` int4) and 0.985037 (ONNX int4). Joined to 608 tokens, past the 512 positions,
-  every file refused them: LiteRT-LM's engine with `INVALID_ARGUMENT`, onnxruntime at the
-  graph's position `Expand`. The checkpoint the first run of this section trained had kept the
+- The input limit: each file embedded a long input of 300 tokens, prefix and special tokens
+  included, decoded from the held-out texts' token ids, at a cosine to sentence-transformers'
+  vector of the whole text of 1.000000 (fp32 and fp16), 0.999377 (`.litertlm` int8), 0.999917
+  (ONNX int8), 0.994940 (`.litertlm` int4) and 0.984652 (ONNX int4). An input of 600 tokens,
+  past the 512 positions, every file refused with the error `convert` requires of its runtime:
+  LiteRT-LM's `LiteRtLmError` "Input sequence length (600) exceeds maximum supported signature
+  length (512)", onnxruntime's `InvalidArgument` "invalid expand shape" at an `Expand` of a
+  [1, 512] constant to the input's shape. The checkpoint the first run of this section trained
+  had kept the
   training's 128-token truncation in its `tokenizer.json`, which a runtime reading that file
   would have applied without a word; no held-out or training text of this split is longer than
   105 tokens (`verify`'s reference counts them), so it cut no text measured in this section.
@@ -4213,22 +4219,22 @@ and 0.9209 (a linear layer on every training row):
 
 | file | precision | backend | status | k=10 mean | cost per draw | largest upper bound | draws resolved | all rows | linear | cosine to float, mean / min | ms per text | wall s |
 |---|---|---|---|---:|---|---:|---|---:|---:|---|---:|---:|
-| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.61 | 90 |
-| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.16 | 64 |
-| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.20 | 48 |
-| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.17 | 51 |
-| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 1.86 | 48 |
-| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 4.00 | 74 |
-| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 7.72 | 154 |
-| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 4.09 | 67 |
-| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.28 | 121 |
-| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.36 | 88 |
-| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.62 | 68 |
-| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.12 | 78 |
-| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 4.49 | 109 |
-| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 3.18 | 51 |
-| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 7.18 | 140 |
-| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 3.88 | 63 |
+| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.2 | 137 |
+| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.87 | 95 |
+| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.79 | 60 |
+| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.93 | 113 |
+| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 2.34 | 64 |
+| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 7.95 | 126 |
+| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 13.53 | 263 |
+| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 8.28 | 137 |
+| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.88 | 185 |
+| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.43 | 93 |
+| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.88 | 95 |
+| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.58 | 99 |
+| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 4.66 | 110 |
+| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 9.06 | 196 |
+| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 10.29 | 304 |
+| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 8.39 | 157 |
 
 The conversion cost is the reference's accuracy less the file's on the same rows; the gate
 passes when
@@ -4254,8 +4260,9 @@ process at work on the GPU.
   on the GPU, largest upper bound 0.0126 on both). The ONNX int4's draws were +0.0042 ±0.0043,
   +0.0027 ±0.0042, +0.0011 ±0.0044, +0.0046 ±0.0045 and -0.0011 ±0.0034, with the same
   accuracies and cosines to six places on the CPU and on WebGPU; int8's differ between the two.
-- On WebGPU every MatMul and MatMulNBits ran on the WebGPU provider (onnxruntime's profiler on
-  one text: 96 MatMuls in fp32 and fp16, 72 MatMulNBits and 24 MatMuls in int8 and int4);
+- On WebGPU onnxruntime's profiler, on one text, saw each MatMul and MatMulNBits `convert.json`'s
+  audit counts in the graph run on the WebGPU provider, as the gate requires: 96 MatMuls in
+  fp32 and fp16, 72 MatMulNBits and 24 MatMuls in int8 and int4;
   onnxruntime put 28 other nodes on the CPU (`Unsqueeze` 7, `Concat` 5, `Shape` 3, `Expand` 3
   and eight more kinds).
 - `verify` made the ONNX graph's ids from the folder's `tokenizer.json`, the same ids as the

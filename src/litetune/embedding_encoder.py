@@ -67,9 +67,12 @@ wrote beside the checkpoint, each behind the decider's prefix, and compared by c
 whose least cosine is under its precision's `PARITY_FLOORS`, or with a vector that is not
 finite or has a zero norm, is not published: such a graph does not compute the model. The
 floors are litetune's, not a measurement of the decider, which `verify` measures. Each file is
-also given a long input (`LONG_INPUT_TOKENS` or more, under the position table), which it must
-embed whole, to the floor against the reference's vector of the whole text, and an input past
-the position table (`OVER_INPUT_TOKENS`), which it must refuse rather than cut; the ONNX graph
+also given a long input (at most `LONG_INPUT_TOKENS`, within `LONG_INPUT_SLACK` of it, under the
+position table), which it must embed whole, to the floor against the reference's vector of the
+whole text, and an input past the position table (`OVER_INPUT_TOKENS` or more), which it must
+refuse rather than cut, with the error the runtime gives a text past its positions
+(`OVER_REFUSALS`); any other error fails the file. Both are decoded from the held-out texts'
+token ids, cut to their length, never joined texts. The ONNX graph
 is run on one right-padded batch of eight texts against the same texts alone. The tokenizer
 shipped is the checkpoint's with no truncation and no padding (`embedding_tokenizer`). Every
 weight must be held in its recipe's type (`WEIGHT_TYPES`): a quantizer that skipped a weight
@@ -173,11 +176,26 @@ PARITY_FLOORS: Final[Mapping[str, float]] = {
     "int4": 0.9,
 }
 # The long input every file must embed whole, and the one past the position table it must refuse
-# (`input_checks`): the held-out texts joined to these many tokens or more, prefix and special
-# tokens included, by the reference script. 300 is past the 128 a cut tokenizer gave
-# (`embedding_tokenizer`) and under bge-small-en-v1.5's 512 positions.
+# (`input_checks`), prefix and special tokens included: the reference script decodes the
+# held-out texts' token ids, cycled, cut to the most ids whose text is at most
+# `LONG_INPUT_TOKENS` tokens, and to the fewest whose text is `OVER_INPUT_TOKENS` or more
+# (`sized_text`). 300 is past the 128 a cut tokenizer gave (`embedding_tokenizer`) and under
+# bge-small-en-v1.5's 512 positions. A decoded text re-tokenizes to about one token per id,
+# not always exactly: the long input is refused under `LONG_INPUT_TOKENS - LONG_INPUT_SLACK`.
 LONG_INPUT_TOKENS: Final = 300
+LONG_INPUT_SLACK: Final = 16
 OVER_INPUT_TOKENS: Final = 600
+# The error each runtime gives the input past the model, by its type's name and a part of its
+# message: anything else the run raises is not a refusal. ONNX Runtime's, as the r2 exports of
+# bge-small-en-v1.5 gave it (an Expand of a [1, 512] constant, gathered at a Slice of the
+# position ids, to the input's shape); LiteRT-LM's
+# from `embedding_engine_impl.cc` ("Input sequence length (608) exceeds maximum supported
+# signature length (512)."). The ONNX folder's convert.json records `max_input_tokens`, and
+# `embedding_verify` refuses a text past it before the session runs.
+OVER_REFUSALS: Final[Mapping[str, tuple[str, str]]] = {
+    "onnx": ("InvalidArgument", "Status Message: invalid expand shape"),
+    "litertlm": ("LiteRtLmError", "exceeds maximum supported signature length"),
+}
 # How every fully connected weight of the encoder's layers is held, per format and precision
 # (the scripts' `weight_types` and `weight_audit`): fp32 as float32, fp16 as float16, int8 and
 # int4 as their integers. A file holding any other way is refused. The LiteRT embedder's token
@@ -442,6 +460,7 @@ def script_spec(
         "parity_floors": dict(PARITY_FLOORS),
         "answer": str(answer),
         "output_name": OUTPUT_NAME,
+        "over_refusal": list(OVER_REFUSALS[request.format]),
     }
     if request.format == "onnx":
         spec |= {
@@ -511,10 +530,15 @@ def reference_problem(answer: Any, family: EmbeddingFamily, rows: int) -> str | 
         )
     long, over = _mapping(a.get("long")), _mapping(a.get("over"))
     cap = family.max_input_tokens or 0
-    if not isinstance(long.get("tokens"), int) or not LONG_INPUT_TOKENS <= long["tokens"] <= cap:
-        return f"the long input is {long.get('tokens')} tokens, not {LONG_INPUT_TOKENS} to {cap}"
-    if not isinstance(over.get("tokens"), int) or over["tokens"] <= cap:
-        return f"the input past the model is {over.get('tokens')} tokens, not more than {cap}"
+    least = LONG_INPUT_TOKENS - LONG_INPUT_SLACK
+    most = min(LONG_INPUT_TOKENS, cap)
+    if not isinstance(long.get("tokens"), int) or not least <= long["tokens"] <= most:
+        return f"the long input is {long.get('tokens')} tokens, not {least} to {most}"
+    if not isinstance(over.get("tokens"), int) or over["tokens"] < max(OVER_INPUT_TOKENS, cap + 1):
+        return (
+            f"the input past the model is {over.get('tokens')} tokens, not "
+            f"{max(OVER_INPUT_TOKENS, cap + 1)} or more"
+        )
     if not isinstance(long.get("text"), str) or not isinstance(over.get("text"), str):
         return "the reference gives no long inputs' texts"
     return None
@@ -540,12 +564,14 @@ REFERENCE_SCRIPT: Final = r'''
 Reads a spec JSON from argv[1] {model, modules, prefix, texts, max_input_tokens, long_tokens,
 over_tokens, threads, vectors, ids, answer}. Loads the checkpoint with its own modules on the
 CPU in float32, at `max_seq_length` the family's position table, and embeds each text behind the
-prefix one at a time, then a long input: texts joined until it is `long_tokens` or more. Writes
+prefix one at a time, then a long input of at most `long_tokens` (`sized_text`). Writes
 the vectors (numpy.save, float64) to spec["vectors"], the ids sentence-transformers' tokenizer
 gives each (special tokens included, no truncation) to spec["ids"], and the answer JSON:
   {"ok": true, "rows", "long": {"text", "tokens"}, "over": {"text", "tokens"}, "modules",
    "max_seq_length", "versions", "seconds"} or {"ok": false, "phase", "reason"}.
-"over" is an input joined to `over_tokens` or more, past the model, which no file may embed.
+"over" is an input of `over_tokens` or more (`sized_text`), past the model, which no file may
+embed. Both are decoded from the texts' token ids, not joined texts: two texts each under the
+model can join past it.
 """
 import importlib.metadata
 import json
@@ -555,16 +581,27 @@ import traceback
 from pathlib import Path
 
 
-def joined_to(count, texts, prefix, at_least, rounds=64):
-    """`texts` joined by spaces, from the first and round again, until `count(prefix + it)` is
-    `at_least` or more; None when `rounds` passes over them do not get there."""
-    joined = ""
-    for _ in range(rounds):
-        for text in texts:
-            joined = text if not joined else f"{joined} {text}"
-            if count(prefix + joined) >= at_least:
-                return joined
-    return None
+def sized_text(count, decode, pool, prefix, target, over):
+    """A text decoded from the first ids of `pool`, cycled, at its length.
+
+    `count(text)` is its tokens, special tokens included; `decode(ids)` the text of ids. With
+    `over` False, the text of the most ids whose `count(prefix + text)` is at most `target`;
+    with `over` True, of the fewest at which it is `target` or more. None when `pool` is empty
+    or no cut gets there."""
+    if not pool:
+        return None
+    best = None
+    for n in range(1, 2 * target + len(pool) + 1):
+        ids = [pool[i % len(pool)] for i in range(n)]
+        text = decode(ids)
+        tokens = count(prefix + text)
+        if over and tokens >= target:
+            return text
+        if not over:
+            if tokens > target:
+                return best
+            best = text
+    return None if over else best
 
 
 def main():
@@ -592,10 +629,20 @@ def main():
             return len(ids_of(text))
 
         texts = json.loads(Path(spec["texts"]).read_text(encoding="utf-8"))
-        long_text = joined_to(count, texts, prefix, spec["long_tokens"])
-        over_text = joined_to(count, texts, prefix, spec["over_tokens"])
+        limit = spec["max_input_tokens"]
+        if not spec["long_tokens"] <= limit < spec["over_tokens"]:
+            raise ValueError(f"the long inputs' lengths {spec['long_tokens']} and "
+                             f"{spec['over_tokens']} do not stand either side of {limit}")
+        pool = [i for t in texts
+                for i in st.tokenizer(t, add_special_tokens=False)["input_ids"]]
+
+        def decode(ids):
+            return st.tokenizer.decode(ids, skip_special_tokens=True)
+
+        long_text = sized_text(count, decode, pool, prefix, spec["long_tokens"], over=False)
+        over_text = sized_text(count, decode, pool, prefix, spec["over_tokens"], over=True)
         if long_text is None or over_text is None:
-            raise ValueError("the parity texts do not join into the long inputs")
+            raise ValueError("the parity texts' ids do not cut into the long inputs")
         every = [*texts, long_text]
         ids = [ids_of(prefix + t) for t in every]
         longest = max(len(i) for i in ids)
@@ -802,12 +849,27 @@ def reference(np, spec, ids):
     return vectors[: len(ids)], vectors[len(ids)], expected[len(ids)]
 
 
-def input_checks(np, long_vector, long_ref, long_tokens, over_tokens, over_refused, floor):
+def over_outcome(run, expected):
+    """What `run()` on the input past the model gave: {"refused": the error} when it raised the
+    error `expected` names ([its type's name, a part of its message]), {"error": it} when it
+    raised another, and {"refused": None} when it embedded the input."""
+    try:
+        run()
+    except Exception as exc:  # noqa: BLE001 -- matched below; any other error is recorded
+        said = f"{type(exc).__name__}: {str(exc)[:300]}"
+        kind, part = expected
+        if type(exc).__name__ == kind and part in str(exc):
+            return {"refused": said}
+        return {"refused": None, "error": said}
+    return {"refused": None}
+
+
+def input_checks(np, long_vector, long_ref, long_tokens, over_tokens, over, floor):
     """What the file did with the long input (embedded whole, against the reference's vector)
-    and the input past the model (refused): `parity_verdict` reads it."""
+    and the input past the model (`over_outcome`): `parity_verdict` reads it."""
     one = parity(np, np.asarray([long_vector]), np.asarray([long_ref]), floor)
     return {"long": {"tokens": long_tokens, "cos": one["cos_min"], "within": one["within"]},
-            "over": {"tokens": over_tokens, "refused": over_refused}}
+            "over": {"tokens": over_tokens, **over}}
 
 
 def finish(spec, answer):
@@ -986,13 +1048,14 @@ def run_inputs(np, session, shipped, spec, long_ref, long_ref_ids, floor):
     x = np.array([long_ids], dtype=np.int64)
     vector = session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0][0]
     over = np.array([over_ids], dtype=np.int64)
-    try:
-        session.run(None, {"input_ids": over, "attention_mask": np.ones_like(over)})
-        refused = None
-    except Exception as exc:  # noqa: BLE001 -- the runtime's refusal is what is measured
-        refused = f"{type(exc).__name__}: {str(exc)[:300]}"
-    checks = input_checks(np, vector, long_ref, len(long_ids), len(over_ids), refused, floor)
+    outcome = over_outcome(
+        lambda: session.run(None, {"input_ids": over, "attention_mask": np.ones_like(over)}),
+        spec["over_refusal"])
+    checks = input_checks(np, vector, long_ref, len(long_ids), len(over_ids), outcome, floor)
     checks["long"]["ids_as_reference"] = list(long_ids) == list(long_ref_ids)
+    # The runtime contract convert.json's max_input_tokens states: a runner refuses this input
+    # before its session, as embedding_verify does.
+    checks["over"]["past_limit"] = len(over_ids) > spec["max_input_tokens"]
     return checks
 
 
@@ -1516,7 +1579,10 @@ def gptq_encoder(torch, np, model, tokenizer, spec, ids, ref, where):
         raise Stopped("gptq", f"the folded encoder is not the model: {folded}")
     texts = json.loads(Path(g["calibration"]).read_text(encoding="utf-8"))
     batches = calibration_batches(torch, model, tokenizer, spec, texts, g["batch"])
+    started = time.time()
     written, report = gptq_layers(torch, np, core, encoder, batches)
+    # GPTQ's arithmetic alone; the recipe's seconds also hold the export, pack and parity.
+    report["seconds"] = round(time.time() - started, 1)
     report["rows"] = len(texts)
     report["folded_float_parity"] = folded
     width = spec["embedding_dim"]
@@ -1527,7 +1593,9 @@ def gptq_encoder(torch, np, model, tokenizer, spec, ids, ref, where):
         kwargs = {"embeddings": torch.zeros((1, n, width)), "input_mask": torch.ones((1, n))}
         add = litert_torch.signature if converter is None else converter.signature
         converter = add(f"encoder_{n}", encoder, sample_kwargs=kwargs)
+    started = time.time()
     converter.convert().export(str(where / "text_encoder.tflite"))
+    report["export_seconds"] = round(time.time() - started, 1)
     return core, written, report
 
 
@@ -1555,12 +1623,8 @@ def run_bundle(np, path, texts, spec, cache, long_ref, floor):
         for text in texts:
             out.append(embed(text))
         long_vector = embed(given["long_text"])
-        try:
-            embed(given["over_text"])
-            refused = None
-        except Exception as exc:  # noqa: BLE001 -- the runtime's refusal is what is measured
-            refused = f"{type(exc).__name__}: {str(exc)[:300]}"
-    checks = input_checks(np, long_vector, long_ref, None, None, refused, floor)
+        outcome = over_outcome(lambda: embed(given["over_text"]), spec["over_refusal"])
+    checks = input_checks(np, long_vector, long_ref, None, None, outcome, floor)
     return np.array(out, dtype=np.float64), checks
 
 
@@ -2147,10 +2211,24 @@ def _inputs_problem(fmt: str, recipe: str, inputs: Any, reference: Any, floor: f
             f"{long.get('cos')!r} to sentence-transformers' of the whole text, under {recipe}'s "
             f"floor {floor}: the file cuts or garbles a long input"
         )
-    if not isinstance(over.get("refused"), str):
+    if fmt == "onnx" and over.get("past_limit") is not True:
+        return (
+            f"the input past the model is not past the max_input_tokens convert.json records: "
+            f"{over!r}"
+        )
+    if isinstance(over.get("error"), str):
+        return (
+            f"the input of {ref.get('over_tokens')} tokens past the model's positions failed "
+            f"with {over['error']!r}, not the refusal {fmt} gives such a text "
+            f"({OVER_REFUSALS[fmt][0]}: ...{OVER_REFUSALS[fmt][1]}...)"
+        )
+    kind, part = OVER_REFUSALS[fmt]
+    refused = over.get("refused")
+    if not isinstance(refused, str) or not refused.startswith(f"{kind}: ") or part not in refused:
         return (
             f"an input of {ref.get('over_tokens')} tokens, past the model's positions, was "
-            "embedded rather than refused: the file cuts a text past the model without a word"
+            f"embedded rather than refused ({over!r}): the file cuts a text past the model "
+            "without a word"
         )
     return None
 

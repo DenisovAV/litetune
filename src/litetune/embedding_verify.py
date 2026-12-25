@@ -283,8 +283,19 @@ ONNX_CPU_ONLY = (
 ONNX_GPU_MEASURED = (
     "{how} onnxruntime's WebGPU plugin execution provider (onnxruntime-ep-webgpu, from PyPI) on "
     "this host's GPU, one text at a time -- not the application's ONNX runtime on a device; "
-    "every MatMul and MatMulNBits ran on it, and the other nodes by provider are recorded "
+    "each MatMul and MatMulNBits convert's audit counts in the graph ran on it, and the other "
+    "nodes by provider are recorded "
     "(`placement`, from onnxruntime's profiler on one text); the CPU is not measured in this run"
+)
+# The operators that hold an ONNX graph's weights; the GPU run must see each the convert audit
+# counted, every one on WebGPU (ONNX_ENGINE_SCRIPT's `placement_problem`).
+WEIGHT_OPS = ("MatMul", "MatMulNBits")
+ONNX_NO_WEIGHT_OPS = (
+    "{source} records no MatMul or MatMulNBits in the graph's audit: the GPU run could not show "
+    "where the weights ran; convert the folder again"
+)
+ONNX_LIMIT_DIFFERS = (
+    "{source} records the file takes {recorded!r} tokens, not the {cap} positions of {model}"
 )
 ONNX_TOKENIZED = (
     "the ids were made from the folder's tokenizer.json by the Hugging Face tokenizers library "
@@ -815,11 +826,14 @@ ONNX_ENGINE_SCRIPT = (
     r'''
 """Embed token ids with an ONNX sentence-embedding graph through onnxruntime on spec["backend"].
 
-Reads JSON {model, ids, backend, threads, output, out, report} from argv[1]: `ids` a JSON file
-of one id list per text, `output` the graph output to read. Writes the L2-normalised vectors,
-float32, one row per text, to spec["out"] (numpy.save) and JSON to spec["report"]. A vector
-with a non-finite value or a zero norm, or a GPU session that does not list the WebGPU
-provider, is {"error": ...} and exit 3.
+Reads JSON {model, ids, backend, threads, output, out, report, max_input_tokens, weight_ops}
+from argv[1]: `ids` a JSON file of one id list per text, `output` the graph output to read,
+`max_input_tokens` the length convert.json records the file takes, `weight_ops` the graph's
+MatMul and MatMulNBits by convert's audit. Writes the L2-normalised vectors, float32, one row
+per text, to spec["out"] (numpy.save) and JSON to spec["report"]. A text past
+`max_input_tokens` (refused before any session), a vector with a non-finite value or a zero
+norm, a GPU session that does not list the WebGPU provider, or a GPU run that did not run each
+of `weight_ops` on WebGPU (`placement_problem`) is {"error": ...} and exit 3.
 """
 import importlib.metadata
 import json
@@ -892,6 +906,28 @@ def off_gpu(placed):
             if provider != "WebGpuExecutionProvider" and any(op in WEIGHT_OPS for op in ops)}
 
 
+def placement_problem(placed, expected):
+    """Why `placed` does not show every weight operator of the graph on WebGPU, or None:
+    `expected` the graph's count of each (convert's audit), at least one; each seen that many
+    times on WebGPU, and none on another provider."""
+    if sum(expected.values()) < 1:
+        return f"convert's audit counts no weight operators in the graph: {expected}"
+    moved = off_gpu(placed)
+    if moved:
+        return f"the session ran weight operators elsewhere: {moved} (nodes by provider: {placed})"
+    on = placed.get("WebGpuExecutionProvider", {})
+    seen = {op: on.get(op, 0) for op in WEIGHT_OPS}
+    if any(seen[op] != n for op, n in expected.items()):
+        return (f"the profile shows {seen} weight operators on WebGPU, not the graph's {expected}"
+                f" (nodes by provider: {placed})")
+    return None
+
+
+def past_limit(rows, limit):
+    """The indices of the rows longer than `limit` tokens."""
+    return [i for i, row in enumerate(rows) if len(row) > limit]
+
+
 def placement(ort, spec, row):
     """Which provider ran each node: a session of its own with onnxruntime's profiler on, run
     once on `row` (`placement_of`)."""
@@ -913,6 +949,13 @@ def main():
     import onnxruntime as ort
 
     rows = json.loads(Path(spec["ids"]).read_text(encoding="utf-8"))
+    # The file's contract (convert.json's max_input_tokens): a text past it is refused here,
+    # before any session, never cut.
+    if over := past_limit(rows, spec["max_input_tokens"]):
+        report.write_text(json.dumps({"error": (
+            f"{len(over)} texts are past the {spec['max_input_tokens']} tokens the file takes "
+            f"(rows {over[:10]}); refused before the session")}), encoding="utf-8")
+        return REFUSED_EXIT
     on_gpu = spec["backend"] == "gpu"
     started = time.time()
     session = session_for(ort, spec)
@@ -924,11 +967,9 @@ def main():
     placed = None
     if on_gpu:
         placed = placement(ort, spec, rows[0])
-        moved = off_gpu(placed)
-        if moved or "WebGpuExecutionProvider" not in placed:
+        if (problem := placement_problem(placed, spec["weight_ops"])) is not None:
             report.write_text(json.dumps({"error": (
-                f"the session was asked for WebGPU and ran weight operators elsewhere: {moved} "
-                f"(nodes by provider: {placed})")}), encoding="utf-8")
+                f"the session was asked for WebGPU: {problem}")}), encoding="utf-8")
             return REFUSED_EXIT
     device = {"at_engine": device_report()} if on_gpu else {}
     out, times = [], []
@@ -2047,6 +2088,10 @@ class ConvertFacts:
     # An exported family's report: the bare sha256 of every file convert wrote into the folder,
     # by name (`onnx_convert.folder_digests`); empty for any other report.
     files: Mapping[str, str] = field(default_factory=dict)
+    # An exported family's report: the input length it records the file takes, and an ONNX
+    # file's weight operators (`WEIGHT_OPS`) counted from its graph by convert's audit.
+    max_input_tokens: int | None = None
+    weight_ops: Mapping[str, int] = field(default_factory=dict)
 
 
 def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
@@ -2128,6 +2173,11 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
     def text(value: object) -> str | None:
         return value if isinstance(value, str) else None
 
+    def whole(value: object) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    ops = _mapping(_mapping(report.get("audit")).get("ops"))
+    weight_ops = {op: n for op in WEIGHT_OPS if (n := whole(ops.get(op))) is not None}
     tokens = report.get("vision_tokens")
     files = {
         name: entry["sha256"]
@@ -2147,6 +2197,8 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
             ),
             format=fmt,
             files=files if report.get("kind") == EXPORT_KIND else {},
+            max_input_tokens=whole(report.get("max_input_tokens")),
+            weight_ops=weight_ops if report.get("kind") == EXPORT_KIND else {},
         ),
         str(report_path),
     )
@@ -2583,6 +2635,20 @@ def verify_embedding(
             )
         if exported and (problem := files_problem(job.model, facts, weights_source)) is not None:
             return refuse(CANDIDATE_CHECK, problem)
+        if onnx_file and facts.max_input_tokens != family.max_input_tokens:
+            return refuse(
+                CANDIDATE_CHECK,
+                ONNX_LIMIT_DIFFERS.format(
+                    source=weights_source,
+                    recorded=facts.max_input_tokens,
+                    cap=family.max_input_tokens,
+                    model=family.model,
+                ),
+            )
+    onnx_weight_ops = dict(facts.weight_ops) if facts is not None else {}
+    if onnx_file and job.backend == "gpu" and sum(onnx_weight_ops.values()) == 0:
+        return refuse(CANDIDATE_CHECK, ONNX_NO_WEIGHT_OPS.format(source=weights_source))
+    if facts is not None:
         if facts.modality != record.modality:
             return refuse(
                 CANDIDATE_CHECK,
@@ -3178,6 +3244,8 @@ def verify_embedding(
                         "output": ONNX_OUTPUT,
                         "out": str(work / "candidate.npy"),
                         "profile_prefix": str(work / "candidate-placement"),
+                        "max_input_tokens": family.max_input_tokens,
+                        "weight_ops": onnx_weight_ops,
                     },
                     work,
                     "candidate",

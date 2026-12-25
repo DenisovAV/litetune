@@ -471,18 +471,33 @@ def _weights(fmt: str, recipe: str, linears: int = 72) -> dict[str, Any]:
     }
 
 
-def _inputs(fmt: str, long_tokens: int = 310, over_tokens: int = 620) -> dict[str, Any]:
+# The refusals the runtimes gave the input past bge-small-en-v1.5 in the r2 converts.
+REFUSALS = {
+    "onnx": (
+        "InvalidArgument: [ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Non-zero status code "
+        "returned while running Expand node. Name:'node_expand_1' Status Message: invalid "
+        "expand shape"
+    ),
+    "litertlm": (
+        "LiteRtLmError: litert_lm_embedding_engine_compute_embedding failed with status "
+        "INVALID_ARGUMENT (3): Input sequence length (608) exceeds maximum supported signature "
+        "length (512)."
+    ),
+}
+
+
+def _inputs(fmt: str, long_tokens: int = 298, over_tokens: int = 620) -> dict[str, Any]:
     """The scripts' record of the long inputs for a file that embeds the long one whole and
     refuses the one past the model."""
     long = {"tokens": None, "cos": 0.99999, "within": True}
-    over: dict[str, Any] = {"tokens": None, "refused": "RuntimeError: too long"}
+    over: dict[str, Any] = {"tokens": None, "refused": REFUSALS[fmt]}
     if fmt == "onnx":
         long |= {"tokens": long_tokens, "ids_as_reference": True}
-        over["tokens"] = over_tokens
+        over |= {"tokens": over_tokens, "past_limit": True}
     return {"long": long, "over": over}
 
 
-REFERENCE = {"long_tokens": 310, "over_tokens": 620}
+REFERENCE = {"long_tokens": 298, "over_tokens": 620}
 
 
 def _parity(fmt: str = "onnx", **changes: Any) -> dict[str, Any]:
@@ -559,6 +574,46 @@ def _inputs_with(fmt: str, part: str, **changes: Any) -> dict[str, Any]:
             "litertlm",
             _parity("litertlm", inputs=_inputs_with("litertlm", "over", refused=None)),
             "embedded rather than refused",
+        ),
+        (
+            "litertlm",
+            _parity(
+                "litertlm",
+                inputs=_inputs_with(
+                    "litertlm", "over", refused=None, error="RuntimeError: out of memory"
+                ),
+            ),
+            "failed with 'RuntimeError: out of memory', not the refusal litertlm gives",
+        ),
+        (
+            "onnx",
+            _parity(inputs=_inputs_with("onnx", "over", refused=None, error="Fail: allocate")),
+            "not the refusal onnx gives",
+        ),
+        # A refusal by another type, or of the right type with another message, is not one.
+        (
+            "litertlm",
+            _parity(
+                "litertlm",
+                inputs=_inputs_with(
+                    "litertlm", "over", refused=REFUSALS["litertlm"].replace("LiteRtLm", "Os")
+                ),
+            ),
+            "embedded rather than refused",
+        ),
+        (
+            "onnx",
+            _parity(
+                inputs=_inputs_with(
+                    "onnx", "over", refused="InvalidArgument: invalid shape of input_ids"
+                )
+            ),
+            "embedded rather than refused",
+        ),
+        (
+            "onnx",
+            _parity(inputs=_inputs_with("onnx", "over", past_limit=False)),
+            "not past the max_input_tokens",
         ),
     ],
 )
@@ -712,7 +767,7 @@ class FakeExport:
         answer = {
             "ok": True,
             "rows": len(texts),
-            "long": {"text": "long " * 300, "tokens": 310},
+            "long": {"text": "long " * 300, "tokens": 298},
             "over": {"text": "over " * 600, "tokens": 620},
             "modules": spec["modules"],
             "max_seq_length": spec["max_input_tokens"],
@@ -1020,7 +1075,7 @@ def test_a_bge_onnx_file_runs_on_onnxruntimes_cpu_provider(fake, tmp_path):
 def test_a_bge_onnx_file_runs_on_webgpu_with_the_gpu(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
     fake.gpu_device = GPU_WORKED
-    s = _bge_setup(tmp_path, "onnx")
+    s = _onnx_folder(tmp_path, fake)
     result = _verify(s, backend="gpu")
     m = result.manifest
     assert result.status is Status.PASSED, m["checks"]
@@ -1084,6 +1139,8 @@ def _export_report(folder: Path, artifact: str, **changes: Any) -> None:
         "file": {"name": artifact, "sha256": hash_file(folder / artifact)},
         "files": files,
         "checkpoint": {"sha256": "sha256:c", "decision_sha256": "sha256:d"},
+        "max_input_tokens": 512,
+        "audit": {"ops": {"Add": 122, "MatMul": 24, "MatMulNBits": 72}},
     } | changes
     (folder / REPORT_NAME).write_text(json.dumps(report))
 
@@ -1095,6 +1152,11 @@ def test_convert_facts_read_an_export_report_of_this_file(tmp_path):
     assert facts is not None and source == str(tmp_path / REPORT_NAME)
     assert (facts.format, facts.weights) == ("onnx", "int8")
     assert (facts.checkpoint_sha256, facts.decision_sha256) == ("sha256:c", "sha256:d")
+    assert facts.max_input_tokens == 512
+    assert facts.weight_ops == {"MatMul": 24, "MatMulNBits": 72}
+    _export_report(tmp_path, "model.onnx", max_input_tokens=True, audit={"ops": {"MatMul": "9"}})
+    facts, _ = convert_facts(tmp_path / "model.onnx")
+    assert facts is not None and facts.max_input_tokens is None and facts.weight_ops == {}
 
 
 @pytest.mark.parametrize(
@@ -1350,17 +1412,63 @@ def test_the_export_reads_sentence_transformers_vectors_only_for_the_same_ids(tm
         reference(np, spec, [[101, 1, 102]])
 
 
-def test_the_reference_joins_texts_until_the_input_is_long_enough():
+def _sized_text() -> Any:
     space: dict[str, Any] = {"__name__": "not_main"}
     exec(embedding_encoder.REFERENCE_SCRIPT, space)
-    joined_to = space["joined_to"]
+    return space["sized_text"]
+
+
+def _words(text: str) -> int:
+    """A tokenizer of one token per word, with two special tokens."""
+    return len(text.split()) + 2
+
+
+def _decode(ids: list[int]) -> str:
+    return " ".join(f"w{i}" for i in ids)
+
+
+def test_the_long_input_is_cut_from_ids_to_at_most_its_length():
+    sized_text = _sized_text()
+    pool = list(range(5))
+    long = sized_text(_words, _decode, pool, "p: ", 10, over=False)
+    # "p:" and two special tokens: seven ids, the pool cycled.
+    assert long == "w0 w1 w2 w3 w4 w0 w1" and _words("p: " + long) == 10
+    over = sized_text(_words, _decode, pool, "p: ", 12, over=True)
+    assert over == "w0 w1 w2 w3 w4 w0 w1 w2 w3" and _words("p: " + over) == 12
+    assert sized_text(_words, _decode, [], "", 10, over=False) is None
+    assert sized_text(_words, _decode, [], "", 10, over=True) is None
+
+
+def test_two_texts_each_under_the_model_give_a_long_input_under_it():
+    # Codex's case: two held-out texts of 270 tokens each. Joining them crossed 512 before the
+    # old probe stopped; the ids cut stops at the long input's length.
+    sized_text = _sized_text()
+    pool = list(range(270)) + list(range(1000, 1270))
+    long = sized_text(_words, _decode, pool, "", 300, over=False)
+    assert _words(long) == 300
+    over = sized_text(_words, _decode, pool, "", 600, over=True)
+    assert _words(over) == 600
+
+
+def test_the_long_input_never_passes_its_length_when_a_cut_jumps():
+    # A decoded id that re-tokenizes into more than one token: the cut keeps the last text
+    # at or under the length, never the one past it.
+    sized_text = _sized_text()
 
     def count(text: str) -> int:
-        return len(text.split())
+        return sum(3 if w == "w9" else 1 for w in text.split())
 
-    assert joined_to(count, ["a b", "c", "d e f"], "p: ", 4) == "a b c"
-    assert joined_to(count, ["a b", "c"], "", 7) == "a b c a b c a b"
-    assert joined_to(count, ["a"], "", 100, rounds=3) is None
+    long = sized_text(count, _decode, [1, 2, 9, 4], "", 4, over=False)
+    assert long == "w1 w2" and count(long) == 2
+    assert sized_text(count, _decode, [9], "", 2, over=False) is None
+
+
+def test_the_reference_script_cuts_the_long_inputs_from_ids_either_side_of_the_limit():
+    source = embedding_encoder.REFERENCE_SCRIPT
+    assert 'sized_text(count, decode, pool, prefix, spec["long_tokens"], over=False)' in source
+    assert 'sized_text(count, decode, pool, prefix, spec["over_tokens"], over=True)' in source
+    assert 'if not spec["long_tokens"] <= limit < spec["over_tokens"]:' in source
+    assert "joined_to" not in source
 
 
 def _fake_onnx(monkeypatch) -> None:
@@ -1590,7 +1698,7 @@ def test_the_export_is_given_the_tokenizer_uncut_and_the_reference_at_the_models
     ]
     assert (ref["long_tokens"], ref["over_tokens"]) == (300, 600)
     given = export.specs[0]["reference"]
-    assert given["long_tokens"] == 310 and given["over_tokens"] == 620
+    assert given["long_tokens"] == 298 and given["over_tokens"] == 620
     assert given["vectors"] == ref["vectors"] and given["ids"] == ref["ids"]
     # The checkpoint itself is left as tune wrote it.
     checkpoint = json.loads((tmp_path / "tuned/model/tokenizer.json").read_text())
@@ -1603,9 +1711,11 @@ def test_the_export_is_given_the_tokenizer_uncut_and_the_reference_at_the_models
         ({"ok": False, "reason": "boom"}, "the reference stopped: boom"),
         ({"max_seq_length": 128}, "max_seq_length 128, not the model's 512"),
         ({"rows": 2}, "embedded 2 texts, not 3"),
-        ({"long": {"text": "x", "tokens": 130}}, "long input is 130 tokens"),
-        ({"long": {"text": "x", "tokens": 600}}, "long input is 600 tokens"),
-        ({"over": {"text": "x", "tokens": 512}}, "not more than 512"),
+        ({"long": {"text": "x", "tokens": 130}}, "long input is 130 tokens, not 284 to 300"),
+        ({"long": {"text": "x", "tokens": 283}}, "long input is 283 tokens"),
+        ({"long": {"text": "x", "tokens": 301}}, "long input is 301 tokens"),
+        ({"over": {"text": "x", "tokens": 513}}, "not 600 or more"),
+        ({"over": {"text": "x", "tokens": 599}}, "not 600 or more"),
         ({"over": {"tokens": 600}}, "no long inputs' texts"),
     ],
 )
@@ -1838,6 +1948,8 @@ def _onnx_engine(monkeypatch, tmp_path, rows: list[list[int]], backend: str = "c
         "out": str(tmp_path / "out.npy"),
         "report": str(tmp_path / "report.json"),
         "profile_prefix": str(tmp_path / "profile"),
+        "max_input_tokens": 4,
+        "weight_ops": {"MatMul": 2},
     }
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "spec.json")])
@@ -1882,9 +1994,19 @@ def test_placement_counts_each_providers_operators_from_the_profile():
 @pytest.mark.parametrize(
     "placed, refused",
     [
-        ({"WebGpuExecutionProvider": {"MatMul": 2}, "CPUExecutionProvider": {"Shape": 1}}, False),
-        ({"WebGpuExecutionProvider": {"Add": 2}, "CPUExecutionProvider": {"MatMul": 1}}, True),
-        ({"CPUExecutionProvider": {"Add": 1}}, True),
+        ({"WebGpuExecutionProvider": {"MatMul": 2}, "CPUExecutionProvider": {"Shape": 1}}, None),
+        (
+            {"WebGpuExecutionProvider": {"Add": 2}, "CPUExecutionProvider": {"MatMul": 1}},
+            "ran weight operators elsewhere",
+        ),
+        ({"CPUExecutionProvider": {"Add": 1}}, "not the graph's {'MatMul': 2}"),
+        # Codex's case: WebGPU nodes and no weight operator recorded at all.
+        (
+            {"WebGpuExecutionProvider": {"Add": 2}, "CPUExecutionProvider": {"Shape": 1}},
+            "shows {'MatMul': 0, 'MatMulNBits': 0} weight operators on WebGPU",
+        ),
+        ({"WebGpuExecutionProvider": {"MatMul": 1}}, "not the graph's {'MatMul': 2}"),
+        ({"WebGpuExecutionProvider": {"MatMul": 3}}, "not the graph's {'MatMul': 2}"),
     ],
 )
 def test_a_gpu_run_with_a_weight_operator_off_webgpu_is_refused(
@@ -1898,23 +2020,86 @@ def test_a_gpu_run_with_a_weight_operator_off_webgpu_is_refused(
     code = space["main"]()
     report = json.loads((tmp_path / "report.json").read_text())
     if refused:
-        assert code == space["REFUSED_EXIT"] and "ran weight operators elsewhere" in report["error"]
+        assert code == space["REFUSED_EXIT"] and refused in report["error"], report["error"]
         assert fed == []
     else:
         assert code == 0 and report["placement"] == placed
 
 
+def test_the_placement_check_needs_every_weight_operator_the_audit_counts():
+    space: dict[str, Any] = {"__name__": "not_main"}
+    exec(ONNX_ENGINE_SCRIPT, space)
+    problem = space["placement_problem"]
+    on = {"WebGpuExecutionProvider": {"MatMul": 24, "MatMulNBits": 72}}
+    assert problem(on, {"MatMul": 24, "MatMulNBits": 72}) is None
+    assert "not the graph's" in problem(on, {"MatMul": 24, "MatMulNBits": 73})
+    assert "counts no weight operators" in problem(on, {})
+    assert "counts no weight operators" in problem(on, {"MatMul": 0})
+    assert space["WEIGHT_OPS"] == embedding_verify.WEIGHT_OPS
+
+
+def test_the_onnx_engine_refuses_a_text_past_the_files_limit_before_any_session(
+    monkeypatch, tmp_path
+):
+    space, fed = _onnx_engine(monkeypatch, tmp_path, [[101, 1, 2, 102], [101, 1, 2, 3, 102]])
+    opened: list[Any] = []
+    space["session_for"] = lambda *a, **k: opened.append(a)
+    assert space["main"]() == space["REFUSED_EXIT"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert "1 texts are past the 4 tokens the file takes (rows [1])" in report["error"]
+    assert opened == [] and fed == []
+
+
 def test_a_bge_onnx_gpu_run_records_where_its_nodes_ran(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
     fake.gpu_device = GPU_WORKED
-    s = _bge_setup(tmp_path, "onnx")
+    s = _onnx_folder(tmp_path, fake)
     result = _verify(s, backend="gpu")
     assert result.status is Status.PASSED, result.manifest["checks"]
     engine = result.manifest["measurements"]["candidate"]["engine"]
     assert engine["placement"] == {"WebGpuExecutionProvider": {"MatMul": 96}}
-    assert fake.specs["candidate"]["profile_prefix"].endswith("candidate-placement")
+    candidate = fake.specs["candidate"]
+    assert candidate["profile_prefix"].endswith("candidate-placement")
+    # The runner is given the audit's weight operators and the file's limit.
+    assert candidate["weight_ops"] == {"MatMul": 24, "MatMulNBits": 72}
+    assert candidate["max_input_tokens"] == 512
     assert any(
-        "every MatMul and MatMulNBits ran on it" in n for n in result.manifest["limitations"]
+        "each MatMul and MatMulNBits convert's audit counts in the graph ran on it" in n
+        for n in result.manifest["limitations"]
+    )
+
+
+@pytest.mark.parametrize("ops", [{}, {"Add": 3}, {"MatMul": 0}])
+def test_a_gpu_run_of_an_onnx_file_whose_audit_counts_no_weights_is_refused(
+    fake, tmp_path, monkeypatch, ops
+):
+    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    fake.gpu_device = GPU_WORKED
+    s = _onnx_folder(tmp_path, fake)
+    report = json.loads((s.model.parent / REPORT_NAME).read_text())
+    (s.model.parent / REPORT_NAME).write_text(json.dumps(report | {"audit": {"ops": ops}}))
+    result = _verify(s, backend="gpu")
+    assert result.status is Status.FAILED_HARNESS and fake.runs == []
+    assert "records no MatMul or MatMulNBits" in json.dumps(result.manifest["checks"])
+
+
+def test_a_gpu_run_of_an_untied_onnx_file_is_refused(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    fake.gpu_device = GPU_WORKED
+    result = _verify(_bge_setup(tmp_path, "onnx"), backend="gpu")
+    assert result.status is Status.FAILED_HARNESS and fake.runs == []
+    assert "records no MatMul or MatMulNBits" in json.dumps(result.manifest["checks"])
+
+
+@pytest.mark.parametrize("recorded", [None, 128, 513])
+def test_an_onnx_file_recording_another_limit_than_the_models_is_refused(fake, tmp_path, recorded):
+    s = _onnx_folder(tmp_path, fake)
+    report = json.loads((s.model.parent / REPORT_NAME).read_text())
+    (s.model.parent / REPORT_NAME).write_text(json.dumps(report | {"max_input_tokens": recorded}))
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS and fake.runs == []
+    assert f"records the file takes {recorded!r} tokens, not the 512" in json.dumps(
+        result.manifest["checks"]
     )
 
 
@@ -1963,30 +2148,85 @@ def test_prepare_refuses_non_decision_rows_naming_bge(tmp_path):
 # -- the scripts' long inputs ----------------------------------------------------------------
 
 
-def test_the_onnx_script_embeds_the_long_input_whole_and_records_the_refusal():
-    run_inputs = _script_space("onnx")["run_inputs"]
+class InvalidArgument(Exception):
+    """onnxruntime's error type of that name."""
+
+
+class LiteRtLmError(Exception):
+    """litert_lm's error type of that name."""
+
+
+ONNX_OVER = "Non-zero status code returned while running Expand node. Status Message: invalid "
+ONNX_OVER += "expand shape"
+
+
+def _onnx_inputs_spec(**changes: Any) -> dict[str, Any]:
+    return {
+        "prefix": "p: ",
+        "reference": {"long_text": "a", "over_text": "a b c d e"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["onnx"]),
+        "max_input_tokens": 4,
+    } | changes
+
+
+class _Shipped:
+    def encode(self, text: str) -> Any:
+        return types.SimpleNamespace(ids=[101, *range(len(text.split())), 102])
+
+
+def _past_four(error: Exception) -> Any:
     fed: list[Any] = []
 
     class Session:
         def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
             fed.append(feeds)
             if feeds["input_ids"].shape[1] > 4:
-                raise RuntimeError("invalid expand shape")
+                raise error
             return [np.array([[0.0, 1.0]])]
 
-    class Shipped:
-        def encode(self, text: str) -> Any:
-            return types.SimpleNamespace(ids=[101, *range(len(text.split())), 102])
+    return Session(), fed
 
-    spec = {"prefix": "p: ", "reference": {"long_text": "a", "over_text": "a b c d e"}}
-    checks = run_inputs(
-        np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 0, 1, 102], 0.99
-    )
+
+def test_the_onnx_script_embeds_the_long_input_whole_and_records_the_refusal():
+    run_inputs = _script_space("onnx")["run_inputs"]
+    session, fed = _past_four(InvalidArgument(ONNX_OVER))
+    spec = _onnx_inputs_spec()
+    checks = run_inputs(np, session, _Shipped(), spec, np.array([0.0, 1.0]), [101, 0, 1, 102], 0.99)
     assert checks["long"] == {"tokens": 4, "cos": 1.0, "within": True, "ids_as_reference": True}
-    assert checks["over"] == {"tokens": 8, "refused": "RuntimeError: invalid expand shape"}
+    assert checks["over"] == {
+        "tokens": 8,
+        "refused": f"InvalidArgument: {ONNX_OVER}",
+        "past_limit": True,
+    }
     assert fed[0]["attention_mask"].tolist() == [[1, 1, 1, 1]]
-    other = run_inputs(np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 102], 0.99)
+    other = run_inputs(np, session, _Shipped(), spec, np.array([0.0, 1.0]), [101, 102], 0.99)
     assert other["long"]["ids_as_reference"] is False
+    # An over input the file's limit does not reach is said so.
+    wide = run_inputs(
+        np, session, _Shipped(), spec | {"max_input_tokens": 8}, np.zeros(2), [101], 0.99
+    )
+    assert wide["over"]["past_limit"] is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError(ONNX_OVER),  # the message, by another type
+        InvalidArgument("Status Message: out of memory"),  # the type, another message
+        MemoryError("allocate"),
+    ],
+)
+def test_the_onnx_script_does_not_take_another_error_for_the_refusal(error):
+    run_inputs = _script_space("onnx")["run_inputs"]
+    session, _ = _past_four(error)
+    checks = run_inputs(
+        np, session, _Shipped(), _onnx_inputs_spec(), np.array([0.0, 1.0]), [101, 102], 0.99
+    )
+    assert checks["over"]["refused"] is None
+    assert checks["over"]["error"] == f"{type(error).__name__}: {error}"
+    inputs = _inputs_with("onnx", "over", refused=None, error=checks["over"]["error"])
+    verdict = _verdict("onnx", "fp32", _parity(inputs=inputs))
+    assert verdict.outcome is Outcome.FAILED and "not the refusal onnx gives" in verdict.detail
 
 
 def test_the_onnx_script_records_an_input_past_the_model_it_embedded():
@@ -2000,13 +2240,13 @@ def test_the_onnx_script_records_an_input_past_the_model_it_embedded():
         def encode(self, text: str) -> Any:
             return types.SimpleNamespace(ids=[101, 102])
 
-    spec = {"prefix": "", "reference": {"long_text": "a", "over_text": "b"}}
+    spec = _onnx_inputs_spec(prefix="", reference={"long_text": "a", "over_text": "b"})
     checks = run_inputs(np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 102], 0.99)
-    assert checks["over"]["refused"] is None
+    assert checks["over"]["refused"] is None and "error" not in checks["over"]
     assert checks["long"]["within"] is False and checks["long"]["cos"] == 0.0
 
 
-def _fake_litert_lm(monkeypatch, refuses: bool) -> list[Any]:
+def _fake_litert_lm(monkeypatch, refuses: bool, error: Exception | None = None) -> list[Any]:
     calls: list[Any] = []
 
     class Engine:
@@ -2022,7 +2262,7 @@ def _fake_litert_lm(monkeypatch, refuses: bool) -> list[Any]:
         def compute_embedding(self, text: str, options: Any) -> Any:
             calls.append(text)
             if refuses and text.endswith("past"):
-                raise RuntimeError("INVALID_ARGUMENT: too long")
+                raise error or LiteRtLmError(REFUSALS["litertlm"].removeprefix("LiteRtLmError: "))
             return types.SimpleNamespace(embedding=[0.0, 1.0])
 
     class Backend:
@@ -2050,6 +2290,7 @@ def test_the_bundle_runs_on_the_threads_given_and_must_refuse_the_input_past_it(
         "signatures": [16, 512],
         "prefix": "p: ",
         "reference": {"long_text": "long", "over_text": "past"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
     }
     got, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert got.tolist() == [[0.0, 1.0]]
@@ -2057,7 +2298,7 @@ def test_the_bundle_runs_on_the_threads_given_and_must_refuse_the_input_past_it(
     assert engine["backend"] == ("cpu", backend) and engine["max_input_length"] == 512
     assert calls[1:] == ["p: a", "p: long", "p: past"]
     assert checks["long"]["within"] is True
-    assert checks["over"]["refused"] == "RuntimeError: INVALID_ARGUMENT: too long"
+    assert checks["over"]["refused"] == REFUSALS["litertlm"]
 
 
 def test_a_bundle_that_embeds_the_input_past_the_model_is_recorded_so(monkeypatch, tmp_path):
@@ -2068,9 +2309,42 @@ def test_a_bundle_that_embeds_the_input_past_the_model_is_recorded_so(monkeypatc
         "signatures": [512],
         "prefix": "",
         "reference": {"long_text": "long", "over_text": "past"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+    }
+    _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+    assert checks["over"] == {"tokens": None, "refused": None}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("exceeds maximum supported signature length"),
+        LiteRtLmError("RESOURCE_EXHAUSTED: could not allocate"),
+    ],
+)
+def test_a_bundle_failing_the_input_past_it_otherwise_is_not_a_refusal(
+    monkeypatch, tmp_path, error
+):
+    _fake_litert_lm(monkeypatch, refuses=True, error=error)
+    run_bundle = _script_space("litertlm")["run_bundle"]
+    spec = {
+        "cpu_threads": 1,
+        "signatures": [512],
+        "prefix": "",
+        "reference": {"long_text": "long", "over_text": "past"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
     }
     _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["over"]["refused"] is None
+    assert checks["over"]["error"] == f"{type(error).__name__}: {error}"
+
+
+@pytest.mark.parametrize("fmt", ["onnx", "litertlm"])
+def test_each_script_is_given_its_runtimes_refusal(export, tmp_path, fmt):
+    result = _export(tmp_path, fmt, recipes=("fp32",))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert export.specs[0]["over_refusal"] == list(embedding_encoder.OVER_REFUSALS[fmt])
+    assert export.specs[0]["max_input_tokens"] == 512
 
 
 def test_the_bundle_packs_the_tokenizer_convert_ships_not_the_checkpoints():
@@ -2116,3 +2390,12 @@ def test_the_webgpu_library_is_registered_once_for_both_sessions(monkeypatch):
     assert space["session_for"](ort, spec) == ("session", "m.onnx")
     assert space["session_for"](ort, spec, Options()) == ("session", "m.onnx")
     assert registered == ["WebGpuExecutionProvider"]
+
+
+def test_gptq_records_its_own_seconds_apart_from_the_recipes():
+    source = embedding_encoder.export_script("litertlm")
+    body = source[source.index("def gptq_encoder(") : source.index("def run_bundle(")]
+    timed = body[body.index("started = time.time()") : body.index('report["rows"]')]
+    assert "gptq_layers(torch, np, core, encoder, batches)" in timed
+    assert 'report["seconds"] = round(time.time() - started, 1)' in timed
+    assert 'report["export_seconds"] = round(time.time() - started, 1)' in body
