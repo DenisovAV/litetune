@@ -372,8 +372,9 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
 # -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
 
 
-def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=()):
-    """GPTQ's own script on `_model("qwen2")` and 32 rows: the model, the rows, GPTQ's report."""
+def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None):
+    """GPTQ's own script on `model` (`_model("qwen2")` when not given) and 32 rows: the model,
+    the rows, GPTQ's report."""
     import importlib.util
     import json
 
@@ -385,7 +386,7 @@ def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=()):
     )
 
     model_dir = tmp_path / "model"
-    _model("qwen2").save_pretrained(model_dir)
+    (model if model is not None else _model("qwen2")).save_pretrained(model_dir)
     words = {f"w{i}": i for i in range(96)}
     raw = Tokenizer(models.WordLevel(words, unk_token="w0"))
     raw.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -455,6 +456,46 @@ def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_p
     assert not any(n.endswith("k_proj") for n in on_grid)
     assert any(n.endswith("q_proj") for n in on_grid) and any(n.endswith("v_proj") for n in on_grid)
     assert set(report["grid_keys"]) == on_grid
+
+
+def _gemma4_text() -> Any:
+    """A small random Gemma 4 text model with per-layer inputs: its language model holds a
+    fully connected weight outside every decoder layer, `per_layer_model_projection`."""
+    torch.manual_seed(0)
+    config = transformers.Gemma4TextConfig(
+        vocab_size=96,
+        vocab_size_per_layer_input=96,
+        hidden_size=64,
+        hidden_size_per_layer_input=32,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        num_kv_shared_layers=0,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        global_head_dim=32,
+        max_position_embeddings=64,
+        sliding_window=16,
+    )
+    return transformers.Gemma4ForCausalLM(config).eval()
+
+
+def test_gptq_on_the_onnx_grid_leaves_a_weight_outside_the_decoder_layers_to_the_exporter(
+    tmp_path, monkeypatch
+):
+    """Gemma 4's `per_layer_model_projection` is the language model's and no decoder layer's:
+    GPTQ leaves it to the exporter, and the report names it beside the count of the encoders'
+    weights, which stays a count (extended as a list, it ended the step with a TypeError)."""
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    _, _, work, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID, model=_gemma4_text()
+    )
+    assert report["left_to_the_exporter"] == ["model.per_layer_model_projection"]
+    assert report["linears_outside_it"] == 0
+    codes = load_file(str(work / "checkpoint" / int4_gptq.CODES_NAME))
+    assert not any(k.startswith("model.per_layer_model_projection.") for k in codes)
+    assert any(".per_layer_projection." in k for k in codes)
 
 
 # -- the whole tuning step, on GPTQ's checkpoint -----------------------------------------------
