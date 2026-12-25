@@ -500,9 +500,26 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
             "one prompt; no conversion cost was measured on this path"
         ),
-        "minicpm5": "MEASUREMENT PENDING",
-        "granite-4.1": "MEASUREMENT PENDING",
-        "functiongemma": "MEASUREMENT PENDING",
+        "minicpm5": (
+            "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
+            "MiniCPM5-1B tuned on banking77, 600 held-out rows, fp32 the same answer as the float "
+            "reference on every row on the CPU and WebGPU; int8 cost +0.0083 ±0.0073 on the CPU "
+            "and +0.0033 ±0.0080 on WebGPU, int4 +0.0267 ±0.0222 and +0.0333 ±0.0226, each int4 "
+            "cost resolved"
+        ),
+        "granite-4.1": (
+            "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
+            "granite-4.1-3b tuned on banking77, 600 held-out rows on the CPU, fp32 the same "
+            "answer as the float reference on every row, int8 cost -0.0017 ±0.0057 and int4 "
+            "+0.0083 ±0.0127, both unresolved"
+        ),
+        "functiongemma": (
+            "measured through convert onnx and verify on the tool path (2026-12-25, "
+            "MEASUREMENTS.md): a functiongemma-270m-it tuned on mobile-actions with its "
+            "declarations, 640 held-out rows, fp32 and int8 scored as the float reference on "
+            "every row on the CPU and WebGPU; int4 cost +0.1703 ±0.0331 on the CPU and "
+            "+0.1797 ±0.0342 on WebGPU, both resolved"
+        ),
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
             "ONNX folders): a Qwen3.5-0.8B, -2B and -4B each tuned on banking77, 300 held-out "

@@ -472,25 +472,54 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   `cuda-fp32`, because the builder's CUDA fp32 graph does not load (it declares KV-cache
   outputs nothing produces), and `cpu-fp16`, because onnxruntime's CPU provider fails while it
   decodes. What a recipe costs is verify's to say; none is refused for it.
-- **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B,
-  Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M, -1.2B-Instruct,
-  -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and -2.6B-Exp, and
-  Qwen3.5-0.8B, -2B and -4B, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, from a local
-  directory, each checked
-  against its own `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
+- **Families:** gemma-3-270m and gemma-3-1b (Gemma 3 text), FunctionGemma 270M, Qwen3-0.6B
+  and Qwen3-1.7B, Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M,
+  -1.2B-Instruct, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and
+  -2.6B-Exp, Qwen3.5-0.8B, -2B and -4B, MiniCPM5-1B, Granite 4.1 3B, LFM2.5-VL-450M,
+  SmolVLM2-500M and InternVL3-1B, from a local directory, each checked against its own
+  `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
   models and a processor that resizes every picture to 512 x 512, as `tune` trained on it
   ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
   litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
   ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
-  folder likewise, with a processor at 448 x 448. Refused with the reason: MiniCPM5 (onnxruntime-genai's
-  tokenizer rejects its tokenizer), FunctionGemma and any checkpoint trained with tool
-  declarations (onnxruntime-genai's template engine fails on tools), Qwen3.5-9B, -27B and
-  -35B-A3B (not built at those sizes), Gemma 4
-  and Nemotron 3.5 Bolt (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2, decision checkpoints, LoRA adapters, a checkpoint trained on
-  pre-rendered prompts, and Granite 4.1, which has no rule on this path and has not
-  been tried on it. The reasons for MiniCPM5, FunctionGemma and Gemma 4 were
-  observed on 2026-12-06 ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
+  with tool declarations of a family litetune reads no calls of (Gemma 3, MiniCPM5, Granite),
+  Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
+  (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2, decision
+  checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
+  reason was observed on 2026-12-06
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
+- **MiniCPM5's tokenizer.** onnxruntime-extensions compiles a pre-tokenizer pattern only from
+  the pieces it has code for, and MiniCPM5's `\p{N}+` is not one of them
+  (`bpe_utils.hpp`, ff54fe1): the folder would not load. convert writes that one pattern as
+  `\p{N}{1,3}` in the folder's `tokenizer.json`, which makes the pre-tokenizer the Llama 3 one
+  onnxruntime-extensions knows, and refuses a MiniCPM5 whose pre-tokenizer is not the one
+  measured. The rewrite gives the checkpoint's own ids under transformers on all 172,784 texts
+  tried (every vocabulary entry, banking77's 13,069 texts, every numeric code point alone and in
+  runs, 20,000 random strings), and onnxruntime-genai gives them on all but 53, a NUL and digits
+  of scripts such as Tangsa and Kaktovik, as it does on an unchanged Qwen2.5 tokenizer (323 of
+  193,889).
+- **The folder's template.** onnxruntime-genai renders a chat template with
+  onnxruntime-extensions' minja, which is not Jinja2: it has no `upper` or `replace` filter,
+  writes a float through `string` as `2.500000`, answers `'text' in a_string` false whatever
+  the string holds, and rewrites the tools it hands a template unless the template names them
+  raw. convert writes the folder's template so that minja renders it as transformers renders
+  the checkpoint's: the filters as macros of the same name, each `'text' in name` test as a
+  `split` test, and for FunctionGemma a comment that makes the tools reach it unchanged. It
+  writes nothing into a template it cannot write whole, and fails the folder instead. Every
+  folder's probe then renders a set of conversations both ways (several turns, think blocks,
+  long numbers, and for a family with a tool path, declarations, calls and their results) and
+  publishes the folder only when every one gives the same text and ids.
+- **Tool calls.** A checkpoint `tune` trained with tool declarations converts where litetune
+  reads the calls of its family: FunctionGemma, Qwen2.5, Qwen3, Qwen 3.5, LFM2 and LFM2.5
+  (LFM2.5-VL included). verify then measures the folder on the tool path, each prompt rendered
+  with the declarations by the folder's template and each reply read by the family's call
+  format. onnxruntime-genai parses no calls and builds no grammar from declarations, so the
+  app reads the calls out of the text, and verify measures one mode, with the grammar off.
+  It reads a reply decoded with its special tokens kept; an app gets that text by setting the
+  tokenizer option `skip_special_tokens` to `false`. With the default, `true`, LFM2-700M's
+  and LFM2.5-VL-450M's call markers are dropped from the text.
 - **Qwen 3.5.** A checkpoint `tune` wrote names its class `Qwen3_5ForCausalLM`, and
   onnxruntime-genai 0.20.0's builder takes Qwen 3.5 only as `Qwen3_5ForConditionalGeneration`,
   so convert starts the builder with the class renamed in the config it loads, in memory; the

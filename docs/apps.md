@@ -110,6 +110,14 @@ bundled onnxruntime-genai runtime is CPU-only (its README), so give it a `cpu-*`
 folder. No folder has been run in flutter_edge_ai
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 
+A folder of a model trained with tool declarations takes them as onnxruntime-genai's
+`apply_chat_template(messages, tools=...)` hands them over, the same JSON `tune` was given;
+its template renders them as training did. onnxruntime-genai returns text and parses no
+calls: the app reads them out of the reply by the family's call format, as verify does
+([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx),
+*Tool calls*). Set the tokenizer option `skip_special_tokens` to `false` before decoding:
+with the default, an LFM2-700M or LFM2.5-VL-450M reply loses its call markers.
+
 ## What the app has to do itself
 
 Nothing here configures the app. An app targeting
