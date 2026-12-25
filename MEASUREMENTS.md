@@ -19,7 +19,8 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
 than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
-GPUs, LoRA files, ONNX folders, `.litertlm` files with float32 and float16
+GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
+ONNX folders, `.litertlm` files with float32 and float16
 weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
@@ -6164,6 +6165,144 @@ gemma-3-270m-it verified on 20 rows with the Vulkan loader pointed at Mesa's llv
 (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`): no generation ran, every row
 says "Vulkan lists no GPU on this host, only: llvmpipe (LLVM 15.0.7, 256 bits) (cpu)" with the
 packages to install, and verify finished `failed_harness`.
+
+## MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders
+
+`convert onnx` and `verify` of the branch that takes MiniCPM5, Granite 4.1 and FunctionGemma and
+measures an ONNX folder on the tool path, on 2026-12-25: onnxruntime-genai 0.20.0, onnxruntime
+1.32.0, for WebGPU the `onnxruntime-ep-webgpu` 0.6.0 plugin, for CUDA onnxruntime-genai-cuda
+0.20.0 and onnxruntime-gpu 1.32.0. The runs on the Mac (an Apple M5 Pro) used an editable install
+of the branch as it stood when they ran; the Linux runs used a wheel of it, built at the commit
+named with each. Why each family was refused before, and what convert now writes into its
+folder, is in [the ONNX section of docs/formats.md](docs/formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx):
+MiniCPM5's pre-tokenizer pattern, and a template the runtime's template engine renders as
+transformers does.
+
+### banking77: MiniCPM5-1B and granite-4.1-3b
+
+The 600 held-out rows of split `0c7505b2b6f69ab1`, `--scorer exact-text`. MiniCPM5-1B is the
+checkpoint of [the 2026-12-05 NPU section](#verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05)
+(`openbmb/MiniCPM5-1B` at `87179e5`, trained in float32 on a CPU). granite-4.1-3b was trained for
+this on an NVIDIA A100-SXM4-40GB: `ibm-granite/granite-4.1-3b` at `c0650403`, LoRA rank 16, α 32,
+lr 2e-4, one epoch, batch 8, bfloat16, the split's 2,400 training rows, 31,129,600 trained
+parameters, final loss 0.3469, 287 s. MiniCPM5 ran on the Mac; granite's CPU folders on a 32-vCPU
+x86-64 Linux host (Intel Xeon at 2.80 GHz), at the branch's first commit. Every run's rendering
+check passed: the folder's own template and tokenizer gave transformers' token ids on all 600
+prompts.
+
+| | float reference | cpu-fp32 | cpu-int8 | cpu-int4 | webgpu-fp32 | webgpu-int8 | webgpu-int4 |
+|---|---|---|---|---|---|---|---|
+| MiniCPM5-1B | **0.6867** | 0.6867, 0.0000 ±0.0050 | 0.6783, **+0.0083** ±0.0073 | 0.6600, **+0.0267** ±0.0222 | 0.6867, 0.0000 ±0.0050 | 0.6833, +0.0033 ±0.0080 | 0.6533, **+0.0333** ±0.0226 |
+| same answer as the reference | — | 600/600 | 587/600 | 499/600 | 600/600 | 583/600 | 497/600 |
+| granite-4.1-3b | **0.8117** | 0.8117, 0.0000 ±0.0050 | 0.8133, −0.0017 ±0.0057 | 0.8033, +0.0083 ±0.0127 | — | — | — |
+| same answer as the reference | — | 600/600 | 597/600 | 574/600 | | | |
+
+Cells are exact match, then the cost of conversion with its paired interval; a cost in bold
+resolves. **fp32 gives the float model's answer on every row**, on both providers for MiniCPM5.
+MiniCPM5's int4 changes about one answer in six and costs 0.027 to 0.033; its CPU int8 costs
+0.0083, on 5 discordant rows. granite's costs do not resolve.
+
+The same checkpoints' `cuda-fp16` and `int4-tuned` folders, built and verified on an NVIDIA
+A100-SXM4-40GB host (12 vCPUs, Intel Xeon at 2.20 GHz) at the branch's fourth commit; the
+`cpu-int4-tuned` folder was verified on that host's CPU. `int4-tuned` is GPTQ's int4 with its
+block scales and norms tuned on the GPU toward the float model, calibrated on training rows.
+
+| | float reference | cuda-fp16 | cuda-int4-tuned | cpu-int4-tuned |
+|---|---|---|---|---|
+| MiniCPM5-1B | **0.6867** | 0.6867, 0.0000 ±0.0050 | 0.6900, −0.0033 ±0.0131 | 0.6883, −0.0017 ±0.0135 |
+| discordant rows | — | 2 | 16 | 17 |
+| granite-4.1-3b | **0.8117** | 0.8117, 0.0000 ±0.0050 | 0.8117, 0.0000 ±0.0065 | 0.8117, 0.0000 ±0.0080 |
+| discordant rows | — | 0 | 4 | 6 |
+
+No cost resolves, and granite's int4-tuned folders score as the float model with 4 and 6 rows
+changing their verdict either way. On MiniCPM5, int4-tuned takes plain int4's 0.027 to 0.033, which resolve on the
+Mac, to a cost that does not, on the CUDA and the CPU folder alike.
+
+### The tool path: FunctionGemma 270M on mobile-actions
+
+`google/functiongemma-270m-it` at `39eccb0`, trained on the Mac's GPU (MPS) with its declarations:
+LoRA rank 16, α 32, lr 2e-4, one epoch, batch 8, float32, `max_seq_length` 1024, on 5,794
+training rows of `google/mobile-actions` (640 held out, verify's data id `15d22b8fc6ffa36f`, the
+same rows for every checkpoint of this section); 3,796,992 trained parameters, final loss 0.0161, 1,029 s. `verify
+--declarations` measured each folder on the tool path: every prompt rendered with the
+declarations by the folder's template, every reply read by FunctionGemma's call format, scored
+on the call's name and every argument value. The rendering check passed on all 640 prompts with
+the declarations.
+
+| | float reference | fp32 | int8 | int4 | fp16 | int4-tuned |
+|---|---|---|---|---|---|---|
+| CPU (Mac) | **0.9234** | 0.9234, 0.0000 ±0.0047 | 0.9234, 0.0000 ±0.0047 | 0.7531, **+0.1703** ±0.0331 | — | — |
+| WebGPU (Mac) | **0.9234** | 0.9234, 0.0000 ±0.0047 | 0.9234, 0.0000 ±0.0047 | 0.7438, **+0.1797** ±0.0342 | | |
+| CUDA (A100) | **0.9234** | — | | | 0.9234, 0.0000 ±0.0047 | 0.9078, **+0.0156** ±0.0130 |
+| CPU (Linux, the A100 host) | **0.9234** | — | — | — | — | 0.9078, **+0.0156** ±0.0130 |
+
+fp32 and int8 score as the float model on every row, on both providers, as CUDA's fp16 does:
+0.0000 ±0.0047, no discordant row. int4 costs 0.17 and
+0.18, on 117 and 125 discordant rows, with 11 and 7 replies the call format reads as no reply.
+**int4-tuned takes that cost to 0.0156**, on 18 discordant rows: GPTQ's int4 with its scales
+and norms tuned on the GPU toward the float model, calibrated on the training rows with their
+declarations. The CPU folder of the same recipe, verified on the A100 host's CPU, scored 0.9078
+as well.
+
+The Mac's manifests carry a limitation that does not apply to them: that every generation ends
+in a terminator the runtime did not consume. An ONNX folder's text is its generated ids decoded
+with special tokens kept, so a terminator there is the one it generated; the branch's later
+commits no longer add that sentence on the ONNX tool path.
+
+### The tool path: Qwen and LFM
+
+The checkpoints of [Qwen3 and Qwen2.5 through the runtime's tool path](#qwen3-and-qwen25-through-the-runtimes-tool-path) and
+[LFM2 and LFM2.5 through the runtime's tool path](#lfm2-and-lfm25-through-the-runtimes-tool-path),
+each trained on mobile-actions with its declarations, converted to `cpu-*` folders and verified
+on the CPU of a 16-vCPU x86-64 Linux host, at the branch's third commit, on the 640 held-out rows
+`prepare` gives on the same file and declarations. The rendering check passed on every prompt.
+
+| | float reference | cpu-fp32 | cpu-int8 | cpu-int4 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct | **0.9281** | 0.9281, 0.0000 ±0.0047 | 0.9297, −0.0016 ±0.0047 | 0.9219, +0.0063 ±0.0123 |
+| Qwen3-0.6B | **0.9234** | 0.9234, 0.0000 ±0.0047 | 0.9203, +0.0031 ±0.0047 | 0.9219, +0.0016 ±0.0092 |
+| LFM2.5-350M | **0.9125** | 0.9125, 0.0000 ±0.0047 | 0.9125, 0.0000 ±0.0047 | 0.9031, +0.0094 ±0.0123 |
+| LFM2-700M | **0.9297** | 0.9297, 0.0000 ±0.0047 | 0.9281, +0.0016 ±0.0047 | 0.9313, −0.0016 ±0.0081 |
+
+No cost resolves. fp32 gives the float model's result on every row for each checkpoint. The
+rows whose verdict changed: Qwen2.5 int8 1, int4 16; Qwen3 int8 2, int4 9; LFM2.5-350M int8 0,
+int4 16; LFM2-700M int8 1, int4 7. Replies the call format reads as no reply: LFM2.5-350M's
+3 at fp32, 4 at int8 and int4, Qwen2.5's int4 1, none elsewhere.
+
+### The folder's template over conversations, every family
+
+Each family's folder template, as convert writes it, rendered through onnxruntime-genai 0.20.0
+and the checkpoint's own template through transformers 5.27.1, over the conversations
+convert's probe renders: five plain ones, and for a family with a tool path sixteen more with
+declarations, calls and their responses. Thinking left unset; text and token ids compared.
+
+| checkpoint | conversations | same text and ids |
+|---|---|---|
+| google/gemma-3-270m-it | 5 | 5 |
+| google/functiongemma-270m-it | 21 | 21 |
+| Qwen/Qwen2.5-0.5B-Instruct | 21 | 21 |
+| Qwen/Qwen3-0.6B | 21 | 21 |
+| Qwen/Qwen3.5-0.8B | 21 | 21 |
+| Qwen/Qwen3.5-4B | 21 | 21 |
+| LiquidAI/LFM2-700M | 21 | 21 |
+| LiquidAI/LFM2.5-350M | 21 | 21 |
+| LiquidAI/LFM2.5-1.2B-Instruct | 21 | 21 |
+| LiquidAI/LFM2.5-1.2B-Thinking | 21 | 21 |
+| LiquidAI/LFM2.5-VL-450M (litetune's template) | 21 | 21 |
+| LiquidAI/LFM2.5-2.6B | 5 | 5 |
+| openbmb/MiniCPM5-1B | 5 | 5 |
+| ibm-granite/granite-4.1-3b | 5 | 5 |
+| OpenGVLab/InternVL3-1B-hf | 5 | 5 |
+
+Without the rewrite of the templates' substring tests, which the runtime's engine evaluates as
+false on a string, LFM2.5-350M and LFM2.5-1.2B-Thinking gave the same render on 18 of 21,
+LFM2.5-2.6B on 3 of 5 and Qwen3.5-0.8B on 15 of 21: every difference is an earlier assistant
+turn whose think block the folder kept and transformers drops.
+
+Decoding a reply that holds one call in the family's format with onnxruntime-genai's default
+options, which skip special tokens, drops LFM2-700M's and LFM2.5-VL-450M's call markers, and no
+call is found; with `skip_special_tokens` false every family's reply decodes as written. The
+other families keep their markers either way.
 
 ## `.litertlm` with float32 and float16 weights
 

@@ -269,7 +269,7 @@ void main() {
     // *Gemma 4 E2B tuned on pictures: beans* the beans bundle through
     // `verify --backend gpu` on an NVIDIA A100 under Linux, and *MiniCPM5,
     // Granite 4.1, FunctionGemma and the tool path as ONNX folders*
-    // FunctionGemma's CUDA folders on an NVIDIA A100 under Linux; no other
+    // those three checkpoints' CUDA folders on an NVIDIA A100 under Linux; no other
     // language model card has a checkpoint-named Windows or Linux GPU run.
     for (final model in LlmModels.measured) {
       expect(
@@ -283,6 +283,8 @@ void main() {
                   'Qwen/Qwen3.5-2B',
                   'Qwen/Qwen3.5-4B',
                   'google/functiongemma-270m-it',
+                  'openbmb/MiniCPM5-1B',
+                  'ibm-granite/granite-4.1-3b',
                 }.contains(model.hubId)
                 ? RunTarget.windowsGpu
                 : anyOf(RunTarget.windowsGpu, RunTarget.linuxGpu),

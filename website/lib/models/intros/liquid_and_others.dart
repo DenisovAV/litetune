@@ -109,6 +109,33 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             source:
                 "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
           ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "fp16",
+            float: "0.6867",
+            cost: "0.0000 ±0.0050",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "int4-tuned",
+            float: "0.6867",
+            cost: "−0.0033 ±0.0131",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4-tuned",
+            float: "0.6867",
+            cost: "−0.0017 ±0.0135",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
         ],
       ),
     ],
@@ -169,6 +196,33 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             precision: "int4",
             float: "0.8117",
             cost: "+0.0083 ±0.0127",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "fp16",
+            float: "0.8117",
+            cost: "0.0000 ±0.0050",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "int4-tuned",
+            float: "0.8117",
+            cost: "0.0000 ±0.0065",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4-tuned",
+            float: "0.8117",
+            cost: "0.0000 ±0.0080",
             verdict: CostVerdict.noise,
             source:
                 "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",

@@ -127,6 +127,15 @@ const Map<String, ModelIntro> kGemmaIntros = {
             source:
                 "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
           ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4-tuned",
+            float: "0.9234",
+            cost: "+0.0156 ±0.0130",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
         ],
       ),
     ],
