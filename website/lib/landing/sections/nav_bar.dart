@@ -91,15 +91,12 @@ class NavBar extends StatelessComponent {
       '.nav-links a',
     ).styles(color: Brand.muted, textDecoration: TextDecoration.none),
     css('.nav-links a:hover').styles(color: Brand.ink),
+    // Six links, the wordmark and the version need about 760 px on one line;
+    // below that the links wrap under the wordmark instead of widening the
+    // page.
     StyleRule.media(
-      query: MediaQuery.screen(maxWidth: 640.px),
+      query: MediaQuery.screen(maxWidth: 800.px),
       styles: [
-        css('.nav').styles(
-          padding: Padding.symmetric(vertical: 1.25.rem, horizontal: 1.25.rem),
-        ),
-        css('.nav-links').styles(gap: Gap.all(1.1.rem), fontSize: 0.8.rem),
-        // Six links and a version do not fit one line at phone width; the
-        // links wrap under the wordmark instead of overflowing the page.
         css(
           '.nav-inner',
         ).styles(flexWrap: FlexWrap.wrap, gap: Gap.all(0.75.rem)),
@@ -108,6 +105,15 @@ class NavBar extends StatelessComponent {
           margin: Margin.only(left: Unit.zero),
           raw: const {'flex-basis': '100%'},
         ),
+      ],
+    ),
+    StyleRule.media(
+      query: MediaQuery.screen(maxWidth: 640.px),
+      styles: [
+        css('.nav').styles(
+          padding: Padding.symmetric(vertical: 1.25.rem, horizontal: 1.25.rem),
+        ),
+        css('.nav-links').styles(gap: Gap.all(1.1.rem), fontSize: 0.8.rem),
       ],
     ),
   ];
