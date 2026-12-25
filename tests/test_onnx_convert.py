@@ -2619,3 +2619,131 @@ def test_a_minicpm5_or_granite_checkpoint_that_is_not_the_measured_size_is_refus
     )
     assert result.outcome is not Outcome.PASSED
     assert run.builds == []
+
+
+# ---- proposed tests (coverage review) ----
+
+
+def test_a_probe_answer_without_conversations_is_not_published(run, tmp_path):
+    run.probe_answer = OK_PROBE
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
+    assert "how it rendered the" in _last(result)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+_CONV_OG = _FAKE_OG.replace(
+    """    def apply_chat_template(self, messages, add_generation_prompt=False):
+        text = "".join(m["content"] for m in json.loads(messages))
+        return "<bos>" + text + RENDER_SUFFIX
+    def encode(self, text):
+        return [len(w) for w in text.split()]""",
+    """    def apply_chat_template(self, messages, add_generation_prompt=False, tools=None):
+        text = "".join(m["content"] for m in json.loads(messages))
+        if tools is not None:
+            text += " T" + str(len(json.loads(tools)))
+        return "<bos>" + text + RENDER_SUFFIX
+    def encode(self, text):
+        return [99 if "ZZ" in w else len(w) for w in text.split()]""",
+)
+_CONV_TRANSFORMERS = _FAKE_TRANSFORMERS.replace(
+    """    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        return "<bos>" + messages[0]["content"] + "|"
+""",
+    """    def apply_chat_template(self, messages, tools=None, tokenize=False,
+                            add_generation_prompt=False, enable_thinking=None):
+        text = "".join(m["content"] for m in messages)
+        if tools is not None:
+            text += " T" + str(len(tools))
+        return "<bos>" + text + ("|off" if enable_thinking is False else "|")
+""",
+)
+
+
+def _case(content, tools=None):
+    return {
+        "messages": [{"role": "user", "content": content}],
+        "tools": tools,
+        "add_generation_prompt": True,
+    }
+
+
+def _conv_probe(tmp_path, cases, suffix="|", thinking=None):
+    assert "ZZ" in _CONV_OG and "enable_thinking" in _CONV_TRANSFORMERS
+    shim = tmp_path / "shim"
+    (shim / "onnxruntime_genai").mkdir(parents=True, exist_ok=True)
+    got = _run_probe(
+        tmp_path,
+        suffix=suffix,
+        transformers=_CONV_TRANSFORMERS,
+        conversations=cases,
+        enable_thinking=thinking,
+    )
+    return got
+
+
+def test_probe_script_renders_conversations_with_tools_and_thinking(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    tools = [onnx_templates.TOOL_DECLARATIONS[0]]
+    got = _conv_probe(tmp_path, [_case("a"), _case("b", tools)], suffix="|off", thinking=False)
+    assert got["ok"] is True, got
+    assert got["conversations"] == {"same": 2, "n": 2, "first_difference": None}
+
+
+def test_probe_script_counts_a_case_whose_ids_differ(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    got = _conv_probe(tmp_path, [_case("a"), _case("xZZ")])
+    assert got["conversations"]["same"] == 1 and got["conversations"]["n"] == 2
+    assert got["conversations"]["first_difference"]["case"] == 1
+
+
+def test_a_probe_answer_for_fewer_conversations_than_it_was_given_is_not_published(run, tmp_path):
+    def short(spec_n: int) -> dict[str, Any]:
+        return {**OK_PROBE, "conversations": {"same": spec_n - 1, "n": spec_n - 1}}
+
+    run.probe_answer = short(len(onnx_templates.probe_cases(False)))
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx probe cpu-fp32"] == "could_not_check"
+    assert "conversations it was given" in _last(result)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+QWEN3_CONFIG = {"model_type": "qwen3", "hidden_size": 1024, "num_hidden_layers": 28}
+
+
+def test_a_template_with_a_test_the_rewrite_cannot_write_whole_is_not_published(run, tmp_path):
+    run.on_build = _writes_template("{% if '</think>' not in content %}{{ content }}{% endif %}")
+    model = _checkpoint(tmp_path, _record(base_model="Qwen/Qwen3-0.6B"), config=QWEN3_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
+    assert "not in" in _detail_of(result, "onnx template engine cpu-fp32")
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_functiongemma_named_by_its_snapshot_path_is_probed_on_its_tool_path(run, tmp_path):
+    # The tool path is decided on the name as given, not on the shortened one a report carries
+    # (a snapshot's last component is its revision).
+    snapshot = tmp_path / "hub" / "models--google--functiongemma-270m-it" / "snapshots" / "39eccb0"
+    snapshot.mkdir(parents=True)
+    record = _record(base_model=str(snapshot), declarations_sha256="sha256:ab")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, record), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert result.tool_path is True
+    assert run.probe_specs
+    assert all(s["conversations"] == onnx_templates.probe_cases(True) for s in run.probe_specs)
+
+
+def test_a_reference_that_cannot_render_a_conversation_is_not_the_folders_fault(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sys.modules[__name__], "_FAKE_OG", _CONV_OG)
+    raising = _CONV_TRANSFORMERS.replace(
+        '        text = "".join(m["content"] for m in messages)\n',
+        '        text = "".join(m["content"] for m in messages)\n'
+        '        if text == "boom":\n'
+        '            raise ValueError("the checkpoint template failed")\n',
+    )
+    assert raising != _CONV_TRANSFORMERS
+    got = _run_probe(tmp_path, transformers=raising, conversations=[_case("boom")])
+    assert got["ok"] is False and got["phase"] == "hf_tokenizer", got
+    assert probe_verdict("p", got).outcome is Outcome.UNCHECKED

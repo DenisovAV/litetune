@@ -2,7 +2,7 @@
 transformers renders the checkpoint's own.
 
 onnxruntime-genai 0.20.0 renders a template with onnxruntime-extensions' minja (ff54fe1,
-shared/api/minja.hpp), which is not Jinja2 in four ways the templates of litetune's tool families
+shared/api/minja.hpp), which is not Jinja2 in three ways the templates of litetune's families
 meet. Each is answered here in the template text alone, with nothing an app has to do:
 
 - **Tools are rewritten unless the template names them raw.** `NormalizeTools`
@@ -21,25 +21,20 @@ meet. Each is answered here in the template text alone, with nothing an app has 
   one-character `old`, the only kind these templates pass; `STRING` writes a float through
   `tojson`, which is Python's `str` for floats outside [1e15, 1e16).
 - **`'text' in a_string` is always false** (minja.hpp:1985-1988, `Value::contains` 544-557), so
-  Qwen's and MiniCPM5's `'</think>' in content` never strips a think block. No macro reaches an
-  operator: `in_by_split` writes each such test as `split` does it.
+  Qwen's, LFM2's and MiniCPM5's `'</think>' in content` never strips a think block. No macro
+  reaches an operator: `in_by_split` writes each such test inside a tag as `split` does it, and
+  refuses one it cannot write whole (`not in`, or a test a filter, call or index follows).
 
-Measured 2026-12-25 on the templates of Qwen2.5-0.5B-Instruct, Qwen3-0.6B, Qwen3.5-0.8B,
-LFM2-700M, LFM2.5-350M, litetune's LFM2.5-VL template and FunctionGemma-270m-it, with 0, 1 and
-every declaration of litetune's accepted shapes over seven conversations (a user turn, system and
-user, a call and its response with and without a generation prompt, two calls with responses, a
-call with escaped, float, boolean and list arguments, and a turn with a think block): every case
-rendered by onnxruntime-genai 0.20.0 through the template written here the same text as
-transformers through the checkpoint's, and encoded to the same ids; the same templates rendered by
-transformers gave the checkpoint's text unchanged (lora_project/measurements/
-2026-12-25-onnx-every-family/toolpath/). `convert onnx` checks the folder it writes the same way
-(`TOOL_CASES`), so a template this does not hold for is not published.
-
-Without declarations, measured the same day over the three conversations of `PLAIN_CASES` on
-gemma-3-270m-it, granite-4.1-3b, MiniCPM5-1B, Qwen2.5-0.5B-Instruct, Qwen3.5-0.8B and
-FunctionGemma folders: every one rendered as transformers renders it, text and ids, MiniCPM5's
-only once its `in` tests were written by `split` (2 of 3 before: the think block of an earlier
-turn was kept); `convert onnx` renders them for every family.
+Measured 2026-12-25 with onnxruntime-genai 0.20.0 and transformers 5.27.1 over `probe_cases`
+(lora_project/measurements/2026-12-25-onnx-every-family/multiturn/): every case rendered through
+the template written here the same text as transformers through the checkpoint's, and encoded to
+the same ids, on gemma-3-270m-it, FunctionGemma-270m-it, Qwen2.5-0.5B-Instruct, Qwen3-0.6B,
+Qwen3.5-0.8B and -4B, LFM2-700M, LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -2.6B,
+litetune's LFM2.5-VL template, MiniCPM5-1B, granite-4.1-3b and InternVL3-1B-hf, with thinking
+left unset. Without the `in` rewrite LFM2.5-350M and -1.2B-Thinking rendered 18 of 21 (the think
+block of an earlier turn kept), LFM2.5-2.6B 3 of 5 and Qwen3.5-0.8B 15 of 21. `convert onnx`
+renders the same cases against every folder it writes, so a template they do not hold for is not
+published; they are a sample of conversations, not every one an app may send.
 """
 
 from __future__ import annotations
@@ -55,42 +50,74 @@ RAW_TOOLS: Final = (
     "unchanged -#}\n"
 )
 _ASCII_UPPER: Final = ",".join(f"'{c}':'{c.upper()}'" for c in string.ascii_lowercase)
+# minja sets a macro's arguments on the context the macro was defined in (minja.hpp:1532-1552),
+# where the template's own variables and an app's `chat_template_kwargs` also live: the names are
+# ones no template here uses.
 UPPER: Final = (
     "{#- onnxruntime-extensions' minja has no upper filter: one for ASCII letters -#}\n"
-    "{%- macro upper(text) -%}{%- if text is string -%}"
-    "{%- set ns_upper = namespace(out='') -%}{%- for c in text -%}"
-    "{%- set ns_upper.out = ns_upper.out ~ {" + _ASCII_UPPER + "}.get(c, c) -%}{%- endfor -%}"
-    "{{- ns_upper.out -}}{%- elif text is defined -%}{{- text | string -}}{%- endif -%}"
+    "{%- macro upper(lt_upper_text) -%}{%- if lt_upper_text is string -%}"
+    "{%- set lt_upper_ns = namespace(out='') -%}{%- for c in lt_upper_text -%}"
+    "{%- set lt_upper_ns.out = lt_upper_ns.out ~ {" + _ASCII_UPPER + "}.get(c, c) -%}"
+    "{%- endfor -%}{{- lt_upper_ns.out -}}"
+    "{%- elif lt_upper_text is defined -%}{{- lt_upper_text | string -}}{%- endif -%}"
     "{%- endmacro -%}\n"
 )
 REPLACE: Final = (
     "{#- onnxruntime-extensions' minja has no replace filter: one for a one-character old -#}\n"
-    "{%- macro replace(text, old, new) -%}{%- for c in text -%}{%- if c == old -%}{{- new -}}"
+    "{%- macro replace(lt_replace_text, lt_replace_old, lt_replace_new) -%}"
+    "{%- for c in lt_replace_text -%}{%- if c == lt_replace_old -%}{{- lt_replace_new -}}"
     "{%- else -%}{{- c -}}{%- endif -%}{%- endfor -%}{%- endmacro -%}\n"
 )
 STRING: Final = (
     "{#- onnxruntime-extensions' minja writes a float through string as std::to_string does "
     "(2.500000); tojson writes it as Python's str does -#}\n"
-    "{%- macro string(v) -%}{%- if v is float -%}{{- v | tojson -}}{%- elif v is none -%}None"
-    "{%- else -%}{{- v -}}{%- endif -%}{%- endmacro -%}\n"
+    "{%- macro string(lt_string_v) -%}{%- if lt_string_v is float -%}"
+    "{{- lt_string_v | tojson -}}{%- elif lt_string_v is none -%}None"
+    "{%- else -%}{{- lt_string_v -}}{%- endif -%}{%- endmacro -%}\n"
 )
 
 # `'literal' in name`: a quoted literal tested against a name, an attribute or an index.
 _IN_TEST: Final = re.compile(r"""(['"])((?:(?!\1).)+)\1 in ([A-Za-z_][A-Za-z_0-9.\[\]'"]*)""")
+_NOT_IN_TEST: Final = re.compile(r"""(['"])((?:(?!\1).)+)\1 not in [A-Za-z_]""")
+_TAG: Final = re.compile(r"\{%.*?%\}|\{\{.*?\}\}", re.S)
+# What may follow a rewritten test and still leave it whole: the end of the tag, a boolean
+# operator, a closing bracket, a comma. Anything else (a filter, a call, `~`, an index) would bind
+# to the name in Jinja and to the rewritten test here.
+_AFTER_TEST: Final = re.compile(r"\s*(?:-?%\}|-?\}\}|\)|,|\b(?:or|and|else|if)\b)")
+
+
+class UnwrittenTest(ValueError):
+    """A `'literal' in name` test `in_by_split` does not know how to write."""
 
 
 def in_by_split(text: str) -> tuple[str, int]:
-    """`text` with each `'literal' in name` written as a test minja answers as Jinja2 does --
-    by `split` where `name` is a string, by `in` where it is not -- and how many were written."""
+    """`text` with each `'literal' in name` inside a tag written as a test minja answers as Jinja2
+    does -- by `split` where `name` is a string, by `in` where it is not -- and how many were
+    written. Raises `UnwrittenTest` for a `not in` test against a name and for a test followed by
+    anything that would bind to the name, both of which minja also answers otherwise."""
+    count = 0
 
-    def written(m: re.Match[str]) -> str:
-        literal, name = f"{m.group(1)}{m.group(2)}{m.group(1)}", m.group(3)
-        return (
-            f"({name} is string and {name}.split({literal})|length > 1 "
-            f"or {name} is not string and {literal} in {name})"
-        )
+    def tag(t: re.Match[str]) -> str:
+        nonlocal count
+        body = t.group(0)
+        if bad := _NOT_IN_TEST.search(body):
+            raise UnwrittenTest(f"a `not in` test minja answers otherwise: {bad.group(0)}")
+        out, last = [], 0
+        for m in _IN_TEST.finditer(body):
+            if not _AFTER_TEST.match(body, m.end()):
+                raise UnwrittenTest(
+                    f"a test followed by what binds to its name: {body[m.start() : m.end() + 8]}"
+                )
+            literal, name = f"{m.group(1)}{m.group(2)}{m.group(1)}", m.group(3)
+            out += [
+                body[last : m.start()],
+                f"({name} is string and {name}.split({literal})|length > 1 "
+                f"or {name} is not string and {literal} in {name})",
+            ]
+            last, count = m.end(), count + 1
+        return "".join([*out, body[last:]])
 
-    return _IN_TEST.subn(written, text)
+    return _TAG.sub(tag, text), count
 
 
 # What each family's folder template is given: the macros before it, and whether its `in` tests
@@ -105,7 +132,9 @@ PRELUDES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "lfm2.5-vl": (REPLACE, STRING),
     }
 )
-REWRITES_IN: Final = frozenset({"qwen-3", "qwen-3.5", "minicpm5"})
+REWRITES_IN: Final = frozenset(
+    {"qwen-3", "qwen-3.5", "minicpm5", "lfm2", "lfm2.5", "lfm2.5-2.6b", "lfm2.5-vl"}
+)
 
 
 def folder_template(family: str | None, text: str) -> tuple[str, list[str]] | None:
@@ -218,6 +247,39 @@ TOOL_CONVERSATIONS: Final[tuple[tuple[list[dict[str, Any]], bool], ...]] = (
         ],
         True,
     ),
+    (
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "<think>\nfirst\n</think>\n\nHello."},
+            {"role": "user", "content": "and you?"},
+            {"role": "assistant", "content": "<think>\nsecond\n</think>\n\nFine."},
+            {"role": "user", "content": "good"},
+        ],
+        True,
+    ),
+    (
+        [
+            {
+                "role": "user",
+                "content": (
+                    "Transfer 1234567 to account 9876543210 on 2026-12-25 at 07:30, ref 00042."
+                ),
+            }
+        ],
+        True,
+    ),
+    (
+        [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "alarm and a text"},
+            {"role": "assistant", "content": "", "tool_calls": [_CALL, _CALL_ESCAPED]},
+            {"role": "tool", "name": "set_alarm", "content": '{"ok": true}'},
+            {"role": "tool", "name": "send_sms", "content": "sent"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "thanks"},
+        ],
+        True,
+    ),
 )
 TOOL_CASES: Final = tuple(
     {"messages": messages, "tools": tools, "add_generation_prompt": gen}
@@ -225,7 +287,7 @@ TOOL_CASES: Final = tuple(
     for messages, gen in TOOL_CONVERSATIONS
 )
 # The conversations every family's folder is rendered both ways with, no declarations: the ones
-# above without a call or a tool turn, which every family's template takes.
+# above without a call or a tool turn.
 PLAIN_CASES: Final = tuple(
     {"messages": messages, "tools": None, "add_generation_prompt": gen}
     for messages, gen in TOOL_CONVERSATIONS

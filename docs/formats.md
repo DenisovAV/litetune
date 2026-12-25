@@ -496,8 +496,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   so convert starts the builder with the class renamed in the config it loads, in memory; the
   checkpoint's files are not changed. Every Qwen 3.5 folder is built without the
   multi-token-prediction head (`exclude_mtp=true`), which a tuned checkpoint does not carry.
-  onnxruntime-genai's `apply_chat_template` takes no template variables, so a folder cannot be
-  told `enable_thinking: false`. For a 4B that `tune` trained with thinking off, where the
+  A folder carries no template variables: onnxruntime-genai 0.20.0 takes them from the app alone,
+  as the tokenizer option `chat_template_kwargs`, so an app that does not set it renders the
+  4B's template with thinking on. For a 4B that `tune` trained with thinking off, where the
   builder copied the 4B's published template byte for byte, convert writes the 0.8B's template
   into the folder: it differs from the 4B's only in the generation prompt, which it ends with a
   closed think block, and it renders the 4B's prompts as they were trained. `convert.json`

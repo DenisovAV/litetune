@@ -2786,3 +2786,81 @@ def test_an_onnx_tool_path_carries_no_litert_lm_source_caveat():
     backend.generate(["a"])
     verify_module._runtime_version_limitation(run, backend)
     assert said == []
+
+
+# ---- proposed tests (coverage review) ----
+
+_HF_LOGS_TOOLS = r"""
+import json as _json, os as _os
+_orig_act = _Tok.apply_chat_template
+def _logged_act(self, messages, *a, **kw):
+    with open(_os.environ["FAKE_OG_LOG"], "a", encoding="utf-8") as f:
+        f.write(_json.dumps({"call": "hf_apply_chat_template", "tools": kw.get("tools")}) + "\n")
+    return _orig_act(self, messages, *a, **kw)
+_Tok.apply_chat_template = _logged_act
+"""
+
+
+def test_the_reference_side_of_the_rendering_check_gets_the_declarations(runs, tmp_path, shim):
+    with (shim / "transformers" / "__init__.py").open("a", encoding="utf-8") as f:
+        f.write(_HF_LOGS_TOOLS)
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_folder(tmp_path), reference=str(_reference(tmp_path)), declarations=DECLARATIONS
+    )
+    probe.observe(["hi there"])
+    hf = [e for e in _calls(tmp_path) if e["call"] == "hf_apply_chat_template"]
+    assert hf and all(e["tools"] == DECLARATIONS for e in hf)
+
+
+def test_a_call_inside_a_closed_think_block_is_not_read_as_a_call():
+    backend = _tool_backend(
+        ["<think>\n" + CALL + "\n</think>\nNo alarm.", "<think>x</think>" + CALL]
+    )
+    backend.generate(["a", "b"])
+    rows = backend.rows["unconstrained"]
+    assert rows[0].calls == ()
+    assert rows[1].calls == ({"name": "set_alarm", "arguments": {"time": "07:00"}},)
+
+
+def test_build_backends_measures_an_onnx_folder_through_the_tool_path(tmp_path):
+    reference = _reference(tmp_path, base_model="google/functiongemma-270m-it")
+    request = _request(tmp_path, reference=reference, prompt_mode=PromptMode.RUNTIME_RENDERED)
+    pair = verify_module.build_backends(request, DECLARATIONS)
+    assert isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+    assert pair.candidate.text.declarations == DECLARATIONS
+
+
+def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp_path):
+    # Its text is decoded with special tokens kept, as the text path's is, so a stop token at the
+    # end of a reply is the one it generated, not one a runtime failed to consume.
+    rows_ = [
+        {"prompt": f"p{i}", "target": {"name": "set_alarm", "args": {"time": "07:00"}}}
+        for i in range(4)
+    ]
+    split = tmp_path / "heldout.jsonl"
+    split.write_text("\n".join(json.dumps(r) for r in rows_) + "\n", encoding="utf-8")
+    folder = _folder(tmp_path, family="functiongemma")
+    text = _Texts(folder=folder, declarations=DECLARATIONS)
+    text.answers = [CALL + "<end_of_turn>"] * len(rows_)
+    candidate = onnx_verify.OnnxToolPathBackend(
+        model=folder, declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
+    request = VerifyRequest(
+        model=folder,
+        reference="google/functiongemma-270m-it",
+        data=split,
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    reference = FakeBackend(
+        model="google/functiongemma-270m-it",
+        texts=[CALL] * len(rows_),
+        prompt_mode=PromptMode.RUNTIME_RENDERED,
+    )
+    result = run_verify(request, backends=BackendPair(candidate=candidate, reference=reference))
+    assert result.status is not Status.ERROR, [
+        c for c in result.manifest["checks"] if c.get("outcome") != "passed"
+    ]
+    trimmed = result.manifest["measurements"]["candidate"]["terminators_trimmed"]
+    assert trimmed["generations_trimmed"] == len(rows_)
+    assert not any("did not consume" in t for t in result.manifest["limitations"])
+    assert any("CPU execution provider" in t for t in result.manifest["limitations"])

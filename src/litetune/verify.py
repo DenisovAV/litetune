@@ -1455,9 +1455,9 @@ def _onnx_backends(
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
-        # onnxruntime-genai's template takes no `enable_thinking`; the folder's template is
-        # written to render as training did (`onnx_convert.thinking_off_template`), and the
-        # reference side is handed the setting.
+        # A folder carries no `enable_thinking` (an app sets it, as the tokenizer option
+        # `chat_template_kwargs`); the folder's template is written to render as training did
+        # (`onnx_convert.thinking_off_template`), and the reference side is handed the setting.
         rendering=onnx_verify.OnnxRenderingProbe(
             model=Path(request.model),
             reference=request.reference,
@@ -3232,7 +3232,7 @@ def _verify_artifact(
     # as the reference's is (`onnx_verify`), so a terminator at its end is the stop token it
     # generated, not one a runtime failed to consume.
     if candidate_trimmed["generations_trimmed"] and not isinstance(
-        pair.candidate, onnx_verify.OnnxTextBackend
+        pair.candidate, onnx_verify.OnnxTextBackend | onnx_verify.OnnxToolPathBackend
     ):
         run.limitation(
             f"{candidate_trimmed['generations_trimmed']} of "

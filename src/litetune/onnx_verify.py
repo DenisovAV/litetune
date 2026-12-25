@@ -165,8 +165,11 @@ GRAMMAR_UNAVAILABLE: Final = (
 )
 # How the candidate's calls are read: onnxruntime-genai returns text and has no call parser.
 CALLS_READ_BY: Final = (
-    "onnxruntime-genai returns text and parses no calls: each reply is read by the family's call "
-    "format (`metrics.runtime_calls`), the rule the reference's text is read by"
+    "onnxruntime-genai returns text and parses no calls: each reply, decoded with its special "
+    "tokens kept, is read by the family's call format (`metrics.runtime_calls`), the rule the "
+    "reference's text is read by. An app gets the same text once it sets the tokenizer option "
+    "skip_special_tokens to false; with the default, true, LFM2-700M's and LFM2.5-VL-450M's call "
+    "markers are dropped and no call is found (measured 2026-12-25)"
 )
 PARSE_REFUSAL: Final = (
     "a block between the family's call markers is not one whole call, which the family's call "
@@ -726,7 +729,7 @@ class OnnxTextBackend:
 class OnnxToolPathBackend(ToolPathBackend):
     """The candidate on the tool path through onnxruntime-genai: each prompt rendered with the
     declarations by the folder's template and generated as on the text path (`text`), each reply
-    read by the family's call format, as an app built on onnxruntime-genai has to read it. One
+    decoded with its special tokens kept and read by the family's call format (`CALLS_READ_BY`). One
     decoding mode, the grammar off (`GRAMMAR_UNAVAILABLE`)."""
 
     text: OnnxTextBackend | None = None

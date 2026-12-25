@@ -5,6 +5,7 @@ filter it stands in for gives."""
 from __future__ import annotations
 
 import json
+import re
 
 import jinja2.ext
 import pytest
@@ -143,3 +144,25 @@ def test_a_family_with_a_tool_path_is_probed_with_both():
         *onnx_templates.PLAIN_CASES,
         *onnx_templates.TOOL_CASES,
     ]
+
+
+@pytest.mark.parametrize(
+    "family, macros, raw, split",
+    [
+        ("functiongemma", ["upper"], True, False),
+        ("qwen-3.5", ["string"], False, True),
+        ("qwen-3", [], False, True),
+        ("minicpm5", [], False, True),
+        ("lfm2", ["replace", "string"], False, True),
+        ("lfm2.5", ["replace", "string"], False, True),
+        ("lfm2.5-2.6b", ["replace", "string"], False, True),
+        ("lfm2.5-vl", ["replace", "string"], False, True),
+    ],
+)
+def test_each_family_gets_exactly_its_macros_and_rewrites(family, macros, raw, split):
+    got = onnx_templates.folder_template(family, "{{ '</think>' in x }}")
+    assert got is not None
+    written, _ = got
+    assert sorted(re.findall(r"macro (\w+)\(", written)) == sorted(macros)
+    assert ("tool.function" in written) is raw
+    assert (".split('</think>')" in written) is split

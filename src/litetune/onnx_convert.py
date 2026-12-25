@@ -270,9 +270,10 @@ def builder_launcher(family: str | None) -> list[str]:
 
 
 # Qwen3.5-4B, -9B, -27B and -35B-A3B ship one chat template (`models.QWEN35_4B_TEMPLATE_SHA256`)
-# that opens a think block when `enable_thinking` is unset, and onnxruntime-genai's
-# `Tokenizer.apply_chat_template` takes no template variables (0.20.0: messages, template_str,
-# tools, add_generation_prompt), so an app cannot ask it for thinking off. A checkpoint trained
+# that opens a think block when `enable_thinking` is unset, and a folder carries no template
+# variables: onnxruntime-genai 0.20.0 takes them from the app alone, as the tokenizer option
+# `chat_template_kwargs` (ort_genai_c.h:965), so an app that does not set it gets thinking on.
+# A checkpoint trained
 # with thinking off gets, in its folder, that template with its last block swapped for the
 # 0.8B's, which closes an empty block unless thinking is asked for: the 0.8B's template byte for
 # byte (`QWEN35_SMALL_TEMPLATE_SHA256`). Rendered by onnxruntime-genai 0.20.0 it gave the same
@@ -1188,6 +1189,9 @@ class OnnxExportResult:
     checks: CheckSet = field(default_factory=lambda: CheckSet(name="convert:onnx"))
     family: str | None = None
     identity: str | None = None
+    # Whether litetune reads calls of the checkpoint's family (`has_tool_path`), decided once on
+    # the identity as it was read (a snapshot path included), before `identity` is shortened.
+    tool_path: bool = False
     prompt_mode: PromptMode | None = None
     toolchain: Toolchain | None = None
     exports: list[OnnxExport] = field(default_factory=list)
@@ -1460,7 +1464,8 @@ def run_onnx_export(
     refused = family_refusal(result.family, identity)
     if refused:
         return _refuse(result, events, refused)
-    if (record or {}).get("declarations_sha256") and not has_tool_path(identity):
+    result.tool_path = has_tool_path(identity)
+    if (record or {}).get("declarations_sha256") and not result.tool_path:
         return _refuse(result, events, TOOLS_RECORD_REFUSAL.format(family=result.family))
     size = size_of(identity)
     assert size is not None
@@ -1815,7 +1820,7 @@ def _build_one(
         _rewrite_tokenizer(export, events, staging, result.family)
         _close_thinking(request, export, events, staging)
         _write_template(export, events, staging, result.family)
-        probe = _probe(request, export, events, staging, has_tool_path(result.identity))
+        probe = _probe(request, export, events, staging, result.tool_path)
         needles = _needles(request, staging, result)
         files = _checked_files(export, events, staging, scrubbed, needles)
         report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
@@ -2201,7 +2206,14 @@ def _write_template(
             events,
             Check.failed(name, f"its {CHAT_TEMPLATE} could not be read: {exc}"),
         )
-    written = onnx_templates.folder_template(family, text)
+    try:
+        written = onnx_templates.folder_template(family, text)
+    except onnx_templates.UnwrittenTest as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {CHAT_TEMPLATE} holds {exc}"),
+        )
     if written is None:
         return
     path.write_text(written[0], encoding="utf-8", newline="")
@@ -2504,9 +2516,13 @@ def _probe(
             Check.unchecked(name, f"the probe exited 0 with no readable answer ({exc}): {said}"),
         )
     check = probe_verdict(name, got)
-    if check.outcome is Outcome.PASSED and not got.get("conversations"):
+    if check.outcome is Outcome.PASSED and (
+        not got.get("conversations") or got["conversations"]["n"] != len(spec["conversations"])
+    ):
         check = Check.unchecked(
-            name, "the probe's answer does not say how it rendered the conversations"
+            name,
+            "the probe's answer does not say how it rendered the "
+            f"{len(spec['conversations'])} conversations it was given",
         )
     if check.outcome is not Outcome.PASSED:
         _stop(export.checks, events, check)
@@ -3110,14 +3126,15 @@ def main(spec):
         hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [
         int(i) for i in hf(hf_text, add_special_tokens=add_special)["input_ids"]])
+    refs = phase("hf_tokenizer", lambda: references(
+        hf, spec.get("conversations"), spec.get("enable_thinking")))
     folder = phase("cpu_twin", lambda: cpu_folder(spec["folder"]))
     tok = phase("og_load", lambda: og.Tokenizer(og.Model(cpu_config(og, folder))))
     messages = json.dumps([{"role": "user", "content": SENTINEL}])
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))
     og_ids = phase("og_render", lambda: [int(i) for i in tok.encode(og_text)])
-    tools = phase("og_render", lambda: conversations(
-        hf, tok, spec.get("conversations"), spec.get("enable_thinking")))
+    tools = phase("og_render", lambda: conversations(hf, tok, spec.get("conversations"), refs))
     return phase("compare", lambda: {
         "conversations": tools,
         "ok": True,
@@ -3134,23 +3151,33 @@ def main(spec):
 # Each case rendered by transformers through the checkpoint's template and by
 # onnxruntime-genai through the folder's, with its declarations: how many gave the same text
 # and the same ids, and the first that did not.
-def conversations(hf, tok, cases, thinking):
-    # Each case rendered both ways, its declarations handed to each as an app hands them, and
-    # the reference given the thinking setting the checkpoint trained with, as the one message is.
+def references(hf, cases, thinking):
+    # Each case as transformers renders it through the checkpoint's template, the declarations
+    # handed over as an app hands them and the thinking setting the checkpoint trained with, as
+    # the one message is. A failure here is the reference's, not the folder's.
+    if not cases:
+        return None
+    extra = {} if thinking is None else {"enable_thinking": thinking}
+    out = []
+    for case in cases:
+        text = hf.apply_chat_template(
+            case["messages"], tools=case["tools"], tokenize=False,
+            add_generation_prompt=case["add_generation_prompt"], **extra)
+        out.append((text, [int(t) for t in hf(text, add_special_tokens=False)["input_ids"]]))
+    return out
+
+
+def conversations(hf, tok, cases, refs):
+    # Each case rendered by the folder, compared with its reference, text and ids.
     if not cases:
         return None
     same, first = 0, None
-    extra = {} if thinking is None else {"enable_thinking": thinking}
-    for i, case in enumerate(cases):
-        gen = case["add_generation_prompt"]
-        ref = hf.apply_chat_template(
-            case["messages"], tools=case["tools"], tokenize=False, add_generation_prompt=gen,
-            **extra)
+    for i, (case, (ref, ref_ids)) in enumerate(zip(cases, refs)):
         given = {} if case["tools"] is None else {"tools": json.dumps(case["tools"])}
         out = tok.apply_chat_template(
-            json.dumps(case["messages"]), add_generation_prompt=gen, **given)
-        ok = out == ref and [int(t) for t in tok.encode(out)] == [
-            int(t) for t in hf(ref, add_special_tokens=False)["input_ids"]]
+            json.dumps(case["messages"]), add_generation_prompt=case["add_generation_prompt"],
+            **given)
+        ok = out == ref and [int(t) for t in tok.encode(out)] == ref_ids
         same += ok
         if not ok and first is None:
             at = next((k for k in range(min(len(out), len(ref))) if out[k] != ref[k]),
