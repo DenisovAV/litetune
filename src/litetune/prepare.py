@@ -71,6 +71,7 @@ from litetune.declarations import (
     tool_names,
 )
 from litetune.embedding_convert import BASE_MODEL as EMBEDDING_MODEL
+from litetune.embedding_models import is_embedding_model
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.images import (
@@ -407,7 +408,7 @@ EMBEDDING_NONE_OPTION_REFUSED = (
     "none_option out of the decision, and its rows out of the split"
 )
 EMBEDDING_LENGTHS = (
-    f"for {EMBEDDING_MODEL} each row is measured as `tune` embeds it: the decider's prefix and "
+    "for {model} each row is measured as `tune` embeds it: the decider's prefix and "
     "the state, without the decision's question and options, counted with the tokenizer's own "
     "special tokens, against the smaller of --context-length and the recipe's "
     "max_seq_length ({max_seq})"
@@ -4172,14 +4173,16 @@ def _check_lengths(
     declarations its template renders, and `call_probe`, the call whose ending
     the template is asked for.
     """
-    embedding = request.base_model == EMBEDDING_MODEL
+    embedding = is_embedding_model(request.base_model)
     measured: list[LengthStats] = []
     window = context_length
     if embedding:
         from litetune.embedding_tune import RECIPE
 
         window = min(window, RECIPE.max_seq_length)
-        result.limitation(EMBEDDING_LENGTHS.format(max_seq=RECIPE.max_seq_length))
+        result.limitation(
+            EMBEDDING_LENGTHS.format(model=request.base_model, max_seq=RECIPE.max_seq_length)
+        )
     with guard(LENGTH_CHECK) as sink:
         if request.tokens is None:
             sink.append(
@@ -4628,7 +4631,7 @@ def _prepare(
     wire = wire_format_for(request.base_model) if request.base_model else None
     # google/embeddinggemma-2 is no LLM family: it has no rule, and its rows
     # are embedded, not scored (`embedding_tune`).
-    embedding = request.base_model == EMBEDDING_MODEL
+    embedding = is_embedding_model(request.base_model)
     # Image rows exist on two paths: EmbeddingGemma 2's, where the picture is
     # the row's state, and Gemma 4 E2B's, where it comes with the prompt
     # (`llm_images`). For every other model an `image` key is a field like any
@@ -4637,6 +4640,11 @@ def _prepare(
     if embedding:
         refuse_image_and_prompt(request.data, objects)
     image_mode = embedding and rows_are_images(request.data, objects)
+    if image_mode and request.base_model != EMBEDDING_MODEL:
+        raise PrepareError(
+            f"{request.data} holds image rows, and {request.base_model} takes text only (its "
+            f"config.json has no vision_config); {IMAGE_ROWS_FOR}"
+        )
     picture_spec = picture_spec_for(request.base_model)
     llm_images = (
         not embedding and picture_spec is not None and any(has_image(obj) for _, obj in objects)

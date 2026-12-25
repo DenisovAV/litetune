@@ -79,6 +79,15 @@ from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, decision_from, read_questions
 from litetune.embedding_convert import BASE_MODEL, BASE_REVISION
+from litetune.embedding_models import (
+    BGE_SMALL_EN_V15,
+    EMBEDDING_GEMMA_2,
+    EmbeddingFamily,
+    family_of,
+    named,
+)
+from litetune.embedding_models import DECIDER_PREFIX as MODELS_DECIDER_PREFIX
+from litetune.embedding_models import is_embedding_model as is_embedding_model
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.owned import OWNED, output_root
@@ -113,8 +122,8 @@ logger = logging.getLogger(__name__)
 EMBEDDING_TUNE_SCHEMA = "litetune.tune-embedding/1"
 DIRECTION = "embedding"
 
-# The one model this path trains, at the revision the recipe and `convert`'s
-# mapping were established on.
+# The model this path was first built for, at the revision the recipe and `convert`'s
+# mapping were established on; `embedding_models.FAMILIES` lists every model it trains.
 EMBEDDING_MODEL = BASE_MODEL
 EMBEDDING_REVISION = BASE_REVISION
 # `model_type` in google/embeddinggemma-2's config.json at that revision.
@@ -123,7 +132,7 @@ EMBEDDING_MODEL_TYPE = "embedding_gemma2"
 # is flutter_edge_ai's `deciderTaskType` (embedding_decider.dart:41). The
 # script refuses a checkpoint whose prompt of that name is another text.
 PROMPT_NAME = "SentenceSimilarity"
-DECIDER_PREFIX = "task: sentence similarity | query: "
+DECIDER_PREFIX = MODELS_DECIDER_PREFIX
 
 # What an embedding checkpoint was tuned on: `EmbeddingRecord.modality`. A record
 # without the field was written before image tuning existed and is a text one.
@@ -221,6 +230,32 @@ class Recipe:
 
 
 RECIPE = Recipe()
+
+
+def recipe_for(family: EmbeddingFamily) -> Recipe:
+    """The text recipe for `family`: EmbeddingGemma 2's measured one, the head on the family's
+    own sentence-embedding width."""
+    if family.embedding_dim == RECIPE.embedding_dim:
+        return RECIPE
+    return replace(RECIPE, embedding_dim=family.embedding_dim)
+
+
+def family_for(model: str) -> EmbeddingFamily:
+    """The family `model` names; `EmbeddingTuneError` for a model litetune does not tune."""
+    family = family_of(model)
+    if family is None:
+        raise EmbeddingTuneError(
+            f"the embedding recipe trains {named()} only, not {model!r}: each was "
+            "measured end to end (MEASUREMENTS.md)"
+        )
+    return family
+
+
+# Where each family's text recipe was measured (MEASUREMENTS.md), for the device note.
+MEASURED_SECTION: dict[str, str] = {
+    EMBEDDING_GEMMA_2.model: "EmbeddingGemma 2: many labels",
+    BGE_SMALL_EN_V15.model: "bge-small-en-v1.5: a decider fine-tuned and exported",
+}
 
 
 @dataclass(frozen=True)
@@ -337,11 +372,6 @@ IMAGE_MIRROR_ASSUMES_SYMMETRY = (
     "light from one side is not its own mirror image, and the model was taught pictures the "
     "application never shows it"
 )
-
-
-def is_embedding_model(model: str) -> bool:
-    """Whether `tune` takes the embedding path for `model`: the exact id, and only it."""
-    return model == EMBEDDING_MODEL
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +635,78 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 '''
+)
+
+
+def derive_script(source: str, changes: Sequence[tuple[str, str]]) -> str:
+    """`source` with each `(old, new)` made, every `old` found exactly once: a script derived
+    from another stays the other everywhere it does not say otherwise, and a change whose text
+    has moved stops the import instead of leaving the derived script unchanged."""
+    for old, new in changes:
+        if source.count(old) != 1:
+            raise RuntimeError(f"the script to derive from has {source.count(old)} of {old!r}")
+        source = source.replace(old, new)
+    return source
+
+
+# Checks the loaded SentenceTransformer against the family's own files, in place of the
+# EmbeddingGemma 2 script's prompt check: the module types in order, the pooling mode and the
+# embedding width, and the prompt where the family names one. Imports nothing; the tests run it.
+MODULES_REFUSAL_SOURCE = r'''
+
+def modules_refusal(names, pooling_mode, dim, prompts, spec):
+    """Why the loaded model is not the family the spec describes, or None."""
+    if list(names) != list(spec["modules"]):
+        return (
+            f"the checkpoint's sentence-transformers modules are {list(names)}, not "
+            f"{list(spec['modules'])}"
+        )
+    if pooling_mode != spec["pooling"]:
+        return f"the checkpoint pools by {pooling_mode!r}, not {spec['pooling']!r}"
+    if dim != spec["recipe"]["embedding_dim"]:
+        return (
+            f"the checkpoint's sentence embedding has {dim} values, not the "
+            f"{spec['recipe']['embedding_dim']} the recipe's head takes"
+        )
+    if spec["prompt_name"]:
+        return prefix_refusal(prompts, spec["prompt_name"], spec["prefix"])
+    return None
+'''
+
+_TRAIN_LOAD = """        model_kwargs={"dtype": torch.float32},
+        config_kwargs={"vision_config": None, "audio_config": None},
+    )
+    st.max_seq_length = recipe["max_seq_length"]
+    refusal = prefix_refusal(st.prompts, spec["prompt_name"], spec["prefix"])"""
+_ENCODER_LOAD = """        model_kwargs={"dtype": torch.float32},
+    )
+    st.max_seq_length = recipe["max_seq_length"]
+    refusal = modules_refusal(
+        [type(module).__name__ for module in st],
+        getattr(st[1], "pooling_mode", None) if len(st) > 1 else None,
+        st.get_sentence_embedding_dimension(),
+        st.prompts,
+        spec,
+    )"""
+
+# `tune` for an exported family (`embedding_models.EXPORT`): the EmbeddingGemma 2 script -- its
+# recipe, loop and outputs -- with the model loaded as the family's own files say and checked
+# against them. The texts are given the decider's prefix as text (`spec["prefix"]`), as the
+# EmbeddingGemma 2 script gives them; there the prompt check holds the checkpoint's prompt to it.
+_ENCODER_TRAIN_SCRIPT = derive_script(
+    _EMBED_TRAIN_SCRIPT,
+    (
+        (
+            "Fine-tune google/embeddinggemma-2 for a decision with the measured recipe.",
+            "Fine-tune a sentence-transformers encoder for a decision with the embedding recipe.",
+        ),
+        ('"measured on EmbeddingGemma 2 only"', '"measured on this model at that type only"'),
+        (
+            "\n\ndef plan(n_rows, batch_size, epochs, warmup_fraction):",
+            MODULES_REFUSAL_SOURCE + "\n\ndef plan(n_rows, batch_size, epochs, warmup_fraction):",
+        ),
+        (_TRAIN_LOAD, _ENCODER_LOAD),
+    ),
 )
 
 
@@ -1772,15 +1874,16 @@ class EmbeddingTuneRequest:
             self.data is not None or self.heldout is not None or self.decision is not None
         ):
             raise EmbeddingTuneError("--tasks cannot be mixed with --data, --heldout or --decision")
-        if not is_embedding_model(self.model):
+        family = family_for(self.model)
+        if self.revision is not None and self.revision != family.revision:
             raise EmbeddingTuneError(
-                f"the embedding recipe trains {EMBEDDING_MODEL} only, not {self.model!r}: it was "
-                "measured on that model, and `convert litertlm` grafts into Google's file for it"
+                f"revision {self.revision!r} is not {family.revision}, the revision the recipe "
+                f"and convert were established on for {family.model}"
             )
-        if self.revision is not None and self.revision != EMBEDDING_REVISION:
+        if self.tasks is not None and "image" not in family.modalities:
             raise EmbeddingTuneError(
-                f"revision {self.revision!r} is not {EMBEDDING_REVISION}, the revision the recipe "
-                "and convert's tensor mapping were established on"
+                f"--tasks trains several image decisions; {family.model} takes "
+                f"{' and '.join(family.modalities)} only (its config.json has no vision_config)"
             )
         if self.timeout_s < 1:
             raise EmbeddingTuneError(f"timeout_s must be at least 1, got {self.timeout_s}")
@@ -1795,8 +1898,17 @@ class EmbeddingTuneRequest:
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
 
     @property
+    def family(self) -> EmbeddingFamily:
+        return family_for(self.model)
+
+    @property
     def pinned_revision(self) -> str:
-        return EMBEDDING_REVISION
+        return self.family.revision
+
+    @property
+    def recipe(self) -> Recipe:
+        """The text recipe this request's model trains with (`recipe_for`)."""
+        return recipe_for(self.family)
 
     @property
     def model_dir(self) -> Path:
@@ -1812,21 +1924,39 @@ class EmbeddingTuneRequest:
         metrics_out: Path,
         device: str | None,
     ) -> dict[str, Any]:
-        """What the script reads. `labels` are sorted; the head's output i is labels[i]."""
-        return {
+        """What the script reads. `labels` are sorted; the head's output i is labels[i].
+
+        EmbeddingGemma 2's spec is the one written before other families existed; an exported
+        family's adds what its own files say the loaded model must be (`MODULES_REFUSAL_SOURCE`).
+        """
+        family = self.family
+        spec: dict[str, Any] = {
             "model": self.model,
             "revision": self.pinned_revision,
-            "model_type": EMBEDDING_MODEL_TYPE,
-            "prompt_name": PROMPT_NAME,
+            "model_type": family.model_type,
+            "prompt_name": family.prompt_name,
             "prefix": DECIDER_PREFIX,
             "labels": list(labels),
             "train_rows": str(train_rows),
             "heldout_rows": str(heldout_rows),
-            "recipe": RECIPE.as_dict(),
+            "recipe": self.recipe.as_dict(),
             "device": device,
             "model_dir": str(self.model_dir),
             "metrics_out": str(metrics_out),
         }
+        if family.exported:
+            spec |= {
+                "modules": ["Transformer", "Pooling"] + (["Normalize"] if family.normalize else []),
+                "pooling": family.pooling,
+            }
+        return spec
+
+    @property
+    def text_script(self) -> tuple[str, str]:
+        """The text training script's file name and source for this request's model."""
+        if self.family.exported:
+            return "embed_train_script.py", _ENCODER_TRAIN_SCRIPT
+        return "embed_train_script.py", _EMBED_TRAIN_SCRIPT
 
     @property
     def image_cache_dir(self) -> Path:
@@ -1909,7 +2039,7 @@ class EmbeddingTuneRequest:
             "recipe": (
                 (MULTITASK_IMAGE_RECIPE if self.tasks is not None else IMAGE_RECIPE)
                 if modality == "image"
-                else RECIPE
+                else self.recipe
             ).as_dict(),
             "environment": {
                 "name": self.env.name,
@@ -2675,6 +2805,12 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
     if decision.none_option is not None:
         raise EmbeddingTuneError(NONE_OPTION_REFUSED.format(none=decision.none_option))
     modality = split_modality(request.data, "training")
+    if modality not in request.family.modalities:
+        raise EmbeddingTuneError(
+            f"{request.data} is {modality} rows, and {request.model} takes "
+            f"{' and '.join(request.family.modalities)} only (its config.json at "
+            f"{request.pinned_revision[:8]})"
+        )
     if modality == "text":
         _refuse_image_flags_for_text(request)
         if decision.mirror is not None:
@@ -2731,9 +2867,10 @@ def _note_unmeasured_device(result: EmbeddingTuneResult, device: str) -> None:
             )
         return
     if device != MEASURED_DEVICE:
+        section = MEASURED_SECTION[result.request.model]
         result.limitation(
             "the recipe was measured in float32 on the CPU only (MEASUREMENTS.md, "
-            '"EmbeddingGemma 2: many labels"); this run trained on '
+            f'"{section}"); this run trained on '
             f"{device}, a device nothing measured the recipe on"
         )
 
@@ -3020,8 +3157,8 @@ def _run_embedding_tune(
         script = workspace / IMAGE_SCRIPT_NAME
         source = _EMBED_IMAGE_SCRIPT
     else:
-        script = workspace / "embed_train_script.py"
-        source = _EMBED_TRAIN_SCRIPT
+        name, source = request.text_script
+        script = workspace / name
     OWNED["write_owned"](workspace, script, source.encode("utf-8"))
     metrics_out = workspace / "embed_metrics.json"
     spec_path = workspace / "embed_train_spec.json"
@@ -3352,7 +3489,7 @@ def _run_embedding_tune(
         "direction": DIRECTION,
         "base_model": request.model,
         "base_model_revision": request.pinned_revision,
-        "prompt_name": IMAGE_PROMPT_NAME if image else PROMPT_NAME,
+        "prompt_name": IMAGE_PROMPT_NAME if image else request.family.prompt_name,
         "prefix": record_metrics.get("prefix"),
         "steps_done": record_metrics.get("steps_done"),
         "steps_planned": record_metrics.get("steps_planned"),
@@ -3360,7 +3497,7 @@ def _run_embedding_tune(
         "device": record_metrics.get("device"),
         "dtype": record_metrics.get("dtype"),
         "recipe": (
-            (MULTITASK_IMAGE_RECIPE if checked_tasks else IMAGE_RECIPE) if image else RECIPE
+            (MULTITASK_IMAGE_RECIPE if checked_tasks else IMAGE_RECIPE) if image else request.recipe
         ).as_dict(),
     }
     single_record = (

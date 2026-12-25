@@ -493,7 +493,9 @@ def test_an_unanswered_probe_leaves_the_device_to_the_script(toolchain, split, t
 
 
 def test_a_model_other_than_embeddinggemma_2_is_refused(split, tmp_path):
-    with pytest.raises(EmbeddingTuneError, match="google/embeddinggemma-2 only"):
+    with pytest.raises(
+        EmbeddingTuneError, match="google/embeddinggemma-2, BAAI/bge-small-en-v1.5 only"
+    ):
         _request(split, tmp_path, model="google/embeddinggemma-300m")
 
 

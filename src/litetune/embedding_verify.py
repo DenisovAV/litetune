@@ -108,7 +108,9 @@ from litetune.checks import Check, CheckSet, Outcome
 from litetune.decisions import Decision, DecisionError, decision_from, read_questions
 from litetune.embedding_export import (
     EMBEDDING_CONVERT_SCHEMA,
+    EXPORT_KIND,
     GOOGLE_HUB_FILE,
+    ONNX_OUTPUT,
     REPORT_NAME,
     VISION_HUB_FILE,
     DownloadFailed,
@@ -117,6 +119,7 @@ from litetune.embedding_export import (
     check_vision_file,
     download,
 )
+from litetune.embedding_models import EmbeddingFamily, family_of
 from litetune.embedding_tune import (
     DECIDER_PREFIX,
     EMBEDDING_MODEL,
@@ -130,6 +133,7 @@ from litetune.embedding_tune import (
     EmbeddingTuneError,
     LabelledImage,
     LabelledText,
+    derive_script,
     groups_in_both,
     pictures_in_both,
     processor_digests,
@@ -254,6 +258,43 @@ BASE_FAILED = (
     "gated as without it: {reason}"
 )
 NOT_TIED = "the file is not tied to the reference checkpoint: {reason}"
+# An exported family's file (`embedding_encoder`): ONNX or LiteRT-LM, no NPU file, no Google file.
+ONNX_NOT_EXPORTED = (
+    "--model {model} is an ONNX file, and the reference is a {base} fine-tune, which convert "
+    "does not write to ONNX"
+)
+EXPORTED_NO_NPU = (
+    "--backend npu: convert writes no NPU file of {model}; measure its file on the CPU or the GPU"
+)
+EXPORTED_NO_BASE = (
+    "--with-base and --base-litertlm run Google's EmbeddingGemma 2 file, and there is no such "
+    "file of {model}; refused rather than ignored"
+)
+NO_BASE_EXPORTED = "the gain over the untuned {model} was not measured"
+NO_TOKENIZER = (
+    "there is no tokenizer.json beside {model}: the ONNX graph takes ids, and verify makes them "
+    "from the tokenizer the folder ships"
+)
+ONNX_CPU_ONLY = (
+    "measured on onnxruntime's CPU execution provider, {threads}, from the onnxruntime package "
+    "on PyPI on this host's CPU -- not the application's ONNX runtime on a device; the GPU is "
+    "not measured in this run"
+)
+ONNX_GPU_MEASURED = (
+    "{how} onnxruntime's WebGPU plugin execution provider (onnxruntime-ep-webgpu, from PyPI) on "
+    "this host's GPU, one text at a time -- not the application's ONNX runtime on a device; a "
+    "node the WebGPU provider does not take runs on onnxruntime's CPU provider, and which nodes "
+    "did is not recorded; the CPU is not measured in this run"
+)
+ONNX_TOKENIZED = (
+    "the ids were made from the folder's tokenizer.json by the Hugging Face tokenizers library "
+    "-- the same ids as the checkpoint's own tokenizer for {same} of {rows} texts -- not by the "
+    "application's tokenizer"
+)
+ONNX_TOKENS_OVER = (
+    "the folder's tokenizer gives a text of {longest} tokens, past the {cap} positions of "
+    "{model}; the graph has no position for it"
+)
 NO_BASE = (
     "the gain over Google's file was not measured; pass --base-litertlm or --with-base to measure "
     "it on these rows"
@@ -435,6 +476,29 @@ class EmbeddingVerify:
 # ---------------------------------------------------------------------------
 # The scripts
 # ---------------------------------------------------------------------------
+
+# Defined before `ENCODER_REFERENCE_SCRIPT`, which carries it.
+CANDIDATE_IDS_SOURCE = r'''
+def candidate_ids(st, prompt, texts, spec):
+    """For an ONNX candidate: the ids its folder's tokenizer.json gives each text behind
+    `prompt`, special tokens included, written to spec["ids_out"]; how many are the ids the
+    checkpoint's own tokenizer gives, and the longest. None without such a candidate."""
+    if not spec.get("candidate_tokenizer"):
+        return None
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(spec["candidate_tokenizer"])
+    ids = [tokenizer.encode(prompt + text).ids for text in texts]
+    own = st.tokenizer([prompt + text for text in texts], add_special_tokens=True,
+                       truncation=False)["input_ids"]
+    Path(spec["ids_out"]).write_text(json.dumps(ids), encoding="utf-8")
+    return {
+        "rows": len(ids),
+        "max": max(len(row) for row in ids) if ids else None,
+        "same_as_checkpoint": sum(1 for a, b in zip(ids, own) if list(a) == list(b)),
+    }
+
+'''
 
 REFERENCE_SCRIPT = r'''
 """Embed texts with a fine-tuned EmbeddingGemma 2: sentence-transformers, float32, spec["device"].
@@ -680,6 +744,165 @@ def main():
         "threads": None if on_gpu else spec["threads"],
         "device": device,
         "settings": settings,
+        "runtime": runtime,
+        "cpu": cpu_report(),
+        "python": platform.python_version(),
+    }), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+)
+
+# An exported family's reference (`embedding_models.EXPORT`): the same script, with the
+# decider's prefix given as text -- the checkpoint has no prompt by that name, its
+# sentence-transformers config has none at all -- and no vision or audio config to drop. For an
+# ONNX candidate it also writes the ids the folder's tokenizer.json gives each text, which the
+# ONNX runtime has no tokenizer to make (`ONNX_ENGINE_SCRIPT`).
+ENCODER_REFERENCE_SCRIPT = derive_script(
+    REFERENCE_SCRIPT,
+    (
+        (
+            '"""Embed texts with a fine-tuned EmbeddingGemma 2: sentence-transformers, float32, '
+            'spec["device"].',
+            '"""Embed texts with a fine-tuned exported embedding model: sentence-transformers, '
+            'float32, spec["device"].',
+        ),
+        ('        config_kwargs={"vision_config": None, "audio_config": None},\n', ""),
+        (
+            """    found = st.prompts.get(spec["prompt_name"])
+    if found != spec["prefix"]:
+        report.write_text(json.dumps({"error": (
+            f"the checkpoint's prompt {spec['prompt_name']!r} is {found!r}, not the decider's "
+            f"prefix {spec['prefix']!r}")}), encoding="utf-8")
+        return REFUSED_EXIT
+""",
+            """    found = spec["prefix"]
+""",
+        ),
+        ('        prompt_name=spec["prompt_name"],\n', "        prompt=found,\n"),
+        (
+            "    limit = st.max_seq_length\n",
+            "    limit = st.max_seq_length\n"
+            "    candidate = candidate_ids(st, found, texts, spec)\n",
+        ),
+        (
+            '            "over_max_seq_length": sum(1 for n in counts if n > limit),\n        },\n',
+            '            "over_max_seq_length": sum(1 for n in counts if n > limit),\n        },\n'
+            '        "candidate_tokens": candidate,\n',
+        ),
+        (
+            "\ndef main():\n",
+            CANDIDATE_IDS_SOURCE + "\ndef main():\n",
+        ),
+    ),
+)
+
+# An exported family's ONNX file (`embedding_encoder`) through onnxruntime: on the CPU provider,
+# or with `--backend gpu` on the WebGPU plugin provider (onnxruntime-ep-webgpu, registered as
+# `onnx_verify` registers it for onnxruntime-genai). Each text alone, as the application embeds
+# one at a time; the ids are the reference script's, from the folder's tokenizer.json.
+ONNX_ENGINE_SCRIPT = (
+    r'''
+"""Embed token ids with an ONNX sentence-embedding graph through onnxruntime on spec["backend"].
+
+Reads JSON {model, ids, backend, threads, output, out, report} from argv[1]: `ids` a JSON file
+of one id list per text, `output` the graph output to read. Writes the L2-normalised vectors,
+float32, one row per text, to spec["out"] (numpy.save) and JSON to spec["report"]. A vector
+with a non-finite value or a zero norm, or a GPU session that does not list the WebGPU
+provider, is {"error": ...} and exit 3.
+"""
+import importlib.metadata
+import json
+import platform
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+REFUSED_EXIT = 3
+
+
+def unusable_rows(v):
+    """Indices of the rows with a non-finite value or a zero (or overflowing) norm."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        norms = np.linalg.norm(v, axis=1)
+    return np.flatnonzero(~np.isfinite(v).all(axis=1) | ~(np.isfinite(norms) & (norms > 0)))
+
+
+def session_for(ort, spec):
+    """The session on the CPU provider at spec["threads"], or on the WebGPU plugin provider."""
+    options = ort.SessionOptions()
+    if spec["backend"] != "gpu":
+        options.intra_op_num_threads = spec["threads"]
+        return ort.InferenceSession(spec["model"], options, providers=["CPUExecutionProvider"])
+    import onnxruntime_ep_webgpu
+
+    name = onnxruntime_ep_webgpu.get_ep_name()
+    ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
+    devices = [d for d in ort.get_ep_devices() if d.ep_name == name]
+    if not devices:
+        raise RuntimeError(f"onnxruntime lists no device for {name}")
+    options.add_provider_for_devices(devices, {})
+    return ort.InferenceSession(spec["model"], options)
+
+'''
+    + RUNTIME_ENGINE_SOURCE
+    + r"""
+
+def main():
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    report = Path(spec["report"])
+    import onnxruntime as ort
+
+    rows = json.loads(Path(spec["ids"]).read_text(encoding="utf-8"))
+    on_gpu = spec["backend"] == "gpu"
+    started = time.time()
+    session = session_for(ort, spec)
+    providers = session.get_providers()
+    if on_gpu and "WebGpuExecutionProvider" not in providers:
+        report.write_text(json.dumps({"error": (
+            f"the session was asked for WebGPU and lists {providers}")}), encoding="utf-8")
+        return REFUSED_EXIT
+    device = {"at_engine": device_report()} if on_gpu else {}
+    out, times = [], []
+    for row in rows:
+        ids = np.array([row], dtype=np.int64)
+        feeds = {"input_ids": ids, "attention_mask": np.ones_like(ids)}
+        t1 = time.perf_counter()
+        vector = session.run([spec["output"]], feeds)[0][0]
+        times.append(time.perf_counter() - t1)
+        out.append(vector)
+    if on_gpu:
+        device["after_generation"] = device_report()
+    raw = np.array(out, dtype=np.float64)
+    bad = unusable_rows(raw)
+    if len(bad):
+        report.write_text(json.dumps({"error": (
+            f"{len(bad)} of {raw.shape[0]} vectors have a non-finite value or a zero "
+            f"norm (rows {bad[:10].tolist()})")}), encoding="utf-8")
+        return REFUSED_EXIT
+    v = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+    np.save(spec["out"], v.astype(np.float32))
+    runtime = {}
+    for dist in ("onnxruntime", "onnxruntime-ep-webgpu"):
+        try:
+            runtime[dist] = importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    report.write_text(json.dumps({
+        "rows": int(v.shape[0]),
+        "dim": int(v.shape[1]),
+        "seconds": round(time.time() - started, 1),
+        "ms_median": round(1000 * statistics.median(times), 2) if times else None,
+        "backend": "gpu" if on_gpu else "cpu",
+        "providers": providers,
+        "threads": None if on_gpu else spec["threads"],
+        "device": device,
         "runtime": runtime,
         "cpu": cpu_report(),
         "python": platform.python_version(),
@@ -1534,6 +1757,7 @@ def run_engines(
     timeout: int,
     backend: str = "cpu",
     script_source: str = ENGINE_SCRIPT,
+    max_input_length: int = MAX_INPUT_TOKENS,
 ) -> tuple[dict[str, ScriptRun], str | None]:
     """Embed each (name, file) with `script_source` (`ENGINE_SCRIPT`, or
     `IMAGE_ENGINE_SCRIPT` for images) on `backend` through one `ENGINES_SCRIPT` child.
@@ -1559,7 +1783,7 @@ def run_engines(
                     "backend": backend,
                     "model": str(model),
                     "cache_dir": str(cache),
-                    "max_input_length": MAX_INPUT_TOKENS,
+                    "max_input_length": max_input_length,
                     "out": str(work / f"{name}.npy"),
                     "report": str(report),
                     # Where the launcher sends this side's stderr, which the
@@ -1756,6 +1980,8 @@ class ConvertFacts:
     modality: str = "text"
     # An image report's vision tokens per image; `None` where it records none.
     vision_tokens: int | None = None
+    # "litertlm", or "onnx" for an exported family's ONNX file (`embedding_encoder`).
+    format: str = "litertlm"
 
 
 def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
@@ -1778,7 +2004,25 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
     graft = report.get("graft")
     npu = report.get("npu")
     written: Any
+    fmt = "litertlm"
     if (
+        report.get("schema") == EMBEDDING_CONVERT_SCHEMA
+        and report.get("kind") == EXPORT_KIND
+        and isinstance(report.get("file"), dict)
+    ):
+        # An exported family's report (`embedding_encoder`): the precision is its weight mode,
+        # the file's sha256 under `file`.
+        graft = {"weights": report.get("precision")}
+        written = report["file"]
+        modality = report.get("modality", "text")
+        recorded = report.get("format")
+        fmt = recorded if isinstance(recorded, str) and recorded in ("onnx", "litertlm") else ""
+        if modality != "text" or not fmt:
+            return None, (
+                f"{report_path} records the format {report.get('format')!r} and the modality "
+                f"{modality!r}"
+            )
+    elif (
         report.get("schema") == EMBEDDING_CONVERT_SCHEMA
         and report.get("kind") == "npu"
         and isinstance(npu, dict)
@@ -1831,6 +2075,7 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
             vision_tokens=(
                 tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None
             ),
+            format=fmt,
         ),
         str(report_path),
     )
@@ -1890,6 +2135,9 @@ class _State:
 
 
 def _record_problem(record: EmbeddingRecord) -> str | None:
+    family = family_of(record.base_model)
+    if family is not None and family.exported:
+        return _exported_record_problem(record, family)
     if (record.base_model, record.base_model_revision) != (EMBEDDING_MODEL, EMBEDDING_REVISION):
         return (
             f"the checkpoint records {record.base_model} at {record.base_model_revision}, not "
@@ -1908,6 +2156,23 @@ def _record_problem(record: EmbeddingRecord) -> str | None:
         return (
             f"the checkpoint was trained with prompt {record.prompt_name!r} = {record.prefix!r}, "
             f"not {PROMPT_NAME!r} = {DECIDER_PREFIX!r}, the decider's prefix"
+        )
+    return None
+
+
+def _exported_record_problem(record: EmbeddingRecord, family: EmbeddingFamily) -> str | None:
+    """`_record_problem` for a family `convert` exports (`embedding_models.EXPORT`)."""
+    if record.base_model_revision != family.revision:
+        return (
+            f"the checkpoint records {family.model} at {record.base_model_revision}, not "
+            f"{family.model} at {family.revision}"
+        )
+    if record.modality not in family.modalities:
+        return f"the checkpoint records modality {record.modality!r}; {family.model} takes text"
+    if record.prompt_name != family.prompt_name or record.prefix != DECIDER_PREFIX:
+        return (
+            f"the checkpoint was trained with prompt {record.prompt_name!r} = {record.prefix!r}, "
+            f"not {family.prompt_name!r} = {DECIDER_PREFIX!r}, the decider's prefix"
         )
     return None
 
@@ -2080,6 +2345,11 @@ def verify_embedding(
     # -- the request -------------------------------------------------------------
     if (problem := _record_problem(record)) is not None:
         return refuse(RECORD_CHECK, problem)
+    family = family_of(record.base_model)
+    assert family is not None  # `_record_problem` holds the record to a family
+    exported = family.exported
+    # An exported family's ONNX file (`embedding_encoder`) runs on onnxruntime, by what it is.
+    onnx_file = Path(job.model).suffix == ".onnx"
     if job.reference_role != "float_twin":
         return refuse(
             RECORD_CHECK,
@@ -2099,6 +2369,16 @@ def verify_embedding(
             "or on an NPU",
         )
     on_npu = job.backend == "npu"
+    if onnx_file and not exported:
+        return refuse(
+            CANDIDATE_CHECK, ONNX_NOT_EXPORTED.format(model=job.model, base=record.base_model)
+        )
+    if exported and on_npu:
+        return refuse(CANDIDATE_CHECK, EXPORTED_NO_NPU.format(model=family.model))
+    if exported and (job.with_base or job.base_litertlm is not None):
+        return refuse(BASE_CHECK, EXPORTED_NO_BASE.format(model=family.model))
+    if onnx_file and not (Path(job.model).parent / "tokenizer.json").is_file():
+        return refuse(CANDIDATE_CHECK, NO_TOKENIZER.format(model=job.model))
     if job.backend == "gpu" and not gpu_read_here():
         return refuse(CANDIDATE_CHECK, GPU_NOT_MEASURED_HERE.format(platform=sys.platform))
     if job.not_applicable:
@@ -2256,12 +2536,25 @@ def verify_embedding(
     state.add(
         Check.passed(
             RECORD_CHECK,
-            f"{EMBEDDING_MODEL} fine-tune, {len(labels)} options, prefix {record.prefix!r}",
+            f"{family.model} fine-tune, {len(labels)} options, prefix {record.prefix!r}",
         ),
         events,
     )
-    engine_cpu = devices.runtime_cpu_threads(job.threads) if job.backend == "cpu" else None
-    engine_threads = engine_cpu.used if engine_cpu else None
+    # LiteRT-LM's CPU threads are held to what repeats (`devices.runtime_cpu_threads`);
+    # onnxruntime's CPU provider takes --threads as given.
+    engine_cpu = (
+        devices.runtime_cpu_threads(job.threads) if job.backend == "cpu" and not onnx_file else None
+    )
+    engine_threads = (
+        engine_cpu.used
+        if engine_cpu
+        else (job.threads if onnx_file and job.backend == "cpu" else None)
+    )
+    runtime_env = (
+        (envs.ONNX_RUNTIME_WEBGPU if job.backend == "gpu" else envs.ONNX_RUNTIME)
+        if onnx_file
+        else job.runtime_env
+    )
     fields["embedding"] = {
         "prefix": record.prefix,
         "prompt_name": record.prompt_name,
@@ -2497,6 +2790,8 @@ def verify_embedding(
         if (problem := check_file(google)) is not None:
             return refuse(BASE_CHECK, problem)
         state.add(Check.passed(BASE_CHECK, f"{google}, Google's file by its sha256"), events)
+    elif exported:
+        state.limitation(NO_BASE_EXPORTED.format(model=family.model))
     else:
         state.limitation(NO_BASE)
 
@@ -2539,9 +2834,9 @@ def verify_embedding(
 
         for env, check_name in (
             (job.train_env, REFERENCE_CHECK),
-            (job.runtime_env, CANDIDATE_CHECK),
+            (runtime_env, CANDIDATE_CHECK),
         ):
-            if not job.auto_provision or (on_npu and env is job.runtime_env):
+            if not job.auto_provision or (on_npu and env is runtime_env):
                 continue
             try:
                 env.provision(events=events)
@@ -2636,9 +2931,15 @@ def verify_embedding(
                 "device": reference_device,
                 "out": str(work / "reference.npy"),
             }
+            if onnx_file:
+                reference_spec |= {
+                    "candidate_tokenizer": str(Path(job.model).parent / "tokenizer.json"),
+                    "ids_out": str(work / "candidate-ids.json"),
+                }
+        text_reference = ENCODER_REFERENCE_SCRIPT if exported else REFERENCE_SCRIPT
         reference_run = run_script(
             job.train_env,
-            IMAGE_REFERENCE_SCRIPT if images else REFERENCE_SCRIPT,
+            IMAGE_REFERENCE_SCRIPT if images else text_reference,
             reference_spec,
             work,
             "reference",
@@ -2665,7 +2966,7 @@ def verify_embedding(
             events.note(f"the reference stopped on MPS ({ending}); running it on the CPU")
             reference_run = run_script(
                 job.train_env,
-                IMAGE_REFERENCE_SCRIPT if images else REFERENCE_SCRIPT,
+                IMAGE_REFERENCE_SCRIPT if images else text_reference,
                 {**reference_spec, "device": "cpu"},
                 work,
                 "reference",
@@ -2691,6 +2992,23 @@ def verify_embedding(
             return refuse(REFERENCE_CHECK, problem)
         reference_on = str(reference_run.report.get("device"))
         fields["embedding"]["reference_device"] = reference_on
+        if onnx_file:
+            tokens = _mapping(reference_run.report.get("candidate_tokens"))
+            fields["embedding"]["candidate_tokens"] = tokens
+            longest, cap = tokens.get("max"), family.max_input_tokens
+            if not isinstance(longest, int) or tokens.get("rows") != len(inputs):
+                return refuse(
+                    REFERENCE_CHECK,
+                    f"the reference script reports no ids from the folder's tokenizer: {tokens}",
+                )
+            if cap is not None and longest > cap:
+                return refuse(
+                    CANDIDATE_CHECK,
+                    ONNX_TOKENS_OVER.format(longest=longest, cap=cap, model=family.model),
+                )
+            state.limitation(
+                ONNX_TOKENIZED.format(same=tokens.get("same_as_checkpoint"), rows=len(inputs))
+            )
 
         names = " and ".join(name for name, _ in engine_sides)
         how = ", side by side" if parallel else ""
@@ -2742,10 +3060,30 @@ def verify_embedding(
                         f"the NPU run embedded with a candidate of sha256 {ran.get('sha256')}, "
                         f"not the {bound[1]} the {REPORT_NAME} beside it binds"
                     )
+        elif onnx_file:
+            events.note(f"embedding {len(inputs)} {kind}: candidate", env=runtime_env.name)
+            engine_runs = {
+                "candidate": run_script(
+                    runtime_env,
+                    ONNX_ENGINE_SCRIPT,
+                    {
+                        "model": str(job.model),
+                        "ids": str(work / "candidate-ids.json"),
+                        "backend": job.backend,
+                        "threads": engine_threads,
+                        "output": ONNX_OUTPUT,
+                        "out": str(work / "candidate.npy"),
+                    },
+                    work,
+                    "candidate",
+                    budget,
+                )
+            }
+            launch_failure = None
         else:
-            events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=job.runtime_env.name)
+            events.note(f"embedding {len(inputs)} {kind}: {names}{how}", env=runtime_env.name)
             engine_runs, launch_failure = run_engines(
-                job.runtime_env,
+                runtime_env,
                 engine_sides,
                 {**common, "threads": engine_threads},
                 work,
@@ -2753,6 +3091,7 @@ def verify_embedding(
                 budget if parallel else budget * len(engine_sides),
                 job.backend,
                 IMAGE_ENGINE_SCRIPT if images else ENGINE_SCRIPT,
+                max_input_length=min(MAX_INPUT_TOKENS, family.max_input_tokens or MAX_INPUT_TOKENS),
             )
         if engine_cpu is not None and (said := engine_cpu.limitation("each EmbeddingEngine side")):
             state.limitation(said)
@@ -2838,9 +3177,13 @@ def verify_embedding(
         vision_reason = candidate_report.get("vision_backend_reason")
         if isinstance(vision_reason, str) and vision_reason:
             state.limitation(vision_reason)
+    engine_name = "onnxruntime" if onnx_file else "litert-lm"
     fields["measurements"]["candidate"]["engine"] = {
-        "engine": "litert-lm",
-        "api": (
+        "engine": engine_name,
+        **({"providers": candidate_report.get("providers")} if onnx_file else {}),
+        "api": "InferenceSession"
+        if onnx_file
+        else (
             "EmbeddingEngine C API (flutter_edge_ai libLiteRtLm.so)"
             if on_phone
             else "EmbeddingEngine C API (flutter_edge_ai LiteRtLm.dll)"
@@ -2855,7 +3198,7 @@ def verify_embedding(
         "gpu_luids": windows_luid_times(candidate_report.get("device")) or None,
         "gpu_unbound": gpu_unbound(job.backend, candidate_report.get("device")),
         "device": _mapping(candidate_report.get("device")),
-        "runtime_version": (candidate_report.get("runtime") or {}).get("litert-lm"),
+        "runtime_version": (candidate_report.get("runtime") or {}).get(engine_name),
         # `evaluate.cpu_report`, run by the engine script on the CPU it computed on.
         "cpu": _mapping(candidate_report.get("cpu")),
         "threads": engine_threads,
@@ -3020,6 +3363,8 @@ def verify_embedding(
             state.limitation(IMAGE_GPU_MEASURED.format(how=how, vision_tokens=record.vision_tokens))
             if repeat:
                 state.limitation(REPEATED_GPU)
+        elif onnx_file:
+            state.limitation(ONNX_GPU_MEASURED.format(how=how))
         else:
             state.limitation(GPU_MEASURED.format(how=how))
     elif images:
@@ -3031,6 +3376,8 @@ def verify_embedding(
         state.limitation(VISION_THREADS.format(threads=_threads_text(engine_threads)))
         if repeat:
             state.limitation(REPEATED)
+    elif onnx_file:
+        state.limitation(ONNX_CPU_ONLY.format(threads=_threads_text(engine_threads)))
     else:
         state.limitation(CPU_ONLY.format(threads=_threads_text(engine_threads)))
     if soft_tokens is not None:

@@ -1300,7 +1300,10 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     if record is None:
         return None
     if record.get("direction") == EMBEDDING_DIRECTION:
-        return "the checkpoint is an embedding one; convert onnx builds generation models"
+        return (
+            "the checkpoint is an embedding one of a family convert onnx does not export; "
+            "this path builds generation models"
+        )
     if record.get("decision") is not None:
         return (
             "the checkpoint records a decision; a decision is measured by option scoring, which "

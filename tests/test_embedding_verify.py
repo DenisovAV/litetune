@@ -1031,6 +1031,8 @@ class FakeEmbedEnvs:
     # The image reference's processor directory as it was when the script ran:
     # each processor file's bare sha256, by name.
     processor_seen: dict[str, str] | None = None
+    # Tokens the fake reference adds to each ONNX candidate's ids beyond one per word.
+    onnx_extra_tokens: int = 0
 
     def vectors(self, texts: list[str], kind: str) -> Any:
         if kind == "random":
@@ -1043,8 +1045,15 @@ class FakeEmbedEnvs:
         return v / np.linalg.norm(v, axis=1, keepdims=True)
 
     def embed(self, name: str, spec: dict[str, Any]) -> int:
-        # An image script's spec names its inputs "images", a text script's "texts".
-        texts = json.loads(Path(spec.get("texts") or spec["images"]).read_text(encoding="utf-8"))
+        # An image script's spec names its inputs "images", a text script's "texts"; an ONNX
+        # candidate's names the ids the reference made of the reference's texts.
+        if "ids" in spec:
+            texts = self.texts["reference"]
+            assert len(json.loads(Path(spec["ids"]).read_text(encoding="utf-8"))) == len(texts)
+        else:
+            texts = json.loads(
+                Path(spec.get("texts") or spec["images"]).read_text(encoding="utf-8")
+            )
         self.texts[name] = texts
         if name in self.refuse:
             Path(spec["report"]).write_text(json.dumps({"error": self.refuse[name]}))
@@ -1066,6 +1075,27 @@ class FakeEmbedEnvs:
                 report["soft_tokens_per_row"] = [self.soft_tokens.get(t, 63) for t in texts]
             elif self.over_max_seq_length is not None:
                 report["tokens"] = {"max": 9, "over_max_seq_length": self.over_max_seq_length}
+            if spec.get("candidate_tokenizer"):
+                # ENCODER_REFERENCE_SCRIPT's ids for an ONNX candidate.
+                ids = [[101, *range(len(t.split()) + self.onnx_extra_tokens), 102] for t in texts]
+                Path(spec["ids_out"]).write_text(json.dumps(ids), encoding="utf-8")
+                report["candidate_tokens"] = {
+                    "rows": len(ids),
+                    "max": max(len(i) for i in ids),
+                    "same_as_checkpoint": len(ids),
+                }
+        elif "ids" in spec:
+            if spec.get("backend") == "gpu":
+                default = self.gpu_device if self.gpu_device is not None else GPU_WORKED
+                report["device"] = self.gpu_device_for.get(name, default)
+            report |= {
+                "runtime": {"onnxruntime": "1.32.0"},
+                "providers": ["WebGpuExecutionProvider", "CPUExecutionProvider"]
+                if spec.get("backend") == "gpu"
+                else ["CPUExecutionProvider"],
+                "cpu": {"model": "fake", "count": 4},
+                "ms_median": 1.0,
+            }
         else:
             self.caches[name] = (spec["cache_dir"], Path(spec["cache_dir"]).is_dir())
             if spec.get("backend") == "gpu":
@@ -1114,6 +1144,9 @@ class FakeEmbedEnvs:
             Path(spec["out"]).write_text(json.dumps({"paths": [str(path)]}), encoding="utf-8")
             return subprocess.CompletedProcess(args, 0, "", "")
         report = Path(spec["report"])
+        if name == "candidate":
+            # `ONNX_ENGINE_SCRIPT`, run by `run_script` rather than the launcher.
+            return subprocess.CompletedProcess(args, self.embed(name, spec), "", "")
         if name == "reference":
             if "processor" in spec:
                 self.processor_seen = {
