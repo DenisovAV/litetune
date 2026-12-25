@@ -2804,6 +2804,12 @@ def test_the_tool_path_candidate_is_built_for_a_run_with_declarations(tmp_path):
     assert isinstance(text.candidate, onnx_verify.OnnxTextBackend)
 
 
+class _Versioned(_Texts):
+    @property
+    def runtime_version(self) -> str | None:
+        return "0.20.0"
+
+
 def test_an_onnx_tool_path_carries_no_litert_lm_source_caveat():
     from litetune.toolpath import GRAMMAR_OFF_BY_DEFAULT_IN, ToolPathBackend
 
@@ -2811,8 +2817,15 @@ def test_an_onnx_tool_path_carries_no_litert_lm_source_caveat():
     assert ToolPathBackend.grammar_default_read_from == GRAMMAR_OFF_BY_DEFAULT_IN
     said: list[str] = []
     run = types.SimpleNamespace(limitation=said.append)
-    backend = _tool_backend([CALL])
+    # A version the runtime reports, as a real run's does: a caveat read from litert-lm's source
+    # would differ from it, and is still not said.
+    text = _Versioned(folder=Path("f"), declarations=DECLARATIONS)
+    text.answers = [CALL]
+    backend = onnx_verify.OnnxToolPathBackend(
+        model=Path("f"), declarations=DECLARATIONS, text=text, wire="functiongemma"
+    )
     backend.generate(["a"])
+    assert backend.runtime_version == "0.20.0"
     verify_module._runtime_version_limitation(run, backend)
     assert said == []
 
@@ -2895,3 +2908,7 @@ def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp
     assert any("CPU execution provider" in t for t in result.manifest["limitations"])
     # What an app has to set to get the text the calls were read from is said in the report.
     assert onnx_verify.CALLS_READ_BY in result.manifest["limitations"]
+    # The text backend's caveats reach the report through the tool path too.
+    said = result.manifest["limitations"]
+    assert any("did not report which onnxruntime-genai" in t for t in said)
+    assert result.manifest["tool_path"]["default_established_on"] is None

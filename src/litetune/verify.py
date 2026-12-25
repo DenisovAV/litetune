@@ -1434,7 +1434,8 @@ def _onnx_backends(
             decode=request.decode,
             text=text,
             wire=wire_format_for(request.reference).name,
-            enable_thinking=_rule_thinking(request),
+            # No `enable_thinking`: this backend renders nothing itself; the folder's template
+            # does, written to render as training did (`onnx_convert.thinking_off_template`).
         )
         if declarations is not None
         else text

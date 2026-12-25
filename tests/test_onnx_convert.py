@@ -1461,6 +1461,7 @@ def test_a_folder_that_renders_one_tool_case_otherwise_is_not_published():
         {"same": 11, "n": 10},
         {"same": True, "n": 1},
         {"same": "10", "n": 10},
+        {"same": -1, "n": 3},
         {"n": 10},
         [10, 10],
     ],

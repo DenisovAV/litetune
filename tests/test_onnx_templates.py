@@ -51,6 +51,24 @@ def test_the_string_macro_gives_what_string_gives(value):
     assert got == _render("{{ v | string }}", v=value)
 
 
+@pytest.mark.parametrize(("value", "want"), [(2.5, "2.5"), (None, "None")])
+def test_the_string_macro_writes_a_float_and_none_as_python_where_a_runtime_would_not(value, want):
+    # minja writes a float with `string` as 2.500000 and None as an empty string; the macro does
+    # not reach for either. An environment that writes values that way stands in for it.
+    env = _env()
+    env.finalize = lambda x: f"{x:f}" if isinstance(x, float) else ("" if x is None else x)
+    got = env.from_string(onnx_templates.STRING + "{{ string(v) }}").render(v=value)
+    assert got == want
+
+
+def test_in_by_split_rewrites_an_index_inside_a_rewritten_name_once():
+    text = "{% if 'a' in m['b'] %}y{% endif %}"
+    written, n = onnx_templates.in_by_split(text)
+    assert n == 1
+    for m in ({"b": "xa"}, {"b": "x"}):
+        assert _render(written, m=m) == _render(text, m=m)
+
+
 @pytest.mark.parametrize(
     "name", ["prefix </think> suffix", "nothing here", ["</think>", "x"], ["y"], {"</think>": 1}]
 )
