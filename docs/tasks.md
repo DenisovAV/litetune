@@ -357,8 +357,8 @@ the record, so the file `tune` read has to reach `verify` and `bundle`
 unchanged. `prepare` without `--base-model` still renders FunctionGemma's
 format, and the report says that it assumed it.
 
-**As an ONNX folder.** `convert onnx` takes the same checkpoint, at the sizes it converts, for FunctionGemma, Qwen2.5,
-Qwen3, Qwen 3.5, LFM2 and LFM2.5, with a template that renders the declarations as the
+**As an ONNX folder.** `convert onnx` takes the same checkpoint of every model listed above that it converts,
+with a template that renders the declarations as the
 checkpoint's own does, and `verify --declarations` scores the folder on its calls. The app
 passes the declarations to onnxruntime-genai and reads the calls out of the reply's text
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).

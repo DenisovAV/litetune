@@ -48,7 +48,8 @@ import 'measured_cards.dart';
 /// MiniCPM5 1B and Granite 4.1 3B link *MiniCPM5, Granite 4.1, FunctionGemma
 /// and the tool path as ONNX folders* for their ONNX folders: the CPU for
 /// each, a Mac's GPU through WebGPU for MiniCPM5, and an NVIDIA A100 under
-/// Linux for all three.
+/// Linux for all three. Qwen3 0.6B links the same section for the CPU, where
+/// its tool-call fine-tune ran as ONNX folders.
 ///
 /// Nothing follows the cards: what each run covered is on its model page,
 /// and the numbers are on `/measurements`.
@@ -205,6 +206,7 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-fourth-family-and-the-first-that-is-not-gemma',
         ),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
       ],
     ),

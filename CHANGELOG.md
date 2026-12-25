@@ -6,7 +6,7 @@ Newest first. Full notes for each release are on
 ## Unreleased
 - Convert again an ONNX folder of Qwen3.5, LFM2.5-350M, LFM2.5-1.2B-Thinking or LFM2.5-2.6B made with 0.13.1 if your app sends earlier replies with their think blocks: its template kept those blocks, where transformers drops them (#⟨pr⟩).
 - `convert onnx` takes MiniCPM5 1B, Granite 4.1 3B and FunctionGemma, and `verify` checks their folders on the CPU, WebGPU and CUDA (#⟨pr⟩).
-- `convert onnx` takes a FunctionGemma, Qwen or LFM checkpoint trained with declarations, writing a template that renders them as transformers does, and `verify` scores its folders on their tool calls (#⟨pr⟩).
+- `convert onnx` takes a checkpoint trained with declarations of every FunctionGemma, Qwen and LFM model whose tool path litetune records, writing a template that renders them as transformers does, and `verify` scores its folders on their tool calls (#⟨pr⟩).
 - `convert onnx` renders three more conversations through the folder's template and through transformers, and fails a folder whose two renders differ (#⟨pr⟩).
 
 ## 0.13.1 — 2026-12-24

@@ -514,8 +514,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   long numbers, and for a family with a tool path, declarations, calls and their results) and
   publishes the folder only when every one gives the same text and ids.
 - **Tool calls.** A checkpoint `tune` trained with tool declarations converts where litetune
-  reads the calls of its family: FunctionGemma, Qwen2.5, Qwen3, Qwen 3.5, LFM2 and LFM2.5
-  (LFM2.5-VL included). verify then measures the folder on the tool path, each prompt rendered
+  records a tool path for the checkpoint: FunctionGemma, Qwen2.5, Qwen3, Qwen 3.5 and the LFM2
+  and LFM2.5 sizes [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)
+  names, LFM2.5-VL included. verify then measures the folder on the tool path, each prompt rendered
   with the declarations by the folder's template and each reply read by the family's call
   format. onnxruntime-genai parses no calls and builds no grammar from declarations, so the
   app reads the calls out of the text, and verify measures one mode, with the grammar off.

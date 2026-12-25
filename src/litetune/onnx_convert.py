@@ -450,6 +450,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "a Qwen2.5-0.5B-Instruct tuned on banking77, 600 held-out rows, fp32 the same text "
             "as the float reference on every row, int8 cost -0.0017 ±0.0057, unresolved; the "
             "1.5B was not measured on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), a Qwen2.5-0.5B-Instruct tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost -0.0016 ±0.0047 and int4 +0.0063 "
+            "±0.0123, both unresolved"
         ),
         "lfm2.5": (
             "measured through convert onnx and verify (MEASUREMENTS.md): banking77 fine-tunes, "
@@ -457,6 +461,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "LFM2.5-350M (2026-12-10) int8 cost -0.0033 ±0.0065 and int4 -0.0150 ±0.0188, both "
             "unresolved; LFM2.5-230M (2026-12-13) int8 +0.0050 ±0.0098, unresolved, and int4 "
             "+0.0367 ±0.0207, resolved; the 1.2B models were built, not measured, on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), an LFM2.5-350M tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost 0.0000 ±0.0047 and int4 +0.0094 ±0.0123, "
+            "both unresolved"
         ),
         "lfm2": (
             "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
@@ -464,6 +472,10 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "reference on every row, int8 cost +0.0050 ±0.0057 and int4 +0.0133 ±0.0167, both "
             "unresolved; LFM2-2.6B, LFM2-2.6B-Exp and LFM2.5-1.2B-JP-202606 were built, not "
             "measured, on this path"
+            "; on the tool path (2026-12-25, MEASUREMENTS.md), an LFM2-700M tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost +0.0016 ±0.0047 and int4 -0.0016 "
+            "±0.0081, both unresolved"
         ),
         "lfm2.5-2.6b": (
             "measured through convert onnx and verify (2026-12-13, MEASUREMENTS.md): a "
@@ -498,27 +510,35 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
         "qwen-3": (
             "measured with onnxruntime-genai 0.20.0's builder and runtime (2026-12-06): "
             "Qwen3-0.6B built at fp32 and int4, and its template and ids matched transformers on "
-            "one prompt; no conversion cost was measured on this path"
+            "one prompt; on the tool path (2026-12-25, MEASUREMENTS.md), a Qwen3-0.6B tuned on "
+            "mobile-actions with its declarations, 640 held-out rows on the CPU, fp32 scored as "
+            "the float reference on every row, int8 cost +0.0031 ±0.0047 and int4 +0.0016 "
+            "±0.0092, both unresolved"
         ),
         "minicpm5": (
             "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
             "MiniCPM5-1B tuned on banking77, 600 held-out rows, fp32 the same answer as the float "
             "reference on every row on the CPU and WebGPU; int8 cost +0.0083 ±0.0073 on the CPU "
             "and +0.0033 ±0.0080 on WebGPU, int4 +0.0267 ±0.0222 and +0.0333 ±0.0226, each int4 "
-            "cost resolved"
+            "cost resolved; on CUDA on an NVIDIA A100, fp16 cost 0.0000 ±0.0050 and int4-tuned "
+            "-0.0033 ±0.0131, and the cpu-int4-tuned folder -0.0017 ±0.0135, each unresolved"
         ),
         "granite-4.1": (
             "measured through convert onnx and verify (2026-12-25, MEASUREMENTS.md): a "
             "granite-4.1-3b tuned on banking77, 600 held-out rows on the CPU, fp32 the same "
             "answer as the float reference on every row, int8 cost -0.0017 ±0.0057 and int4 "
-            "+0.0083 ±0.0127, both unresolved"
+            "+0.0083 ±0.0127, both unresolved; on CUDA on an NVIDIA A100, fp16 the same answer "
+            "as the float reference on every row, int4-tuned 0.0000 ±0.0065, and the "
+            "cpu-int4-tuned folder 0.0000 ±0.0080, both unresolved"
         ),
         "functiongemma": (
             "measured through convert onnx and verify on the tool path (2026-12-25, "
             "MEASUREMENTS.md): a functiongemma-270m-it tuned on mobile-actions with its "
             "declarations, 640 held-out rows, fp32 and int8 scored as the float reference on "
             "every row on the CPU and WebGPU; int4 cost +0.1703 ±0.0331 on the CPU and "
-            "+0.1797 ±0.0342 on WebGPU, both resolved"
+            "+0.1797 ±0.0342 on WebGPU, both resolved; on CUDA on an NVIDIA A100 fp16 scored as "
+            "the float reference on every row and int4-tuned cost +0.0156 ±0.0130, resolved, the "
+            "cpu-int4-tuned folder the same"
         ),
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "

@@ -314,7 +314,7 @@ void main() {
     // three more, *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes and *Three
     // picture models* LFM2.5-VL (its int4-tuned folder), SmolVLM2 and
     // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
-    // FunctionGemma and the tool path as ONNX folders* those three;
+    // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B;
     // docs/formats.md says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -325,6 +325,7 @@ void main() {
     expect(withOnnx, [
       'google/functiongemma-270m-it',
       'google/gemma-3-270m-it',
+      'Qwen/Qwen3-0.6B',
       'Qwen/Qwen2.5-0.5B-Instruct',
       'Qwen/Qwen3.5-0.8B',
       'Qwen/Qwen3.5-2B',
@@ -351,6 +352,7 @@ void main() {
             'Qwen/Qwen3.5-2B' ||
             'Qwen/Qwen3.5-4B' => anchorFor('Qwen 3.5 as ONNX folders'),
             'google/functiongemma-270m-it' ||
+            'Qwen/Qwen3-0.6B' ||
             'openbmb/MiniCPM5-1B' ||
             'ibm-granite/granite-4.1-3b' => anchorFor(
               'MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX '
