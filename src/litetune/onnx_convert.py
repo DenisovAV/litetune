@@ -416,6 +416,14 @@ class Size:
 # LFM2-2.6B-Exp (2251c86, read 2026-12-13); LFM2-700M's has no layer_types and no
 # intermediate_size, which transformers derives from full_attn_idxs and block_ff_dim. A longer
 # name comes before the shorter one it begins with: the first pattern found wins.
+# What mobius builds into Gemma 4's `embedding/` graph beside the token tables, from the float
+# checkpoint: the per-layer projection, which it quantizes at 8 bits as it does a table, and that
+# projection's norm (`models/gemma4.py:91-96` and `_compute_per_layer_inputs` at
+# `onnx_mobius.MOBIUS_COMMIT`). int4-tuned's GPTQ leaves the projection off its grid and the
+# tuning leaves the norm untuned, so that the student computes them as the file does; the
+# tuned-weights writer reads the decoder graph only.
+GEMMA4_EMBEDDING_GRAPH: Final = ("per_layer_model_projection", "per_layer_projection_norm")
+
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
@@ -473,7 +481,7 @@ SIZES: Final[tuple[Size, ...]] = (
         1536,
         35,
         "text_config",
-        MobiusPath(llm_images.GEMMA4_E2B),
+        MobiusPath(llm_images.GEMMA4_E2B, dense=GEMMA4_EMBEDDING_GRAPH),
     ),
     Size(
         "gemma-4-e4b",
@@ -483,7 +491,7 @@ SIZES: Final[tuple[Size, ...]] = (
         2560,
         42,
         "text_config",
-        MobiusPath(llm_images.GEMMA4_E4B),
+        MobiusPath(llm_images.GEMMA4_E4B, dense=GEMMA4_EMBEDDING_GRAPH),
     ),
     Size(
         "gemma-4-31b",
@@ -493,7 +501,7 @@ SIZES: Final[tuple[Size, ...]] = (
         5376,
         60,
         "text_config",
-        MobiusPath(llm_images.GEMMA4_31B),
+        MobiusPath(llm_images.GEMMA4_31B, dense=GEMMA4_EMBEDDING_GRAPH),
     ),
     Size(
         "nemotron-3.5-bolt-e2b",
@@ -503,7 +511,7 @@ SIZES: Final[tuple[Size, ...]] = (
         1536,
         35,
         "text_config",
-        MobiusPath(llm_images.BOLT_E2B),
+        MobiusPath(llm_images.BOLT_E2B, dense=GEMMA4_EMBEDDING_GRAPH),
     ),
     Size(
         "nemotron-3.5-bolt-e4b",
@@ -513,7 +521,7 @@ SIZES: Final[tuple[Size, ...]] = (
         2560,
         42,
         "text_config",
-        MobiusPath(llm_images.BOLT_E4B),
+        MobiusPath(llm_images.BOLT_E4B, dense=GEMMA4_EMBEDDING_GRAPH),
     ),
 )
 ACCEPTED: Final = (

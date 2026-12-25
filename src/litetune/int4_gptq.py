@@ -2293,6 +2293,9 @@ def main(spec_path, result_path):
     codes = {}  # ONNX_GRID: module name -> (codes, scales, zero points)
     if onnx_grid:
         report["grid"] = {"name": "onnx", "block": spec["block"], "zero_points": True}
+        # The endings of what the exporter keeps as the float model's, norms among them: the
+        # tuning leaves those norms as they are too.
+        report["dense_endings"] = list(spec.get("dense", ()))
         narrow = [n for n, m in linears.items() if m.in_features % spec["block"]]
         if narrow:
             rounded(f"{len(narrow)} fully connected weights have an input width that is not a "
