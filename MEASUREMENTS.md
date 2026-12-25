@@ -4162,37 +4162,50 @@ EmbeddingGemma 2's recipe and decider prefix, then `convert litertlm` and `conve
 fp16, int8 and int4, and `verify` of every file on a Mac's CPU and GPU. Measured 2026-12-25 on
 an Apple M5 Pro (18 cores, 64 GB) from branch `feat/embed-bge-small` of litetune, on the same
 banking77 split as *litetune end to end* above: 9,158 training and 2,617 held-out rows, 77
-labels, the decider's prefix on every text. `tune` and the reference ran in float32 on the Mac's
-GPU (MPS) with torch 2.15.0, transformers 5.27.1 and sentence-transformers 6.3.0; the `.litertlm`
-files were built with litert-torch 0.11.1, litert-lm-builder 0.21.0 and litert-quantizer 0.12.0
-and run on LiteRT-LM 0.21.0's `EmbeddingEngine`; the ONNX files were exported with torch 2.16.0
-(opset 18) and run on onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the
-GPU. Every run exited 0.
+labels, the decider's prefix on every text. `tune` and `verify`'s reference ran in float32 on the
+Mac's GPU (MPS), `convert`'s reference in float32 on the CPU, with torch 2.15.0, transformers
+5.27.1 and sentence-transformers 6.3.0; the `.litertlm` files were built with litert-torch
+0.11.1, litert-lm-builder 0.21.0 and litert-quantizer 0.12.0 and run on LiteRT-LM 0.21.0's
+`EmbeddingEngine`; the ONNX files were exported with torch 2.16.0 (opset 18) and run on
+onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. Every `tune`,
+`convert` and `verify` below exited 0.
 
-- `tune` took 200.4 s, two epochs; the throwaway head scored 0.9075 on the held-out rows.
-- `convert litertlm` of the four precisions took 109.5 s, `convert onnx` 22.1 s. Before writing,
-  each file embedded 256 held-out texts against the float checkpoint (least / mean cosine):
+- `tune` took 369.0 s, two epochs (354.7 s of training); the throwaway head scored 0.9075 on the
+  held-out rows. It trains at 128 tokens and writes the checkpoint's tokenizer with no
+  truncation and a `model_max_length` of 512, the model's own limit.
+- `convert litertlm` of the four precisions took 505.9 s, 419.6 s of it int4's GPTQ;
+  `convert onnx` took 32.1 s. Before writing, each file embedded 256 held-out texts against
+  sentence-transformers' vectors of the checkpoint (least / mean cosine):
 
   | precision | `.litertlm` bytes | cosine | ONNX bytes | cosine |
   |---|---:|---|---:|---|
-  | fp32 | 135,987,200 | 0.99999999999903 / 0.99999999999959 | 132,989,151 | 0.99999999999914 / 0.99999999999969 |
-  | fp16 | 70,200,556 | 0.99999988 / 0.99999994 | 66,657,978 | 0.99999988 / 0.99999994 |
-  | int8 | 40,419,328 | 0.996495 / 0.999342 | 71,953,352 | 0.999717 / 0.999868 |
-  | int4 | 21,807,104 | 0.983886 / 0.996069 | 36,145,379 | 0.969155 / 0.986531 |
+  | fp32 | 135,987,200 | 0.99999999999895 / 0.99999999999959 | 132,988,974 | 0.99999999999897 / 0.99999999999962 |
+  | fp16 | 70,200,461 | 0.99999988 / 0.99999994 | 66,657,801 | 0.99999988 / 0.99999994 |
+  | int8 | 40,419,328 | 0.997679 / 0.999343 | 71,953,175 | 0.999666 / 0.999869 |
+  | int4 | 21,807,104 | 0.976959 / 0.996052 | 36,145,202 | 0.969162 / 0.986531 |
 
   The ONNX int8 file is larger than fp16 because its token table, which a Gather reads, stays
-  float32; LiteRT's int8 and int4 quantize the table too. The ONNX graph run on a padded batch
-  of 8 was at a cosine of at least 0.99993 to each text alone, at every precision.
+  float32; LiteRT's int8 and int4 quantize the table too. Every file held all 72 encoder
+  weights in its precision's type (float32, float16, 8-bit, 4-bit; counted once per buffer in
+  the `.litertlm`, whose six signatures share them). The ONNX graph run on a padded batch of 8
+  was at a cosine of at least 0.99991 to each text alone, at every precision.
+- The input limit: each file embedded the held-out texts joined to 305 tokens, prefix and
+  special tokens included, at a cosine to sentence-transformers' vector of the whole text of
+  1.000000 (fp32 and fp16), 0.999488 (`.litertlm` int8), 0.999903 (ONNX int8), 0.994436
+  (`.litertlm` int4) and 0.985037 (ONNX int4). Joined to 608 tokens, past the 512 positions,
+  every file refused them: LiteRT-LM's engine with `INVALID_ARGUMENT`, onnxruntime at the
+  graph's position `Expand`. The checkpoint the first run of this section trained had kept the
+  training's 128-token truncation in its `tokenizer.json`, which a runtime reading that file
+  would have applied without a word; no held-out or training text of this split is longer than
+  105 tokens (`verify`'s reference counts them), so it cut no text measured in this section.
 - The `.litertlm` int4 encoder weights are GPTQ's: 72 weights, 256 training rows (5,937
-  tokens), a weighted error of 52.7 against rounding's 238.1, and all 72 read back from the file
+  tokens), a weighted error of 52.9 against rounding's 238.1, and all 72 read back from the file
   equal to GPTQ's. Its LayerNorms' scale and shift are folded into the next weight first (the
   converter folds them, and GPTQ's values would otherwise be re-rounded off its grid); the
-  folded float model was within a cosine of 0.99999999999913 of the checkpoint. The same file
-  rounded to nearest, built before GPTQ was added: 22,855,680 bytes, cosine 0.950661 / 0.981959
-  on those 256 texts.
+  folded float model was within a cosine of 0.99999999999908 of sentence-transformers.
 - The ONNX int4 is rounded to nearest. Two exports of the same checkpoint gave the same four
   ONNX files byte for byte; the `.litertlm` files differ in bytes between two builds, as every
-  builder pack does, with equal parity.
+  builder pack does.
 
 `verify` of each file against the float fine-tune, the 10-shot centroid decider over five
 seeded draws; the reference scored 0.8929 (k=10 mean), 0.8945 (every training row's centroid)
@@ -4200,62 +4213,70 @@ and 0.9209 (a linear layer on every training row):
 
 | file | precision | backend | status | k=10 mean | cost per draw | largest upper bound | draws resolved | all rows | linear | cosine to float, mean / min | ms per text | wall s |
 |---|---|---|---|---:|---|---:|---|---:|---:|---|---:|---:|
-| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.09 | 42 |
-| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.85 | 46 |
-| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.06 | 44 |
-| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.04 | 51 |
-| `.litertlm` | int8 | CPU | passed | 0.8916 | 0.0000 to +0.0031 | 0.0059 | 2 of 5 | 0.8938 | 0.9198 | 0.999366 / 0.995392 | 1.70 | 37 |
-| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999543 | 3.22 | 55 |
-| `.litertlm` | int4 | CPU | inconclusive | 0.8906 | -0.0019 to +0.0065 | 0.0102 | 1 of 5 | 0.8964 | 0.9186 | 0.996146 / 0.979855 | 6.33 | 105 |
-| `.litertlm` | int4 | GPU | passed | 0.8912 | -0.0027 to +0.0061 | 0.0099 | 1 of 5 | 0.8964 | 0.9171 | 0.996463 / 0.979839 | 4.34 | 67 |
-| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.10 | 82 |
-| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.42 | 88 |
-| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.31 | 84 |
-| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.20 | 82 |
-| ONNX | int8 | CPU | passed | 0.8930 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8942 | 0.9209 | 0.999870 / 0.999600 | 4.44 | 92 |
-| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999818 | 4.87 | 81 |
-| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960283 | 8.51 | 147 |
-| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960283 | 4.07 | 66 |
+| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.61 | 90 |
+| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.16 | 64 |
+| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.20 | 48 |
+| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.17 | 51 |
+| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 1.86 | 48 |
+| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 4.00 | 74 |
+| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 7.72 | 154 |
+| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 4.09 | 67 |
+| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.28 | 121 |
+| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.36 | 88 |
+| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.62 | 68 |
+| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.12 | 78 |
+| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 4.49 | 109 |
+| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 3.18 | 51 |
+| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 7.18 | 140 |
+| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 3.88 | 63 |
 
 The conversion cost is the reference's accuracy less the file's on the same rows; the gate
 passes when
 every draw's upper 95 % bound is within 0.01. "ms per text" is the candidate's median, one text
 at a time; "wall s" is the whole `verify`, the reference included. LiteRT-LM's CPU ran on one
-thread (this CPU has SME2, and `verify` takes one thread there), onnxruntime's CPU provider on
-four. On the GPU rows the kernel showed the candidate's process at work on the GPU.
+thread (this CPU has SME2, and `verify` takes one thread there; `convert`'s parity ran on the
+same), onnxruntime's CPU provider on four. On the GPU rows the kernel showed the candidate's
+process at work on the GPU.
 
 - fp32 and fp16 had no discordant row in any draw, in both formats and on both backends.
-- int8 passed everywhere. On LiteRT-LM's CPU two draws resolve a cost (+0.0031 ±0.0024 and
-  +0.0031 ±0.0028), both under the gate; on its GPU none does: -0.0008 to +0.0004, intervals
-  up to ±0.0018. The ONNX int8's draws were -0.0008 to +0.0004 on the CPU and -0.0004 to
-  +0.0008 on WebGPU, intervals up to ±0.0017 and ±0.0013, none resolved.
-- int4 costs the most. The `.litertlm` int4's draws were +0.0027 ±0.0036, +0.0019 ±0.0031,
-  +0.0027 ±0.0039, +0.0065 ±0.0037 and -0.0019 ±0.0027 on the CPU: the fourth draw's upper
-  bound, 0.0102, is past the gate by 0.0002, so the run is inconclusive; on the GPU the same
-  draw was +0.0061 ±0.0038, under it. On every training row's centroid the int4 file scored
-  0.0019 above the reference (±0.0036). The rounded-to-nearest `.litertlm` int4 above was
-  inconclusive on both backends (k=10 mean 0.8876 on the CPU and 0.8873 on the GPU, three of
-  five draws resolved, largest upper bound 0.0126 on both); GPTQ took the mean cost from 0.0054
-  to 0.0024 on the CPU and from 0.0057 to 0.0018 on the GPU, and cleared the gate on the GPU
-  only.
-- The ONNX int4 gave the same accuracies and the same cosines, to six places, on the CPU and on
-  WebGPU, where int8 did not. Which nodes the WebGPU provider took is not recorded.
+- int8 passed everywhere. On LiteRT-LM's CPU one draw resolves a cost, +0.0031 ±0.0021, under
+  the gate; on its GPU none does: -0.0008 to +0.0004, intervals up to ±0.0018. The ONNX int8's
+  draws were -0.0008 to +0.0004 on the CPU and -0.0004 to +0.0008 on WebGPU, intervals up to
+  ±0.0018 and ±0.0013, none resolved.
+- int4 costs the most, and passed in both formats on both backends. The `.litertlm` int4's
+  draws were +0.0057 ±0.0039, +0.0019 ±0.0029, +0.0046 ±0.0038, +0.0057 ±0.0037 and +0.0004
+  ±0.0029 on the CPU, largest upper bound 0.0096, and +0.0061 ±0.0038, +0.0019 ±0.0025, +0.0034
+  ±0.0033, +0.0050 ±0.0037 and 0.0000 ±0.0028 on the GPU, largest 0.0099: both within the gate,
+  the GPU by 0.0001. On the first fine-tune of this section, the same recipe trained again
+  before the tokenizer fix, the GPTQ `.litertlm` int4 was inconclusive on the CPU (largest upper
+  bound 0.0102) and passed on the GPU (0.0099); rounded to nearest, before GPTQ was added, it
+  was 22,855,680 bytes and inconclusive on both backends (k=10 mean 0.8876 on the CPU and 0.8873
+  on the GPU, largest upper bound 0.0126 on both). The ONNX int4's draws were +0.0042 ±0.0043,
+  +0.0027 ±0.0042, +0.0011 ±0.0044, +0.0046 ±0.0045 and -0.0011 ±0.0034, with the same
+  accuracies and cosines to six places on the CPU and on WebGPU; int8's differ between the two.
+- On WebGPU every MatMul and MatMulNBits ran on the WebGPU provider (onnxruntime's profiler on
+  one text: 96 MatMuls in fp32 and fp16, 72 MatMulNBits and 24 MatMuls in int8 and int4);
+  onnxruntime put 28 other nodes on the CPU (`Unsqueeze` 7, `Concat` 5, `Shape` 3, `Expand` 3
+  and eight more kinds).
 - `verify` made the ONNX graph's ids from the folder's `tokenizer.json`, the same ids as the
-  checkpoint's tokenizer for all 11,775 texts.
+  checkpoint's tokenizer for all 11,775 texts, and checked every file of the folder against the
+  sha256 `convert.json` records.
 
 The untuned checkpoint against the fine-tune, both embedded by `verify`'s own reference script
-and scored by its own evaluation (a script outside this repository, since `--with-base` runs
-Google's EmbeddingGemma 2 file and is refused for this model), float32 on MPS:
+at 512 tokens and scored by its own evaluation (a script outside this repository, since
+`--with-base` runs Google's EmbeddingGemma 2 file and is refused for this model), float32 on
+MPS:
 
 | embeddings | all rows | k=5 mean | k=10 mean | linear |
 |---|---:|---:|---:|---:|
 | `BAAI/bge-small-en-v1.5`, untuned | 0.8487 | 0.7720 | 0.8102 | 0.9133 |
 | fine-tuned, float32 | 0.8945 | 0.8877 | 0.8929 | 0.9209 |
 
-The fine-tune gained +0.1013 to +0.1257 at k=5 (each ±0.015), +0.0707 to +0.0978 at k=10
-(each ±0.014) and +0.0459 ±0.0117 on every training row's centroid, every draw resolved. On
-the same split EmbeddingGemma 2's float32 fine-tune scored 0.9312 at k=10 and Google's file
-0.9137 (*litetune end to end* above), against 0.8929 here.
+The fine-tune gained, per draw, +0.1013 ±0.0149, +0.1158 ±0.0148, +0.1257 ±0.0155, +0.1238
+±0.0155 and +0.1120 ±0.0146 at k=5; +0.0978 ±0.0139, +0.0929 ±0.0138, +0.0795 ±0.0132, +0.0726
+±0.0132 and +0.0707 ±0.0132 at k=10; and +0.0459 ±0.0117 on every training row's centroid,
+every one resolved. On the same split EmbeddingGemma 2's float32 fine-tune scored 0.9312 at k=10
+and Google's file 0.9137 (*litetune end to end* above), against 0.8929 here.
 
 Not measured here: the files in flutter_edge_ai or on a phone, the application's own tokenizer,
 an NPU, CoreML, a Linux or Windows host, and ONNX int4 by GPTQ.

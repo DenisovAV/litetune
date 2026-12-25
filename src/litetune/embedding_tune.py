@@ -88,6 +88,7 @@ from litetune.embedding_models import (
 )
 from litetune.embedding_models import DECIDER_PREFIX as MODELS_DECIDER_PREFIX
 from litetune.embedding_models import is_embedding_model as is_embedding_model
+from litetune.embedding_tokenizer import TokenizerFileError, write_uncut
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.owned import OWNED, output_root
@@ -148,8 +149,8 @@ IMAGE_PREFIX = ""
 # `--vision-tokens` admits.
 VISION_TOKENS: tuple[int, ...] = (70, 140)
 
-# The one device the recipe was measured on.
-MEASURED_DEVICE = "cpu"
+# How the device note names a family's `recipe_device`.
+DEVICE_NAMES: dict[str, str] = {"cpu": "the CPU", "mps": "MPS", "cuda": "CUDA"}
 # The devices the unpublished game-frame runs the image recipe comes from trained
 # on. litetune's one measurement of it (MEASUREMENTS.md, "EmbeddingGemma 2 on
 # images: beans") trained on CUDA.
@@ -2866,11 +2867,12 @@ def _note_unmeasured_device(result: EmbeddingTuneResult, device: str) -> None:
                 f"{' and '.join(IMAGE_RECIPE_DEVICES)} only"
             )
         return
-    if device != MEASURED_DEVICE:
+    measured = result.request.family.recipe_device
+    if device != measured:
         section = MEASURED_SECTION[result.request.model]
         result.limitation(
-            "the recipe was measured in float32 on the CPU only (MEASUREMENTS.md, "
-            f'"{section}"); this run trained on '
+            f"the recipe was measured in float32 on {DEVICE_NAMES.get(measured, measured)} only "
+            f'(MEASUREMENTS.md, "{section}"); this run trained on '
             f"{device}, a device nothing measured the recipe on"
         )
 
@@ -3383,6 +3385,25 @@ def _run_embedding_tune(
     device_reported = result.metrics.get("device")
     if isinstance(device_reported, str):
         _note_unmeasured_device(result, device_reported)
+    if request.family.exported and not image:
+        # sentence-transformers saved the tokenizer cut at the training length; the checkpoint
+        # takes the model's own (`embedding_tokenizer`).
+        cap = request.family.max_input_tokens
+        assert cap is not None  # an exported family records its position table
+        try:
+            write_uncut(request.model_dir, request.model_dir, cap)
+        except (TokenizerFileError, OSError) as exc:
+            logger.exception("could not rewrite the checkpoint's tokenizer files")
+            return _finish(
+                result,
+                events,
+                Check.failed(
+                    TRAINING_CHECK,
+                    f"training saved tokenizer files in {request.model_dir} that could not be "
+                    f"written uncut: {exc}",
+                ),
+                attempted=True,
+            )
 
     if image and (problem := _image_checkpoint_problem(request.model_dir)) is not None:
         return _finish(

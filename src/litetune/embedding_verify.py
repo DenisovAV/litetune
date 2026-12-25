@@ -282,14 +282,18 @@ ONNX_CPU_ONLY = (
 )
 ONNX_GPU_MEASURED = (
     "{how} onnxruntime's WebGPU plugin execution provider (onnxruntime-ep-webgpu, from PyPI) on "
-    "this host's GPU, one text at a time -- not the application's ONNX runtime on a device; a "
-    "node the WebGPU provider does not take runs on onnxruntime's CPU provider, and which nodes "
-    "did is not recorded; the CPU is not measured in this run"
+    "this host's GPU, one text at a time -- not the application's ONNX runtime on a device; "
+    "every MatMul and MatMulNBits ran on it, and the other nodes by provider are recorded "
+    "(`placement`, from onnxruntime's profiler on one text); the CPU is not measured in this run"
 )
 ONNX_TOKENIZED = (
     "the ids were made from the folder's tokenizer.json by the Hugging Face tokenizers library "
-    "-- the same ids as the checkpoint's own tokenizer for {same} of {rows} texts -- not by the "
+    "-- the same ids as the checkpoint's own tokenizer for all {rows} texts -- not by the "
     "application's tokenizer"
+)
+ONNX_IDS_DIFFER = (
+    "the tokenizer.json beside {model} gives the ids the checkpoint's own tokenizer gives for "
+    "{same} of {rows} texts only: the reference and the graph would embed different inputs"
 )
 ONNX_TOKENS_OVER = (
     "the folder's tokenizer gives a text of {longest} tokens, past the {cap} positions of "
@@ -319,7 +323,7 @@ GPU_SEEN = "measured on"
 # on Windows, the adapter the runtime names on Linux).
 GPU_ASKED_FOR = "asked of, and not observed on,"
 GPU_NOT_MEASURED_HERE = (
-    "--backend gpu on {platform}: LiteRT-LM's GPU path for an EmbeddingGemma 2 file is read "
+    "--backend gpu on {platform}: LiteRT-LM's GPU path for a {model} file is read "
     'for GPU work on macOS, Windows and Linux only (MEASUREMENTS.md, "The CPU and the GPU on a '
     'Mac" and "The GPU on Windows and Linux"), so it is refused here'
 )
@@ -779,7 +783,10 @@ ENCODER_REFERENCE_SCRIPT = derive_script(
             f"prefix {spec['prefix']!r}")}), encoding="utf-8")
         return REFUSED_EXIT
 """,
+            # At the model's own length, not the checkpoint's saved one: the files convert
+            # writes embed up to it (`embedding_tokenizer`).
             """    found = spec["prefix"]
+    st.max_seq_length = spec["max_seq_length"]
 """,
         ),
         ('        prompt_name=spec["prompt_name"],\n', "        prompt=found,\n"),
@@ -834,21 +841,67 @@ def unusable_rows(v):
     return np.flatnonzero(~np.isfinite(v).all(axis=1) | ~(np.isfinite(norms) & (norms > 0)))
 
 
-def session_for(ort, spec):
+def session_for(ort, spec, options=None):
     """The session on the CPU provider at spec["threads"], or on the WebGPU plugin provider."""
-    options = ort.SessionOptions()
+    options = options or ort.SessionOptions()
     if spec["backend"] != "gpu":
         options.intra_op_num_threads = spec["threads"]
         return ort.InferenceSession(spec["model"], options, providers=["CPUExecutionProvider"])
     import onnxruntime_ep_webgpu
 
     name = onnxruntime_ep_webgpu.get_ep_name()
-    ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
+    # Once per process: onnxruntime refuses a library registered already (the placement
+    # session and the measured one both come here).
+    if not any(d.ep_name == name for d in ort.get_ep_devices()):
+        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
     devices = [d for d in ort.get_ep_devices() if d.ep_name == name]
     if not devices:
         raise RuntimeError(f"onnxruntime lists no device for {name}")
     options.add_provider_for_devices(devices, {})
     return ort.InferenceSession(spec["model"], options)
+
+
+def feeds_of(row):
+    """One text's inputs: its ids, every one a token to attend to."""
+    ids = np.array([row], dtype=np.int64)
+    return {"input_ids": ids, "attention_mask": np.ones_like(ids)}
+
+
+# The operators that hold the graph's weights: on the GPU, every one must run on WebGPU.
+WEIGHT_OPS = ("MatMul", "MatMulNBits")
+
+
+def placement_of(events):
+    """Per provider, the operators onnxruntime's profiler saw it run, counted: its "Node" events
+    whose name ends in "_kernel_time", by their `provider` and `op_name`."""
+    by = {}
+    for event in events:
+        args = event.get("args") or {}
+        if event.get("cat") != "Node" or not str(event.get("name", "")).endswith("_kernel_time"):
+            continue
+        ops = by.setdefault(str(args.get("provider")), {})
+        op = str(args.get("op_name"))
+        ops[op] = ops.get(op, 0) + 1
+    return {k: dict(sorted(v.items())) for k, v in sorted(by.items())}
+
+
+def off_gpu(placed):
+    """The weight operators `placed` shows on a provider other than WebGPU, by provider."""
+    return {provider: {op: n for op, n in ops.items() if op in WEIGHT_OPS}
+            for provider, ops in placed.items()
+            if provider != "WebGpuExecutionProvider" and any(op in WEIGHT_OPS for op in ops)}
+
+
+def placement(ort, spec, row):
+    """Which provider ran each node: a session of its own with onnxruntime's profiler on, run
+    once on `row` (`placement_of`)."""
+    options = ort.SessionOptions()
+    options.enable_profiling = True
+    options.profile_file_prefix = spec["profile_prefix"]
+    session = session_for(ort, spec, options)
+    session.run([spec["output"]], feeds_of(row))
+    path = Path(session.end_profiling())
+    return placement_of(json.loads(path.read_text(encoding="utf-8")))
 
 '''
     + RUNTIME_ENGINE_SOURCE
@@ -868,11 +921,19 @@ def main():
         report.write_text(json.dumps({"error": (
             f"the session was asked for WebGPU and lists {providers}")}), encoding="utf-8")
         return REFUSED_EXIT
+    placed = None
+    if on_gpu:
+        placed = placement(ort, spec, rows[0])
+        moved = off_gpu(placed)
+        if moved or "WebGpuExecutionProvider" not in placed:
+            report.write_text(json.dumps({"error": (
+                f"the session was asked for WebGPU and ran weight operators elsewhere: {moved} "
+                f"(nodes by provider: {placed})")}), encoding="utf-8")
+            return REFUSED_EXIT
     device = {"at_engine": device_report()} if on_gpu else {}
     out, times = [], []
     for row in rows:
-        ids = np.array([row], dtype=np.int64)
-        feeds = {"input_ids": ids, "attention_mask": np.ones_like(ids)}
+        feeds = feeds_of(row)
         t1 = time.perf_counter()
         vector = session.run([spec["output"]], feeds)[0][0]
         times.append(time.perf_counter() - t1)
@@ -901,6 +962,7 @@ def main():
         "ms_median": round(1000 * statistics.median(times), 2) if times else None,
         "backend": "gpu" if on_gpu else "cpu",
         "providers": providers,
+        "placement": placed,
         "threads": None if on_gpu else spec["threads"],
         "device": device,
         "runtime": runtime,
@@ -1982,6 +2044,9 @@ class ConvertFacts:
     vision_tokens: int | None = None
     # "litertlm", or "onnx" for an exported family's ONNX file (`embedding_encoder`).
     format: str = "litertlm"
+    # An exported family's report: the bare sha256 of every file convert wrote into the folder,
+    # by name (`onnx_convert.folder_digests`); empty for any other report.
+    files: Mapping[str, str] = field(default_factory=dict)
 
 
 def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
@@ -2064,6 +2129,11 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
         return value if isinstance(value, str) else None
 
     tokens = report.get("vision_tokens")
+    files = {
+        name: entry["sha256"]
+        for name, entry in _mapping(report.get("files")).items()
+        if isinstance(entry, dict) and isinstance(entry.get("sha256"), str)
+    }
 
     return (
         ConvertFacts(
@@ -2076,9 +2146,26 @@ def convert_facts(model: Path) -> tuple[ConvertFacts | None, str]:
                 tokens if isinstance(tokens, int) and not isinstance(tokens, bool) else None
             ),
             format=fmt,
+            files=files if report.get("kind") == EXPORT_KIND else {},
         ),
         str(report_path),
     )
+
+
+def files_problem(model: Path, facts: ConvertFacts, source: str) -> str | None:
+    """Why the files beside an exported family's `model` are not the ones its report names, or
+    None: each file the report lists, with that sha256, and an ONNX folder's tokenizer.json
+    among them -- the ids the graph is given come from it."""
+    folder = Path(model).parent
+    if facts.format == "onnx" and "tokenizer.json" not in facts.files:
+        return f"{source} records no sha256 of the tokenizer.json beside {model}"
+    for name, sha in sorted(facts.files.items()):
+        path = folder / name
+        if not path.is_file():
+            return f"{source} lists {name}, and there is no {path}"
+        if hash_file(path) != f"sha256:{sha}":
+            return f"{path} is not the {name} {source} records (sha256 {sha}): it was changed"
+    return None
 
 
 def npu_target_of(model: Path) -> str | None:
@@ -2380,7 +2467,9 @@ def verify_embedding(
     if onnx_file and not (Path(job.model).parent / "tokenizer.json").is_file():
         return refuse(CANDIDATE_CHECK, NO_TOKENIZER.format(model=job.model))
     if job.backend == "gpu" and not gpu_read_here():
-        return refuse(CANDIDATE_CHECK, GPU_NOT_MEASURED_HERE.format(platform=sys.platform))
+        return refuse(
+            CANDIDATE_CHECK, GPU_NOT_MEASURED_HERE.format(platform=sys.platform, model=family.model)
+        )
     if job.not_applicable:
         return refuse(
             RECORD_CHECK,
@@ -2486,6 +2575,14 @@ def verify_embedding(
     if facts is None:
         state.limitation(NOT_TIED.format(reason=weights_source))
     else:
+        if facts.format != ("onnx" if onnx_file else "litertlm"):
+            return refuse(
+                CANDIDATE_CHECK,
+                f"{weights_source} records a {facts.format} file, and {job.model} is "
+                f"{'an ONNX' if onnx_file else 'a .litertlm'} file by its name",
+            )
+        if exported and (problem := files_problem(job.model, facts, weights_source)) is not None:
+            return refuse(CANDIDATE_CHECK, problem)
         if facts.modality != record.modality:
             return refuse(
                 CANDIDATE_CHECK,
@@ -2931,6 +3028,8 @@ def verify_embedding(
                 "device": reference_device,
                 "out": str(work / "reference.npy"),
             }
+            if exported:
+                reference_spec["max_seq_length"] = family.max_input_tokens
             if onnx_file:
                 reference_spec |= {
                     "candidate_tokenizer": str(Path(job.model).parent / "tokenizer.json"),
@@ -3006,9 +3105,14 @@ def verify_embedding(
                     CANDIDATE_CHECK,
                     ONNX_TOKENS_OVER.format(longest=longest, cap=cap, model=family.model),
                 )
-            state.limitation(
-                ONNX_TOKENIZED.format(same=tokens.get("same_as_checkpoint"), rows=len(inputs))
-            )
+            if tokens.get("same_as_checkpoint") != len(inputs):
+                return refuse(
+                    CANDIDATE_CHECK,
+                    ONNX_IDS_DIFFER.format(
+                        same=tokens.get("same_as_checkpoint"), rows=len(inputs), model=job.model
+                    ),
+                )
+            state.limitation(ONNX_TOKENIZED.format(rows=len(inputs)))
 
         names = " and ".join(name for name, _ in engine_sides)
         how = ", side by side" if parallel else ""
@@ -3073,6 +3177,7 @@ def verify_embedding(
                         "threads": engine_threads,
                         "output": ONNX_OUTPUT,
                         "out": str(work / "candidate.npy"),
+                        "profile_prefix": str(work / "candidate-placement"),
                     },
                     work,
                     "candidate",
@@ -3180,7 +3285,7 @@ def verify_embedding(
     engine_name = "onnxruntime" if onnx_file else "litert-lm"
     fields["measurements"]["candidate"]["engine"] = {
         "engine": engine_name,
-        **({"providers": candidate_report.get("providers")} if onnx_file else {}),
+        **({k: candidate_report.get(k) for k in ("providers", "placement")} if onnx_file else {}),
         "api": "InferenceSession"
         if onnx_file
         else (

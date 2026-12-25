@@ -193,6 +193,11 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
 
 - **prepare** and **tune** behave as for EmbeddingGemma 2 above, with the checkpoint's own
   tokenizer and no prompt of its own: every text is embedded behind the decider's prefix alone.
+  Training reads 128 tokens of a text; the checkpoint `tune` writes takes the model's 512, its
+  tokenizer saved with no truncation.
+- **The input limit is 512 tokens everywhere**, the prefix and the special tokens included: the
+  tokenizer shipped with each file cuts nothing, a text of up to 512 tokens is embedded whole,
+  and a longer one is refused by the runtime rather than cut.
 - **convert litertlm** writes `<output-dir>/<precision>/model.litertlm`: a token table and a
   text encoder with one signature per input length, 16 to 512, and the checkpoint's tokenizer.
   The recipes are the language models' fp16, int8 and int4 ([Recipes](formats.md#recipes)); int4's encoder weights are computed by
@@ -202,18 +207,23 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
   graph from token ids and attention mask to `sentence_embedding`, the pooling and the
   normalisation inside it, the output name flutter_edge_ai's ONNX embedding backend reads. int8 and
   int4 are `MatMulNBits` in blocks of 32.
-- Each precision is compared with the float checkpoint on 256 held-out texts before it is
-  written, and kept only when the least cosine clears its floor (0.9999 for fp32, 0.999 for
-  fp16, 0.99 for int8, 0.9 for int4). `convert.json` beside the file records the comparison,
-  the versions and the file's sha256.
+- Each precision is compared with sentence-transformers' vectors of the float checkpoint on 256
+  held-out texts before it is written, and kept only when every vector is finite with a norm
+  above zero and the least cosine clears its floor (0.9999 for fp32, 0.999 for fp16, 0.99 for
+  int8, 0.9 for int4). Each file must also embed a held-out text of 300 or more tokens whole, to
+  the same floor, refuse one of 600 or more, and hold every one of its 72 encoder weights in its
+  precision's type. `convert.json` beside the file records the comparison, the versions and the
+  sha256 of every file in the folder.
 - **verify** takes the `.litertlm` on LiteRT-LM's CPU or, with `--backend gpu`, the GPU, and
-  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider; the gate is
-  EmbeddingGemma 2's. `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is
-  no Google file of this model to compare with, and no NPU file is written.
+  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider, refusing a GPU
+  run where a weight's MatMul ran on the CPU; the gate is EmbeddingGemma 2's. With the
+  `convert.json` beside the file it refuses a folder whose tokenizer files are not the ones
+  convert wrote, and an ONNX folder whose tokenizer gives other ids than the checkpoint's.
+  `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is no Google file of
+  this model to compare with, and no NPU file is written.
 
-Measured on banking77 on a Mac: every precision passed in both formats on the GPU, and every one
-but the `.litertlm`'s int4 on LiteRT-LM's CPU, which was inconclusive
-([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
+Measured on banking77 on a Mac: every precision passed in both formats on the CPU and on the
+GPU ([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
 
 ### Robot policies: SmolVLA
 

@@ -1033,6 +1033,8 @@ class FakeEmbedEnvs:
     processor_seen: dict[str, str] | None = None
     # Tokens the fake reference adds to each ONNX candidate's ids beyond one per word.
     onnx_extra_tokens: int = 0
+    # How many texts the folder's tokenizer gives other ids than the checkpoint's.
+    onnx_ids_differ: int = 0
 
     def vectors(self, texts: list[str], kind: str) -> Any:
         if kind == "random":
@@ -1082,7 +1084,7 @@ class FakeEmbedEnvs:
                 report["candidate_tokens"] = {
                     "rows": len(ids),
                     "max": max(len(i) for i in ids),
-                    "same_as_checkpoint": len(ids),
+                    "same_as_checkpoint": len(ids) - self.onnx_ids_differ,
                 }
         elif "ids" in spec:
             if spec.get("backend") == "gpu":
@@ -1093,6 +1095,9 @@ class FakeEmbedEnvs:
                 "providers": ["WebGpuExecutionProvider", "CPUExecutionProvider"]
                 if spec.get("backend") == "gpu"
                 else ["CPUExecutionProvider"],
+                "placement": {"WebGpuExecutionProvider": {"MatMul": 96}}
+                if spec.get("backend") == "gpu"
+                else None,
                 "cpu": {"model": "fake", "count": 4},
                 "ms_median": 1.0,
             }
@@ -3487,7 +3492,9 @@ def test_an_image_checkpoint_on_the_gpu_is_refused_where_its_work_is_not_read(
     assert result.status is Status.FAILED_HARNESS
     (failed,) = _failed(result.manifest)
     assert failed["name"] == CANDIDATE_CHECK
-    assert failed["detail"] == embedding_verify.GPU_NOT_MEASURED_HERE.format(platform=platform)
+    assert failed["detail"] == embedding_verify.GPU_NOT_MEASURED_HERE.format(
+        platform=platform, model="google/embeddinggemma-2"
+    )
     assert fake.runs == []
 
 

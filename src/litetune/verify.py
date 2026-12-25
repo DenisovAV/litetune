@@ -62,8 +62,9 @@ from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decision_verify import DEFAULT_ENGINE_ROWS, DEFAULT_THREADS
 from litetune.declarations import digest_matches, read_declarations, recorded_digest
 from litetune.devices import DEVICE_VARIABLE, DeviceSettingError, device_setting
+from litetune.embedding_models import named
 from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
-from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
+from litetune.embedding_tune import model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
     BATCH_KILLED,
@@ -2733,7 +2734,8 @@ def _verify_artifact(
                 "request",
                 f"{', '.join(flags)} {'does' if len(flags) == 1 else 'do'} not apply here: "
                 "they are for an embedding checkpoint, one whose litetune.json "
-                f"`tune --model {EMBEDDING_MODEL}` wrote, and {request.reference} records "
+                f"`tune --model` wrote for an embedding model ({named()}), and "
+                f"{request.reference} records "
                 f"none{model_dir_hint(request.reference)}"
                 + (
                     f"; --backend npu also runs an LLM file `convert litertlm --npu` wrote, and "

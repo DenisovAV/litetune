@@ -17,9 +17,9 @@ import json
 import subprocess
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import test_embedding_verify as verify_tests
@@ -27,7 +27,7 @@ from conftest import mark_provisioned
 from test_embedding_tune import FakeEmbedToolchain, _split
 from test_embedding_verify import GPU_WORKED, _checks, _setup, _verify
 
-from litetune import cli, embedding_encoder, embedding_verify, envs, recipes
+from litetune import cli, embedding_encoder, embedding_tokenizer, embedding_verify, envs, recipes
 from litetune.checks import Outcome
 from litetune.cli import main
 from litetune.embedding_export import EMBEDDING_CONVERT_SCHEMA, EXPORT_KIND, REPORT_NAME
@@ -244,10 +244,24 @@ def toolchain(monkeypatch, tmp_path) -> FakeEmbedToolchain:
         mark_provisioned(self)
         return self.path
 
-    instance = FakeEmbedToolchain()
+    instance = BgeToolchain()
     monkeypatch.setattr(envs.StageEnv, "provision", fake_provision)
     monkeypatch.setattr(envs.StageEnv, "run", instance)
     return instance
+
+
+@dataclass
+class BgeToolchain(FakeEmbedToolchain):
+    """`FakeEmbedToolchain`, whose checkpoint also holds the tokenizer files sentence-transformers
+    saves, cut at the training length as its save left them (`CUT_TOKENIZER`)."""
+
+    def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
+        done = super().__call__(args, timeout, **kwargs)
+        if len(args) >= 3 and args[1] != "-c" and self.write_model:
+            model_dir = Path(self.specs[-1]["model_dir"])
+            (model_dir / "tokenizer.json").write_text(json.dumps(CUT_TOKENIZER))
+            (model_dir / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 128}))
+        return done
 
 
 def test_a_bge_run_trains_with_the_encoder_script_and_records_bge(toolchain, tmp_path):
@@ -270,6 +284,34 @@ def test_a_bge_run_trains_with_the_encoder_script_and_records_bge(toolchain, tmp
     assert record.base_model == BGE and record.base_model_revision == BGE_SMALL_EN_V15.revision
     assert record.prompt_name == "" and record.prefix == DECIDER_PREFIX
     assert record.recipe["embedding_dim"] == 384
+    # The checkpoint takes the model's 512 tokens, not the 128 it was trained at.
+    model = tmp_path / "tuned" / "model"
+    saved = json.loads((model / "tokenizer.json").read_text())
+    assert saved["truncation"] is None and saved["padding"] is None
+    assert saved["model"] == CUT_TOKENIZER["model"]
+    assert json.loads((model / "tokenizer_config.json").read_text())["model_max_length"] == 512
+    assert spec["recipe"]["max_seq_length"] == 128
+
+
+def test_a_bge_run_on_its_recipes_device_says_nothing_of_the_device(toolchain, tmp_path):
+    toolchain.probe_device = "mps"
+    toolchain.metrics_overrides = {"device": "mps"}
+    split = _split(tmp_path)
+    request = EmbeddingTuneRequest(
+        model=BGE,
+        data=split.train,
+        heldout=split.heldout,
+        decision=split.decision,
+        output_dir=tmp_path / "tuned",
+    )
+    result = run_embedding_tune(request)
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert not [t for t in result.limitations if "measured in float32" in t]
+    toolchain.probe_device = "cpu"
+    toolchain.metrics_overrides = {"device": "cpu"}
+    again = run_embedding_tune(replace(request, output_dir=tmp_path / "again"))
+    (said,) = [t for t in again.limitations if "measured in float32" in t]
+    assert "on MPS only" in said and "this run trained on cpu" in said
 
 
 def test_bge_refuses_image_rows(toolchain, tmp_path):
@@ -408,31 +450,128 @@ def test_a_good_record_has_no_problem():
     assert embedding_encoder.record_problem(_record()) is None
 
 
-def _parity(**changes: Any) -> dict[str, Any]:
-    return {"rows": 4, "finite": True, "cos_min": 0.9995, "cos_mean": 0.9999} | changes
+# The tokenizer.json `tune`'s sentence-transformers save left in the checkpoint: cut at the
+# training length, padded (`embedding_tokenizer`).
+CUT_TOKENIZER: dict[str, Any] = {
+    "version": "1.0",
+    "truncation": {"direction": "Right", "max_length": 128, "strategy": "LongestFirst"},
+    "padding": {"strategy": "BatchLongest", "pad_id": 0},
+    "model": {"type": "WordPiece"},
+}
+
+
+def _weights(fmt: str, recipe: str, linears: int = 72) -> dict[str, Any]:
+    """The audit a real file of `recipe` gives: every weight held in the recipe's type."""
+    held = embedding_encoder.WEIGHT_TYPES[fmt][recipe]
+    if fmt == "onnx":
+        return {"weights": {held: linears}}
+    return {
+        "embedder": {"weights": {}, "largest_constant": held},
+        "text_encoder": {"weights": {held: linears}, "largest_constant": held},
+    }
+
+
+def _inputs(fmt: str, long_tokens: int = 310, over_tokens: int = 620) -> dict[str, Any]:
+    """The scripts' record of the long inputs for a file that embeds the long one whole and
+    refuses the one past the model."""
+    long = {"tokens": None, "cos": 0.99999, "within": True}
+    over: dict[str, Any] = {"tokens": None, "refused": "RuntimeError: too long"}
+    if fmt == "onnx":
+        long |= {"tokens": long_tokens, "ids_as_reference": True}
+        over["tokens"] = over_tokens
+    return {"long": long, "over": over}
+
+
+REFERENCE = {"long_tokens": 310, "over_tokens": 620}
+
+
+def _parity(fmt: str = "onnx", **changes: Any) -> dict[str, Any]:
+    parity = {
+        "rows": 4,
+        "finite": True,
+        "unusable_rows": 0,
+        "cos_min": 0.99995,
+        "cos_mean": 0.99999,
+        "inputs": _inputs(fmt),
+    }
+    if fmt == "onnx":
+        parity["padded"] = {"rows": 4, "unusable_rows": 0, "cos_min": 0.9999}
+    return parity | changes
+
+
+def _verdict(fmt: str, recipe: str, parity: Any) -> Any:
+    return embedding_encoder.parity_verdict(fmt, recipe, parity, REFERENCE)
 
 
 def test_parity_verdict_passes_at_the_floor_and_fails_under_it():
     floor = embedding_encoder.PARITY_FLOORS["int8"]
-    passed = embedding_encoder.parity_verdict("onnx", "int8", _parity(cos_min=floor))
-    assert passed.outcome is Outcome.PASSED
-    under = embedding_encoder.parity_verdict("onnx", "int8", _parity(cos_min=floor - 1e-9))
+    passed = _verdict("onnx", "int8", _parity(cos_min=floor))
+    assert passed.outcome is Outcome.PASSED, passed.detail
+    under = _verdict("onnx", "int8", _parity(cos_min=floor - 1e-9))
     assert under.outcome is Outcome.FAILED and "does not compute the model" in under.detail
 
 
+def _inputs_with(fmt: str, part: str, **changes: Any) -> dict[str, Any]:
+    inputs = _inputs(fmt)
+    inputs[part] = inputs[part] | changes
+    return inputs
+
+
 @pytest.mark.parametrize(
-    "parity, said",
+    "fmt, parity, said",
     [
-        (_parity(finite=False), "not all finite"),
-        (_parity(cos_min=None), "no least cosine"),
-        (_parity(cos_min=True), "no least cosine"),
-        (_parity(cos_min=0.99999, padded_batch_vs_alone_cos_min=0.5), "padding leaks"),
-        (None, "not all finite"),
+        ("litertlm", _parity("litertlm", finite=False), "not all usable"),
+        ("litertlm", _parity("litertlm", unusable_rows=1), "not all usable"),
+        ("litertlm", _parity("litertlm", unusable_rows=None), "not all usable"),
+        ("litertlm", None, "not all usable"),
+        ("litertlm", _parity("litertlm", cos_min=None), "no least cosine"),
+        ("litertlm", _parity("litertlm", cos_min=True), "no least cosine"),
+        ("litertlm", _parity("litertlm", cos_min=float("nan")), "no least cosine"),
+        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": 0.5}), "padding leaks"),
+        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": None}), "no usable"),
+        (
+            "onnx",
+            _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": float("nan")}),
+            "no usable",
+        ),
+        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 1, "cos_min": 1.0}), "no usable"),
+        ("onnx", _parity(padded=None), "no usable"),
+        ("onnx", _parity(inputs=None), "no long inputs"),
+        ("onnx", _parity(inputs=_inputs_with("onnx", "long", tokens=130)), "cuts or changes"),
+        (
+            "onnx",
+            _parity(inputs=_inputs_with("onnx", "long", ids_as_reference=False)),
+            "cuts or changes",
+        ),
+        ("onnx", _parity(inputs=_inputs_with("onnx", "over", tokens=512)), "it cuts the text"),
+        ("onnx", _parity(inputs=_inputs_with("onnx", "long", cos=0.92)), "cuts or garbles"),
+        (
+            "litertlm",
+            _parity("litertlm", inputs=_inputs_with("litertlm", "long", cos=None)),
+            "cuts or garbles",
+        ),
+        (
+            "litertlm",
+            _parity("litertlm", inputs=_inputs_with("litertlm", "long", within=False)),
+            "cuts or garbles",
+        ),
+        (
+            "litertlm",
+            _parity("litertlm", inputs=_inputs_with("litertlm", "over", refused=None)),
+            "embedded rather than refused",
+        ),
     ],
 )
-def test_parity_verdict_fails_what_is_not_a_faithful_graph(parity, said):
-    verdict = embedding_encoder.parity_verdict("litertlm", "fp32", parity)
-    assert verdict.outcome is Outcome.FAILED and said in verdict.detail
+def test_parity_verdict_fails_what_is_not_a_faithful_graph(fmt, parity, said):
+    verdict = _verdict(fmt, "fp32", parity)
+    assert verdict.outcome is Outcome.FAILED and said in verdict.detail, verdict.detail
+
+
+@pytest.mark.parametrize("fmt", ["onnx", "litertlm"])
+def test_parity_verdict_passes_a_faithful_file_of_either_format(fmt):
+    verdict = _verdict(fmt, "fp32", _parity(fmt, cos_min=0.99995))
+    assert verdict.outcome is Outcome.PASSED, verdict.detail
+    assert "one past the model refused" in verdict.detail
 
 
 def _script_space(fmt: str) -> dict[str, Any]:
@@ -479,16 +618,6 @@ def test_the_bundle_metadata_declares_the_familys_specials_and_largest_signature
     assert 'section_type = "HF_Tokenizer"' in toml
 
 
-def test_the_scripts_pooling_is_the_first_token_or_the_masked_mean():
-    torch = pytest.importorskip("torch")
-    pool = _script_space("onnx")["pool"]
-    hidden = torch.tensor([[[3.0, 4.0], [1.0, 0.0], [9.0, 9.0]]])
-    mask = torch.tensor([[1, 1, 0]])
-    assert pool(torch, hidden, mask, "cls", False).tolist() == [[3.0, 4.0]]
-    assert pool(torch, hidden, mask, "cls", True).tolist() == pytest.approx([[0.6, 0.8]])
-    assert pool(torch, hidden, mask, "mean", False).tolist() == [[2.0, 2.0]]
-
-
 # ---------------------------------------------------------------------------
 # convert: the run, on a fake export environment
 # ---------------------------------------------------------------------------
@@ -496,7 +625,8 @@ def test_the_scripts_pooling_is_the_first_token_or_the_masked_mean():
 
 @dataclass
 class FakeExport:
-    """`StageEnv.run` for the export script: writes each precision's file and the answer."""
+    """`StageEnv.run` for convert's scripts: sentence-transformers' reference, and the export
+    script, which writes each precision's file and the answer."""
 
     parity_min: dict[str, float] = field(default_factory=dict)
     fail: dict[str, str] = field(default_factory=dict)
@@ -504,24 +634,37 @@ class FakeExport:
     leak: str | None = None
     # A path the script's record of each precision carries, as a rules file's would.
     recipe_path: str | None = None
+    # Replace parts of one precision's record: {"audit": ..., "parity": {...}} per precision.
+    record_changes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Replace parts of the reference script's answer.
+    reference_changes: dict[str, Any] = field(default_factory=dict)
     specs: list[dict[str, Any]] = field(default_factory=list)
+    reference_specs: list[dict[str, Any]] = field(default_factory=list)
     envs_run: list[str] = field(default_factory=list)
     # Whether gptq_core.py sat beside each script when it ran.
     core_beside: list[bool] = field(default_factory=list)
     calibration: list[list[str]] = field(default_factory=list)
+    # The tokenizer.json each export script was given, as it was when it ran.
+    tokenizers_seen: list[dict[str, Any]] = field(default_factory=list)
 
     def __call__(self, stage, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         self.envs_run.append(stage.name)
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        if Path(args[1]).name == "embedding_reference.py":
+            return self._reference(args, spec)
         self.specs.append(spec)
         self.core_beside.append((Path(args[1]).parent / embedding_encoder.GPTQ_CORE).is_file())
+        self.tokenizers_seen.append(
+            json.loads((Path(spec["tokenizer"]) / "tokenizer.json").read_text(encoding="utf-8"))
+        )
         if "gptq" in spec:
             self.calibration.append(json.loads(Path(spec["gptq"]["calibration"]).read_text()))
-        answer: dict[str, Any] = {"ok": True, "versions": {"x": "1"}, "recipes": {}}
+        answer: dict[str, Any] = {"ok": True, "versions": {"x": "1"}, "recipes": {}, "linears": 72}
         if self.stop is not None:
             answer = {"ok": False, "phase": "export", "reason": self.stop}
         else:
-            artifact = "model.onnx" if "opset" in spec else "model.litertlm"
+            fmt = "onnx" if "opset" in spec else "litertlm"
+            artifact = "model.onnx" if fmt == "onnx" else "model.litertlm"
             for recipe in spec["recipes"]:
                 folder = Path(spec["out"]) / recipe
                 folder.mkdir(parents=True)
@@ -535,14 +678,45 @@ class FakeExport:
                     }
                     continue
                 least = self.parity_min.get(recipe, 0.99999)
-                answer["recipes"][recipe] = {
+                parity: dict[str, Any] = {
+                    "rows": 3,
+                    "finite": True,
+                    "unusable_rows": 0,
+                    "cos_min": least,
+                    "cos_mean": least,
+                    "inputs": _inputs(fmt),
+                }
+                if fmt == "onnx":
+                    parity["padded"] = {"rows": 3, "unusable_rows": 0, "cos_min": 0.99999}
+                one = {
                     "ok": True,
-                    "parity": {"rows": 3, "finite": True, "cos_min": least, "cos_mean": least},
-                    "audit": {},
+                    "parity": parity,
+                    "audit": _weights(fmt, recipe),
                     "recipe": {} if self.recipe_path is None else {"quantizer": self.recipe_path},
                     "bytes": len(body),
                     "seconds": 0.1,
                 }
+                changes = self.record_changes.get(recipe, {})
+                one["parity"] |= changes.get("parity", {})
+                if "audit" in changes:
+                    one["audit"] = changes["audit"]
+                answer["recipes"][recipe] = one
+        Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _reference(self, args, spec) -> subprocess.CompletedProcess:
+        self.reference_specs.append(spec)
+        texts = json.loads(Path(spec["texts"]).read_text(encoding="utf-8"))
+        np.save(spec["vectors"], np.eye(len(texts) + 1, 4))
+        Path(spec["ids"]).write_text(json.dumps([[101, 102]] * (len(texts) + 1)))
+        answer = {
+            "ok": True,
+            "rows": len(texts),
+            "long": {"text": "long " * 300, "tokens": 310},
+            "over": {"text": "over " * 600, "tokens": 620},
+            "modules": spec["modules"],
+            "max_seq_length": spec["max_input_tokens"],
+        } | self.reference_changes
         Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -567,8 +741,10 @@ def export(monkeypatch, tmp_path) -> FakeExport:
 def _checkpoint(tmp_path: Path, train_rows: int = 300) -> Path:
     model = tmp_path / "tuned" / "model"
     model.mkdir(parents=True)
-    for name in ("model.safetensors", "config.json", "tokenizer.json", "modules.json"):
+    for name in ("model.safetensors", "config.json", "modules.json", "vocab.txt"):
         (model / name).write_text(name)
+    (model / "tokenizer.json").write_text(json.dumps(CUT_TOKENIZER))
+    (model / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 128}))
     (model.parent / embedding_encoder.HELDOUT_ROWS).write_text(
         "".join(json.dumps({"text": f"held {i}", "label": "a"}) + "\n" for i in range(3))
     )
@@ -592,7 +768,7 @@ def _export(tmp_path: Path, fmt: Any = "onnx", **kwargs: Any) -> Any:
 def test_every_precision_is_published_with_its_report(export, tmp_path, fmt, env, artifact):
     result = _export(tmp_path, fmt)
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
-    assert export.envs_run == [env]
+    assert export.envs_run == [envs.EMBED_TRAIN.name, env]
     spec = export.specs[0]
     assert spec["prefix"] == DECIDER_PREFIX and spec["pooling"] == "cls"
     for recipe in embedding_encoder.PRECISIONS:
@@ -605,14 +781,19 @@ def test_every_precision_is_published_with_its_report(export, tmp_path, fmt, env
             tmp_path / "tuned/model/model.safetensors"
         )
         assert report["checkpoint"]["decision_sha256"] == _record().decision_sha256
-        assert (folder / "tokenizer.json").read_text() == "tokenizer.json"
+        shipped = json.loads((folder / "tokenizer.json").read_text())
+        assert shipped["truncation"] is None and shipped["padding"] is None
+        assert shipped["model"] == CUT_TOKENIZER["model"]
+        config = json.loads((folder / "tokenizer_config.json").read_text())
+        assert config["model_max_length"] == 512
+        assert (folder / "vocab.txt").read_text() == "vocab.txt"
     assert not [p for p in (tmp_path / "out").iterdir() if p.name.startswith(".")]
 
 
 def test_a_bundle_carries_no_tokenizer_files_beside_it(export, tmp_path):
     result = _export(tmp_path, "litertlm", recipes=("int8",))
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
-    assert export.envs_run == ["export"]
+    assert export.envs_run == [envs.EMBED_TRAIN.name, "export"]
     spec = export.specs[0]
     assert spec["signatures"] == [16, 32, 64, 128, 256, 512]
     assert spec["bos_token_id"] == 101 and spec["eos_token_id"] == 102
@@ -889,13 +1070,19 @@ def test_an_onnx_file_for_an_embeddinggemma_2_reference_is_refused(fake, tmp_pat
 
 
 def _export_report(folder: Path, artifact: str, **changes: Any) -> None:
+    files = {
+        p.name: {"bytes": p.stat().st_size, "sha256": hash_file(p).removeprefix("sha256:")}
+        for p in sorted(folder.iterdir())
+        if p.is_file() and p.name != REPORT_NAME
+    }
     report = {
         "schema": EMBEDDING_CONVERT_SCHEMA,
         "kind": EXPORT_KIND,
-        "format": "onnx",
+        "format": "onnx" if artifact.endswith(".onnx") else "litertlm",
         "precision": "int8",
         "modality": "text",
         "file": {"name": artifact, "sha256": hash_file(folder / artifact)},
+        "files": files,
         "checkpoint": {"sha256": "sha256:c", "decision_sha256": "sha256:d"},
     } | changes
     (folder / REPORT_NAME).write_text(json.dumps(report))
@@ -1031,3 +1218,901 @@ def test_the_litert_script_records_a_rules_file_by_its_name_only():
     source = embedding_encoder.export_script("litertlm")
     assert '"quantizer": Path(argument).name if argument else None' in source
     assert '"quantizer": argument,' not in source
+
+
+# ---------------------------------------------------------------------------
+# The review round of 2026-12-25: input length, unusable vectors, held weights, the reference
+# ---------------------------------------------------------------------------
+
+
+def _numpy_torch() -> Any:
+    """The two functions of torch `pool` calls, and a Module, over numpy arrays."""
+
+    class Module:
+        def __init__(self) -> None:
+            pass
+
+        def eval(self) -> Any:
+            return self
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return self.forward(*args, **kwargs)  # type: ignore[attr-defined]
+
+    def normalize(v: Any, p: int, dim: int) -> Any:
+        return v / np.linalg.norm(v, axis=dim, keepdims=True)
+
+    return types.SimpleNamespace(
+        clamp=lambda x, min: np.maximum(x, min),
+        nn=types.SimpleNamespace(
+            Module=Module, functional=types.SimpleNamespace(normalize=normalize)
+        ),
+    )
+
+
+def test_the_scripts_pooling_takes_the_first_token_or_the_masked_mean_in_numpy():
+    pool = _script_space("onnx")["pool"]
+    torch = _numpy_torch()
+    hidden = np.array([[[3.0, 4.0], [1.0, 0.0], [9.0, 9.0]]])
+    mask = np.array([[1, 1, 0]])
+    assert pool(torch, hidden, mask, "cls", False).tolist() == [[3.0, 4.0]]
+    assert pool(torch, hidden, mask, "cls", True) == pytest.approx(np.array([[0.6, 0.8]]))
+    assert pool(torch, hidden, mask, "mean", False).tolist() == [[2.0, 2.0]]
+    with pytest.raises(ValueError, match="no pooling named"):
+        pool(torch, hidden, mask, "max", False)
+
+
+def test_the_encoders_inputs_add_each_positions_row_and_the_first_token_type():
+    space = _script_space("litertlm")
+    embeddings = np.array([[[1.0, 1.0], [2.0, 2.0]]])
+    positions = np.array([[10.0, 0.0], [0.0, 10.0], [99.0, 99.0]])
+    token_type = np.array([0.5, -0.5])
+    out = space["with_positions"](embeddings, positions, token_type)
+    assert out.tolist() == [[[11.5, 0.5], [2.5, 11.5]]]
+
+
+def test_the_padding_bias_is_minus_ten_thousand_on_padding_only():
+    bias = _script_space("litertlm")["padding_bias"](np.array([[1.0, 1.0, 0.0]]))
+    assert bias.shape == (1, 1, 1, 3)
+    assert bias.reshape(-1).tolist() == [0.0, 0.0, -10000.0]
+
+
+def test_the_litert_text_encoder_adds_the_token_type_row_and_masks_padding():
+    space = _script_space("litertlm")
+    torch = _numpy_torch()
+    seen: list[Any] = []
+
+    class Layer:
+        def __call__(self, h: Any, attention_mask: Any) -> Any:
+            seen.append(attention_mask)
+            return (h * 2.0,)
+
+    model = types.SimpleNamespace(
+        embeddings=types.SimpleNamespace(
+            word_embeddings=None,
+            position_embeddings=types.SimpleNamespace(weight=np.array([[1.0, 0.0], [0.0, 1.0]])),
+            token_type_embeddings=types.SimpleNamespace(
+                weight=np.array([[0.0, 2.0], [50.0, 50.0]])
+            ),
+            LayerNorm=lambda h: h,
+        ),
+        encoder=types.SimpleNamespace(layer=[Layer()]),
+    )
+    _, encoder = space["graphs"](torch, model, {"pooling": "cls", "normalize": False})
+    out = encoder(np.zeros((1, 2, 2)), np.array([[1.0, 0.0]]))
+    assert out.tolist() == [[2.0, 4.0]]
+    assert seen[0].reshape(-1).tolist() == [0.0, -10000.0]
+
+
+def test_the_scripts_parity_fails_a_zero_or_non_finite_row_on_either_side():
+    parity = _script_space("onnx")["parity"]
+    ref = np.eye(3)
+    good = parity(np, ref.copy(), ref, 0.99)
+    assert good["within"] is True and good["unusable_rows"] == 0 and good["cos_min"] == 1.0
+    zero = ref.copy()
+    zero[2] = 0.0
+    p = parity(np, zero, ref, 0.5)
+    assert p["within"] is False and p["unusable_rows"] == 1 and p["cos_min"] is None
+    bad_ref = ref.copy()
+    bad_ref[0, 0] = np.nan
+    assert parity(np, ref.copy(), bad_ref, 0.5)["within"] is False
+    assert parity(np, ref[:2], ref, 0.5)["within"] is False
+
+
+def test_the_padded_check_takes_the_least_cosine_and_none_for_an_unusable_row():
+    check = _script_space("onnx")["padded_check"]
+    alone = np.eye(3)
+    batch = alone.copy()
+    batch[1] = [0.0, 1.0, 1.0]
+    said = check(np, batch, alone)
+    assert said["cos_min"] == pytest.approx(1 / np.sqrt(2)) and said["unusable_rows"] == 0
+    batch[2] = np.nan
+    assert check(np, batch, alone) == {"rows": 3, "unusable_rows": 1, "cos_min": None}
+    assert check(np, alone[:2], alone)["cos_min"] == 1.0
+
+
+def test_the_padded_batch_is_right_padded_with_its_mask():
+    x, m = _script_space("onnx")["padded_batch"](np, [[1, 2, 3], [4]], 0)
+    assert x.tolist() == [[1, 2, 3], [4, 0, 0]] and m.tolist() == [[1, 1, 1], [1, 0, 0]]
+
+
+def test_the_export_reads_sentence_transformers_vectors_only_for_the_same_ids(tmp_path):
+    reference = _script_space("onnx")["reference"]
+    vectors = np.arange(12.0).reshape(3, 4)
+    np.save(tmp_path / "v.npy", vectors)
+    (tmp_path / "ids.json").write_text(json.dumps([[101, 1, 102], [101, 2, 102], [101, 9, 102]]))
+    spec = {"reference": {"vectors": str(tmp_path / "v.npy"), "ids": str(tmp_path / "ids.json")}}
+    ref, long_ref, long_ids = reference(np, spec, [[101, 1, 102], [101, 2, 102]])
+    assert ref.tolist() == vectors[:2].tolist() and long_ref.tolist() == vectors[2].tolist()
+    assert long_ids == [101, 9, 102]
+    with pytest.raises(ValueError, match="other ids than sentence-transformers' for 1 of 2"):
+        reference(np, spec, [[101, 1, 102], [101, 3, 102]])
+    with pytest.raises(ValueError, match="holds 3 vectors for 1 texts"):
+        reference(np, spec, [[101, 1, 102]])
+
+
+def test_the_reference_joins_texts_until_the_input_is_long_enough():
+    space: dict[str, Any] = {"__name__": "not_main"}
+    exec(embedding_encoder.REFERENCE_SCRIPT, space)
+    joined_to = space["joined_to"]
+
+    def count(text: str) -> int:
+        return len(text.split())
+
+    assert joined_to(count, ["a b", "c", "d e f"], "p: ", 4) == "a b c"
+    assert joined_to(count, ["a b", "c"], "", 7) == "a b c a b c a b"
+    assert joined_to(count, ["a"], "", 100, rounds=3) is None
+
+
+def _fake_onnx(monkeypatch) -> None:
+    onnx = types.ModuleType("onnx")
+    names = {1: "FLOAT", 10: "FLOAT16"}
+    onnx.TensorProto = types.SimpleNamespace(  # type: ignore[attr-defined]
+        DataType=types.SimpleNamespace(Name=names.__getitem__)
+    )
+    helper = types.SimpleNamespace(get_attribute_value=lambda a: a.value)
+    onnx.helper = helper  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnx", onnx)
+    monkeypatch.setitem(sys.modules, "onnx.helper", helper)
+
+
+def _node(op: str, inputs: list[str], outputs: list[str], **attrs: Any) -> Any:
+    attribute = [types.SimpleNamespace(name=k, value=v) for k, v in attrs.items()]
+    return types.SimpleNamespace(op_type=op, input=inputs, output=outputs, attribute=attribute)
+
+
+def test_onnx_weights_are_counted_by_the_initializer_each_matmul_reads(monkeypatch):
+    _fake_onnx(monkeypatch)
+    weight_types = _script_space("onnx")["weight_types"]
+    graph = types.SimpleNamespace(
+        initializer=[
+            types.SimpleNamespace(name="w32", data_type=1),
+            types.SimpleNamespace(name="w16", data_type=10),
+        ],
+        node=[
+            _node("Transpose", ["w32"], ["w32t"]),
+            _node("MatMul", ["x", "w32t"], ["a"]),
+            _node("Cast", ["w16"], ["w16f"]),
+            _node("MatMul", ["x", "w16f"], ["b"]),
+            # Attention: a key transposed, and a value, both activations.
+            _node("Transpose", ["k"], ["kt"]),
+            _node("MatMul", ["q", "kt"], ["s"]),
+            _node("MatMul", ["s", "v"], ["c"]),
+            _node("MatMulNBits", ["x", "packed", "scales"], ["d"], bits=4),
+        ],
+    )
+    assert weight_types(types.SimpleNamespace(graph=graph)) == {
+        "FLOAT": 1,
+        "FLOAT16": 1,
+        "MatMulNBits:4": 1,
+    }
+
+
+class _Flat:
+    """Just enough of a .tflite flatbuffer's accessors for `tensor_types` and `weight_audit`."""
+
+    class Tensor:
+        def __init__(self, buffer: int, kind: int) -> None:
+            self.buffer, self.kind = buffer, kind
+
+        def Buffer(self) -> int:  # noqa: N802 -- the flatbuffer's accessor names
+            return self.buffer
+
+        def Type(self) -> int:  # noqa: N802
+            return self.kind
+
+    class Op:
+        def __init__(self, code: int, inputs: list[int], outputs: list[int]) -> None:
+            self.code, self.inputs, self.outputs = code, inputs, outputs
+
+        def OpcodeIndex(self) -> int:  # noqa: N802
+            return self.code
+
+        def InputsLength(self) -> int:  # noqa: N802
+            return len(self.inputs)
+
+        def Inputs(self, k: int) -> int:  # noqa: N802
+            return self.inputs[k]
+
+        def OutputsLength(self) -> int:  # noqa: N802
+            return len(self.outputs)
+
+        def Outputs(self, k: int) -> int:  # noqa: N802
+            return self.outputs[k]
+
+    class Sub:
+        def __init__(self, tensors: list[Any], ops: list[Any]) -> None:
+            self.tensors, self.ops = tensors, ops
+
+        def TensorsLength(self) -> int:  # noqa: N802
+            return len(self.tensors)
+
+        def Tensors(self, t: int) -> Any:  # noqa: N802
+            return self.tensors[t]
+
+        def OperatorsLength(self) -> int:  # noqa: N802
+            return len(self.ops)
+
+        def Operators(self, o: int) -> Any:  # noqa: N802
+            return self.ops[o]
+
+    class Buf:
+        def __init__(self, size: int) -> None:
+            self.size = size
+
+        def DataLength(self) -> int:  # noqa: N802
+            return self.size
+
+        def Size(self) -> int:  # noqa: N802
+            return self.size
+
+    class Code:
+        def __init__(self, code: int) -> None:
+            self.code = code
+
+        def BuiltinCode(self) -> int:  # noqa: N802
+            return self.code
+
+        def DeprecatedBuiltinCode(self) -> int:  # noqa: N802
+            return self.code
+
+    class Model:
+        def __init__(self, subs: list[Any], buffers: list[int], codes: list[int]) -> None:
+            self.subs = subs
+            self.buffers = [_Flat.Buf(n) for n in buffers]
+            self.codes = [_Flat.Code(c) for c in codes]
+
+        def SubgraphsLength(self) -> int:  # noqa: N802
+            return len(self.subs)
+
+        def Subgraphs(self, g: int) -> Any:  # noqa: N802
+            return self.subs[g]
+
+        def Buffers(self, i: int) -> Any:  # noqa: N802
+            return self.buffers[i]
+
+        def OperatorCodes(self, i: int) -> Any:  # noqa: N802
+            return self.codes[i]
+
+
+FLAT_SCHEMA = types.SimpleNamespace(
+    TensorType=types.SimpleNamespace(FLOAT32=0, FLOAT16=1, INT8=9, INT4=17),
+    BuiltinOperator=types.SimpleNamespace(DEQUANTIZE=6, FULLY_CONNECTED=9),
+)
+
+
+def _two_signatures() -> Any:
+    """Two signatures sharing their buffers: an INT8 weight read by a FULLY_CONNECTED, a FLOAT16
+    one read through a DEQUANTIZE, and a float32 bias."""
+    t = _Flat.Tensor
+
+    def sub() -> Any:
+        tensors = [t(0, 0), t(1, 9), t(2, 1), t(0, 0), t(3, 0)]
+        ops = [_Flat.Op(0, [0, 1, 4], [0]), _Flat.Op(1, [2], [3]), _Flat.Op(0, [0, 3], [0])]
+        return _Flat.Sub(tensors, ops)
+
+    return _Flat.Model([sub(), sub()], [0, 100, 50, 10], [9, 6])
+
+
+def test_litert_constants_are_counted_once_per_buffer():
+    space = _script_space("litertlm")
+    space["flatbuffer"] = lambda path: (FLAT_SCHEMA, _two_signatures())
+    assert space["tensor_types"]("x.tflite") == {
+        "constants": {"FLOAT16": 1, "FLOAT32": 1, "INT8": 1},
+        "bytes": {"FLOAT16": 50, "FLOAT32": 10, "INT8": 100},
+    }
+
+
+def test_litert_weights_are_each_fully_connected_weight_through_its_dequantize():
+    space = _script_space("litertlm")
+    space["flatbuffer"] = lambda path: (FLAT_SCHEMA, _two_signatures())
+    assert space["weight_audit"]("x.tflite") == {
+        "weights": {"FLOAT16": 1, "INT8": 1},
+        "largest_constant": "INT8",
+    }
+
+
+@pytest.mark.parametrize("fmt", ["onnx", "litertlm"])
+@pytest.mark.parametrize("recipe", embedding_encoder.PRECISIONS)
+def test_a_file_holding_every_weight_in_its_recipes_type_has_no_problem(fmt, recipe):
+    assert embedding_encoder.weights_problem(fmt, recipe, _weights(fmt, recipe), 72) is None
+
+
+@pytest.mark.parametrize(
+    "fmt, recipe, audit, linears, said",
+    [
+        # A quantizer that skipped every weight: a float graph under an integer name.
+        ("onnx", "int8", _weights("onnx", "fp32"), 72, "not all MatMulNBits:8"),
+        ("onnx", "int4", _weights("onnx", "int8"), 72, "not all MatMulNBits:4"),
+        ("onnx", "int8", {"weights": {"MatMulNBits:8": 71, "FLOAT": 1}}, 72, "not all"),
+        ("onnx", "fp16", _weights("onnx", "fp16", 71), 72, "not all FLOAT16"),
+        ("litertlm", "fp16", _weights("litertlm", "fp32"), 72, "not all FLOAT16"),
+        ("litertlm", "int8", _weights("litertlm", "fp32"), 72, "not all INT8"),
+        (
+            "litertlm",
+            "int8",
+            {**_weights("litertlm", "int8"), "embedder": {"largest_constant": "FLOAT32"}},
+            72,
+            "token table as 'FLOAT32'",
+        ),
+        ("onnx", "fp32", _weights("onnx", "fp32"), None, "counts no fully connected"),
+        ("onnx", "fp32", _weights("onnx", "fp32"), True, "counts no fully connected"),
+        ("onnx", "fp32", None, 72, "not all FLOAT"),
+    ],
+)
+def test_a_file_not_holding_its_recipes_weights_is_named(fmt, recipe, audit, linears, said):
+    problem = embedding_encoder.weights_problem(fmt, recipe, audit, linears)
+    assert problem is not None and said in problem, problem
+
+
+def test_a_file_whose_weights_are_not_its_recipes_is_not_published(export, tmp_path):
+    export.record_changes = {"int8": {"audit": _weights("onnx", "fp32")}}
+    result = _export(tmp_path, recipes=("fp32", "int8"))
+    assert result.outcome is Outcome.FAILED
+    checks = {c.name: c for c in result.checks.checks}
+    assert checks["embedding onnx build int8"].outcome is Outcome.FAILED
+    assert "the file is not int8" in checks["embedding onnx build int8"].detail
+    assert not (tmp_path / "out" / "int8").exists() and (tmp_path / "out" / "fp32").is_dir()
+
+
+@pytest.mark.parametrize("fmt", ["onnx", "litertlm"])
+def test_the_export_is_given_the_tokenizer_uncut_and_the_reference_at_the_models_length(
+    export, tmp_path, fmt
+):
+    result = _export(tmp_path, fmt, recipes=("fp32",))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    (seen,) = export.tokenizers_seen
+    assert seen["truncation"] is None and seen["padding"] is None
+    (ref,) = export.reference_specs
+    assert ref["max_input_tokens"] == 512 and ref["modules"] == [
+        "Transformer",
+        "Pooling",
+        "Normalize",
+    ]
+    assert (ref["long_tokens"], ref["over_tokens"]) == (300, 600)
+    given = export.specs[0]["reference"]
+    assert given["long_tokens"] == 310 and given["over_tokens"] == 620
+    assert given["vectors"] == ref["vectors"] and given["ids"] == ref["ids"]
+    # The checkpoint itself is left as tune wrote it.
+    checkpoint = json.loads((tmp_path / "tuned/model/tokenizer.json").read_text())
+    assert checkpoint == CUT_TOKENIZER
+
+
+@pytest.mark.parametrize(
+    "changes, said",
+    [
+        ({"ok": False, "reason": "boom"}, "the reference stopped: boom"),
+        ({"max_seq_length": 128}, "max_seq_length 128, not the model's 512"),
+        ({"rows": 2}, "embedded 2 texts, not 3"),
+        ({"long": {"text": "x", "tokens": 130}}, "long input is 130 tokens"),
+        ({"long": {"text": "x", "tokens": 600}}, "long input is 600 tokens"),
+        ({"over": {"text": "x", "tokens": 512}}, "not more than 512"),
+        ({"over": {"tokens": 600}}, "no long inputs' texts"),
+    ],
+)
+def test_a_reference_that_cannot_stand_for_the_checkpoint_stops_the_export(
+    export, tmp_path, changes, said
+):
+    export.reference_changes = changes
+    result = _export(tmp_path, recipes=("fp32",))
+    assert result.outcome is Outcome.FAILED and export.specs == []
+    checks = {c.name: c for c in result.checks.checks}
+    assert said in checks[embedding_encoder.REFERENCE_CHECK].detail
+    assert result.folders == {}
+
+
+def test_a_long_input_the_file_cuts_is_not_published(export, tmp_path):
+    cut = _inputs("litertlm")
+    cut["long"] = {"tokens": None, "cos": 0.92, "within": False}
+    cut["over"] = {"tokens": None, "refused": None}
+    export.record_changes = {"fp32": {"parity": {"inputs": cut}}}
+    result = _export(tmp_path, "litertlm", recipes=("fp32", "fp16"))
+    assert result.outcome is Outcome.FAILED and sorted(result.folders) == ["fp16"]
+    checks = {c.name: c for c in result.checks.checks}
+    assert "cuts or garbles a long input" in checks["embedding litertlm parity fp32"].detail
+
+
+def test_litert_parity_runs_on_the_threads_verify_runs_litert_on(export, tmp_path, monkeypatch):
+    asked: list[Any] = []
+
+    def threads(requested: int | None) -> Any:
+        asked.append(requested)
+        return types.SimpleNamespace(used=1)
+
+    monkeypatch.setattr(embedding_encoder.devices, "runtime_cpu_threads", threads)
+    result = _export(tmp_path, "litertlm", recipes=("fp32",))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert export.specs[0]["cpu_threads"] == 1 and asked == [embedding_encoder.REFERENCE_THREADS]
+
+
+def test_the_litert_script_runs_the_engine_on_the_threads_it_is_given():
+    source = embedding_encoder.export_script("litertlm")
+    assert "thread_count=4" not in source
+    assert "litert_lm.Backend.CPU(thread_count=threads)" in source
+
+
+# -- the tokenizer files ---------------------------------------------------------------------
+
+
+def _cut_checkpoint(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "tokenizer.json").write_text(json.dumps(CUT_TOKENIZER))
+    (folder / "tokenizer_config.json").write_text(
+        json.dumps({"model_max_length": 128, "do_lower_case": True})
+    )
+    (folder / "vocab.txt").write_text("[PAD]\n[CLS]\n")
+    return folder
+
+
+def test_the_tokenizer_is_written_uncut_at_the_models_length(tmp_path):
+    source = _cut_checkpoint(tmp_path / "ckpt")
+    assert embedding_tokenizer.cut_problem(source, 512) is not None
+    written = embedding_tokenizer.write_uncut(source, tmp_path / "out", 512)
+    assert written == ["tokenizer.json", "tokenizer_config.json", "vocab.txt"]
+    shipped = json.loads((tmp_path / "out" / "tokenizer.json").read_text())
+    assert shipped == CUT_TOKENIZER | {"truncation": None, "padding": None}
+    config = json.loads((tmp_path / "out" / "tokenizer_config.json").read_text())
+    assert config == {"model_max_length": 512, "do_lower_case": True}
+    assert (tmp_path / "out" / "vocab.txt").read_text() == "[PAD]\n[CLS]\n"
+    assert embedding_tokenizer.cut_problem(tmp_path / "out", 512) is None
+    # The source is left alone; written over itself, it is uncut in place.
+    assert json.loads((source / "tokenizer.json").read_text()) == CUT_TOKENIZER
+    embedding_tokenizer.write_uncut(source, source, 512)
+    assert embedding_tokenizer.cut_problem(source, 512) is None
+    assert (source / "vocab.txt").read_text() == "[PAD]\n[CLS]\n"
+
+
+@pytest.mark.parametrize(
+    "tokenizer, config, said",
+    [
+        ({"truncation": {"max_length": 128}, "padding": None}, None, "truncates"),
+        ({"truncation": None, "padding": {"strategy": "BatchLongest"}}, None, "pads"),
+        ({"truncation": None, "padding": None}, {"model_max_length": 128}, "model_max_length 128"),
+        ({"truncation": None, "padding": None}, {}, "model_max_length None"),
+        (["not", "an", "object"], None, "not a JSON object"),
+        (None, None, "could not be read"),
+    ],
+)
+def test_a_tokenizer_that_would_cut_a_text_is_named(tmp_path, tokenizer, config, said):
+    if tokenizer is not None:
+        (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    if config is not None:
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
+    problem = embedding_tokenizer.cut_problem(tmp_path, 512)
+    assert problem is not None and said in problem, problem
+
+
+def test_writing_a_tokenizer_from_a_folder_without_one_is_refused(tmp_path):
+    with pytest.raises(embedding_tokenizer.TokenizerFileError, match="no tokenizer.json"):
+        embedding_tokenizer.write_uncut(tmp_path, tmp_path / "out", 512)
+    (tmp_path / "tokenizer.json").write_text("{")
+    with pytest.raises(embedding_tokenizer.TokenizerFileError, match="could not be read"):
+        embedding_tokenizer.write_uncut(tmp_path, tmp_path / "out", 512)
+
+
+# -- verify ----------------------------------------------------------------------------------
+
+
+def test_the_encoder_reference_runs_at_the_length_it_is_given(fake, tmp_path):
+    assert '    st.max_seq_length = spec["max_seq_length"]\n' in ENCODER_REFERENCE_SCRIPT
+    assert "st.max_seq_length = spec" not in REFERENCE_SCRIPT
+    result = _verify(_bge_setup(tmp_path))
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    assert fake.specs["reference"]["max_seq_length"] == 512
+
+
+def test_an_embeddinggemma_2_reference_is_given_no_length(fake, tmp_path):
+    assert _verify(_setup(tmp_path)).status is Status.PASSED
+    assert "max_seq_length" not in fake.specs["reference"]
+
+
+def test_onnx_ids_other_than_the_checkpoints_fail_the_run(fake, tmp_path):
+    fake.onnx_ids_differ = 1
+    s = _bge_setup(tmp_path, "onnx")
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    detail = _checks(result.manifest)["candidate embeddings"]["detail"]
+    assert "for 335 of 336 texts only" in detail and ("candidate", envs.ONNX_RUNTIME.name) not in (
+        fake.runs
+    )
+
+
+def _onnx_folder(tmp_path: Path, fake: Any) -> Any:
+    s = _bge_setup(tmp_path, "onnx")
+    (s.model.parent / "tokenizer.json").write_text(json.dumps({"truncation": None}))
+    (s.model.parent / "vocab.txt").write_text("[PAD]\n")
+    _export_report(
+        s.model.parent,
+        "model.onnx",
+        checkpoint={
+            "sha256": hash_file(s.reference / "model.safetensors"),
+            "decision_sha256": None,
+        },
+    )
+    return s
+
+
+def test_an_onnx_folder_whose_files_are_its_reports_passes(fake, tmp_path):
+    s = _onnx_folder(tmp_path, fake)
+    result = _verify(s)
+    assert result.status is Status.PASSED, result.manifest["checks"]
+
+
+@pytest.mark.parametrize(
+    "change, said",
+    [
+        (lambda folder: (folder / "tokenizer.json").write_text("{}"), "it was changed"),
+        (lambda folder: (folder / "vocab.txt").write_text("[UNK]\n"), "it was changed"),
+        (lambda folder: (folder / "vocab.txt").unlink(), "there is no"),
+    ],
+)
+def test_an_onnx_folder_whose_tokenizer_was_changed_is_refused(fake, tmp_path, change, said):
+    s = _onnx_folder(tmp_path, fake)
+    change(s.model.parent)
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    assert said in _checks(result.manifest)["candidate embeddings"]["detail"]
+    assert fake.runs == []
+
+
+def test_an_onnx_report_without_the_tokenizers_digest_is_refused(fake, tmp_path):
+    s = _onnx_folder(tmp_path, fake)
+    report = json.loads((s.model.parent / REPORT_NAME).read_text())
+    del report["files"]["tokenizer.json"]
+    (s.model.parent / REPORT_NAME).write_text(json.dumps(report))
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    assert "records no sha256 of the tokenizer.json" in json.dumps(result.manifest["checks"])
+
+
+def test_a_report_of_another_format_than_the_files_is_refused(fake, tmp_path):
+    s = _onnx_folder(tmp_path, fake)
+    report = json.loads((s.model.parent / REPORT_NAME).read_text())
+    (s.model.parent / REPORT_NAME).write_text(json.dumps(report | {"format": "litertlm"}))
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    assert "records a litertlm file, and" in json.dumps(result.manifest["checks"])
+
+
+def test_convert_facts_carry_an_export_reports_file_digests(tmp_path):
+    (tmp_path / "model.onnx").write_bytes(b"graph")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    _export_report(tmp_path, "model.onnx")
+    facts, _ = convert_facts(tmp_path / "model.onnx")
+    assert facts is not None
+    assert facts.files == {
+        "model.onnx": hash_file(tmp_path / "model.onnx").removeprefix("sha256:"),
+        "tokenizer.json": hash_file(tmp_path / "tokenizer.json").removeprefix("sha256:"),
+    }
+
+
+def _onnx_engine(monkeypatch, tmp_path, rows: list[list[int]], backend: str = "cpu") -> Any:
+    """ONNX_ENGINE_SCRIPT's main on a fake onnxruntime that records what it is fed."""
+    fed: list[dict[str, Any]] = []
+
+    class Session:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def get_providers(self) -> list[str]:
+            return ["WebGpuExecutionProvider"] if backend == "gpu" else ["CPUExecutionProvider"]
+
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            fed.append(feeds)
+            return [np.ones((1, 4))]
+
+    ort = types.ModuleType("onnxruntime")
+    ort.SessionOptions = types.SimpleNamespace  # type: ignore[attr-defined]
+    ort.InferenceSession = Session  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    space: dict[str, Any] = {"__name__": "not_main"}
+    exec(ONNX_ENGINE_SCRIPT, space)
+    space["cpu_report"] = lambda: {}
+    space["device_report"] = lambda: {}
+    (tmp_path / "ids.json").write_text(json.dumps(rows))
+    spec = {
+        "model": "m.onnx",
+        "ids": str(tmp_path / "ids.json"),
+        "backend": backend,
+        "threads": 2,
+        "output": "sentence_embedding",
+        "out": str(tmp_path / "out.npy"),
+        "report": str(tmp_path / "report.json"),
+        "profile_prefix": str(tmp_path / "profile"),
+    }
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "spec.json")])
+    return space, fed
+
+
+def test_the_onnx_engine_feeds_each_texts_ids_with_every_token_attended(monkeypatch, tmp_path):
+    rows = [[101, 7, 8, 102], [101, 9, 102]]
+    space, fed = _onnx_engine(monkeypatch, tmp_path, rows)
+    assert space["main"]() == 0
+    assert [f["input_ids"].tolist() for f in fed] == [[row] for row in rows]
+    assert [f["attention_mask"].tolist() for f in fed] == [[[1] * len(row)] for row in rows]
+    assert [f["input_ids"].dtype for f in fed] == [np.int64, np.int64]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["rows"] == 2 and report["placement"] is None
+
+
+def test_placement_counts_each_providers_operators_from_the_profile():
+    space: dict[str, Any] = {"__name__": "not_main"}
+    exec(ONNX_ENGINE_SCRIPT, space)
+
+    def event(op: str, provider: str, name: str = "_kernel_time") -> dict[str, Any]:
+        return {"cat": "Node", "name": f"n{name}", "args": {"op_name": op, "provider": provider}}
+
+    events = [
+        event("MatMul", "WebGpuExecutionProvider"),
+        event("MatMul", "WebGpuExecutionProvider"),
+        event("Shape", "CPUExecutionProvider"),
+        event("MatMul", "CPUExecutionProvider", "_fence_before"),
+        {"cat": "Session", "name": "model_run", "args": {}},
+    ]
+    placed = space["placement_of"](events)
+    assert placed == {
+        "CPUExecutionProvider": {"Shape": 1},
+        "WebGpuExecutionProvider": {"MatMul": 2},
+    }
+    assert space["off_gpu"](placed) == {}
+    moved = placed | {"CPUExecutionProvider": {"Shape": 1, "MatMulNBits": 3}}
+    assert space["off_gpu"](moved) == {"CPUExecutionProvider": {"MatMulNBits": 3}}
+
+
+@pytest.mark.parametrize(
+    "placed, refused",
+    [
+        ({"WebGpuExecutionProvider": {"MatMul": 2}, "CPUExecutionProvider": {"Shape": 1}}, False),
+        ({"WebGpuExecutionProvider": {"Add": 2}, "CPUExecutionProvider": {"MatMul": 1}}, True),
+        ({"CPUExecutionProvider": {"Add": 1}}, True),
+    ],
+)
+def test_a_gpu_run_with_a_weight_operator_off_webgpu_is_refused(
+    monkeypatch, tmp_path, placed, refused
+):
+    space, fed = _onnx_engine(monkeypatch, tmp_path, [[101, 102]], backend="gpu")
+    space["session_for"] = lambda ort, spec, options=None: sys.modules[
+        "onnxruntime"
+    ].InferenceSession()
+    space["placement"] = lambda ort, spec, row: placed
+    code = space["main"]()
+    report = json.loads((tmp_path / "report.json").read_text())
+    if refused:
+        assert code == space["REFUSED_EXIT"] and "ran weight operators elsewhere" in report["error"]
+        assert fed == []
+    else:
+        assert code == 0 and report["placement"] == placed
+
+
+def test_a_bge_onnx_gpu_run_records_where_its_nodes_ran(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    fake.gpu_device = GPU_WORKED
+    s = _bge_setup(tmp_path, "onnx")
+    result = _verify(s, backend="gpu")
+    assert result.status is Status.PASSED, result.manifest["checks"]
+    engine = result.manifest["measurements"]["candidate"]["engine"]
+    assert engine["placement"] == {"WebGpuExecutionProvider": {"MatMul": 96}}
+    assert fake.specs["candidate"]["profile_prefix"].endswith("candidate-placement")
+    assert any(
+        "every MatMul and MatMulNBits ran on it" in n for n in result.manifest["limitations"]
+    )
+
+
+# -- the family's name in every message ------------------------------------------------------
+
+
+@pytest.mark.parametrize("model", [BGE, EMBEDDING_GEMMA_2.model])
+def test_prepare_names_the_embedding_model_it_refuses_a_decision_for(model):
+    from litetune import prepare
+
+    ranking = types.SimpleNamespace(type="ranking", none_option=None)
+    said = prepare.embedding_decision_refusal(cast(Any, ranking), model)
+    assert said is not None and f". {model} is trained for a choice question" in said
+    assert (prepare.IMAGE_RECIPE_TOO in said) is (model != BGE)
+    abstains = types.SimpleNamespace(type="choice", none_option="other")
+    none = prepare.embedding_decision_refusal(cast(Any, abstains), model)
+    assert none is not None and (prepare.IMAGE_RECIPE_TOO in none) is (model != BGE)
+    assert prepare.EMBEDDING_NOT_A_DECISION.format(model=model).startswith(f"{model} is trained")
+
+
+def test_embeddinggemma_2s_refusals_read_as_they_did():
+    from litetune import prepare
+
+    ranking = types.SimpleNamespace(type="ranking", none_option=None)
+    assert prepare.embedding_decision_refusal(cast(Any, ranking)) == (
+        "the decision is a ranking question. google/embeddinggemma-2 is trained for a choice "
+        "question only: the text recipe was measured on that type, the image recipe follows the "
+        "same rule, and it is the one flutter_edge_ai's embedding decider answers"
+    )
+
+
+def test_prepare_refuses_non_decision_rows_naming_bge(tmp_path):
+    from litetune import prepare
+
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps({"prompt": "a", "completion": "b"}) + "\n")
+    with pytest.raises(prepare.PrepareError) as raised:
+        prepare.prepare(
+            prepare.PrepareRequest(
+                data=rows, output_dir=tmp_path / "out", context_length=512, base_model=BGE
+            )
+        )
+    assert str(raised.value).startswith(f"{BGE} is trained by litetune on a decision only")
+
+
+# -- the scripts' long inputs ----------------------------------------------------------------
+
+
+def test_the_onnx_script_embeds_the_long_input_whole_and_records_the_refusal():
+    run_inputs = _script_space("onnx")["run_inputs"]
+    fed: list[Any] = []
+
+    class Session:
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            fed.append(feeds)
+            if feeds["input_ids"].shape[1] > 4:
+                raise RuntimeError("invalid expand shape")
+            return [np.array([[0.0, 1.0]])]
+
+    class Shipped:
+        def encode(self, text: str) -> Any:
+            return types.SimpleNamespace(ids=[101, *range(len(text.split())), 102])
+
+    spec = {"prefix": "p: ", "reference": {"long_text": "a", "over_text": "a b c d e"}}
+    checks = run_inputs(
+        np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 0, 1, 102], 0.99
+    )
+    assert checks["long"] == {"tokens": 4, "cos": 1.0, "within": True, "ids_as_reference": True}
+    assert checks["over"] == {"tokens": 8, "refused": "RuntimeError: invalid expand shape"}
+    assert fed[0]["attention_mask"].tolist() == [[1, 1, 1, 1]]
+    other = run_inputs(np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 102], 0.99)
+    assert other["long"]["ids_as_reference"] is False
+
+
+def test_the_onnx_script_records_an_input_past_the_model_it_embedded():
+    run_inputs = _script_space("onnx")["run_inputs"]
+
+    class Session:
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            return [np.array([[1.0, 0.0]])]
+
+    class Shipped:
+        def encode(self, text: str) -> Any:
+            return types.SimpleNamespace(ids=[101, 102])
+
+    spec = {"prefix": "", "reference": {"long_text": "a", "over_text": "b"}}
+    checks = run_inputs(np, Session(), Shipped(), spec, np.array([0.0, 1.0]), [101, 102], 0.99)
+    assert checks["over"]["refused"] is None
+    assert checks["long"]["within"] is False and checks["long"]["cos"] == 0.0
+
+
+def _fake_litert_lm(monkeypatch, refuses: bool) -> list[Any]:
+    calls: list[Any] = []
+
+    class Engine:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            calls.append(("engine", kwargs))
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        def compute_embedding(self, text: str, options: Any) -> Any:
+            calls.append(text)
+            if refuses and text.endswith("past"):
+                raise RuntimeError("INVALID_ARGUMENT: too long")
+            return types.SimpleNamespace(embedding=[0.0, 1.0])
+
+    class Backend:
+        @staticmethod
+        def CPU(**kwargs: Any) -> Any:  # noqa: N802 -- the runtime's name
+            return ("cpu", kwargs)
+
+    module = types.ModuleType("litert_lm")
+    module.EmbeddingEngine = Engine  # type: ignore[attr-defined]
+    module.Backend = Backend  # type: ignore[attr-defined]
+    module.EmbeddingOptions = lambda **kw: kw  # type: ignore[attr-defined]
+    module.InputOverflowStrategy = types.SimpleNamespace(ERROR="ERROR")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "litert_lm", module)
+    return calls
+
+
+@pytest.mark.parametrize("threads, backend", [(1, {"thread_count": 1}), (None, {})])
+def test_the_bundle_runs_on_the_threads_given_and_must_refuse_the_input_past_it(
+    monkeypatch, tmp_path, threads, backend
+):
+    calls = _fake_litert_lm(monkeypatch, refuses=True)
+    run_bundle = _script_space("litertlm")["run_bundle"]
+    spec = {
+        "cpu_threads": threads,
+        "signatures": [16, 512],
+        "prefix": "p: ",
+        "reference": {"long_text": "long", "over_text": "past"},
+    }
+    got, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+    assert got.tolist() == [[0.0, 1.0]]
+    engine = calls[0][1]
+    assert engine["backend"] == ("cpu", backend) and engine["max_input_length"] == 512
+    assert calls[1:] == ["p: a", "p: long", "p: past"]
+    assert checks["long"]["within"] is True
+    assert checks["over"]["refused"] == "RuntimeError: INVALID_ARGUMENT: too long"
+
+
+def test_a_bundle_that_embeds_the_input_past_the_model_is_recorded_so(monkeypatch, tmp_path):
+    _fake_litert_lm(monkeypatch, refuses=False)
+    run_bundle = _script_space("litertlm")["run_bundle"]
+    spec = {
+        "cpu_threads": 1,
+        "signatures": [512],
+        "prefix": "",
+        "reference": {"long_text": "long", "over_text": "past"},
+    }
+    _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+    assert checks["over"]["refused"] is None
+
+
+def test_the_bundle_packs_the_tokenizer_convert_ships_not_the_checkpoints():
+    source = embedding_encoder.export_script("litertlm")
+    assert 'tokenizer_json = Path(spec["tokenizer"]) / "tokenizer.json"' in source
+    assert 'Path(spec["model"]) / "tokenizer.json"' not in source
+    assert 'AutoTokenizer.from_pretrained(spec["tokenizer"])' in source
+
+
+def test_the_onnx_script_records_the_padded_batch_and_the_long_inputs_for_the_verdict():
+    source = embedding_encoder.export_script("onnx")
+    assert 'check["padded"] = padded_check(np, batch, got)' in source
+    assert 'check["inputs"] = phase("inputs", lambda: run_inputs(' in source
+
+
+def test_the_webgpu_library_is_registered_once_for_both_sessions(monkeypatch):
+    registered: list[str] = []
+    devices: list[Any] = []
+
+    def register(name: str, path: str) -> None:
+        if registered:
+            raise RuntimeError("EP library is already registered")
+        registered.append(name)
+        devices.append(types.SimpleNamespace(ep_name=name))
+
+    class Options:
+        def add_provider_for_devices(self, found: Any, settings: Any) -> None:
+            assert found == devices
+
+    ort = types.SimpleNamespace(
+        SessionOptions=Options,
+        register_execution_provider_library=register,
+        get_ep_devices=lambda: list(devices),
+        InferenceSession=lambda model, options: ("session", model),
+    )
+    plugin = types.ModuleType("onnxruntime_ep_webgpu")
+    plugin.get_ep_name = lambda: "WebGpuExecutionProvider"
+    plugin.get_library_path = lambda: "lib.dylib"
+    monkeypatch.setitem(sys.modules, "onnxruntime_ep_webgpu", plugin)
+    space: dict[str, Any] = {"__name__": "not_main"}
+    exec(ONNX_ENGINE_SCRIPT, space)
+    spec = {"backend": "gpu", "model": "m.onnx"}
+    assert space["session_for"](ort, spec) == ("session", "m.onnx")
+    assert space["session_for"](ort, spec, Options()) == ("session", "m.onnx")
+    assert registered == ["WebGpuExecutionProvider"]

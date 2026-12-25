@@ -643,7 +643,8 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
 
 - **`.litertlm`**: LiteRT-LM's generic embedding model, read by its `EmbeddingEngine`: a token
   table, a text encoder with a signature for each input length 16, 32, 64, 128, 256 and 512, and
-  the checkpoint's `tokenizer.json`. Exported by litert-torch and packed by the LiteRT-LM
+  the checkpoint's `tokenizer.json` with no truncation; the bundle's input limit is 512 tokens,
+  and the engine refuses a longer text. Exported by litert-torch and packed by the LiteRT-LM
   builder in the `export` environment. The recipes are the language models' own:
   `weight_only_wf16_afp32` (fp16), `dynamic_wi8_afp32` (int8) and `dynamic_wi4b32_afp32`
   (int4), the token table included. int4's encoder weights are GPTQ's, computed
@@ -653,18 +654,24 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
   `attention_mask` to `sentence_embedding` with the CLS pooling and the normalisation in the
   graph, exported by `torch.onnx` at opset 18. fp16 stores the larger initializers in float16
   read through a Cast, so every operator still computes in float32; int8 and int4 write each
-  weight's MatMul as `MatMulNBits` in blocks of 32 (int4 rounded to nearest). The token table
+  weight's MatMul as `MatMulNBits` in blocks of 32 (int4 rounded to nearest). The tokenizer files
+  carry no truncation and a `model_max_length` of 512: a longer text gives more ids than the
+  graph has positions, and onnxruntime refuses it. The token table
   stays float32 in int8, so that file is larger than fp16's. It is not an onnxruntime-genai
   folder: there is no `genai_config.json`, and it runs on onnxruntime alone.
-- **Parity, before writing**: each precision embeds 256 held-out texts against the float
-  checkpoint and is kept only when the least cosine clears 0.9999 (fp32), 0.999 (fp16), 0.99
-  (int8) or 0.9 (int4); the ONNX graph is also run on a right-padded batch of 8 against each
-  text alone, held to the same floor.
+- **Parity, before writing**: each precision embeds 256 held-out texts against
+  sentence-transformers' vectors of the float checkpoint and is kept only when every vector is
+  finite with a norm above zero and the least cosine clears 0.9999 (fp32), 0.999 (fp16), 0.99
+  (int8) or 0.9 (int4). Each file also embeds the held-out texts joined to 300 tokens or more,
+  held to the same floor against sentence-transformers' vector of the whole text, and must
+  refuse them joined to 600 or more; the ONNX graph is also run on a right-padded batch of 8
+  against each text alone, held to the same floor. A file is refused unless all 72 encoder
+  weights are in its precision's type (float32, float16, 8-bit or 4-bit).
 - **Refused**: `--npu`, `--calibration-data` and the language-model flags of each format, with
   the reason.
 
-On banking77 the files are 135,987,200, 70,200,556, 40,419,328 and 21,807,104 bytes as
-`.litertlm` and 132,989,151, 66,657,978, 71,953,352 and 36,145,379 as ONNX, fp32 to int4
+On banking77 the files are 135,987,200, 70,200,461, 40,419,328 and 21,807,104 bytes as
+`.litertlm` and 132,988,974, 66,657,801, 71,953,175 and 36,145,202 as ONNX, fp32 to int4
 ([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
 
 ## LoRA files on one base

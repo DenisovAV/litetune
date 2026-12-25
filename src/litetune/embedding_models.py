@@ -67,6 +67,9 @@ class EmbeddingFamily:
     eos_token_id: int | None = None
     pad_token_id: int | None = None
     license: str = ""
+    # The torch device the text recipe was measured on (MEASUREMENTS.md, the family's section):
+    # `tune` says so when a run trains on another.
+    recipe_device: str = "cpu"
 
     @property
     def exported(self) -> bool:
@@ -112,6 +115,7 @@ BGE_SMALL_EN_V15: Final = EmbeddingFamily(
     eos_token_id=102,
     pad_token_id=0,
     license="MIT",
+    recipe_device="mps",
 )
 
 FAMILIES: Final[tuple[EmbeddingFamily, ...]] = (EMBEDDING_GEMMA_2, BGE_SMALL_EN_V15)
