@@ -21,8 +21,8 @@ meet. Each is answered here in the template text alone, with nothing an app has 
   one-character `old`, the only kind these templates pass; `STRING` writes a float through
   `tojson`, which is Python's `str` for floats outside [1e15, 1e16).
 - **`'text' in a_string` is always false** (minja.hpp:1985-1988, `Value::contains` 544-557), so
-  Qwen's `'</think>' in content` never strips a think block. No macro reaches an operator:
-  `in_by_split` writes each such test as `split` does it.
+  Qwen's and MiniCPM5's `'</think>' in content` never strips a think block. No macro reaches an
+  operator: `in_by_split` writes each such test as `split` does it.
 
 Measured 2026-12-25 on the templates of Qwen2.5-0.5B-Instruct, Qwen3-0.6B, Qwen3.5-0.8B,
 LFM2-700M, LFM2.5-350M, litetune's LFM2.5-VL template and FunctionGemma-270m-it, with 0, 1 and
@@ -34,6 +34,12 @@ transformers through the checkpoint's, and encoded to the same ids; the same tem
 transformers gave the checkpoint's text unchanged (lora_project/measurements/
 2026-12-25-onnx-every-family/toolpath/). `convert onnx` checks the folder it writes the same way
 (`TOOL_CASES`), so a template this does not hold for is not published.
+
+Without declarations, measured the same day over the three conversations of `PLAIN_CASES` on
+gemma-3-270m-it, granite-4.1-3b, MiniCPM5-1B, Qwen2.5-0.5B-Instruct, Qwen3.5-0.8B and
+FunctionGemma folders: every one rendered as transformers renders it, text and ids, MiniCPM5's
+only once its `in` tests were written by `split` (2 of 3 before: the think block of an earlier
+turn was kept); `convert onnx` renders them for every family.
 """
 
 from __future__ import annotations
@@ -99,7 +105,7 @@ PRELUDES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "lfm2.5-vl": (REPLACE, STRING),
     }
 )
-REWRITES_IN: Final = frozenset({"qwen-3", "qwen-3.5"})
+REWRITES_IN: Final = frozenset({"qwen-3", "qwen-3.5", "minicpm5"})
 
 
 def folder_template(family: str | None, text: str) -> tuple[str, list[str]] | None:
@@ -218,3 +224,16 @@ TOOL_CASES: Final = tuple(
     for tools in ([TOOL_DECLARATIONS[0]], list(TOOL_DECLARATIONS))
     for messages, gen in TOOL_CONVERSATIONS
 )
+# The conversations every family's folder is rendered both ways with, no declarations: the ones
+# above without a call or a tool turn, which every family's template takes.
+PLAIN_CASES: Final = tuple(
+    {"messages": messages, "tools": None, "add_generation_prompt": gen}
+    for messages, gen in TOOL_CONVERSATIONS
+    if not any(turn["role"] == "tool" or "tool_calls" in turn for turn in messages)
+)
+
+
+def probe_cases(tool_path: bool) -> list[dict[str, Any]]:
+    """What `convert onnx`'s probe renders both ways beside its one message: `PLAIN_CASES`,
+    and `TOOL_CASES` for a family with a tool path."""
+    return [*PLAIN_CASES, *(TOOL_CASES if tool_path else ())]

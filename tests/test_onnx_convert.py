@@ -188,9 +188,9 @@ class FakeRun:
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.probe_specs.append(spec)
         answer = OK_PROBE if self.probe_answer is None else self.probe_answer
-        if self.probe_answer is None and spec.get("tool_cases"):
-            n = len(spec["tool_cases"])
-            answer = {**answer, "tool_cases": {"same": n, "n": n, "first_difference": None}}
+        if self.probe_answer is None and spec.get("conversations"):
+            n = len(spec["conversations"])
+            answer = {**answer, "conversations": {"same": n, "n": n, "first_difference": None}}
         if self.probe_writes and self.probe_returncode >= 0:
             Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, self.probe_returncode, "", "")
@@ -910,7 +910,7 @@ def test_a_functiongemma_trained_on_declarations_is_built_with_tools_kept_raw(ru
         assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == written[0]
     assert run.probe_specs
     for spec in run.probe_specs:
-        assert len(spec["tool_cases"]) == len(onnx_templates.TOOL_CASES)
+        assert spec["conversations"] == onnx_templates.probe_cases(True)
 
 
 def test_a_functiongemma_named_by_base_model_is_built(run, tmp_path):
@@ -923,7 +923,9 @@ def test_a_family_without_a_tool_path_is_probed_without_declarations(run, tmp_pa
     result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
     assert result.outcome is Outcome.PASSED, _checks(result)
     assert run.probe_specs
-    assert all(spec.get("tool_cases") is None for spec in run.probe_specs)
+    for spec in run.probe_specs:
+        assert spec["conversations"] == onnx_templates.probe_cases(False)
+        assert all(case["tools"] is None for case in spec["conversations"])
 
 
 def test_a_lora_adapter_directory_is_refused(run, tmp_path):
@@ -1439,16 +1441,16 @@ def test_the_probe_script_says_an_import_it_could_not_make(tmp_path):
 
 
 def test_a_folder_that_renders_every_tool_case_alike_passes():
-    got = {**OK_PROBE, "tool_cases": {"same": 10, "n": 10, "first_difference": None}}
+    got = {**OK_PROBE, "conversations": {"same": 10, "n": 10, "first_difference": None}}
     assert probe_verdict("p", got).outcome is Outcome.PASSED
 
 
 def test_a_folder_that_renders_one_tool_case_otherwise_is_not_published():
     first = {"case": 3, "hf": "a", "og": "b"}
-    got = {**OK_PROBE, "tool_cases": {"same": 9, "n": 10, "first_difference": first}}
+    got = {**OK_PROBE, "conversations": {"same": 9, "n": 10, "first_difference": first}}
     check = probe_verdict("p", got)
     assert check.outcome is Outcome.FAILED
-    assert "1 of 10 conversations with declarations" in check.detail
+    assert "1 of 10 conversations otherwise" in check.detail
     assert check.observed == {"first_difference": first}
 
 
@@ -1464,7 +1466,7 @@ def test_a_folder_that_renders_one_tool_case_otherwise_is_not_published():
     ],
 )
 def test_a_tool_case_answer_that_does_not_count_is_not_a_verdict(tools):
-    assert probe_verdict("p", {**OK_PROBE, "tool_cases": tools}).outcome is Outcome.UNCHECKED
+    assert probe_verdict("p", {**OK_PROBE, "conversations": tools}).outcome is Outcome.UNCHECKED
 
 
 # ---------------------------------------------------------------------------

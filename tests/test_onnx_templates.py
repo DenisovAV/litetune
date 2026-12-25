@@ -108,13 +108,14 @@ def test_functiongemma_gets_the_marker_that_keeps_tools_raw():
     assert "tool.function" in got[0]
 
 
-@pytest.mark.parametrize("family", ["qwen-2.5", "granite-4.1", "minicpm5", "gemma-3", None])
+@pytest.mark.parametrize("family", ["qwen-2.5", "granite-4.1", "gemma-3-text", None])
 def test_a_family_with_nothing_to_write_keeps_the_builders_template(family):
     assert onnx_templates.folder_template(family, "{{ '</think>' in x }}") is None
 
 
-def test_qwen3_gets_its_in_tests_written_and_no_macros():
-    got = onnx_templates.folder_template("qwen-3", "{{ '</think>' in x }}")
+@pytest.mark.parametrize("family", ["qwen-3", "minicpm5"])
+def test_qwen3_and_minicpm5_get_their_in_tests_written_and_no_macros(family):
+    got = onnx_templates.folder_template(family, "{{ '</think>' in x }}")
     assert got is not None
     written, notes = got
     assert "macro" not in written
@@ -126,3 +127,19 @@ def test_every_tool_case_declares_tools_and_ends_on_a_prompt():
     for case in onnx_templates.TOOL_CASES:
         assert case["tools"]
         assert case["add_generation_prompt"] is True
+
+
+def test_the_plain_cases_carry_no_declarations_and_no_tool_turns():
+    assert onnx_templates.PLAIN_CASES
+    for case in onnx_templates.PLAIN_CASES:
+        assert case["tools"] is None
+        assert all(t["role"] in ("system", "user", "assistant") for t in case["messages"])
+        assert all("tool_calls" not in t for t in case["messages"])
+
+
+def test_a_family_with_a_tool_path_is_probed_with_both():
+    assert onnx_templates.probe_cases(False) == list(onnx_templates.PLAIN_CASES)
+    assert onnx_templates.probe_cases(True) == [
+        *onnx_templates.PLAIN_CASES,
+        *onnx_templates.TOOL_CASES,
+    ]
