@@ -902,3 +902,46 @@ def test_a_copied_runs_split_is_still_found_beside_another_checkpoints_record(tm
         inner["model_dir"] = str(tmp_path / "A" / "model")
         (model.parent / name).write_text(json.dumps(record), encoding="utf-8")
     assert int4_gptq.calibration_source(str(model), None).path == split
+
+
+def test_gptq_and_the_tuning_render_with_the_base_models_thinking(tmp_path, monkeypatch):
+    # A folder with no record: `--base-model` Qwen3.5-4B names the thinking setting its rows are
+    # rendered with (`models.trained_thinking`), for both steps on both convert paths.
+    model = tmp_path / "custom"
+    model.mkdir()
+    qwen = "Qwen/Qwen3.5-4B"
+    expected = int4_gptq.rendering_of(str(model), None, qwen)
+    assert expected != int4_gptq.rendering_of(str(model), None)
+    seen: dict[str, dict[str, Any]] = {}
+    gptq = _gptq_weights(tmp_path)
+
+    def run_gptq(env, model_, source, work, **kwargs):
+        seen["gptq"] = kwargs
+        return gptq
+
+    def run_tune(env, model_, weights, work, **kwargs):
+        seen["tune"] = kwargs
+        return int4_gptq.unfinished("stop here")
+
+    monkeypatch.setattr(int4_tune, "probe", lambda *a, **k: None)
+    monkeypatch.setattr(int4_gptq, "run_gptq", run_gptq)
+    monkeypatch.setattr(int4_tune, "run_tune", run_tune)
+    request = export.ExportRequest(
+        model=str(model),
+        base_model=qwen,
+        output_dir=tmp_path / "out",
+        recipes=("dynamic_wi4b32_afp32",),
+        gptq=True,
+        calibration_data=_text_rows(tmp_path),
+        env=SpecEnv(),
+    )
+    request.int4_tuned_weights()
+    assert seen["gptq"]["rendering"] == expected == seen["tune"]["rendering"]
+    seen.clear()
+    onnx = OnnxExportRequest(
+        model=str(model), output_dir=tmp_path / "o", recipes=("int4-tuned",), base_model=qwen
+    )
+    onnx_convert._tuned_int4(
+        onnx, OnnxExportResult(request=onnx), EventStream(echo_json=False), {}, tmp_path / "w"
+    )
+    assert seen["gptq"]["rendering"] == expected == seen["tune"]["rendering"]

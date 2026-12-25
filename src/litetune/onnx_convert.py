@@ -1948,7 +1948,9 @@ def _tuned_int4(
         *([source.path] if source.path is not None else []),
         *int4_gptq.recorded_paths(request.model),
     ]
-    rendering = int4_gptq.rendering_of(request.model, (record or {}).get("prompt_mode"))
+    rendering = int4_gptq.rendering_of(
+        request.model, (record or {}).get("prompt_mode"), request.base_model
+    )
     gptq = int4_gptq.run_gptq(
         env,
         request.model,

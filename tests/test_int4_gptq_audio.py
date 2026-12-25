@@ -15,6 +15,7 @@ import json
 import pytest
 from llm_audio_fixtures import write_audio_checkpoint, write_wav
 from llm_image_fixtures import pin_template
+from test_int4_gptq_pictures import _GEMMA4_BASES, _picture_rows, _tuned
 
 from litetune import int4_gptq, int4_tune, llm_images, tune
 
@@ -164,3 +165,63 @@ def test_clip_rows_are_rendered_by_the_kept_template_as_training_renders_them(
     assert examples == [([1, 2], [-100, 2], {})] and soft == [1]
     assert seen["template"] == llm_images.template_file(model).read_text(encoding="utf-8")
     assert seen["audio"] is audio and seen["data_dir"] == str(tmp_path / "d")
+
+
+# -- the tuning's host side: given the clips GPTQ calibrated on -------------------------------
+
+
+class _TuneEnv:
+    name = "export-vision"
+
+    def __init__(self):
+        self.specs = []
+
+    def run(self, args, timeout=None, **kwargs):
+        import subprocess
+        from pathlib import Path
+
+        self.specs.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+        return subprocess.CompletedProcess(args, 1, "", "stopped by the test")
+
+
+def _tuning_spec(tmp_path, model, data):
+    gptq_dir = tmp_path / "gptq"
+    (gptq_dir / "checkpoint").mkdir(parents=True)
+    (gptq_dir / "gptq.json").write_text("{}", encoding="utf-8")
+    gptq = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ,
+        checkpoint=gptq_dir / "checkpoint",
+        report_path=gptq_dir / "gptq.json",
+        report={},
+        calibration=int4_gptq.calibration_source(str(model), data),
+    )
+    env = _TuneEnv()
+    weights = int4_tune.run_tune(
+        env, str(model), gptq, tmp_path / "tuned", rendering={}, device_setting=None, timeout=None
+    )
+    assert weights.unfinished
+    return env.specs[0] if env.specs else weights
+
+
+def test_the_tuning_of_an_audio_checkpoint_is_given_the_clips_gptq_calibrated_on(tmp_path):
+    model = _checkpoint(tmp_path)
+    data = _clip_rows(tmp_path, rows=20)
+    spec = _tuning_spec(tmp_path, model, data)
+    assert spec["audio"] == int4_gptq.checkpoint_audio(str(model))
+    assert spec["data_dir"] == str(data.parent)
+    assert "images" not in spec
+
+
+def test_an_audio_checkpoint_is_not_tuned_on_text_rows(tmp_path):
+    model = _checkpoint(tmp_path)
+    weights = _tuning_spec(tmp_path, model, _clip_rows(tmp_path, rows=20, text=True))
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert weights.reason
+
+
+@pytest.mark.parametrize("base", _GEMMA4_BASES)
+def test_the_tuning_of_a_gemma_4_picture_checkpoint_is_given_its_pictures(tmp_path, base):
+    model, _ = _tuned(tmp_path, base)
+    spec = _tuning_spec(tmp_path, model, _picture_rows(tmp_path, rows=20))
+    assert spec["images"] == int4_gptq.checkpoint_pictures(str(model))
+    assert spec["images"] is not None and "audio" not in spec

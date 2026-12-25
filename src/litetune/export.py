@@ -1116,7 +1116,11 @@ class ExportRequest:
             self.exporter_model,
             gptq,
             gptq.checkpoint.parent / int4_tune.WORK_NAME,
-            rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
+            # As GPTQ rendered them (`int4_weights`): `--base-model` names the family whose
+            # thinking setting a checkpoint without a record was rendered with.
+            rendering=int4_gptq.rendering_of(
+                self.model, mode if isinstance(mode, str) else None, self.base_model
+            ),
             device_setting=devices.device_setting(os.environ),
             timeout=self.gptq_timeout_s,
             events=events,
