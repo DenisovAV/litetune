@@ -188,6 +188,9 @@ class FakeRun:
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.probe_specs.append(spec)
         answer = OK_PROBE if self.probe_answer is None else self.probe_answer
+        if self.probe_answer is None and spec.get("tool_cases"):
+            n = len(spec["tool_cases"])
+            answer = {**answer, "tool_cases": {"same": n, "n": n, "first_difference": None}}
         if self.probe_writes and self.probe_returncode >= 0:
             Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, self.probe_returncode, "", "")
@@ -1104,10 +1107,10 @@ def test_one_failed_recipe_does_not_stop_the_next(run, tmp_path):
 def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_path, monkeypatch):
     real = onnx_convert._probe
 
-    def flaky(request, export, events, staging):
+    def flaky(request, export, events, staging, tools=False):
         if export.recipe == "int8":
             raise RuntimeError("something nobody expected")
-        return real(request, export, events, staging)
+        return real(request, export, events, staging, tools)
 
     monkeypatch.setattr(onnx_convert, "_probe", flaky)
     model = _checkpoint(tmp_path, _record())
@@ -1402,6 +1405,35 @@ def test_the_probe_script_says_an_import_it_could_not_make(tmp_path):
     got = json.loads(answer.read_text(encoding="utf-8"))
     assert got["ok"] is False and got["phase"] == "import" and "no og here" in got["reason"]
     assert probe_verdict("p", got).outcome is Outcome.UNCHECKED
+
+
+def test_a_folder_that_renders_every_tool_case_alike_passes():
+    got = {**OK_PROBE, "tool_cases": {"same": 10, "n": 10, "first_difference": None}}
+    assert probe_verdict("p", got).outcome is Outcome.PASSED
+
+
+def test_a_folder_that_renders_one_tool_case_otherwise_is_not_published():
+    first = {"case": 3, "hf": "a", "og": "b"}
+    got = {**OK_PROBE, "tool_cases": {"same": 9, "n": 10, "first_difference": first}}
+    check = probe_verdict("p", got)
+    assert check.outcome is Outcome.FAILED
+    assert "1 of 10 conversations with declarations" in check.detail
+    assert check.observed == {"first_difference": first}
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        {"same": 0, "n": 0},
+        {"same": 11, "n": 10},
+        {"same": True, "n": 1},
+        {"same": "10", "n": 10},
+        {"n": 10},
+        [10, 10],
+    ],
+)
+def test_a_tool_case_answer_that_does_not_count_is_not_a_verdict(tools):
+    assert probe_verdict("p", {**OK_PROBE, "tool_cases": tools}).outcome is Outcome.UNCHECKED
 
 
 # ---------------------------------------------------------------------------
@@ -1941,6 +1973,15 @@ def test_a_longer_path_split_across_chunks_is_named(tmp_path, monkeypatch, split
     assert onnx_convert.digest_and_search(f, [needle])[1] == [needle]
 
 
+def _engine_template(text: str) -> str:
+    """`text` as the folder of a Qwen 3.5 checkpoint carries it (`onnx_templates`)."""
+    from litetune import onnx_templates
+
+    written = onnx_templates.folder_template("qwen-3.5", text)
+    assert written is not None
+    return written[0]
+
+
 def test_a_closed_template_that_is_not_the_08bs_is_not_written(monkeypatch):
     monkeypatch.setattr(onnx_convert, "QWEN35_SMALL_TEMPLATE_SHA256", "0" * 64)
     assert onnx_convert.thinking_off_template(QWEN35_4B_TEMPLATE) is None
@@ -1952,7 +1993,9 @@ def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder
     assert result.outcome is Outcome.PASSED, result.as_dict()
     for variant in ("cpu-fp32", "webgpu-fp32"):
         folder = tmp_path / "out" / variant
-        assert (folder / "chat_template.jinja").read_bytes() == QWEN35_08B_TEMPLATE.encode()
+        assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+            QWEN35_08B_TEMPLATE
+        ).encode()
         assert "Qwen/Qwen3.5-0.8B's template byte for byte" in _detail_of(
             result, f"onnx template {variant}"
         )
@@ -1976,7 +2019,9 @@ def test_a_4b_trained_with_thinking_off_gets_the_closed_template_in_every_folder
 def test_a_template_not_the_4bs_bytes_is_left_to_the_probe(run, tmp_path, written):
     run.on_build = lambda out: (out / "chat_template.jinja").write_bytes(written)
     result = run_onnx_export(_request(_qwen35_4b(tmp_path), tmp_path, recipes=("fp32",)))
-    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == written
+    assert (tmp_path / "out" / "cpu-fp32" / "chat_template.jinja").read_bytes() == (
+        _engine_template(written.decode("utf-8")).encode("utf-8")
+    )
     assert "onnx template cpu-fp32" not in _checks(result)
 
 
@@ -1996,7 +2041,9 @@ def test_a_4b_trained_with_thinking_on_keeps_the_builders_template(run, tmp_path
     )
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
     folder = tmp_path / "out" / "cpu-fp32"
-    assert (folder / "chat_template.jinja").read_bytes() == QWEN35_4B_TEMPLATE.encode()
+    assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+        QWEN35_4B_TEMPLATE
+    ).encode()
     assert "onnx template cpu-fp32" not in _checks(result)
 
 
@@ -2013,7 +2060,9 @@ def test_a_checkpoint_trained_with_its_thinking_unset_keeps_the_builders_templat
     )
     result = run_onnx_export(_request(model, tmp_path, recipes=("fp32",)))
     folder = tmp_path / "out" / "cpu-fp32"
-    assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == QWEN35_4B_TEMPLATE
+    assert (folder / "chat_template.jinja").read_bytes() == _engine_template(
+        QWEN35_4B_TEMPLATE
+    ).encode()
     assert "onnx template cpu-fp32" not in _checks(result)
 
 

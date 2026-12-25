@@ -73,7 +73,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, owned
+from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, onnx_templates, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -544,6 +544,7 @@ BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 TOKENIZER_CHECK: Final = "onnx tokenizer {recipe}"
+ENGINE_TEMPLATE_CHECK: Final = "onnx template engine {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
@@ -1811,7 +1812,8 @@ def _build_one(
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
         _close_thinking(request, export, events, staging)
-        probe = _probe(request, export, events, staging)
+        _write_template(export, events, staging, result.family)
+        probe = _probe(request, export, events, staging, has_tool_path(result.identity))
         needles = _needles(request, staging, result)
         files = _checked_files(export, events, staging, scrubbed, needles)
         report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
@@ -2173,6 +2175,45 @@ def _rewrite_tokenizer(
     )
 
 
+def has_tool_path(identity: str | None) -> bool:
+    """Whether litetune serves the checkpoint named `identity` through a tool path: its rule
+    names a wire format and the template it was measured with (`models.wire_format_for`)."""
+    return identity is not None and models.wire_format_for(identity).name is not None
+
+
+def _write_template(
+    export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
+) -> None:
+    """The folder's chat template as `onnx_templates.folder_template` writes it for `family`;
+    any other family's is left as the builder (or `_close_thinking`) wrote it. The probe then
+    renders it against the checkpoint's own through transformers."""
+    path = staging.out / CHAT_TEMPLATE
+    if not path.is_file():
+        return
+    name = ENGINE_TEMPLATE_CHECK.format(recipe=export.variant)
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {CHAT_TEMPLATE} could not be read: {exc}"),
+        )
+    written = onnx_templates.folder_template(family, text)
+    if written is None:
+        return
+    path.write_text(written[0], encoding="utf-8", newline="")
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{CHAT_TEMPLATE} written for onnxruntime-extensions' template engine: "
+            + "; ".join(written[1]),
+        ),
+    )
+
+
 def _close_thinking(
     request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
 ) -> None:
@@ -2393,6 +2434,9 @@ class ProbeSpec(TypedDict):
     answer: str
     # What the checkpoint's training handed its chat template (`models.trained_thinking`).
     enable_thinking: bool | None
+    # For a family with a tool path, `onnx_templates.TOOL_CASES`, each rendered both ways with
+    # its declarations; `None` for any other.
+    tool_cases: list[dict[str, Any]] | None
 
 
 # Where a probe stopped, and which of those are statements about the folder.
@@ -2401,7 +2445,11 @@ FOLDER_PHASES: Final = frozenset({"og_load", "og_render", "compare"})
 
 
 def _probe(
-    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    tools: bool = False,
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
     that with transformers' rendering of the checkpoint's own tokenizer."""
@@ -2414,6 +2462,7 @@ def _probe(
         "checkpoint": str(Path(request.model).absolute()),
         "answer": str(answer),
         "enable_thinking": models.trained_thinking(request.model, request.base_model),
+        "tool_cases": list(onnx_templates.TOOL_CASES) if tools else None,
     }
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     try:
@@ -2453,6 +2502,10 @@ def _probe(
             Check.unchecked(name, f"the probe exited 0 with no readable answer ({exc}): {said}"),
         )
     check = probe_verdict(name, got)
+    if spec["tool_cases"] and isinstance(got, dict) and got.get("ok") and not got.get("tool_cases"):
+        check = Check.unchecked(
+            name, "the probe's answer does not say how it rendered declarations"
+        )
     if check.outcome is not Outcome.PASSED:
         _stop(export.checks, events, check)
     _add(export.checks, events, check)
@@ -2460,6 +2513,7 @@ def _probe(
         "versions": got.get("versions"),
         "sentinel_tokens": len(got["og_ids"]),
         "rendering_matches_transformers": True,
+        **({"tool_cases_identical": got.get("tool_cases")} if spec["tool_cases"] else {}),
     }
 
 
@@ -2467,6 +2521,10 @@ def _ids(value: Any) -> bool:
     return isinstance(value, list) and all(
         isinstance(i, int) and not isinstance(i, bool) for i in value
     )
+
+
+def _count_of(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def probe_verdict(name: str, got: Any) -> Check:
@@ -2487,14 +2545,38 @@ def probe_verdict(name: str, got: Any) -> Check:
         _ids(got.get("og_ids")) and _ids(got.get("hf_ids"))
     ):
         return Check.unchecked(name, "the probe's answer does not say what it compared")
+    tools = got.get("tool_cases")
+    if tools is not None:
+        if not (
+            isinstance(tools, dict)
+            and _count_of(tools.get("same"))
+            and _count_of(tools.get("n"))
+            and 0 < tools["n"]
+            and tools["same"] <= tools["n"]
+        ):
+            return Check.unchecked(name, "the probe's answer does not say what it compared")
+        if tools["same"] != tools["n"]:
+            return Check.failed(
+                name,
+                f"onnxruntime-genai renders {tools['n'] - tools['same']} of {tools['n']} "
+                "conversations with declarations otherwise than transformers with the "
+                "checkpoint's template, text or ids; an app would send the model a prompt it was "
+                "not trained on",
+                observed={"first_difference": tools.get("first_difference")},
+            )
     if same_text is True and same_ids is True:
         versions = got.get("versions")
         version = versions.get("onnxruntime-genai") if isinstance(versions, dict) else None
         return Check.passed(
             name,
             f"onnxruntime-genai {version} loaded the folder with its execution providers cleared, "
-            "on the CPU, and rendered one message as transformers does, text and ids; nothing "
-            "ran on the provider the folder is built for, which verify measures",
+            "on the CPU, and rendered one message as transformers does, text and ids"
+            + (
+                f", and {tools['n']} conversations with declarations"
+                if isinstance(tools, dict)
+                else ""
+            )
+            + "; nothing ran on the provider the folder is built for, which verify measures",
         )
     return Check.failed(
         name,
@@ -3036,7 +3118,9 @@ def main(spec):
     og_text = phase("og_render", lambda: tok.apply_chat_template(
         messages, add_generation_prompt=True))
     og_ids = phase("og_render", lambda: [int(i) for i in tok.encode(og_text)])
+    tools = phase("og_render", lambda: tool_cases(hf, tok, spec.get("tool_cases")))
     return phase("compare", lambda: {
+        "tool_cases": tools,
         "ok": True,
         "versions": versions(),
         "same_text": og_text == hf_text,
@@ -3046,6 +3130,31 @@ def main(spec):
         "og_tail": og_text[-120:],
         "hf_tail": hf_text[-120:],
     })
+
+
+# Each case rendered by transformers through the checkpoint's template and by
+# onnxruntime-genai through the folder's, with its declarations: how many gave the same text
+# and the same ids, and the first that did not.
+def tool_cases(hf, tok, cases):
+    if not cases:
+        return None
+    same, first = 0, None
+    for i, case in enumerate(cases):
+        gen = case["add_generation_prompt"]
+        ref = hf.apply_chat_template(
+            case["messages"], tools=case["tools"], tokenize=False, add_generation_prompt=gen)
+        out = tok.apply_chat_template(
+            json.dumps(case["messages"]), tools=json.dumps(case["tools"]),
+            add_generation_prompt=gen)
+        ok = out == ref and [int(t) for t in tok.encode(out)] == [
+            int(t) for t in hf(ref, add_special_tokens=False)["input_ids"]]
+        same += ok
+        if not ok and first is None:
+            at = next((k for k in range(min(len(out), len(ref))) if out[k] != ref[k]),
+                      min(len(out), len(ref)))
+            first = {"case": i, "at": at, "og": out[max(0, at - 60):at + 60],
+                     "hf": ref[max(0, at - 60):at + 60]}
+    return {"same": same, "n": len(cases), "first_difference": first}
 
 
 if __name__ == "__main__":
