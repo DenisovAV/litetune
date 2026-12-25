@@ -11,26 +11,6 @@ import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('the models-page note says where the numbers are, not how they came '
-      'out', () {
-    // The owner's rule: no score and no verdict on /models. A sentence that
-    // sums up the runs ("the gap was small", "larger", "can change the
-    // answer") is a verdict, so the note only says what the cards are.
-    expect(LlmModels.measurementSummary, contains('measurements page'));
-    expect(
-      LlmModels.measurementSummary,
-      isNot(
-        matches(
-          RegExp(
-            r'\d|\b(small|large|larger|gap|cost|resolved|unresolved|'
-            r'better|worse|answer)\b',
-            caseSensitive: false,
-          ),
-        ),
-      ),
-    );
-  });
-
   test('both runtimes are named wherever the output is described', () {
     final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
     expect(names, ['LiteRT-LM', 'ONNX Runtime GenAI']);

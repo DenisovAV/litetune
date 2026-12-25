@@ -460,7 +460,6 @@ class MeasuredCards extends StatelessComponent {
     required this.page,
     required this.label,
     required this.runs,
-    this.note = const [],
     super.key,
   });
 
@@ -476,10 +475,6 @@ class MeasuredCards extends StatelessComponent {
   /// The runs, in the order the cards show them.
   final List<MeasuredRun> runs;
 
-  /// What follows the cards: the scope of the runs behind them, and where the
-  /// numbers are. Empty renders no paragraph.
-  final List<Component> note;
-
   @override
   Component build(BuildContext context) {
     return div(
@@ -488,7 +483,6 @@ class MeasuredCards extends StatelessComponent {
       [
         h2(classes: 'measured-label', [Component.text(label)]),
         div(classes: 'measured-cards', [for (final run in runs) _card(run)]),
-        if (note.isNotEmpty) p(classes: 'measured-note', note),
         for (final run in runs) _modal(run),
       ],
     );
@@ -526,10 +520,17 @@ class MeasuredCards extends StatelessComponent {
     modelTags(model, hidden: true, popover: cardPopoverId(model)),
     a(classes: 'measured-card-link', href: pagePath(page, model), [
       // The family's logo, or its maker's ([ModelLogo]), beside the name.
-      span(classes: 'measured-card-head', [
-        ModelLogo.of(model).image(classes: 'measured-card-logo'),
-        span(classes: 'measured-card-model', [Component.text(model.name)]),
-      ]),
+      // A wordmark is as wide as a name, so it goes above the name, which
+      // then keeps one line as it does beside a square logo.
+      span(
+        classes: ModelLogo.of(model).isWordmark
+            ? 'measured-card-head measured-card-head-stacked'
+            : 'measured-card-head',
+        [
+          ModelLogo.of(model).image(classes: 'measured-card-logo'),
+          span(classes: 'measured-card-model', [Component.text(model.name)]),
+        ],
+      ),
       // The badge is outside the link; this says the kind in its name.
       span(classes: 'visually-hidden', [
         Component.text(', ${ModelType.ofRun(model).spoken}'),
@@ -780,6 +781,11 @@ class MeasuredCards extends StatelessComponent {
       alignItems: AlignItems.center,
       gap: Gap.all(0.6.rem),
     ),
+    css('.measured-card-head-stacked').styles(
+      flexDirection: FlexDirection.column,
+      alignItems: AlignItems.start,
+      gap: Gap.all(0.4.rem),
+    ),
     // 32 px files shown at 24 px: a square avatar or a wordmark, its own
     // width at that height.
     css(
@@ -827,12 +833,5 @@ class MeasuredCards extends StatelessComponent {
       fontSize: 0.85.rem,
     ),
     css('.measured-card-links a').styles(color: Brand.body),
-    css('.measured-note').styles(
-      color: Brand.muted,
-      fontSize: 0.9.rem,
-      lineHeight: 1.55.em,
-      margin: Margin.only(top: 0.75.rem, bottom: Unit.zero),
-    ),
-    css('.measured-note a').styles(color: Brand.body),
   ];
 }

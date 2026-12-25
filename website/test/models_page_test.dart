@@ -76,7 +76,6 @@ List<String> _embeddingsCopy() => [
     run.what,
     for (final ran in run.runtimes) ran.target.label,
   ],
-  EmbeddingModels.summary,
 ];
 
 String _normalise(String text) =>
@@ -183,14 +182,19 @@ void main() {
     }
   });
 
-  test('both tabs caption the link under the cards the same way', () {
-    // The two halves draw the same card; the link under it is the same link
-    // in kind -- to the numbers -- and was captioned two ways.
-    expect(LlmModels.numbersLink, isNotEmpty);
-    final embeddings = File(
-      '${root.path}/website/lib/models/embedding_models.dart',
+  test('no tab puts a paragraph under its cards', () {
+    // The owner's call: what each run covered is on its model page, and the
+    // scope paragraphs under the cards repeated it at length on a phone.
+    for (final tab in ['llm', 'embedding', 'robot']) {
+      final source = File(
+        '${root.path}/website/lib/models/${tab}_models.dart',
+      ).readAsStringSync();
+      expect(source, isNot(contains('note:')), reason: tab);
+    }
+    final cards = File(
+      '${root.path}/website/lib/models/measured_cards.dart',
     ).readAsStringSync();
-    expect(embeddings, contains('LlmModels.numbersLink'));
+    expect(cards, isNot(contains('measured-note')));
   });
 
   test('no two cards on /models share a panel id', () {

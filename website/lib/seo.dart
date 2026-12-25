@@ -179,7 +179,7 @@ final String kModelsDescription =
 
 /// What the one card says: a decider fine-tuned on text or on pictures,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
-/// NPU (`EmbeddingModels.summary`).
+/// NPU (MEASUREMENTS.md, the EmbeddingGemma 2 sections).
 final String kEmbeddingsDescription =
     '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
     'decider on text or pictures, written into a .litertlm and checked '
