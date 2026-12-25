@@ -164,8 +164,9 @@ def in_by_split(text: str) -> tuple[str, int]:
                 raise UnwrittenTest(
                     f"a `not in` test minja answers otherwise: {body[start:end + 12]}"
                 )
-            if re.match(r"""\s*[~+]\s*[\w.\[\]'"]+\s+in\b""", body[end:]):
-                # `'a' ~ b in c` tests `'a' ~ b`, a string minja's `in` answers false.
+            if re.match(r"\s*[~+]", body[end:]) and re.search(r"\bin\b", body[end:]):
+                # `'a' ~ b in c` tests `'a' ~ b`, a string minja's `in` answers false; with any
+                # operand (`(b)`, `b | f`) the test is refused, as is a join an `in` follows.
                 raise UnwrittenTest(f"a test of a joined string: {body[start:end + 16]}")
             m = _IN_NAME.match(body, end)
             if m is None:

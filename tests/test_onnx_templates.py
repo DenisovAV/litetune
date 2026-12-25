@@ -370,6 +370,8 @@ def test_in_by_split_leaves_a_loop_over_a_literal_with_whitespace_control():
         "{% if role in'user' %}{% endif %}",
         "{% if 'a' ~ m.b in c %}{% endif %}",
         "{% if 'a' ~ m['k'] in c %}{% endif %}",
+        "{% if 'a' ~ (b) in c %}{% endif %}",
+        "{% if 'a' + b | lower in c %}{% endif %}",
         "{% if a >= 'x' in y %}{% endif %}",
         "{% if a <= 'x' in y %}{% endif %}",
     ],
