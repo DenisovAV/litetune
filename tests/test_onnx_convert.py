@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 from conftest import buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert
+from litetune import cli, envs, onnx_convert, onnx_templates
 from litetune.checks import Outcome
 from litetune.onnx_convert import (
     BUILDER_MODULE,
@@ -894,6 +894,38 @@ def test_a_checkpoint_this_folder_would_not_serve_as_trained_is_refused(
     assert provisions == []
 
 
+FUNCTIONGEMMA = "google/functiongemma-270m-it"
+
+
+def test_a_functiongemma_trained_on_declarations_is_built_with_tools_kept_raw(run, tmp_path):
+    record = _record(base_model=FUNCTIONGEMMA, declarations_sha256="sha256:ab")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, record), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert result.family == "functiongemma"
+    written = onnx_templates.folder_template("functiongemma", "{{ messages }}")
+    assert written is not None
+    folders = [e.folder for e in result.exports if e.folder is not None]
+    assert folders
+    for folder in folders:
+        assert (folder / "chat_template.jinja").read_text(encoding="utf-8") == written[0]
+    assert run.probe_specs
+    for spec in run.probe_specs:
+        assert len(spec["tool_cases"]) == len(onnx_templates.TOOL_CASES)
+
+
+def test_a_functiongemma_named_by_base_model_is_built(run, tmp_path):
+    model = _checkpoint(tmp_path, None)
+    result = run_onnx_export(_request(model, tmp_path, base_model=FUNCTIONGEMMA))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+
+
+def test_a_family_without_a_tool_path_is_probed_without_declarations(run, tmp_path):
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert run.probe_specs
+    assert all(spec.get("tool_cases") is None for spec in run.probe_specs)
+
+
 def test_a_lora_adapter_directory_is_refused(run, tmp_path):
     model = _checkpoint(tmp_path, _record())
     (model / "adapter_config.json").write_text("{}", encoding="utf-8")
@@ -903,7 +935,6 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
 @pytest.mark.parametrize(
     "base, said",
     [
-        ("google/functiongemma-270m-it", "Trying to access property 'name' on null!"),
         ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),

@@ -368,6 +368,10 @@ class Size:
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
+    # google/functiongemma-270m-it at 39eccb0: Gemma 3 270M's shape, named by --base-model or
+    # the checkpoint's record (its config.json says only gemma3_text). Its template is written
+    # so that onnxruntime-genai renders declarations as transformers does (`onnx_templates`).
+    Size("functiongemma", "functiongemma-270m", r"functiongemma-270m", "gemma3_text", 640, 18),
     Size("qwen-3", "Qwen3-0.6B", r"qwen-?3-0-6b", "qwen3", 1024, 28),
     Size("qwen-3", "Qwen3-1.7B", r"qwen-?3-1-7b", "qwen3", 2048, 28),
     Size("qwen-2.5", "Qwen2.5-0.5B-Instruct", r"qwen-?2-5-0-5b-instruct", "qwen2", 896, 24),
@@ -407,7 +411,7 @@ SIZES: Final[tuple[Size, ...]] = (
     Size("granite-4.1", "granite-4.1-3b", r"granite-?4-1-3b", "granite", 2560, 40),
 )
 ACCEPTED: Final = (
-    "gemma-3-270m and gemma-3-1b (Gemma 3 text), Qwen3-0.6B and Qwen3-1.7B, "
+    "gemma-3-270m and gemma-3-1b (Gemma 3 text), functiongemma-270m-it, Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
@@ -418,6 +422,7 @@ ACCEPTED: Final = (
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
     {
         "gemma-3-text": r"gemma-?3(?![\d])",
+        "functiongemma": r"functiongemma",
         "qwen-3": r"qwen-?3(?!-?5(?![\d]))(?![\d])",
         "qwen-2.5": r"qwen-?2-5",
         "lfm2.5": r"lfm-?2-5",
@@ -496,6 +501,7 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
         ),
         "minicpm5": "MEASUREMENT PENDING",
         "granite-4.1": "MEASUREMENT PENDING",
+        "functiongemma": "MEASUREMENT PENDING",
         "qwen-3.5": (
             "measured through convert onnx and verify (2026-12-23, MEASUREMENTS.md, Qwen 3.5 as "
             "ONNX folders): a Qwen3.5-0.8B, -2B and -4B each tuned on banking77, 300 held-out "
@@ -507,11 +513,6 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "functiongemma": (
-            "onnxruntime-genai 0.20.0's template engine fails on FunctionGemma's template given "
-            "tools (`Trying to access property 'name' on null!`, measured 2026-12-06), so the "
-            "tool path cannot be served from this folder"
-        ),
         "gemma3-text-unidentified": (
             "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
             "names which this is: pass --base-model"
@@ -525,6 +526,11 @@ GEMMA4_REFUSAL: Final = (
 )
 UNKNOWN_FAMILY_REFUSAL: Final = (
     f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
+)
+# A checkpoint `tune` trained with declarations, of a family whose calls litetune does not read.
+TOOLS_RECORD_REFUSAL: Final = (
+    "the checkpoint records tool declarations, and litetune reads no calls of {family}: an "
+    "app could not be handed what the model was trained to call"
 )
 # A family litetune has a rule for (Granite 4.1, say), but not on this path.
 NO_ONNX_RULE_REFUSAL: Final = (
@@ -1262,12 +1268,6 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
             "the checkpoint records that `tune` delivered an adapter; convert onnx builds a "
             "whole checkpoint"
         )
-    if record.get("declarations_sha256"):
-        return (
-            "the checkpoint records tool declarations: onnxruntime-genai 0.20.0's template "
-            "engine failed on a template given tools (FunctionGemma's, measured 2026-12-06), and "
-            "no tool path is measured on ONNX"
-        )
     mode = record.get("prompt_mode")
     if mode is not None and mode != PromptMode.RUNTIME_RENDERED.value:
         return (
@@ -1460,6 +1460,8 @@ def run_onnx_export(
     refused = family_refusal(result.family, identity)
     if refused:
         return _refuse(result, events, refused)
+    if (record or {}).get("declarations_sha256") and not has_tool_path(identity):
+        return _refuse(result, events, TOOLS_RECORD_REFUSAL.format(family=result.family))
     size = size_of(identity)
     assert size is not None
     refused = config_refusal(model, size)

@@ -1239,7 +1239,7 @@ def build_backends(
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
-        return _onnx_backends(request, pictures)
+        return _onnx_backends(request, pictures, rendered)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1398,11 +1398,17 @@ def _npu_backends(request: VerifyRequest, declarations: list | None) -> BackendP
     )
 
 
-def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None) -> BackendPair:
+def _onnx_backends(
+    request: VerifyRequest,
+    pictures: PictureInputs | None = None,
+    declarations: list | None = None,
+) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
     (`onnx_verify`); the reference as on every path. Rows with a picture: the reference and the
     rendering check's tokenizer in the environment with the image processor, given the pictures
-    and the template `tune` trained with, as for a bundle; the candidate the pictures' files."""
+    and the template `tune` trained with, as for a bundle; the candidate the pictures' files.
+    `declarations`, on the tool path only: every side renders them, and the candidate's replies
+    are read as calls (`onnx_verify.OnnxToolPathBackend`)."""
     provider = onnx_convert.provider_of(Path(request.model))
     if provider is None:
         # `_onnx_refusal` refuses such a folder before any backend is built.
@@ -1410,22 +1416,37 @@ def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None
     images = pictures.images if pictures is not None else None
     template = pictures.template if pictures is not None else None
     reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
-    return BackendPair(
-        candidate=onnx_verify.OnnxTextBackend(
-            folder=Path(request.model),
+    text = onnx_verify.OnnxTextBackend(
+        folder=Path(request.model),
+        decode=request.decode,
+        provider=provider,
+        env=onnx_verify.RUNTIME_ENVS[provider],
+        images=images,
+        image_token=_folder_image_token(request) if pictures is not None else None,
+        vision_tokens=pictures.vision_tokens if pictures is not None else None,
+        reference_around=_reference_around(request)[0] if pictures is not None else None,
+        declarations=declarations,
+    )
+    candidate: GenerationBackend = (
+        onnx_verify.OnnxToolPathBackend(
+            model=Path(request.model),
+            declarations=list(declarations),
             decode=request.decode,
-            provider=provider,
-            env=onnx_verify.RUNTIME_ENVS[provider],
-            images=images,
-            image_token=_folder_image_token(request) if pictures is not None else None,
-            vision_tokens=pictures.vision_tokens if pictures is not None else None,
-            reference_around=_reference_around(request)[0] if pictures is not None else None,
-        ),
+            text=text,
+            wire=wire_format_for(request.reference).name,
+            enable_thinking=_rule_thinking(request),
+        )
+        if declarations is not None
+        else text
+    )
+    return BackendPair(
+        candidate=candidate,
         reference=HuggingFaceBackend(
             model=request.reference,
             decode=request.decode,
             env=reference_env,
             declared_prompt_mode=request.prompt_mode,
+            declarations=declarations,
             enable_thinking=_rule_thinking(request),
             stop_tokens=_reference_stop_tokens(request),
             images=images,
@@ -1440,6 +1461,7 @@ def _onnx_backends(request: VerifyRequest, pictures: PictureInputs | None = None
         rendering=onnx_verify.OnnxRenderingProbe(
             model=Path(request.model),
             reference=request.reference,
+            declarations=declarations,
             enable_thinking=_rule_thinking(request),
             reference_env=reference_env,
             images=images,
@@ -1587,15 +1609,20 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
         or (request.threads is not None and request.threads != DEFAULT_THREADS)
     ):
         return onnx_verify.DECISION_REFUSAL
-    if request.declarations is not None:
-        return onnx_verify.TOOLS_REFUSAL.format(why="--declarations was given")
     try:
         recorded = recorded_declarations_sha256(request.reference)
     except (OSError, ValueError) as exc:
         return f"the reference's litetune.json cannot be read: {exc}"
-    if recorded is not None:
-        return onnx_verify.TOOLS_REFUSAL.format(
-            why=f"{request.reference} records tool declarations ({recorded})"
+    if (request.declarations is not None or recorded is not None) and wire_format_for(
+        request.reference
+    ).name is None:
+        why = (
+            "--declarations was given"
+            if request.declarations is not None
+            else f"{request.reference} records tool declarations ({recorded})"
+        )
+        return onnx_verify.TOOLS_REFUSAL.format(why=why) + (
+            f", and litetune reads no calls of {request.reference}'s family"
         )
     return None
 
@@ -3150,8 +3177,13 @@ def _verify_artifact(
     run.manifest["measurements"]["candidate"] = candidate.as_dict()
     if npu_bundle is not None:
         _limit_npu(run, npu_bundle, pair.candidate)
-    if isinstance(pair.candidate, onnx_verify.OnnxTextBackend):
-        for text in onnx_verify.limitations(pair.candidate):
+    onnx_text = (
+        pair.candidate.text
+        if isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+        else pair.candidate
+    )
+    if isinstance(onnx_text, onnx_verify.OnnxTextBackend):
+        for text in onnx_verify.limitations(onnx_text):
             run.limitation(text)
     if pictures is not None:
         given_vision = candidate.engine.get("vision_backend")

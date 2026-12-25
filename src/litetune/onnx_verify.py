@@ -64,6 +64,7 @@ from litetune.evaluate import (
     salvage_after_kill,
 )
 from litetune.events import EventStream
+from litetune.metrics import runtime_calls, strip_reasoning
 from litetune.onnx_convert import (
     CPU_CONFIG_SOURCE,
     GENAI_CONFIG,
@@ -84,6 +85,12 @@ from litetune.rendering import (
     RenderingComparison,
     RenderingProbe,
     compare_renderings,
+)
+from litetune.toolpath import (
+    NotMeasured,
+    ToolPathBackend,
+    ToolPathRow,
+    _refuse_a_mode_with_unread_reasons,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,9 +152,25 @@ EMBEDDING_REFUSAL: Final = (
     "ONNX"
 )
 TOOLS_REFUSAL: Final = (
-    "an ONNX folder is measured on text: {why}, and onnxruntime-genai 0.20.0's template engine "
-    "failed on a template given tools (FunctionGemma's, measured 2026-12-06), so no tool path "
-    "is measured on ONNX"
+    "an ONNX folder is measured on the tool path for a family litetune reads calls of: {why}"
+)
+# Why an ONNX tool path has one decoding mode. onnxruntime-genai 0.20.0 constrains generation to a
+# grammar the application writes, a json_schema, regex or lark grammar
+# (`constrained_logits_processor.cpp:37`, `GeneratorParams.set_guidance`), and builds none from
+# the declarations; nothing is constrained unless the application sets one.
+GRAMMAR_UNAVAILABLE: Final = (
+    "onnxruntime-genai 0.20.0 builds no grammar from declarations: it constrains generation only "
+    "to a json_schema, regex or lark grammar the application writes and sets, so what an "
+    "application gets without one is what is measured"
+)
+# How the candidate's calls are read: onnxruntime-genai returns text and has no call parser.
+CALLS_READ_BY: Final = (
+    "onnxruntime-genai returns text and parses no calls: each reply is read by the family's call "
+    "format (`metrics.runtime_calls`), the rule the reference's text is read by"
+)
+PARSE_REFUSAL: Final = (
+    "a block between the family's call markers is not one whole call, which the family's call "
+    "format reads as no reply"
 )
 PICTURES_REFUSAL: Final = (
     "the held-out rows carry pictures, and this ONNX folder has no vision model "
@@ -196,6 +219,9 @@ class RenderSpec(TypedDict):
     # Rows with a picture: each prompt's `{"path", "sha256"}`, rendered as one image part
     # and then the text.
     images: NotRequired[list[dict[str, str]]]
+    # The declarations every prompt is rendered with, as an app hands them to
+    # `apply_chat_template`; absent for none.
+    tools: NotRequired[list[Any]]
 
 
 class GenerateSpec(TypedDict):
@@ -215,6 +241,7 @@ class GenerateSpec(TypedDict):
     # The reference's ids for a picture's opening marker, its soft token and its closing marker
     # (`reference_picture_ids`), which the folder's processor must give around each picture.
     reference_around: NotRequired[list[int]]
+    tools: NotRequired[list[Any]]
 
 
 class DecodeSpec(TypedDict):
@@ -465,6 +492,8 @@ class OnnxTextBackend:
     # picture (`reference_picture_ids`): what the folder's processor is held to around each one,
     # not the ids the folder's own tokenizer gives its markers.
     reference_around: tuple[int, int, int] | None = None
+    # The declarations every prompt is rendered with (`OnnxToolPathBackend`); `None` for none.
+    declarations: list[Any] | None = None
     report: OnnxRunReport | None = field(default=None, init=False)
     rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
 
@@ -617,6 +646,8 @@ class OnnxTextBackend:
                 spec["image_token"] = str(self.image_token)
                 assert self.reference_around is not None
                 spec["reference_around"] = [int(i) for i in self.reference_around]
+            if self.declarations is not None:
+                spec["tools"] = list(self.declarations)
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             if events:
                 events.note(
@@ -692,6 +723,75 @@ class OnnxTextBackend:
 
 
 @dataclass
+class OnnxToolPathBackend(ToolPathBackend):
+    """The candidate on the tool path through onnxruntime-genai: each prompt rendered with the
+    declarations by the folder's template and generated as on the text path (`text`), each reply
+    read by the family's call format, as an app built on onnxruntime-genai has to read it. One
+    decoding mode, the grammar off (`GRAMMAR_UNAVAILABLE`)."""
+
+    text: OnnxTextBackend | None = None
+    # The family's call format (`models.wire_format_for(...).name`).
+    wire: str | None = None
+    name = "onnxruntime-genai tool path"
+
+    def _text(self) -> OnnxTextBackend:
+        if self.text is None or self.text.declarations is None:
+            raise ValueError("an ONNX tool-path backend needs its text backend, given declarations")
+        return self.text
+
+    @property
+    def backend_observed(self) -> bool:
+        return self._text().backend_observed
+
+    def describe(self) -> dict[str, Any]:
+        return self._text().describe() | {
+            "path": "tool path",
+            "declarations": len(self.declarations),
+            "modes": sorted(self.rows),
+            "calls_read_by": CALLS_READ_BY,
+            "call_format": self.wire,
+        }
+
+    def generate(
+        self, prompts: Sequence[str], events: EventStream | None = None
+    ) -> list[Generation]:
+        text = self._text()
+        self.rows, self.unavailable = {}, {}
+        self.device_reports, self.cpu_threads = [], None
+        generations = text.generate(prompts, events)
+        self.runtime_version = text.runtime_version
+        self.runtime_versions = [self.runtime_version]
+        if generations and all(g.harness_error is not None for g in generations):
+            self.unavailable["unconstrained"] = f"the run ended: {generations[0].harness_error}"
+            return generations
+        rows = []
+        for g in generations:
+            if g.harness_error is not None:
+                rows.append(ToolPathRow(index=g.index, error=g.harness_error, kind="other"))
+                continue
+            calls = runtime_calls(strip_reasoning(g.text), self.wire, self.declarations)
+            if calls is None:
+                rows.append(
+                    ToolPathRow(index=g.index, text=g.text, error=PARSE_REFUSAL, kind="parse")
+                )
+                continue
+            handed = tuple({"name": c.name, "arguments": dict(c.raw)} for c in calls)
+            rows.append(ToolPathRow(index=g.index, calls=handed, text=g.text))
+        try:
+            _refuse_a_mode_with_unread_reasons(rows)
+        except NotMeasured as exc:
+            self.unavailable["unconstrained"] = f"the run ended: {exc}"
+            ended = f"with the grammar off: {exc}"
+            return [Generation(i, p, harness_error=ended) for i, p in enumerate(prompts)]
+        self.rows["unconstrained"] = rows
+        self.unavailable["constrained"] = GRAMMAR_UNAVAILABLE
+        return [
+            Generation(index=r.index, prompt=prompts[r.index], text=r.text, returncode=0)
+            for r in rows
+        ]
+
+
+@dataclass
 class OnnxRenderingProbe(RenderingProbe):
     """The rendering check with onnxruntime-genai as the runtime side: each prompt rendered by
     `og.Tokenizer.apply_chat_template` and encoded by `og.Tokenizer.encode`, which are the ids
@@ -706,8 +806,8 @@ class OnnxRenderingProbe(RenderingProbe):
     image_form: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
-        if self.declarations is not None or self.audio is not None:
-            raise ValueError("an ONNX folder's rendering check renders no tools and no audio")
+        if self.audio is not None:
+            raise ValueError("an ONNX folder's rendering check renders no audio")
         if (self.images is None) != (self.template is None):
             raise ValueError("rows with a picture are rendered with the template `tune` used")
 
@@ -724,6 +824,8 @@ class OnnxRenderingProbe(RenderingProbe):
             spec["images"] = [
                 {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
             ]
+        if self.declarations is not None:
+            spec["tools"] = list(self.declarations)
         runtime_rows, _ = self._run(self.runtime_env, RUNTIME_SCRIPT, dict(spec), events)
         reference_rows, _ = self._run(
             self.reference_env,
@@ -731,7 +833,7 @@ class OnnxRenderingProbe(RenderingProbe):
             {
                 "model": self.reference,
                 "prompts": list(prompts),
-                "tools": None,
+                "tools": self.declarations,
                 "enable_thinking": self.enable_thinking,
                 **({"template": self.template} if self.template is not None else {}),
                 **({"image_form": list(self.image_form)} if self.image_form is not None else {}),
@@ -1017,14 +1119,16 @@ def versions():
     return out
 
 
-def render(tok, prompt, picture=None):
+def render(tok, prompt, picture=None, tools=None):
     """The app's path: one user message through the folder's template, then encode. A row with
-    a picture is one image part and then the text, as `tune` rendered it."""
+    a picture is one image part and then the text, as `tune` rendered it; declarations are
+    handed to the template as an app hands them."""
     content = prompt
     if picture is not None:
         content = [{"type": "image"}, {"type": "text", "text": prompt}]
     messages = [{"role": "user", "content": content}]
-    text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True)
+    given = {"tools": json.dumps(tools)} if tools is not None else {}
+    text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True, **given)
     return text, [int(i) for i in tok.encode(text)]
 
 
@@ -1163,7 +1267,8 @@ def run_render(spec, og):
     pictures = spec.get("images")
     for index, prompt in enumerate(spec["prompts"]):
         try:
-            text, ids = render(tok, prompt, pictures[index] if pictures else None)
+            text, ids = render(
+                tok, prompt, pictures[index] if pictures else None, spec.get("tools"))
             rows.append({"index": index, "rendered": text, "ids": ids})
         except Exception as exc:
             rows.append({"index": index, "rendered": "", "ids": [],
@@ -1232,7 +1337,7 @@ def run_generate(spec, og):
         for index, prompt in enumerate(spec["prompts"]):
             try:
                 picture = pictures[index] if pictures else None
-                text, ids = render(tok, prompt, picture)
+                text, ids = render(tok, prompt, picture, spec.get("tools"))
                 rendered_ids = ids
                 inputs = None
                 if picture is not None:
