@@ -1,4 +1,3 @@
-import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
 import 'measured_cards.dart';
@@ -47,9 +46,8 @@ import 'measured_cards.dart';
 /// of *Three picture models*: the CPU and a Mac's GPU for each, and ONNX on the
 /// CPU for each (LFM2.5 VL's from its int4-tuned folder).
 ///
-/// The note under the cards says what the cards are and where the numbers
-/// are, and nothing about how the runs came out: a sentence there that sums
-/// up the runs is a verdict, and verdicts live on `/measurements`.
+/// Nothing follows the cards: what each run covered is on its model page,
+/// and the numbers are on `/measurements`.
 ///
 /// The size is in the card name because `models.py` scopes the `gemma-3-text`
 /// family to the 270M and the 1B, and both are now measured -- two cards that
@@ -59,24 +57,12 @@ import 'measured_cards.dart';
 class LlmModels extends StatelessComponent {
   const LlmModels({super.key});
 
-  static const measurementSummary =
-      'Each card is a checkpoint litetune converted and compared with its '
-      'float model on held-out rows; the scores and their intervals are on '
-      'the measurements page. ';
-
-  /// The caption of the link under the cards, the same on both tabs.
-  static const numbersLink = 'The numbers, and what they do not establish';
-
   @override
   Component build(BuildContext context) {
     return MeasuredCards(
       page: '/models',
       label: 'Language models measured end to end so far',
       runs: measured,
-      note: [
-        Component.text(measurementSummary),
-        a(href: '/measurements', [Component.text(numbersLink)]),
-      ],
     );
   }
 

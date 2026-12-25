@@ -1,13 +1,11 @@
-import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
-import 'llm_models.dart';
 import 'measured_cards.dart';
 
 /// `/models/embeddings`: EmbeddingGemma 2, the one embedding model litetune
 /// fine-tunes, converts and verifies.
 ///
-/// The same card, panel and note as the language-model half and nothing
+/// The same card and panel as the language-model half and nothing
 /// else. It used to carry three sections of its own under the card -- what
 /// each command does, four tables of scores and a list of what was not
 /// measured -- which put numbers on `/models` that the other half keeps on
@@ -80,30 +78,12 @@ class EmbeddingModels extends StatelessComponent {
   /// The cards, in order. One today.
   static const measured = <MeasuredRun>[embeddingGemma2];
 
-  /// What the runs behind the card covered, as the language-model note does
-  /// for its twelve: the sides and the runtimes, no score.
-  static const summary =
-      "EmbeddingGemma 2's int8 and int4 files, of a text fine-tune and of a "
-      'picture fine-tune, were compared with the float32 fine-tune on held-out '
-      "rows through LiteRT-LM's EmbeddingEngine on an x86 host's CPU; the int8 "
-      "files also on a Mac's CPU and GPU and, compiled for SM8750, on a "
-      "phone's NPU, and the picture file on a Windows CPU and GPU, a Linux "
-      "NVIDIA GPU and, through flutter_edge_ai, two phones' CPUs. On Intel's Panther Lake and Lunar Lake NPUs, litetune's own "
-      'convert litertlm --npu and verify --backend npu ran an int8 text file; the '
-      'picture file, compiled by hand outside litetune, ran there too. ';
-
   @override
   Component build(BuildContext context) {
     return MeasuredCards(
       page: '/models/embeddings',
       label: 'Embedding models measured end to end so far',
       runs: measured,
-      note: [
-        Component.text(summary),
-        a(href: '/measurements#${embeddingGemma2.anchor}', [
-          Component.text(LlmModels.numbersLink),
-        ]),
-      ],
     );
   }
 }

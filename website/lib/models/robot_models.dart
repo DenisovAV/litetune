@@ -1,14 +1,12 @@
-import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
-import 'llm_models.dart';
 import 'measured_cards.dart';
 
 /// `/models/robots`: SmolVLA and GR00T N1.7, the robot policies litetune
 /// converts and verifies.
 ///
-/// The same card, panel and note as the other two halves and nothing else: no
-/// score on the card, the link under it goes to the section with the tables.
+/// The same card and panel as the other two halves and nothing else: no score
+/// on the card.
 /// The card's facts come from MEASUREMENTS.md, *A robot policy: SmolVLA in
 /// LIBERO*: the checkpoint and its revision, the 400 episodes per side, and the
 /// CPU and Mac GPU the same files ran on. "About 450M parameters" is the
@@ -79,29 +77,12 @@ class RobotModels extends StatelessComponent {
   /// The cards, in order.
   static const measured = <MeasuredRun>[smolVla, groot];
 
-  /// What the runs behind the card covered: the sides and the runtimes, no
-  /// score.
-  static const summary =
-      "SmolVLA's fp32, fp16, int8 and int4 LiteRT files were compared with "
-      "the float policy in LIBERO, both on an x86 host's CPU, and offline on "
-      "recorded frames on a Mac's CPU and GPU. GR00T N1.7's fp32, fp16, int8 "
-      "and int4 graphs were compared in LIBERO on one suite, both on an x86 "
-      "host's CPU, and offline on a Mac's CPU and GPU. SmolVLA's fp16 and "
-      "int4 ONNX graphs, and GR00T N1.7's fp32, fp16, int8 and int4 ONNX "
-      "graphs, were compared in LIBERO on an x86 host's CPU too. ";
-
   @override
   Component build(BuildContext context) {
     return MeasuredCards(
       page: '/models/robots',
       label: 'Robot policies measured end to end so far',
       runs: measured,
-      note: [
-        Component.text(summary),
-        a(href: '/measurements#${smolVla.anchor}', [
-          Component.text(LlmModels.numbersLink),
-        ]),
-      ],
     );
   }
 }
