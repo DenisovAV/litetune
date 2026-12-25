@@ -66,9 +66,9 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   norms and biases tuned on a GPU after GPTQ ([int4-tuned](formats.md#int4-tuned-gptqs-int4-tuned-on-a-gpu)). LFM2.5-2.6B's int4 bundle is written and does
   not load ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 - **`convert onnx`** reads a local checkpoint directory only, not a Hub id, and refuses
-  a checkpoint trained on tool declarations or on `prerendered` prompts, a decision
-  checkpoint and a LoRA adapter, whatever its family: train with bare prompts
-  (`runtime_rendered`) for this path
+  a checkpoint trained on `prerendered` prompts, a decision checkpoint and a LoRA adapter,
+  whatever its family, and one trained on tool declarations where litetune reads no calls of
+  its family: train with bare prompts (`runtime_rendered`) for this path
   ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
 - **Tool calls through the runtime** (`--declarations` in `runtime_rendered`):
   FunctionGemma, Gemma 4 E2B, Gemma 4 E4B, whose chat template is E2B's byte

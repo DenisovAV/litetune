@@ -76,6 +76,43 @@ def test_in_by_split_leaves_a_template_without_one_alone():
     )
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Say 'yes' in English",
+        "{{ \"'x' in y\" }}",
+        "{% set s = \"a 'b' in c\" %}{{ s }}",
+        "{% if 'a' in ['a', 'b'] %}y{% endif %}",
+    ],
+)
+def test_in_by_split_leaves_text_and_string_literals_alone(text):
+    assert onnx_templates.in_by_split(text) == (text, 0)
+
+
+@pytest.mark.parametrize("name", ['say "hi" there', "nothing", "\n", "a\nb"])
+def test_an_escaped_literal_is_written_whole(name):
+    for test in ['{{ "\\"hi\\"" in content }}', "{{ '\\n' in content }}"]:
+        written, n = onnx_templates.in_by_split(test)
+        assert n == 1
+        assert _render(written, content=name) == _render(test, content=name)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{% if 'x' not in s %}{% endif %}",
+        "{{ 'x' in content|trim }}",
+        "{{ 'x' in s.strip() }}",
+        "{% if 'a' in m['k'] ~ 'z' %}{% endif %}",
+        "{% set a = b ~ 'x' in y %}",
+        "{{ 1 + 'x' in y }}",
+    ],
+)
+def test_a_test_the_rewrite_cannot_write_whole_is_refused(text):
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.in_by_split(text)
+
+
 # One template per prelude, using the filter its macro shadows, as each family's does.
 _TEMPLATES = {
     "functiongemma": "{% for t in tools %}{{ t['function']['name'] | upper }}{% endfor %}",

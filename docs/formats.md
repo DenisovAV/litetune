@@ -507,7 +507,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   raw. convert writes the folder's template so that minja renders it as transformers renders
   the checkpoint's: the filters as macros of the same name, each `'text' in name` test as a
   `split` test, and for FunctionGemma a comment that makes the tools reach it unchanged. It
-  writes nothing into a template it cannot write whole, and fails the folder instead. Every
+  writes nothing into a template it cannot write whole, and fails the folder instead. One
+  difference stays: a float from 1e15 up to 1e16 in a call's arguments, which minja writes in
+  exponent form (`1e+15`) where Python writes `1000000000000000.0`. Every
   folder's probe then renders a set of conversations both ways (several turns, think blocks,
   long numbers, and for a family with a tool path, declarations, calls and their results) and
   publishes the folder only when every one gives the same text and ids.
@@ -569,8 +571,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   the prompt rendered by the folder's own template and tokenizer and checked token for token
   against transformers', and the generated ids decoded by the reference's own call, because
   onnxruntime-genai's decoder drops special tokens. A row with a picture goes through the folder's
-  own processor, for a folder that has a vision model. `--backend npu`, decision, embedding and
-  tool checks are refused for a folder, and so are pictures for a folder without a vision model. Rows that give a schema are scored
+  own processor, for a folder that has a vision model. `--backend npu`, decision and embedding
+  checks are refused for a folder, and so are pictures for a folder without a vision model and
+  declarations for a family litetune reads no calls of. Rows that give a schema are scored
   `json-schema` with no constrained run, which is LiteRT-LM's only; no structured-output
   folder has been measured.
 - **Measured:** banking77 fine-tunes of gemma-3-270m-it and Qwen2.5-0.5B-Instruct, 600

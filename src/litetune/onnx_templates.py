@@ -76,13 +76,16 @@ STRING: Final = (
     "{%- else -%}{{- lt_string_v -}}{%- endif -%}{%- endmacro -%}\n"
 )
 
-# `'literal' in name`: a quoted literal tested against a name, an attribute or an index.
-_IN_TEST: Final = re.compile(r"""(['"])((?:(?!\1).)+)\1 in ([A-Za-z_][A-Za-z_0-9.\[\]'"]*)""")
-_NOT_IN_TEST: Final = re.compile(r"""(['"])((?:(?!\1).)+)\1 not in [A-Za-z_]""")
+# A test `in_by_split` writes: a string literal (`_string_spans`), ` in `, then a name, an
+# attribute or an index.
+_IN_NAME: Final = re.compile(r"""\s+in\s+([A-Za-z_][A-Za-z_0-9.\[\]'"]*)""")
+_NOT_IN: Final = re.compile(r"\s+not\s+in\b")
 _TAG: Final = re.compile(r"\{%.*?%\}|\{\{.*?\}\}", re.S)
-# What may follow a rewritten test and still leave it whole: the end of the tag, a boolean
-# operator, a closing bracket, a comma. Anything else (a filter, a call, `~`, an index) would bind
-# to the name in Jinja and to the rewritten test here.
+# What may come before a rewritten test and after it and still leave it whole: the tag's opening,
+# a keyword or a bracket before it; the tag's end, a boolean operator, a closing bracket or a comma
+# after it. Anything else (`~`, `+`, a filter, a call, an index) binds tighter than `in` in Jinja
+# and would bind to the rewritten test here.
+_BEFORE_TEST: Final = re.compile(r"(?:\{%-?|\{\{-?|\b(?:if|elif|and|or|not)|[(,=])\s*$")
 _AFTER_TEST: Final = re.compile(r"\s*(?:-?%\}|-?\}\}|\)|,|\b(?:or|and|else|if)\b)")
 
 
@@ -90,27 +93,50 @@ class UnwrittenTest(ValueError):
     """A `'literal' in name` test `in_by_split` does not know how to write."""
 
 
+def _string_spans(body: str) -> list[tuple[int, int]]:
+    """Where each string literal of a tag's text starts and ends, its quotes included; a
+    backslash escapes the character after it, as in Jinja2 and minja (minja.hpp:2384-2430)."""
+    spans, i = [], 0
+    while i < len(body):
+        quote = body[i]
+        if quote not in "'\"":
+            i += 1
+            continue
+        j = i + 1
+        while j < len(body) and body[j] != quote:
+            j += 2 if body[j] == "\\" else 1
+        spans.append((i, j + 1))
+        i = j + 1
+    return spans
+
+
 def in_by_split(text: str) -> tuple[str, int]:
     """`text` with each `'literal' in name` inside a tag written as a test minja answers as Jinja2
     does -- by `split` where `name` is a string, by `in` where it is not -- and how many were
-    written. Raises `UnwrittenTest` for a `not in` test against a name and for a test followed by
-    anything that would bind to the name, both of which minja also answers otherwise."""
+    written. Text inside a string literal is left as it is. Raises `UnwrittenTest` for a `not in`
+    test against a literal, and for a test whose neighbours would bind to its parts."""
     count = 0
 
     def tag(t: re.Match[str]) -> str:
         nonlocal count
-        body = t.group(0)
-        if bad := _NOT_IN_TEST.search(body):
-            raise UnwrittenTest(f"a `not in` test minja answers otherwise: {bad.group(0)}")
-        out, last = [], 0
-        for m in _IN_TEST.finditer(body):
-            if not _AFTER_TEST.match(body, m.end()):
+        body, out, last = t.group(0), [], 0
+        for start, end in _string_spans(body):
+            if start < last:
+                continue
+            literal = body[start:end]
+            if _NOT_IN.match(body, end):
                 raise UnwrittenTest(
-                    f"a test followed by what binds to its name: {body[m.start() : m.end() + 8]}"
+                    f"a `not in` test minja answers otherwise: {body[start:end + 12]}"
                 )
-            literal, name = f"{m.group(1)}{m.group(2)}{m.group(1)}", m.group(3)
+            m = _IN_NAME.match(body, end)
+            if m is None:
+                continue
+            if not _BEFORE_TEST.search(body, 0, start) or not _AFTER_TEST.match(body, m.end()):
+                around = body[max(0, start - 8) : m.end() + 8]
+                raise UnwrittenTest(f"a test whose neighbours bind to its parts: {around}")
+            name = m.group(1)
             out += [
-                body[last : m.start()],
+                body[last:start],
                 f"({name} is string and {name}.split({literal})|length > 1 "
                 f"or {name} is not string and {literal} in {name})",
             ]
