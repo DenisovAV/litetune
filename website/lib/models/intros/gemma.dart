@@ -4,7 +4,11 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kGemmaIntros = {
   "functiongemma-270m": (
     about:
-        "FunctionGemma is a lightweight, open model from Google, built as a foundation for creating your own specialized function calling models. It is built on Gemma 3 270M and has the same architecture as Gemma 3 but a different chat format; its config declares the `gemma3_text` model type with 18 layers. It takes text: its card calls it well suited for text-only function calling, with a total input context of 32K tokens. Licence: Gemma, under Google's terms of use.",
+        "FunctionGemma is a lightweight, open model from Google, built as a foundation for creating your own specialized function calling models. It is built on Gemma 3 270M and has the same architecture as Gemma 3 but a different chat format; its config declares the `gemma3_text` model type with 18 layers. It takes text: its card calls it well suited for text-only function calling, with a total input context of 32K tokens.",
+    licence: (
+      name: "Gemma Terms of Use",
+      link: "https://ai.google.dev/gemma/terms",
+    ),
     tasks: [
       (
         text:
@@ -49,7 +53,11 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-3-270m": (
     about:
-        "Gemma 3 270M is the 270M size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 18 layers, and its total input context is 32K tokens. The 270M was trained with 6 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
+        "Gemma 3 270M is the 270M size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 18 layers, and its total input context is 32K tokens. The 270M was trained with 6 trillion tokens, and the training data includes content in over 140 languages.",
+    licence: (
+      name: "Gemma Terms of Use",
+      link: "https://ai.google.dev/gemma/terms",
+    ),
     tasks: [
       (
         text:
@@ -393,7 +401,11 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-3-1b": (
     about:
-        "Gemma 3 1B is the 1B size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 26 layers, and its total input context is 32K tokens. The 1B was trained with 2 trillion tokens, and the training data includes content in over 140 languages. Licence: Gemma, under Google's terms of use.",
+        "Gemma 3 1B is the 1B size of Gemma 3. Gemma is a family of lightweight, open models from Google, built from the same research and technology used to create the Gemini models. It takes text: its config declares the `gemma3_text` model type with 26 layers, and its total input context is 32K tokens. The 1B was trained with 2 trillion tokens, and the training data includes content in over 140 languages.",
+    licence: (
+      name: "Gemma Terms of Use",
+      link: "https://ai.google.dev/gemma/terms",
+    ),
     tasks: [
       (
         text:
@@ -492,7 +504,11 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-e2b": (
     about:
-        "Gemma 4 E2B is the E2B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 2.3B effective parameters (5.1B with embeddings) in 35 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
+        "Gemma 4 E2B is the E2B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 2.3B effective parameters (5.1B with embeddings) in 35 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://ai.google.dev/gemma/docs/gemma_4_license",
+    ),
     tasks: [
       (
         text:
@@ -715,7 +731,11 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-e4b": (
     about:
-        "Gemma 4 E4B is the E4B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 4.5B effective parameters (8B with embeddings) in 42 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
+        "Gemma 4 E4B is the E4B size of Gemma 4, open models built by Google DeepMind; it takes text, images and audio and generates text. It has 4.5B effective parameters (8B with embeddings) in 42 layers, the \"E\" standing for effective: Per-Layer Embeddings give each decoder layer its own small embedding for every token. Its context length is 128K tokens, and the family is pre-trained on over 140 languages, with out-of-the-box support for 35+.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://ai.google.dev/gemma/docs/gemma_4_license",
+    ),
     tasks: [
       (
         text:
@@ -765,7 +785,11 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "gemma-4-31b": (
     about:
-        "Gemma 4 31B is the dense 31B model of Gemma 4, open models built by Google DeepMind; it takes text and images and generates text. It has 30.7B parameters in 60 layers, with a vision encoder of about 550M parameters, and a context length of 256K tokens. The family is pre-trained on over 140 languages, with out-of-the-box support for 35+. Licence: Apache 2.0.",
+        "Gemma 4 31B is the dense 31B model of Gemma 4, open models built by Google DeepMind; it takes text and images and generates text. It has 30.7B parameters in 60 layers, with a vision encoder of about 550M parameters, and a context length of 256K tokens. The family is pre-trained on over 140 languages, with out-of-the-box support for 35+.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://ai.google.dev/gemma/docs/gemma_4_license",
+    ),
     tasks: [
       (
         text:
@@ -787,7 +811,8 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "nemotron-3-5-bolt-e2b": (
     about:
-        "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 is a small language model further post-trained from Gemma-4-E2B-it by NVIDIA, the full-precision (BF16) release. It has 5B parameters (2B effective) and the Gemma-4-E2B architecture; its config.json keeps the vision and audio configs, so the checkpoint takes text, images and audio, while the card lists text as its input type. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
+        "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 is a small language model further post-trained from Gemma-4-E2B-it by NVIDIA, the full-precision (BF16) release. It has 5B parameters (2B effective) and the Gemma-4-E2B architecture. By its config.json, which carries a vision config and an audio config, the checkpoint takes text, images and audio; NVIDIA's card describes its inputs and outputs as text. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others.",
+    licence: (name: "OpenMDW-1.1", link: "https://openmdw.ai/license/1-1/"),
     tasks: [
       (
         text:
@@ -877,7 +902,8 @@ const Map<String, ModelIntro> kGemmaIntros = {
   ),
   "nemotron-3-5-bolt-e4b": (
     about:
-        "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 is a small language model further post-trained from Gemma-4-E4B-it by NVIDIA, the full-precision (BF16) release. It has 8B parameters (4B effective) and the Gemma-4-E4B architecture; its config.json keeps the vision and audio configs, so the checkpoint takes text, images and audio, while the card lists text as its input type. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others. Licence: OpenMDW-1.1.",
+        "NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 is a small language model further post-trained from Gemma-4-E4B-it by NVIDIA, the full-precision (BF16) release. It has 8B parameters (4B effective) and the Gemma-4-E4B architecture. By its config.json, which carries a vision config and an audio config, the checkpoint takes text, images and audio; NVIDIA's card describes its inputs and outputs as text. The card gives a maximum context length of 64K tokens, and its supported languages include English, Spanish, French, German, Italian and Japanese, among others.",
+    licence: (name: "OpenMDW-1.1", link: "https://openmdw.ai/license/1-1/"),
     tasks: [
       (
         text:

@@ -9,11 +9,12 @@ import 'measured_cards.dart';
 ///
 /// [about] is the model as its publisher describes it -- who made it, its
 /// size and architecture, what it takes, its native context, languages where
-/// the card states them, its licence -- and nothing litetune measured. Every
+/// the card states them -- and nothing litetune measured. Every
 /// number and every name with a digit in it occurs in that checkpoint's
 /// entry of `test/fixtures/model_cards/`, quotes read from its model card
 /// and `config.json` at the card's revision (`test/model_intros_test.dart`).
-/// No vendor benchmark scores.
+/// No vendor benchmark scores. [licence] is the checkpoint's licence by the
+/// name its owner gives it, and a link to its text.
 ///
 /// [tasks] are what litetune fine-tuned it on and what converting it cost:
 /// one sentence each on the task and the float model's score, then a row per
@@ -21,6 +22,7 @@ import 'measured_cards.dart';
 /// precision; the share image carries it.
 typedef ModelIntro = ({
   String about,
+  ({String name, String link}) licence,
   List<MeasuredTask> tasks,
   String headline,
 });

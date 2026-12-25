@@ -239,8 +239,6 @@ void main() {
           final allowed = [
             ...(pinned!['card'] as List).cast<String>(),
             ...(pinned['config'] as List).cast<String>(),
-            pinned['license'] as String,
-            pinned['licence'] as String,
             // The card's name and id, not its prose: that is the site's.
             run.name,
             run.hubId,
@@ -263,8 +261,11 @@ void main() {
           );
         });
 
-        test('names its licence', () {
-          expect(intro.about, contains(pinned!['licence'] as String));
+        test('names its licence as the fixture pins it, and links it', () {
+          // tool/check_model_cards.py reads the name in the linked text.
+          expect(intro.licence.name, pinned!['licence']);
+          expect(intro.licence.link, pinned['licence_link']);
+          expect(intro.about, isNot(contains('Licence:')));
         });
 
         test('measures nothing and ranks nothing', () {
@@ -314,9 +315,9 @@ void main() {
           test('its sources name every section its rows link', () {
             // The sentence above a table is about every row in it.
             expect(
-              {for (final row in task.rows) row.source}.difference(
-                task.sources.toSet(),
-              ),
+              {
+                for (final row in task.rows) row.source,
+              }.difference(task.sources.toSet()),
               isEmpty,
             );
           });

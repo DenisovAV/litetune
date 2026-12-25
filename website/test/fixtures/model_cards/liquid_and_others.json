@@ -4,7 +4,7 @@
     "openbmb/MiniCPM5-1B": {
       "revision": "87179e5c",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "the first model in the **MiniCPM5** series",
         "It is a dense 1B Transformer built for on-device, local deployment",
@@ -25,12 +25,13 @@
         "\"num_hidden_layers\": 24",
         "\"num_attention_heads\": 16",
         "\"num_key_value_heads\": 2"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     },
     "ibm-granite/granite-4.1-3b": {
       "revision": "c0650403",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "Granite-4.1-3B is a 3B parameter long-context instruct model finetuned from *Granite-4.1-3B-Base*",
         "including supervised finetuning and reinforcement learning alignment",
@@ -42,12 +43,13 @@
       "config": [
         "\"max_position_embeddings\": 131072",
         "\"num_hidden_layers\": 40"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     },
     "LiquidAI/LFM2.5-350M": {
       "revision": "9921cd4d",
       "license": "other",
-      "licence": "lfm1.0",
+      "licence": "LFM Open License v1.0",
       "card": [
         "license_name: lfm1.0",
         "You are a helpful assistant trained by Liquid AI.",
@@ -64,12 +66,13 @@
         "\"model_type\": \"lfm2\"",
         "\"num_hidden_layers\": 16",
         "\"vocab_size\": 65536"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/LiquidAI/LFM2.5-350M/blob/main/LICENSE"
     },
     "LiquidAI/LFM2.5-230M": {
       "revision": "40cb2ad3",
       "license": "other",
-      "licence": "lfm1.0",
+      "licence": "LFM Open License v1.0",
       "card": [
         "license_name: lfm1.0",
         "You are a helpful assistant trained by Liquid AI.",
@@ -87,7 +90,8 @@
         "\"model_type\": \"lfm2\"",
         "\"num_hidden_layers\": 14",
         "\"vocab_size\": 65536"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/LiquidAI/LFM2.5-230M/blob/main/LICENSE"
     },
     "LiquidAI/LFM2-700M": {
       "revision": "86f49fc9",
@@ -110,12 +114,13 @@
         "\"model_type\": \"lfm2\"",
         "\"num_hidden_layers\": 16",
         "\"vocab_size\": 65536"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/LiquidAI/LFM2-700M/blob/main/LICENSE"
     },
     "LiquidAI/LFM2.5-2.6B": {
       "revision": "7141b56c",
       "license": "other",
-      "licence": "lfm1.0",
+      "licence": "LFM Open License v1.0",
       "card": [
         "license_name: lfm1.0",
         "You are a helpful assistant trained by Liquid AI.",
@@ -135,7 +140,8 @@
         "\"num_hidden_layers\": 30",
         "\"max_position_embeddings\": 131072",
         "\"vocab_size\": 128000"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/LiquidAI/LFM2.5-2.6B/blob/main/LICENSE"
     }
   }
 }

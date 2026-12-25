@@ -4,7 +4,7 @@
     "google/functiongemma-270m-it": {
       "revision": "main (2026-12-25; the card pins none)",
       "license": "gemma",
-      "licence": "Gemma",
+      "licence": "Gemma Terms of Use",
       "card": [
         "license: gemma",
         "agree to Google’s usage license",
@@ -19,12 +19,13 @@
         "\"model_type\": \"gemma3_text\"",
         "\"num_hidden_layers\": 18",
         "\"max_position_embeddings\": 32768"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
     },
     "google/gemma-3-270m-it": {
       "revision": "ac82b4e8",
       "license": "gemma",
-      "licence": "Gemma",
+      "licence": "Gemma Terms of Use",
       "card": [
         "license: gemma",
         "agree to Google’s usage license",
@@ -39,12 +40,13 @@
         "\"model_type\": \"gemma3_text\"",
         "\"num_hidden_layers\": 18",
         "\"max_position_embeddings\": 32768"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
     },
     "google/gemma-3-1b-it": {
       "revision": "dcc83ea8",
       "license": "gemma",
-      "licence": "Gemma",
+      "licence": "Gemma Terms of Use",
       "card": [
         "license: gemma",
         "agree to Google’s usage license",
@@ -59,12 +61,13 @@
         "\"model_type\": \"gemma3_text\"",
         "\"num_hidden_layers\": 26",
         "\"max_position_embeddings\": 32768"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
     },
     "google/gemma-4-E2B-it": {
       "revision": "4adf1574",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
         "Gemma is a family of open models built by Google DeepMind.",
@@ -83,12 +86,13 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 131072",
         "\"num_hidden_layers\": 35"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
     },
     "google/gemma-4-E4B-it": {
       "revision": "4ecc2ba6",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
         "Gemma is a family of open models built by Google DeepMind.",
@@ -107,12 +111,13 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 131072",
         "\"num_hidden_layers\": 42"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
     },
     "google/gemma-4-31B-it": {
       "revision": "842da379",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
         "Gemma is a family of open models built by Google DeepMind.",
@@ -130,7 +135,8 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 262144",
         "\"num_hidden_layers\": 60"
-      ]
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
     },
     "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": {
       "revision": "a72c56a6",
@@ -150,7 +156,8 @@
         "\"audio_config\": {",
         "\"vision_config\": {",
         "\"model_type\": \"gemma4\""
-      ]
+      ],
+      "licence_link": "https://openmdw.ai/license/1-1/"
     },
     "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16": {
       "revision": "45cdd367",
@@ -171,7 +178,8 @@
         "\"vision_config\": {",
         "\"model_type\": \"gemma4\"",
         "\"max_position_embeddings\": 65536"
-      ]
+      ],
+      "licence_link": "https://openmdw.ai/license/1-1/"
     }
   }
 }

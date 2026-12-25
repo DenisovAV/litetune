@@ -238,7 +238,11 @@ class ModelPage extends StatelessComponent {
           ]),
           p(classes: 'model-page-what', [
             ...introComponents(intro.about),
-            Component.text(' Model card: '),
+            Component.text(' Licence: '),
+            a(href: intro.licence.link, attributes: _newTab, [
+              Component.text(intro.licence.name),
+            ]),
+            Component.text('. Model card: '),
             a(
               href: 'https://huggingface.co/${run.hubId}',
               attributes: _newTab,

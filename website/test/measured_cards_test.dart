@@ -262,11 +262,13 @@ void main() {
   });
 
   test('Windows and Linux GPU runs stay scoped to the embedding picture run, '
-      'LFM2.5 230M and the Qwen 3.5 ONNX folders', () {
+      'LFM2.5 230M, Gemma 4 E2B and the Qwen 3.5 ONNX folders', () {
     // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
     // gpu` on an NVIDIA T4 under Linux, and *Qwen 3.5 as ONNX folders* the
-    // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux; no
-    // other language model card has a checkpoint-named Windows or Linux GPU
+    // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux, and
+    // *Gemma 4 E2B tuned on pictures: beans* the beans bundle through
+    // `verify --backend gpu` on an NVIDIA A100 under Linux; no other language
+    // model card has a checkpoint-named Windows or Linux GPU
     // run.
     for (final model in LlmModels.measured) {
       expect(
@@ -275,6 +277,7 @@ void main() {
           contains(
             const {
                   'LiquidAI/LFM2.5-230M',
+                  'google/gemma-4-E2B-it',
                   'Qwen/Qwen3.5-0.8B',
                   'Qwen/Qwen3.5-2B',
                   'Qwen/Qwen3.5-4B',

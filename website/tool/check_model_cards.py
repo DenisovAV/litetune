@@ -5,7 +5,9 @@ that these quotes print (`test/model_intros_test.dart`); this script is what
 says the quotes are the cards' own. For every checkpoint it downloads
 `README.md` and `config.json` at the fixture's revision and fails on a quote
 that is not in the file, compared with runs of whitespace collapsed, and on a
-`license` that is not the card's `license:` field. Run from anywhere; a gated
+`license` that is not the card's `license:` field, and on a `licence` name the
+text at `licence_link` does not print (case, commas and the word "version"
+aside). Run from anywhere; a gated
 checkpoint needs a token in `HF_TOKEN` or `~/.cache/huggingface/token`:
 
     python3 tool/check_model_cards.py
@@ -43,6 +45,22 @@ def _flat(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def _licence_words(text: str) -> str:
+    """`Apache License, Version 2.0` and `Apache License 2.0` read alike."""
+    text = re.sub(r"<[^>]+>", " ", text).replace(",", " ")
+    return _flat(re.sub(r"\bversion\b", " ", text.lower())).strip()
+
+
+def _licence_text(link: str, token: str | None) -> str:
+    # A Hub file's page is HTML around the file; read the file itself.
+    link = re.sub(r"^(https://huggingface\.co/.+?)/blob/", r"\1/resolve/", link)
+    request = urllib.request.Request(link, headers={"User-Agent": "check_model_cards"})
+    if token and link.startswith("https://huggingface.co/"):
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read().decode("utf-8", "replace")
+
+
 def main() -> int:
     models = {}
     for path in sorted(FIXTURES.glob("*.json")):
@@ -74,6 +92,16 @@ def main() -> int:
         )
         if not field or field.group(1) != entry["license"]:
             failures.append(f"{hub_id}: license is not {entry['license']!r}")
+        try:
+            licence = _licence_text(entry["licence_link"], token)
+        except OSError as error:
+            failures.append(f"{hub_id}: licence text not read ({error})")
+        else:
+            if _licence_words(entry["licence"]) not in _licence_words(licence):
+                failures.append(
+                    f"{hub_id}: {entry['licence_link']} does not name "
+                    f"{entry['licence']!r}"
+                )
         print(f"{hub_id}@{revision}: read")
     for failure in failures:
         print(f"MISSING {failure}", file=sys.stderr)

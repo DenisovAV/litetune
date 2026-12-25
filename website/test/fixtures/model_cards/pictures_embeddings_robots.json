@@ -4,7 +4,7 @@
     "LiquidAI/LFM2.5-VL-450M": {
       "revision": "fc6221ca",
       "license": "other",
-      "licence": "lfm1.0",
+      "licence": "LFM Open License v1.0",
       "card": [
         "license_name: lfm1.0",
         "refreshed version of the first vision-language model, [LFM2-VL-450M]",
@@ -22,12 +22,13 @@
         "\"model_type\": \"siglip2_vision_model\"",
         "\"vision_config\": {",
         "\"tile_size\": 512"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/LiquidAI/LFM2.5-VL-450M/blob/main/LICENSE"
     },
     "HuggingFaceTB/SmolVLM2-500M-Video-Instruct": {
       "revision": "4cde9d20",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "SmolVLM2-500M-Video is a lightweight multimodal model designed to analyze video content.",
         "The model processes videos, images, and text inputs to generate text outputs",
@@ -42,12 +43,13 @@
         "\"vision_config\": {",
         "\"model_type\": \"smolvlm_vision\"",
         "\"max_position_embeddings\": 8192"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     },
     "OpenGVLab/InternVL3-1B-hf": {
       "revision": "014c0583",
       "license": "other",
-      "licence": "Qwen License",
+      "licence": "Qwen License Agreement",
       "card": [
         "license_name: qwen",
         "This repository contains the Hugging Face 🤗 Transformers implementation for the [OpenGVLab/InternVL3-1B]",
@@ -63,12 +65,13 @@
         "\"model_type\": \"qwen2\"",
         "\"max_position_embeddings\": 32768",
         "\"num_hidden_layers\": 24"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen2.5-72B-Instruct/blob/main/LICENSE"
     },
     "google/embeddinggemma-2": {
       "revision": "914f7f89",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "**EmbeddingGemma 2** is an open multimodal embedding model built by Google DeepMind which maps text (incl. code), images, video, and audio inputs",
         "into a single, unified 768-dimensional vector space",
@@ -82,12 +85,13 @@
         "\"audio_config\": {",
         "\"vision_config\": {",
         "\"embedding_dim\": 768"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     },
     "lerobot/smolvla_libero": {
       "revision": "1611e7bf",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "base_model: lerobot/smolvla_base",
         "datasets: lerobot/libero",
@@ -103,12 +107,13 @@
         "\"chunk_size\": 50",
         "\"vlm_model_name\": \"HuggingFaceTB/SmolVLM2-500M-Video-Instruct\"",
         "\"num_vlm_layers\": 16"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     },
     "nvidia/gr00t17-lerobot-libero_spatial-640": {
       "revision": "main (2026-12-25; the card pins none)",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "datasets: IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot",
         "is an open, cross-embodiment foundation model from NVIDIA for generalized humanoid robot reasoning and skills.",
@@ -123,7 +128,8 @@
       "config": [
         "\"chunk_size\": 16",
         "models--nvidia--GR00T-N1.7-3B"
-      ]
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
     }
   }
 }

@@ -4,7 +4,7 @@
     "Qwen/Qwen3.5-0.8B": {
       "revision": "2fc06364",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "Type: Causal Language Model with Vision Encoder",
         "Early fusion training on multimodal tokens",
@@ -18,12 +18,13 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 262144",
         "\"num_hidden_layers\": 24"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/LICENSE"
     },
     "Qwen/Qwen3-0.6B": {
       "revision": "c1899de2",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "pipeline_tag: text-generation",
         "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
@@ -40,12 +41,13 @@
       "config": [
         "\"num_hidden_layers\": 28",
         "\"model_type\": \"qwen3\""
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE"
     },
     "Qwen/Qwen3-1.7B": {
       "revision": "70d244cc",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "pipeline_tag: text-generation",
         "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
@@ -62,12 +64,13 @@
       "config": [
         "\"num_hidden_layers\": 28",
         "\"model_type\": \"qwen3\""
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3-1.7B/blob/main/LICENSE"
     },
     "Qwen/Qwen3-8B": {
       "revision": "b968826d",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "pipeline_tag: text-generation",
         "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models",
@@ -84,12 +87,13 @@
       "config": [
         "\"num_hidden_layers\": 36",
         "\"model_type\": \"qwen3\""
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3-8B/blob/main/LICENSE"
     },
     "Qwen/Qwen2.5-0.5B-Instruct": {
       "revision": "7ae55760",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "pipeline_tag: text-generation",
         "Qwen2.5 is the latest series of Qwen large language models",
@@ -107,12 +111,13 @@
         "\"num_hidden_layers\": 24",
         "\"max_position_embeddings\": 32768",
         "\"tie_word_embeddings\": true"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/LICENSE"
     },
     "Qwen/Qwen2.5-1.5B-Instruct": {
       "revision": "989aa798",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "pipeline_tag: text-generation",
         "Qwen2.5 is the latest series of Qwen large language models",
@@ -130,12 +135,13 @@
         "\"num_hidden_layers\": 28",
         "\"max_position_embeddings\": 32768",
         "\"tie_word_embeddings\": true"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/blob/main/LICENSE"
     },
     "Qwen/Qwen3.5-2B": {
       "revision": "15852e8c",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "Type: Causal Language Model with Vision Encoder",
         "Early fusion training on multimodal tokens",
@@ -150,12 +156,13 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 262144",
         "\"num_hidden_layers\": 24"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/LICENSE"
     },
     "Qwen/Qwen3.5-4B": {
       "revision": "851bf6e8",
       "license": "apache-2.0",
-      "licence": "Apache 2.0",
+      "licence": "Apache License 2.0",
       "card": [
         "Type: Causal Language Model with Vision Encoder",
         "Early fusion training on multimodal tokens",
@@ -169,7 +176,8 @@
         "\"vision_config\": {",
         "\"max_position_embeddings\": 262144",
         "\"num_hidden_layers\": 32"
-      ]
+      ],
+      "licence_link": "https://huggingface.co/Qwen/Qwen3.5-4B/blob/main/LICENSE"
     }
   }
 }

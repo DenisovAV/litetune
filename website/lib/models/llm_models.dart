@@ -104,6 +104,10 @@ class LlmModels extends StatelessComponent {
   /// post-trained from; the Gemma 4 E2B and E4B cards link it for that reason.
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
+  /// *Gemma 4 E2B tuned on pictures: beans*, which ran the beans bundle on
+  /// an NVIDIA A100's GPU under Linux and on an Apple M5 Pro's GPU.
+  static const _gemma4Beans = 'gemma-4-e2b-tuned-on-pictures-beans';
+
   /// Where Qwen3 8B and Gemma 4 31B were measured.
   static const _qlora = 'a-lora-on-a-4-bit-base-qlora';
 
@@ -506,7 +510,11 @@ class LlmModels extends StatelessComponent {
       // rather than pinned.
       revision: '4adf1574',
       anchor: _bolt,
-      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _bolt),
+        (target: RunTarget.macGpu, anchor: _gemma4Beans),
+        (target: RunTarget.linuxGpu, anchor: _gemma4Beans),
+      ],
     ),
     (
       name: 'Gemma 4 E4B',

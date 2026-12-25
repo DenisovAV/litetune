@@ -5,7 +5,11 @@ import '../model_intros.dart';
 const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   "lfm2-5-vl-450m": (
     about:
-        "LFM2.5-VL-450M is Liquid AI's refreshed version of LFM2-VL-450M, built on the LFM2.5-350M backbone; it takes text and images. Its vision encoder is SigLIP2 NaFlex, 86M parameters; it handles images up to 512×512 pixels without upscaling and splits larger ones into 512×512 tiles with a thumbnail for global context. Its context length is 32,768 tokens, its languages are English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish, and it supports function calling for text-only input. Licence: lfm1.0.",
+        "LFM2.5-VL-450M is Liquid AI's refreshed version of LFM2-VL-450M, built on the LFM2.5-350M backbone; it takes text and images. Its vision encoder is SigLIP2 NaFlex, 86M parameters; it handles images up to 512×512 pixels without upscaling and splits larger ones into 512×512 tiles with a thumbnail for global context. Its context length is 32,768 tokens, its languages are English, Arabic, Chinese, French, German, Japanese, Korean, Portuguese and Spanish, and it supports function calling for text-only input.",
+    licence: (
+      name: "LFM Open License v1.0",
+      link: "https://huggingface.co/LiquidAI/LFM2.5-VL-450M/blob/main/LICENSE",
+    ),
     tasks: [
       (
         text:
@@ -123,7 +127,11 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "smolvlm2-500m": (
     about:
-        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language. Licence: Apache 2.0.",
+        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://www.apache.org/licenses/LICENSE-2.0",
+    ),
     tasks: [
       (
         text:
@@ -184,7 +192,12 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "internvl3-1b": (
     about:
-        "InternVL3-1B-hf is the Hugging Face Transformers implementation of OpenGVLab's InternVL3-1B, a multimodal large language model of the InternVL3 series, which takes images and text. Its language component is initialised from a pre-trained Qwen2.5 base model: its config pairs an `internvl_vision` encoder with a `qwen2` text model of 24 layers and a context of 32,768 tokens. The card tags it multilingual. Licence: MIT License for the project, with its Qwen2.5 component under the Qwen License.",
+        "InternVL3-1B-hf is the Hugging Face Transformers implementation of OpenGVLab's InternVL3-1B, a multimodal large language model of the InternVL3 series, which takes images and text. Its language component is initialised from a pre-trained Qwen2.5 base model: its config pairs an `internvl_vision` encoder with a `qwen2` text model of 24 layers and a context of 32,768 tokens. The card tags it multilingual. The project is released under the MIT License, and its pre-trained Qwen2.5 component is licensed under the Qwen License.",
+    licence: (
+      name: "Qwen License Agreement",
+      link:
+          "https://huggingface.co/Qwen/Qwen2.5-72B-Instruct/blob/main/LICENSE",
+    ),
     tasks: [
       (
         text:
@@ -263,7 +276,11 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "embeddinggemma-2": (
     about:
-        "EmbeddingGemma 2 is an open multimodal embedding model built by Google DeepMind that maps text (code included), images and audio, and combinations of them, into one 768-dimensional vector space. It has 740M parameters in all: a 270M text model (a 130M transformer plus a 140M embedder), with vision (170M) and audio (300M) encoders that can be loaded only when needed. Its context window is 8,192 tokens, and it understands 100+ languages. Licence: Apache 2.0.",
+        "EmbeddingGemma 2 is an open multimodal embedding model built by Google DeepMind that maps text (code included), images and audio, and combinations of them, into one 768-dimensional vector space. It has 740M parameters in all: a 270M text model (a 130M transformer plus a 140M embedder), with vision (170M) and audio (300M) encoders that can be loaded only when needed. Its context window is 8,192 tokens, and it understands 100+ languages.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://www.apache.org/licenses/LICENSE-2.0",
+    ),
     tasks: [
       (
         text:
@@ -429,7 +446,11 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "smolvla": (
     about:
-        "SmolVLA is a compact, efficient vision-language-action model, and this checkpoint is a policy trained with LeRobot from lerobot/smolvla_base on the lerobot/libero dataset. It takes two camera images of 256×256 pixels, a robot state of 8 values and a language instruction, and returns a chunk of 50 actions of 7 values each. Its config builds it on HuggingFaceTB/SmolVLM2-500M-Video-Instruct, of which it keeps 16 layers. Licence: Apache 2.0.",
+        "SmolVLA is a compact, efficient vision-language-action model, and this checkpoint is a policy trained with LeRobot from lerobot/smolvla_base on the lerobot/libero dataset. It takes two camera images of 256×256 pixels, a robot state of 8 values and a language instruction, and returns a chunk of 50 actions of 7 values each. Its config builds it on HuggingFaceTB/SmolVLM2-500M-Video-Instruct, of which it keeps 16 layers.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://www.apache.org/licenses/LICENSE-2.0",
+    ),
     tasks: [
       (
         text:
@@ -507,7 +528,11 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "gr00t-n1-7": (
     about:
-        "GR00T N1.7 is an open, cross-embodiment foundation model from NVIDIA for generalized humanoid robot reasoning and skills, and this checkpoint is a policy trained with LeRobot on IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot. It uses a Cosmos-Reason2/Qwen3-VL backbone and a flow-matching action transformer to predict actions conditioned on vision, language and proprioception. It takes two camera images of 256×256 pixels (`wrist_image` and `image`) and a robot state of 8 values, and predicts chunks of 16 actions of 7 values each; the base model its config loads is GR00T-N1.7-3B. Licence: Apache 2.0.",
+        "GR00T N1.7 is an open, cross-embodiment foundation model from NVIDIA for generalized humanoid robot reasoning and skills, and this checkpoint is a policy trained with LeRobot on IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot. It uses a Cosmos-Reason2/Qwen3-VL backbone and a flow-matching action transformer to predict actions conditioned on vision, language and proprioception. It takes two camera images of 256×256 pixels (`wrist_image` and `image`) and a robot state of 8 values, and predicts chunks of 16 actions of 7 values each; the base model its config loads is GR00T-N1.7-3B.",
+    licence: (
+      name: "Apache License 2.0",
+      link: "https://www.apache.org/licenses/LICENSE-2.0",
+    ),
     tasks: [
       (
         text:
