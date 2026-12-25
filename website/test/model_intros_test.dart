@@ -169,6 +169,18 @@ List<String> _sourceLines(String anchor, List<String> lines, List<String> ids) {
   return [for (final line in lines.sublist(start, end)) _normal(line)];
 }
 
+/// A runtime cell's engine and version: `LiteRT-LM 0.21.0, CPU`.
+final _engine = RegExp(
+  r'^(LiteRT-LM|ONNX Runtime GenAI|ONNX Runtime|ai-edge-litert)(?: (\d+(?:\.\d+)*))?',
+);
+
+int _compare(List<int> a, List<int> b) {
+  for (var i = 0; i < a.length && i < b.length; i++) {
+    if (a[i] != b[i]) return a[i].compareTo(b[i]);
+  }
+  return a.length.compareTo(b.length);
+}
+
 void main() {
   final measurements = _measurements().readAsStringSync();
   final cards = _cards();
@@ -310,6 +322,52 @@ void main() {
             for (final anchor in task.sources) {
               aboutThisCheckpoint(anchor);
             }
+          });
+
+          test('its rows go from the newest runtime to the oldest', () {
+            // Within each runtime, a version is never newer than the one
+            // above it, and a row naming no version comes after those that
+            // do.
+            final last = <String, List<int>?>{};
+            for (final row in task.rows) {
+              final m = _engine.firstMatch(row.runtime);
+              if (m == null) continue;
+              final version = m.group(2)?.split('.').map(int.parse).toList();
+              final engine = m.group(1)!;
+              if (last.containsKey(engine)) {
+                final above = last[engine];
+                expect(
+                  above == null
+                      ? version == null
+                      : version == null || _compare(version, above) <= 0,
+                  isTrue,
+                  reason: '${row.runtime} under ${above?.join('.')}',
+                );
+              }
+              last[engine] = version;
+            }
+          });
+
+          test('its sentence names the float models in the rows\' order', () {
+            // Each float model once, where its first row is.
+            final floats = <String>[];
+            for (final row in task.rows) {
+              final float = _normal(row.float);
+              if (!floats.contains(float)) floats.add(float);
+            }
+            final text = _normal(task.text);
+            final named = [
+              for (final float in floats)
+                if (_holdsNumber(text, float)) float,
+            ];
+            final at = [
+              for (final float in named)
+                RegExp(
+                  '(?<![\\d.])${RegExp.escape(float)}(?![\\d])',
+                ).firstMatch(text)!.start,
+            ];
+            final sorted = [...at]..sort();
+            expect(at, sorted, reason: 'rows give $named');
           });
 
           test('its sources name every section its rows link', () {

@@ -11,6 +11,7 @@ import 'embedding_models.dart';
 import 'llm_models.dart';
 import 'measured_cards.dart';
 import 'model_intros.dart';
+import 'model_logos.dart';
 import 'models_page.dart';
 import 'robot_models.dart';
 
@@ -233,55 +234,74 @@ class ModelPage extends StatelessComponent {
           ]),
           modelTags(run),
           h1(classes: 'model-page-title', [Component.text(heading)]),
-          h2(classes: 'model-page-heading', [
-            Component.text('About the model'),
-          ]),
-          p(classes: 'model-page-what', [
-            ...introComponents(intro.about),
-            Component.text(' Licence: '),
-            a(href: intro.licence.link, attributes: _newTab, [
-              Component.text(intro.licence.name),
-            ]),
-            Component.text('. Model card: '),
-            a(
-              href: 'https://huggingface.co/${run.hubId}',
-              attributes: _newTab,
-              [Component.text(run.hubId)],
-            ),
-            Component.text('.'),
-          ]),
-          dl(classes: 'model-page-facts', [
-            dt([Component.text('Checkpoint')]),
-            dd(classes: 'model-page-id', [Component.text(run.hubId)]),
-            if (run.revision case final revision?) ...[
-              dt([Component.text('Revision')]),
-              dd(classes: 'model-page-id', [Component.text(revision)]),
-            ],
-            dt([
-              Component.text('The model takes'),
-              ...ModelType.arrow('and'),
-              Component.text('gives'),
-            ]),
-            dd(ModelType.takesAndGivesComponents(run)),
-            dt([Component.text('litetune converts it to')]),
-            dd([
-              Component.text(
-                [for (final format in run.formats) format.label].join(', '),
-              ),
-            ]),
-            if (run.runtimes.isNotEmpty) ...[
-              dt([Component.text('Where it has run')]),
-              dd([
-                for (final (i, ran) in MeasuredCards.inOrder(
-                  run.runtimes,
-                ).indexed) ...[
-                  if (i > 0) Component.text(' · '),
-                  a(href: '/measurements#${ran.anchor}', [
-                    Component.text(ran.target.label),
+          // On a wide screen the logo and the facts are a column beside the
+          // description, as Hugging Face's sidebar is; on a phone they come
+          // first, under the title.
+          div(classes: 'model-page-intro', [
+            aside(classes: 'model-page-aside', [
+              div(classes: 'model-page-maker', [
+                ModelLogo.of(run).image(classes: 'model-page-logo'),
+                // The image's alt text says the same to a screen reader, and
+                // a wordmark already spells the name.
+                if (!ModelLogo.of(run).isWordmark)
+                  span(
+                    attributes: const {'aria-hidden': 'true'},
+                    [Component.text(ModelLogo.of(run).name)],
+                  ),
+              ]),
+              dl(classes: 'model-page-facts', [
+                dt([Component.text('Checkpoint')]),
+                dd(classes: 'model-page-id', [Component.text(run.hubId)]),
+                if (run.revision case final revision?) ...[
+                  dt([Component.text('Revision')]),
+                  dd(classes: 'model-page-id', [Component.text(revision)]),
+                ],
+                dt([
+                  Component.text('The model takes'),
+                  ...ModelType.arrow('and'),
+                  Component.text('gives'),
+                ]),
+                dd(ModelType.takesAndGivesComponents(run)),
+                dt([Component.text('litetune converts it to')]),
+                dd([
+                  Component.text(
+                    [for (final format in run.formats) format.label].join(', '),
+                  ),
+                ]),
+                if (run.runtimes.isNotEmpty) ...[
+                  dt([Component.text('Where it has run')]),
+                  dd([
+                    for (final (i, ran) in MeasuredCards.inOrder(
+                      run.runtimes,
+                    ).indexed) ...[
+                      if (i > 0) Component.text(' · '),
+                      a(href: '/measurements#${ran.anchor}', [
+                        Component.text(ran.target.label),
+                      ]),
+                    ],
                   ]),
                 ],
               ]),
-            ],
+            ]),
+            div(classes: 'model-page-about', [
+              h2(classes: 'model-page-heading', [
+                Component.text('About the model'),
+              ]),
+              p(classes: 'model-page-what', [
+                ...introComponents(intro.about),
+                Component.text(' Licence: '),
+                a(href: intro.licence.link, attributes: _newTab, [
+                  Component.text(intro.licence.name),
+                ]),
+                Component.text('. Model card: '),
+                a(
+                  href: 'https://huggingface.co/${run.hubId}',
+                  attributes: _newTab,
+                  [Component.text(run.hubId)],
+                ),
+                Component.text('.'),
+              ]),
+            ]),
           ]),
           h2(classes: 'model-page-heading', [
             Component.text('What litetune measured'),
@@ -387,6 +407,53 @@ class ModelPage extends StatelessComponent {
       fontSize: 0.95.rem,
       raw: const {'grid-template-columns': 'max-content 1fr'},
     ),
+    css('.model-page-intro').styles(
+      display: Display.grid,
+      gap: Gap(row: 1.25.rem, column: 3.rem),
+      raw: const {
+        'grid-template-columns': 'minmax(0, 1fr) 17rem',
+        'align-items': 'start',
+      },
+    ),
+    css('.model-page-about').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(1.25.rem),
+      raw: const {'grid-column': '1', 'grid-row': '1', 'min-width': '0'},
+    ),
+    // The column beside the description: the logo, then the facts, one under
+    // the other, as on a Hugging Face model card's sidebar.
+    css('.model-page-aside').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(1.rem),
+      padding: Padding.all(1.1.rem),
+      border: Border.all(color: Brand.line, width: 1.px),
+      radius: BorderRadius.circular(0.6.rem),
+      raw: const {'grid-column': '2', 'grid-row': '1', 'min-width': '0'},
+    ),
+    css('.model-page-maker').styles(
+      display: Display.flex,
+      alignItems: AlignItems.center,
+      gap: Gap.all(0.7.rem),
+      color: Brand.ink,
+      fontWeight: FontWeight.w500,
+    ),
+    css('.model-page-logo').styles(
+      raw: const {
+        'height': '2rem',
+        'width': 'auto',
+        'max-width': '100%',
+        'align-self': 'flex-start',
+        'border-radius': '0.4rem',
+      },
+    ),
+    css(
+      '.model-page-aside .model-page-facts',
+    ).styles(raw: const {'grid-template-columns': '1fr', 'row-gap': '0.15rem'}),
+    css(
+      '.model-page-aside .model-page-facts dd',
+    ).styles(margin: Margin.only(bottom: 0.55.rem)),
     css('.model-page-facts dt').styles(color: Brand.muted),
     css('.model-page-facts dd').styles(color: Brand.body, margin: Margin.zero),
     css('.model-page-id').styles(
@@ -428,6 +495,15 @@ class ModelPage extends StatelessComponent {
     css(
       '.model-page-costs td code',
     ).styles(raw: const {'overflow-wrap': 'anywhere'}),
+    // Too narrow for two columns: the column comes first, under the title.
+    css.media(MediaQuery.screen(maxWidth: 860.px), [
+      css(
+        '.model-page-intro',
+      ).styles(raw: const {'grid-template-columns': 'minmax(0, 1fr)'}),
+      css(
+        '.model-page-aside, .model-page-about',
+      ).styles(raw: const {'grid-column': 'auto', 'grid-row': 'auto'}),
+    ]),
     css.media(MediaQuery.screen(maxWidth: 640.px), [
       css('.model-page-costs thead').styles(display: Display.none),
       css(
