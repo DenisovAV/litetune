@@ -47,8 +47,8 @@ enum ModelsTab {
 
   /// The page's h1, one per half so that no two pages share one. Each claims
   /// only what [ModelsPage.intro] says of every card -- compared with its
-  /// float reference -- plus, for the embedding half, that its one card is a
-  /// fine-tune (`EmbeddingModels.embeddingGemma2`).
+  /// float reference -- plus, for the embedding half, that its cards are
+  /// fine-tunes (`EmbeddingModels.measured`).
   final String heading;
 }
 

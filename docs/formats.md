@@ -11,6 +11,8 @@ In reading order:
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
   NPU, for four checkpoints, an EmbeddingGemma 2 file for a Qualcomm or an
   Intel NPU, and a SmolVLA policy for a robot board's Qualcomm NPU;
+- an embedding model exported from its checkpoint, bge-small-en-v1.5, as a `.litertlm` or an
+  ONNX graph;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
@@ -485,8 +487,9 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
   Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
-  (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2, decision
-  checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
+  (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2 (a bge-small-en-v1.5
+  fine-tune is exported as an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)),
+  decision checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
   reason was observed on 2026-12-06
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
@@ -622,6 +625,47 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   by at most one float32 step, and 146 of an int8 folder's 435,814,400 quantized weight
   bytes by one quantization step. On those 20 rows the Windows int8 folder answered one
   row differently from the Mac's.
+
+## An embedding model exported: bge-small-en-v1.5
+
+A `BAAI/bge-small-en-v1.5` fine-tune ([the model](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint))
+has no published file to graft into, so both `convert` formats export the checkpoint itself,
+in fp32, fp16, int8 and int4 unless `--recipe` names fewer. Every precision lands in
+`<output-dir>/<precision>/` beside a `convert.json` (the checkpoint's and the file's sha256, the
+versions, the parity below), and a folder that already exists is not written over.
+
+```
+litetune convert litertlm --model ./tuned/model --output-dir ./artifacts
+litetune convert onnx --model ./tuned/model --recipe int8 --output-dir ./onnx
+litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
+                --data ./data/heldout.jsonl --backend gpu
+```
+
+- **`.litertlm`**: LiteRT-LM's generic embedding model, read by its `EmbeddingEngine`: a token
+  table, a text encoder with a signature for each input length 16, 32, 64, 128, 256 and 512, and
+  the checkpoint's `tokenizer.json`. Exported by litert-torch and packed by the LiteRT-LM
+  builder in the `export` environment. The recipes are the language models' own:
+  `weight_only_wf16_afp32` (fp16), `dynamic_wi8_afp32` (int8) and `dynamic_wi4b32_afp32`
+  (int4), the token table included. int4's encoder weights are GPTQ's, computed
+  on 256 seeded training rows, and the file is refused unless every one of its 72 int4 weights
+  reads back equal to GPTQ's.
+- **ONNX**: one `model.onnx` with no external data and the tokenizer files, from `input_ids` and
+  `attention_mask` to `sentence_embedding` with the CLS pooling and the normalisation in the
+  graph, exported by `torch.onnx` at opset 18. fp16 stores the larger initializers in float16
+  read through a Cast, so every operator still computes in float32; int8 and int4 write each
+  weight's MatMul as `MatMulNBits` in blocks of 32 (int4 rounded to nearest). The token table
+  stays float32 in int8, so that file is larger than fp16's. It is not an onnxruntime-genai
+  folder: there is no `genai_config.json`, and it runs on onnxruntime alone.
+- **Parity, before writing**: each precision embeds 256 held-out texts against the float
+  checkpoint and is kept only when the least cosine clears 0.9999 (fp32), 0.999 (fp16), 0.99
+  (int8) or 0.9 (int4); the ONNX graph is also run on a right-padded batch of 8 against each
+  text alone, held to the same floor.
+- **Refused**: `--npu`, `--calibration-data` and the language-model flags of each format, with
+  the reason.
+
+On banking77 the files are 135,987,200, 70,200,556, 40,419,328 and 21,807,104 bytes as
+`.litertlm` and 132,989,151, 66,657,978, 71,953,352 and 36,145,379 as ONNX, fp32 to int4
+([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
 
 ## LoRA files on one base
 

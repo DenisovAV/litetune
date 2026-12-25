@@ -137,8 +137,8 @@
   prompts the tuned runs use, so that figure is not comparable with the twenty-four
   above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
-  onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
-  embedding model, is measured in sections of its own.
+  onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2 and
+  bge-small-en-v1.5, embedding models, are measured in sections of their own.
   A Gemma 4 without its variant
   is still refused unless you supply the template override yourself.
 - **The turn-terminator vocabulary is a static list.** `exact-text` and

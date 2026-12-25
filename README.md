@@ -16,7 +16,7 @@ conversion cost, with an interval, before you ship it.
 | **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
 | **Checked on** | CPU, GPU and NPU, against the float model it came from |
 | **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) and audio (Gemma 4 E2B), robot actions |
-| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
+| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
 | **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
 | **License** | Apache-2.0 |
 
@@ -223,7 +223,7 @@ A robot policy is not a language model: what each path takes is under
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, SmolVLA, GR00T N1.7, pictures, audio clips
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, SmolVLA, GR00T N1.7, pictures, audio clips
 - [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, robot actions
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
@@ -233,7 +233,7 @@ A robot policy is not a language model: what each path takes is under
 
 ## Status
 
-> Measured end to end on twenty-five language models and on EmbeddingGemma 2; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twenty-five language models and on two embedding models, EmbeddingGemma 2 and bge-small-en-v1.5; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing

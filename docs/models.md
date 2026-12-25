@@ -100,8 +100,9 @@ with that checkpoint's conversion cost; the twenty-five are listed under
 
 ### EmbeddingGemma 2: an embedding model
 
-EmbeddingGemma 2 is the one embedding model litetune fine-tunes, and what it
-fine-tunes it for is a decision
+EmbeddingGemma 2 is one of the two embedding models litetune fine-tunes (the other is
+[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)),
+and what it fine-tunes either for is a decision
 ([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
 litetune's path is for Google's EmbeddingGemma 2
 text tower, a 270M-parameter `.litertlm` (for a checkpoint tuned on pictures,
@@ -161,6 +162,58 @@ The rows and `questions.json` are the ones in
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
   `model.litertlm`.
+
+### bge-small-en-v1.5: an embedding model exported from the checkpoint
+
+`BAAI/bge-small-en-v1.5` (a 33M-parameter BERT encoder, 384-wide vectors, MIT) takes text, and
+litetune fine-tunes it for a decision with the same recipe, head and gate as EmbeddingGemma 2.
+There is no published file to graft into, so `convert` exports the fine-tuned checkpoint itself:
+a `.litertlm` that LiteRT-LM loads as a generic embedding model, or an ONNX graph, each in
+fp32, fp16, int8 and int4. litetune pins the family at revision `5c38ec7c` (BERT, CLS pooling,
+normalised 384-wide vectors) and `tune` refuses a checkpoint whose `config.json` or
+sentence-transformers `modules.json` says otherwise.
+
+```bash
+litetune prepare --data rows.jsonl --questions questions.json --output-dir data \
+                 --context-length 128 --base-model BAAI/bge-small-en-v1.5 \
+                 --tokenizer BAAI/bge-small-en-v1.5 \
+                 --tokenizer-revision 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+
+litetune tune --model BAAI/bge-small-en-v1.5 --data data/train.jsonl \
+              --decision data/decision.json --output-dir tuned
+
+litetune convert litertlm --model tuned/model --output-dir artifacts   # fp32, fp16, int8, int4
+litetune convert onnx --model tuned/model --output-dir onnx             # the same four
+
+litetune verify --model artifacts/int8/model.litertlm --reference tuned/model \
+                --data data/heldout.jsonl --json > manifest.json
+litetune verify --model onnx/int8/model.onnx --reference tuned/model \
+                --data data/heldout.jsonl --json > manifest-onnx.json
+```
+
+- **prepare** and **tune** behave as for EmbeddingGemma 2 above, with the checkpoint's own
+  tokenizer and no prompt of its own: every text is embedded behind the decider's prefix alone.
+- **convert litertlm** writes `<output-dir>/<precision>/model.litertlm`: a token table and a
+  text encoder with one signature per input length, 16 to 512, and the checkpoint's tokenizer.
+  The recipes are the language models' fp16, int8 and int4 ([Recipes](formats.md#recipes)); int4's encoder weights are computed by
+  GPTQ on 256 training rows, and the file is refused unless every one of them reads back as GPTQ
+  wrote it.
+- **convert onnx** writes `<output-dir>/<precision>/model.onnx` with its tokenizer files: one
+  graph from token ids and attention mask to `sentence_embedding`, the pooling and the
+  normalisation inside it, the output name flutter_edge_ai's ONNX embedding backend reads. int8 and
+  int4 are `MatMulNBits` in blocks of 32.
+- Each precision is compared with the float checkpoint on 256 held-out texts before it is
+  written, and kept only when the least cosine clears its floor (0.9999 for fp32, 0.999 for
+  fp16, 0.99 for int8, 0.9 for int4). `convert.json` beside the file records the comparison,
+  the versions and the file's sha256.
+- **verify** takes the `.litertlm` on LiteRT-LM's CPU or, with `--backend gpu`, the GPU, and
+  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider; the gate is
+  EmbeddingGemma 2's. `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is
+  no Google file of this model to compare with, and no NPU file is written.
+
+Measured on banking77 on a Mac: every precision passed in both formats on the GPU, and every one
+but the `.litertlm`'s int4 on LiteRT-LM's CPU, which was inconclusive
+([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
 
 ### Robot policies: SmolVLA
 

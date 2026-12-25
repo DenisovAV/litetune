@@ -9,7 +9,7 @@ import '../../docs/docs_index.dart';
 ///
 /// Each row names only what litetune does and links the docs page that says
 /// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
-/// EmbeddingGemma 2's decider, robot actions from a SmolVLA or GR00T policy),
+/// EmbeddingGemma 2's and bge-small-en-v1.5's decider, robot actions from a SmolVLA or GR00T policy),
 /// and
 /// `/docs/models`, *What you start from: models and inputs* (images for
 /// Gemma 4 E2B, the three picture models and EmbeddingGemma 2, 16 kHz WAV
@@ -32,7 +32,8 @@ class Tasks extends StatelessComponent {
       'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
       "included; flutter_edge_ai's createDecider for a .litertlm is a "
-      'proposal) or on EmbeddingGemma 2; robot actions from camera images, '
+      'proposal) or on EmbeddingGemma 2 and bge-small-en-v1.5; robot '
+      'actions from camera images, '
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =

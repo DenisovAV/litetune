@@ -36,6 +36,7 @@ abstract final class Brand {
     'internvl': '#A8E6FF',
     'smolvla': '#F2D366',
     'groot': '#F0A3D6',
+    'bge': '#D0D0C8',
   };
 
   // Colours, as references to the custom properties declared in [rootStyles].

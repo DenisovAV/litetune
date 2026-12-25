@@ -330,7 +330,8 @@ enum ModelFamily {
   smolvlm('SmolVLM'),
   internvl('InternVL'),
   smolvla('SmolVLA'),
-  groot('GR00T');
+  groot('GR00T'),
+  bge('BGE');
 
   const ModelFamily(this.label);
 
@@ -354,6 +355,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('bge', bge),
     ]) {
       if (first.startsWith(prefix)) return family;
     }

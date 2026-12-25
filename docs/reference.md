@@ -119,8 +119,9 @@ dependencies, several hundred megabytes each.
 
 The table lists the main ones. The others: `train-qlora`
 (`tune`'s with bitsandbytes, for a base held in 4 bits), `train-vision`,
-`train-audio` and `export-vision` (pictures and audio clips), `embed-train` and `embed-export`
-(EmbeddingGemma 2), `npu-qualcomm`, `npu-llm`, `npu-vla` and `npu-intel` (`convert litertlm --npu`), and a
+`train-audio` and `export-vision` (pictures and audio clips), `embed-train` (EmbeddingGemma 2 and
+bge-small-en-v1.5) and `embed-export` (EmbeddingGemma 2; bge-small-en-v1.5 converts in `export`
+and `onnx-export`), `npu-qualcomm`, `npu-llm`, `npu-vla` and `npu-intel` (`convert litertlm --npu`), and a
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a
 LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-litert-export`
 (`convert litertlm` of a policy) and `vla-sim` (`vla`'s pins with LIBERO and MuJoCo, the closed

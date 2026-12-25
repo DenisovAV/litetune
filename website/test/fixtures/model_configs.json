@@ -208,6 +208,14 @@
       ],
       "vision_config": true,
       "audio_config": true
+    },
+    "BAAI/bge-small-en-v1.5": {
+      "revision": "5c38ec7c",
+      "architectures": [
+        "BertModel"
+      ],
+      "vision_config": false,
+      "audio_config": false
     }
   }
 }

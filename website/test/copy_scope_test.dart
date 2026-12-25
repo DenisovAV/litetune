@@ -133,7 +133,7 @@ void main() {
     'the landing page counts the cards on /models rather than listing them',
     () {
       expect(WhyItExists.teaser, contains('25 language models'));
-      expect(WhyItExists.teaser, contains('1 embedding model and'));
+      expect(WhyItExists.teaser, contains('2 embedding models and'));
       expect(WhyItExists.teaser, contains('2 robot policies,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));
