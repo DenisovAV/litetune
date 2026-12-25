@@ -586,7 +586,34 @@ def save(onnx, model, path):
     staging.rmdir()
 
 
-def gather_8bit(onnx, graph, block):
+# protobuf holds no message of 2 GiB or more, so no tensor whose bytes are that many can sit in
+# the graph: Bolt E2B's per-layer table, 262144 rows of 35 x 256, is 2.35e9 bytes at 8 bits
+# (2026-12-25, `onnx.save_model` refused it). Such a table's codes are written straight to a
+# file of their own beside the graph, which the graph names as external data.
+IN_GRAPH_LIMIT = 1 << 30
+
+
+def external(onnx, array, name, folder, location):
+    "A TensorProto of `array` whose bytes are appended to `folder / location`, not held in it."
+    from onnx import TensorProto, helper
+
+    target = folder / location
+    offset = target.stat().st_size if target.exists() else 0
+    with open(target, "ab") as out:
+        out.write(np.ascontiguousarray(array).tobytes())
+    tensor = TensorProto()
+    tensor.name = name
+    tensor.data_type = helper.np_dtype_to_tensor_dtype(array.dtype)
+    tensor.dims.extend(array.shape)
+    tensor.data_location = TensorProto.EXTERNAL
+    for key, value in (("location", location), ("offset", str(offset)),
+                       ("length", str(array.nbytes))):
+        entry = tensor.external_data.add()
+        entry.key, entry.value = key, value
+    return tensor
+
+
+def gather_8bit(onnx, graph, block, folder=None, location=None):
     """Each Gather of a 2-D float initializer on axis 0 as GatherBlockQuantized, 8 bits in blocks
     of `block` along the row, symmetric: q = round(x / s) + 128 with s = max|x| / 127 per block,
     and no zero points, which the op reads as 128 for uint8 data (onnxruntime 1.32.0, measured
@@ -622,8 +649,15 @@ def gather_8bit(onnx, graph, block):
         x = None
         q_name, s_name = table.name + "_Q8G%d" % block, table.name + "_scale"
         graph.initializer.remove(table)
-        graph.initializer.extend([numpy_helper.from_array(q, q_name),
-                                  numpy_helper.from_array(s.astype(dtype), s_name)])
+        if q.nbytes >= IN_GRAPH_LIMIT:
+            if folder is None:
+                raise ValueError("%s is %d bytes at 8 bits, more than a graph holds, and no "
+                                 "folder was given to write it beside" % (table.name, q.nbytes))
+            codes = external(onnx, q, q_name, folder, location)
+        else:
+            codes = numpy_helper.from_array(q, q_name)
+        q = None
+        graph.initializer.extend([codes, numpy_helper.from_array(s.astype(dtype), s_name)])
         new = helper.make_node("GatherBlockQuantized", [q_name, node.input[1], s_name],
                                list(node.output), name=node.name + "_Q8", domain="com.microsoft",
                                bits=8, block_size=block, gather_axis=0, quantize_axis=1)
@@ -675,7 +709,11 @@ def quantize_embedding(spec, path):
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
     model = onnx.load(str(path), load_external_data=True)
-    tables = gather_8bit(onnx, model.graph, spec["block"])
+    # A table too large for the graph goes to a file of its own; one an earlier attempt left is
+    # not appended to.
+    location = path.name + ".tables.data"
+    (path.parent / location).unlink(missing_ok=True)
+    tables = gather_8bit(onnx, model.graph, spec["block"], path.parent, location)
     if not any(o.domain == "com.microsoft" for o in model.opset_import):
         model.opset_import.append(onnx.helper.make_opsetid("com.microsoft", 1))
     if matmuls(onnx, model):
