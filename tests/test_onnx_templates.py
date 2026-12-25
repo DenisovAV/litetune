@@ -352,3 +352,56 @@ def test_the_upper_macro_raises_on_a_value_it_would_write_otherwise(value):
 def test_the_probe_declarations_hold_names_dictsort_orders_by_case():
     names = list(onnx_templates.TOOL_DECLARATIONS[0]["function"]["parameters"]["properties"])
     assert sorted(names) != sorted(names, key=str.lower)
+
+
+def test_the_upper_macro_writes_a_space_and_a_tilde_in_a_list_element():
+    v = ["a b~"]
+    assert _render(onnx_templates.UPPER + "{{ upper(v) }}", v=v) == str(v).upper()
+
+
+def test_in_by_split_leaves_a_loop_over_a_literal_with_whitespace_control():
+    text = "{%- for c in 'ab' -%}{{ c }}{%- endfor %}"
+    assert onnx_templates.in_by_split(text) == (text, 0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{% if role in'user' %}{% endif %}",
+        "{% if 'a' ~ m.b in c %}{% endif %}",
+        "{% if 'a' ~ m['k'] in c %}{% endif %}",
+        "{% if a >= 'x' in y %}{% endif %}",
+        "{% if a <= 'x' in y %}{% endif %}",
+    ],
+)
+def test_in_by_split_refuses_more_shapes_minja_answers_otherwise(text):
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.in_by_split(text)
+
+
+def test_in_by_split_leaves_a_test_against_a_mapping_literal():
+    text = "{% if 'a' in {'a': 1} %}y{% endif %}"
+    assert onnx_templates.in_by_split(text) == (text, 0)
+
+
+def test_dictsort_by_sort_builds_its_pairs_before_the_loop():
+    # Under minja a recursive macro call inside the loop resets the mapping's name, so the loop
+    # iterates pairs built before it rather than looking each value up; Jinja2 cannot show that.
+    written, _ = onnx_templates.dictsort_by_sort(
+        "{% for k, v in d | dictsort %}{{ k }}{% endfor %}"
+    )
+    assert re.search(r"for k, v in lt_dictsort_0\.p\s*%\}", written)
+    assert "[k]" not in written and "[lt_dictsort_key]]]" in written
+
+
+def test_dictsort_by_sort_keeps_whitespace_control():
+    text = "<\n  {%- for k, v in d | dictsort -%}\n  {{ k }}\n  {%- endfor -%}\n>"
+    written, _ = onnx_templates.dictsort_by_sort(text)
+    d = {"b": 1, "A": 2}
+    assert _render(written, d=d) == _render(text, d=d) == "<Ab>"
+
+
+def test_dictsort_by_sort_takes_a_bar_without_spaces():
+    text = "{% for k, v in d|dictsort %}{{ k }}{% endfor %}"
+    written, n = onnx_templates.dictsort_by_sort(text)
+    assert n == 1 and _render(written, d={"b": 1, "A": 2}) == "Ab"

@@ -6274,7 +6274,8 @@ int4 16; LFM2-700M int8 1, int4 7. Replies the call format reads as no reply: LF
 Each family's folder template, as convert writes it, rendered through onnxruntime-genai 0.20.0
 and the checkpoint's own template through transformers 5.27.1, over the conversations
 convert's probe renders: five plain ones, and for a family with a tool path sixteen more with
-declarations (property names in both cases), calls and their responses. Thinking left unset;
+declarations (property names in both cases, an object property among them), calls with an
+object argument, and their responses. Thinking left unset;
 text and token ids compared.
 
 | checkpoint | conversations | same text and ids |
@@ -6282,13 +6283,21 @@ text and token ids compared.
 | google/gemma-3-270m-it | 5 | 5 |
 | google/functiongemma-270m-it | 21 | 21 |
 | Qwen/Qwen2.5-0.5B-Instruct | 21 | 21 |
+| Qwen/Qwen2.5-1.5B-Instruct | 21 | 21 |
 | Qwen/Qwen3-0.6B | 21 | 21 |
+| Qwen/Qwen3-1.7B | 21 | 21 |
 | Qwen/Qwen3.5-0.8B | 21 | 21 |
+| Qwen/Qwen3.5-2B | 21 | 21 |
 | Qwen/Qwen3.5-4B | 21 | 21 |
 | LiquidAI/LFM2-700M | 21 | 21 |
+| LiquidAI/LFM2-2.6B | 21 | 21 |
+| LiquidAI/LFM2-2.6B-Exp | 21 | 21 |
+| LiquidAI/LFM2.5-230M | 21 | 21 |
 | LiquidAI/LFM2.5-350M | 21 | 21 |
 | LiquidAI/LFM2.5-1.2B-Instruct | 21 | 21 |
 | LiquidAI/LFM2.5-1.2B-Thinking | 21 | 21 |
+| LiquidAI/LFM2.5-1.2B-JP | 21 | 21 |
+| LiquidAI/LFM2.5-1.2B-JP-202606 | 21 | 21 |
 | LiquidAI/LFM2.5-VL-450M (litetune's template) | 21 | 21 |
 | LiquidAI/LFM2.5-2.6B | 5 | 5 |
 | openbmb/MiniCPM5-1B | 5 | 5 |
@@ -6296,12 +6305,17 @@ text and token ids compared.
 | OpenGVLab/InternVL3-1B-hf | 5 | 5 |
 
 Without the rewrite of the templates' substring tests, which the runtime's engine evaluates as
-false on a string, LFM2.5-350M, -1.2B-Instruct and -1.2B-Thinking gave the same render on 18
-of 21, LFM2.5-2.6B on 3 of 5, and Qwen3-0.6B, Qwen3.5-0.8B and Qwen3.5-4B on 15 of 21: every
-difference is an earlier assistant turn whose think block the folder kept and transformers
-drops. FunctionGemma's template without the rewrite of its `dictsort` loops, which the runtime's
+false on a string, LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -1.2B-JP gave the same
+render on 18 of 21, LFM2.5-2.6B on 3 of 5, and LFM2.5-230M, Qwen3-0.6B, Qwen3-1.7B, Qwen3.5-0.8B,
+-2B and -4B on 15 of 21: every difference is an earlier assistant turn whose think block the
+folder kept and transformers drops. LFM2-700M, LFM2-2.6B, LFM2-2.6B-Exp, LFM2.5-1.2B-JP-202606
+and Qwen2.5 render the same either way. FunctionGemma's template without the rewrite of its `dictsort` loops, which the runtime's
 engine orders case-sensitively, gave the same render on 5 of 21: every case with declarations
 differs, their property names in both cases (`Zone` beside `label`) coming out in another order.
+With that rewrite reading each value inside its loop, as a first version of it did, a declared
+object property and an object argument failed under onnxruntime-genai, the engine giving a
+macro call no scope of its own, so the template's recursive call replaced the mapping; the
+rewrite builds its pairs before the loop.
 The declarations of the FunctionGemma run above have lower-case property names only, which both
 orders agree on.
 

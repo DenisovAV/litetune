@@ -894,6 +894,12 @@ def test_a_checkpoint_this_folder_would_not_serve_as_trained_is_refused(
     assert provisions == []
 
 
+def test_a_checkpoint_trained_on_declarations_is_refused_naming_its_model(run, tmp_path):
+    model = _checkpoint(tmp_path, _record(declarations_sha256="sha256:ab"))
+    result = run_onnx_export(_request(model, tmp_path))
+    _refused(run, result, "records no tool path for " + result.identity)
+
+
 FUNCTIONGEMMA = "google/functiongemma-270m-it"
 
 
@@ -2699,6 +2705,14 @@ def test_probe_script_counts_a_case_whose_ids_differ(tmp_path, monkeypatch):
     first = got["conversations"]["first_difference"]
     # The same text, so the difference is shown where the ids part, not as two equal texts.
     assert "og" not in first and first["og_ids"] != first["hf_ids"]
+    # Each window starts at most 8 ids before the part, so its first difference sits at id_at.
+    og_ids, hf_ids, at = first["og_ids"], first["hf_ids"], first["id_at"]
+    start = max(0, at - 8)
+    parted = next(
+        (k for k in range(min(len(og_ids), len(hf_ids))) if og_ids[k] != hf_ids[k]),
+        min(len(og_ids), len(hf_ids)),
+    )
+    assert start + parted == at
 
 
 def test_a_probe_answer_for_fewer_conversations_than_it_was_given_is_not_published(run, tmp_path):
@@ -2722,6 +2736,14 @@ def test_a_template_with_a_test_the_rewrite_cannot_write_whole_is_not_published(
     assert _checks(result)["onnx template engine cpu-fp32"] == "failed", _checks(result)
     assert "not in" in _detail_of(result, "onnx template engine cpu-fp32")
     assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_a_folder_of_a_family_with_nothing_to_write_needs_no_template(run, tmp_path):
+    # Gemma 3's template is kept as the builder copied it, so a builder that wrote none is no
+    # failure of the template step.
+    run.on_build = lambda out: (out / "chat_template.jinja").unlink(missing_ok=True)
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result).get("onnx template engine cpu-fp32") != "failed", _checks(result)
 
 
 def test_a_folder_without_the_template_its_family_needs_written_is_not_published(run, tmp_path):

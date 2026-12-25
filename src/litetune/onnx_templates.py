@@ -33,13 +33,14 @@ meet. Each is answered here in the template text alone, with nothing an app has 
 Measured 2026-12-25 with onnxruntime-genai 0.20.0 and transformers 5.27.1 over `probe_cases`
 (lora_project/measurements/2026-12-25-onnx-every-family/multiturn/): every case rendered through
 the template written here the same text as transformers through the checkpoint's, and encoded to
-the same ids, on gemma-3-270m-it, FunctionGemma-270m-it, Qwen2.5-0.5B-Instruct, Qwen3-0.6B,
-Qwen3.5-0.8B and -4B, LFM2-700M, LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -2.6B,
-litetune's LFM2.5-VL template, MiniCPM5-1B, granite-4.1-3b and InternVL3-1B-hf, with thinking
-left unset. Without the `in` rewrite LFM2.5-350M and -1.2B-Thinking rendered 18 of 21 (the think
-block of an earlier turn kept), as did LFM2.5-1.2B-Instruct, LFM2.5-2.6B 3 of 5, and Qwen3-0.6B,
-Qwen3.5-0.8B and -4B 15 of 21; FunctionGemma without the dictsort rewrite 5 of 21. `convert onnx`
-renders the same cases against every folder it writes, so a template they do not hold for is not
+the same ids, on gemma-3-270m-it, FunctionGemma-270m-it, Qwen2.5-0.5B- and -1.5B-Instruct,
+Qwen3-0.6B and -1.7B, Qwen3.5-0.8B, -2B and -4B, LFM2-700M, -2.6B and -2.6B-Exp, LFM2.5-230M,
+-350M, -1.2B-Instruct, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, litetune's
+LFM2.5-VL template, MiniCPM5-1B, granite-4.1-3b and InternVL3-1B-hf, with thinking left unset.
+Without the `in` rewrite LFM2.5-350M, -1.2B-Instruct, -1.2B-Thinking and -1.2B-JP rendered 18
+of 21 (the think block of an earlier turn kept), LFM2.5-2.6B 3 of 5, and LFM2.5-230M, Qwen3-0.6B
+and -1.7B, Qwen3.5-0.8B, -2B and -4B 15 of 21; FunctionGemma without the dictsort rewrite 5 of
+21. `convert onnx` renders the same cases against every folder it writes, so a template they do not hold for is not
 published; they are a sample of conversations, not every one an app may send.
 """
 
