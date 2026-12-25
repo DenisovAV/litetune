@@ -1168,6 +1168,9 @@ def _add_convert_onnx(formats) -> None:
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
             "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
             "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
+            "A bge-small-en-v1.5 fine-tune is exported as one graph per recipe, token ids and "
+            "attention mask to the normalised sentence_embedding, with its tokenizer files and a "
+            "convert.json, into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1177,7 +1180,8 @@ def _add_convert_onnx(formats) -> None:
         type=_onnx_recipe,
         metavar="{" + ",".join(ONNX_RECIPES) + "}",
         help=(
-            "a precision to build; repeat it. There is no default. int4 is k_quant with the "
+            "a precision to build; repeat it. There is no default, except for a "
+            "bge-small-en-v1.5 fine-tune, which builds all four. int4 is k_quant with the "
             "lm_head at int8. Built for every provider it works on: fp32 for the CPU and WebGPU "
             "(the builder's CUDA fp32 graph does not load), fp16 for CUDA and WebGPU (the CPU "
             "fails on it), int8 and int4 for all three. int4-tuned is int4's graph with its "
@@ -1276,7 +1280,9 @@ def _add_convert(sub) -> None:
             "measured to break a tuned gemma-3-270m-it, the report says how), one per run, and a "
             "SmolVLA policy only fp16, its default. "
             "With --lora-slots the precision names are not taken: a slotted base takes the "
-            "recipe names its own list gives"
+            "recipe names its own list gives. A bge-small-en-v1.5 fine-tune is exported from its "
+            "checkpoint in fp32, fp16, int8 and int4 when no --recipe is given, or in the "
+            "precisions given"
         ),
     )
     convert.add_argument(
