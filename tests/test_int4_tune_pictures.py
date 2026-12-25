@@ -289,6 +289,7 @@ class _FakeModel:
 
 
 RECORDS: list[dict] = []
+RESUMES: list[dict | None] = []
 
 
 def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
@@ -330,9 +331,10 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     monkeypatch.setattr(script, "rows_for", lambda *a: order.append("text rows") or "text")
     monkeypatch.setattr(script, "place", lambda *a: order.append("place"))
 
-    def tune_int4(torch, np, core, model, rows, *args):
+    def tune_int4(torch, np, core, model, rows, *args, resume=None):
         order.append(f"tune on {rows}")
         RECORDS.append(args[-1])
+        RESUMES.append(resume)
         raise _Stop
 
     monkeypatch.setattr(script, "tune_int4", tune_int4)
@@ -380,6 +382,19 @@ def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, m
     RECORDS.clear()
     _tune_main_order(script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n')
     assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
+
+
+def test_the_script_hands_the_tuning_the_state_file_the_spec_names(script, tmp_path, monkeypatch):
+    # The host names where the state is saved and resumed from (`int4_resume`); the script
+    # gives exactly that to `tune_int4`, and nothing where the spec names none.
+    RESUMES.clear()
+    row = '{"prompt": "p", "completion": "c"}\n'
+    extra = {"resume_state": str(tmp_path / "tune_state.pt"), "resume_key": "k" * 64}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    _tune_main_order(script, tmp_path / "a", monkeypatch, extra, row)
+    _tune_main_order(script, tmp_path / "b", monkeypatch, {}, row)
+    assert RESUMES == [{"path": str(tmp_path / "tune_state.pt"), "key": "k" * 64}, None]
 
 
 def test_the_tuning_says_its_kl_is_on_the_rows_that_chose_the_step():

@@ -73,7 +73,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, onnx_templates, owned
+from litetune import envs, int4_gptq, int4_onnx, int4_resume, int4_tune, models, onnx_templates, owned
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
@@ -1276,6 +1276,8 @@ class OnnxExportResult:
     tuning: Mapping[str, Any] | None = None
     tuned_reason: str | None = None
     calibration_paths: list[Path] = field(default_factory=list)
+    # GPTQ's result and the tuning's, for what the store kept for a rerun (`int4_resume`).
+    int4_steps: list[int4_gptq.Int4Weights] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
@@ -1620,6 +1622,7 @@ def run_onnx_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
     work: Path | None = None
+    interrupted = False
     layout = layout_for(result.family)
     # Made below (`tempfile.mkdtemp`: a name no other run has) for `_own_parts` to write into,
     # and removed when the run ends only once it is there.
@@ -1677,9 +1680,21 @@ def run_onnx_export(
             )
             result.exports.append(export)
             _build_one(request, result, export, events, parts)
+    except BaseException as exc:
+        # Interrupted (Ctrl-C, an exit), not failed: what the store holds is left for a rerun.
+        interrupted = not isinstance(exc, Exception)
+        raise
     finally:
         if parts is not None:
             _remove_staging(result, _Staging(parts))
+        # What the store kept for a rerun is cleared once the run ends, unless it was
+        # interrupted or a step was killed (`int4_resume.settle`).
+        int4_resume.settle(
+            int4_resume.Store(request.output_dir),
+            [entry for step in result.int4_steps for entry in step.kept],
+            keep=int4_resume.keeps(result.int4_steps, interrupted=interrupted),
+            whole=True,
+        )
         # GPTQ's codes and the tuned file are inputs of the folders, not part of them.
         if work is not None and work.exists():
             shutil.rmtree(work, ignore_errors=True)
@@ -1963,7 +1978,9 @@ def _tuned_int4(
         grid=int4_gptq.ONNX_GRID,
         dense=FAMILY_DENSE.get(result.family or "", ()),
         base_model=request.base_model,
+        store=int4_resume.Store(request.output_dir),
     )
+    result.int4_steps.append(gptq)
     if not gptq.gptq:
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
         result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
@@ -1979,7 +1996,9 @@ def _tuned_int4(
         events=events,
         target=int4_gptq.ONNX_GRID,
         base_model=request.base_model,
+        store=int4_resume.Store(request.output_dir),
     )
+    result.int4_steps.append(tuned)
     result.tuning = (tuned.report or {}).get("tuning")
     if not tuned.gptq or tuned.checkpoint is None:
         result.tuned_reason = tuned.reason or "the tuning made no file"
@@ -2016,6 +2035,7 @@ def _write_tuned(
         Check.passed(
             name,
             written.detail
+            + "".join(int4_gptq.reused_said(step) for step in result.int4_steps[:1])
             + int4_tune.tuning_said({"tuning": result.tuning})
             + (
                 ""
