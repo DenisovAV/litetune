@@ -48,6 +48,87 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
         ],
       ),
+      (
+        text:
+            "Fine-tuned with LoRA on the same 5794 training rows with their declarations and converted to ONNX folders, asked with the declarations through the folder's own template, the float model scored 0.9234 exact match on 640 held-out calls.",
+        sources: [
+          "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+        ],
+        rows: [
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "fp32",
+            float: "0.9234",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.9234",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "int4",
+            float: "0.9234",
+            cost: "+0.1703 ±0.0331",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "fp32",
+            float: "0.9234",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "int8",
+            float: "0.9234",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "int4",
+            float: "0.9234",
+            cost: "+0.1797 ±0.0342",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "fp16",
+            float: "0.9234",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, CUDA on an NVIDIA A100",
+            precision: "int4-tuned",
+            float: "0.9234",
+            cost: "+0.0156 ±0.0130",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+        ],
+      ),
     ],
     headline: "int8 (dynamic_wi8_afp32): +0.0141 ±0.0092",
   ),

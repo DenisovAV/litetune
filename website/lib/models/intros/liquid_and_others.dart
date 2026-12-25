@@ -12,11 +12,12 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
     tasks: [
       (
         text:
-            "Fine-tuned with LoRA on banking77 intent classification, twice. The float model scored 0.7167 on 600 held-out rows in one run; a second fine-tune, compiled for the NPU of a Qualcomm SM8750, is measured against its own float32 model, which scored 0.6867 on 600 held-out rows; every cost below is against the float model of its own run.",
+            "Fine-tuned with LoRA on banking77 intent classification, twice. The float model scored 0.7167 on 600 held-out rows in one run; a second fine-tune, compiled for the NPU of a Qualcomm SM8750 and converted to ONNX folders, is measured against its own float32 model, which scored 0.6867 on 600 held-out rows; every cost below is against the float model of its own run.",
         sources: [
           "three-more-families-granite-41-minicpm5-and-qwen-35",
           "verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05",
           "the-same-fine-tunes-exported-by-litert-torch-0111-2026-12-21",
+          "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
         ],
         rows: [
           (
@@ -54,6 +55,60 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             source:
                 "the-same-fine-tunes-exported-by-litert-torch-0111-2026-12-21",
           ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "fp32",
+            float: "0.6867",
+            cost: "0.0000 ±0.0050",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.6867",
+            cost: "+0.0083 ±0.0073",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Apple M5 Pro CPU",
+            precision: "int4",
+            float: "0.6867",
+            cost: "+0.0267 ±0.0222",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "fp32",
+            float: "0.6867",
+            cost: "0.0000 ±0.0050",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "int8",
+            float: "0.6867",
+            cost: "+0.0033 ±0.0080",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, WebGPU on an Apple M5 Pro",
+            precision: "int4",
+            float: "0.6867",
+            cost: "+0.0333 ±0.0226",
+            verdict: CostVerdict.loss,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
         ],
       ),
     ],
@@ -69,8 +124,11 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
     tasks: [
       (
         text:
-            "Fine-tuned with LoRA on banking77 intent classification. The float model scored 0.7800 on 600 held-out rows.",
-        sources: ["three-more-families-granite-41-minicpm5-and-qwen-35"],
+            "Fine-tuned with LoRA on banking77 intent classification, twice. The float model scored 0.7800 on 600 held-out rows in one run; a second fine-tune, trained on an NVIDIA A100 and converted to ONNX folders, scored 0.8117 on 600 held-out rows; every cost below is against the float model of its own run.",
+        sources: [
+          "three-more-families-granite-41-minicpm5-and-qwen-35",
+          "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+        ],
         rows: [
           (
             runtime: "LiteRT-LM 0.18.0, CPU",
@@ -87,6 +145,33 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             cost: "+0.0017 ±0.0057",
             verdict: CostVerdict.noise,
             source: "three-more-families-granite-41-minicpm5-and-qwen-35",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "fp32",
+            float: "0.8117",
+            cost: "0.0000 ±0.0050",
+            verdict: CostVerdict.same,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int8",
+            float: "0.8117",
+            cost: "−0.0017 ±0.0057",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4",
+            float: "0.8117",
+            cost: "+0.0083 ±0.0127",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
           ),
         ],
       ),
