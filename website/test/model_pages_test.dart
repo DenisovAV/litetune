@@ -379,13 +379,24 @@ void main() {
       }
     });
 
-    test('the intro shows code as code, not as backticks', () {
+    test('the intro and the measured tables show code as code', () {
       for (final entry in kModelPages) {
+        final html = pages[entry.path]!;
         final what = RegExp(
           r'<p class="model-page-what">(.*?)</p>',
           dotAll: true,
-        ).firstMatch(pages[entry.path]!)!.group(1)!;
+        ).firstMatch(html)!.group(1)!;
         expect(what, isNot(contains('`')), reason: entry.run.slug);
+        final measured = RegExp(
+          r'<div class="model-page-measured">(.*?)</div>\s*<p class="model-page-source"',
+          dotAll: true,
+        ).firstMatch(html);
+        expect(measured, isNotNull, reason: entry.run.slug);
+        expect(
+          measured!.group(1),
+          isNot(contains('`')),
+          reason: entry.run.slug,
+        );
       }
       expect(
         pages['/models/gemma-3-270m'],

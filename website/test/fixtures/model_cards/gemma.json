@@ -1,0 +1,185 @@
+{
+  "_comment": "Quotes from each card's model card (README.md) and config.json on the Hugging Face Hub, read 2026-12-25 at the card's revision, verbatim; `tool/check_model_cards.py` re-reads them. A model page's 'About the model' paragraph may use a number, or a name with a digit in it, only where these quotes, the licence or the card itself print it (model_intros_test.dart). `license` is the card's own `license:` field; `licence` is how the page names it. One file per file of lib/models/intros/.",
+  "models": {
+    "google/functiongemma-270m-it": {
+      "revision": "main (2026-12-25; the card pins none)",
+      "license": "gemma",
+      "licence": "Gemma Terms of Use",
+      "card": [
+        "license: gemma",
+        "agree to Google’s usage license",
+        "**Terms of Use**: [Terms](https://ai.google.dev/gemma/terms)",
+        "FunctionGemma is a lightweight, open model from Google, built as a foundation for creating your own specialized function calling models.",
+        "Built on the Gemma 3 270M model",
+        "The model has the same architecture as Gemma 3, but uses a different chat format.",
+        "The model is well suited for text-only function calling.",
+        "Total input context of 32K tokens"
+      ],
+      "config": [
+        "\"model_type\": \"gemma3_text\"",
+        "\"num_hidden_layers\": 18",
+        "\"max_position_embeddings\": 32768"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
+    },
+    "google/gemma-3-270m-it": {
+      "revision": "ac82b4e8",
+      "license": "gemma",
+      "licence": "Gemma Terms of Use",
+      "card": [
+        "license: gemma",
+        "agree to Google’s usage license",
+        "**Terms of Use**: [Terms][terms]",
+        "Gemma is a family of lightweight,",
+        "open models from Google, built from the same research and technology used to create the Gemini models.",
+        "32K tokens for the 1B and 270M sizes.",
+        "the 270M with 6 trillion tokens",
+        "The training dataset includes content in over 140 languages."
+      ],
+      "config": [
+        "\"model_type\": \"gemma3_text\"",
+        "\"num_hidden_layers\": 18",
+        "\"max_position_embeddings\": 32768"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
+    },
+    "google/gemma-3-1b-it": {
+      "revision": "dcc83ea8",
+      "license": "gemma",
+      "licence": "Gemma Terms of Use",
+      "card": [
+        "license: gemma",
+        "agree to Google’s usage license",
+        "**Terms of Use**: [Terms][terms]",
+        "Gemma is a family of lightweight,",
+        "open models from Google, built from the same research and technology used to create the Gemini models.",
+        "32K tokens for the 1B size",
+        "1B with 2 trillion tokens",
+        "The training dataset includes content in over 140 languages."
+      ],
+      "config": [
+        "\"model_type\": \"gemma3_text\"",
+        "\"num_hidden_layers\": 26",
+        "\"max_position_embeddings\": 32768"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
+    },
+    "google/gemma-4-E2B-it": {
+      "revision": "4adf1574",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
+        "Gemma is a family of open models built by Google DeepMind.",
+        "Gemma 4 models are multimodal, handling text and image input (with audio supported on E2B, E4B, and 12B) and generating text output.",
+        "2.3B effective <br> (5.1B with embeddings)",
+        "| **Layers** | 35 | 42 | 48 | 60 |",
+        "| **Context Length** | 128K tokens | 128K tokens | 256K tokens | 256K tokens |",
+        "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
+        "The \"E\" in E2B and E4B stands for \"effective\" parameters.",
+        "PLE gives each decoder layer its own small embedding for every token.",
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
+      ],
+      "config": [
+        "\"audio_config\": {",
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 131072",
+        "\"num_hidden_layers\": 35"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
+    },
+    "google/gemma-4-E4B-it": {
+      "revision": "4ecc2ba6",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
+        "Gemma is a family of open models built by Google DeepMind.",
+        "Gemma 4 models are multimodal, handling text and image input (with audio supported on E2B, E4B, and 12B) and generating text output.",
+        "4.5B effective <br> (8B with embeddings)",
+        "| **Layers** | 35 | 42 | 48 | 60 |",
+        "| **Context Length** | 128K tokens | 128K tokens | 256K tokens | 256K tokens |",
+        "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
+        "The \"E\" in E2B and E4B stands for \"effective\" parameters.",
+        "PLE gives each decoder layer its own small embedding for every token.",
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
+      ],
+      "config": [
+        "\"audio_config\": {",
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 131072",
+        "\"num_hidden_layers\": 42"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
+    },
+    "google/gemma-4-31B-it": {
+      "revision": "842da379",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "<b>License</b>: <a href=\"https://ai.google.dev/gemma/docs/gemma_4_license\" target=\"_blank\">Apache 2.0</a>",
+        "Gemma is a family of open models built by Google DeepMind.",
+        "| Property | E2B | E4B | 12B Unified | 31B Dense |",
+        "| 11.95B | 30.7B |",
+        "| **Layers** | 35 | 42 | 48 | 60 |",
+        "| **Context Length** | 128K tokens | 128K tokens | 256K tokens | 256K tokens |",
+        "| **Supported Modalities** | Text, Image, Audio | Text, Image, Audio | Text, Image, Audio | Text, Image |",
+        "| **Vision Encoder Parameters** | *~150M* | *~150M* | - | *~550M* |",
+        "maintains multilingual support in over 140 languages",
+        "Out-of-the-box support for 35+ languages, pre-trained on 140+ languages."
+      ],
+      "config": [
+        "\"audio_config\": null",
+        "\"vision_config\": {",
+        "\"max_position_embeddings\": 262144",
+        "\"num_hidden_layers\": 60"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/docs/gemma_4_license"
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": {
+      "revision": "a72c56a6",
+      "license": "other",
+      "licence": "OpenMDW-1.1",
+      "card": [
+        "license_name: openmdw-1.1",
+        "| **License** | [OpenMDW-1.1](https://github.com/OpenMDW/OpenMDW/blob/main/1.1/LICENSE.OpenMDW-1.1) |",
+        "**Model Developer:** NVIDIA Corporation",
+        "is a small language model (SLM) further post-trained from [Gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B-it) by NVIDIA. This is the full-precision (BF16) release.",
+        "| **Total Parameters** | 5B (2B effective) |",
+        "| **Architecture** | Gemma-4-E2B |",
+        "- **Input Type(s):** Text",
+        "Maximum context length up to 64K tokens. Supported languages include English, Spanish, French, German, Italian, and Japanese, among others."
+      ],
+      "config": [
+        "\"audio_config\": {",
+        "\"vision_config\": {",
+        "\"model_type\": \"gemma4\""
+      ],
+      "licence_link": "https://openmdw.ai/license/1-1/"
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16": {
+      "revision": "45cdd367",
+      "license": "other",
+      "licence": "OpenMDW-1.1",
+      "card": [
+        "license_name: openmdw-1.1",
+        "| **License** | [OpenMDW-1.1](https://github.com/OpenMDW/OpenMDW/blob/main/1.1/LICENSE.OpenMDW-1.1) |",
+        "**Model Developer:** NVIDIA Corporation",
+        "is a small language model (SLM) further post-trained from [Gemma-4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it) by NVIDIA. This is the full-precision (BF16) release.",
+        "| **Total Parameters** | 8B (4B effective) |",
+        "| **Architecture** | Gemma-4-E4B |",
+        "- **Input Type(s):** Text",
+        "Maximum context length up to 64K tokens. Supported languages include English, Spanish, French, German, Italian, and Japanese, among others."
+      ],
+      "config": [
+        "\"audio_config\": {",
+        "\"vision_config\": {",
+        "\"model_type\": \"gemma4\"",
+        "\"max_position_embeddings\": 65536"
+      ],
+      "licence_link": "https://openmdw.ai/license/1-1/"
+    }
+  }
+}
