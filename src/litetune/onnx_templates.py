@@ -143,7 +143,10 @@ def in_by_split(text: str) -> tuple[str, int]:
             if start < last:
                 continue
             literal = body[start:end]
-            if re.search(r"\bin\s*$", body[last:start]) and not re.match(r"\{%-?\s*for\b", body):
+            # A `for` header's own `in` iterates the literal, as in Jinja2; any later `in` of the
+            # tag, such as a loop filter's, is a test.
+            header = re.fullmatch(r"\{%-?\s*for\s+\w+(?:\s*,\s*\w+)*\s+in\s*", body[:start])
+            if re.search(r"\bin\s*$", body[last:start]) and header is None:
                 raise UnwrittenTest(
                     f"a test against a string literal, which minja answers false: "
                     f"{body[max(0, start - 12) : end]}"

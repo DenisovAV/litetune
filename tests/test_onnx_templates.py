@@ -61,6 +61,16 @@ def test_the_string_macro_writes_a_float_and_none_as_python_where_a_runtime_woul
     assert got == want
 
 
+def test_in_by_split_refuses_a_loop_filter_testing_against_a_literal():
+    with pytest.raises(onnx_templates.UnwrittenTest):
+        onnx_templates.in_by_split("{% for x in xs if x in 'ab' %}{{ x }}{% endfor %}")
+
+
+def test_in_by_split_leaves_a_loop_over_a_literal():
+    text = "{% for c in 'ab' %}{{ c }}{% endfor %}"
+    assert onnx_templates.in_by_split(text) == (text, 0)
+
+
 def test_in_by_split_rewrites_an_index_inside_a_rewritten_name_once():
     text = "{% if 'a' in m['b'] %}y{% endif %}"
     written, n = onnx_templates.in_by_split(text)
