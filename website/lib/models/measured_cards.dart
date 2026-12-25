@@ -2,6 +2,7 @@ import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
 import '../theme/brand.dart';
+import 'model_logos.dart';
 
 /// One end-to-end run, as the card and its panel say it.
 ///
@@ -524,7 +525,11 @@ class MeasuredCards extends StatelessComponent {
   Component _card(MeasuredRun model) => article(classes: 'measured-card', [
     modelTags(model, hidden: true, popover: cardPopoverId(model)),
     a(classes: 'measured-card-link', href: pagePath(page, model), [
-      span(classes: 'measured-card-model', [Component.text(model.name)]),
+      // The family's logo, or its maker's ([ModelLogo]), beside the name.
+      span(classes: 'measured-card-head', [
+        ModelLogo.of(model).image(classes: 'measured-card-logo'),
+        span(classes: 'measured-card-model', [Component.text(model.name)]),
+      ]),
       // The badge is outside the link; this says the kind in its name.
       span(classes: 'visually-hidden', [
         Component.text(', ${ModelType.ofRun(model).spoken}'),
@@ -770,6 +775,25 @@ class MeasuredCards extends StatelessComponent {
     css(
       '.measured-card-model',
     ).styles(color: Brand.ink, fontSize: 1.05.rem, fontWeight: FontWeight.w500),
+    css('.measured-card-head').styles(
+      display: Display.flex,
+      alignItems: AlignItems.center,
+      gap: Gap.all(0.6.rem),
+    ),
+    // 32 px files shown at 24 px: a square avatar or a wordmark, its own
+    // width at that height.
+    css(
+      '.model-logo-tile',
+    ).styles(raw: const {'background': '#fff', 'padding': '0.15rem'}),
+    css('.measured-card-logo').styles(
+      raw: const {
+        'height': '1.5rem',
+        'width': 'auto',
+        'max-width': '7rem',
+        'border-radius': '0.3rem',
+        'flex': 'none',
+      },
+    ),
     css('.measured-modal-what').styles(
       color: Brand.body,
       fontSize: 0.95.rem,

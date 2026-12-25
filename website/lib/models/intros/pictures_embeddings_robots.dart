@@ -388,19 +388,19 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
         sources: ["on-litert-lm-0200"],
         rows: [
           (
-            runtime: "LiteRT-LM 0.19.1, Apple M5 Pro CPU",
-            precision: "int8",
-            float: "0.8719",
-            cost: "+0.0037",
-            verdict: CostVerdict.noise,
-            source: "on-litert-lm-0200",
-          ),
-          (
             runtime: "LiteRT-LM 0.20.0, Apple M5 Pro CPU",
             precision: "int8",
             float: "0.8719",
             cost: "+0.0098",
             verdict: CostVerdict.loss,
+            source: "on-litert-lm-0200",
+          ),
+          (
+            runtime: "LiteRT-LM 0.19.1, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.8719",
+            cost: "+0.0037",
+            verdict: CostVerdict.noise,
             source: "on-litert-lm-0200",
           ),
         ],
@@ -454,9 +454,25 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
     tasks: [
       (
         text:
-            "LeRobot's own fine-tune, converted and measured by task success in LIBERO, 400 episodes a side; LeRobot trained it on all of lerobot/libero, so this measures conversion. The float policy ran three times, in torch on the CPU: it succeeded in 0.8200 of its episodes in each of the two runs the fp32, fp16 and int8 files were measured against (one for the LiteRT files, one for the ONNX file), and in 0.8350 in the run the int4 files were, and every cost below is against the float run of its own row.",
+            "LeRobot's own fine-tune, converted and measured by task success in LIBERO, 400 episodes a side; LeRobot trained it on all of lerobot/libero, so this measures conversion. The float policy ran three times, in torch on the CPU: it succeeded in 0.8350 of its episodes in the run the int4 files were measured against, and in 0.8200 in each of the two runs the fp32, fp16 and int8 files were (one for the LiteRT files, one for the ONNX file), and every cost below is against the float run of its own row.",
         sources: ["a-robot-policy-smolvla-in-libero"],
         rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
+            precision: "int4 by GPTQ, tuned on a GPU",
+            float: "0.8350",
+            cost: "−0.0075 ±0.0357",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-smolvla-in-libero",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
+            precision: "int4 by GPTQ, some layers kept at int8",
+            float: "0.8350",
+            cost: "−0.0100 ±0.0346",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-smolvla-in-libero",
+          ),
           (
             runtime: "ai-edge-litert 2.3.0, x86-64 CPU",
             precision: "fp32",
@@ -478,22 +494,6 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
             precision: "int8, `dynamic_wi8_flat16_afp32`",
             float: "0.8200",
             cost: "+0.0175 ±0.0298",
-            verdict: CostVerdict.noise,
-            source: "a-robot-policy-smolvla-in-libero",
-          ),
-          (
-            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, tuned on a GPU",
-            float: "0.8350",
-            cost: "−0.0075 ±0.0357",
-            verdict: CostVerdict.noise,
-            source: "a-robot-policy-smolvla-in-libero",
-          ),
-          (
-            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, some layers kept at int8",
-            float: "0.8350",
-            cost: "−0.0100 ±0.0346",
             verdict: CostVerdict.noise,
             source: "a-robot-policy-smolvla-in-libero",
           ),
