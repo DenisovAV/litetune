@@ -264,8 +264,8 @@ class GenerateSpec(TypedDict):
     image_token: NotRequired[str]
     # The reference's ids for what the folder's processor must give in place of the placeholder,
     # the soft token standing for its run (`reference_picture_ids`): a picture's opening marker,
-    # its soft token and its closing marker, and for a folder mobius built the text the trained
-    # image part writes around them.
+    # its soft token and its closing marker. For a folder mobius built, the text the trained
+    # image part writes around them is held through `trained_ids`, not here.
     reference_around: NotRequired[list[int]]
     tools: NotRequired[list[Any]]
     # Rows with an audio clip, as pictures: each prompt's clip, the placeholder, and what the

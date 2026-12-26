@@ -633,7 +633,11 @@ def gather_8bit(onnx, graph, block, folder=None, location=None):
         if attrs(onnx, node).get("axis", 0) != 0 or table.dims[1] % block:
             raise ValueError("%s gathers %s on another axis or in rows of %d, not a multiple "
                              "of %d" % (node.name, table.name, table.dims[1], block))
-        x = numpy_helper.to_array(table).astype(np.float32)
+        # The scales keep the table's float type (bfloat16's as float32), read from its type,
+        # not from a second copy of the table; float32 is not copied again.
+        dtype = (helper.tensor_dtype_to_np_dtype(table.data_type) if table.data_type != 16
+                 else np.float32)
+        x = numpy_helper.to_array(table).astype(np.float32, copy=False)
         rows, cols = x.shape
         q = np.empty((rows, cols), np.uint8)
         s = np.empty((rows, cols // block), np.float32)
@@ -645,7 +649,6 @@ def gather_8bit(onnx, graph, block, folder=None, location=None):
             q[r:r + step] = (np.clip(np.rint(xb / safe[..., None]), -127, 127) + 128).astype(
                 np.uint8).reshape(-1, cols)
             s[r:r + step] = scale
-        dtype = numpy_helper.to_array(table).dtype if table.data_type != 16 else np.float32
         x = None
         q_name, s_name = table.name + "_Q8G%d" % block, table.name + "_scale"
         graph.initializer.remove(table)
@@ -918,7 +921,10 @@ def main(spec):
         spec["checkpoint"]))
     tok = proc.tokenizer
     template = spec["template"]
-    model = phase("og_load", lambda: og.Model(cpu_config(og, cpu_folder(spec["folder"]))))
+    # The twin is the harness's, not the folder's: a failure to make it is no statement about
+    # the folder (`media_problem`), as in the probe.
+    twin = phase("cpu_twin", lambda: cpu_folder(spec["folder"]))
+    model = phase("og_load", lambda: og.Model(cpu_config(og, twin)))
     otok = og.Tokenizer(model)
     mm = phase("og_load", lambda: model.create_multimodal_processor())
     soft = {tok.convert_tokens_to_ids(t) for t in ("<|image|>", "<|audio|>")}
