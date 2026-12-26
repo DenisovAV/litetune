@@ -56,7 +56,11 @@ import 'measured_cards.dart';
 /// and the tool path as ONNX folders* for their ONNX folders: the CPU for
 /// each, a Mac's GPU through WebGPU for MiniCPM5, and an NVIDIA A100 under
 /// Linux for all three. Qwen3 0.6B links the same section for the CPU, where
-/// its tool-call fine-tune ran as ONNX folders.
+/// its tool-call fine-tune ran as ONNX folders. Gemma 4 E2B and E4B and
+/// Nemotron 3.5 Bolt E2B and E4B link their subsections of *Gemma 4 and
+/// Nemotron 3.5 Bolt tuned on pictures and audio clips* for their ONNX folders,
+/// on the CPU and with CUDA on an NVIDIA A100 under Linux, and Gemma 4 E4B for
+/// its `.litertlm` files on the CPU too.
 ///
 /// Nothing follows the cards: what each run covered is on its model page,
 /// and the numbers are on `/measurements`.
@@ -95,8 +99,8 @@ class LlmModels extends StatelessComponent {
 
   /// *NVIDIA Nemotron 3.5 Bolt E2B and E4B*, which ran both on banking77 as
   /// `.litertlm` files on a Linux CPU, beside the Gemma 4 checkpoints they were
-  /// post-trained from. Gemma 4 E4B, measured nowhere else, names it as the
-  /// source of its rows; its page does not show it (`homes.dart`).
+  /// post-trained from. Gemma 4 E4B names it as the source of its banking77
+  /// rows; its page does not show it (`homes.dart`).
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
 
   /// Gemma 4 E2B's own section, *A third family, and the marker the
@@ -108,6 +112,18 @@ class LlmModels extends StatelessComponent {
   /// *Gemma 4 E2B tuned on pictures: beans*, which ran the beans bundle on
   /// an NVIDIA A100's GPU under Linux and on an Apple M5 Pro's GPU.
   static const _gemma4Beans = 'gemma-4-e2b-tuned-on-pictures-beans';
+
+  /// *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips*, whose
+  /// subsections run each of the four checkpoints, tuned on beans pictures and
+  /// on Speech Commands clips, as `.litertlm` files on LiteRT-LM's CPU and as
+  /// ONNX folders on onnxruntime-genai's CPU and with CUDA on an NVIDIA A100
+  /// under Linux.
+  static const _e2bMedia = 'gemma-4-e2b-on-beans-and-speech-commands';
+  static const _e4bMedia = 'gemma-4-e4b-on-beans-and-speech-commands';
+  static const _boltE2bMedia =
+      'nemotron-35-bolt-e2b-on-beans-and-speech-commands';
+  static const _boltE4bMedia =
+      'nemotron-35-bolt-e4b-on-beans-and-speech-commands';
 
   /// Where Qwen3 8B and Gemma 4 31B were measured.
   static const _qlora = 'a-lora-on-a-4-bit-base-qlora';
@@ -528,7 +544,7 @@ class LlmModels extends StatelessComponent {
     (
       name: 'Gemma 4 E2B',
       slug: 'gemma-4-e2b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -551,12 +567,14 @@ class LlmModels extends StatelessComponent {
         (target: RunTarget.cpu, anchor: _gemma4),
         (target: RunTarget.macGpu, anchor: _gemma4Beans),
         (target: RunTarget.linuxGpu, anchor: _gemma4Beans),
+        (target: RunTarget.onnxCpu, anchor: _e2bMedia),
+        (target: RunTarget.onnxLinuxGpu, anchor: _e2bMedia),
       ],
     ),
     (
       name: 'Gemma 4 E4B',
       slug: 'gemma-4-e4b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -568,12 +586,16 @@ class LlmModels extends StatelessComponent {
       hubId: 'google/gemma-4-E4B-it',
       revision: '4ecc2ba6',
       anchor: _bolt,
-      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _e4bMedia),
+        (target: RunTarget.onnxCpu, anchor: _e4bMedia),
+        (target: RunTarget.onnxLinuxGpu, anchor: _e4bMedia),
+      ],
     ),
     (
       name: 'Gemma 4 31B',
       slug: 'gemma-4-31b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
       how: 'exact-text scoring, 50 held-out rows',
@@ -589,7 +611,7 @@ class LlmModels extends StatelessComponent {
     (
       name: 'Nemotron 3.5 Bolt E2B',
       slug: 'nemotron-3-5-bolt-e2b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -603,12 +625,16 @@ class LlmModels extends StatelessComponent {
       hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16',
       revision: 'a72c56a6',
       anchor: _bolt,
-      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _bolt),
+        (target: RunTarget.onnxCpu, anchor: _boltE2bMedia),
+        (target: RunTarget.onnxLinuxGpu, anchor: _boltE2bMedia),
+      ],
     ),
     (
       name: 'Nemotron 3.5 Bolt E4B',
       slug: 'nemotron-3-5-bolt-e4b',
-      formats: [ModelFormat.litertLm],
+      formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
@@ -620,7 +646,11 @@ class LlmModels extends StatelessComponent {
       hubId: 'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16',
       revision: '45cdd367',
       anchor: _bolt,
-      runtimes: [(target: RunTarget.cpu, anchor: _bolt)],
+      runtimes: [
+        (target: RunTarget.cpu, anchor: _bolt),
+        (target: RunTarget.onnxCpu, anchor: _boltE4bMedia),
+        (target: RunTarget.onnxLinuxGpu, anchor: _boltE4bMedia),
+      ],
     ),
     (
       name: 'LFM2.5 VL 450M',
