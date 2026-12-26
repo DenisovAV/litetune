@@ -1058,8 +1058,9 @@ API from the same `native-v0.21.0` archive; the float reference runs here, as it
 
 - **Every prompt, twice on the phone:** first rendered through the bundle's template and
   tokenized as prefill tokenizes it, for the rendering check, which compares those ids and
-  the prefill count the runtime reports with the reference's on every prompt (the prompt's own
-  turn, the first; a thinking model's reply adds one after its thought channel closes); then sent on
+  the prefill count the runtime reports with the reference's on every prompt (every prefill turn
+  of the prompt's conversation, but for a reply with channel content the last: the runtime
+  prefills that reply again without its thought, as Qwen3-0.6B's did on every row); then sent on
   a conversation of its own with `top_k` 1 and the decoding cap. With declarations the tool
   path runs constrained decoding off, and on where the runtime applies a grammar, as on the CPU.
 - **Proof it ran on the NPU:** the runner's logcat must show `prefill_128`, `decode` and
