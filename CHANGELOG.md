@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `tune`, `convert litertlm`, `convert onnx` and `verify` take BAAI/bge-small-en-v1.5 in fp32, fp16, int8 and int4, and `verify` checks both formats on CPU and GPU (#234).
 - Convert again an ONNX folder of Qwen3, Qwen3.5, LFM2.5-230M, LFM2.5-350M, LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP or LFM2.5-2.6B made with 0.13.1 if your app sends earlier replies with their think blocks: its template kept those blocks, where transformers drops them (#231).
 - `convert onnx` takes MiniCPM5 1B, Granite 4.1 3B and FunctionGemma, and `verify` checks their folders (#231).
 - `convert onnx` takes a checkpoint trained with declarations of every FunctionGemma, Qwen and LFM model whose tool path litetune records, writing a template that renders them as transformers does, and `verify` scores its folders on their tool calls (#231).
