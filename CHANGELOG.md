@@ -4,11 +4,11 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#PR).
-- `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#PR).
-- `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#PR).
-- `convert onnx` publishes a folder when `--output-dir`, the model or a local `--base-model` is a root folder named `cpu`, `cuda` or `webgpu`, which it refused as naming a local path (#PR).
-- `verify` takes `--declarations` for a FunctionGemma ONNX folder converted with `--base-model` from a checkpoint whose config.json names only `gemma3_text`, which 0.13.2 refused (#PR).
+- Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#238).
+- `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#238).
+- `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#238).
+- `convert onnx` publishes a folder when `--output-dir`, the model or a local `--base-model` is a root folder named `cpu`, `cuda` or `webgpu`, which it refused as naming a local path (#238).
+- `verify` takes `--declarations` for a FunctionGemma ONNX folder converted with `--base-model` from a checkpoint whose config.json names only `gemma3_text`, which 0.13.2 refused (#238).
 
 ## 0.13.2 — 2026-12-26
 - Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).
