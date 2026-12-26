@@ -75,9 +75,10 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   invalid replies while the engine reported success. A bundle that could not be repacked
   is named in the limitations
   ([Limits on the numbers](limitations.md#limits-on-the-numbers));
-- for a checkpoint tuned on pictures (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M,
-  InternVL3-1B), its vision encoder, and for a Gemma 4 E2B tuned on audio clips, its audio
-  encoder; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
+- for a checkpoint tuned on pictures (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and
+  E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B), its vision encoder, and for a Gemma 4 or
+  Bolt checkpoint whose `config.json` has an `audio_config`, its audio encoder too, whichever of
+  the two it was tuned on; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
   litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
 **What travels beside it.** A bundle is model, contract and report, and for a
@@ -172,12 +173,14 @@ size do not change. How:
   on its own and closed with the turn's terminator. An LFM2.5-VL-450M, SmolVLM2-500M or
   InternVL3-1B row with a picture is rendered with its picture, as `tune` trained on it, and
   the language model is calibrated on that input, the picture spliced in by the
-  checkpoint's own vision tower; Gemma 4 E2B's rows calibrate on their text. Without either -- a checkpoint
+  checkpoint's own vision tower; so is a Gemma 4 or Nemotron 3.5 Bolt row with a picture, and
+  one with an audio clip with its clip, by the checkpoint's own audio tower. Without either -- a checkpoint
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
-  Not for an LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures,
-  whose rows the model would write as text: with no rows with their pictures its int4
+  Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
+  pictures or audio clips, whose rows the model would write as text: with no rows with their
+  pictures or clips its int4
   recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
   to nearest and `int4-tuned` is not made.
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's

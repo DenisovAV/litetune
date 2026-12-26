@@ -3,6 +3,11 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
+## Unreleased
+- `prepare`, `tune`, `convert litertlm`, `convert onnx` and `verify` take pictures for Gemma 4 E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, and audio clips for Gemma 4 E4B and Bolt E2B and E4B, as for Gemma 4 E2B.
+- `convert onnx` takes Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, with their vision and audio towers, and `verify` checks their folders.
+- int4 by GPTQ calibrates a Gemma 4 or Bolt checkpoint trained on pictures or audio clips on its rows with them.
+
 ## 0.13.2 — 2026-12-26
 - Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).
 - Convert again an ONNX folder of LFM2 or LFM2.5 (not LFM2.5-2.6B) made with 0.13.1 or earlier if your app constrains replies through onnxruntime-genai's guidance: it refused the folder's tokenizer, and `convert onnx` now writes its decoder as llguidance reads it (#235).

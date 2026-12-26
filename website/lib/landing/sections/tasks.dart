@@ -12,8 +12,9 @@ import '../../docs/docs_index.dart';
 /// EmbeddingGemma 2's and bge-small-en-v1.5's decider, robot actions from a SmolVLA or GR00T policy),
 /// and
 /// `/docs/models`, *What you start from: models and inputs* (images for
-/// Gemma 4 E2B, the three picture models and EmbeddingGemma 2, 16 kHz WAV
-/// clips for Gemma 4 E2B, a
+/// Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, the three picture
+/// models and EmbeddingGemma 2, 16 kHz WAV clips for the Gemma 4 and Bolt
+/// checkpoints that take audio, a
 /// LeRobot dataset for the robot policies). No scores, as on every card: those
 /// are on
 /// each model's page. The decisions qualifier is docs/tasks.md's own
@@ -37,9 +38,10 @@ class Tasks extends StatelessComponent {
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
-      'text; images, for Gemma 4 E2B, LFM2.5 VL 450M, SmolVLM2 500M, '
-      'InternVL3 1B and EmbeddingGemma 2; 16 kHz WAV audio '
-      'clips, for Gemma 4 E2B; a LeRobot dataset of robot episodes, for '
+      'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron Bolt E2B and E4B, '
+      'LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B and EmbeddingGemma 2; 16 kHz '
+      'WAV audio clips, for Gemma 4 E2B and E4B and Nemotron Bolt E2B and E4B; '
+      'a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
 
   /// How `tune` trains a language model (`tune.METHODS`, `tune.DELIVERIES`,
