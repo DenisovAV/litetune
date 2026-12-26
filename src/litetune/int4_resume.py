@@ -11,9 +11,9 @@ folder but hidden ones (weights, config, tokenizer, chat template, its `litetune
 path of the checkpoint whose records were read; and the stage environment's name and pinned
 requirements. Not in it: files in subfolders of the model's folder; the records `tune` keeps
 beside that folder (`int4_gptq._tune_records`), which reach the key only through the spec
-fields they set; and what the environment has installed beyond its pins. A model named by its Hub id is not resumed at all
-(`local_model`). The tuning's key (`tune_key`) is GPTQ's completion record, the tuning's spec,
-litetune's version, the script and `gptq_core.py`.
+fields they set; and what the environment has installed beyond its pins. A model named by its
+Hub id is not resumed at all (`local_model`). The tuning's key (`tune_key`) is GPTQ's completion
+record, the tuning's spec, litetune's version, the script and `gptq_core.py`.
 
 A GPTQ entry is reused only when its completion record (`COMPLETE_NAME`) is there, repeats the
 key, and every file it lists is a regular file, reached through real folders, with the sha256 it
