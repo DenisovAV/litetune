@@ -140,8 +140,9 @@ not by fixing it). And give `EngineConfig.cacheDir` a writable directory.
 A model trained on rows that give a schema
 ([Structured output](tasks.md#structured-output-json-by-a-schema)) ships with
 that schema in its contract (`structured_output.schema`, digest beside it). The
-model was trained to write the keys in the schema's `properties` order with
-`json.dumps`'s spacing; compare a reply by value, not as text.
+model was trained to write the keys in the schema's `properties` order with no
+space after a comma or a colon (up to 0.13.1, with `json.dumps`'s spacing);
+compare a reply by value, not as text.
 
 To hold every reply to the schema, LiteRT-LM needs the conversation opened with
 its llguidance constraint provider and the schema sent with each message. With
@@ -162,13 +163,17 @@ litert-lm 0.20.0's macOS wheel on a Mac's CPU and a Gemma 3 270M bundle:
 - without the provider the runtime drops the schema and the reply is
   unconstrained (`conversation.cc:683` at 20a7fbbf, `:711` at v0.21.0).
 
-The spacing is not kept on every family. In the MASSIVE runs, on an x86-64 Linux
-CPU with litert-lm 0.20.0, every constrained reply of a Qwen2.5-0.5B bundle came
-back without the spaces the model was trained to write between keys and values
-(`{"intent":"play_music"}`), 0 of 640 replies keeping them in each of three
-runs, where a Gemma 3 270M bundle kept them in all 640
-([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)). The
-values still parse; compare by value.
+A model trained with 0.13.1 or earlier learned `json.dumps`'s spacing, which the
+constraint cannot write on every tokenizer. The grammar allows the space, but
+LiteRT-LM 0.21 hands llguidance the vocabulary without mapping ByteLevel's `Ġ` to
+a space (it maps SentencePiece's `▁`), so on Qwen2.5, Qwen3 and LFM2.5 no token
+the constraint sees contains one. After `{"name":` such a model can write a quote
+or `null`, and with nullable fields it answered `null` for every one
+([#233](https://github.com/DenisovAV/litetune/issues/233)). Prepare and tune it
+again if your app constrains replies. Gemma 3 270M's vocabulary uses `▁`, and it
+kept its spaces in all 640 constrained replies of the MASSIVE runs
+([MEASUREMENTS.md](../MEASUREMENTS.md#structured-output-json-by-a-schema)), where
+Qwen2.5-0.5B kept them in none.
 
 `verify` runs the constrained run on the backend it measures the `.litertlm` on,
 the GPU too with `--backend gpu`; only the CPU has been measured with it. An ONNX

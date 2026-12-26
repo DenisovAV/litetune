@@ -156,14 +156,14 @@ def test_canonical_forgives_key_order_and_integral_floats_and_nothing_else():
 def test_the_answer_is_rendered_in_the_schema_s_property_order():
     value = {"extra": 1, "kind": "pet", "name": "Rex", "tags": ["a"]}
     assert structured.render(value, SCHEMA) == (
-        '{"name": "Rex", "tags": ["a"], "kind": "pet", "extra": 1}'
+        '{"name":"Rex","tags":["a"],"kind":"pet","extra":1}'
     )
     nested = {
         "type": "object",
         "properties": {"items": {"type": "array", "items": {"properties": {"b": {}, "a": {}}}}},
     }
     assert structured.render({"items": [{"a": 1, "b": "é"}]}, nested) == (
-        '{"items": [{"b": "é", "a": 1}]}'
+        '{"items":[{"b":"é","a":1}]}'
     )
 
 
@@ -308,6 +308,7 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
     record = result.as_dict()
     assert record["structured_output"] == {
         "schema_sha256": structured.schema_digest(SCHEMA),
+        "spelling": "compact",
         "scorer": "json-schema",
     }
     # The argument profile does not apply to a schema row: skipped, not unchecked.
@@ -329,7 +330,7 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
 
 
 def test_a_completion_that_is_not_the_target_s_spelling_is_refused(tmp_path):
-    given = row(1, completion='{"name":"N1","age":1,"kind":"person"}')
+    given = row(1, completion='{"age":1,"name":"N1","kind":"person"}')
     data = write_rows(tmp_path / "raw.jsonl", [given])
     with pytest.raises(PrepareError, match=":1: .*also gives a 'completion'"):
         read_rows(data)
@@ -570,9 +571,7 @@ def test_verify_measures_the_candidate_again_with_the_reply_constrained(
     assert all("constrained" not in name for name in gates)
 
 
-def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
-    tmp_path, capsys, write_split, backends
-):
+def test_a_resolved_constrained_cost_is_said_loudly(tmp_path, capsys, write_split, backends):
     from litetune.metrics import COST_RESOLVED
 
     rows = [row(i) for i in range(40)]
@@ -595,7 +594,111 @@ def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
     (loud,) = [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
     assert "constrained to the schema" in loud and "of exact match, constrained" in loud
     assert "10 discordant" in loud
+
+
+LOSS_CHECK = "no resolved loss under the constraint"
+
+
+def test_constrained_replies_of_nulls_hold_the_schema_and_fail_the_loss_check(
+    tmp_path, capsys, write_split, backends
+):
+    """#233: every constrained reply was all null, which a schema of nullable fields accepts."""
+    nullable = {"type": ["string", "null"]}
+    schema = {
+        "type": "object",
+        "properties": {"name": nullable, "city": nullable},
+        "required": ["name", "city"],
+        "additionalProperties": False,
+    }
+    rows = [
+        {"prompt": f"p{i}", "schema": schema, "target": {"name": f"N{i}", "city": "Lahore"}}
+        for i in range(40)
+    ]
+    right = [structured.render(r["target"], schema) for r in rows]
+    candidate = _runtime_candidate(tmp_path, right, ['{"name":null,"city":null}'] * 40)
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    code, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
+    )
+
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["held_all"] is True
+    assert constrained["constraint_effect"]["value"] == -1.0
+    checks = {c["name"]: c for c in manifest["checks"]}
+    assert checks["constrained run held the schema"]["outcome"] == "passed"
+    assert checks[LOSS_CHECK]["outcome"] == "failed"
+    said = checks[LOSS_CHECK]["detail"]
+    assert "loses 1.0000" in said
+    assert """row 0: '{"name":null,"city":null}'""" in said
+    gates = {g["name"]: g for g in manifest["gates"]}
+    assert gates["constraint_effect"]["outcome"] == "failed"
+    assert manifest["status"] == "failed_gate" and code != 0
+
+    from litetune.cli import summarise
+
+    assert "against the same model unconstrained" in str(summarise(manifest))
+
+
+@pytest.mark.parametrize("wrong_free, wrong_held", [(0, 0), (0, 1), (10, 0)])
+def test_no_loss_an_unresolved_one_and_a_gain_pass_the_loss_check(
+    tmp_path, capsys, write_split, backends, wrong_free, wrong_held
+):
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    wrong = ['{"name":"x","kind":"pet"}'] * 40
+    candidate = _runtime_candidate(
+        tmp_path,
+        [*wrong[:wrong_free], *right[wrong_free:]],
+        [*wrong[:wrong_held], *right[wrong_held:]],
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    (check,) = [c for c in manifest["checks"] if c["name"] == LOSS_CHECK]
+    assert check["outcome"] == "passed"
     assert manifest["status"] == "passed"
+
+
+def test_a_split_0_13_1_prepared_is_read_by_verify(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    spaced = [{**r, "completion": structured.render_spaced(r["target"], r["schema"])} for r in rows]
+    assert ': "' in spaced[0]["completion"]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    _, manifest = _verify(tmp_path, capsys, write_split(spaced))
+    assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "record, spelling, said",
+    [
+        ({"structured_output_spelling": "compact"}, "compact", "no space after a comma"),
+        # A checkpoint 0.13.1 trained: the schema's digest and no spelling.
+        ({}, "spaced", "json.dumps's default separators"),
+    ],
+)
+def test_the_contract_states_the_spelling_the_model_was_trained_on(
+    tmp_path, capsys, write_split, backends, record, spelling, said
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(
+        tmp_path, structured_output_sha256=structured.schema_digest(SCHEMA), **record
+    )
+    argv = ["verify", "--model", str(tmp_path / "m.litertlm"), "--reference", str(reference)]
+    main([*argv, "--data", str(write_split(rows)), "--json"])
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["structured_output"]["spelling"] == spelling
+    section = structured.bundle_section(manifest)
+    assert section is not None and said in section["answer"]
+
+
+def test_the_contract_says_when_the_spelling_is_not_recorded():
+    manifest = _structured_manifest()
+    # A manifest from 0.13.1, which had one spelling.
+    section = structured.bundle_section(manifest)
+    assert section is not None and "json.dumps's default separators" in section["answer"]
+    manifest["structured_output"]["spelling"] = None
+    section = structured.bundle_section(manifest)
+    assert section is not None and "does not record" in section["answer"]
 
 
 def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source_is_no_cost(
@@ -634,7 +737,8 @@ def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source
     assert cost["available"] is False and "value" not in cost
     assert "not shown to be the checkpoint" in cost["reason"]
     assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
-    assert manifest["status"] == "unmeasured"
+    # The loss under the constraint is against the candidate itself, whatever the reference.
+    assert manifest["status"] == "failed_gate"
 
 
 def test_a_constrained_difference_against_the_untuned_base_is_no_cost(
@@ -1081,7 +1185,7 @@ def test_a_null_target_is_an_answer_not_a_missing_label():
 
 
 def test_an_integral_float_target_is_spelled_as_an_integer():
-    assert structured.render({"name": "a", "age": 3.0}, SCHEMA) == '{"name": "a", "age": 3}'
+    assert structured.render({"name": "a", "age": 3.0}, SCHEMA) == '{"name":"a","age":3}'
     assert structured.render(3.0, {"type": "number"}) == "3.0"
 
 

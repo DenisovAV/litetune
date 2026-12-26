@@ -8914,8 +8914,28 @@ def test_a_structured_split_records_its_schema_digest(trainer, request_for, tmp_
         )
     ).as_dict()
     assert record["structured_output_sha256"] == digest
+    assert record["structured_output_spelling"] == "compact"
     assert "structured_output_sha256" not in record["request"]
+    assert "structured_output_spelling" not in record["request"]
+    assert trainer.configs[0]["structured_output_spelling"] == "compact"
     assert trainer.configs[0]["structured_output_sha256"] == digest
+
+
+def test_a_structured_split_0_13_1_prepared_is_refused(trainer, request_for, tmp_path):
+    """#233: its completions have spaces the constraint cannot write on a ByteLevel tokenizer."""
+    data, _ = _schema_rows(tmp_path)
+    rows = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]
+    for r in rows:
+        r["completion"] = json.dumps(r["target"], ensure_ascii=False)
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    result = run_tune(
+        request_for(
+            model="google/gemma-3-270m-it", data=data, prompt_mode=PromptMode.RUNTIME_RENDERED
+        )
+    )
+    assert not trainer.configs
+    refused = [c for c in result.checks.checks if c.outcome is not Outcome.PASSED]
+    assert refused and "Prepare again" in refused[0].detail and ":1:" in refused[0].detail
 
 
 def test_a_text_split_records_no_schema(trainer, request_for):
@@ -8928,12 +8948,19 @@ def test_the_real_script_writes_the_schema_digest_beside_the_checkpoint(
     request_for, stub_env, tmp_path
 ):
     request = request_for()
-    proc = run_real_script(request, stub_env, structured_output_sha256="sha256:" + "a" * 64)
+    proc = run_real_script(
+        request,
+        stub_env,
+        structured_output_sha256="sha256:" + "a" * 64,
+        structured_output_spelling="compact",
+    )
     assert proc.returncode == 0, proc.stderr
     sidecar = json.loads((request.model_dir / "litetune.json").read_text(encoding="utf-8"))
     metrics = json.loads((request.output_dir / "metrics.json").read_text(encoding="utf-8"))
     assert sidecar["structured_output_sha256"] == "sha256:" + "a" * 64
     assert metrics["structured_output_sha256"] == "sha256:" + "a" * 64
+    assert sidecar["structured_output_spelling"] == "compact"
+    assert metrics["structured_output_spelling"] == "compact"
 
 
 @pytest.mark.parametrize("extra", ["declarations", "decision"])

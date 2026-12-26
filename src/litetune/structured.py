@@ -28,10 +28,18 @@ nothing more, which is why litetune does not depend on a general JSON Schema
 library.
 
 **One spelling of the answer.** The supervised text is rendered from `target`:
-`json.dumps`'s default separators, UTF-8 left as UTF-8, and every object's keys
+no space after a comma or a colon, UTF-8 left as UTF-8, and every object's keys
 in the order its schema's `properties` lists them, then any others in the order
 the target gives them. One order for every row, so the model learns one, and it
-is the order the schema itself declares.
+is the order the schema itself declares. Compact, because that is the one
+spelling LiteRT-LM's constraint accepts on every tokenizer: 0.21 hands
+llguidance the vocabulary without mapping ByteLevel's `Ġ` to a space, so on
+Qwen2.5, Qwen3 and LFM2.5 no token the constraint sees contains one: after
+`{"name":` only a quote or `null` may follow, and a model trained to write `": "`
+picks `null`, which with nullable fields is every field (#233). Up to 0.13.1 the
+text had `json.dumps`'s default separators (`SPACED`): `prepare` and `tune`
+refuse such a completion, and a checkpoint trained on one is still described as
+what it is (`answer_rule`).
 
 A leaf module: it imports nothing from litetune, so `metrics`, `prepare` and
 `evaluate` can all import it.
@@ -340,9 +348,20 @@ def _ordered(value: Any, schema: Mapping[str, Any] | None) -> Any:
     return value
 
 
+# How a structured-output completion is spelled, as `prepare.json`, `litetune.json` and
+# the verify manifest record it.
+COMPACT = "compact"
+SPACED = "spaced"
+
+
+def render_spaced(value: Any, schema: Mapping[str, Any]) -> str:
+    """`value` as `prepare` wrote it up to 0.13.1, to recognise a split it made."""
+    return json.dumps(_ordered(value, schema), ensure_ascii=False)
+
+
 def render(value: Any, schema: Mapping[str, Any]) -> str:
     """The supervised text for `value`: see the module docstring, "One spelling"."""
-    return json.dumps(_ordered(value, schema), ensure_ascii=False)
+    return json.dumps(_ordered(value, schema), ensure_ascii=False, separators=(",", ":"))
 
 
 # ---------------------------------------------------------------------------
@@ -503,13 +522,27 @@ def one_schema(targets: Iterable[Any]) -> StructuredTarget | None:
 # The bundle's section
 # ---------------------------------------------------------------------------
 
-ANSWER_RULE = (
-    "the model was trained to answer with one JSON value its schema accepts, written with "
-    "json.dumps's default separators, UTF-8 left as UTF-8, each object's keys in the order its "
-    "schema's 'properties' lists them; a reply is not guaranteed to keep that spelling (a reply "
-    f"constrained by the runtime may space it differently), so compare by value: {SCORER} "
-    "compares values after sorting keys and reading integral numbers as integers"
-)
+_SPELLED = {
+    COMPACT: "written with no space after a comma or a colon",
+    SPACED: "written with json.dumps's default separators",
+}
+
+
+def answer_rule(spelling: object) -> str:
+    """What the contract says of the answer's text, for the spelling the model was trained on.
+
+    `spelling` is what `tune` recorded beside the checkpoint; anything else is a checkpoint
+    that records none, and the rule says so rather than guessing.
+    """
+    spelled = _SPELLED.get(spelling) if isinstance(spelling, str) else None
+    return (
+        "the model was trained to answer with one JSON value its schema accepts, "
+        f"{spelled or 'in a spelling its checkpoint does not record'}, UTF-8 left as UTF-8, each "
+        "object's keys in the order its schema's 'properties' lists them; a reply is not "
+        "guaranteed to keep that spelling (a reply constrained by the runtime may space it "
+        f"differently), so compare by value: {SCORER} compares values after sorting keys and "
+        "reading integral numbers as integers"
+    )
 
 
 def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -571,6 +604,7 @@ def bundle_section(manifest: Mapping[str, Any]) -> dict[str, Any] | None:
         "schema": schema,
         "schema_sha256": digest,
         "scorer": SCORER,
-        "answer": ANSWER_RULE,
+        # A manifest without the key is from 0.13.1 or before, when there was one spelling.
+        "answer": answer_rule(recorded.get("spelling", SPACED)),
         "constrained_decoding": measured,
     }

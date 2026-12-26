@@ -2530,6 +2530,23 @@ def trained_schema_refusal(reference: str, contract: Any) -> str | None:
     )
 
 
+def trained_spelling(reference: str) -> str | None:
+    """How the reference's structured-output completions were spelled, or `None` if unrecorded.
+
+    `tune` records it beside the schema's digest from the version that wrote them compact;
+    a checkpoint with the digest alone was trained on `structured.SPACED`.
+    """
+    try:
+        read = read_training_record(reference)
+    except (OSError, ValueError):
+        # The prompt-mode check's to report, as in `trained_schema_refusal`.
+        return None
+    if read is None or read[0].get("structured_output_sha256") is None:
+        return None
+    recorded = read[0].get("structured_output_spelling", structured.SPACED)
+    return recorded if isinstance(recorded, str) else None
+
+
 def run_verify(
     request: VerifyRequest,
     events: EventStream | None = None,
@@ -2839,6 +2856,7 @@ def _verify_artifact(
         run.manifest["structured_output"] = {
             "schema": dict(contract.schema),
             "schema_sha256": contract.schema_sha256,
+            "spelling": trained_spelling(request.reference),
         }
     if split.n < MIN_HELDOUT_EXAMPLES:
         run.limitation(
@@ -3862,6 +3880,7 @@ def _verify_artifact(
     # Before the constrained run too, which reports a cost of its own against
     # the same reference.
     twin = _twin(run, request)
+    outcome: _ConstrainedOutcome | None = None
     if contract is not None:
         # Before the rows file, which carries each constrained reply beside the
         # unconstrained one.
@@ -3895,15 +3914,15 @@ def _verify_artifact(
             # The run applied here, and did not complete (could not check), or
             # completed and did not hold: a reply the schema rejects -- one cut
             # short included -- or a reply that failed liveness (failed). Reported
-            # beside the unconstrained measurement, never deciding the status: the
-            # gate is on what the model writes when nothing holds it to the schema
-            # (`CONSTRAINED_NOTE`), and that measurement stands.
+            # beside the unconstrained measurement, not deciding the status by itself:
+            # what decides it is a resolved loss of exact match (`_constraint_gate`),
+            # which such replies count towards as wrong answers.
             run.record(
                 Check(name=CONSTRAINED_CHECK, outcome=outcome.outcome, detail=outcome.failure)
             )
             run.limitation(
-                f"the constrained run did not hold: {outcome.failure}. It does not decide the "
-                "status, which is the unconstrained measurement's"
+                f"the constrained run did not hold: {outcome.failure}. That alone does not decide "
+                "the status; a resolved loss of exact match under the constraint does"
             )
         elif outcome.record.get("applicable"):
             run.record(Check.passed(CONSTRAINED_CHECK, outcome.record["held"]))
@@ -3942,15 +3961,20 @@ def _verify_artifact(
         if said is not None:
             run.limitation(said)
 
-    return run.finish(_gate(run, request, cost))
+    status = _gate(run, request, cost)
+    if outcome is not None and outcome.effect is not None:
+        status = _constraint_gate(run, outcome.effect, outcome.first_lost, status)
+    return run.finish(status)
 
 
 CONSTRAINED_NOTE = (
     "the candidate again, every reply constrained to the schema by LiteRT-LM's llguidance "
     "provider -- what an application gets that opens its conversation with that provider and "
     "sends the schema with each message -- against the same reference, which litetune does not "
-    "constrain. Reported beside the unconstrained measurement and never gated: the gate stays "
-    "on what the model writes when nothing holds it to the schema. A reply the schema rejects -- "
+    "constrain. Reported beside the unconstrained measurement, and gated on one thing: a "
+    "resolved loss of exact match against the same candidate unconstrained (constraint_effect) "
+    "fails the run. The conversion-cost gate stays on what the model writes when nothing holds it "
+    "to the schema. A reply the schema rejects -- "
     "one cut short as unterminated JSON included, which litetune does not tell apart, as it "
     "reads no finish reason -- is an observed reply, scored as wrong and counted in "
     "schema_valid"
@@ -3964,6 +3988,7 @@ STRUCTURED_AGREEMENT_NOTE = (
     "do not count and a reply that is not one JSON value agrees with nothing"
 )
 CONSTRAINED_CHECK = "constrained run held the schema"
+CONSTRAINT_LOSS_CHECK = "no resolved loss under the constraint"
 
 
 @dataclass
@@ -3981,10 +4006,15 @@ class _ConstrainedOutcome:
     held: tuple[list[str], list[str], QualityMetrics] | None = None
     failure: str | None = None
     # The constrained check's outcome for a failure: could not check where the run did not
-    # complete, failed where it completed and the replies did not hold. Never the status.
+    # complete, failed where it completed and the replies did not hold. Not the
+    # status, which `_constraint_gate` decides.
     outcome: Outcome = Outcome.UNCHECKED
     # The constrained candidate's cost against the reference, when it was measured.
     cost: Difference | None = None
+    # The candidate constrained minus the candidate unconstrained, when it was measured.
+    effect: Difference | None = None
+    # The first row answered right unconstrained and wrong constrained: its index and reply.
+    first_lost: tuple[int, str] | None = None
 
 
 def _not_applicable(why: str) -> _ConstrainedOutcome:
@@ -4144,6 +4174,16 @@ def _constrained_pass(
         )
     cost = paired_difference(reference.correct, metrics.correct)
     effect = paired_difference(metrics.correct, unconstrained.correct)
+    first_lost = next(
+        (
+            (indices[j], texts[j])
+            for j, (free, held) in enumerate(
+                zip(unconstrained.correct, metrics.correct, strict=True)
+            )
+            if free and not held
+        ),
+        None,
+    )
     agreed = agreement(texts, list(reference_scored), as_json=True)
     events.metric("constrained_exact_match", metrics.exact_match.value)
     return _ConstrainedOutcome(
@@ -4179,6 +4219,8 @@ def _constrained_pass(
         failure="; ".join(failures) if failures else None,
         outcome=Outcome.FAILED,
         cost=cost,
+        effect=effect,
+        first_lost=first_lost,
     )
 
 
@@ -4515,6 +4557,39 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
     run.record(check)
     run.manifest["gates"].append(
         {"name": "conversion_cost", "outcome": check.outcome.value, "detail": check.detail}
+        | observed
+    )
+    return status
+
+
+def _constraint_gate(
+    run: _Run, effect: Difference, first_lost: tuple[int, str] | None, status: Status
+) -> Status:
+    """Fail the run on a resolved loss under the constraint; otherwise leave `status` as it is.
+
+    No flag: an application that ships the schema constrains its replies, and a reply can
+    hold the schema and lose every value -- all null, for nullable fields (#233). A loss the
+    split does not resolve passes. A resolved one outranks every other status here: it is
+    a verdict about the model, and "could not apply the threshold" is not.
+    """
+    observed = {"value": effect.value, "ci95": effect.ci95, "resolved": effect.resolved}
+    if effect.resolved and effect.value < 0:
+        detail = (
+            f"holding the reply to the schema loses {-effect.value:.4f} ±{effect.ci95:.4f} of "
+            "exact match against the same model unconstrained"
+        )
+        if first_lost is not None:
+            index, text = first_lost
+            detail += (
+                f"; the first reply it turned from right to wrong, row {index}: {text[:200]!r}"
+            )
+        check = Check.failed(CONSTRAINT_LOSS_CHECK, detail, observed=observed)
+        status = Status.FAILED_GATE
+    else:
+        check = Check.passed(CONSTRAINT_LOSS_CHECK, effect.detail, observed=observed)
+    run.record(check)
+    run.manifest["gates"].append(
+        {"name": "constraint_effect", "outcome": check.outcome.value, "detail": check.detail}
         | observed
     )
     return status
