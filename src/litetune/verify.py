@@ -891,13 +891,16 @@ class AudioInputs:
     # 0.20.0 give differently, by `llm_audio.reference_tokens` and
     # `llm_audio.runtime_tokens`: read from both sides' source, not measured.
     tokens_differ: int
+    # Where the candidate's audio encoder runs: LiteRT-LM's backend, or for an ONNX folder the
+    # execution provider it was built for, which runs its speech model too.
+    audio_backend: str = AUDIO_BACKEND
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "clips": len(self.clips),
             "distinct": len({c["sha256"] for c in self.clips}),
             "template_sha256": self.template_sha256,
-            "audio_backend": AUDIO_BACKEND,
+            "audio_backend": self.audio_backend,
             "tokens_differ": self.tokens_differ,
             "reference_environment": envs.TRAIN_AUDIO.name,
             # What the reference's script returned from `check_audio_padding`;
@@ -948,7 +951,7 @@ AUDIO_ATTENTION_UNSHOWN = (
 
 
 def _audio_inputs(
-    request: VerifyRequest, split: Split, onnx: bool = False
+    request: VerifyRequest, split: Split, onnx: bool = False, provider: str | None = None
 ) -> tuple[Check | None, AudioInputs | None]:
     """Why the split's audio clips cannot be compared, or what both sides are given for them.
     `onnx`: the candidate is an ONNX folder, which runs its audio model on the provider it was
@@ -1033,6 +1036,7 @@ def _audio_inputs(
         template=template,
         template_sha256=str(record["template_sha256"]),
         tokens_differ=differ,
+        audio_backend=provider if onnx and provider else AUDIO_BACKEND,
     )
 
 
@@ -3116,7 +3120,12 @@ def _verify_artifact(
     # trained them through, and the backends it measured them on.
     audio: AudioInputs | None = None
     if split.audio_clips is not None:
-        refusal, audio = _audio_inputs(request, split, onnx=onnx is not None)
+        refusal, audio = _audio_inputs(
+            request,
+            split,
+            onnx=onnx is not None,
+            provider=onnx.execution_provider if onnx is not None else None,
+        )
         if refusal is not None:
             run.record(refusal)
             return run.finish(Status.FAILED_HARNESS)

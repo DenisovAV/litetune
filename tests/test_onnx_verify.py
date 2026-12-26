@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from conftest import FakeBackend, buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert, onnx_verify
+from litetune import cli, envs, llm_audio, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.evaluate import DARWIN_EVIDENCE, LINUX_VULKAN_PACKAGES, DecodeConfig, Generation
 from litetune.events import EventStream
@@ -3280,3 +3280,74 @@ def test_a_mobius_picture_given_fewer_soft_tokens_than_its_budget_is_not_unlike_
     backend.generate(["which bean", "which leaf"])
     assert backend.describe()["image_tokens_unlike_training"] == [0, 1]
     assert any("more soft tokens than the 4 at most" in t for t in onnx_verify.limitations(backend))
+
+
+def _audio_reference(tmp_path: Path, names: tuple[str, str, str]) -> Path:
+    """A Gemma 4 checkpoint `tune` trained on audio rows, whose processor_config.json computes
+    the features the mobius folder's does and whose tokenizer.json names `names`."""
+    from llm_audio_fixtures import write_audio_checkpoint
+    from test_onnx_convert import FEATURE_EXTRACTOR
+
+    from litetune.llm_images import processor_digests
+
+    reference = write_audio_checkpoint(tmp_path / "tuned" / "model")
+    (reference / "config.json").write_text(
+        json.dumps({"vision_config": {}, "audio_config": {}}), encoding="utf-8"
+    )
+    (reference / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": FEATURE_EXTRACTOR}), encoding="utf-8"
+    )
+    _reference_tokenizer(reference, names, (255999, 258881, 258882))
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    sidecar["audio"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return reference
+
+
+def _audio_onnx_request(
+    tmp_path: Path, names: tuple[str, str, str], provider: str = "cpu", **kwargs: Any
+) -> VerifyRequest:
+    from test_llm_audio_verify import _split as audio_split
+    from test_onnx_convert import write_mobius_folder
+
+    reference = _audio_reference(tmp_path, names)
+    folder = tmp_path / "mobius"
+    folder.mkdir()
+    write_mobius_folder(folder, reference, provider)
+    return _request(
+        tmp_path, model=folder, reference=reference, data=audio_split(tmp_path, n=2), **kwargs
+    )
+
+
+GEMMA4_AUDIO_NAMES = (llm_audio.START_OF_AUDIO, llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+
+
+def test_verify_refuses_audio_where_the_references_audio_markers_cannot_be_read(tmp_path):
+    # The folder's processor is held to the reference's ids around each clip: a reference whose
+    # tokenizer.json does not name Gemma 4's audio markers gives none to hold it to.
+    names = ("<|image_start|>", llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+    request = _audio_onnx_request(tmp_path, names)
+    assert onnx_verify.audio_refusal(Path(request.model), "gemma-4-e2b", request.reference) is None
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert f"does not name {llm_audio.START_OF_AUDIO}" in _detail(result, "candidate")
+
+
+def test_an_onnx_folder_is_not_held_to_litert_lms_cpu_audio_backend(tmp_path, monkeypatch):
+    from llm_image_fixtures import pin_template
+
+    pin_template(monkeypatch)
+    request = _audio_onnx_request(tmp_path, GEMMA4_AUDIO_NAMES, "webgpu", backend="gpu")
+    rendered = PromptMode.RUNTIME_RENDERED
+    pair = BackendPair(
+        candidate=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+        reference=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+    )
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    # The folder runs its audio model on the provider it was built for; the LiteRT-LM rule
+    # that refuses a non-CPU backend for clips is not its.
+    audio = next(c for c in result.manifest["checks"] if c["name"] == verify_module.AUDIO_CHECK)
+    assert audio["outcome"] == "passed", audio
+    assert "pass --backend cpu" not in json.dumps(result.manifest["checks"])
+    # Its audio model runs on the folder's provider, not on LiteRT-LM's CPU audio backend.
+    assert audio["observed"]["audio_backend"] == "webgpu", audio
