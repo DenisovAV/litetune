@@ -336,14 +336,17 @@ tuned on pictures under
 A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` that is stopped part way
 (a machine that goes away) and run again with the same command and the same `--output-dir`
 does not redo what it finished. GPTQ's result is reused where the earlier attempt finished it
-for the same inputs: the checkpoint's files, the calibration rows, the step's settings and
-litetune's version. A changed input runs GPTQ again. The tuning saves its state at each check
+for the same inputs: the checkpoint's files, the calibration rows and the pictures or clips
+they name, the step's settings, litetune's version and the environment it runs in. A changed
+input runs GPTQ again. The tuning saves its state at each check
 of the held-back rows and continues from the last one, to the result an uninterrupted run
 gives. Both are kept under `_litetune-int4-gptq/resume/` in the output directory. The check's
 text says when either was used, and so does the record: `exports[].int4.resume` for GPTQ under
 `convert litertlm`, and the tuning's `resumed_from_step`.
-A convert that finishes removes the checkpoints and the state it kept, unless one of its steps
-was killed. GPTQ itself is not resumed part way through its layers.
+A convert that finishes removes the checkpoints and the state kept there, its own and any an
+earlier run left for other inputs, unless one of its steps was killed or ran out of
+`--timeout-s`. GPTQ itself is not resumed part way through its layers. One output directory
+serves one convert at a time.
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says
