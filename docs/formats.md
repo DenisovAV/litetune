@@ -180,9 +180,9 @@ size do not change. How:
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
   Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
   pictures or audio clips, whose rows the model would write as text: with no rows with their
-  pictures or clips its int4
-  recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
-  to nearest and `int4-tuned` is not made.
+  pictures or clips its int4 recipes export nothing (GPTQ did not finish), and with fewer than
+  16 its int4 is rounded to nearest (for LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B,
+  `int4-tuned` is then not made).
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the

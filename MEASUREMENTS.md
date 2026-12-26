@@ -6759,9 +6759,9 @@ string 0.13.0).
 - **The cost.** Positive means the converted file scored below the float reference on the same
   300 rows; the interval is McNemar's at 95%.
 
-On each of the five inputs where it was scored, the float16 `.litertlm` cost more than the int8
+On each of the five inputs where it was scored, the fp16 `.litertlm` cost more than the int8
 one and its cost resolved; no fp16 ONNX folder's cost resolved. This run does not say which part
-of the float16 `.litertlm` path the loss comes from.
+of the fp16 `.litertlm` path the loss comes from.
 
 ### Gemma 4 E2B on beans and Speech Commands
 
@@ -6773,8 +6773,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 20,606,668,752 | 0.9167 | 0.9100 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | 0.9167 | 0.5800 | +0.3367 ±0.0701, 115 of 300 discordant, resolved |
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9167 | 0.9100 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | 0.9167 | 0.5800 | +0.3367 ±0.0701, 115 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9167 | 0.9100 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 | int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9167 | 0.9033 | +0.0133 ±0.0185, 8 of 300 discordant, unresolved |
 | fp32 ONNX folder, CPU | 22,508,339,334 | 0.9167 | 0.9233 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
@@ -6798,8 +6798,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.8767 | +0.0567 ±0.0269, 17 of 300 discordant, resolved |
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.8767 | +0.0567 ±0.0269, 17 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9367 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
 | fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
@@ -6810,8 +6810,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9167 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.9100 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9167 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.9100 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
 | int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
 | fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
@@ -6829,8 +6829,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 20,606,668,752 | 0.9367 | 0.9333 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 1 of 300 answers carried `</s>` (index 226) |
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9367 | 0.9333 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 1 of 300 answers carried `</s>` (index 226) |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9367 | 0.9200 | +0.0167 ±0.0146, 5 of 300 discordant, resolved |
 | int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9367 | 0.9567 | −0.0200 ±0.0185, 8 of 300 discordant, resolved |
 | fp32 ONNX folder, CPU | 22,508,354,262 | 0.9367 | 0.9400 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
@@ -6842,8 +6842,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 20,606,668,752 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 2 of 300 answers empty after decoding |
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 2 of 300 answers empty after decoding |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
 | int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9400 | 0.9367 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
 | fp32 ONNX folder, CPU | 22,508,354,262 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
@@ -6851,7 +6851,7 @@ NVIDIA A100 under Linux.
 | int8 ONNX folder, CPU | 8,044,400,695 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
 | int4 ONNX folder, CPU | 7,154,617,383 | 0.9400 | 0.9400 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
 
-The float16 `.litertlm` stopped at `verify`'s liveness checks on both inputs and was not scored:
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on both inputs and was not scored:
 on pictures one answer of 300 carried `</s>` (at index 226), on audio clips 2 of 300 answers were
 empty after decoding.
 
@@ -6865,8 +6865,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 33,022,152,656 | 0.8600 | 0.8567 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.8600 | 0.7700 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.8600 | 0.8567 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.8600 | 0.7700 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.8600 | 0.8533 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
 | fp32 ONNX folder, CPU | 34,728,191,550 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 | fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
@@ -6877,8 +6877,8 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
-| float32 `.litertlm` (`none`) | 33,022,152,656 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
-| float16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9267 | 0.8233 | +0.1033 ±0.0375, 33 of 300 discordant, resolved |
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9267 | 0.8233 | +0.1033 ±0.0375, 33 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9267 | 0.9100 | +0.0167 ±0.0196, 9 of 300 discordant, unresolved |
 | int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
 | fp32 ONNX folder, CPU | 34,728,191,550 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |

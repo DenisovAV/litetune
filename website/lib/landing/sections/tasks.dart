@@ -29,7 +29,7 @@ class Tasks extends StatelessComponent {
   static const tasks =
       'any prompt → completion; JSON a schema describes, such as fields '
       'extracted from text; tool calling through the runtime, on '
-      'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron Bolt, and the LFM '
+      'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt, and the LFM '
       'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
       "included; flutter_edge_ai's createDecider for a .litertlm is a "
@@ -38,9 +38,9 @@ class Tasks extends StatelessComponent {
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
-      'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron Bolt E2B and E4B, '
+      'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, '
       'LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B and EmbeddingGemma 2; 16 kHz '
-      'WAV audio clips, for Gemma 4 E2B and E4B and Nemotron Bolt E2B and E4B; '
+      'WAV audio clips, for Gemma 4 E2B and E4B and Nemotron 3.5 Bolt E2B and E4B; '
       'a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
 

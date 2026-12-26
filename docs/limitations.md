@@ -375,9 +375,9 @@
   on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not;
   each was compared with the float reference only, not with the other on the same rows. On
   an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
-  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A checkpoint
-  trained on pictures or audio clips is tuned on its rows with the picture or the clip, as GPTQ
-  calibrates it ([the note](notes/vlm-pictures.md#int4-tuned)).
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). An
+  LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures is tuned on its
+  rows with the picture, as GPTQ calibrates it ([the note](notes/vlm-pictures.md#int4-tuned)).
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.

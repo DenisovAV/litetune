@@ -113,9 +113,8 @@ class Formats extends StatelessComponent {
       "(GPTQ's int4 with its scales, norms and biases tuned on a GPU)";
 
   /// The families `convert onnx` takes, for its own row: the families part
-  /// of [onnx], and the three families it refuses that `convert litertlm`
-  /// takes (README matrix, `convert onnx` column: Gemma 4, Nemotron 3.5 Bolt,
-  /// Qwen3 8B).
+  /// of [onnx] (README matrix, `convert onnx` column), which refuses Qwen3 8B
+  /// alone of the rows `convert litertlm` takes.
   static const onnxModels =
       'Gemma 3 270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and '
@@ -209,8 +208,8 @@ class Formats extends StatelessComponent {
           ),
           span(classes: 'qualifier', [
             Component.text(
-              ' — Qwen3 8B and Gemma 4 26B-A4B and 12B are refused; the '
-              'rows below the precisions are about .litertlm',
+              ' — Qwen3 8B is refused; the rows below the precisions are '
+              'about .litertlm',
             ),
           ]),
         ]),
