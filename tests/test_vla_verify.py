@@ -1121,19 +1121,20 @@ def test_a_threshold_on_a_floored_reference_is_a_harness_outcome(tmp_path: Path)
 
 @pytest.mark.parametrize(
     "threshold, status",
-    [(0.0, Status.INCONCLUSIVE), (0.005, Status.INCONCLUSIVE), (0.0075, Status.PASSED)],
+    [(0.0, Status.INCONCLUSIVE), (0.0094, Status.INCONCLUSIVE), (0.0096, Status.PASSED)],
 )
 def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> None:
     from litetune.metrics import paired_difference
 
     same = [True] * 330 + [False] * 70
     cost = paired_difference(same, same)
-    # The shared helper gives the rule of three itself now (`metrics.paired_difference`).
-    assert cost.discordant == 0 and cost.ci95 == pytest.approx(3 / 400)
+    # The shared helper's interval reaches z²/(n + z²) here (`metrics.paired_difference`).
+    reach = Z95**2 / (400 + Z95**2)
+    assert cost.discordant == 0 and cost.upper == pytest.approx(reach)
     got, check, entry = vla_verify.gate(cost, threshold)
     assert got is status
-    assert entry["ci95"] == pytest.approx(3 / 400)
-    assert entry["ci95_rule"].startswith("rule of three")
+    assert entry["ci95"] == pytest.approx(reach, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
 
 
 def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
@@ -1143,7 +1144,12 @@ def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
     b = [False] * 4 + [True] * 326 + [False] * 70
     cost = paired_difference(a, b)
     _, _, entry = vla_verify.gate(cost, 0.5)
-    assert entry["ci95"] == cost.ci95 and entry["ci95_rule"].startswith("McNemar")
+    assert entry["ci95"] == pytest.approx(cost.ci95, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
+    assert (entry["low"], entry["high"]) == (
+        pytest.approx(cost.lower, abs=1e-6),
+        pytest.approx(cost.upper, abs=1e-6),
+    )
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:

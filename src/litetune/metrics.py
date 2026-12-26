@@ -32,27 +32,65 @@ from litetune.structured import StructuredTarget
 # 95% two-sided normal quantile.
 Z95 = 1.959963985
 
-# The rule of three's numerator: with none of n events seen, 3/n is a 95 % upper bound on the
-# rate (Hanley and Lippman-Hand, JAMA 1983;249:1743-1745). `paired_difference` floors its
-# half-width at it.
-RULE_OF_THREE = 3.0
+
+def tango_interval(a_only: int, b_only: int, n: int, z: float = Z95) -> tuple[float, float]:
+    """Tango's score interval for `(a_only - b_only) / n`, the difference of two paired
+    proportions over `n` pairs of which `a_only` only the first side got right and `b_only`
+    only the second (Tango, "Equivalence test and confidence interval for the difference in
+    proportions for the paired-sample design", Stat Med 1998;17:891-908).
+
+    Every difference `d` whose score statistic is within `z` of zero: the statistic is
+    `(a_only - b_only - n*d) / sqrt(n * (2*q + d*(1 - d)))`, with `q` the maximum-likelihood
+    share of `b_only` pairs under `d`, and it falls as `d` rises, so each end is found by
+    bisection. At `d = 0` the statistic is McNemar's, `(a_only - b_only) / sqrt(discordant)`,
+    so the interval holds zero exactly when McNemar's test at `z` does. With no pair
+    discordant the ends are `±z²/(n + z²)`. Checked against R's PropCIs `scoreci.mp` and
+    ratesci's published example (`tests/test_metrics.py`).
+    """
+    if n <= 0 or a_only < 0 or b_only < 0 or a_only + b_only > n:
+        raise ValueError(f"no paired sample has {a_only} and {b_only} discordant of {n}")
+
+    def score(d: float) -> float:
+        big_a = 2 * n
+        big_b = -a_only - b_only + (2 * n - a_only + b_only) * d
+        big_c = -b_only * d * (1 - d)
+        q = (math.sqrt(max(big_b * big_b - 4 * big_a * big_c, 0.0)) - big_b) / (2 * big_a)
+        spread = n * (2 * q + d * (1 - d))
+        shift = a_only - b_only - n * d
+        if spread <= 0:
+            return 0.0 if shift == 0 else math.copysign(math.inf, shift)
+        return shift / math.sqrt(spread)
+
+    def end(bound: float) -> float:
+        # The largest d whose score is above `bound`; the score falls as d rises.
+        low, high = -1.0, 1.0
+        for _ in range(100):
+            mid = (low + high) / 2
+            if score(mid) > bound:
+                low = mid
+            else:
+                high = mid
+        return (low + high) / 2
+
+    return end(z), end(-z)
 
 
 def rows_to_resolve(threshold: float) -> int | None:
     """The fewest paired rows on which a cost gate at `threshold` can pass a candidate that
     costs nothing.
 
-    `paired_difference` never gives a half-width below `RULE_OF_THREE / n`, so
-    with a difference of zero, or above it, the interval's upper end is at least
-    `3/n`, and a gate that passes an upper end at or under `threshold` needs
-    `3/n <= threshold`: 300 rows for 0.01. A candidate measurably better than
-    its reference can pass on fewer. `None` for a threshold no interval can be at
-    or under.
+    With no pair discordant, `paired_difference`'s interval ends at `z²/(n + z²)`
+    (`tango_interval`), so a gate that passes an upper end at or under `threshold`
+    needs `n >= z²(1 - threshold)/threshold`: 381 rows for 0.01. A candidate
+    measurably better than its reference can pass on fewer. `None` for a threshold
+    no interval can be at or under.
     """
     if not threshold > 0:
         return None
-    rows = RULE_OF_THREE / threshold
-    # A threshold below about 1e-308 makes 3/threshold infinite, which ceil cannot take.
+    if threshold >= 1:
+        return 1
+    rows = Z95 * Z95 * (1 - threshold) / threshold
+    # A threshold below about 1e-308 makes this infinite, which ceil cannot take.
     return math.ceil(rows) if math.isfinite(rows) else None
 
 
@@ -1440,14 +1478,28 @@ class Difference:
     discordant: int | None = None
     # Which rule gave `ci95`, for the paired form (`paired_difference`); None for the unpaired.
     ci95_rule: str | None = None
+    # The interval's ends where it is not `value ± ci95` (the paired form's score interval,
+    # `tango_interval`); None for a symmetric one.
+    low_end: float | None = None
+    high_end: float | None = None
 
     @property
     def available(self) -> bool:
         return True
 
     @property
+    def lower(self) -> float:
+        """The interval's lower end, which a gate reads."""
+        return self.low_end if self.low_end is not None else self.value - self.ci95
+
+    @property
+    def upper(self) -> float:
+        """The interval's upper end, which a gate reads."""
+        return self.high_end if self.high_end is not None else self.value + self.ci95
+
+    @property
     def resolved(self) -> bool:
-        return abs(self.value) > self.ci95
+        return self.lower > 0 or self.upper < 0
 
     def as_dict(self) -> dict:
         shown = {
@@ -1462,6 +1514,9 @@ class Difference:
         }
         if self.ci95_rule is not None:
             shown["ci95_rule"] = self.ci95_rule
+        if self.low_end is not None or self.high_end is not None:
+            shown["low"] = round(self.lower, 6)
+            shown["high"] = round(self.upper, 6)
         return shown
 
 
@@ -1498,17 +1553,28 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     """`a - b` over per-example outcomes on the *same* prompts.
 
     Both sides answer the same held-out examples, so the samples are paired and
-    only the examples where they disagree carry information -- the McNemar
-    standard error, `sqrt(discordant)/n`. This is not a refinement for its own
-    sake: on the measured 0.9094-against-0.8906 comparison at n=640 the unpaired
-    interval is ±0.0329 and the paired one is ±0.0162, so the unpaired form
-    reports the effect this tool exists to measure as unresolved and the paired
-    one resolves it.
+    only the examples where they disagree carry information. This is not a
+    refinement for its own sake: on the measured 0.9094-against-0.8906 comparison
+    at n=640 the unpaired interval is ±0.0329 and the paired one is ±0.0162, so the
+    unpaired form reports the effect this tool exists to measure as unresolved and
+    the paired one resolves it.
 
-    The half-width is never below `RULE_OF_THREE / n`; see the comment in the body.
+    The interval is Tango's score interval (`tango_interval`), and it is not
+    symmetric: a gate reads its ends, `lower` and `upper`. It replaced McNemar's
+    `1.96*sqrt(discordant)/n` around the difference, with the rule of three, `3/n`,
+    as its floor. That width comes from the observed discordant count, which is
+    small exactly when a positive gate's verdict turns on it, and its floor was a
+    one-sided 95 % bound in a two-sided 95 % interval: with the true cost at the
+    threshold and the candidate winning no row, it passed up to 12.3 % of gates at
+    0.01 and 11.6 % at 0.02 on 300 to 1000 rows, where the score interval passed at
+    most 2.6 %, about its nominal 2.5 % (computed exactly in `tests/test_metrics.py`).
+    Whether the interval holds zero is McNemar's test either way, so a gate at 0, and
+    whether a difference is resolved, are as before -- except on one to three rows
+    that all favour the candidate, where the old width was capped at 1 and its upper
+    end sat exactly on 0, passing a gate at 0 that this interval does not. `ci95` is
+    the larger of the interval's two sides, so `value ± ci95` never reads narrower
+    than the interval.
     """
-    if len(a) != len(b):
-        raise ValueError(f"{len(a)} outcomes against {len(b)}: not the same examples")
     n = len(a)
     if n == 0:
         raise ValueError("cannot difference an empty sample")
@@ -1516,52 +1582,38 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     b_only = sum(1 for x, y in zip(a, b, strict=True) if y and not x)
     discordant = a_only + b_only
     value = (a_only - b_only) / n
-    # The McNemar width is zero when no pair is discordant, and one agreeing row
-    # then read as a cost of 0.0000 ±0.0000 that passed `--max-conversion-cost 0`
-    # (audit 2026-12-17 #3). The difference can be no larger than the share of
-    # discordant pairs, |a_only - b_only| <= discordant, and with none of n
-    # discordant the 95 % upper bound on that share is the rule of three, 3/n
-    # (Hanley and Lippman-Hand, "If nothing goes wrong, is everything all
-    # right?", JAMA 1983;249:1743-1745). It sits above the exact one-sided
-    # bound, 1 - 0.05^(1/n) <= ln(20)/n = 2.996/n, at every n. So the half-width
-    # is never below 3/n. With one or two discordant pairs the McNemar width
-    # (1.96/n and 2.77/n) is below it as well, and a sample that saw a
-    # disagreement must not read surer than one that saw none, so 3/n stands
-    # there too: that is a consequence of the floor, not a separate coverage
-    # result. From three on, 1.96*sqrt(3)/n = 3.39/n > 3/n and the McNemar
-    # width is reported as before. Never above 1, the largest difference two
-    # proportions can have: wider says nothing more, and a 3.0 at n=1 read a
-    # threshold of 2 as unresolvable.
-    mcnemar = Z95 * math.sqrt(discordant) / n
-    floor = RULE_OF_THREE / n
-    half = min(max(mcnemar, floor), 1.0)
+    low, high = tango_interval(a_only, b_only, n)
+    # The ends are found by bisection; the value is exact, and the interval holds it.
+    low, high = min(low, value), max(high, value)
+    half = max(high - value, value - low)
     rule = (
-        "McNemar: 1.96*sqrt(discordant)/n"
-        if mcnemar >= floor
-        else "rule of three: 3/n, the 95 % upper bound on the share of discordant pairs when "
-        "none of n is discordant, which bounds the difference; the McNemar width at one or two "
-        "discordant pairs is narrower, and is not used"
+        "Tango's score interval for a paired difference (Stat Med 1998;17:891-908): its ends, "
+        "not value ± ci95, are what a gate reads; ci95 is the larger side"
     )
-    if half < max(mcnemar, floor):
-        rule += "; capped at 1, the largest difference two proportions can have"
+    shown = f"[{low:+.4f}, {high:+.4f}]"
     if discordant == 0:
         detail = (
             f"the two sides agreed on all {n} examples: the observed difference is zero, and "
-            f"at n={n} that bounds it only to ±{half:.4f} (rule of three, 3/n, at most 1)"
+            f"at n={n} that bounds it only to {shown}"
         )
     else:
-        detail = (
-            f"{_difference_detail(value, half, n)} " f"({discordant} of {n} examples discordant)"
+        verdict = (
+            f"difference {value:+.4f} lies outside zero"
+            if low > 0 or high < 0
+            else f"the sample does not resolve this difference: {value:+.4f}"
         )
+        detail = f"{verdict}, 95 % interval {shown} ({discordant} of {n} examples discordant)"
     return Difference(
         value=value,
         ci95=half,
         n_a=n,
         n_b=n,
         detail=detail,
-        method="paired (McNemar)",
+        method="paired (Tango score)",
         discordant=discordant,
         ci95_rule=rule,
+        low_end=low,
+        high_end=high,
     )
 
 

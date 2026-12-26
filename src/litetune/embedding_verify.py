@@ -2011,10 +2011,12 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         raise ValueError("no draws to gate")
     observed = {
         "threshold": threshold,
-        "draws": [{"value": d.value, "ci95": d.ci95} for d in costs],
+        "draws": [
+            {"value": d.value, "ci95": d.ci95, "low": d.lower, "high": d.upper} for d in costs
+        ],
     }
-    shown = ", ".join(f"{d.value:+.4f} ±{d.ci95:.4f}" for d in costs)
-    above = [i for i, d in enumerate(costs) if d.value - d.ci95 > threshold]
+    shown = ", ".join(f"{d.value:+.4f} [{d.lower:+.4f}, {d.upper:+.4f}]" for d in costs)
+    above = [i for i, d in enumerate(costs) if d.lower > threshold]
     if above:
         return "failed_gate", Check.failed(
             GATE_CHECK,
@@ -2022,7 +2024,7 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
             f"{threshold:.4f} in draw(s) {above} ({shown})",
             observed=observed,
         )
-    if all(d.value + d.ci95 <= threshold for d in costs):
+    if all(d.upper <= threshold for d in costs):
         return "passed", Check.passed(
             GATE_CHECK,
             f"the conversion cost on the {GATED_K}-shot centroid decider is within "
@@ -2032,8 +2034,8 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
     rows = min(d.n_a for d in costs)
     need = rows_to_resolve(threshold)
     short = (
-        f": with no row on which the two sides disagree the interval is still 3/n wide (the "
-        f"rule of three), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
+        f": with no row on which the two sides disagree the interval still reaches "
+        f"z²/(n + z²), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
         f"pass a file that costs nothing, and this split has {rows}"
         if need is not None and rows < need
         else (

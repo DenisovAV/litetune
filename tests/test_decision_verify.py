@@ -1381,7 +1381,7 @@ def test_the_kl_and_the_paired_difference_are_reported(split, tmp_path):
     # both distributions almost one-hot; the KL is reported, not large.
     assert math.isfinite(quality["mean_kl"]) and quality["mean_kl"] > -1e-12
     assert quality["max_kl"] >= quality["mean_kl"]
-    assert quality["accuracy_difference"]["method"] == "paired (McNemar)"
+    assert quality["accuracy_difference"]["method"] == "paired (Tango score)"
 
 
 # ---------------------------------------------------------------------------

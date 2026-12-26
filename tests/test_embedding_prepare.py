@@ -385,9 +385,9 @@ def test_no_such_note_when_every_option_has_enough_training_rows(tmp_path):
 def test_a_heldout_split_too_small_for_the_default_gate_says_how_many_it_needs(tmp_path):
     """Audit 2026-12-17: 210 held-out rows can never pass verify's default 0.01 gate."""
     result = prepare(_request(tmp_path))
-    assert result.heldout is not None and result.heldout.n < 300
+    assert result.heldout is not None and result.heldout.n < 381
     (said,) = [t for t in result.limitations if "conversion-cost gate" in t]
-    assert "needs at least 300" in said and f"has {result.heldout.n} rows" in said
+    assert "needs at least 381" in said and f"has {result.heldout.n} rows" in said
 
 
 def test_a_heldout_split_large_enough_for_the_default_gate_says_nothing_of_it(tmp_path):
@@ -398,6 +398,11 @@ def test_a_heldout_split_large_enough_for_the_default_gate_says_nothing_of_it(tm
     ]
     # Its own name: `_request` writes the default rows to raw.jsonl.
     data = _data(tmp_path, rows, name="many.jsonl")
-    result = prepare(_request(tmp_path, data=data, heldout_size=300))
-    assert result.heldout is not None and result.heldout.n == 300
+    result = prepare(_request(tmp_path, data=data, heldout_size=381))
+    assert result.heldout is not None and result.heldout.n == 381
     assert not any("conversion-cost gate" in t for t in result.limitations)
+    (tmp_path / "fewer").mkdir()
+    fewer = prepare(_request(tmp_path / "fewer", data=data, heldout_size=380))
+    assert fewer.heldout is not None and fewer.heldout.n == 380
+    (said,) = [t for t in fewer.limitations if "conversion-cost gate" in t]
+    assert "needs at least 381" in said

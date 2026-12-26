@@ -3001,8 +3001,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
 
     With no discordant episode the interval is not zero-wide, so 400 agreeing episodes do not
     pass `--max-conversion-cost 0` as if they proved no cost at all: `metrics.paired_difference`
-    never gives a half-width below the rule of three, 3/n, which this gate once applied on its
-    own and the LLM, decision and embedding paths now share.
+    gives an interval that reaches z²/(n + z²) with no discordant pair, which the LLM,
+    decision and embedding paths share.
     """
     if threshold is None:
         return (
@@ -3010,12 +3010,17 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             None,
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
-    half = cost.ci95
-    low, high = cost.value - half, cost.value + half
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
         observed["ci95_rule"] = cost.ci95_rule
-    shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
+    shown = f"success drop {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f})"
     if low > threshold:
         status, check = (
             Status.FAILED_GATE,

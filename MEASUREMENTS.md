@@ -34,7 +34,9 @@ Every paired interval here follows litetune 0.12.3's rule, recomputed from its n
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
 two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
 averages over seeds in "Training on torch 2.15.0 and transformers 5.27.1" and "A LoRA on a 4-bit
-base (QLoRA)" have intervals of their own, named there.
+base (QLoRA)" have intervals of their own, named there. litetune after 0.13.2 reports Tango's
+score interval instead ([docs/verify.md](docs/verify.md)); the intervals here are not
+recomputed, and whether each one resolves is the same under both.
 
 ## Which runtime a number was taken on
 

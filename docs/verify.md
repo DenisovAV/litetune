@@ -35,10 +35,12 @@ paths a record that shows another checkpoint, or cannot be read, refuses the run
 `failed_harness`, since they gate on agreement with the reference. Robot policies do not read
 it.
 
-The interval is McNemar's paired one, except that it is never narrower than 3/n: rows on which
-the two sides never disagreed bound the cost, they do not show it is zero (the rule of three),
-so 64 agreeing rows read as 0.0000 ±0.0469 and pass `--max-conversion-cost 0.05`, not
-`--max-conversion-cost 0`. It is never wider than 1. `--max-conversion-cost` takes a finite
+The interval is Tango's score interval for a paired difference, and a gate reads its two ends.
+Rows on which the two sides never disagreed bound the cost, they do not show it is zero: with
+no disagreement the ends are ±z²/(n + z²), about ±3.84/n, so 73 agreeing rows read as 0.0000
+within [−0.0500, +0.0500] and pass `--max-conversion-cost 0.05`, 72 do not, and none pass
+`--max-conversion-cost 0`. Whether the interval holds zero is McNemar's test, so a gate at 0
+and whether a difference is resolved read as they did under the earlier interval. `--max-conversion-cost` takes a finite
 number.
 
 When the converted model scores worse than its float twin and the 95 % interval of

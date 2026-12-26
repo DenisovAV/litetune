@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Verify again a model that passed with `--max-conversion-cost` above 0: when the two sides rarely disagreed, the gate's interval was too narrow and could pass a model whose cost sat at the threshold; it now reads Tango's score interval, and an embedding model passes the default gate on 381 held-out rows, not 300 (#PR).
 - Verify again a tool-call checkpoint on the tool path whose targets give a list or an object as an argument: a reply giving the list or object as a string, such as `"[1, 2]"`, was scored right; it is now scored wrong, and the text path, which reads no list, still compares it with the string `str()` writes (#241).
 - Verify again an embedding model whose text splits share a state between training and held-out, which neither `tune` nor `verify` caught: both now refuse such splits, and `tune` refuses `--data` naming the held-out split itself (#241).
 - A tool-call target whose `args` is `[]`, `0`, `false` or `""` is refused, where it read as a call with no arguments; a missing or null `args` still means none (#241).

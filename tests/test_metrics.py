@@ -524,11 +524,12 @@ def test_paired_difference_of_identical_outcomes_is_zero_with_an_interval():
 @pytest.mark.parametrize("n", [1, 3, 64, 400])
 def test_no_discordant_pair_is_not_a_zero_width_interval(n):
     """Audit 2026-12-17 #3: one agreeing row gave 0.0000 ±0.0000, and a threshold of 0 passed.
-    No discordant pair in n bounds the discordant rate by the rule of three, 3/n."""
+    With no discordant pair the score interval's ends are ±z²/(n + z²)."""
     same = [True] * n
     d = paired_difference(same, same)
-    assert d.ci95 == pytest.approx(min(3 / n, 1.0))
-    assert d.as_dict()["ci95_rule"].startswith("rule of three")
+    edge = Z95**2 / (n + Z95**2)
+    assert d.upper == pytest.approx(edge, abs=1e-9) and d.lower == pytest.approx(-edge, abs=1e-9)
+    assert not d.resolved and d.as_dict()["ci95_rule"].startswith("Tango")
 
 
 @pytest.mark.parametrize(
@@ -536,38 +537,100 @@ def test_no_discordant_pair_is_not_a_zero_width_interval(n):
     [([True], [True]), ([True], [False]), ([True] * 3, [False] * 3), ([True] * 2, [True] * 2)],
 )
 def test_the_paired_interval_is_never_wider_than_one(a, b):
-    # No difference of two proportions exceeds 1; a 3.0 at n=1 made a threshold of 2 unresolvable.
+    # No difference of two proportions is outside [-1, 1].
     d = paired_difference(a, b)
-    assert d.ci95 == 1.0
-    assert "capped at 1" in d.as_dict()["ci95_rule"]
+    assert -1.0 <= d.lower <= d.value <= d.upper <= 1.0
 
 
-@pytest.mark.parametrize("discordant", [1, 2])
-def test_one_or_two_discordant_pairs_are_no_narrower_than_none(discordant):
-    n = 100
-    a = [True] * n
-    b = [False] * discordant + [True] * (n - discordant)
-    d = paired_difference(a, b)
-    assert d.ci95 == pytest.approx(3 / n)
-    assert not d.resolved
+# Tango's interval for (a_only - b_only) / n from R's PropCIs 1.x, `scoreci.mp(b, c, n)`, run in
+# r-base on 2026-12-26; PropCIs reports (c - b) / n, so its b is `b_only` and its c `a_only`.
+PROPCIS = [
+    (2, 12, 50, -0.3447088242, -0.0611124277),
+    (0, 4, 100, -0.0983707047, -0.0015268183),
+    (4, 0, 100, 0.0015267563, 0.0983707619),
+    (0, 5, 640, -0.0181566770, -0.0017994023),
+    (3, 10, 300, -0.0516253905, 0.0002590241),
+    (1, 1, 30, -0.1399779320, 0.1399779916),
+    (0, 0, 600, -0.0063616633, 0.0063616633),
+    (10, 30, 1000, -0.0335665488, -0.0080025542),
+    (60, 40, 1000, 0.0004074609, 0.0401061261),
+]
 
 
-def test_three_or_more_discordant_pairs_keep_the_mcnemar_width():
-    # Unchanged where the published numbers were taken: the n=640, 19-discordant pair above.
-    n = 640
-    d = paired_difference([i < 557 for i in range(n)], [i < 538 for i in range(n)])
-    assert d.ci95 == pytest.approx(Z95 * math.sqrt(19) / n)
-    assert d.as_dict()["ci95_rule"].startswith("McNemar")
-    three = paired_difference([True] * 100, [False] * 3 + [True] * 97)
-    assert three.ci95 == pytest.approx(Z95 * math.sqrt(3) / 100)
+@pytest.mark.parametrize(("a_only", "b_only", "n", "low", "high"), PROPCIS)
+def test_the_score_interval_is_r_propcis_scoreci_mp(a_only, b_only, n, low, high):
+    from litetune.metrics import tango_interval
+
+    got = tango_interval(a_only, b_only, n)
+    assert got == pytest.approx((low, high), abs=1e-6)
 
 
-def test_the_paired_interval_never_narrows_as_discordant_pairs_grow():
-    for n in (1, 2, 5, 30, 300):
-        widths = [
-            paired_difference([True] * n, [False] * k + [True] * (n - k)).ci95 for k in range(n + 1)
-        ]
-        assert all(x <= y for x, y in zip(widths, widths[1:], strict=False)), n
+def test_the_score_interval_is_ratesci_published_example():
+    # ratesci's "Paired contrasts" vignette: c(1, 1, 7, 12), Tango score -0.5172 to -0.0260
+    # around -0.2857, the difference (b - c) / n of its 21 pairs.
+    from litetune.metrics import tango_interval
+
+    low, high = tango_interval(1, 7, 21)
+    assert (round(low, 4), round(high, 4)) == (-0.5172, -0.026)
+
+
+def _old_upper(a_only: int, b_only: int, n: int) -> float:
+    # The rule before the score interval: McNemar's half-width, floored at 3/n, capped at 1.
+    half = min(max(Z95 * math.sqrt(a_only + b_only) / n, 3 / n), 1.0)
+    return (a_only - b_only) / n + half
+
+
+def _old_lower(a_only: int, b_only: int, n: int) -> float:
+    half = min(max(Z95 * math.sqrt(a_only + b_only) / n, 3 / n), 1.0)
+    return (a_only - b_only) / n - half
+
+
+def test_a_gate_at_zero_and_whether_a_difference_is_resolved_are_as_before():
+    from litetune.metrics import tango_interval
+
+    cases = [(a, b, n) for n in (1, 2, 5, 30, 64) for a in range(n + 1) for b in range(n + 1 - a)]
+    cases += [(a, b, 640) for a in range(0, 60) for b in range(0, 60)]
+    # One to three rows, all won by the candidate: the old width was capped at 1, so
+    # its upper end sat exactly on 0 and passed a gate at 0. Those are the only cases
+    # whose verdict changes, and a gate does not pass on them now.
+    capped = {(0, 1, 1), (0, 2, 2), (0, 3, 3)}
+    for a, b, n in capped:
+        assert _old_upper(a, b, n) == 0.0
+        assert tango_interval(a, b, n)[1] > 0
+    for a, b, n in cases:
+        low, high = tango_interval(a, b, n)
+        if (a, b, n) in capped:
+            continue
+        assert (high <= 0) == (_old_upper(a, b, n) <= 0), (a, b, n)
+        assert (low > 0 or high < 0) == (_old_lower(a, b, n) > 0 or _old_upper(a, b, n) < 0), (
+            a,
+            b,
+            n,
+        )
+
+
+def _false_pass(n: int, threshold: float, upper) -> float:
+    """The exact chance a gate passes when the true cost is the threshold itself and the
+    candidate wins no row: `a_only` ~ Binomial(n, threshold), `b_only` = 0."""
+    total = 0.0
+    for a in range(n + 1):
+        chance = math.comb(n, a) * threshold**a * (1 - threshold) ** (n - a)
+        if chance > 1e-15 and upper(a, 0, n) <= threshold:
+            total += chance
+    return total
+
+
+@pytest.mark.parametrize(
+    ("threshold", "n", "before"), [(0.01, 500, 0.1234), (0.02, 320, 0.1164), (0.05, 300, 0.0650)]
+)
+def test_a_positive_gate_passes_a_cost_at_its_threshold_at_its_nominal_rate(threshold, n, before):
+    from litetune.metrics import tango_interval
+
+    # Where the old rule passed most often on 300 to 1000 rows.
+    assert _false_pass(n, threshold, _old_upper) == pytest.approx(before, abs=1e-4)
+    for rows in range(300, 1001, 20):
+        rate = _false_pass(rows, threshold, lambda a, b, m: tango_interval(a, b, m)[1])
+        assert rate <= 0.026, (rows, rate)
 
 
 # -- task metrics -----------------------------------------------------------
@@ -695,7 +758,7 @@ def test_the_statistics_below_a_scorer_do_not_know_the_task():
     difference = paired_difference(text_a.correct, text_b.correct)
     assert difference.value == pytest.approx(2 / 8)
     assert difference.discordant == 2
-    assert difference.method == "paired (McNemar)"
+    assert difference.method == "paired (Tango score)"
     # It reports the interval and the verdict without ever asking what the task
     # was -- which is the property that makes swapping the scorer safe.
     assert "does not resolve" in difference.detail
@@ -1088,9 +1151,9 @@ def test_an_unresolved_cost_or_a_resolved_improvement_earns_none():
     unresolved = paired_difference([True] * 99 + [False], [True] * 98 + [False, True])
     assert not unresolved.resolved
     assert resolved_cost_limitation(unresolved, candidate="c", metric="m") is None
-    edge = replace(unresolved, value=0.02, ci95=0.02)
+    edge = replace(unresolved, value=0.02, low_end=0.0, high_end=0.04)
     assert resolved_cost_limitation(edge, candidate="c", metric="m") is None
-    assert resolved_cost_limitation(replace(edge, value=0.0201), candidate="c", metric="m")
+    assert resolved_cost_limitation(replace(edge, low_end=0.0001), candidate="c", metric="m")
 
 
 def test_an_unpaired_cost_names_no_discordant_count():
@@ -1111,17 +1174,16 @@ def test_the_warnings_are_split_from_the_notes_and_marked():
 
 
 @pytest.mark.parametrize(
-    ("threshold", "rows"), [(0.01, 300), (0.05, 60), (0.02, 150), (0.5, 6), (0.007, 429)]
+    ("threshold", "rows"), [(0.01, 381), (0.05, 73), (0.02, 189), (0.5, 4), (0.007, 545)]
 )
-def test_the_rows_a_cost_gate_needs_are_where_the_rule_of_three_reaches_it(threshold, rows):
-    from litetune.metrics import RULE_OF_THREE, paired_difference, rows_to_resolve
+def test_the_rows_a_cost_gate_needs_are_where_an_agreeing_interval_reaches_it(threshold, rows):
+    from litetune.metrics import paired_difference, rows_to_resolve
 
     assert rows_to_resolve(threshold) == rows
-    assert RULE_OF_THREE / rows <= threshold < RULE_OF_THREE / (rows - 1)
     agreeing = [True] * rows
-    assert paired_difference(agreeing, agreeing).ci95 <= threshold
+    assert paired_difference(agreeing, agreeing).upper <= threshold
     fewer = [True] * (rows - 1)
-    assert paired_difference(fewer, fewer).ci95 > threshold
+    assert paired_difference(fewer, fewer).upper > threshold
 
 
 @pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan"), 1e-310])
@@ -1137,7 +1199,7 @@ def test_a_candidate_better_than_its_reference_can_pass_on_fewer_rows():
     reference = [True] * 95 + [False] * 5
     candidate = [True] * 100
     cost = paired_difference(reference, candidate)
-    assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)
+    assert cost.upper <= 0.01 and 100 < rows_to_resolve(0.01)
 
 
 def test_a_list_argument_is_text_on_the_text_path_and_a_list_on_the_tool_path():
