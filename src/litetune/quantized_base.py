@@ -417,6 +417,12 @@ def load_quantized_base(auto_class, spec, torch, **kwargs):
     from transformers import BitsAndBytesConfig
 
     wanted = spec["quantization"]
+    # A run on pictures keeps the towers and the output head out of the 4 bits
+    # (`skip_modules`): the bundle's encoders are exported from the towers as the base holds
+    # them, and the merge must leave them so. Naming any module replaces transformers' own
+    # default, the output head (`get_modules_to_not_convert`, quantizers/base.py:261-280 in
+    # 5.27.1), so the list names it too.
+    skip = wanted.get("skip_modules")
     model = auto_class.from_pretrained(
         spec["model"],
         dtype=getattr(torch, spec["dtype"]),
@@ -426,6 +432,7 @@ def load_quantized_base(auto_class, spec, torch, **kwargs):
             bnb_4bit_quant_type=wanted["type"],
             bnb_4bit_use_double_quant=wanted["double_quant"],
             bnb_4bit_compute_dtype=getattr(torch, wanted["compute_dtype"]),
+            **({"llm_int8_skip_modules": list(skip)} if skip else {})
         ),
         device_map={"": 0},
         **kwargs
@@ -464,11 +471,15 @@ def dequantize_into(base, quantized, container, dequantize, is_quantized):
     return copied
 
 
-def merge_into_dequantized_base(auto_class, spec, model, adapter_dir, container, torch, **kwargs):
+def merge_into_dequantized_base(
+    auto_class, spec, model, adapter_dir, container, torch, before=None, **kwargs
+):
     """The checkpoint `convert` reads: the NF4 weights, dequantized, plus the saved adapter.
 
     On the CPU, in the training dtype: the whole base is held in memory there. What
     was not quantized comes from this load, so `kwargs` names the revision trained on.
+    `before`, when given, is called with the base the adapter is merged into, before the
+    merge: the frozen tensors are read there (`frozen_digests`).
     """
     import bitsandbytes as bnb
     from peft import PeftModel
@@ -489,6 +500,8 @@ def merge_into_dequantized_base(auto_class, spec, model, adapter_dir, container,
             ),
             lambda module: isinstance(module, bnb.nn.Linear4bit),
         )
+    if before is not None:
+        before(base)
     merged = PeftModel.from_pretrained(base, str(adapter_dir)).merge_and_unload()
     return merged, {
         **spec["quantization"],

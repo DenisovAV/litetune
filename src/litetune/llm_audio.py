@@ -43,8 +43,9 @@ encodes it whole; that was not measured.
 the audio attention mask checked (`AUDIO_ATTENTION_SOURCE`), and the
 towers left as the base's (`llm_images.FROZEN_PREFIXES`).
 
-**`convert`** exports with litert-torch's `multimodal_lm` task and the audio
-encoder (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and reads the bundle back:
+**`convert`** exports with litert-torch's `multimodal_lm` task and both
+encoders, the vision and the audio one (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and
+reads the bundle back:
 it must carry `AUDIO_SECTIONS`, and Gemma 4's audio markers where its metadata
 names them (LiteRT-LM uses its own defaults, the same markers, for one that does
 not: `gemma4_data_processor_config.h:59-62` at v0.20.0 and v0.21.0).
@@ -81,12 +82,14 @@ from litetune.llm_images import RECORD_KEY as IMAGE_RECORD_KEY
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
-# The one model this path trains, as for pictures: the checkpoint whose template,
-# processor and towers the spike measured.
+# Gemma 4 E2B: the first model this path trained, whose template, processor and
+# towers the spike measured; the others are in `AUDIO_SPECS`.
 AUDIO_FAMILY = IMAGE_FAMILY
-# As for pictures (`llm_images.IMAGE_FAMILIES`).
-AUDIO_FAMILIES = llm_images.IMAGE_FAMILIES
 AUDIO_MODEL = IMAGE_MODEL
+# Every checkpoint litetune trains on audio clips: the picture specs that take them
+# (`llm_images.PictureSpec.takes_audio`), Gemma 4 E2B first; and their families.
+AUDIO_SPECS = tuple(s for s in llm_images.PICTURE_SPECS if s.takes_audio)
+AUDIO_FAMILIES = tuple(s.family for s in AUDIO_SPECS)
 
 # What refusals call the rows' media (`llm_images.checked_template`).
 AUDIO_MEDIA = "audio clips"
@@ -130,14 +133,10 @@ AUDIO_SECTIONS = towers.TOWER_REQUIRED["audio"]
 # `litetune.json`'s key for an audio checkpoint.
 RECORD_KEY = "audio"
 
-# What `convert` adds for an audio checkpoint, beside the template override.
-# litert-torch exports the vision encoder by default too; this path exports
-# audio alone, as the spike did.
-EXPORT_FLAGS = (
-    "--task=multimodal_lm",
-    "--export_audio_encoder=True",
-    "--export_vision_encoder=False",
-)
+# What `convert` adds for an audio checkpoint, beside the template override: the
+# audio encoder and the vision one too (`llm_images.MULTIMODAL_EXPORT_FLAGS`), so that
+# the bundle takes pictures as the checkpoint does. The audio spike exported audio alone.
+EXPORT_FLAGS = llm_images.MULTIMODAL_EXPORT_FLAGS
 
 # The micro-batch an audio run trains with: one clip per forward, the shape the
 # spike trained in. A clip's features have its own length, and a larger
@@ -149,23 +148,33 @@ class AudioRowError(ImageRowError):
     """A split's or a checkpoint's audio cannot be read as `prepare` and `tune` wrote it."""
 
 
+def audio_spec_for(model: str | None) -> llm_images.PictureSpec | None:
+    """The picture spec of `model` when it takes audio clips too (`PictureSpec.takes_audio`), by
+    id or as a checkpoint whose record names it; `None` otherwise."""
+    spec = llm_images.picture_spec_for(model)
+    return spec if spec is not None and spec.takes_audio else None
+
+
 def is_audio_model(model: str | None) -> bool:
-    """Whether `model` is `AUDIO_MODEL`, by id or as a checkpoint whose record names it.
+    """Whether `model` is one litetune trains on audio clips (`audio_spec_for`)."""
+    return audio_spec_for(model) is not None
 
-    Gemma 4 E2B's picture spec alone: the other models litetune trains on pictures
-    take no audio clips (`llm_images.PICTURE_SPECS`).
-    """
-    from litetune.llm_images import GEMMA4_E2B, picture_spec_for
 
-    return picture_spec_for(model) is GEMMA4_E2B
+def audio_family_spec(model: str | None) -> llm_images.PictureSpec | None:
+    """The audio-taking spec of whose `refused_families` `model` is, by its rule's family."""
+    spec = llm_images.image_family_spec(model)
+    return spec if spec is not None and spec.takes_audio else None
 
 
 def in_audio_family(model: str | None) -> bool:
-    """Whether `model` is of `AUDIO_FAMILIES`, the families `is_audio_model` takes one id of."""
-    if not model:
-        return False
-    rules = models.identify(model)
-    return rules is not None and rules.family in AUDIO_FAMILIES
+    """Whether `model` is of a family `is_audio_model` takes one id of (`audio_family_spec`)."""
+    return audio_family_spec(model) is not None
+
+
+def audio_models() -> str:
+    """The models litetune trains on audio clips, as a refusal names them."""
+    names = [s.model for s in AUDIO_SPECS]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def has_audio(obj: Mapping[str, Any]) -> bool:
@@ -184,8 +193,9 @@ FAMILY_MEDIA = ("image", "audio")
 
 
 def split_media_for(model: str | None) -> tuple[str, ...]:
-    """The media `split_media` reads in a split for `model`: `FAMILY_MEDIA` for `AUDIO_FAMILY`
-    (a checkpoint whose record names `AUDIO_MODEL` included), pictures alone for any other."""
+    """The media `split_media` reads in a split for `model`: `FAMILY_MEDIA` for a model or family
+    whose spec takes audio clips (`AUDIO_SPECS`, a checkpoint whose record names one of them
+    included), pictures alone for any other."""
     if is_audio_model(model) or in_audio_family(model):
         return FAMILY_MEDIA
     return llm_images.PICTURE_MEDIA
@@ -433,14 +443,20 @@ def audio_record(reference: str | Path) -> dict[str, Any] | None:
             f"{read[1]}: it records training on both pictures and audio, which litetune never "
             "does in one run"
         )
-    problem = record_problem(record)
+    base = read[0].get("base_model")
+    spec = (audio_spec_for(base) if isinstance(base, str) else None) or llm_images.GEMMA4_E2B
+    problem = record_problem(record, spec)
     if problem is not None:
         raise AudioRowError(f"{read[1]}: {problem}")
     return dict(record)
 
 
-def record_problem(record: Any) -> str | None:
-    """Why `record` is not an `audio` record `tune` writes, or `None`."""
+def record_problem(record: Any, spec: llm_images.PictureSpec | None = None) -> str | None:
+    """Why `record` is not an `audio` record `tune` writes for `spec`'s model, or `None`.
+
+    `spec` is Gemma 4 E2B's unless named, the one model a record was read against before
+    the others took audio clips (`AUDIO_SPECS`)."""
+    spec = spec or llm_images.GEMMA4_E2B
     if not isinstance(record, Mapping):
         return f"'{RECORD_KEY}' is {record!r}, not an object"
     order = record.get("order")
@@ -456,12 +472,13 @@ def record_problem(record: Any) -> str | None:
             f"encoder window, at most {MAX_AUDIO_TOKENS} soft tokens"
         )
     template = record.get("template_sha256")
-    if template != llm_images.TEMPLATE_SHA256:
+    pinned = llm_images.pinned_template_sha256(spec)
+    if template != pinned:
         return (
             f"'{RECORD_KEY}.template_sha256' is {template!r}; this litetune trains and exports "
-            f"audio with the template whose sha256 is {llm_images.TEMPLATE_SHA256} only"
+            f"audio with the template whose sha256 is {pinned} only"
         )
-    problem = frozen_problem(record.get("frozen"))
+    problem = frozen_problem(record.get("frozen"), spec.frozen_prefixes)
     if problem is not None:
         return f"'{RECORD_KEY}.frozen': {problem}"
     problem = attention_problem(record.get("attention"), f"{RECORD_KEY}.attention")

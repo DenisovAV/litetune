@@ -67,21 +67,20 @@ from litetune.exits import read_returncode
 from litetune.llm_audio import (
     AUDIO_ATTENTION_SOURCE,
     AUDIO_CLIP_SOURCE,
-    AUDIO_FAMILY,
-    AUDIO_MODEL,
     AUDIO_ORDER,
+    AUDIO_SPECS,
     AUDIO_TOKEN,
     MAX_AUDIO_TOKENS,
     MICRO_BATCH,
-    in_audio_family,
-    is_audio_model,
+    audio_family_spec,
+    audio_models,
+    audio_spec_for,
     split_media_for,
 )
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
     FROZEN_PREFIXES,
     GEMMA4_E2B,
-    IMAGE_FAMILY,
     PICTURE_SPECS,
     PROCESSOR_FILES,
     TEMPLATE_FILE,
@@ -566,6 +565,20 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
     return Check.failed(IMAGES_CHECK, reason, observed=observed)
 
 
+def picture_skip_modules(model: str) -> tuple[str, ...]:
+    """What a run on pictures keeps out of the 4 bits: the modules under the spec's frozen
+    prefixes that hold linear layers, by their last name (`vision_tower`, `embed_vision`,
+    `audio_tower`, `embed_audio`; the token embeddings are no linear layer), and the output
+    head, transformers' own default that naming any module replaces."""
+    spec = checkpoint_spec(model)
+    names = [
+        prefix.rstrip(".").rsplit(".", 1)[-1]
+        for prefix in spec.frozen_prefixes
+        if not prefix.rstrip(".").endswith(("embed_tokens", "embed_tokens_per_layer"))
+    ]
+    return (*names, "lm_head")
+
+
 def _picture_models() -> str:
     """The models litetune trains on pictures, as a refusal names them."""
     names = [s.model for s in PICTURE_SPECS]
@@ -611,17 +624,29 @@ def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
         "micro_batch_size": request.micro_batch_size,
     }
     reason = None
-    if not is_audio_model(request.model):
+    spec = audio_spec_for(request.model)
+    if spec is None:
+        kin = audio_family_spec(request.model)
         family = (
-            f" It is of {AUDIO_MODEL}'s family, and only that checkpoint's template, processor "
+            f" It is of {kin.model}'s family, and only that checkpoint's template, processor "
             "and audio tower are the ones this path was built and measured on; name it as "
-            f"--model {AUDIO_MODEL}"
-            if in_audio_family(request.model)
+            f"--model {kin.model}"
+            if kin is not None
             else ""
         )
         reason = (
-            f"the split's rows carry an audio clip, and {request.model} is not {AUDIO_MODEL}, "
-            f"the one model litetune trains on audio clips with text answers.{family}"
+            f"the split's rows carry an audio clip, and {request.model} is not "
+            f"{audio_models()}, the "
+            f"{'one model' if len(AUDIO_SPECS) == 1 else 'models'} litetune trains on audio "
+            f"clips with text answers.{family}"
+        )
+    elif spec is not GEMMA4_E2B and spec.model.casefold() != request.model.casefold():
+        # As for pictures (`_refuse_pictures_here`): a checkpoint's record names one base.
+        reason = (
+            f"the split's rows carry an audio clip, and {request.model} is a checkpoint trained "
+            f"from {spec.model}, not {spec.model} itself. litetune trains {spec.name} on audio "
+            f"clips from the base only, as the checkpoint it writes then records the base it "
+            f"was trained from; train again from --model {spec.model}"
         )
     elif request.method != "lora":
         reason = (
@@ -662,11 +687,11 @@ def _refuse_audio_here(request: TuneRequest, mode: PromptMode) -> Check | None:
     return Check.failed(AUDIO_CHECK, reason, observed=observed)
 
 
-def _trained_on(families: tuple[str, ...], media_family: str) -> tuple[str, ...]:
-    """Of `families`, whose base with LoRA slots keeps the encoder, the one this path
-    trains on that medium: Nemotron 3.5 Bolt E2B's base keeps both towers, but its
-    rows with a picture or a clip are refused (`llm_images.IMAGE_FAMILIES`)."""
-    return tuple(f for f in families if f == media_family) or ("no family",)
+def _trained_on(families: tuple[str, ...], specs: tuple[PictureSpec, ...]) -> tuple[str, ...]:
+    """Of `families`, whose base with LoRA slots keeps the encoder, those this path trains on
+    that medium: the families of `specs`."""
+    trained = {s.family for s in specs}
+    return tuple(f for f in families if f in trained) or ("no family",)
 
 
 def _refuse_adapter_delivery(
@@ -688,14 +713,14 @@ def _refuse_adapter_delivery(
         reason = (
             "the split's rows carry a picture, and --delivery adapter was asked. litetune "
             "trains pictures for a base with LoRA slots and a vision encoder only for "
-            f"{', '.join(_trained_on(models.lora_vision_base_families(), IMAGE_FAMILY))}; "
+            f"{', '.join(_trained_on(models.lora_vision_base_families(), PICTURE_SPECS))}; "
             "train pictures with --delivery merged"
         )
     elif audio and not (rules is not None and rules.lora_base_audio):
         reason = (
             "the split's rows carry an audio clip, and --delivery adapter was asked. litetune "
             "trains audio clips for a base with LoRA slots and an audio encoder only for "
-            f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_FAMILY))}; "
+            f"{', '.join(_trained_on(models.lora_audio_base_families(), AUDIO_SPECS))}; "
             "train audio clips with --delivery merged"
         )
     elif (revision_refusal := _adapter_revision_refusal(request)) is not None:
@@ -799,7 +824,9 @@ def _frozen_check(
         )
     frozen_parts = (
         "the vision and audio towers, their embedders and the token embeddings"
-        if spec is GEMMA4_E2B
+        if spec.takes_audio
+        else "the vision tower, its embedder and the token embeddings"
+        if spec.family.startswith("gemma-4")
         else "the vision tower, the projector and the token embeddings"
     )
     return Check.passed(
@@ -811,7 +838,7 @@ def _frozen_check(
     )
 
 
-def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
+def _audio_record_check(metrics: TrainingMetrics | None, spec: PictureSpec = GEMMA4_E2B) -> Check:
     """Whether the run's `audio` record is one `convert` and `verify` read.
 
     `llm_audio.record_problem` decides: the pinned template, the frozen tensors,
@@ -825,7 +852,7 @@ def _audio_record_check(metrics: TrainingMetrics | None) -> Check:
             "the run reported no audio record, so whether the audio tower trained with a working "
             "attention mask is unknown",
         )
-    problem = audio_record_problem(record)
+    problem = audio_record_problem(record, spec)
     attention = record.get("attention") if isinstance(record, Mapping) else None
     observed = {"attention": dict(attention) if isinstance(attention, Mapping) else attention}
     if problem is not None:
@@ -1536,6 +1563,103 @@ def epoch_schedule(epochs: float, n_examples: int, batch_size: int) -> list[tupl
     return schedule
 
 
+def audio_script_spec(model: str) -> dict[str, Any]:
+    """What a script needs to render rows with an audio clip of `model` as `tune` trains them
+    (`TuneRequest.audio_spec`, and the GPTQ step's calibration, `int4_gptq.checkpoint_audio`):
+    the spec of `model`'s audio family, Gemma 4 E2B's where it names none."""
+    spec = audio_spec_for(model) or GEMMA4_E2B
+    return {
+        "max_audio_tokens": MAX_AUDIO_TOKENS,
+        "order": AUDIO_ORDER,
+        "audio_token": AUDIO_TOKEN,
+        "template_repo": spec.template_source or bundle_template_repo(model),
+        # Only where the spec carries the template itself, as `picture_spec` gives it.
+        **({"template_text": spec.template_text} if spec.template_text is not None else {}),
+        # Gemma 4 E2B's are the module constants, as they always were.
+        "template_revision": TEMPLATE_REVISION if spec is GEMMA4_E2B else spec.template_revision,
+        "template_sha256": TEMPLATE_SHA256 if spec is GEMMA4_E2B else spec.template_sha256,
+        "template_file": TEMPLATE_FILE,
+        "processor_files": list(PROCESSOR_FILES),
+        "frozen_prefixes": list(FROZEN_PREFIXES if spec is GEMMA4_E2B else spec.frozen_prefixes),
+    }
+
+
+# Rendering a row with an audio clip as training does, shared with the GPTQ step and the
+# int4 tune (`int4_gptq.gptq_script`, `int4_tune`), which calibrate on the rows `tune` trained on.
+# Needs `PICTURE_EXAMPLES_SOURCE` and `llm_audio.AUDIO_CLIP_SOURCE` before it.
+AUDIO_EXAMPLES_SOURCE = r'''
+
+def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
+    """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
+
+    The prompt is one user turn whose content is the text and then the clip,
+    rendered with `template` -- the bundle's -- and expanded by the processor,
+    which replaces the template's audio placeholder with the clip's soft tokens
+    between its markers. `inputs` holds what else the processor returned for
+    the model (`input_features`, `input_features_mask`, `mm_token_type_ids`).
+    The clip is read from the bytes `prepare` copied, checked against the
+    row's digest and the format `prepare` accepts (`clip_samples`,
+    `llm_audio.AUDIO_CLIP_SOURCE`).
+    """
+    terminator, terminator_source = picture_terminator(tok, template)
+    audio_id = tok.convert_tokens_to_ids(audio["audio_token"])
+    examples = []
+    soft = []
+    supervised = 0
+    total = 0
+    for row in rows:
+        line = row.get("source_line", "?")
+        try:
+            samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
+        except ValueError as exc:
+            raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
+        text = tok.apply_chat_template(
+            audio_turn(row["prompt"]), chat_template=template, tokenize=False,
+            add_generation_prompt=True,
+        )
+        enc = processor(
+            text=text, audio=[samples], return_tensors="pt", add_special_tokens=False
+        )
+        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
+        count = prompt_ids.count(audio_id)
+        if not 0 < count <= audio["max_audio_tokens"]:
+            raise RunRefused(
+                "the row on source line %s became %d audio tokens, where a clip is between one "
+                "and %d" % (line, count, audio["max_audio_tokens"])
+            )
+        soft.append(count)
+        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
+        completion_ids += list(terminator)
+        input_ids = prompt_ids + completion_ids
+        if len(input_ids) > max_seq_length:
+            raise RunRefused(
+                "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
+                "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
+                % (line, len(input_ids), row["audio"], max_seq_length)
+            )
+        inputs = {}
+        for key, value in enc.items():
+            if key in ("input_ids", "attention_mask"):
+                continue
+            if key in TOKEN_TYPE_KEYS:
+                # The prompt's; `image_inputs` pads it with zeros (a text token)
+                # to the batch's width, the completion included.
+                inputs[key] = [int(v) for v in value[0].tolist()]
+            else:
+                inputs[key] = value
+        supervised += len(completion_ids)
+        total += len(input_ids)
+        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
+    return examples, supervised, total, {
+        "ids": list(terminator),
+        "source": terminator_source,
+        "text": tok.decode(terminator) if terminator else "",
+        "call": None,
+    }, soft
+
+'''
+
+
 # Rendering a row with a picture as training does (`build_image_examples`), shared with the
 # GPTQ step (`int4_gptq.gptq_script`), which calibrates on the rows `tune` trained on.
 PICTURE_EXAMPLES_SOURCE = r'''
@@ -1594,6 +1718,17 @@ def picture_terminator(tok, template):
         [{"role": "user", "content": "x"}, {"role": "assistant", "content": probe}],
         chat_template=template, tokenize=False, add_generation_prompt=False,
     )
+    if rendered.count(probe) == 0:
+        # A template that renders typed content only, as LiteRT-LM sends it (the one packaged
+        # for Gemma 4 31B, whose `format_content` walks a list of parts): a string answer
+        # renders nothing there, so the probe is asked again as one text part.
+        rendered = tok.apply_chat_template(
+            [
+                {"role": "user", "content": [{"type": "text", "text": "x"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": probe}]},
+            ],
+            chat_template=template, tokenize=False, add_generation_prompt=False,
+        )
     if rendered.count(probe) != 1:
         raise RunRefused(
             "the bundle template renders an answer %d times where once was asked, so what it "
@@ -1864,76 +1999,8 @@ def training_device(torch, given=None):
 '''
     + EXAMPLES_SOURCE
     + PICTURE_EXAMPLES_SOURCE
+    + AUDIO_EXAMPLES_SOURCE
     + r'''
-
-def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, template, audio):
-    """One (input_ids, labels, inputs) per row: the prompt and the clip masked, the answer not.
-
-    The prompt is one user turn whose content is the text and then the clip,
-    rendered with `template` -- the bundle's -- and expanded by the processor,
-    which replaces the template's audio placeholder with the clip's soft tokens
-    between its markers. `inputs` holds what else the processor returned for
-    the model (`input_features`, `input_features_mask`, `mm_token_type_ids`).
-    The clip is read from the bytes `prepare` copied, checked against the
-    row's digest and the format `prepare` accepts (`clip_samples`,
-    `llm_audio.AUDIO_CLIP_SOURCE`).
-    """
-    terminator, terminator_source = picture_terminator(tok, template)
-    audio_id = tok.convert_tokens_to_ids(audio["audio_token"])
-    examples = []
-    soft = []
-    supervised = 0
-    total = 0
-    for row in rows:
-        line = row.get("source_line", "?")
-        try:
-            samples = clip_samples(Path(data_dir) / row["audio"], row["audio_sha256"])
-        except ValueError as exc:
-            raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
-        text = tok.apply_chat_template(
-            audio_turn(row["prompt"]), chat_template=template, tokenize=False,
-            add_generation_prompt=True,
-        )
-        enc = processor(
-            text=text, audio=[samples], return_tensors="pt", add_special_tokens=False
-        )
-        prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
-        count = prompt_ids.count(audio_id)
-        if not 0 < count <= audio["max_audio_tokens"]:
-            raise RunRefused(
-                "the row on source line %s became %d audio tokens, where a clip is between one "
-                "and %d" % (line, count, audio["max_audio_tokens"])
-            )
-        soft.append(count)
-        completion_ids = list(tok(row["completion"], add_special_tokens=False)["input_ids"])
-        completion_ids += list(terminator)
-        input_ids = prompt_ids + completion_ids
-        if len(input_ids) > max_seq_length:
-            raise RunRefused(
-                "row on source line %s is %d tokens with its audio clip %s, over max_seq_length "
-                "%d. Truncating it would drop the supervised span; fix the row or raise the limit"
-                % (line, len(input_ids), row["audio"], max_seq_length)
-            )
-        inputs = {}
-        for key, value in enc.items():
-            if key in ("input_ids", "attention_mask"):
-                continue
-            if key in TOKEN_TYPE_KEYS:
-                # The prompt's; `image_inputs` pads it with zeros (a text token)
-                # to the batch's width, the completion included.
-                inputs[key] = [int(v) for v in value[0].tolist()]
-            else:
-                inputs[key] = value
-        supervised += len(completion_ids)
-        total += len(input_ids)
-        examples.append((input_ids, [IGNORE_INDEX] * len(prompt_ids) + completion_ids, inputs))
-    return examples, supervised, total, {
-        "ids": list(terminator),
-        "source": terminator_source,
-        "text": tok.decode(terminator) if terminator else "",
-        "call": None,
-    }, soft
-
 
 def per_prefix(names, prefixes):
     """How many of `names` sit under each of `prefixes`."""
@@ -3040,6 +3107,10 @@ def main() -> int:
             # weights are read back out of it.
             del optimiser
             # The revision trained on, as above: a Hub id's `main` may have moved since.
+            # The frozen tensors are checked against the base the adapter merges into, as
+            # for the float32 merge above: the training load holds them in float32
+            # (`prepare_model_for_kbit_training`), the merge in the training dtype.
+            read_before = {}
             merged, quantization_record = merge_into_dequantized_base(
                 model_class,
                 spec,
@@ -3047,12 +3118,21 @@ def main() -> int:
                 adapter_dir,
                 container,
                 torch,
+                before=(
+                    (lambda b: read_before.update(
+                        digests=frozen_digests(b, media["frozen_prefixes"], torch)
+                    ))
+                    if frozen_before is not None
+                    else None
+                ),
                 **(
                     {**from_kwargs, "revision": resolved_revision}
                     if resolved_revision
                     else from_kwargs
                 )
             )
+            if frozen_before is not None:
+                frozen_before = read_before["digests"]
             merge_dtype = spec["dtype"]
         else:
             merged = model.merge_and_unload()
@@ -3620,6 +3700,8 @@ class TuneRequest:
     quantized_base: str = field(default=AUTO, kw_only=True)
     # Where it then trains: TRAIN plus bitsandbytes. `run_tune` swaps it in for `env`.
     qlora_env: envs.StageEnv = field(default=envs.TRAIN_QLORA, kw_only=True)
+    # The environment a run on pictures trains in when its base goes into 4 bits.
+    vision_qlora_env: envs.StageEnv = field(default=envs.TRAIN_VISION_QLORA, kw_only=True)
     # Continue from the checkpoint a stopped run left in `checkpoint_dir`,
     # given the same arguments as that run (`checkpoint_manifest`). Without
     # it, a checkpoint there is refused rather than overwritten or resumed.
@@ -4000,17 +4082,7 @@ class TuneRequest:
         """
         if not self.trains_audio:
             return None
-        return {
-            "max_audio_tokens": MAX_AUDIO_TOKENS,
-            "order": AUDIO_ORDER,
-            "audio_token": AUDIO_TOKEN,
-            "template_repo": bundle_template_repo(self.model),
-            "template_revision": TEMPLATE_REVISION,
-            "template_sha256": TEMPLATE_SHA256,
-            "template_file": TEMPLATE_FILE,
-            "processor_files": list(PROCESSOR_FILES),
-            "frozen_prefixes": list(FROZEN_PREFIXES),
-        }
+        return audio_script_spec(self.model)
 
     def as_dict(
         self,
@@ -5328,12 +5400,14 @@ def _needs_cuda(device: str | None) -> Check:
     )
 
 
-def _may_go_into_4_bits(request: TuneRequest, media: bool) -> bool:
-    """Whether this run is one 4 bits are chosen for: merged LoRA on text, in their dtype."""
+def _may_go_into_4_bits(request: TuneRequest, audio: bool) -> bool:
+    """Whether this run is one 4 bits are chosen for: merged LoRA on text or on pictures, in
+    their dtype. Not on audio clips: every checkpoint litetune trains on them fits an A100
+    40GB in bfloat16, and none was trained in 4 bits."""
     return (
         request.method == "lora"
         and request.delivery == "merged"
-        and not media
+        and not audio
         and request.dtype in (None, COMPUTE_DTYPE)
     )
 
@@ -5343,7 +5417,7 @@ def _decide_quantized_base(
     result: TuneResult,
     events: EventStream,
     device: str | None,
-    media: bool,
+    audio: bool,
 ) -> Check | None:
     """Settle `result.quantized_base` before anything is downloaded, or say why the run stops.
 
@@ -5353,7 +5427,7 @@ def _decide_quantized_base(
     asked = request.quantized_base
     if asked == NF4 and device != "cuda":
         return _needs_cuda(device)
-    if device != "cuda" or not _may_go_into_4_bits(request, media):
+    if device != "cuda" or not _may_go_into_4_bits(request, audio=audio):
         return None
     size, unknown = (
         (None, "") if asked == NONE else read_size(request.env, request.model, request.revision)
@@ -5757,15 +5831,18 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
 
     # A base asked for in 4 bits trains in the environment that can load one, which
     # also answers everything asked before the run; `auto` finds out below.
+    # The environment a 4-bit base trains in: the picture one with bitsandbytes for a run on
+    # pictures, `qlora_env` for text.
+    qlora_env = request.vision_qlora_env if pictures is not None else request.qlora_env
     if request.quantized_base == NF4:
-        if clips is not None or pictures is not None:
+        if clips is not None:
             return _refused(
                 result,
                 events,
                 Check.failed(
                     QUANTIZED_BASE_CHECK,
-                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text rows only, and this split's "
-                    "rows carry pictures or audio clips; leave it out",
+                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text and picture rows only, and "
+                    "this split's rows carry audio clips; leave it out",
                     observed={"asked": NF4},
                 ),
             )
@@ -5775,17 +5852,17 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             return _refused(
                 result, events, _needs_cuda("cpu" if setting == "cpu" else "mps or the CPU")
             )
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
     elif (
         request.quantized_base == AUTO
         and setting != "cpu"
         and sys.platform != "darwin"
-        and _may_go_into_4_bits(request, media=clips is not None or pictures is not None)
+        and _may_go_into_4_bits(request, audio=clips is not None)
         and _resumed_in_4_bits(request)
     ):
         # The checkpoint already answers `auto`: one environment to build, not two.
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
 
     # -- can this run at all? ---------------------------------------------
@@ -5897,18 +5974,16 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     result.host = devices.host_record(probe)
 
     # -- does the base fit this GPU? -----------------------------------------
-    refusal = _decide_quantized_base(
-        request, result, events, device, media=clips is not None or pictures is not None
-    )
+    refusal = _decide_quantized_base(request, result, events, device, audio=clips is not None)
     if refusal is not None:
         return _refused(result, events, refusal)
     if (
         result.quantized_base is not None
         and result.quantized_base.quantized
-        and request.env != request.qlora_env
+        and request.env != qlora_env
     ):
         # `auto`, decided in the environment the run would otherwise train in.
-        request = replace(request, env=request.qlora_env)
+        request = replace(request, env=qlora_env)
         result.request = request
         if not _provisioned(request, result, events):
             if not request.auto_provision:
@@ -6291,7 +6366,11 @@ def _train(
         dtype_decision=dtype,
         micro_batch_decision=micro_batch,
         quantization=(
-            QUANTIZATION
+            (
+                {**QUANTIZATION, "skip_modules": list(picture_skip_modules(request.model))}
+                if request.trains_pictures
+                else QUANTIZATION
+            )
             if result.quantized_base is not None and result.quantized_base.quantized
             else None
         ),
@@ -6822,9 +6901,10 @@ def _train(
         )
         events.check(frozen)
     if request.trains_audio and result.model_dir is not None:
-        frozen = result.checks.add(_frozen_check(result.metrics, audio=True))
+        audio_spec = audio_spec_for(request.model) or GEMMA4_E2B
+        frozen = result.checks.add(_frozen_check(result.metrics, audio=True, spec=audio_spec))
         events.check(frozen)
-        recorded = result.checks.add(_audio_record_check(result.metrics))
+        recorded = result.checks.add(_audio_record_check(result.metrics, audio_spec))
         events.check(recorded)
 
     if metrics_error and result.metrics is None:

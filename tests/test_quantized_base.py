@@ -619,20 +619,83 @@ def test_nf4_on_a_mac_is_refused_for_the_gpu_not_for_a_missing_package(sized, lo
     assert "needs CUDA" in the_check(result).detail
 
 
-@pytest.mark.parametrize("kind", ["image", "audio"])
-def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, kind, monkeypatch):
-    rows = [SimpleNamespace(kind=kind, sha256="x")]
+def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, monkeypatch):
+    rows = [SimpleNamespace(kind="audio", sha256="x")]
     monkeypatch.setattr("litetune.tune.split_media", lambda *a, **k: rows)
     for refusal in ("_refuse_pictures_here", "_refuse_audio_here"):
         monkeypatch.setattr(f"litetune.tune.{refusal}", lambda *a, **k: None)
     result = run_tune(lora(quantized_base="nf4"))
-    assert "text rows only" in the_check(result).detail
+    assert "text and picture rows only" in the_check(result).detail
+    assert "carry audio clips" in the_check(result).detail
     assert sized.trainer.configs == []
     # And `auto` does not ask: the base loads as those rows' path always loaded it.
     run_tune(lora())
     assert sized.asked == []
     (config,) = sized.trainer.configs
     assert "quantization" not in config
+
+
+def _picture_run(lora, tmp_path, model, **kwargs):
+    from test_llm_images_tune import _split as picture_split
+
+    return lora(model=model, data=picture_split(tmp_path), **kwargs)
+
+
+def test_a_picture_base_that_does_not_fit_trains_in_4_bits_in_the_picture_environment(
+    sized, lora, tmp_path
+):
+    result = run_tune(_picture_run(lora, tmp_path, "google/gemma-4-31B-it"))
+    assert the_check(result).outcome is Outcome.PASSED
+    (config,) = sized.trainer.configs
+    assert config["quantization"] == {
+        **QUANTIZATION,
+        # The vision tower and its embedder stay out of the 4 bits, and so does the head.
+        "skip_modules": ["vision_tower", "embed_vision", "lm_head"],
+    }
+    assert config["images"] is not None
+    assert sized.ran_in[-1] == "train-vision-qlora"
+    assert "train-qlora" not in sized.ran_in
+    assert result.as_dict()["request"]["environment"]["name"] == "train-vision-qlora"
+    assert said(result)
+
+
+def test_nf4_on_pictures_trains_in_the_picture_environment(sized, lora, tmp_path):
+    sized.size = size(*GEMMA4_E2B)
+    result = run_tune(_picture_run(lora, tmp_path, "google/gemma-4-E2B-it", quantized_base="nf4"))
+    (config,) = sized.trainer.configs
+    assert config["quantization"]["skip_modules"] == [
+        "vision_tower",
+        "embed_vision",
+        "audio_tower",
+        "embed_audio",
+        "lm_head",
+    ]
+    assert set(sized.ran_in) == {"train-vision-qlora"}
+    assert the_check(result).outcome is Outcome.PASSED
+
+
+def test_a_picture_base_that_fits_trains_in_train_vision_unquantized(sized, lora, tmp_path):
+    sized.size = size(*GEMMA4_E2B)
+    run_tune(_picture_run(lora, tmp_path, "google/gemma-4-E2B-it"))
+    (config,) = sized.trainer.configs
+    assert "quantization" not in config
+    assert set(sized.ran_in) == {"train-vision"}
+
+
+@pytest.mark.parametrize(
+    ("model", "skipped"),
+    [
+        ("google/gemma-4-31B-it", ("vision_tower", "embed_vision", "lm_head")),
+        (
+            "google/gemma-4-E4B-it",
+            ("vision_tower", "embed_vision", "audio_tower", "embed_audio", "lm_head"),
+        ),
+    ],
+)
+def test_the_modules_a_picture_run_keeps_out_of_4_bits(model, skipped):
+    from litetune.tune import picture_skip_modules
+
+    assert picture_skip_modules(model) == skipped
 
 
 @pytest.mark.parametrize(
@@ -859,6 +922,23 @@ def test_the_environment_is_train_plus_the_4_bit_loader():
         r.split("==")[0] for r in envs.TRAIN.requirements
     } == {"bitsandbytes", "accelerate"}
     assert envs.TRAIN_QLORA.identity != envs.TRAIN.identity
+
+
+def test_the_picture_environment_is_train_vision_plus_the_4_bit_loader():
+    vision = envs.TRAIN_VISION.requirements
+    assert envs.TRAIN_VISION_QLORA.requirements[: len(vision)] == vision
+    added = set(envs.TRAIN_VISION_QLORA.requirements[len(vision) :])
+    assert added == set(envs.TRAIN_QLORA.requirements[len(envs.TRAIN.requirements) :])
+    assert envs.TRAIN_VISION_QLORA.identity not in {
+        envs.TRAIN_VISION.identity,
+        envs.TRAIN_QLORA.identity,
+    }
+
+
+def test_the_picture_environment_is_claimed_in_the_cache_listing(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
+    envs.TRAIN_VISION_QLORA.path.mkdir(parents=True)
+    assert "train-vision-qlora" in {entry.stage for entry in envs.cached_environments()}
 
 
 def test_the_environment_is_claimed_in_the_cache_listing(tmp_path, monkeypatch):

@@ -23,6 +23,7 @@ from litetune.prepare import (
     LENGTH_CHECK,
     LLM_IMAGE_LENGTHS,
     LLM_IMAGES_READ,
+    LLM_IMAGES_READ_SINCE,
     PrepareError,
     PrepareRequest,
     prepare,
@@ -192,14 +193,48 @@ def test_no_model_with_pictures_is_refused(tmp_path):
     [
         "google/gemma-4-E2B",
         "someone/gemma-4-e2b-it-mirror",
-        # Post-trained from it: refused by name, not trained as its text.
-        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
     ],
 )
 def test_another_id_of_the_image_family_is_refused_naming_the_one(tmp_path, model):
     rows = _rows(tmp_path)
     with pytest.raises(PrepareError, match=r"pass --base-model google/gemma-4-E2B-it"):
         prepare(_request(tmp_path, rows, base_model=model, images=None))
+
+
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [
+        ("google/gemma-4-E4B", "google/gemma-4-E4B-it"),
+        ("someone/gemma-4-e4b-it-mirror", "google/gemma-4-E4B-it"),
+        ("google/gemma-4-31B", "google/gemma-4-31B-it"),
+    ],
+)
+def test_another_id_of_a_new_gemma_4_family_is_refused_naming_its_own(tmp_path, model, named):
+    rows = _rows(tmp_path)
+    with pytest.raises(PrepareError, match=rf"pass --base-model {named}"):
+        prepare(_request(tmp_path, rows, base_model=model, images=None))
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-4-E4B-it",
+        "google/gemma-4-31B-it",
+        # Post-trained from Gemma 4 E2B, and a model of its own now: its rows are read.
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+    ],
+)
+def test_the_other_gemma_4_models_read_their_pictures(tmp_path, model):
+    result = prepare(_request(tmp_path, base_model=model))
+    assert result.outcome is not Outcome.FAILED
+    assert result.images is not None
+    records = [*_records(tmp_path / "split" / "train.jsonl")]
+    assert records and all(r["image"] == f"images/{r['image_sha256']}.jpg" for r in records)
+    said = LLM_IMAGES_READ_SINCE[model]
+    assert said in result.limitations
+    assert model in said
+    assert LLM_IMAGES_READ not in result.limitations
 
 
 def test_a_text_split_for_gemma_4_is_unchanged(tmp_path):

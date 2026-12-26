@@ -44,6 +44,8 @@ class TuneFake(GptqFake):
         self.probe_answer: dict = {"method": "tuned", "device": "cuda"}
         self.tune_answer: dict = {"method": "tuned", "tuning": TUNING}
         self.tune_returncode = 0
+        # The tuning runs past its time limit (`StageEnv.run` raising `TimeoutExpired`).
+        self.tune_timeout = False
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if args[0] == "python" and Path(args[1]).name == "litetune_int4_tune.py":
@@ -53,6 +55,8 @@ class TuneFake(GptqFake):
                 Path(args[3]).write_text(json.dumps(self.probe_answer), encoding="utf-8")
                 return subprocess.CompletedProcess(args, 0, "", "")
             self.tunes.append(spec | {"timeout": timeout})
+            if self.tune_timeout:
+                raise subprocess.TimeoutExpired(args, timeout or 0)
             if self.tune_returncode:
                 return subprocess.CompletedProcess(
                     args, self.tune_returncode, "", "Traceback\nRuntimeError: boom"

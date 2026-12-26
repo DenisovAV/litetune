@@ -1655,18 +1655,12 @@ def base_media_flags(audio: bool) -> tuple[str, ...]:
     encoder too.
 
     Pictures alone are `convert`'s picture flags (`llm_images.EXPORT_FLAGS`). With
-    audio: the audio task and encoder of `llm_audio.EXPORT_FLAGS`, but with
-    `--export_vision_encoder=True` where `convert` turns it off for an audio
-    checkpoint, and the picture budget of `llm_images.EXPORT_FLAGS`.
+    audio: `llm_images.MULTIMODAL_EXPORT_FLAGS`, both encoders at the picture budget of
+    `llm_images.EXPORT_FLAGS`, which `convert` exports an audio checkpoint with too.
     """
     if not audio:
         return llm_images.EXPORT_FLAGS
-    return (
-        "--task=multimodal_lm",
-        "--export_audio_encoder=True",
-        "--export_vision_encoder=True",
-        f"--gemma4_vision_max_soft_tokens={llm_images.VISION_TOKENS}",
-    )
+    return llm_images.MULTIMODAL_EXPORT_FLAGS
 
 
 def _through_export_hf(

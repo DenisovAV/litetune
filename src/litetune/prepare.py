@@ -89,11 +89,13 @@ from litetune.liveness import SkippedCheck
 from litetune.llm_audio import (
     AUDIO_DIR,
     AUDIO_MODEL,
+    AUDIO_SPECS,
     CLIP_TOKENS,
     FAMILY_MEDIA,
     MAX_AUDIO_TOKENS,
+    audio_family_spec,
+    audio_spec_for,
     has_audio,
-    in_audio_family,
     is_audio_model,
     read_clip,
     reference_tokens,
@@ -2189,6 +2191,22 @@ LLM_IMAGES_READ_SINCE = {
         "the rows' 'image' fields are read as pictures: for OpenGVLab/InternVL3-1B-hf litetune "
         "0.13.0 and earlier left them out and trained each row as its text"
     ),
+    **{
+        model: (
+            f"the rows' 'image' fields are read as pictures: for {model} litetune 0.13.2 and "
+            "earlier left them out and trained each row as its text"
+        )
+        for model in (
+            "google/gemma-4-E4B-it",
+            "google/gemma-4-31B-it",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        )
+    },
+    # Bolt E2B's rows with a picture were refused, as of Gemma 4 E2B's family.
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": (
+        "the rows' 'image' fields are read as pictures: for "
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 litetune 0.13.2 and earlier refused them"
+    ),
 }
 
 LLM_IMAGES_READ = (
@@ -2314,7 +2332,9 @@ def open_llm_images(
 
 # -- Gemma 4 rows that carry an audio clip (`llm_audio`) -----------------------
 
-LLM_AUDIO_ROWS_FOR = f"rows with an 'audio' are read as audio clips for --base-model {AUDIO_MODEL}"
+LLM_AUDIO_ROWS_FOR = "rows with an 'audio' are read as audio clips for --base-model " + " or ".join(
+    s.model for s in AUDIO_SPECS
+)
 
 AUDIO_IGNORED = (
     "{count} row(s) carry an 'audio', which this split leaves out: " + LLM_AUDIO_ROWS_FOR + ", "
@@ -2337,17 +2357,39 @@ AUDIO_WITHOUT_A_MODEL = (
     "model"
 )
 
-AUDIO_FOR_ANOTHER_ID = (
-    "{model} is of " + AUDIO_MODEL + "'s family, and the rows carry an 'audio'. litetune reads "
-    "audio clips for " + AUDIO_MODEL + " itself only, the one checkpoint whose template, "
+# `{model}` is the id named, `{audio_model}` the one of its family audio clips are read for.
+AUDIO_FOR_ANOTHER_ID_OF = (
+    "{model} is of {audio_model}'s family, and the rows carry an 'audio'. litetune reads "
+    "audio clips for {audio_model} itself only, the one checkpoint whose template, "
     "processor and audio tower this path was built and measured on; pass --base-model "
-    + AUDIO_MODEL
+    "{audio_model}"
 )
+
+AUDIO_FOR_ANOTHER_ID = AUDIO_FOR_ANOTHER_ID_OF.replace("{audio_model}", AUDIO_MODEL)
 
 LLM_AUDIO_READ = (
     "the rows' 'audio' fields are read as audio clips: for " + AUDIO_MODEL + " litetune 0.10.4 "
     "and earlier ignored them and trained each row as its text"
 )
+
+
+def llm_audio_read(model: str) -> str:
+    """The limitation an audio split's report says the `audio` fields became, for `model`'s
+    spec: Gemma 4 E2B's since 0.10.5, the others' since the release after 0.13.2."""
+    if model.casefold() == AUDIO_MODEL.casefold():
+        return LLM_AUDIO_READ
+    if model.casefold() == "nvidia/nvidia-nemotron-3.5-bolt-e2b-bf16":
+        # 0.13.2 and earlier refused Bolt E2B's audio rows (`AUDIO_FOR_ANOTHER_ID`): its family was
+        # in the audio families, its model was not the audio model.
+        return (
+            f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.2 and "
+            "earlier refused them"
+        )
+    return (
+        f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.2 and "
+        "earlier ignored them and trained each row as its text"
+    )
+
 
 LLM_AUDIO_LENGTHS = (
     f"each row with an audio clip is measured as its text plus {CLIP_TOKENS} tokens, the most a "
@@ -4685,8 +4727,10 @@ def _prepare(
         )
     if ignored_audio and request.base_model is None:
         raise PrepareError(AUDIO_WITHOUT_A_MODEL.format(count=ignored_audio))
-    if ignored_audio and in_audio_family(request.base_model):
-        raise PrepareError(AUDIO_FOR_ANOTHER_ID.format(model=request.base_model))
+    if ignored_audio and (audio_kin := audio_family_spec(request.base_model)) is not None:
+        raise PrepareError(
+            AUDIO_FOR_ANOTHER_ID_OF.format(model=request.base_model, audio_model=audio_kin.model)
+        )
     if llm_audio:
         refuse_mixed_media(request.data, objects)
     for lineno, obj in objects:
@@ -4710,8 +4754,8 @@ def _prepare(
     if llm_audio and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give audio clips and are read as decisions (labels, or --questions). "
-            f"litetune trains {AUDIO_MODEL} on audio clips with a text answer per row: give each "
-            "row a 'completion'"
+            f"litetune trains {request.base_model} on audio clips with a text answer per row: "
+            "give each row a 'completion'"
         )
     if llm_audio and request.declarations is not None:
         raise PrepareError(
@@ -4952,7 +4996,8 @@ def _prepare(
     if ignored_audio:
         result.limitation(ignored_note)
     if audio_stats is not None:
-        result.limitation(LLM_AUDIO_READ)
+        audio_spec = audio_spec_for(request.base_model)
+        result.limitation(llm_audio_read(audio_spec.model if audio_spec else AUDIO_MODEL))
         if request.tokens is not None:
             result.limitation(LLM_AUDIO_LENGTHS)
         if audio_stats.soft_tokens_differ:

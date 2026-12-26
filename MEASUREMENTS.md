@@ -2722,7 +2722,8 @@ builder's k_quant and only `int4-tuned` is GPTQ's, so there the pair measures GP
 tuning together.
 "Tuned against int4" pairs the two files on the same rows (`metrics.paired_difference` on the
 rows `verify --dump-rows` wrote). "Held-back KL" is the tuning's own record: the KL to the
-float model on the 96 rows it held back, at the start and at the step it kept.
+float model on the 96 rows it held back, at the start and at the step it kept; the same rows
+chose that step.
 
 ### As a `.litertlm`
 
