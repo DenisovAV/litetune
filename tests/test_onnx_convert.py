@@ -2675,6 +2675,9 @@ def test_an_lfm_folder_carries_its_decoder_unwrapped(run, tmp_path):
         data = json.loads((tmp_path / "out" / variant / "tokenizer.json").read_text("utf-8"))
         assert data["decoder"] == LFM_DECODER["decoders"][0]
         assert data["model"] == _lfm_tokenizer()["model"]
+        folder = tmp_path / "out" / variant
+        report = json.loads((folder / "convert.json").read_text("utf-8"))
+        assert report["files"] == folder_digests(folder)[0].as_dict()
 
 
 def test_gemma_3s_decoder_is_left_as_the_builder_wrote_it(run, tmp_path):

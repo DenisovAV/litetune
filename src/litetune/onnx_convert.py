@@ -204,9 +204,9 @@ TOKENIZER_REWRITE_FAMILIES: Final = frozenset({"minicpm5"})
 # one of one decodes as that one alone. Measured 2026-12-26 on LFM2.5-230M and LFM2-700M folders
 # (lora_project/measurements/2026-12-26-onnx-lfm-guidance/): every vocabulary id, 5,000 random id
 # sequences and 20,000 random texts decoded and encoded alike through onnxruntime-genai, and every
-# id and the 5,000 sequences through HF tokenizers; with the decoder unwrapped the constrained
-# Generator builds and accepts spaced JSON and a spaced enum value, as Qwen2.5-0.5B's does.
-DECODER_CHECK: Final = "onnx tokenizer decoder {recipe}"
+# id and the 5,000 sequences through HF tokenizers. On the LFM2.5-230M folder with the decoder
+# unwrapped, the constrained Generator builds and accepts spaced JSON and a spaced enum value, as
+# Qwen2.5-0.5B's does.
 
 
 def unwrapped_decoder(data: Any) -> dict[str, Any] | None:
@@ -622,6 +622,7 @@ BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 TOKENIZER_CHECK: Final = "onnx tokenizer {recipe}"
+DECODER_CHECK: Final = "onnx tokenizer decoder {recipe}"
 ENGINE_TEMPLATE_CHECK: Final = "onnx template engine {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
