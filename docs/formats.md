@@ -11,8 +11,9 @@ In reading order:
 - a file compiled for an NPU: a language model's generation bundle for a Qualcomm
   NPU, for four checkpoints, an EmbeddingGemma 2 file for a Qualcomm or an
   Intel NPU, and a SmolVLA policy for a robot board's Qualcomm NPU;
-- an embedding model exported from its checkpoint, bge-small-en-v1.5, as a `.litertlm` or an
-  ONNX graph;
+- an embedding model's file: EmbeddingGemma 2 written into Google's own `.litertlm`, for
+  LiteRT-LM's CPU and GPU ([EmbeddingGemma 2](models.md#embeddinggemma-2-an-embedding-model)),
+  and bge-small-en-v1.5 exported from its checkpoint as a `.litertlm` or an ONNX graph;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
@@ -486,7 +487,7 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
   folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
-  Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
+  Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
   (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2 (a bge-small-en-v1.5
   fine-tune is exported as an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)),
   decision checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
@@ -608,6 +609,15 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   WebGPU and, tuned again, on CUDA on an NVIDIA A100: fp32 on the Mac and fp16 on CUDA gave the
   reference's text on every row, and the one cost that resolved is int4's on the A100's 0.8B,
   +0.0267 ([MEASUREMENTS.md](../MEASUREMENTS.md#qwen-35-as-onnx-folders)).
+  Banking77 fine-tunes of MiniCPM5-1B and granite-4.1-3b, 600 held-out rows: fp32 gave the
+  reference's answer on every row; MiniCPM5's int4 cost 0.027 to 0.033 and its CPU int8
+  0.0083, resolved, and its `int4-tuned` folders a cost that does not resolve; none of
+  granite's costs resolved. On the tool path, 640 held-out rows of `google/mobile-actions`: a
+  FunctionGemma tool-call fine-tune scored as the float model at fp32 and int8 on a Mac's CPU and
+  WebGPU and at fp16 on CUDA, int4 cost it 0.17 and 0.18 and `int4-tuned` 0.0156, all three
+  resolved; tool-call fine-tunes of Qwen2.5-0.5B-Instruct, Qwen3-0.6B, LFM2.5-350M and
+  LFM2-700M on the CPU cost nothing that resolves
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
   `int4-tuned`, on banking77 fine-tunes of
   gemma-3-270m-it and Qwen2.5-0.5B-Instruct on a Mac's CPU, cost neither anything that 600
   rows resolve, where `int4` cost them 0.0817 and 0.0283, both resolved; on Qwen3.5-0.8B
@@ -676,8 +686,8 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
   length is refused), and must give one unit-length vector per text, each held to the same
   floor against the text alone. A file is refused unless all 72 encoder
   weights are in its precision's type (float32, float16, 8-bit or 4-bit).
-- **Refused**: `--npu`, `--calibration-data` and the language-model flags of each format, with
-  the reason.
+- **Refused**: `--npu`, `--calibration-data`, EmbeddingGemma 2's `--weights`, `--base-litertlm`
+  and `--base-litertlm-440m`, and the language-model flags of each format, with the reason.
 
 On banking77 the files are 135,987,200, 70,200,461, 40,419,328 and 21,807,104 bytes as
 `.litertlm` and 132,988,974, 66,657,801, 71,953,175 and 36,145,202 as ONNX, fp32 to int4

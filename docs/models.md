@@ -4,8 +4,11 @@ The README's classifier ([From your data to a shippable bundle](../README.md#fro
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B and EmbeddingGemma 2, and an
-audio clip, for Gemma 4 E2B. Two of the models are
-not language models but robot policies, [SmolVLA](#robot-policies-smolvla) and
+audio clip, for Gemma 4 E2B. Four of the models are
+not language models: two embedding models,
+[EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
+[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
+robot policies, [SmolVLA](#robot-policies-smolvla) and
 [GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
 and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), the robot policies' under
@@ -103,7 +106,7 @@ with that checkpoint's conversion cost; the twenty-five are listed under
 EmbeddingGemma 2 is one of the two embedding models litetune fine-tunes (the other is
 [bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)),
 and what it fine-tunes either for is a decision
-([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 litetune's path is for Google's EmbeddingGemma 2
 text tower, a 270M-parameter `.litertlm` (for a checkpoint tuned on pictures,
 Google's 440m text-vision file): it fine-tunes that model on a

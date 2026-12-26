@@ -118,7 +118,12 @@
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M` and `LiquidAI/LFM2.5-VL-450M` on text rows; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
-  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+  As ONNX folders on the CPU, the tool path is measured on FunctionGemma, `Qwen/Qwen3-0.6B`,
+  `Qwen/Qwen2.5-0.5B-Instruct`, `LiquidAI/LFM2.5-350M` and `LiquidAI/LFM2-700M`, FunctionGemma's
+  also on WebGPU and CUDA
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
+  Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
@@ -172,7 +177,8 @@
   closed it.
 - **The candidate runs on CPU unless you pass `--backend gpu`, or `--backend npu`
   for a file `convert litertlm --npu` compiled (an ONNX folder takes its provider's
-  backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`); the reference resolves its own device, and your users run on a
+  backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`, and
+  bge-small-en-v1.5's `model.onnx` either); the reference resolves its own device, and your users run on a
   phone.** On one Snapdragon
   Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
   scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the host
@@ -203,7 +209,7 @@
 - **`verify --backend gpu` asks for this machine's GPU, with fp32 passed by
   litetune, and calls a run measured there only when the platform's reading
   shows it.** The activation type is passed on every GPU run of a text,
-  tool or decision bundle (an EmbeddingGemma 2 file's engine takes none), so a
+  tool or decision bundle (an embedding model's engine takes none), so a
   bundle
   without the key is measured rather than flooding — upstream calls the
   option experimental. On an M4 Pro's GPU with litert-lm 0.16.1, the
@@ -231,7 +237,7 @@
   name cannot tell apart), nothing is observed. A run
   either reading shows doing no GPU work is said not to have used the GPU — in
   the limitations on the text and tool paths, and as a harness failure for a
-  decision bundle and an EmbeddingGemma 2 file. On Linux the kernel is not
+  decision bundle and an embedding model's file. On Linux the kernel is not
   asked: the run is measured on the GPU when LiteRT-LM names a hardware
   adapter on its stderr as it builds its GPU environment ("Selected adapter:
   …"), that adapter is NVIDIA's, and `nvidia-smi`, on a host where it lists
@@ -261,7 +267,7 @@
   is recorded in [MEASUREMENTS.md](../MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
   A run nothing
   established is recorded as asked for, not measured; on other platforms a
-  decision bundle and an EmbeddingGemma 2 file are refused on the GPU. On a host
+  decision bundle and an embedding model's file are refused on the GPU. On a host
   without a usable GPU, a GPU engine has been measured to produce nothing, so
   a GPU split on the text path first runs one prompt within one prompt's
   budget and stops there if it gets no answer or names a software adapter.
@@ -491,9 +497,13 @@ bundles cost nothing that resolves
 **ONNX.** `convert onnx` takes all ten checkpoints. Banking77 fine-tunes of LFM2.5-230M,
 -350M, LFM2-700M and LFM2.5-2.6B were verified on their `cpu-*` folders only: fp32 gave the
 reference's answer on every row; int4 cost LFM2.5-230M +0.0367 and LFM2.5-2.6B +0.0183, both
-resolved; every other int8 and int4 cost did not resolve. Their CUDA and WebGPU folders were
-built, not run, and the other six checkpoints were not measured on this path
-([ONNX folders](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+resolved; every other int8 and int4 cost did not resolve. Tool-call fine-tunes of LFM2.5-350M and
+LFM2-700M were verified on their `cpu-*` folders through the tool path, and no cost resolved.
+Their CUDA and WebGPU folders were built, not run, and the other six checkpoints were not run on
+this path; the folder template of all ten rendered the conversations `convert`'s probe renders as
+the checkpoint's own template does
+([ONNX folders](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx),
+[MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
 
 A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
@@ -717,8 +727,9 @@ flags, and that bundle runs.
   runs a VLA file on the machine it is started on, not on a phone or a robot board, and an ONNX
   one on the CPU execution provider only; litetune writes no TensorRT file. A file `convert
   litertlm --npu QCS8275` wrote is not measured by any stage.
-- **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
-  for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
+- **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds a
+  language model's folders for onnxruntime's CPU, CUDA and WebGPU providers, and
+  bge-small-en-v1.5's graph runs on the CPU and WebGPU. DirectML, TensorRT-RTX, QNN
   and OpenVINO are not built: the builder has no QNN or OpenVINO target, and
   litetune has not run the other two. `cuda-fp32` and `cpu-fp16` are not built
   either, each with its reason in the report

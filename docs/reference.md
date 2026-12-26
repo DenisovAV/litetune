@@ -27,7 +27,9 @@ or a wheelhouse that has a wheel PyPI lacks, set
 
 ### Windows
 
-**Windows runs everything but an LLM's `convert litertlm`.** `prepare`, `tune`, `verify`
+**Windows runs everything but the stages that need `litert-torch`'s converter: `convert litertlm`
+of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's `tune`, `convert`
+and `verify`.** `prepare`, `tune`, `verify`
 and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
@@ -38,7 +40,8 @@ Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights
 wrote a text checkpoint's file
 ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
-An LLM's `convert litertlm` cannot,
+Those stages cannot: their environments (`export`, which bge-small-en-v1.5's `convert litertlm` uses too,
+`vla-litert-export` and `vla-groot`) install `litert-torch`'s converter,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
 or a source distribution, so `convert litertlm` refuses there before installing anything
@@ -215,7 +218,7 @@ differed from one thread by up to 0.481 nats a token on 12 of 50 rows, and one
 thread gave the scores of a run with SME hidden, bit for bit. So on such a CPU,
 or a Mac whose answer litetune cannot read, every LiteRT-LM CPU run `verify`
 drives uses one thread, whatever `--threads` asks: option scoring and its float
-twin, EmbeddingGemma 2's engines, text and tool generation, and the rendering
+twin, an embedding model's engines, text and tool generation, and the rendering
 check. The manifest records the threads used, the threads asked for and why,
 and says so in its limitations; what one thread changes in generated text was
 not measured. Off such a CPU nothing changes.
@@ -251,8 +254,9 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
-`convert onnx` builds one folder per execution provider, CPU, CUDA and WebGPU, and
-needs no GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
+`convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
+WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
+GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
 tuning step runs on CUDA or a Mac's GPU, with free memory for the float language model (and
 memory on the machine for the whole float model); without one the recipe is refused before
 anything runs
@@ -268,7 +272,9 @@ an Intel NPU, run on that Windows machine
 Qualcomm NPU, run on the phone `adb` reaches
 ([On a Qualcomm phone](formats.md#on-a-qualcomm-phone-verify---backend-npu)), and for an LLM file compiled for a
 Qualcomm NPU, on the same kind of phone
-([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` for a `cpu-*` folder, `gpu` for a `cuda-*` or `webgpu-*` one), and
+([Measuring it on the phone](formats.md#measuring-it-on-the-phone-verify---backend-npu)); an ONNX folder: `cpu` for a `cpu-*` folder, `gpu` for a `cuda-*` or `webgpu-*` one;
+bge-small-en-v1.5's `model.litertlm` and `model.onnx`: `cpu`, or `gpu` for LiteRT-LM's GPU and
+onnxruntime's WebGPU provider), and
 `LITETUNE_DEVICE` does not reach it. A robot policy's `tune` resolves its device in the order
 above; `verify`'s offline half runs the float policy on the CPU in float32, and its closed loop
 runs it on the candidate's device class, CUDA for `--backend gpu` and the CPU otherwise, in
@@ -346,7 +352,7 @@ its summary. There is no switch to turn this off. `verify`'s float reference,
 for rows with a picture as well, is generated again on the CPU the same way,
 from the first prompt, and says so before it starts, in its summary and in
 the manifest. A CUDA
-out-of-memory error is not retried, and neither is an EmbeddingGemma 2 `tune`
+out-of-memory error is not retried, and neither is an embedding model's `tune`
 on `mps`. An operation MPS does not implement and a watermark ratio torch rejected are
 the machine's too, each with
 `LITETUNE_DEVICE=cpu` as the way forward. PR #63 records one guarded Qwen2.5-0.5B-Instruct training run on MPS
@@ -403,7 +409,7 @@ the steps still to go after the resume, whichever is later — and covers the
 training loop only, not the held-out pass, merge or save after it. The loss is
 the epoch's mean so far. The same records are kept in
 `<output-dir>/progress.jsonl`, and `--json` output on stdout does not include
-them. An EmbeddingGemma 2 `tune` shows the same line; on a text split its loss
+them. An embedding model's `tune` shows the same line; on a text split its loss
 is the last step's.
 
 If `tune` stops part way — a crash, a kill, the timeout — run the same command
@@ -443,7 +449,7 @@ file or directory the list does not hold, a file changed since, or a symlink. A
 `--resume` needs the mark and a checkpoint of the same run id. It writes
 and removes nothing through a symlink under the output directory: a link under a
 name it writes is refused, and every file it writes is a new one renamed into
-place. This holds on every `tune` path: the LLM one, EmbeddingGemma 2 and the
+place. This holds on every `tune` path: the LLM one, the embedding models and the
 robot policies. It guards against mistakes and unrelated files -- the wrong
 `--output-dir`, a reused directory, a file or link put beside a run's outputs.
 It does not guard against another process writing into the directory while a
@@ -460,7 +466,7 @@ float32 a resumed LoRA run trains the same weights, bit for bit, as one that was
 never stopped:
 [`tests/test_tune_resume_torch.py`](../tests/test_tune_resume_torch.py), an
 opt-in test on a two-layer model with torch as `envs.TRAIN` pins it.
-EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
+An embedding model's runs keep no checkpoint and refuse `--resume`.
 
 ## Other flags that decide something
 

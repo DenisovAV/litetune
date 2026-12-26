@@ -98,8 +98,8 @@ same counter: on an in-scope row the answer is the target, so an abstention is
 not correct; on an out-of-scope row the answer is an abstention or the none
 option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
 abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
-on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
-checkpoint refuses the flag: its deciders return whether each row was answered
+on rows the runtime did not score (`--engine-rows`). An embedding
+checkpoint (EmbeddingGemma 2, bge-small-en-v1.5) refuses the flag: its deciders return whether each row was answered
 correctly, not the option it was answered with.
 
 ## What it knows that a shell script does not

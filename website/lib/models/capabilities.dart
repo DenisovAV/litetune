@@ -224,7 +224,7 @@ Capabilities _embedding(MeasuredRun run) => switch (run.slug) {
 };
 
 const _embeddingTunes =
-    '/docs/tasks#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options';
+    '/docs/tasks#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15';
 
 /// EmbeddingGemma 2: grafted into Google's file, int4 or int8
 /// (`docs/models.md`, *convert litertlm*), refused by `convert onnx`

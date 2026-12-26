@@ -6,6 +6,7 @@
 |---|---|---|---|
 | `.litertlm` ([`convert litertlm`](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)) | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | [`flutter_edge_ai`](https://pub.dev/packages/flutter_edge_ai) with [`flutter_edge_ai_litertlm`](https://pub.dev/packages/flutter_edge_ai_litertlm) (formerly flutter_gemma) | CPU, GPU; an NPU for a file compiled for one ([NPU targets](formats.md#npu-targets)) |
 | ONNX folder ([`convert onnx`](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)) | [onnxruntime-genai](https://github.com/microsoft/onnxruntime-genai) | [`flutter_edge_ai_onnx`](https://pub.dev/packages/flutter_edge_ai_onnx) reads the layout, and its bundled runtime is CPU-only; no folder has been run in it | CPU, CUDA, WebGPU: the providers litetune builds a folder for |
+| bge-small-en-v1.5's `.litertlm` or ONNX graph (`model.onnx`) ([bge-small-en-v1.5](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)) | LiteRT-LM's `EmbeddingEngine` for the `.litertlm`; ONNX Runtime for `model.onnx`, one graph rather than an onnxruntime-genai folder | `flutter_edge_ai`'s `EmbeddingModel.createDecider`, which the decider is trained for; the graph's output is the name `flutter_edge_ai_onnx`'s embedding backend reads. No file has been run in either | `.litertlm`: CPU, GPU; `model.onnx`: CPU, WebGPU. Measured on a Mac only |
 | `.lora.tflite` on a base `convert litertlm --lora-slots` exported ([LoRA files](formats.md#lora-files-on-one-base)) | Google's prebuilt builds apply the file: LiteRT-LM 0.20.0's and 0.21.0's PyPI wheels and the C API library in LiteRT-LM's v0.20.1 release; so do litertlm_dart 0.20.1's native libraries (LiteRT-LM 0.20.1 with a LoRA backport). A build from the public v0.20.0, v0.20.1 or v0.21.0 source refuses it ("Lora is not supported.", `resource_manager.cc`) | through litertlm_dart 0.20.1, measured in a Flutter app on one phone with q, k, v, o files on bases with attention slots only | CPU, and that phone's GPU, for those files; a Mac's CPU and GPU through the v0.20.1 C API library; `verify --lora-file` measures the CPU only |
 | a robot policy's LiteRT files (`model.tflite`; GR00T N1.7's four graphs) or ONNX graphs (`model.onnx`; GR00T N1.7's five) ([a VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)) | [LiteRT](https://github.com/google-ai-edge/LiteRT)'s CompiledModel for `model.tflite`; ONNX Runtime for `model.onnx`. The app does what LeRobot's processors do around the graph, as the folder's `convert.json` says | none has been run in one; litetune has run the files through ai-edge-litert and ONNX Runtime in Python | `model.tflite`: CPU, and a Mac's Metal GPU, int8 and int4 with constant tensor sharing on; `model.onnx`: CPU |
 
@@ -72,7 +73,7 @@ of each is Google's, from the
 - **Python** ([guide](https://developers.google.com/edge/litert-lm/python)), the
   `litert-lm-api` package, for Linux, macOS, Windows and Android, stable: the runtime
   `verify` runs, for a `.litertlm` on the CPU or the GPU, a LoRA file on its base and an
-  EmbeddingGemma 2 file;
+  embedding model's file (EmbeddingGemma 2, bge-small-en-v1.5);
 - **C API**, prebuilt libraries and C headers (`engine.h`, `conversation.h` and others)
   in `litert_lm_c_api-1.1.0.zip` in
   [LiteRT-LM's v0.20.1 release](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.20.1),
@@ -178,8 +179,8 @@ folder or an NPU file gets none.
 
 A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, which
 is a proposal ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
-EmbeddingGemma 2 file for its `EmbeddingModel.createDecider`
-([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, for its `EmbeddingModel.createDecider`
+([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 The section's `method` says how its options were scored: `rewind`, one session
 rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
 and session of its own, never rewound. A decider has to score them that way;
@@ -195,8 +196,8 @@ measured through the runtime's tool path has to be served the way it was measure
 
 A model trained with tools the runtime renders
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime))
-— FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, six LFM2 and
-LFM2.5 checkpoints, Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B and 1.5B Instruct, and
+— FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, seven LFM2 and
+LFM2.5 checkpoints (LFM2.5-VL-450M on text rows), Qwen3 0.6B, 1.7B and 8B, Qwen2.5 0.5B and 1.5B Instruct, and
 Qwen3.5-0.8B, -2B, -4B, -9B, -27B and -35B-A3B — needs four things of the app, whatever the API:
 
 - **The declarations are the bundle's `declarations.json`, in its order.** It is the
