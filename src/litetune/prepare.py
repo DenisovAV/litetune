@@ -2193,7 +2193,7 @@ LLM_IMAGES_READ_SINCE = {
     ),
     **{
         model: (
-            f"the rows' 'image' fields are read as pictures: for {model} litetune 0.13.1 and "
+            f"the rows' 'image' fields are read as pictures: for {model} litetune 0.13.2 and "
             "earlier left them out and trained each row as its text"
         )
         for model in (
@@ -2205,7 +2205,7 @@ LLM_IMAGES_READ_SINCE = {
     # Bolt E2B's rows with a picture were refused, as of Gemma 4 E2B's family.
     "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16": (
         "the rows' 'image' fields are read as pictures: for "
-        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 litetune 0.13.1 and earlier refused them"
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 litetune 0.13.2 and earlier refused them"
     ),
 }
 
@@ -2375,11 +2375,11 @@ LLM_AUDIO_READ = (
 
 def llm_audio_read(model: str) -> str:
     """The limitation an audio split's report says the `audio` fields became, for `model`'s
-    spec: Gemma 4 E2B's since 0.10.5, the others' since the release after 0.13.1."""
+    spec: Gemma 4 E2B's since 0.10.5, the others' since the release after 0.13.2."""
     if model.casefold() == AUDIO_MODEL.casefold():
         return LLM_AUDIO_READ
     return (
-        f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.1 and "
+        f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.2 and "
         "earlier ignored them and trained each row as its text"
     )
 
