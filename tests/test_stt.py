@@ -1150,6 +1150,19 @@ def test_an_onnx_encoder_that_refuses_for_another_reason_is_not_retried():
     assert len(og.fed) == 1
 
 
+def test_a_type_once_chosen_is_not_changed_by_a_later_refusal():
+    # A clip after float32 was chosen is not retried in float16: the runtime's own refusal stands.
+    np = pytest.importorskip("numpy")
+    scope: dict[str, Any] = {}
+    exec(stt_dataset.GENERATOR_SOURCE, scope)  # noqa: S102
+    og = _FakeOg(np, np.float16)
+    chosen = [np.float32]
+    with pytest.raises(RuntimeError, match=r"tensor\(float16\)"):
+        scope["start_generator"](og, np, None, np.zeros(3, np.float32), [1], 128, chosen)
+    assert [np.dtype(d).name for d in og.fed] == ["float32"]
+    assert chosen == [np.float32]
+
+
 def _record_digests(folder: Path, digests: dict[str, str] | None) -> None:
     record_path = folder.parent / "convert.json"
     record = json.loads(record_path.read_text())
