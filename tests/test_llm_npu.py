@@ -234,6 +234,12 @@ def test_a_line_separator_inside_a_row_does_not_cut_it(tmp_path):
     assert len(rows) == 8 and rows[0]["prompt"] == "one\u2028two\u0085three"
 
 
+def test_calibration_rows_with_windows_line_ends_are_read(tmp_path):
+    path = _rows(tmp_path / "crlf.jsonl", n=8)
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    assert len(read_calibration_rows(path)) == 8
+
+
 def test_unreadable_calibration_data_is_refused(tmp_path):
     with pytest.raises(LlmNpuError, match="calibration-data") as missing:
         read_calibration_rows(tmp_path / "missing.jsonl")

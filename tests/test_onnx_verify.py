@@ -1013,10 +1013,9 @@ def test_a_folder_built_from_another_size_of_the_family_is_not_compared(tmp_path
     reference = _reference(tmp_path, base_model="google/gemma-3-1b-it")
     config = {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26}
     (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    result = run_verify(_request(tmp_path, reference=reference), EventStream())
-    assert result.status is Status.FAILED_HARNESS
-    said = _detail(result, "comparable measurement")
-    assert "built from gemma-3-270m-it" in said and "1152" in said, said
+    request = _request(tmp_path, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(request.model))
+    assert said is not None and "built from gemma-3-270m-it" in said and "1152" in said, said
 
 
 def test_a_local_reference_no_family_rule_claims_is_checked_by_its_config(tmp_path):

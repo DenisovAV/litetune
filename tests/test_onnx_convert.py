@@ -770,18 +770,18 @@ def test_a_checkpoint_named_only_by_its_path_publishes_under_its_basename(run, t
     assert str(tmp_path) not in text
 
 
-@pytest.mark.parametrize("home", ["/cpu", "/webgpu"])
+@pytest.mark.parametrize("home, recipe", [("/cpu", "fp32"), ("/webgpu", "fp32"), ("/cuda", "int8")])
 def test_a_root_folder_named_as_a_provider_is_not_found_in_the_recorded_command(
-    run, tmp_path, monkeypatch, home
+    run, tmp_path, monkeypatch, home, recipe
 ):
     # The home folder is always a needle, so this stands for `--output-dir /cpu` (or a model
     # there) without writing to /: each report's builder command names `<output>/cpu-fp32`.
-    # A CUDA folder is not built on every host this suite runs on.
+    # `cuda-fp32` is not built, so CUDA's case is int8.
     monkeypatch.setenv("HOME", home)
     model = _checkpoint(tmp_path, None, name="Qwen2.5-0.5B-Instruct", config=QWEN_CONFIG)
-    result = run_onnx_export(_request(model, tmp_path))
+    result = run_onnx_export(_request(model, tmp_path, recipes=(recipe,)))
     assert result.outcome is Outcome.PASSED, _checks(result)
-    folder = tmp_path / "out" / f"{home.strip('/')}-fp32"
+    folder = tmp_path / "out" / f"{home.strip('/')}-{recipe}"
     report = json.loads((folder / "convert.json").read_text(encoding="utf-8"))
     assert f"<output>/{folder.name}" in report["builder"]["argv"]
 
