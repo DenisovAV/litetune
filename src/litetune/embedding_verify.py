@@ -92,6 +92,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -2038,7 +2039,8 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         else (
             f": no finite number of agreeing held-out rows passes a gate of {threshold:.1e}; only "
             "a file measurably better than the fine-tune can"
-            if need is None
+            # NaN passes no gate at all, better file or not (`spec` lets one through).
+            if need is None and not math.isnan(threshold)
             else ""
         )
     )

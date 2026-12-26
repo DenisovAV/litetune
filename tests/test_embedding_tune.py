@@ -550,6 +550,7 @@ def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
     # Named by digest, never by the row's text.
     assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", str(e.value))
     assert json.loads(train[0])["prompt"] not in str(e.value)
+    assert "customer message 0" not in str(e.value)
 
 
 def test_a_text_differing_only_in_whitespace_is_in_both_splits():

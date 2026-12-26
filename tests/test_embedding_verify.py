@@ -3284,6 +3284,7 @@ def test_a_text_in_both_splits_is_refused_before_any_run(fake, tmp_path):
     assert "1 text(s) are in both the training split" in failed["detail"]
     assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", failed["detail"])
     assert json.loads(train_rows[0])["prompt"] not in failed["detail"]
+    assert " 0 about " not in failed["detail"]
     assert fake.runs == []
 
 
@@ -5048,6 +5049,14 @@ def test_a_gate_no_finite_split_can_pass_for_an_agreeing_file_says_so(threshold)
     assert status == "inconclusive"
     assert "no finite number of agreeing held-out rows passes" in check.detail
     assert f"a gate of {threshold:.1e}" in check.detail
+
+
+def test_a_gate_some_split_can_pass_does_not_say_none_can():
+    straddle = Difference(value=0.0, ci95=0.02, n_a=1000, n_b=1000, detail="", method="paired")
+    status, check = gate([straddle], 0.01)
+    assert status == "inconclusive" and "no finite number" not in check.detail
+    status, check = gate([straddle], float("nan"))
+    assert status == "inconclusive" and "no finite number" not in check.detail
 
 
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():

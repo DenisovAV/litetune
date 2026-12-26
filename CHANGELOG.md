@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Verify again a tool-call checkpoint on the tool path whose targets give a list or an object as an argument: a reply giving the string `json.dumps` or `str()` writes for it, such as `"[1, 2]"`, was scored right; it is now scored wrong, and the text path, which reads no list, still compares it as text (#241).
+- Verify again a tool-call checkpoint on the tool path whose targets give a list or an object as an argument: a reply giving the list or object as a string, such as `"[1, 2]"`, was scored right; it is now scored wrong, and the text path, which reads no list, still compares it with the string `str()` writes (#241).
 - Verify again an embedding model whose text splits share a state between training and held-out, which neither `tune` nor `verify` caught: both now refuse such splits, and `tune` refuses `--data` naming the held-out split itself (#241).
 - A tool-call target whose `args` is `[]`, `0`, `false` or `""` is refused, where it read as a call with no arguments; a missing or null `args` still means none (#241).
 - `verify` of an embedding model refuses a label whose training vectors cancel out, where its centroid answered every held-out row, and takes a `--max-conversion-cost` below about 1e-308 without an OverflowError (#241).
