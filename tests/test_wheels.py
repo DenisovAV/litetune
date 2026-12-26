@@ -37,6 +37,7 @@ STAGES = (
     envs.ONNX_RUNTIME_CUDA,
     envs.ONNX_RUNTIME_WEBGPU,
     envs.ONNX_EXPORT,
+    envs.ONNX_MOBIUS,
     envs.VLA,
     envs.VLA_SIM,
     envs.VLA_LITERT_EXPORT,
@@ -70,6 +71,10 @@ def test_every_pin_has_its_wheels_on_record():
         assert pinned is not None, requirement
         name, version = pinned
         key = f"{canonical(name)}=={version}"
+        if key in wheels.OFF_PYPI:
+            # Installed from its own archive, by sha256: there is no PyPI file list to read.
+            assert any(pin == requirement for env in STAGES for pin, _ in env.install_as), key
+            continue
         assert key in PUBLISHED, f"{requirement}: read https://pypi.org/pypi/{name}/{version}/json"
         if key not in seen:
             seen.add(key)

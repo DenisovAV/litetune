@@ -75,9 +75,10 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   invalid replies while the engine reported success. A bundle that could not be repacked
   is named in the limitations
   ([Limits on the numbers](limitations.md#limits-on-the-numbers));
-- for a checkpoint tuned on pictures (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M,
-  InternVL3-1B), its vision encoder, and for a Gemma 4 E2B tuned on audio clips, its audio
-  encoder; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
+- for a checkpoint tuned on pictures (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and
+  E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B), its vision encoder, and for a Gemma 4 or
+  Bolt checkpoint whose `config.json` has an `audio_config`, its audio encoder too, whichever of
+  the two it was tuned on; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
   litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
 **What travels beside it.** A bundle is model, contract and report, and for a
@@ -172,14 +173,16 @@ size do not change. How:
   on its own and closed with the turn's terminator. An LFM2.5-VL-450M, SmolVLM2-500M or
   InternVL3-1B row with a picture is rendered with its picture, as `tune` trained on it, and
   the language model is calibrated on that input, the picture spliced in by the
-  checkpoint's own vision tower; Gemma 4 E2B's rows calibrate on their text. Without either -- a checkpoint
+  checkpoint's own vision tower; so is a Gemma 4 or Nemotron 3.5 Bolt row with a picture, and
+  one with an audio clip with its clip, by the checkpoint's own audio tower. Without either -- a checkpoint
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
-  Not for an LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures,
-  whose rows the model would write as text: with no rows with their pictures its int4
-  recipes export nothing (GPTQ did not finish), and with fewer than 16 its int4 is rounded
-  to nearest and `int4-tuned` is not made.
+  Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
+  pictures or audio clips, whose rows the model would write as text: with no rows with their
+  pictures or clips its int4 recipes export nothing (GPTQ did not finish), and with fewer than
+  16 its int4 is rounded to nearest (for LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B,
+  `int4-tuned` is then not made).
 - **GPTQ.** In torch, inside the export environment, layer by layer: each layer's
   input statistics are taken with the layers before it already quantised, and within a
   layer each group of weights that read one input (q, k and v; gate and up) with the
@@ -462,7 +465,15 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   For SmolVLM2-500M and InternVL3-1B, which the builder has no model for, it builds the
-  decoder and litetune writes the rest in its own layout (*Families*, below).
+  decoder and litetune writes the rest in its own layout (*Families*, below). Gemma 4 and
+  Nemotron 3.5 Bolt are built by Microsoft's mobius exporter (v0.2.0, commit `fe7043a1`) in an
+  environment of its own (`onnx-mobius`: torch 2.15.0, transformers 5.27.1, onnxruntime 1.32.0),
+  into the folder onnxruntime-genai loads as `gemma4`: `decoder/`, `embedding/`,
+  `vision_encoder/` and, for a checkpoint whose `config.json` has an `audio_config`,
+  `audio_encoder/`, with the processors the runtime reads a picture and a clip with. Its
+  `int8` and `int4` quantize the decoder layers after the float export (onnxruntime's
+  MatMulNBitsQuantizer, blocks of 32), with the output projection and the token and
+  per-layer embedding tables at 8 bits; the vision and audio towers stay float.
   Building needs no GPU.
 - **One folder per provider.** The builder names the execution provider in `genai_config.json`,
   which opens the session there, and builds a different graph for each. Two cross-provider runs
@@ -498,20 +509,19 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   and Qwen3-1.7B, Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, -350M,
   -1.2B-Instruct, -1.2B-Thinking, -1.2B-JP, -1.2B-JP-202606 and -2.6B, LFM2-700M, -2.6B and
   -2.6B-Exp, Qwen3.5-0.8B, -2B and -4B, MiniCPM5-1B, Granite 4.1 3B, LFM2.5-VL-450M,
-  SmolVLM2-500M and InternVL3-1B, from a local directory, each checked against its own
-  `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
+  SmolVLM2-500M and InternVL3-1B, Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B
+  (text, pictures and, where the checkpoint takes them, audio clips), from a local directory,
+  each checked against its own `config.json`. An LFM2.5-VL-450M folder also holds the vision and embedding
   models and a processor that resizes every picture to 512 x 512, as `tune` trained on it
   ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
   litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
   ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
   folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
-  Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 and Nemotron 3.5 Bolt
-  (whose `config.json` declares Gemma 4's `model_type`), EmbeddingGemma 2 (a bge-small-en-v1.5
-  fine-tune is exported as an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)),
-  decision checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts. Gemma 4's
-  reason was observed on 2026-12-06
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-checkpoints-as-onnx-folders)).
+  Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 26B-A4B and 12B
+  (not built through mobius here), EmbeddingGemma 2 (a bge-small-en-v1.5 fine-tune is exported as
+  an embedding graph instead, [below](#an-embedding-model-exported-bge-small-en-v15)), decision
+  checkpoints, LoRA adapters and a checkpoint trained on pre-rendered prompts.
   `convert litertlm`'s own flags are not `convert onnx`'s: its parser rejects them.
 - **MiniCPM5's tokenizer.** onnxruntime-extensions matches a pre-tokenizer pattern's
   alternatives against the ones it knows and hands the rest to `std::regex`, which has no

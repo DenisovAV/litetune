@@ -575,6 +575,19 @@ def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
     assert run.gptq_specs[0]["dense"] == ["linear_attn.in_proj_a", "linear_attn.in_proj_b"]
 
 
+@pytest.mark.parametrize(
+    "family",
+    ["gemma-4-e2b", "gemma-4-e4b", "gemma-4-31b", "nemotron-3.5-bolt-e2b", "nemotron-3.5-bolt-e4b"],
+)
+def test_gemma4s_per_layer_projection_and_its_norm_are_kept_as_mobius_builds_them(family):
+    # mobius builds both into the embedding graph from the float checkpoint, which the tuned
+    # weights' writer does not touch: GPTQ and the tuning must leave them as the float model's.
+    assert onnx_convert._dense(family) == (
+        "per_layer_model_projection",
+        "per_layer_projection_norm",
+    )
+
+
 def test_a_caller_whose_graph_uses_another_block_gets_gptq_on_that_block(run, tmp_path):
     model = _model(tmp_path)
     request = _request(model, tmp_path, recipes=("int4-tuned",))

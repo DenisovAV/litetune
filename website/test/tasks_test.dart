@@ -79,8 +79,9 @@ void main() {
   });
 
   test('carries no score', () {
-    // A version inside a model's name (`LFM2.5`) is a name, not a score.
-    final name = RegExp(r'[A-Za-z]+\d+\.\d+');
+    // A version inside a model's name (`LFM2.5`, `Nemotron 3.5`) is a name,
+    // not a score.
+    final name = RegExp(r'[A-Za-z]+\d+\.\d+|Nemotron \d+\.\d+');
     for (final text in [Tasks.heading, Tasks.tasks, Tasks.inputs]) {
       expect(
         text.replaceAll(name, ''),

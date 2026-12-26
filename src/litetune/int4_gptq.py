@@ -824,6 +824,32 @@ def _last_line(text: str) -> str:
     return next((ln for ln in reversed(text.splitlines()) if ln.strip()), "no stderr")
 
 
+# A frame of a Python traceback: `  File "<path>", line <n>, in <function>`.
+_FRAME = re.compile(r'^\s+File "(?P<path>[^"]+)", line (?P<line>\d+), in (?P<function>.+)$')
+
+
+def failure_line(stderr: str) -> str:
+    """What a step that exited non-zero says of itself, in one line: its last traceback's
+    exception and the frame that raised it, named by file without its directory (this
+    machine's), line and function -- the exception alone does not find the line, and the
+    work directory the traceback was written in may be removed before anyone reads it. Without
+    a traceback, the last line of `stderr` (`_last_line`)."""
+    lines = stderr.splitlines()
+    last_frame = next((i for i in range(len(lines) - 1, -1, -1) if _FRAME.match(lines[i])), None)
+    if last_frame is None:
+        return _last_line(stderr)
+    frame = _FRAME.match(lines[last_frame])
+    assert frame is not None
+    # The exception follows the frame's source lines (indented) as the first line that is not.
+    raised = next(
+        (ln for ln in lines[last_frame + 1 :] if ln.strip() and not ln[0].isspace()), None
+    )
+    if raised is None:
+        return _last_line(stderr)
+    where = re.split(r"[\\/]", frame["path"])[-1]
+    return f"{raised} ({where} line {frame['line']}, in {frame['function']})"
+
+
 # What a process out of memory or disk says (lower case): Python's `MemoryError`, torch's CPU
 # allocator ("can't allocate memory"), a CUDA allocator ("out of memory"), C++'s
 # `std::bad_alloc`, ENOMEM / ENOSPC / EDQUOT as `OSError` words them on POSIX, and Windows'
@@ -1343,7 +1369,7 @@ def _run(
             if proc.returncode < 0
             else f"exited {proc.returncode}"
         )
-        weights = unfinished(f"the GPTQ step {how}: {_last_line(stderr)}", source)
+        weights = unfinished(f"the GPTQ step {how}: {failure_line(stderr)}", source)
         weights.returncode = proc.returncode
         weights.stderr_tail = stderr[-2000:]
         return weights
@@ -2267,6 +2293,9 @@ def main(spec_path, result_path):
     codes = {}  # ONNX_GRID: module name -> (codes, scales, zero points)
     if onnx_grid:
         report["grid"] = {"name": "onnx", "block": spec["block"], "zero_points": True}
+        # The endings of what the exporter keeps as the float model's, norms among them: the
+        # tuning leaves those norms as they are too.
+        report["dense_endings"] = list(spec.get("dense", ()))
         narrow = [n for n, m in linears.items() if m.in_features % spec["block"]]
         if narrow:
             rounded(f"{len(narrow)} fully connected weights have an input width that is not a "
@@ -2521,8 +2550,11 @@ def main(spec_path, result_path):
 
     for name in [n for n in linears if n not in in_layers and n != head_name]:
         if onnx_grid:
-            # The builder quantizes what is not a decoder layer's itself, as its int4 does.
-            report["linears_outside_it"] = list(report["linears_outside_it"]) + [name]
+            # The builder quantizes what is not a decoder layer's itself, as its int4 does
+            # (Gemma 4's `per_layer_model_projection`). Named under a key of their own:
+            # `linears_outside_it` is the count of the encoders' weights beside the language
+            # model (`core.language_model_weights`), an int.
+            report.setdefault("left_to_the_exporter", []).append(name)
             continue
         quantise_group([name], None)
     mark = timed("layers", mark)

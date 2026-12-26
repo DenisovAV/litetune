@@ -326,8 +326,10 @@ void main() {
     // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
     // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B,
     // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph,
-    // and each robot policy's own section its ONNX graphs in ONNX Runtime;
-    // docs/formats.md says the other sizes `convert onnx` takes were not
+    // each robot policy's own section its ONNX graphs in ONNX Runtime, and
+    // *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips* four
+    // Gemma 4 and Bolt checkpoints, each in its own subsection; docs/formats.md
+    // says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
       for (final model in allCards)
@@ -348,6 +350,10 @@ void main() {
       'LiquidAI/LFM2.5-230M',
       'LiquidAI/LFM2-700M',
       'LiquidAI/LFM2.5-2.6B',
+      'google/gemma-4-E2B-it',
+      'google/gemma-4-E4B-it',
+      'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16',
+      'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16',
       'LiquidAI/LFM2.5-VL-450M',
       'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       'OpenGVLab/InternVL3-1B-hf',
@@ -397,6 +403,18 @@ void main() {
             ),
             'nvidia/gr00t17-lerobot-libero_spatial-640' => anchorFor(
               'A robot policy: GR00T N1.7 in LIBERO',
+            ),
+            'google/gemma-4-E2B-it' => anchorFor(
+              'Gemma 4 E2B on beans and Speech Commands',
+            ),
+            'google/gemma-4-E4B-it' => anchorFor(
+              'Gemma 4 E4B on beans and Speech Commands',
+            ),
+            'nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16' => anchorFor(
+              'Nemotron 3.5 Bolt E2B on beans and Speech Commands',
+            ),
+            'nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16' => anchorFor(
+              'Nemotron 3.5 Bolt E4B on beans and Speech Commands',
             ),
             _ => LlmModels.onnxFolders,
           });

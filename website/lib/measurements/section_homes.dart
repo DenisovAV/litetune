@@ -340,6 +340,16 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-12-24',
   ),
+  'gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips': (
+    models: [
+      'gemma-4-e2b',
+      'gemma-4-e4b',
+      'nemotron-3-5-bolt-e2b',
+      'nemotron-3-5-bolt-e4b',
+    ],
+    docs: null,
+    date: '2026-12-26',
+  ),
   'a-robot-policy-smolvla-in-libero': (
     models: ['smolvla'],
     docs: null,
