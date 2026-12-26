@@ -6593,6 +6593,22 @@ there. Fifty rows are few: an earlier 4-bit run on this base, merged into the ch
 weights, scored 0.8200 on them, float and int8, and 0.7850 unmerged on all 600, where the two runs
 do not differ (+0.0050 ±0.0271).
 
+### On a Mac's GPU: Qwen2.5-0.5B
+
+`Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760` on banking77 (2,400 rows to train on, 600 held out),
+2026-12-26, a Mac mini (Apple M5 Pro, 64 GiB) on `mps`, torch 2.15.0, transformers 5.27.1,
+bitsandbytes 0.51.0; `verify` on litert-lm 0.21.0's CPU backend.
+
+| | `--quantized-base nf4` | LoRA, `--dtype bfloat16` |
+|---|---|---|
+| final loss | 0.4544 | 0.4536 |
+| float reference, exact match | 0.7700 ±0.0337 | 0.7667 ±0.0338 |
+| int8 `.litertlm`, exact match | 0.7700 ±0.0337 | 0.7600 ±0.0342 |
+| cost of conversion | 0.0000 ±0.0080 | +0.0067 ±0.0131 |
+| MPS peak allocated | 1.31 GiB | 1.63 GiB |
+
+nf4 − bfloat16 on the float references: +0.0033 ±0.0236, unresolved.
+
 ### Refused: a mixture of experts in one tensor
 
 `google/gemma-4-26B-A4B-it` keeps 23.6 of its 25.8 billion parameters outside linear layers, its
@@ -6608,7 +6624,8 @@ weight. Counted the same way, `Qwen/Qwen3-30B-A3B` is refused too: 29.6 of its 3
 - One GPU model. The tool path of Qwen3-8B and Gemma 4 31B, which the rules accept on their chat
   templates, has not been measured.
 - On a smaller GPU, whether a base that fits leaves room for your rows is not
-  predicted: `tune` compares the weights, and at least 1 GiB, with the GPU's total memory.
+  predicted: `tune` compares the weights, and at least 1 GiB, with the GPU's total memory, or on
+  a Mac with the working set Metal recommends.
 
 ## Training on torch 2.15.0 and transformers 5.27.1
 
