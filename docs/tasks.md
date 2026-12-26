@@ -19,18 +19,19 @@ train, and `--delivery` says what ships.
 |---|---|---|---|
 | Full fine-tune, the default | none, or `--method full` | every weight, at a learning rate of 1e-5 | the tuned checkpoint, which `convert` turns into a whole model |
 | LoRA | `--method lora` | an adapter on the frozen base (rank 16, α 32, dropout 0.05, learning rate 2e-4) | the adapter merged into the base: a checkpoint like a full fine-tune's |
-| LoRA on a 4-bit base (QLoRA) | `--method lora` on CUDA; `--quantized-base auto`, the default, or `nf4` | the same adapter, its frozen base held in 4 bits (NF4) | the merged checkpoint, in bfloat16 |
+| LoRA on a 4-bit base (QLoRA) | `--method lora` on CUDA or a Mac's GPU; `--quantized-base auto`, the default, or `nf4` | the same adapter, its frozen base held in 4 bits (NF4) | the merged checkpoint, in bfloat16 |
 | LoRA file | `--method lora --delivery adapter` | a LoRA adapter on the projections the base has slots for | the adapter alone, which `convert litertlm --for-base` writes as a LoRA file (`.lora.tflite`) for one shared base |
 
 - **Full** refuses the flags that shape an adapter: `--lora-rank`, `--lora-alpha`,
   `--lora-dropout`, `--adapter-targets` and `--quantized-base`. It takes text rows
   only: rows with images or audio train with `--method lora`, merged, and `tune`
   refuses them under `--method full`.
-- **QLoRA** is chosen for you on CUDA: with `auto`, `tune` holds the base in 4 bits
-  only when its bfloat16 weights do not fit the GPU, because where both fit 4 bits
-  scored lower. `nf4` asks for 4 bits on a base that fits, and `none` rules them out.
-  It takes text rows and rows with a picture, not rows with an audio clip, and the merged
-  delivery only. The conditions are under
+- **QLoRA** is chosen for you on CUDA and on a Mac's GPU: with `auto`, `tune` holds
+  the base in 4 bits only when its weights do not fit the GPU in the dtype the run
+  trains in (bfloat16 on CUDA, float32 on a Mac unless `--dtype bfloat16`), because
+  where both fit 4 bits scored lower. `nf4` asks for 4 bits on a base that fits, and
+  `none` rules them out. It takes text rows on CUDA or a Mac's GPU and rows with a picture
+  on CUDA, not rows with an audio clip, and the merged delivery only. The conditions are under
   [A base too large for the GPU](reference.md#a-base-too-large-for-the-gpu-4-bits-qlora).
 - **A LoRA file** needs `--method lora` and a base exported with
   `convert litertlm --lora-slots`. Which families take one, with which projections,
