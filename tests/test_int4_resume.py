@@ -552,7 +552,11 @@ def test_a_convert_whose_tuning_ran_out_of_time_keeps_gptq_for_the_rerun(
     assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
 
 
-def test_a_convert_whose_tuning_failed_otherwise_clears_the_store(tune_fake, tmp_path, model, rows):
+def test_a_convert_whose_tuning_failed_otherwise_clears_the_store(
+    tune_fake, tmp_path, model, rows, monkeypatch
+):
+    # On POSIX, where a failure is told from a kill (on Windows the store is kept: below).
+    monkeypatch.setattr(int4_resume, "WINDOWS", False)
     out = tmp_path / "out"
     tune_fake.tune_returncode = 1
     failed = run_export(_request(model, rows, out))
@@ -560,7 +564,9 @@ def test_a_convert_whose_tuning_failed_otherwise_clears_the_store(tune_fake, tmp
     assert _bulky(out) == []
 
 
-def test_a_gptq_that_ran_out_of_time_is_said_so_for_the_store(tmp_path, model, rows):
+def test_a_gptq_that_ran_out_of_time_is_said_so_for_the_store(tmp_path, model, rows, monkeypatch):
+    monkeypatch.setattr(int4_resume, "WINDOWS", False)
+
     class _Slow:
         name = "export"
 
@@ -599,10 +605,10 @@ def test_on_windows_a_step_that_exited_other_than_0_keeps_the_store(monkeypatch)
     from types import SimpleNamespace
 
     failed = SimpleNamespace(returncode=1, timed_out=False)
-    monkeypatch.setattr(int4_resume.os, "name", "nt")
+    monkeypatch.setattr(int4_resume, "WINDOWS", True)
     assert int4_resume.keeps([failed], interrupted=False)
     assert not int4_resume.keeps(
         [SimpleNamespace(returncode=0, timed_out=False)], interrupted=False
     )
-    monkeypatch.setattr(int4_resume.os, "name", "posix")
+    monkeypatch.setattr(int4_resume, "WINDOWS", False)
     assert not int4_resume.keeps([failed], interrupted=False)

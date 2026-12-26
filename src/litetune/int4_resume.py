@@ -54,7 +54,7 @@ import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from litetune import owned
 
@@ -312,6 +312,10 @@ def completed(store: Store, key: str) -> str | None:
     return hashlib.sha256(data).hexdigest()
 
 
+# Whether a killed step's exit code can be told from a failure's (`keeps`): not on Windows.
+WINDOWS: Final = os.name == "nt"
+
+
 def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
     """Whether a convert that ends with these step results (`int4_gptq.Int4Weights`, or None)
     leaves the store as it is for a rerun: it was interrupted, a step was killed by a signal (the
@@ -326,7 +330,7 @@ def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
         and (
             getattr(r, "timed_out", False) is True
             or (r.returncode is not None and r.returncode < 0)
-            or (os.name == "nt" and r.returncode is not None and r.returncode != 0)
+            or (WINDOWS and r.returncode is not None and r.returncode != 0)
         )
         for r in results
     )
