@@ -72,23 +72,55 @@ String? _constant(String source, String name) => RegExp(
   multiLine: true,
 ).firstMatch(source)?.group(1);
 
-/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
-Map<String, String> _pictureSpecs(String images) {
+/// The spec names of a tuple constant of [images] (`PICTURE_SPECS`), a
+/// `*NAME` in it read as the names of the tuple `NAME` holds (`GEMMA4_SPECS`).
+List<String> _specNames(String images, String tuple) {
   final listed = RegExp(
-    r'^PICTURE_SPECS = \(([^)]*)\)',
+    '^${RegExp.escape(tuple)} = \\(([^)]*)\\)',
     multiLine: true,
   ).firstMatch(images);
-  _require(listed != null, 'llm_images.py has no PICTURE_SPECS');
-  final names = [
+  _require(listed != null, 'llm_images.py has no $tuple');
+  return [
     for (final name in listed!.group(1)!.split(','))
-      if (name.trim().isNotEmpty) name.trim(),
+      if (name.trim().startsWith('*'))
+        ..._specNames(images, name.trim().substring(1))
+      else if (name.trim().isNotEmpty)
+        name.trim(),
   ];
-  return {for (final name in names) name: _specModel(images, name)};
+}
+
+/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
+Map<String, String> _pictureSpecs(String images) => {
+  for (final name in _specNames(images, 'PICTURE_SPECS'))
+    name: _specModel(images, name),
+};
+
+/// The arguments of `_gemma4_spec(...)` that [name] is, one per line, or
+/// `null` where [name] is a `PictureSpec(...)` of its own.
+List<String>? _gemma4Arguments(String images, String name) {
+  if (!images.contains('\n$name = _gemma4_spec(')) return null;
+  final block = _between(images, '\n$name = _gemma4_spec(', '\n)');
+  return [
+    for (final line in block.split('\n').skip(2))
+      if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+        line.trim().replaceFirst(RegExp(r',$'), ''),
+  ];
 }
 
 /// The `model=` of the `PictureSpec` named [name]: a string, or a constant of
-/// the module that holds one.
+/// the module that holds one; for a `_gemma4_spec`, its second argument.
 String _specModel(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    // `_gemma4_spec(family, model, name, template_revision, takes_audio, ...)`,
+    // the first two on one line or on two.
+    final strings = [
+      for (final m in RegExp(r'"([^"]+)"').allMatches(arguments.join('\n')))
+        m.group(1)!,
+    ];
+    _require(strings.length >= 2, '$name names no model');
+    return strings[1];
+  }
   final block = _between(images, '\n$name = PictureSpec(', '\n)');
   final model = RegExp(
     r'^\s+model=([^,\n]+),',
@@ -99,6 +131,25 @@ String _specModel(String images, String name) {
   final value = _constant(images, model);
   _require(value != null, '$name names $model, which is no string');
   return value!;
+}
+
+/// Whether the `PictureSpec` named [name] takes audio clips too
+/// (`takes_audio`): a `takes_audio=True` of its own, or a `_gemma4_spec`'s
+/// fifth argument.
+bool _specTakesAudio(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    final positional = arguments.join(', ').split(RegExp(r',\s*'));
+    // The first five: family, model, name, revision, takes_audio. A revision
+    // may be a constant, so the fifth is read as the first True or False.
+    final flag = positional
+        .take(5)
+        .lastWhere((a) => a == 'True' || a == 'False', orElse: () => '');
+    _require(flag.isNotEmpty, '$name gives no takes_audio');
+    return flag == 'True';
+  }
+  final block = _between(images, '\n$name = PictureSpec(', '\n)');
+  return RegExp(r'^\s+takes_audio=True,', multiLine: true).hasMatch(block);
 }
 
 /// Each embedding family's `modalities` in `embedding_models.py`, by its
@@ -265,6 +316,11 @@ void main() {
   final images = _source('llm_images.py');
   final specs = _pictureSpecs(images);
   final pictureModels = {for (final m in specs.values) m.toLowerCase()};
+  // `llm_audio.AUDIO_SPECS`: the picture specs that take audio clips too.
+  final audioModels = {
+    for (final MapEntry(key: name, value: model) in specs.entries)
+      if (_specTakesAudio(images, name)) model.toLowerCase(),
+  };
   // `llm_audio.AUDIO_MODEL` is `llm_images.IMAGE_MODEL`, or a string.
   final audioName = RegExp(
     r'^AUDIO_MODEL = (\S+)',
@@ -287,6 +343,7 @@ void main() {
   test('the code is read', () {
     expect(specs, isNotEmpty);
     expect(specs.values, contains('google/gemma-4-E2B-it'));
+    expect(audioModels, contains(audioModel!.toLowerCase()));
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
     for (final run in EmbeddingModels.measured) {
       expect(modalities[run.hubId], contains('text'), reason: run.hubId);
@@ -346,7 +403,7 @@ void main() {
       if (pictureModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.images), reason: run.name);
       }
-      if (id == audioModel!.toLowerCase()) {
+      if (audioModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
       }
     }

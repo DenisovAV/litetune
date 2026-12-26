@@ -3964,7 +3964,7 @@ TRAIN_AUDIO = StageEnv(
 
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
 # tuned on images in, with its vision encoder, and one tuned on audio clips in,
-# with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
+# with its audio encoder and its vision encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
 # (2026-12-06) exported Gemma 4 E2B's audio encoder with the pins EXPORT had then; plain
 # EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export
