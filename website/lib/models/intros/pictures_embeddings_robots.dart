@@ -351,7 +351,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
-            precision: "int8, compiled for SM8750 by `convert --npu`",
+            precision: "int8, compiled for SM8750 by `convert litertlm --npu`",
             float: "0.9312",
             cost: "−0.0004",
             verdict: CostVerdict.noise,

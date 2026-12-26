@@ -38,7 +38,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
-            precision: "`convert --npu SM8750`",
+            precision: "`convert litertlm --npu SM8750`",
             float: "0.6867",
             cost: "+0.0067 ±0.0146",
             verdict: CostVerdict.noise,
@@ -48,7 +48,7 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
           (
             runtime: "LiteRT-LM, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
             precision:
-                "`convert --npu SM8750`, exported by litert-torch 0.11.1",
+                "`convert litertlm --npu SM8750`, exported by litert-torch 0.11.1",
             float: "0.6867",
             cost: "+0.0033 ±0.0139",
             verdict: CostVerdict.noise,

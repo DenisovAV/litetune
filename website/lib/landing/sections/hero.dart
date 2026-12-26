@@ -41,17 +41,17 @@ class Hero extends StatelessComponent {
   /// README, *Install*, its stage table: every stage runs on Python 3.12 to
   /// 3.14 but two, which stop at 3.13 -- `verify` in LIBERO's simulator
   /// (`mujoco==3.3.7`) and SmolVLA's `convert litertlm --npu QCS8275`
-  /// (`npu-vla`, `numpy==2.2.6`). An LLM's `convert litertlm` needs Linux
-  /// x86_64 or an Apple Silicon Mac, and is one of the two stages Windows does
-  /// not run. A robot policy's `convert litertlm` does not run on Windows,
-  /// since litert-converter 0.6.0 has no Windows wheel, nor does its `verify`
-  /// in LIBERO, and its other stages have not been run there (README,
-  /// *Install*).
+  /// (`npu-vla`, `numpy==2.2.6`). `convert litertlm` of an LLM or of
+  /// bge-small-en-v1.5 needs Linux x86_64 or an Apple Silicon Mac and does not
+  /// run on Windows, since litert-converter 0.6.0 has no Windows wheel. Nor
+  /// does a robot policy's `convert litertlm`, any GR00T N1.7 stage but
+  /// `prepare`, or `verify` in LIBERO, and SmolVLA's other stages have not been
+  /// run there (README, *Install*; docs/reference.md, *Windows*).
   static const compatibility =
       'Apache-2.0 · Python 3.12–3.14 (LIBERO and --npu QCS8275: 3.12–3.13) · '
       'Linux '
-      "x86_64 and Apple Silicon macOS · Windows except an LLM's convert "
-      'litertlm and robot policies';
+      'x86_64 and Apple Silicon macOS · Windows except convert litertlm of '
+      'an LLM or bge-small-en-v1.5, and robot policies';
 
   /// The two calls to action under the headline: where to start, and which
   /// models it takes. The quickstart is README.md's own section

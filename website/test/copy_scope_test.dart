@@ -49,11 +49,11 @@ void main() {
       'ONNX Runtime',
     ]);
     // A language model's two notes are one short line of the same shape, and
-    // a robot policy's say so; the providers and sizes are under *Output
+    // a robot policy's say so (ONNX Runtime's names an embedding graph too); the providers and sizes are under *Output
     // formats*.
     final notes = [for (final (_, note) in RuntimesStrip.runtimes) note];
     expect(notes.take(2), everyElement(endsWith('on-device LLM runtime')));
-    expect(notes.skip(2), everyElement(endsWith('for a robot policy')));
+    expect(notes.skip(2), everyElement(contains('for a robot policy')));
     // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
     // named as one list.
     expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));
@@ -152,7 +152,10 @@ void main() {
     );
     expect(
       Hero.compatibility,
-      contains("Windows except an LLM's convert litertlm and robot policies"),
+      contains(
+        'Windows except convert litertlm of an LLM or bge-small-en-v1.5, and '
+        'robot policies',
+      ),
     );
     expect(kOperatingSystems, contains('Windows'));
     expect(WhereToRun.galleryNote, contains('Android, iOS and macOS'));

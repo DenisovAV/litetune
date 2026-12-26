@@ -210,7 +210,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
-            precision: "int8, `convert --npu SM8750`",
+            precision: "int8, `convert litertlm --npu SM8750`",
             float: "0.6433",
             cost: "+0.0117 ±0.0238",
             verdict: CostVerdict.noise,
@@ -292,7 +292,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           (
             runtime: "Galaxy S25 Ultra NPU (Qualcomm SM8750)",
             precision:
-                "`convert --npu SM8750`, exported by litert-torch 0.11.1",
+                "`convert litertlm --npu SM8750`, exported by litert-torch 0.11.1",
             float: "0.6433",
             cost: "+0.0250 ±0.0251",
             verdict: CostVerdict.noise,
