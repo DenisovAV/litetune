@@ -74,6 +74,7 @@ from litetune.llm_audio import (
     MICRO_BATCH,
     audio_family_spec,
     audio_models,
+    audio_rows_in,
     audio_spec_for,
     split_media_for,
 )
@@ -5650,9 +5651,9 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     # costs nothing to find.
     # A split's media is its pictures or its audio clips, never both
     # (`split_media`); the audio path is the picture path with a clip in place
-    # of the picture. Audio clips are read for Gemma 4 E2B's family only
-    # (`llm_audio.split_media_for`): for any other model a row's `audio` is not
-    # read, and the split trains as it did before audio rows.
+    # of the picture. Audio clips are read for the models that take them
+    # (`llm_audio.split_media_for`): for any other model a row with an `audio`
+    # is refused.
     readable = split_media_for(request.model)
     try:
         media = split_media(request.data, media=readable)
@@ -5666,6 +5667,26 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                 observed={"data": str(request.data)},
             ),
         )
+    if "audio" not in readable:
+        # A row's clip this model does not hear is refused, not trained as the row's text: the
+        # answer it teaches would be one to a clip the model never hears.
+        try:
+            unheard = audio_rows_in(request.data)
+        except (OSError, UnicodeDecodeError):
+            unheard = 0  # the split was read above; a reader's fault is its own refusal
+        if unheard:
+            return _refused(
+                result,
+                events,
+                Check.failed(
+                    AUDIO_CHECK,
+                    f"{unheard} of the split's rows carry an audio clip, and {request.model} is "
+                    f"not {audio_models()}, the models litetune trains on audio clips. Trained "
+                    "as their text alone, the rows would teach answers to clips the model never "
+                    "hears; drop the 'audio' from those rows, or name one of those models",
+                    observed={"data": str(request.data), "rows": unheard},
+                ),
+            )
     pictures = media if media is not None and media[0].kind == "image" else None
     clips = media if media is not None and media[0].kind == "audio" else None
     if (refusal := _structured_refusal(request, result, pictures, clips)) is not None:

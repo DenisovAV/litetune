@@ -61,6 +61,7 @@ clip is, in every process that reads one.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import wave
@@ -180,6 +181,21 @@ def audio_models() -> str:
 def has_audio(obj: Mapping[str, Any]) -> bool:
     """Whether a row gives an audio clip: an `audio` that is not null."""
     return obj.get("audio") is not None
+
+
+def audio_rows_in(path: str | Path) -> int:
+    """How many rows of the JSONL split at `path` give an audio clip (`has_audio`). A line that is
+    not a JSON object is not counted: the split's own reader says what is wrong with it."""
+    count = 0
+    with open(path, encoding="utf-8") as lines:
+        for line in lines:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and has_audio(obj):
+                count += 1
+    return count
 
 
 # What `split_media` gives for an audio split.

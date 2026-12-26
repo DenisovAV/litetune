@@ -330,7 +330,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
   ([below](#smolvlm2-500m-tuned-on-pictures)), `OpenGVLab/InternVL3-1B-hf`
   ([below](#internvl3-1b-tuned-on-pictures)) and EmbeddingGemma 2 only.
-  For any other model an `image` field is left out and the report says so.
+  For any other model `prepare` and `tune` refuse rows with an `image`.
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
   The prompt is rendered with the template the converted bundle will carry --
@@ -680,8 +680,7 @@ What has and has not been measured
 
 `google/gemma-4-E2B-it` and `google/gemma-4-E4B-it`, and Nemotron 3.5 Bolt E2B and E4B, can
 also be tuned on rows that carry an audio clip, and take audio after `convert litertlm` and
-`convert onnx`. Gemma 4 31B's `config.json` has no `audio_config`, and it takes none: `prepare`
-refuses rows with a clip for it. Each row is a prompt, the answer, and a clip: a WAV
+`convert onnx`. Gemma 4 31B's `config.json` has no `audio_config`, and it takes none. Each row is a prompt, the answer, and a clip: a WAV
 file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
 
 ```json
@@ -713,7 +712,8 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
     both a picture and a clip, rows with and without clips in one file, and rows
     with clips when `--base-model` is not given or names another id of those
     families.
-  - For any other model an `audio` field is left out and the report says so.
+  - For any other model, the embedding models among them, `prepare` and `tune` refuse rows
+    with an `audio`.
 - **tune** trains as for pictures: LoRA on the text tower, the towers and token
   embeddings frozen and checked unchanged after the merge, the bundle's template.
   - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.

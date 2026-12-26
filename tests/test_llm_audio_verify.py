@@ -223,18 +223,29 @@ def test_unless_asked_for_the_split_reads_no_audio(tmp_path):
     assert plain.id == text.id
 
 
-def test_a_reference_outside_the_family_measures_an_audio_column_as_text(tmp_path):
-    reference = tmp_path / "gemma3"
+@pytest.mark.parametrize(
+    "base",
+    [
+        "google/gemma-3-270m-it",
+        "google/gemma-4-31B-it",
+        "LiquidAI/LFM2.5-VL-450M",
+        "Qwen/Qwen3-0.6B",
+    ],
+)
+def test_a_reference_that_takes_no_audio_refuses_a_split_with_clips(tmp_path, base):
+    reference = tmp_path / "other"
     reference.mkdir()
     (reference / "litetune.json").write_text(
-        json.dumps({"base_model": "google/gemma-3-270m-it", "prompt_mode": "runtime_rendered"}),
-        encoding="utf-8",
+        json.dumps({"base_model": base, "prompt_mode": "runtime_rendered"}), encoding="utf-8"
     )
     result = run_verify(_request(tmp_path, reference=reference), backends=_pair())
+    assert result.status is Status.ERROR, result.manifest["checks"]
+    data = [c for c in result.manifest["checks"] if c["name"] == "held-out data"]
+    assert data[-1]["outcome"] == "failed"
+    assert "12 of the split's rows carry an audio clip" in data[-1]["detail"]
+    assert "never hears" in data[-1]["detail"]
     names = [c["name"] for c in result.manifest["checks"]]
     assert AUDIO_CHECK not in names and AUDIO_ATTENTION_CHECK not in names
-    assert "audio" not in result.manifest["harness"]
-    assert result.status is not Status.FAILED_HARNESS, result.manifest["checks"]
 
 
 # ---------------------------------------------------------------------------

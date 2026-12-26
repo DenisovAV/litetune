@@ -2640,6 +2640,15 @@ def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]
         rows = read_rows(path)
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
+    # An embedding model hears no clip: a row that gives one is refused, not embedded as its text.
+    from litetune.llm_audio import audio_rows_in
+
+    unheard = audio_rows_in(path)
+    if unheard:
+        raise EmbeddingTuneError(
+            f"{unheard} row(s) of the {what} split {path} carry an 'audio', and the embedding "
+            "models litetune tunes take a text or a picture; drop the 'audio' from those rows"
+        )
     states = states_of(rows, decision, path)
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")

@@ -2864,9 +2864,8 @@ def _verify_artifact(
 
     # -- the split ---------------------------------------------------------
     with guard("held-out data") as sink:
-        # A row's audio clip is read only when the reference is of Gemma 4
-        # E2B's family, the one family litetune trains on audio: for any other,
-        # an `audio` column is not a clip, as before audio rows.
+        # A row's audio clip is read only when the reference takes clips; for any other
+        # reference a split with one is refused below.
         split = load_split(
             request.data,
             limit=request.limit,
@@ -2881,6 +2880,24 @@ def _verify_artifact(
         )
     if not run.record(sink[0]).conclusive:
         return run.finish(Status.ERROR)
+    if "audio" not in llm_audio.split_media_for(request.reference):
+        # A clip the reference does not hear is refused, not scored as the row's text.
+        try:
+            unheard = llm_audio.audio_rows_in(request.data)
+        except (OSError, UnicodeDecodeError):
+            unheard = 0  # the split was read above
+        if unheard:
+            run.record(
+                Check.failed(
+                    "held-out data",
+                    f"{unheard} of the split's rows carry an audio clip, and {request.reference} "
+                    f"is not {llm_audio.audio_models()}, the models litetune trains on audio "
+                    "clips; scored as their text alone, the rows would measure answers to clips "
+                    "the model never hears",
+                    observed={"data": str(request.data), "rows": unheard},
+                )
+            )
+            return run.finish(Status.ERROR)
 
     run.manifest["data"] = split.as_dict()
     if npu_bundle is not None and split.images:

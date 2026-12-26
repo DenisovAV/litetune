@@ -102,7 +102,6 @@ from litetune.llm_audio import (
     runtime_tokens,
 )
 from litetune.llm_images import (
-    GEMMA4_31B,
     GEMMA4_E2B,
     IMAGE_MODEL,
     PICTURE_SPECS,
@@ -2153,11 +2152,13 @@ LLM_IMAGE_ROWS_FOR = (
     f"prompt and completion) and {EMBEDDING_MODEL} (in place of the prompt)"
 )
 
-IMAGES_IGNORED = (
-    "{count} row(s) carry an 'image', which this split leaves out: " + LLM_IMAGE_ROWS_FOR + ", "
-    "and this run named {model}. The split prepare wrote carries no picture and each row is "
-    "trained as its text alone; a split that does carry one is refused by `tune` and `verify` "
-    "for this model"
+# A row whose picture the named model does not read is refused, never trained as its text: the
+# answer it teaches would be one to a picture the model never sees.
+IMAGES_NOT_READ = (
+    "{count} row(s) carry an 'image', and {model} is not a model litetune reads pictures for: "
+    + LLM_IMAGE_ROWS_FOR
+    + ". Trained as their text alone, the rows would teach answers to pictures the model never "
+    "sees; drop the 'image' from those rows, or name one of those models"
 )
 
 IMAGES_WITHOUT_A_MODEL = (
@@ -2177,7 +2178,7 @@ IMAGES_FOR_ANOTHER_ID = IMAGES_FOR_ANOTHER_ID_OF.replace("{image_model}", IMAGE_
 
 # What a picture split's report says the `image` fields became, by the model read for;
 # for one whose picture path came later, the release before it, which left them out
-# as for any model it did not read pictures for (`IMAGES_IGNORED`).
+# as prepare then did for any model it did not read pictures for.
 LLM_IMAGES_READ_SINCE = {
     "LiquidAI/LFM2.5-VL-450M": (
         "the rows' 'image' fields are read as pictures: for LiquidAI/LFM2.5-VL-450M litetune "
@@ -2337,19 +2338,13 @@ LLM_AUDIO_ROWS_FOR = "rows with an 'audio' are read as audio clips for --base-mo
     s.model for s in AUDIO_SPECS
 )
 
-AUDIO_IGNORED = (
-    "{count} row(s) carry an 'audio', which this split leaves out: " + LLM_AUDIO_ROWS_FOR + ", "
-    "and this run named {model}. The split prepare wrote carries no audio clip and each row is "
-    "trained as its text alone, as before litetune read audio clips"
-)
-
-# EmbeddingGemma 2's rows are a text or a picture (`embedding_tune`): an `audio`
-# is not one of its fields, and its split is written without it.
-AUDIO_IGNORED_EMBEDDING = (
-    "{count} row(s) carry an 'audio', which this split leaves out: "
-    + EMBEDDING_MODEL
-    + " rows are a text or a picture, and "
+# As `IMAGES_NOT_READ`, for clips: every model, an embedding model's included.
+AUDIO_NOT_READ = (
+    "{count} row(s) carry an 'audio', and {model} is not a model litetune trains on audio "
+    "clips: "
     + LLM_AUDIO_ROWS_FOR
+    + ". Trained as their text alone, the rows would teach answers to clips the model never "
+    "hears; drop the 'audio' from those rows, or name one of those models"
 )
 
 AUDIO_WITHOUT_A_MODEL = (
@@ -2368,12 +2363,6 @@ AUDIO_FOR_ANOTHER_ID_OF = (
 
 AUDIO_FOR_ANOTHER_ID = AUDIO_FOR_ANOTHER_ID_OF.replace("{audio_model}", AUDIO_MODEL)
 
-# Gemma 4 31B takes pictures and no audio: its config.json's `audio_config` is null.
-AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO = (
-    "{count} row(s) carry an 'audio', and {model} takes no audio clip: its config.json's "
-    "audio_config is null, and " + LLM_AUDIO_ROWS_FOR + ". Drop the 'audio' from those rows, or "
-    "name one of those models"
-)
 
 LLM_AUDIO_READ = (
     "the rows' 'audio' fields are read as audio clips: for " + AUDIO_MODEL + " litetune 0.10.4 "
@@ -4694,8 +4683,8 @@ def _prepare(
     embedding = is_embedding_model(request.base_model)
     # Image rows exist on two paths: EmbeddingGemma 2's, where the picture is
     # the row's state, and Gemma 4 E2B's, where it comes with the prompt
-    # (`llm_images`). For every other model an `image` key is a field like any
-    # other, ignored as it always was, and the report says so.
+    # (`llm_images`). For every other model a row with an `image` is refused
+    # (`IMAGES_NOT_READ`).
     objects = read_objects(request.data, images=embedding)
     if embedding:
         refuse_image_and_prompt(request.data, objects)
@@ -4719,44 +4708,26 @@ def _prepare(
         raise PrepareError(
             IMAGES_FOR_ANOTHER_ID_OF.format(model=request.base_model, image_model=kin.model)
         )
-    # Audio rows exist on one path, Gemma 4 E2B's (`llm_audio`); for every other
-    # model an `audio` key is ignored as it always was, and the report says so.
+    if ignored_images:
+        raise PrepareError(IMAGES_NOT_READ.format(count=ignored_images, model=request.base_model))
+    # Audio rows exist on one path, Gemma 4's and Bolt's (`llm_audio`); for every other model a
+    # row with an `audio` is refused (`AUDIO_NOT_READ`).
     llm_audio = (
         not embedding
         and is_audio_model(request.base_model)
         and any(has_audio(obj) for _, obj in objects)
     )
     ignored_audio = 0 if llm_audio else sum(1 for _, obj in objects if has_audio(obj))
-    if ignored_audio and embedding:
-        ignored_note = AUDIO_IGNORED_EMBEDDING.format(count=ignored_audio)
-    else:
-        ignored_note = AUDIO_IGNORED.format(
-            count=ignored_audio, model=request.base_model or "no model"
-        )
     if ignored_audio and request.base_model is None:
         raise PrepareError(AUDIO_WITHOUT_A_MODEL.format(count=ignored_audio))
-    if ignored_audio and not embedding and picture_spec is GEMMA4_31B:
-        # Trained as text alone, these rows would teach the model answers to clips it never
-        # heard.
-        raise PrepareError(
-            AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO.format(count=ignored_audio, model=GEMMA4_31B.model)
-        )
     if ignored_audio and (audio_kin := audio_family_spec(request.base_model)) is not None:
         raise PrepareError(
             AUDIO_FOR_ANOTHER_ID_OF.format(model=request.base_model, audio_model=audio_kin.model)
         )
+    if ignored_audio:
+        raise PrepareError(AUDIO_NOT_READ.format(count=ignored_audio, model=request.base_model))
     if llm_audio:
         refuse_mixed_media(request.data, objects)
-    for lineno, obj in objects:
-        # `_refuse_prompt` lets an empty prompt through beside a picture or a
-        # clip; one this model does not read leaves the row asking nothing.
-        read = (has_image(obj) and (llm_images or embedding)) or (has_audio(obj) and llm_audio)
-        if isinstance(obj.get("prompt"), str) and not obj["prompt"].strip() and not read:
-            raise PrepareError(
-                f"{request.data}:{lineno}: the prompt is empty, and the picture or clip this row "
-                f"gives is not read for {request.base_model or 'no model'}, so the row asks "
-                "nothing"
-            )
     context_length = _context_length_for(request, image_mode)
     decision: DecisionProfile | None = None
     image_stats: ImageStats | None = None
@@ -4999,16 +4970,10 @@ def _prepare(
         refuse_tokenizer_specials(rows, request.data, request.tokens, result)
     if image_stats is not None and image_stats.duplicate_rows:
         result.limitation(IMAGE_DUPLICATES.format(count=image_stats.duplicate_rows))
-    if ignored_images:
-        result.limitation(
-            IMAGES_IGNORED.format(count=ignored_images, model=request.base_model or "no model")
-        )
     if llm_images:
         result.limitation(llm_images_read(spec))
         if request.tokens is not None:
             result.limitation(llm_image_lengths(spec))
-    if ignored_audio:
-        result.limitation(ignored_note)
     if audio_stats is not None:
         audio_spec = audio_spec_for(request.base_model)
         result.limitation(llm_audio_read(audio_spec.model if audio_spec else AUDIO_MODEL))
