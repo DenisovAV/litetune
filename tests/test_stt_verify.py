@@ -44,11 +44,14 @@ class StagedToolchain(FakeSttToolchain):
     errors: dict[str, str] = field(default_factory=dict)
     faults: dict[str, BaseException] = field(default_factory=dict)
     timeouts: list[int] = field(default_factory=list)
+    # The `env=` each script was started with, by script name.
+    script_envs: dict[str, Any] = field(default_factory=dict)
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if len(args) >= 2 and args[1] != "-c":
             script = Path(args[1]).name
             self.timeouts.append(timeout)
+            self.script_envs[script] = kwargs.get("env")
             if script in self.faults:
                 raise self.faults[script]
             proc = super().__call__(args, timeout, **kwargs)
@@ -194,6 +197,31 @@ def test_an_onnx_candidate_runs_on_the_provider_it_was_built_for(
     spec = _spec(staged, "candidate.py")
     assert spec["provider"] == (provider or "cpu")
     assert spec["prompt_text"] == PROMPT_TEXT
+
+
+@pytest.mark.parametrize("provider", [None, "cuda", "webgpu"])
+def test_only_a_cuda_candidate_is_shown_the_cuda_libraries(
+    staged, tmp_path, monkeypatch, provider
+):
+    asked: list[envs.StageEnv] = []
+
+    def libraries(env: envs.StageEnv) -> str:
+        asked.append(env)
+        return "/env/nvidia/cublas/lib"
+
+    monkeypatch.setattr(stt_verify.onnx_verify, "cuda_library_path", libraries)
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, provider)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    backend = "cpu" if provider is None else "gpu"
+    assert _run(folder, tuned, backend=backend).status == "passed"
+    if provider == "cuda":
+        assert asked == [envs.ONNX_RUNTIME_CUDA]
+        assert staged.script_envs["candidate.py"] == {"LD_LIBRARY_PATH": "/env/nvidia/cublas/lib"}
+    else:
+        assert asked == []
+        assert staged.script_envs["candidate.py"] is None
+    assert staged.script_envs["reference.py"] is None
 
 
 def test_rows_keep_their_own_language_and_a_mixed_split_is_noted(staged, tmp_path):

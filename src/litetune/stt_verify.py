@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, stt_dataset
+from litetune import envs, onnx_verify, stt_dataset
 from litetune.checks import Check, Outcome
 from litetune.events import EventStream
 from litetune.metrics import COST_RESOLVED
@@ -371,7 +371,13 @@ def _record(folder: Path) -> dict[str, Any]:
 
 
 def _run_script(
-    env: envs.StageEnv, work: Path, name: str, source: str, spec: dict[str, Any], timeout: int
+    env: envs.StageEnv,
+    work: Path,
+    name: str,
+    source: str,
+    spec: dict[str, Any],
+    timeout: int,
+    library_path: str | None = None,
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str] | None, str | None]:
     script, spec_path, result_path = (
         work / f"{name}.py",
@@ -381,7 +387,11 @@ def _run_script(
     script.write_text(source, encoding="utf-8")
     spec_path.write_text(json.dumps({**spec, "result_out": str(result_path)}), encoding="utf-8")
     try:
-        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        proc = env.run(
+            ["python", str(script), str(spec_path)],
+            timeout=timeout,
+            env={"LD_LIBRARY_PATH": library_path} if library_path else None,
+        )
     except subprocess.TimeoutExpired:
         return {}, None, f"no result after {timeout}s (timeout)"
     except OSError as exc:
@@ -591,7 +601,12 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             return finish("failed_harness")
         events.note(f"decoding {len(rows)} clips with {folder} on {request.backend}")
         started = time.perf_counter()
-        cand, proc, failed = _run_script(env, work, "candidate", source, spec, request.timeout_s)
+        # onnxruntime-genai-cuda opens libcublasLt.so.13 by name, from the nvidia-* wheels in its
+        # environment only when LD_LIBRARY_PATH names them (`onnx_verify.cuda_library_path`).
+        library_path = onnx_verify.cuda_library_path(env) if env is envs.ONNX_RUNTIME_CUDA else None
+        cand, proc, failed = _run_script(
+            env, work, "candidate", source, spec, request.timeout_s, library_path
+        )
         if failed or proc is None or proc.returncode != 0 or cand.get("stage") != "done":
             why = (
                 failed
