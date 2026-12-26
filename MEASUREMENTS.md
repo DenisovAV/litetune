@@ -4160,7 +4160,7 @@ This embedding run's numbers for the default `crossFit` differ from
 384-wide vectors, CLS pooling and normalisation as its `modules.json` declares) with
 EmbeddingGemma 2's recipe and decider prefix, then `convert litertlm` and `convert onnx` in fp32,
 fp16, int8 and int4, and `verify` of every file on a Mac's CPU and GPU. Measured 2026-12-25 on
-an Apple M5 Pro (18 cores, 64 GB) from branch `feat/embed-bge-small` of litetune, on the same
+an Apple M5 Pro (18 cores, 64 GB), on the same
 banking77 split as *litetune end to end* above: 9,158 training and 2,617 held-out rows, 77
 labels, the decider's prefix on every text. `tune` and `verify`'s reference ran in float32 on the
 Mac's GPU (MPS), `convert`'s reference in float32 on the CPU, with torch 2.15.0, transformers

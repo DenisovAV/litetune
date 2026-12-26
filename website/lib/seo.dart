@@ -180,11 +180,12 @@ final String kModelsDescription =
 /// What the cards say: a decider fine-tuned, as a .litertlm (EmbeddingGemma
 /// 2 written into Google's, bge-small-en-v1.5 exported) or an ONNX graph
 /// (bge-small-en-v1.5), run on a CPU and a GPU, and EmbeddingGemma 2 on a
-/// Qualcomm NPU (MEASUREMENTS.md, the sections of the two models).
+/// Qualcomm NPU (MEASUREMENTS.md, the sections of the two models). The
+/// description names only what both have run on, CPU and GPU, to fit 155.
 final String kEmbeddingsDescription =
     '${_list(_families(EmbeddingModels.measured))} fine-tuned as on-device '
     'deciders, as a .litertlm or an ONNX graph, and checked against float on '
-    'CPU, GPU and NPU.';
+    'CPU and GPU.';
 
 /// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
 /// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
