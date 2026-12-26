@@ -174,18 +174,19 @@ class PhoneRow:
         after_thought = None
         if isinstance(bench, dict):
             turns = bench.get("prefill")
-            if isinstance(turns, list) and turns:
-                counts = tuple(t.get("tokens") if isinstance(t, dict) else None for t in turns)
-            if counts and all(_int(c) for c in counts):
+            found: list[Any] = [
+                t.get("tokens") if isinstance(t, dict) else None
+                for t in (turns if isinstance(turns, list) else [])
+            ]
+            if found and all(_int(c) for c in found):
+                counts = tuple(found)
                 if len(counts) > 1 and _thought(reply):
                     after_thought = counts[-1]
                     prefill_tokens = sum(counts[:-1])
                 else:
                     prefill_tokens = sum(counts)
-            else:
-                counts = ()
-                if bench_error is None:
-                    bench_error = f"the benchmark names no prefill count: {str(bench)[:200]}"
+            elif bench_error is None:
+                bench_error = f"the benchmark names no prefill count: {str(bench)[:200]}"
         elif bench_error is None and row.get("conversation_error") is None:
             bench_error = "the runner wrote no benchmark"
 

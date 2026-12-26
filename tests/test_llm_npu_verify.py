@@ -314,6 +314,50 @@ def test_an_empty_channel_is_no_thought(phone, tmp_path):
     assert {(r.prefill_tokens, r.after_thought) for r in rows} == {(44, None)}
 
 
+def _row(**over: Any) -> dict[str, Any]:
+    return {"index": 0, "rendered": "r", "ids": [1, 2], "reply": None, "ms": 1.0, **over}
+
+
+@pytest.mark.parametrize(
+    "prefill",
+    [
+        [],
+        [{"tps": 1.0}, {"tokens": 5}],
+        [{"tokens": None}, {"tokens": 5}],
+        [{"tokens": True}, {"tokens": 5}],
+        [{"tokens": "128"}, {"tokens": 5}],
+        [5, {"tokens": 5}],
+        {"tokens": 5},
+        None,
+    ],
+)
+def test_a_prefill_turn_without_a_count_is_said_and_no_other_turn_stands_in(prefill):
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark={"prefill": prefill}), {})
+    assert row.prefill_tokens is None and row.prefill_turns == ()
+    assert row.benchmark_error and "names no prefill count" in row.benchmark_error
+
+
+def test_a_prefill_turn_of_no_tokens_is_a_count():
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark={"prefill": [{"tokens": 0}]}), {})
+    assert row.prefill_tokens == 0 and row.benchmark_error is None
+
+
+def test_the_turn_after_the_thought_is_the_last_one():
+    reply = json.dumps({"role": "assistant", "content": "x", "channels": {"thought": "t"}})
+    turns = [{"tokens": 41}, {"tokens": 3}, {"tokens": 5}]
+    row = llm_npu_verify.PhoneRow.read(0, _row(reply=reply, benchmark={"prefill": turns}), {})
+    assert (row.prefill_tokens, row.prefill_turns, row.after_thought) == (44, (41, 3, 5), 5)
+
+
+def test_the_runners_own_benchmark_error_is_kept():
+    row = llm_npu_verify.PhoneRow.read(
+        0, _row(benchmark={"prefill": []}, benchmark_error="get_benchmark_info failed"), {}
+    )
+    assert row.benchmark_error == "get_benchmark_info failed"
+    row = llm_npu_verify.PhoneRow.read(0, _row(benchmark=None, conversation_error="no memory"), {})
+    assert row.benchmark_error is None and row.prefill_tokens is None
+
+
 @pytest.mark.parametrize("later", [None, "5", {"tps": 1.0}, "garbage"])
 def test_a_later_turn_without_a_count_is_said(phone, tmp_path, later):
     phone.reply_for = _thinking
