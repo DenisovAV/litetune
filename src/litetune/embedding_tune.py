@@ -1790,9 +1790,11 @@ def pictures_in_both(train: Sequence[LabelledImage], heldout: Sequence[LabelledI
 
 
 def texts_in_both(train: Sequence[LabelledText], heldout: Sequence[LabelledText]) -> list[str]:
-    """The texts both splits hold, sorted: the held-out accuracy would score a state the model
-    was trained on. As given, character for character."""
-    return sorted({row.text for row in train} & {row.text for row in heldout})
+    """The sha256 of each text both splits hold, sorted: the held-out accuracy would score a
+    state the model was trained on. Compared as given, character for character, and named by
+    digest, as a picture is, so that a refusal carries no row's text."""
+    both = {row.text for row in train} & {row.text for row in heldout}
+    return sorted(hashlib.sha256(text.encode("utf-8")).hexdigest() for text in both)
 
 
 def groups_in_both(train: Sequence[LabelledImage], heldout: Sequence[LabelledImage]) -> list[str]:
@@ -2831,7 +2833,7 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
         if both := texts_in_both(train, heldout):
             raise EmbeddingTuneError(
                 f"{where or request.data}: {len(both)} text(s) are in both training and held-out "
-                f"({', '.join(map(repr, both[:3]))})"
+                f"(sha256 {', '.join(both[:3])})"
             )
         return _Checked(decision, modality, train, heldout, labels_for(decision, train))
     if request.vision_tokens is None:

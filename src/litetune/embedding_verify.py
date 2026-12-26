@@ -2881,7 +2881,7 @@ def verify_embedding(
         return refuse(
             ROWS_CHECK,
             f"{len(both)} text(s) are in both the training split {job.train_path} and the "
-            f"held-out split {job.heldout} ({', '.join(map(repr, both[:3]))}); the decider "
+            f"held-out split {job.heldout} (sha256 {', '.join(both[:3])}); the decider "
             "would be scored on states it was fitted on. Split them with prepare",
         )
     if record.train_sha256 is not None and record.train_sha256 != train_sha256:
