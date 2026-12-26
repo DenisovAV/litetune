@@ -6786,7 +6786,17 @@ NVIDIA A100 under Linux.
 
 | file | bytes | float reference | file | cost of conversion (paired) |
 |---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 3 of 300 answers empty after decoding |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9333 | 0.9200 | +0.0133 ±0.0160, 6 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,339,334 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
 | fp16 ONNX folder, CUDA on an A100 | 11,271,873,046 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,385,767 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,602,455 | 0.9333 | 0.9333 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
+
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on audio clips and was not scored:
+3 of 300 answers were empty after decoding.
 
 ### Gemma 4 E4B on beans and Speech Commands
 
