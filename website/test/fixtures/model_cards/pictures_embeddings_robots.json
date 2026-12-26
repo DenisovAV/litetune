@@ -130,6 +130,26 @@
         "models--nvidia--GR00T-N1.7-3B"
       ],
       "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
+    },
+    "BAAI/bge-small-en-v1.5": {
+      "revision": "5c38ec7c",
+      "license": "mit",
+      "licence": "MIT License",
+      "card": [
+        "| Model Name |  Dimension | Sequence Length |",
+        "| [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) |  384 | 512 |",
+        "|  [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) |   English |",
+        "version 1.5 with more reasonable similarity distribution",
+        "`bge-large-*`(short for BAAI General Embedding)",
+        "FlagEmbedding is licensed under the [MIT License](https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE)."
+      ],
+      "config": [
+        "\"BertModel\"",
+        "\"hidden_size\": 384",
+        "\"num_hidden_layers\": 12",
+        "\"max_position_embeddings\": 512"
+      ],
+      "licence_link": "https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE"
     }
   }
 }

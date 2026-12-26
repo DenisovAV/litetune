@@ -7,9 +7,10 @@
 /// table at build time ([readmeMatrix]), the one place the repository says
 /// what each path accepts, so a page cannot drift from it; its tool-call row
 /// from the README's sentence under that table ([kToolCallSlugs], which
-/// `capabilities_test.dart` checks against the sentence). EmbeddingGemma 2
-/// and the robot policies have no row there: theirs are what
-/// `docs/models.md` says of them, under the headings it links.
+/// `capabilities_test.dart` checks against the sentence). The embedding
+/// models and the robot policies have no row there: theirs are what
+/// `docs/models.md` and `docs/formats.md` say of them, under the headings
+/// they link.
 library;
 
 import 'measured_cards.dart';
@@ -211,22 +212,54 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
   );
 }
 
-/// EmbeddingGemma 2's block, from `docs/models.md`'s section on it and
-/// `docs/tasks.md`'s on its decisions.
-Capabilities _embedding(MeasuredRun run) => (
+/// An embedding model's block, from `docs/models.md`'s section on it and
+/// `docs/formats.md`'s on its files. Refused for a card with no block here,
+/// so a third embedding model cannot inherit another's.
+Capabilities _embedding(MeasuredRun run) => switch (run.slug) {
+  'embeddinggemma-2' => _embeddingGemma2(run),
+  'bge-small-en-v1-5' => _bgeSmall(run),
+  _ => throw StateError(
+    'capabilities.dart has no block for the embedding model ${run.slug}',
+  ),
+};
+
+const _embeddingTunes =
+    '/docs/tasks#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options';
+
+/// EmbeddingGemma 2: grafted into Google's file, int4 or int8
+/// (`docs/models.md`, *convert litertlm*), refused by `convert onnx`
+/// (`docs/formats.md`), and compiled for a Qualcomm or an Intel NPU from the
+/// int8 graft (`docs/formats.md`, *EmbeddingGemma 2 on NPUs*).
+Capabilities _embeddingGemma2(MeasuredRun run) => (
   rows: [
     (
       label: 'How it tunes',
       value:
           'a fixed recipe of its own, for decisions among your options; '
           '`--method` is refused',
-      link:
-          '/docs/tasks#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options',
+      link: _embeddingTunes,
     ),
     (
       label: 'Converts to',
-      value: 'a `.litertlm` file for LiteRT-LM',
+      value:
+          "a `.litertlm` file for LiteRT-LM, written into Google's own; "
+          '`convert onnx` refuses it',
       link: '/docs/models#embeddinggemma-2-an-embedding-model',
+    ),
+    (
+      label: 'Precisions',
+      value: "int4 (the default, Google's size) · int8 (`--weights int8`)",
+      link: '/docs/models#embeddinggemma-2-an-embedding-model',
+    ),
+    (
+      label: 'Qualcomm NPU',
+      value: 'yes, `convert litertlm --npu`, from the int8 file',
+      link: '/docs/formats#embeddinggemma-2-on-npus',
+    ),
+    (
+      label: 'Intel NPU',
+      value: 'yes, `convert litertlm --npu PTL` or `LNL`, from the int8 file',
+      link: '/docs/formats#embeddinggemma-2-on-npus',
     ),
     (
       label: 'Tunes on',
@@ -244,6 +277,59 @@ Capabilities _embedding(MeasuredRun run) => (
   commandsNote:
       'On your own rows and the options they choose among, as '
       '`docs/models.md` writes it.',
+);
+
+/// bge-small-en-v1.5: EmbeddingGemma 2's recipe, then the checkpoint itself
+/// exported as a `.litertlm` and an ONNX graph in four precisions, no NPU
+/// file (`docs/models.md`, *bge-small-en-v1.5*).
+Capabilities _bgeSmall(MeasuredRun run) => (
+  rows: [
+    (
+      label: 'How it tunes',
+      value:
+          "EmbeddingGemma 2's fixed recipe, for decisions among your "
+          'options; `--method` is refused',
+      link: _embeddingTunes,
+    ),
+    (
+      label: 'Converts to',
+      value:
+          'a `.litertlm` file for LiteRT-LM, and an ONNX graph for ONNX '
+          'Runtime',
+      link: '/docs/formats#an-embedding-model-exported-bge-small-en-v15',
+    ),
+    (
+      label: 'Precisions',
+      value:
+          'fp32 · fp16 · int8 · int4 (by GPTQ in the `.litertlm`, rounded '
+          'to nearest in ONNX)',
+      link: '/docs/formats#an-embedding-model-exported-bge-small-en-v15',
+    ),
+    (
+      label: 'Qualcomm NPU',
+      value: 'not for this model',
+      link:
+          '/docs/models#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint',
+    ),
+    (
+      label: 'Tunes on',
+      value: 'Text',
+      link:
+          '/docs/models#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint',
+    ),
+  ],
+  commands:
+      'litetune prepare --data rows.jsonl --questions questions.json \\\n'
+      '    --output-dir data --context-length 128 \\\n'
+      '    --base-model ${run.hubId} --tokenizer ${run.hubId}\n'
+      'litetune tune --model ${run.hubId} --data data/train.jsonl \\\n'
+      '    --decision data/decision.json --output-dir tuned\n'
+      'litetune convert litertlm --model tuned/model --output-dir artifacts\n'
+      'litetune convert onnx --model tuned/model --output-dir onnx',
+  commandsNote:
+      'On your own rows and the options they choose among, as '
+      '`docs/models.md` writes it; each `convert` writes all four '
+      'precisions.',
 );
 
 /// A robot policy's block, from `docs/models.md`'s section on it and

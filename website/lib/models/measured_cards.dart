@@ -51,7 +51,8 @@ typedef MeasuredRun = ({
 /// What the code takes, not what a run measured: a language model is
 /// [litertLm] by `convert litertlm` and [onnx] by `convert onnx` where
 /// `onnx_convert.SIZES` names it (`measured_cards_test.dart` reads that
-/// table); EmbeddingGemma 2 is a .litertlm; a robot policy is [litert] by
+/// table); EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 a .litertlm
+/// and [onnx] (`embedding_models.ConvertPath.EXPORT`); a robot policy is [litert] by
 /// `convert litertlm` and [onnx] by `convert onnx`.
 enum ModelFormat {
   litertLm('LiteRT-LM'),
@@ -330,7 +331,8 @@ enum ModelFamily {
   smolvlm('SmolVLM'),
   internvl('InternVL'),
   smolvla('SmolVLA'),
-  groot('GR00T');
+  groot('GR00T'),
+  bge('BGE');
 
   const ModelFamily(this.label);
 
@@ -354,6 +356,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('bge', bge),
     ]) {
       if (first.startsWith(prefix)) return family;
     }
@@ -398,25 +401,31 @@ enum ModelFamily {
 typedef RanOn = ({RunTarget target, String anchor});
 
 /// The runtime a [RunTarget] names, as a page says it: LiteRT-LM runs a
-/// language model's and EmbeddingGemma 2's `.litertlm`, ONNX Runtime GenAI a
-/// language model's ONNX folder. A robot policy's files are a plain LiteRT
+/// language model's and an embedding model's `.litertlm`, ONNX Runtime GenAI
+/// a language model's ONNX folder. A robot policy's files are a plain LiteRT
 /// model and an ONNX graph, so on its page the same two read as LiteRT and
-/// ONNX Runtime ([labelFor]).
+/// ONNX Runtime; an embedding model's ONNX file is one graph onnxruntime
+/// itself runs (bge-small-en-v1.5's `verify`), so its ONNX reads as ONNX
+/// Runtime too ([labelFor]).
 enum RunRuntime {
   litert('LiteRT-LM', 'LiteRT'),
   onnx('ONNX Runtime GenAI', 'ONNX Runtime');
 
   const RunRuntime(this.label, this.policyLabel);
 
-  /// Its name beside a language model or an embedding model.
+  /// Its name beside a language model, and an embedding model's `.litertlm`.
   final String label;
 
-  /// Its name beside a robot policy.
+  /// Its name beside a robot policy, and an embedding model's ONNX graph.
   final String policyLabel;
 
-  /// Its name beside [run]: a robot policy is converted to [ModelFormat.litert].
-  String labelFor(MeasuredRun run) =>
-      run.formats.contains(ModelFormat.litert) ? policyLabel : label;
+  /// Its name beside [run]: a robot policy is converted to [ModelFormat.litert],
+  /// an embedding model gives a [ModelOutput.vector].
+  String labelFor(MeasuredRun run) {
+    if (run.formats.contains(ModelFormat.litert)) return policyLabel;
+    if (this == onnx && run.output == ModelOutput.vector) return policyLabel;
+    return label;
+  }
 }
 
 /// Where a panel says a checkpoint has run: a runtime and a device, named

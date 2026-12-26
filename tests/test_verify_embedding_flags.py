@@ -98,6 +98,10 @@ def test_one_embedding_flag_on_another_checkpoint_is_refused_in_the_singular(tmp
     assert result.status is Status.FAILED_HARNESS
     (check,) = _failed_checks(result)
     assert "--with-base does not apply here" in check["detail"]
+    assert (
+        "`tune --model` wrote for an embedding model (google/embeddinggemma-2, "
+        "BAAI/bge-small-en-v1.5)"
+    ) in check["detail"]
 
 
 def test_several_embedding_flags_on_another_checkpoint_are_refused_in_the_plural(tmp_path):

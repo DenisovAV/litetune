@@ -67,8 +67,8 @@ String llmsTxt({
     // `tune.METHODS`, `tune.DELIVERIES`, `--quantized-base`; the embedding
     // recipe refuses `--method` (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes ${Tasks.tuning} '
-        '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 is a full fine-tune '
-        'with a fixed recipe; a SmolVLA or GR00T N1.7 policy trains through '
+        '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 and bge-small-en-v1.5 are '
+        'full fine-tunes with a fixed recipe; a SmolVLA or GR00T N1.7 policy trains through '
         'LeRobot, `--method full` (the default) or `--method lora`, merged.',
     '- Precisions (`--recipe`): ${Formats.precisions}.',
     '',

@@ -26,7 +26,9 @@ import '../../theme/brand.dart';
 /// in the language-model rows. The graph counts are the code's:
 /// `vla_groot.GRAPHS` is four (embed, vision, llm, head) and
 /// `vla_groot_onnx.GRAPHS` five (the head split into head_prefix and
-/// head_step).
+/// head_step). A bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX
+/// Runtime too (docs/formats.md, *An embedding model exported*), so the
+/// ONNX Runtime row names it.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
@@ -144,7 +146,8 @@ class Formats extends StatelessComponent {
   /// size is named (the ten LFM ones by count, the three picture models by
   /// name); tool calls for the families `models.wire_format_for` names a wire
   /// format for; the sixteen models MEASUREMENTS.md reports this path on, by
-  /// name only.
+  /// name only. A bge-small-en-v1.5 fine-tune is exported as an embedding
+  /// graph instead (docs/formats.md, *An embedding model exported*).
   /// `/llms.txt` says the same.
   static const onnx =
       'an ONNX Runtime GenAI folder per execution provider (CPU, CUDA, '
@@ -155,7 +158,9 @@ class Formats extends StatelessComponent {
       'their images, with tool calls for FunctionGemma, Qwen and LFM, '
       'measured on Gemma 3 270M, FunctionGemma, Qwen3 0.6B, Qwen2.5 0.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, LFM2.5 230M/350M/2.6B, LFM2 '
-      '700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B';
+      '700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B; and one '
+      'ONNX graph per precision, fp32 to int4, for a bge-small-en-v1.5 '
+      'fine-tune, measured on it';
 
   /// The families `convert litertlm` exports. `/llms.txt` lists the same line.
   static const models =
@@ -165,7 +170,7 @@ class Formats extends StatelessComponent {
       'LFM2.5 230M/350M/1.2B Instruct/1.2B Thinking/1.2B JP/1.2B '
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, LFM2.5 VL 450M, SmolVLM2 '
       '500M, InternVL3 1B, FunctionGemma, '
-      'EmbeddingGemma 2 as a '
+      'EmbeddingGemma 2 and bge-small-en-v1.5 as a '
       "decider, SmolVLA as a LiteRT file for LiteRT's CompiledModel, and "
       'GR00T N1.7 as four LiteRT graphs';
 
@@ -192,7 +197,8 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('model.onnx')]),
           Component.text(
             ' — a robot policy for ONNX Runtime: SmolVLA, one graph per '
-            'recipe; GR00T N1.7, five graphs per recipe',
+            'recipe; GR00T N1.7, five graphs per recipe; and a '
+            'bge-small-en-v1.5 fine-tune, one graph per precision',
           ),
         ]),
         _row('ONNX Runtime GenAI', [

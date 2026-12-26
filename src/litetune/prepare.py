@@ -71,6 +71,7 @@ from litetune.declarations import (
     tool_names,
 )
 from litetune.embedding_convert import BASE_MODEL as EMBEDDING_MODEL
+from litetune.embedding_models import family_of, is_embedding_model
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.images import (
@@ -391,23 +392,32 @@ def decision_model_limitation(model: str) -> str | None:
 
 
 EMBEDDING_NOT_A_DECISION = (
-    f"{EMBEDDING_MODEL} is trained by litetune on a decision only (`tune --decision`): its rows "
+    "{model} is trained by litetune on a decision only (`tune --decision`): its rows "
     "are states labelled with an option. These rows give completions or targets; pass "
     "--questions with rows of a state and a label"
 )
 EMBEDDING_TYPE_REFUSED = (
-    f"the decision is a {{kind}} question. {EMBEDDING_MODEL} is trained for a choice question "
-    "only: the text recipe was measured on that type, the image recipe follows the same rule, "
+    "the decision is a {kind} question. {model} is trained for a choice question "
+    "only: the text recipe was measured on that type, {image}"
     "and it is the one flutter_edge_ai's embedding decider answers"
 )
 EMBEDDING_NONE_OPTION_REFUSED = (
     "the decision has a none_option ({none!r}). The text recipe was measured on decisions "
-    "without one, the image recipe follows the same rule, and flutter_edge_ai's embedding "
+    "without one, {image}and flutter_edge_ai's embedding "
     "decider abstains by a threshold, not by an option; `tune` refuses it. Leave the "
     "none_option out of the decision, and its rows out of the split"
 )
+# Said of a family that takes pictures, whose image recipe holds the same rules.
+IMAGE_RECIPE_TOO = "the image recipe follows the same rule, "
+
+
+def _image_clause(model: str) -> str:
+    family = family_of(model)
+    return IMAGE_RECIPE_TOO if family is not None and "image" in family.modalities else ""
+
+
 EMBEDDING_LENGTHS = (
-    f"for {EMBEDDING_MODEL} each row is measured as `tune` embeds it: the decider's prefix and "
+    "for {model} each row is measured as `tune` embeds it: the decider's prefix and "
     "the state, without the decision's question and options, counted with the tokenizer's own "
     "special tokens, against the smaller of --context-length and the recipe's "
     "max_seq_length ({max_seq})"
@@ -445,12 +455,13 @@ def thin_options_note(train: Mapping[str, int], k: int) -> str | None:
     )
 
 
-def embedding_decision_refusal(decision: Decision) -> str | None:
-    """Why `decision` cannot be trained on google/embeddinggemma-2, or `None` when it can."""
+def embedding_decision_refusal(decision: Decision, model: str = EMBEDDING_MODEL) -> str | None:
+    """Why `decision` cannot be trained on the embedding model `model`, or `None` when it can."""
+    image = _image_clause(model)
     if decision.type != "choice":
-        return EMBEDDING_TYPE_REFUSED.format(kind=decision.type)
+        return EMBEDDING_TYPE_REFUSED.format(kind=decision.type, model=model, image=image)
     if decision.none_option is not None:
-        return EMBEDDING_NONE_OPTION_REFUSED.format(none=decision.none_option)
+        return EMBEDDING_NONE_OPTION_REFUSED.format(none=decision.none_option, image=image)
     return None
 
 
@@ -4172,14 +4183,16 @@ def _check_lengths(
     declarations its template renders, and `call_probe`, the call whose ending
     the template is asked for.
     """
-    embedding = request.base_model == EMBEDDING_MODEL
+    embedding = is_embedding_model(request.base_model)
     measured: list[LengthStats] = []
     window = context_length
     if embedding:
         from litetune.embedding_tune import RECIPE
 
         window = min(window, RECIPE.max_seq_length)
-        result.limitation(EMBEDDING_LENGTHS.format(max_seq=RECIPE.max_seq_length))
+        result.limitation(
+            EMBEDDING_LENGTHS.format(model=request.base_model, max_seq=RECIPE.max_seq_length)
+        )
     with guard(LENGTH_CHECK) as sink:
         if request.tokens is None:
             sink.append(
@@ -4272,7 +4285,7 @@ def _check_lengths(
             + (
                 "The embedding training script has no length check of its own: it sets "
                 "sentence-transformers' max_seq_length and embeds what that leaves. Pass "
-                f"--tokenizer {EMBEDDING_MODEL} to measure the rows"
+                f"--tokenizer {request.base_model} to measure the rows"
                 if embedding
                 else "`tune`'s training script measures the rendered sequence and refuses a row "
                 "over max_seq_length rather than truncating it, after the training environment "
@@ -4628,7 +4641,7 @@ def _prepare(
     wire = wire_format_for(request.base_model) if request.base_model else None
     # google/embeddinggemma-2 is no LLM family: it has no rule, and its rows
     # are embedded, not scored (`embedding_tune`).
-    embedding = request.base_model == EMBEDDING_MODEL
+    embedding = is_embedding_model(request.base_model)
     # Image rows exist on two paths: EmbeddingGemma 2's, where the picture is
     # the row's state, and Gemma 4 E2B's, where it comes with the prompt
     # (`llm_images`). For every other model an `image` key is a field like any
@@ -4637,6 +4650,11 @@ def _prepare(
     if embedding:
         refuse_image_and_prompt(request.data, objects)
     image_mode = embedding and rows_are_images(request.data, objects)
+    if image_mode and request.base_model != EMBEDDING_MODEL:
+        raise PrepareError(
+            f"{request.data} holds image rows, and {request.base_model} takes text only (its "
+            f"config.json has no vision_config); {IMAGE_ROWS_FOR}"
+        )
     picture_spec = picture_spec_for(request.base_model)
     llm_images = (
         not embedding and picture_spec is not None and any(has_image(obj) for _, obj in objects)
@@ -4752,7 +4770,11 @@ def _prepare(
             asked, questions_sha256, rows = read_decision_rows(
                 request.data, objects, request.questions
             )
-        if embedding and (refusal := embedding_decision_refusal(asked)) is not None:
+        if (
+            embedding
+            and request.base_model is not None
+            and (refusal := embedding_decision_refusal(asked, request.base_model)) is not None
+        ):
             raise PrepareError(refusal)
         if asked.mirror is not None and not image_mode:
             raise PrepareError(MIRROR_NEEDS_PICTURES.format(model=EMBEDDING_MODEL))
@@ -4770,7 +4792,7 @@ def _prepare(
         )
     else:
         if embedding:
-            raise PrepareError(EMBEDDING_NOT_A_DECISION)
+            raise PrepareError(EMBEDDING_NOT_A_DECISION.format(model=request.base_model))
         if request.calibration_fraction is not None or request.calibration_size is not None:
             raise PrepareError(
                 "a calibration split is set aside for decision rows only, and these rows are not "

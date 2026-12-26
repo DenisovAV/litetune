@@ -39,7 +39,7 @@ void main() {
   setUpAll(Jaspr.initializeApp);
 
   test(
-    'every card has a family, the owner\'s eight, SmolVLM and InternVL, and no other',
+    'every card has a family, the owner\'s eight, SmolVLM, InternVL and BGE, and no other',
     () {
       final families = {for (final run in _all) ModelFamily.of(run)};
       expect(families, ModelFamily.values.toSet());
@@ -61,6 +61,7 @@ void main() {
           'InternVL',
           'SmolVLA',
           'GR00T',
+          'BGE',
         ],
       );
     },

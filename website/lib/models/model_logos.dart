@@ -101,6 +101,15 @@ enum ModelLogo {
     source:
         'assets/minicpm_logo.png of https://github.com/OpenBMB/MiniCPM, '
         'the logo its README opens with',
+  ),
+  baai(
+    name: 'BAAI',
+    file: 'baai.png',
+    width: 64,
+    height: 64,
+    source:
+        'the avatar of the BAAI organization on Hugging Face, '
+        'https://huggingface.co/BAAI',
   );
 
   const ModelLogo({
@@ -150,6 +159,7 @@ enum ModelLogo {
       'opengvlab' => internVl,
       'ibm-granite' => granite,
       'openbmb' => miniCpm,
+      'baai' => baai,
       _ => throw StateError('no logo for ${run.hubId}'),
     };
   }

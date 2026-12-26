@@ -215,6 +215,11 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-10-27',
   ),
+  'bge-small-en-v15-a-decider-fine-tuned-and-exported': (
+    models: ['bge-small-en-v1-5'],
+    docs: null,
+    date: '2026-12-25',
+  ),
   'embeddinggemma-2-on-a-qualcomm-npu': (
     models: ['embeddinggemma-2'],
     docs: null,

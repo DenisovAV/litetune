@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:jaspr/server.dart';
 
 import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/hero.dart';
@@ -6,11 +9,37 @@ import 'package:litetune_website/landing/sections/runtimes.dart';
 import 'package:litetune_website/landing/sections/what_it_does.dart';
 import 'package:litetune_website/landing/sections/where_to_run.dart';
 import 'package:litetune_website/landing/sections/why_it_exists.dart';
+import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'the ONNX Runtime row names every embedding model with an ONNX graph',
+    () async {
+      // An exported embedding model's `convert onnx` writes a `model.onnx` for
+      // ONNX Runtime, as a robot policy's does (docs/formats.md, *An embedding
+      // model exported*), not an ONNX Runtime GenAI folder.
+      Jaspr.initializeApp();
+      final html = utf8
+          .decode(
+            (await renderComponent(const Formats(), standalone: true)).body,
+          )
+          .replaceAll(RegExp('<[^>]+>'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ');
+      final row = RegExp(
+        r'ONNX Runtime model\.onnx (.*?) ONNX Runtime GenAI',
+      ).firstMatch(html);
+      expect(row, isNotNull, reason: 'no ONNX Runtime row on the home page');
+      for (final run in EmbeddingModels.measured) {
+        if (!run.formats.contains(ModelFormat.onnx)) continue;
+        expect(row![1], contains(run.name), reason: run.name);
+      }
+    },
+  );
+
   test('both runtimes are named wherever the output is described', () {
     final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
     expect(names, [
@@ -133,7 +162,7 @@ void main() {
     'the landing page counts the cards on /models rather than listing them',
     () {
       expect(WhyItExists.teaser, contains('25 language models'));
-      expect(WhyItExists.teaser, contains('1 embedding model and'));
+      expect(WhyItExists.teaser, contains('2 embedding models and'));
       expect(WhyItExists.teaser, contains('2 robot policies,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));

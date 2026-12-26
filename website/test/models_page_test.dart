@@ -1,8 +1,8 @@
 // The embeddings half of `/models`: the same card as the language-model half,
 // and a note under it. What numerals it still has -- a sample size, a SoC, a
 // precision -- have to be ones a reader can find in the files the page says
-// they come from, so this checks every one against the EmbeddingGemma 2
-// sections of MEASUREMENTS.md and docs/ -- scoped to those sections,
+// they come from, so this checks every one against the sections of
+// MEASUREMENTS.md and docs/ that name an embedding model -- scoped to those sections,
 // because "somewhere in a 2,500-line file" is a bar any plausible number
 // clears.
 import 'dart:io';
@@ -128,11 +128,28 @@ void main() {
   final docsSource = [
     for (final doc in docs) _sectionsNaming(doc, 'EmbeddingGemma 2'),
   ].join('\n');
+  // bge-small-en-v1.5's sections: its own in MEASUREMENTS.md and those of
+  // docs/ whose heading names it.
+  final bgeSource = [
+    for (final text in [measurements, ...docs])
+      _sectionsNaming(text, 'bge-small-en-v1.5'),
+  ].join('\n');
+  if (!bgeSource.contains('## bge-small-en-v1.5: a decider fine-tuned')) {
+    throw StateError('MEASUREMENTS.md has no bge-small-en-v1.5 section');
+  }
   if (!docsSource.contains('### Decisions on EmbeddingGemma 2')) {
     throw StateError('docs/tasks.md has no EmbeddingGemma 2 decider section');
   }
   final source = _normalise(
-    [measurementsSource, npu, mac, pictures, gpu, docsSource].join('\n'),
+    [
+      measurementsSource,
+      npu,
+      mac,
+      pictures,
+      gpu,
+      docsSource,
+      bgeSource,
+    ].join('\n'),
   );
 
   test('the picture card names every measured host and backend', () {
@@ -162,8 +179,8 @@ void main() {
           source,
           contains(token),
           reason:
-              '"$token" in "$text" is in neither the EmbeddingGemma 2 sections '
-              'of MEASUREMENTS.md nor those of docs/',
+              '"$token" in "$text" is in none of the embedding models\' '
+              'sections of MEASUREMENTS.md and docs/',
         );
       }
     }
@@ -177,7 +194,7 @@ void main() {
       expect(run.what, matches(RegExp(r'^\d+(\.\d+)?[MB]\b')));
       final revision = run.revision;
       if (revision != null) {
-        expect(measurementsSource, contains(revision));
+        expect([measurementsSource, bgeSource].join('\n'), contains(revision));
       }
     }
   });

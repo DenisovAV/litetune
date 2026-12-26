@@ -444,6 +444,89 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
     ],
     headline: "int8 (10-shot decider): −0.0002, intervals up to ±0.0021",
   ),
+  "bge-small-en-v1-5": (
+    about:
+        "bge-small-en-v1.5 is the small English model of BGE, short for BAAI General Embedding, at version 1.5, which its card describes as having a more reasonable similarity distribution. It maps a text of up to 512 tokens to a 384-dimensional vector. It is a BERT encoder, BertModel, with 12 layers and a hidden size of 384.",
+    licence: (
+      name: "MIT License",
+      link: "https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE",
+    ),
+    tasks: [
+      (
+        text:
+            "Fine-tuned on banking77 intent classification (77 labels) over 9,158 training rows and exported from the checkpoint itself, the float32 fine-tune's 10-shot centroid decider scored 0.8929 on 2,617 held-out rows. Each cost is the range of five draws of the decider's examples.",
+        sources: ["bge-small-en-v15-a-decider-fine-tuned-and-exported"],
+        rows: [
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.8929",
+            cost: "0.0000 to +0.0031",
+            verdict: CostVerdict.loss,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro GPU",
+            precision: "int8",
+            float: "0.8929",
+            cost: "−0.0008 to +0.0004",
+            verdict: CostVerdict.noise,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int4, GPTQ",
+            float: "0.8929",
+            cost: "+0.0004 to +0.0057",
+            verdict: CostVerdict.loss,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro GPU",
+            precision: "int4, GPTQ",
+            float: "0.8929",
+            cost: "0.0000 to +0.0061",
+            verdict: CostVerdict.loss,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.8929",
+            cost: "−0.0008 to +0.0004",
+            verdict: CostVerdict.noise,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, WebGPU on the Apple M5 Pro GPU",
+            precision: "int8",
+            float: "0.8929",
+            cost: "−0.0004 to +0.0008",
+            verdict: CostVerdict.noise,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, Apple M5 Pro CPU",
+            precision: "int4, rounded to nearest",
+            float: "0.8929",
+            cost: "−0.0011 to +0.0046",
+            verdict: CostVerdict.loss,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, WebGPU on the Apple M5 Pro GPU",
+            precision: "int4, rounded to nearest",
+            float: "0.8929",
+            cost: "−0.0011 to +0.0046",
+            verdict: CostVerdict.loss,
+            source: "bge-small-en-v15-a-decider-fine-tuned-and-exported",
+          ),
+        ],
+      ),
+    ],
+    headline:
+        "int8 (10-shot decider): −0.0008 to +0.0004, intervals up to ±0.0018",
+  ),
   "smolvla": (
     about:
         "SmolVLA is a compact, efficient vision-language-action model, and this checkpoint is a policy trained with LeRobot from lerobot/smolvla_base on the lerobot/libero dataset. It takes two camera images of 256×256 pixels, a robot state of 8 values and a language instruction, and returns a chunk of 50 actions of 7 values each. Its config builds it on HuggingFaceTB/SmolVLM2-500M-Video-Instruct, of which it keeps 16 layers.",

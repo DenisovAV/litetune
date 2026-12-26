@@ -113,9 +113,9 @@ const String kMeasurementsTitle =
 /// ("What four bits cost") but the NPU files are int8, so a recipe beside a
 /// backend would claim a run that was not made. The robot policies are named
 /// by what was measured on them, task success in LIBERO. Granite 4.1, LFM2,
-/// LFM2.5 and the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) are
-/// measured too and left out: naming them as well takes the description past
-/// 155 characters.
+/// LFM2.5, the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) and
+/// bge-small-en-v1.5 are measured too and left out: naming them as well takes
+/// the description past 155 characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
     'conversion for LiteRT-LM and ONNX, and VLA task success, with '
@@ -125,7 +125,7 @@ const String kModelsTitle =
     'Gemma, Qwen and other LLMs for LiteRT-LM and ONNX — litetune';
 
 const String kEmbeddingsTitle =
-    'Fine-tune EmbeddingGemma 2 for on-device use — litetune';
+    'On-device EmbeddingGemma 2 and BGE fine-tunes — litetune';
 
 const String kRobotsTitle =
     'Robot policies (VLA) for LiteRT and ONNX — litetune';
@@ -177,13 +177,15 @@ String _list(List<String> items) => items.length < 2
 final String kModelsDescription =
     '${_list(_families(LlmModels.measured))}, checked against float.';
 
-/// What the one card says: a decider fine-tuned on text or on images,
-/// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
-/// NPU (MEASUREMENTS.md, the EmbeddingGemma 2 sections).
+/// What the cards say: a decider fine-tuned, as a .litertlm (EmbeddingGemma
+/// 2 written into Google's, bge-small-en-v1.5 exported) or an ONNX graph
+/// (bge-small-en-v1.5), run on a CPU and a GPU, and EmbeddingGemma 2 on a
+/// Qualcomm NPU (MEASUREMENTS.md, the sections of the two models). The
+/// description names only what both have run on, CPU and GPU, to fit 155.
 final String kEmbeddingsDescription =
-    '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
-    'decider on text or images, written into a .litertlm and checked '
-    'against float on CPU, GPU and NPU.';
+    '${_list(_families(EmbeddingModels.measured))} fine-tuned as on-device '
+    'deciders, as a .litertlm or an ONNX graph, and checked against float on '
+    'CPU and GPU.';
 
 /// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
 /// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
@@ -294,9 +296,9 @@ const Map<String, String> kDocsDescriptions = {
       'what prepare checks, the held-out split, and LeRobot datasets split by '
       'episode.',
   'models':
-      'Which language models each litetune path accepts, EmbeddingGemma 2, '
-      'SmolVLA and GR00T N1.7 robot policies, and rows with a picture or an '
-      'audio clip.',
+      'Which language models each litetune path accepts, the embedding '
+      'models, SmolVLA and GR00T N1.7 robot policies, and rows with a picture '
+      'or an audio clip.',
   'tasks':
       'How to tune (full, LoRA, QLoRA, a LoRA file) and what the model does: '
       'prompt to completion, JSON by a schema, tool calls, decisions, robot '

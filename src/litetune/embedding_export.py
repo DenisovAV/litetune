@@ -116,6 +116,12 @@ from litetune.storage import hash_file
 logger = logging.getLogger(__name__)
 
 EMBEDDING_CONVERT_SCHEMA = "litetune.convert-embedding/1"
+# The report's `kind` for an exported family's file (`embedding_encoder`), written from the
+# checkpoint itself rather than grafted into Google's.
+EXPORT_KIND = "export"
+# Its ONNX graph's output, the sentence embedding: the name flutter_edge_ai's ONNX embedding
+# backend reads first (`flutter_edge_ai_onnx/lib/src/embedding/ort_client.dart:101-109`).
+ONNX_OUTPUT = "sentence_embedding"
 
 # The revision of `GOOGLE_REPO` the graft was built and measured on
 # (MEASUREMENTS.md, "EmbeddingGemma 2: the graft"). The file fetched at it is checked against

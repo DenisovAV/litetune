@@ -14,8 +14,8 @@
 //
 // As a cross-check against litetune's own code, a model litetune trains on
 // pictures (`llm_images.PICTURE_SPECS`) or sound (`llm_audio.AUDIO_MODEL`),
-// and what EmbeddingGemma 2 is tuned on (`embedding_tune.MODALITIES`), must be
-// among what the card says the model takes.
+// and what each embedding family is tuned on (its `modalities` in
+// `embedding_models.py`), must be among what the card says the model takes.
 //
 // Gives: for a robot policy, actions, read from the outputs its converter
 // declares apart from its inputs. For a language model (text) and an embedding
@@ -101,17 +101,33 @@ String _specModel(String images, String name) {
   return value!;
 }
 
-/// `MODALITIES` of `embedding_tune.py`.
-List<String> _embeddingModalities() {
-  final match = RegExp(
-    r'^MODALITIES: tuple\[str, \.\.\.\] = \(([^)]*)\)',
-    multiLine: true,
-  ).firstMatch(_source('embedding_tune.py'));
-  _require(match != null, 'embedding_tune.py has no MODALITIES');
-  return [
-    for (final m in RegExp(r'"([^"]+)"').allMatches(match!.group(1)!))
-      m.group(1)!,
-  ];
+/// Each embedding family's `modalities` in `embedding_models.py`, by its
+/// `model`: what litetune tunes that family on.
+Map<String, List<String>> _embeddingModalities() {
+  final families = RegExp(
+    r'= EmbeddingFamily\(([\s\S]*?)\n\)',
+  ).allMatches(_source('embedding_models.py'));
+  final out = <String, List<String>>{};
+  for (final family in families) {
+    final body = family.group(1)!;
+    final model = RegExp(
+      r'^\s*model="([^"]+)",',
+      multiLine: true,
+    ).firstMatch(body)?.group(1);
+    final modalities = RegExp(
+      r'^\s*modalities=\(([^)]*)\)',
+      multiLine: true,
+    ).firstMatch(body)?.group(1);
+    _require(
+      model != null && modalities != null,
+      'an EmbeddingFamily in embedding_models.py names no model or modalities',
+    );
+    out[model!] = [
+      for (final m in RegExp(r'"([^"]+)"').allMatches(modalities!)) m.group(1)!,
+    ];
+  }
+  _require(out.isNotEmpty, 'embedding_models.py has no EmbeddingFamily');
+  return out;
 }
 
 /// The input and output names of a robot policy's converted graph, read
@@ -272,7 +288,9 @@ void main() {
     expect(specs, isNotEmpty);
     expect(specs.values, contains('google/gemma-4-E2B-it'));
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
-    expect(modalities, contains('text'));
+    for (final run in EmbeddingModels.measured) {
+      expect(modalities[run.hubId], contains('text'), reason: run.hubId);
+    }
     for (final run in RobotModels.measured) {
       expect(_policyInputs(run), isNotEmpty, reason: run.name);
       expect(_policyOutputs(run), isNotEmpty, reason: run.name);
@@ -333,10 +351,11 @@ void main() {
       }
     }
     for (final run in EmbeddingModels.measured) {
-      if (modalities.contains('image')) {
+      final tuned = modalities[run.hubId] ?? const <String>[];
+      if (tuned.contains('image')) {
         expect(run.inputs, contains(ModelInput.images), reason: run.name);
       }
-      if (modalities.contains('audio')) {
+      if (tuned.contains('audio')) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
       }
     }
@@ -364,6 +383,7 @@ void main() {
       'SmolVLM2 500M': ModelType.vlm,
       'InternVL3 1B': ModelType.vlm,
       'EmbeddingGemma 2': ModelType.multimodalEmbedding,
+      'bge-small-en-v1.5': ModelType.embedding,
       'SmolVLA LIBERO': ModelType.vla,
       'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
     });

@@ -2,7 +2,7 @@
 
 Besides [text in, text out](#text-in-text-out), three tasks get more from litetune: [structured output](#structured-output-json-by-a-schema), a JSON value a schema describes; a tool-calling model whose tools the runtime renders; and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
-included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+included, or on an embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, where abstaining is the app's
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). The last section is not a language model:
@@ -616,6 +616,11 @@ the input and answers with the option whose examples' centroid is nearest; any
 embedding model can serve it. litetune fine-tunes
 EmbeddingGemma 2 for it, and the file it writes is what the app loads
 ([EmbeddingGemma 2: an embedding model](models.md#embeddinggemma-2-an-embedding-model)).
+It fine-tunes `BAAI/bge-small-en-v1.5` the same way and exports it as a `.litertlm` or an
+ONNX folder
+([bge-small-en-v1.5](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint));
+the measurements below are EmbeddingGemma 2's, and bge-small-en-v1.5's are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported).
 
 In the app:
 
@@ -644,7 +649,7 @@ gates on every request answered, which is
 `calibration: const EmbeddingDeciderCalibration.none()`, and reports the
 `crossFit` abstention beside it, ungated, for options without a description.
 
-Every int4 file is the same size and is named `model.litertlm`, so two
+Every EmbeddingGemma 2 int4 file is the same size, and every file is named `model.litertlm` (`model.onnx`), so two
 fine-tunes are told apart only by their bytes: give the decider an
 `embedderId` that changes with the file, the same one to `loadDecider` for a
 saved decider, and rename the file before shipping more than one.

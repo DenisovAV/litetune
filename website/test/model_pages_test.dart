@@ -196,9 +196,26 @@ void main() {
       }
     });
 
-    test('EmbeddingGemma 2 is a .litertlm, a robot policy LiteRT and ONNX', () {
+    test('EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 and a robot '
+        'policy also ONNX', () {
+      // `embedding_models.py`: a GRAFT family converts to a .litertlm only, an
+      // EXPORT family (`embedding_encoder.FORMATS`) to a .litertlm and ONNX.
+      final source = File(
+        '${root.path}/src/litetune/embedding_models.py',
+      ).readAsStringSync();
+      final kinds = {
+        for (final family in RegExp(
+          r'= EmbeddingFamily\(([\s\S]*?)\n\)',
+        ).allMatches(source))
+          RegExp(r'model="([^"]+)",').firstMatch(family.group(1)!)!.group(1)!:
+              RegExp(r'convert=(\w+),').firstMatch(family.group(1)!)!.group(1)!,
+      };
       for (final run in EmbeddingModels.measured) {
-        expect(run.formats, [ModelFormat.litertLm]);
+        expect(run.formats, switch (kinds[run.hubId]) {
+          'GRAFT' => [ModelFormat.litertLm],
+          'EXPORT' => [ModelFormat.litertLm, ModelFormat.onnx],
+          final kind => throw StateError('${run.hubId}: convert=$kind'),
+        }, reason: run.hubId);
       }
       for (final run in RobotModels.measured) {
         expect(run.formats, [ModelFormat.litert, ModelFormat.onnx]);
