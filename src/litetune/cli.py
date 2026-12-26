@@ -1983,6 +1983,13 @@ def summarise(manifest: dict) -> list[str]:
         )
         if constrained.get("held_all") is False:
             lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
+        effect = _mapping(constrained.get("constraint_effect"))
+        change = effect.get("value")
+        if effect.get("resolved") is True and isinstance(change, int | float) and change < 0:
+            lines.append(
+                f"  {'':<9}  loses {_num(-change)} ±{_num(effect.get('ci95'))} of exact match "
+                "against the same model unconstrained"
+            )
     elif constrained.get("applicable") is False:
         reason = str(constrained.get("reason")).removeprefix("not applicable: ")
         lines.append(f"  constrained to the schema: not applicable — {reason}")

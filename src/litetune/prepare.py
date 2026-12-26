@@ -1677,6 +1677,13 @@ def _rows_from(
             # other is a second answer that could disagree with the target.
             spelled = structured.render(target.value, target.schema)
             if obj["completion"] != spelled:
+                if obj["completion"] == structured.render_spaced(target.value, target.schema):
+                    raise PrepareError(
+                        f"{path}:{lineno}: the 'completion' is spelled as `prepare` wrote it up to "
+                        "0.13.1, with a space after each comma and colon, which LiteRT-LM cannot "
+                        "write on every tokenizer when it holds the reply to the schema. Prepare "
+                        "again from the raw rows, and train the split it writes"
+                    )
                 raise PrepareError(
                     f"{path}:{lineno}: a structured-output row's answer is its 'target', and "
                     "this one also gives a 'completion' that is not the target as litetune "
@@ -3922,6 +3929,7 @@ class PrepareResult:
                 {
                     "structured_output": {
                         "schema_sha256": self.structured_output.schema_sha256,
+                        "spelling": structured.COMPACT,
                         "scorer": structured.SCORER,
                     }
                 }

@@ -78,8 +78,13 @@ for any text task: litetune does not put the schema into it.
   target the schema rejects. It refuses schema rows with pictures or audio
   clips, beside `--declarations`, and read as decisions (labels, or
   `--questions`); `tune` refuses the same three. It writes the
-  completion from the target: one JSON value, keys in the order the schema's
-  `properties` lists them, so every row is spelled one way. `tune` records the
+  completion from the target: one JSON value, no space after a comma or a colon,
+  keys in the order the schema's `properties` lists them, so every row is spelled one way.
+  That is the one spelling LiteRT-LM's constraint accepts on every tokenizer
+  ([In your app](apps.md#structured-output)); a split 0.13.1 or earlier wrote,
+  with spaces, is refused by `tune`, and `verify` still reads one. `prepare.json`
+  and the checkpoint's `litetune.json` record the spelling, and the bundle's
+  contract states the one the model was trained on. `tune` records the
   schema's digest beside the checkpoint, and `verify` refuses held-out rows that
   give another schema.
 - **`verify`** scores the rows with `json-schema`, chosen by the rows; a text
@@ -110,9 +115,14 @@ for any text task: litetune does not put the schema into it.
   (a leaked special token, a degenerate repetition), fail the check
   `constrained run held the schema`; a run that does not complete, including
   one that exits non-zero or is killed after writing every reply, leaves it
-  `could_not_check`, with the reason. Neither decides the status: the
-  constrained run is never gated, and the unconstrained measurement, its
-  attribution and its gate stand. It is LiteRT-LM's only: an ONNX folder, an
+  `could_not_check`, with the reason. Neither decides the status. A reply can
+  hold the schema and lose its values — all `null`, where the fields are
+  nullable — so one thing about the constrained run is gated, with no flag: a
+  resolved loss of exact match against the unconstrained run
+  (`constraint_effect`) fails the check `no resolved loss under the constraint`
+  and ends the run `failed_gate`, quoting the first reply that went from right to
+  wrong. A loss the split does not resolve passes. The unconstrained measurement,
+  its attribution and its gate stand beside it. The constrained run is LiteRT-LM's only: an ONNX folder, an
   NPU file and a `prerendered` split are scored `json-schema` unconstrained,
   and the manifest records the constrained run as not applicable, with why.
 - **`bundle`** and `bundle --lora-file` write the schema, its digest, the scorer
