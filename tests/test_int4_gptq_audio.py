@@ -51,7 +51,7 @@ def _clip_rows(tmp_path, rows=1, text=False):
     return data
 
 
-def _spec_of(tmp_path, model, data):
+def _spec_of(tmp_path, model, data, **kwargs):
     work = tmp_path / "work"
     with pytest.raises(AssertionError, match="the GPTQ script ran"):
         int4_gptq.run_gptq(
@@ -62,6 +62,7 @@ def _spec_of(tmp_path, model, data):
             rendering={},
             untie_head=False,
             timeout=None,
+            **kwargs,
         )
     return json.loads((work / "gptq_spec.json").read_text(encoding="utf-8"))
 
@@ -101,6 +102,33 @@ def test_an_audio_checkpoint_is_not_calibrated_on_text_rows(tmp_path):
     assert weights.unfinished
     assert "was trained on audio clips, and the calibration rows" in weights.reason
     assert not (tmp_path / "work").exists()
+
+
+def test_an_audio_checkpoint_is_not_calibrated_on_rows_with_pictures_and_no_clips(tmp_path):
+    model = _checkpoint(tmp_path)
+    data = tmp_path / "elsewhere" / "rows.jsonl"
+    picture = data.parent / "images" / "a.png"
+    picture.parent.mkdir(parents=True)
+    picture.write_bytes(b"not a clip")
+    row = {
+        "prompt": "p",
+        "completion": "c",
+        "image": "images/a.png",
+        "image_sha256": hashlib.sha256(picture.read_bytes()).hexdigest(),
+    }
+    data.write_text((json.dumps(row) + "\n") * 20, encoding="utf-8")
+    weights = _run(tmp_path, model, data)
+    assert weights.unfinished
+    assert "was trained on audio clips, and the calibration rows" in weights.reason
+    assert "carry none" in weights.reason
+
+
+def test_an_audio_checkpoint_never_asks_for_rows_of_its_own(tmp_path):
+    # Even where self-calibration may top up a short file, an audio checkpoint's rows are never
+    # topped up with text the model writes, as a picture checkpoint's are not.
+    model = _checkpoint(tmp_path)
+    gptq = _spec_of(tmp_path, model, _clip_rows(tmp_path), may_generate=True)
+    assert gptq["generate"] is None
 
 
 def test_an_audio_checkpoint_is_not_calibrated_on_rows_it_writes_itself(tmp_path):

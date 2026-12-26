@@ -5,10 +5,10 @@ only. mobius v0.2.0 (`envs.ONNX_MOBIUS`, commit `MOBIUS_COMMIT`) writes the fold
 onnxruntime-genai 0.20.0 loads as `"type": "gemma4"`: `decoder/`, `embedding/`,
 `vision_encoder/` and, for a checkpoint whose `config.json` has an `audio_config`,
 `audio_encoder/`, each a `model.onnx` with its data, and the processors the runtime reads a
-picture (`IMAGE_PROCESSOR`) and an audio clip (`AUDIO_PROCESSOR`) with. A spike on tiny random
-Gemma 4 E2B- and 31B-shaped checkpoints built that way matched transformers' fp32 logits to float
-rounding on text, a picture and an audio clip (2026-12-24, `allmod-onnx/REPORT.md` in the
-lora_project scratch tree).
+picture (`IMAGE_PROCESSOR`) and an audio clip (`AUDIO_PROCESSOR`) with. Gemma 4 E2B and E4B and
+Nemotron 3.5 Bolt E2B and E4B, tuned on pictures and on audio clips and built that way, are
+measured against their float checkpoints in MEASUREMENTS.md, *Gemma 4 and Nemotron 3.5 Bolt
+tuned on pictures and audio clips*.
 
 What this module adds to mobius' folder, each checked by reading it back:
 
@@ -327,6 +327,11 @@ def audio_processor_problem(folder: Path, checkpoint: Path) -> str | None:
     rate = theirs.get("sampling_rate")
     if not isinstance(rate, int | float) or isinstance(rate, bool) or rate <= 0:
         raise ValueError("the checkpoint's feature_extractor names no sampling_rate")
+    missing = [n for n in (*_LOG_MEL.values(), "frame_length", "hop_length") if n not in theirs]
+    if missing:
+        # Where the checkpoint names no value, transformers and the runtime each take their own
+        # default, which nothing here compares.
+        raise ValueError(f"the checkpoint's feature_extractor names no {', '.join(missing)}")
     wanted: dict[str, Any] = {ours: theirs.get(name) for ours, name in _LOG_MEL.items()}
     for ours, name in (("frame_length_ms", "frame_length"), ("hop_length_ms", "hop_length")):
         samples = theirs.get(name)
@@ -339,8 +344,9 @@ def audio_processor_problem(folder: Path, checkpoint: Path) -> str | None:
 
 
 def share_buffer(folder: Path) -> bool | None:
-    """genai_config.json's `search.past_present_share_buffer`, or None where it names none."""
-    value = (read_config(folder).get("search") or {}).get("past_present_share_buffer")
+    """genai_config.json's `search.past_present_share_buffer`: False where it names none, the
+    runtime's default (`config.h:950` in onnxruntime-genai 0.20.0), None where it is not a bool."""
+    value = (read_config(folder).get("search") or {}).get("past_present_share_buffer", False)
     return value if isinstance(value, bool) else None
 
 
@@ -353,6 +359,10 @@ REWIND_LIMITATION: Final = (
     "past_present_share_buffer false), and onnxruntime-genai 0.20.0's Generator.rewind_to "
     "stops on such a folder (dynamic_kv_cache.cpp:49-50): an app that edits its history must "
     "start a new generator. verify starts one per row and never rewinds"
+)
+REWIND_UNREAD: Final = (
+    "genai_config.json's search.past_present_share_buffer could not be read, so whether "
+    "onnxruntime-genai 0.20.0's Generator.rewind_to works on this folder is not known"
 )
 TOWERS_FLOAT: Final = (
     "the vision{audio} tower{s} stay{verb} in float at every recipe ({dtype}); a .litertlm "

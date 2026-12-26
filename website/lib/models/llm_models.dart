@@ -577,7 +577,9 @@ class LlmModels extends StatelessComponent {
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
       output: ModelOutput.text,
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, 600 held-out rows of text and 300 each of '
+          'pictures and clips',
       what:
           "About 8B parameters, the larger size of Gemma 4 E2B's family. It "
           'takes the same export flags with its own LiteRT-LM template, and '

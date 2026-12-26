@@ -4399,8 +4399,8 @@ ONNX_EXPORT = StageEnv(
 # with, onnxruntime's quantizer for int8 and int4, and torchvision and Pillow for transformers'
 # Gemma4Processor, which the media check compares the runtime's processor with. Its own, so that
 # ONNX_EXPORT stays the environment its measured families were built in. These are the versions
-# a spike built and ran tiny Gemma 4 E2B- and 31B-shaped folders with (2026-12-24,
-# `allmod-onnx/REPORT.md` in the lora_project scratch tree): torch 2.15.0 there, not ONNX_EXPORT's
+# the folders in MEASUREMENTS.md, *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio
+# clips*, were built with: torch 2.15.0 there, not ONNX_EXPORT's
 # 2.16.0, which was not run with mobius. mobius-onnx 0.2.0 is not on PyPI (its releases stop at
 # 0.1.0, read 2026-12-24): its tag's commit archive is installed, checked by sha256 as the NPU
 # source distributions are (`MOBIUS_ARCHIVE_URL`, `MOBIUS_ARCHIVE_SHA256`), and the pin's wheel

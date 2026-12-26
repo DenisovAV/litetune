@@ -349,6 +349,20 @@ def test_the_audio_features_are_held_to_the_checkpoint_s(tmp_path):
     assert "hop_length_ms 10.0 (the checkpoint's: 20.0)" in said
 
 
+def test_a_feature_setting_the_checkpoint_does_not_name_cannot_be_compared(tmp_path):
+    # Both sides leaving preemphasis out is not a match: transformers and the runtime would each
+    # take their own default, which nothing compares.
+    folder = _folder(tmp_path)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir(exist_ok=True)
+    without = {k: v for k, v in FEATURE_EXTRACTOR.items() if k != "preemphasis"}
+    (checkpoint / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": without}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="names no preemphasis"):
+        onnx_mobius.audio_processor_problem(folder, checkpoint)
+
+
 # -- the chat template -------------------------------------------------------------------------
 
 
@@ -742,11 +756,24 @@ def test_each_gemma_4_model_s_record_says_what_this_path_measured_of_it():
         said = onnx_convert.FAMILIES[spec.family]
         assert section in said and "was not measured through verify" not in said, spec.model
         assert "int4-tuned was not measured" in said
+    # E2B's audio folders were measured at every precision, as the others' were.
     assert (
-        "Speech Commands clips, 300 held-out rows: fp16 with CUDA"
+        onnx_convert._GEMMA4_EVERY_PRECISION
         in (onnx_convert.FAMILIES[llm_images.GEMMA4_E2B.family])
     )
     assert (
         "was not measured through verify on this path"
         in (onnx_convert.FAMILIES[llm_images.GEMMA4_31B.family])
     )
+
+
+def test_a_folder_naming_no_shared_buffer_has_the_runtime_s_default_false(tmp_path):
+    # onnxruntime-genai 0.20.0 defaults search.past_present_share_buffer to false (config.h:950),
+    # so a folder naming none cannot rewind, as one naming false cannot.
+    folder = _folder(tmp_path)
+    _edit(folder, lambda c: c.setdefault("search", {}).pop("past_present_share_buffer", None))
+    assert onnx_mobius.share_buffer(folder) is False
+    _edit(folder, lambda c: c["search"].update(past_present_share_buffer="yes"))
+    assert onnx_mobius.share_buffer(folder) is None
+    _edit(folder, lambda c: c["search"].update(past_present_share_buffer=True))
+    assert onnx_mobius.share_buffer(folder) is True

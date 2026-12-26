@@ -2740,8 +2740,10 @@ verifies ran on LiteRT-LM 0.21.0's CPU backend.
 
 Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
 [Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
-GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the
-text of its rows, and the tuning fits on the same text, without the pictures:
+GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrated on the
+text of its rows, and the tuning fit on the same text, without the pictures; from the release
+after 0.13.2 its GPTQ calibrates on the pictures
+([Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips](#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)):
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
 |---|---|---|---|---|---|---|---|

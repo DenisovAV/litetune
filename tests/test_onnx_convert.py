@@ -932,6 +932,16 @@ def test_a_section_naming_no_graph_opens_no_session(tmp_path):
     assert onnx_convert.provider_of(folder) == "cuda"
 
 
+def test_a_section_without_its_own_options_opens_on_the_decoders(tmp_path):
+    # onnxruntime-genai 0.20.0 gives a vision, embedding or speech section without
+    # session_options the decoder's (`models/multi_modal.cpp:82,88,93`).
+    config = _sessions(decoder=[{"cuda": {}}])
+    config["model"]["vision"] = {"filename": "vision.onnx"}
+    folder = _genai(tmp_path, config)
+    assert onnx_convert.session_providers(folder) == {"decoder": "cuda", "vision": "cuda"}
+    assert onnx_convert.provider_of(folder) == "cuda"
+
+
 def test_a_folder_without_genai_config_has_no_provider(tmp_path):
     assert onnx_convert.provider_of(tmp_path) is None
 
@@ -2684,6 +2694,34 @@ def test_the_twin_names_no_provider_and_links_every_other_file(tmp_path):
     atexit.unregister(namespace["_remove_twin"])
     namespace["_remove_twin"](str(twin))
     assert not twin.exists()
+
+
+def test_the_twin_hard_links_a_subfolder_file_by_file_where_links_are_refused(
+    tmp_path, monkeypatch
+):
+    # A mobius folder keeps its graphs in subfolders; where os.symlink is refused (Windows
+    # without Developer Mode) a folder cannot be hard-linked, so its files are, one by one.
+    folder = tmp_path / "f"
+    (folder / "decoder").mkdir(parents=True)
+    (folder / "decoder" / "model.onnx").write_bytes(b"decoder")
+    cuda = {"filename": "x.onnx", "session_options": {"provider_options": [{"cuda": {}}]}}
+    config = {"model": {"decoder": cuda, "vision": cuda}}
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    namespace: dict[str, Any] = {}
+    exec("import json, os, sys\n" + onnx_convert.CPU_CONFIG_SOURCE, namespace)  # noqa: S102
+
+    def refused(*args: Any, **kwargs: Any) -> None:
+        raise OSError("symbolic links are not allowed")
+
+    monkeypatch.setattr(os, "symlink", refused)
+    twin = Path(namespace["cpu_folder"](str(folder)))
+    linked = twin / "decoder" / "model.onnx"
+    assert linked.read_bytes() == b"decoder"
+    assert linked.stat().st_ino == (folder / "decoder" / "model.onnx").stat().st_ino
+    import atexit
+
+    atexit.unregister(namespace["_remove_twin"])
+    namespace["_remove_twin"](str(twin))
 
 
 def test_a_processor_the_rewrite_left_unstraight_fails(run, tmp_path, monkeypatch):

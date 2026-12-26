@@ -419,9 +419,10 @@ class Size:
 # What mobius builds into Gemma 4's `embedding/` graph beside the token tables, from the float
 # checkpoint: the per-layer projection, which it quantizes at 8 bits as it does a table, and that
 # projection's norm (`models/gemma4.py:91-96` and `_compute_per_layer_inputs` at
-# `onnx_mobius.MOBIUS_COMMIT`). int4-tuned's GPTQ leaves the projection off its grid and the
-# tuning leaves the norm untuned, so that the student computes them as the file does; the
-# tuned-weights writer reads the decoder graph only.
+# `onnx_mobius.MOBIUS_COMMIT`). int4-tuned's GPTQ leaves the projection off its int4 grid and
+# the tuning leaves the norm untuned, since the tuned-weights writer reads the decoder graph only:
+# the student computes the projection from its float weights, where the file's `embedding/`
+# graph computes it from 8-bit ones.
 GEMMA4_EMBEDDING_GRAPH: Final = ("per_layer_model_projection", "per_layer_projection_norm")
 
 SIZES: Final[tuple[Size, ...]] = (
@@ -562,11 +563,7 @@ _GEMMA4_EVERY_PRECISION: Final = (
 )
 GEMMA4_MEASURED: Final[Mapping[str, str]] = MappingProxyType(
     {
-        llm_images.GEMMA4_E2B.model: (
-            "tuned on beans pictures, 300 held-out rows: fp32, int8 and int4 folders on the CPU "
-            "and fp16 with CUDA on an NVIDIA A100; tuned on Speech Commands clips, 300 held-out "
-            "rows: fp16 with CUDA"
-        ),
+        llm_images.GEMMA4_E2B.model: _GEMMA4_EVERY_PRECISION,
         llm_images.GEMMA4_E4B.model: _GEMMA4_EVERY_PRECISION,
         llm_images.BOLT_E2B.model: _GEMMA4_EVERY_PRECISION,
         llm_images.BOLT_E4B.model: _GEMMA4_EVERY_PRECISION,
@@ -3457,9 +3454,14 @@ def _mobius_limitations(folder: Path, export: OnnxExport, exporter: MobiusPath) 
     try:
         shared = onnx_mobius.share_buffer(folder)
     except (OSError, ValueError):
+        logger.warning(
+            "genai_config.json in %s was not read for its KV cache", folder, exc_info=True
+        )
         shared = None
     if shared is False:
         out.append(onnx_mobius.REWIND_LIMITATION)
+    elif shared is None:
+        out.append(onnx_mobius.REWIND_UNREAD)
     return out
 
 
@@ -3647,7 +3649,11 @@ def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
             # A section naming no graph opens no session: the speech block `convert onnx`
             # writes for a model that takes no audio (`onnx_mobius.edit_genai_config`).
             continue
-        options = _section_options(model.get(name, {}))
+        if name != "decoder" and isinstance(section, dict) and "session_options" not in section:
+            # The runtime opens a section without its own options on the decoder's
+            # (`models/multi_modal.cpp:82,88,93` in onnxruntime-genai 0.20.0).
+            section = model.get("decoder", {})
+        options = _section_options({} if section is None else section)
         if options is None:
             return None
         out[name] = options
@@ -3842,10 +3848,17 @@ def cpu_folder(folder):
     for name in os.listdir(source):
         if name == "genai_config.json":
             continue
+        src, dst = os.path.join(source, name), os.path.join(twin, name)
         try:
-            os.symlink(os.path.join(source, name), os.path.join(twin, name))
+            os.symlink(src, dst, target_is_directory=os.path.isdir(src))
         except OSError:
-            os.link(os.path.join(source, name), os.path.join(twin, name))
+            # Where links are not allowed (Windows without Developer Mode), hard links: a
+            # file's, and a subfolder's files one by one (a mobius folder's decoder/, embedding/
+            # and encoders), since a folder cannot be hard-linked.
+            if os.path.isdir(src):
+                _shutil.copytree(src, dst, copy_function=os.link)
+            else:
+                os.link(src, dst)
     for name in named:
         model[name]["session_options"]["provider_options"] = []
     with open(os.path.join(twin, "genai_config.json"), "w", encoding="utf-8") as f:
