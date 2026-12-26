@@ -2601,6 +2601,109 @@ def test_another_familys_tokenizer_is_left_as_the_builder_wrote_it(run, tmp_path
     assert data == _minicpm5_tokenizer()
 
 
+# LiquidAI/LFM2.5-230M's decoder as published, and a vocabulary to show nothing else moves.
+LFM_DECODER = {
+    "type": "Sequence",
+    "decoders": [
+        {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True}
+    ],
+}
+
+
+# google/gemma-3-270m-it's: three decoders in order, which do not reduce to one.
+GEMMA3_DECODER = {
+    "type": "Sequence",
+    "decoders": [{"type": "Replace"}, {"type": "ByteFallback"}, {"type": "Fuse"}],
+}
+
+
+def _lfm_tokenizer() -> dict[str, Any]:
+    return {"model": {"type": "BPE", "vocab": {"Ġ": 0, "a": 1}}, "decoder": LFM_DECODER}
+
+
+def test_a_one_decoder_sequence_is_written_as_that_decoder_and_nothing_else_changes():
+    data = _lfm_tokenizer()
+    out = onnx_convert.unwrapped_decoder(data)
+    assert out is not None
+    assert out["decoder"] == LFM_DECODER["decoders"][0]
+    out["decoder"] = LFM_DECODER
+    assert out == data
+    assert data == _lfm_tokenizer()  # the input is not edited in place
+
+
+@pytest.mark.parametrize(
+    "decoder",
+    [
+        {"type": "ByteLevel", "add_prefix_space": True},
+        GEMMA3_DECODER,
+        {"type": "Sequence", "decoders": []},
+        # Only a Sequence is unwrapped, whatever else carries a one-entry `decoders`.
+        {"type": "Fuse", "decoders": [{"type": "ByteLevel"}]},
+        # Only a ByteLevel inside it: unwrapping these would leave llguidance as unable to read
+        # them, and none was measured.
+        {"type": "Sequence", "decoders": [{"type": "Replace"}]},
+        {"type": "Sequence", "decoders": [LFM_DECODER]},
+        # A ByteLevel followed by another step is two steps, not one.
+        {"type": "Sequence", "decoders": [{"type": "ByteLevel"}, {"type": "Fuse"}]},
+        {"type": "Sequence", "decoders": ["ByteLevel"]},
+        {"type": "Sequence"},
+        None,
+    ],
+)
+def test_any_other_decoder_is_not_rewritten(decoder):
+    assert onnx_convert.unwrapped_decoder({"decoder": decoder}) is None
+
+
+def test_a_tokenizer_with_no_decoder_or_not_an_object_is_not_rewritten():
+    assert onnx_convert.unwrapped_decoder({"model": {}}) is None
+    assert onnx_convert.unwrapped_decoder([]) is None
+
+
+def test_an_lfm_folder_carries_its_decoder_unwrapped(run, tmp_path):
+    build = _vl_build()
+
+    def write(out: Path) -> None:
+        build(out)
+        (out / "tokenizer.json").write_text(json.dumps(_lfm_tokenizer()), encoding="utf-8")
+
+    run.on_build = write
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert result.family == "lfm2.5-vl"
+    for variant in ("cpu-fp32", "webgpu-fp32"):
+        assert _checks(result)[f"onnx tokenizer decoder {variant}"] == "passed"
+        data = json.loads((tmp_path / "out" / variant / "tokenizer.json").read_text("utf-8"))
+        assert data["decoder"] == LFM_DECODER["decoders"][0]
+        assert data["model"] == _lfm_tokenizer()["model"]
+
+
+def test_gemma_3s_decoder_is_left_as_the_builder_wrote_it(run, tmp_path):
+    data = {"model": {"type": "BPE"}, "decoder": GEMMA3_DECODER}
+    run.on_build = lambda out: (out / "tokenizer.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert "onnx tokenizer decoder cpu-fp32" not in _checks(result)
+    written = json.loads((tmp_path / "out" / "cpu-fp32" / "tokenizer.json").read_text("utf-8"))
+    assert written == data
+
+
+def test_a_folder_with_no_tokenizer_json_is_published_without_a_decoder_check(run, tmp_path):
+    run.on_build = lambda out: (out / "tokenizer.json").unlink(missing_ok=True)
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED, _every(result)
+    assert not (tmp_path / "out" / "cpu-fp32" / "tokenizer.json").exists()
+    assert "onnx tokenizer decoder cpu-fp32" not in _checks(result)
+
+
+def test_a_folder_whose_tokenizer_cannot_be_read_is_not_published(run, tmp_path):
+    run.on_build = lambda out: (out / "tokenizer.json").write_text("{", encoding="utf-8")
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert _checks(result)["onnx tokenizer decoder cpu-fp32"] == "failed"
+    assert not (tmp_path / "out" / "cpu-fp32").exists()
+
+
 def test_granite_4_1_is_built_as_the_builder_routes_it(run, tmp_path):
     model = _checkpoint(tmp_path, None, config=GRANITE_CONFIG)
     result = run_onnx_export(_request(model, tmp_path, base_model="ibm-granite/granite-4.1-3b"))

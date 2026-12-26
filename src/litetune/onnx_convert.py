@@ -194,6 +194,39 @@ MINICPM5_WORDS: Final = (
 MINICPM5_WORDS_REWRITTEN: Final = MINICPM5_WORDS.replace(r"|\p{N}+|", r"|\p{N}{1,3}|", 1)
 TOKENIZER_REWRITE_FAMILIES: Final = frozenset({"minicpm5"})
 
+# LiquidAI's LFM2 and LFM2.5 tokenizer.json files (LFM2-700M, LFM2.5-230M, LFM2.5-350M,
+# LFM2.5-1.2B, LFM2.5-VL-450M and others; not LFM2.5-2.6B) write their decoder as a Sequence
+# holding one ByteLevel. onnxruntime-genai 0.20.0 hands tokenizer.json to llguidance when an
+# application constrains a reply (`set_guidance`, constrained_logits_processor.cpp:226-280), and
+# llguidance (94fa391, the commit 0.20.0 pins) recognises ByteLevel only as the top-level decoder
+# (parser/src/tokenizer_json.rs:43-72), so the Generator is refused with "can't determine
+# decoder type", naming the Sequence. A Sequence decodes by applying its decoders in order, so
+# one of one decodes as that one alone. Measured 2026-12-26 on LFM2.5-230M and LFM2-700M folders
+# (lora_project/measurements/2026-12-26-onnx-lfm-guidance/): every vocabulary id, 5,000 random id
+# sequences and 20,000 random texts decoded and encoded alike through onnxruntime-genai, and every
+# id and the 5,000 sequences through HF tokenizers; with the decoder unwrapped the constrained
+# Generator builds and accepts spaced JSON and a spaced enum value, as Qwen2.5-0.5B's does.
+DECODER_CHECK: Final = "onnx tokenizer decoder {recipe}"
+
+
+def unwrapped_decoder(data: Any) -> dict[str, Any] | None:
+    """`data`, a tokenizer.json, with a decoder that is a Sequence of exactly one ByteLevel
+    replaced by that ByteLevel, or None when its decoder is anything else: the one measured, and
+    the one llguidance reads only at the top level."""
+    if not isinstance(data, dict):
+        return None
+    decoder = data.get("decoder")
+    if not (isinstance(decoder, dict) and decoder.get("type") == "Sequence"):
+        return None
+    inner = decoder.get("decoders")
+    if not (isinstance(inner, list) and len(inner) == 1 and isinstance(inner[0], dict)):
+        return None
+    if inner[0].get("type") != "ByteLevel":
+        return None
+    out = json.loads(json.dumps(data))
+    out["decoder"] = out["decoder"]["decoders"][0]
+    return out
+
 
 def rewritten_pre_tokenizer(data: Any) -> dict[str, Any] | None:
     """`data`, a tokenizer.json, with MiniCPM5's second Split pattern rewritten as above, or None
@@ -1860,6 +1893,7 @@ def _build_one(
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
+        _unwrap_decoder(export, events, staging)
         _close_thinking(request, export, events, staging)
         _write_template(export, events, staging, result.family)
         probe = _probe(request, export, events, staging, result.tool_path)
@@ -2220,6 +2254,40 @@ def _rewrite_tokenizer(
             f"{TOKENIZER_JSON}'s second Split pattern written with `{MINICPM5_DIGITS}` where it "
             "had `\\p{N}+`, which onnxruntime-extensions cannot compile; after the first step, "
             "which isolates runs of one to three digits, the two split every text alike",
+        ),
+    )
+
+
+def _unwrap_decoder(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
+    """The folder's tokenizer.json with a Sequence of one ByteLevel written as that ByteLevel
+    (`unwrapped_decoder`), for any family whose file has that shape; a folder with no
+    tokenizer.json, or another decoder, is left as it is."""
+    path = staging.out / TOKENIZER_JSON
+    if not path.is_file():
+        return
+    name = DECODER_CHECK.format(recipe=export.variant)
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {TOKENIZER_JSON} could not be read: {exc}"),
+        )
+    unwrapped = unwrapped_decoder(data)
+    if unwrapped is None:
+        return
+    path.write_text(
+        json.dumps(unwrapped, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline=""
+    )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{TOKENIZER_JSON}'s decoder, a Sequence of one ByteLevel, written as that "
+            "ByteLevel: it decodes alike, and llguidance, which constrains replies in "
+            "onnxruntime-genai, reads ByteLevel only at the top level",
         ),
     )
 
