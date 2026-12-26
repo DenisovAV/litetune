@@ -6,7 +6,7 @@ examples; exact match means the tool name **and** every argument value. Each
 section after them is another family: `gemma-3-270m-it` with the second scorer,
 `gemma-4-E2B-it`, converted from its base weights and then fine-tuned on text, pictures and sound clips,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
-`Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
+`Qwen2.5-0.5B-Instruct`, the first checkpoint here on which channelwise four bits
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
 LiquidAI's LFM2 and LFM2.5 checkpoints, and NVIDIA's Nemotron 3.5 Bolt E2B and E4B beside
 Gemma 4 E2B and E4B. Then what four bits cost: rounded to nearest, by GPTQ, with the
@@ -4809,7 +4809,7 @@ Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32
 
 ## Qwen 3.5 as ONNX folders
 
-`convert onnx` and `verify` at commit 57cc3efb of the branch that takes Qwen 3.5, on 2026-12-23,
+`convert onnx` and `verify` at commit 57cc3efb of the branch that takes Qwen 3.5 (merged as #222), on 2026-12-23,
 on an Apple M5 Pro: onnxruntime-genai 0.20.0, onnxruntime 1.32.0, and for WebGPU the
 `onnxruntime-ep-webgpu` 0.6.0 plugin. Every number is `litetune verify --scorer exact-text
 --dump-rows` on the same 300 held-out rows, the first 300 of the banking77 split
@@ -6200,7 +6200,11 @@ same sha256 on both):
 
 **Why the other families are refused (2026-12-06).** Observed with onnxruntime-genai
 0.20.0 in the research run before `convert onnx` existed, and carried into its refusals
-(`onnx_convert.py`):
+(`onnx_convert.py`). Superseded for three of the four: `convert onnx` now takes Qwen 3.5
+([Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders)), and MiniCPM5 and FunctionGemma,
+FunctionGemma on the tool path too
+([MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders](#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders));
+Gemma 4 is still refused. As observed then:
 
 - MiniCPM5 built and generated, but onnxruntime-genai's tokenizer refuses its tokenizer
   (`Invalid regex: \p{N}+`), and an app tokenizes with it.
@@ -6212,13 +6216,15 @@ same sha256 on both):
 - Gemma 4: the builder routes it to a class written for gemma-4-26B-A4B, text only (read
   in the builder's source); no Gemma 4 checkpoint was built.
 
-Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
+Not measured in this section: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
 Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the
-CPU, and a second turn of a conversation.
+CPU, and a second turn of a conversation. Later sections measure CUDA and WebGPU
+([ONNX folders per execution provider](#onnx-folders-per-execution-provider)) and a Qwen3-0.6B
+fine-tune on the CPU ([The tool path: Qwen and LFM](#the-tool-path-qwen-and-lfm)).
 
 ## ONNX folders per execution provider
 
-`convert onnx` of the branch that builds a folder per execution provider, and `verify` of those
+`convert onnx` of the branch that builds a folder per execution provider (merged as #165), and `verify` of those
 folders, on 2026-12-08. On the Mac the run spans commits 7cf727a to 4b67c6f of that branch, an
 editable install (the commits between them change how a run is reported, not what is built or
 generated); on Linux, commit 4b67c6f. Every number here is `litetune verify` on the 600 held-out
@@ -6310,7 +6316,7 @@ packages to install, and verify finished `failed_harness`.
 ## MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders
 
 `convert onnx` and `verify` of the branch that takes MiniCPM5, Granite 4.1 and FunctionGemma and
-measures an ONNX folder on the tool path, on 2026-12-25: onnxruntime-genai 0.20.0, onnxruntime
+measures an ONNX folder on the tool path (merged as #231), on 2026-12-25: onnxruntime-genai 0.20.0, onnxruntime
 1.32.0, for WebGPU the `onnxruntime-ep-webgpu` 0.6.0 plugin, for CUDA onnxruntime-genai-cuda
 0.20.0 and onnxruntime-gpu 1.32.0. The runs on the Mac (an Apple M5 Pro) used an editable install
 of the branch as it stood when they ran; the Linux runs used a wheel of it, built at the commit
