@@ -143,7 +143,7 @@ stored = getattr(config, "quantization_config", None) or getattr(
 )
 # A method transformers does not know is one it skips, loading plain weights.
 quantized = stored is not None and AutoHfQuantizer.supports_quant_method(stored)
-linear = other = largest = experts = 0
+linear = other = largest = experts = largest_linear = 0
 if not quantized:
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config)
@@ -160,6 +160,7 @@ if not quantized:
             # subclass, with the output head left out.
             if type(module) is torch.nn.Linear and module is not head and name == "weight":
                 linear += count
+                largest_linear = max(largest_linear, count)
             else:
                 other += count
                 largest = max(largest, count)
@@ -180,6 +181,7 @@ print(json.dumps({
     "linear_parameters": linear,
     "other_parameters": other,
     "largest_other": largest,
+    "largest_linear": largest_linear,
     "expert_parameters": experts,
     "quantized_already": quantized,
     "gpu_total_bytes": gpu_total_bytes,
@@ -202,6 +204,11 @@ class BaseSize:
     expert_parameters: int = 0
     quantized_already: bool = False
     ram_bytes: int | None = None
+    # The largest weight among `linear_parameters`: training dequantizes each 4-bit layer
+    # to a whole weight in the compute dtype, one layer at a time (bitsandbytes 0.51.0,
+    # `MatMul4Bit.backward` in autograd/_functions.py, and the forward's dequantize-and-
+    # linear fallback in backends/mps/ops.py and backends/cuda/ops.py).
+    largest_linear: int = 0
     # Which GPU `gpu_total_bytes` is: "cuda", the first device's total memory, or
     # "mps", Metal's recommended working set (above).
     gpu: str = "cuda"
@@ -235,13 +242,15 @@ class BaseSize:
     @property
     def needed_in_nf4(self) -> int:
         """The least the GPU must hold: the conversion to float32 at its largest tensor,
-        or the converted base and a step's memory, whichever is more.
+        or the converted base, a step's memory and the largest 4-bit layer dequantized
+        to bfloat16 for its matmul, whichever is more.
 
         The first is what torch had allocated when training began: 9.13 GiB computed
         and 9.15 measured on Qwen3-8B, 22.31 and 22.34 on Gemma 4 31B (2026-12-18).
         """
         held = self.linear_parameters * NF4_BYTES + self.other_parameters * UNQUANTIZED_BYTES
-        return int(max(held + self.largest_other * BFLOAT16_BYTES, held + LEAST_WORKING_BYTES))
+        training = held + LEAST_WORKING_BYTES + self.largest_linear * BFLOAT16_BYTES
+        return int(max(held + self.largest_other * BFLOAT16_BYTES, training))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -319,7 +328,8 @@ def decide(
     ("The memory a base is measured against", above).
 
     `plain_dtype` is what the run trains in when the base is not in 4 bits:
-    bfloat16 on CUDA, and on mps the dtype `tune` decides there.
+    bfloat16 on CUDA, and on mps the dtype `tune` decides there. On mps `auto` may
+    answer bfloat16 instead (`_lighter_plain`), and the decision's `plain_dtype` says so.
     `size` is None when it could not be read, and `unknown` then says why. `auto`
     loads `plain_dtype` in that case, as every run did before this was asked.
     `resumed` is whether the checkpoint a `--resume` run continues was trained in
@@ -328,8 +338,36 @@ def decide(
     """
     if size is not None:
         size = replace(size, plain_dtype=plain_dtype)
+        lighter = _lighter_plain(asked, size, resumed)
+        if lighter is not None:
+            return lighter
     decision = _decide(asked, size, unknown, resumed, plain_dtype)
     return replace(decision, plain_dtype=plain_dtype)
+
+
+def _lighter_plain(
+    asked: str, size: BaseSize, resumed: bool | None
+) -> QuantizedBaseDecision | None:
+    """`auto` on mps, where the run trains in float32 unless told otherwise: a base whose
+    float32 weights do not fit and whose bfloat16 ones do is loaded in bfloat16, a LoRA
+    on mps measured in that dtype, rather than in 4 bits, which train in bfloat16 too and
+    scored lower where both fit on CUDA. None everywhere else, `_decide`'s to answer."""
+    if (
+        asked != AUTO
+        or resumed
+        or size.quantized_already
+        or size.needed_plain <= size.gpu_total_bytes
+        or size.needed_in_bfloat16 > size.gpu_total_bytes
+    ):
+        return None
+    lighter = replace(size, plain_dtype=COMPUTE_DTYPE)
+    reason = (
+        f"{size.plain_dtype} does not fit and {COMPUTE_DTYPE} does, so it is loaded in "
+        f"{COMPUTE_DTYPE}, not in 4 bits: its weights take {_gib(size.plain_bytes)} in "
+        f"{size.plain_dtype} and {_gib(lighter.plain_bytes)} in {COMPUTE_DTYPE}, and "
+        f"{_gpu_has(size)}"
+    )
+    return QuantizedBaseDecision(False, asked, reason, lighter, plain_dtype=COMPUTE_DTYPE)
 
 
 def _decide(
@@ -471,6 +509,7 @@ def read_size(
             linear_parameters=int(answer["linear_parameters"]),
             other_parameters=int(answer["other_parameters"]),
             largest_other=int(answer["largest_other"]),
+            largest_linear=int(answer["largest_linear"]),
             expert_parameters=int(answer["expert_parameters"]),
             gpu_total_bytes=int(answer["gpu_total_bytes"]),
             quantized_already=bool(answer["quantized_already"]),
@@ -615,5 +654,30 @@ def merge_into_dequantized_base(
         "merged_into": "the dequantized 4-bit weights",
         "layers_dequantized": len(copied),
         "bitsandbytes": bnb.__version__,
+        **({"mps_kernels": mps_kernels()} if spec.get("device") == "mps" else {}),
+    }
+
+
+def mps_kernels():
+    """Which code ran the 4-bit layers on mps. bitsandbytes 0.51.0 fetches compiled Metal
+    kernels from the Hub on macOS 26 or later, at the first 4-bit operation, from
+    `kernels-community/bitsandbytes-mps` at `version=1`, a reference that can move; on an
+    older macOS, or when that fetch fails, it runs them in plain PyTorch without saying so
+    (`backends/mps/ops.py:31-50`). Read after training, from the module that decided."""
+    import platform
+    import re
+
+    macos = platform.mac_ver()[0] or None
+    try:
+        from bitsandbytes.backends.mps import ops
+    except ImportError as exc:
+        return {"hub_kernel": None, "why": "%s: %s" % (type(exc).__name__, exc), "macos": macos}
+    kernel = getattr(ops, "_kernel", None)
+    found = re.search(r"/snapshots/([0-9a-f]{40})/", getattr(kernel, "__file__", None) or "")
+    return {
+        "hub_kernel": kernel is not None,
+        "repo": "kernels-community/bitsandbytes-mps",
+        "revision": found.group(1) if found else None,
+        "macos": macos,
     }
 '''

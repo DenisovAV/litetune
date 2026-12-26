@@ -6597,7 +6597,9 @@ do not differ (+0.0050 ±0.0271).
 
 `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760` on banking77 (2,400 rows to train on, 600 held out),
 2026-12-26, a Mac mini (Apple M5 Pro, 64 GiB) on `mps`, torch 2.15.0, transformers 5.27.1,
-bitsandbytes 0.51.0; `verify` on litert-lm 0.21.0's CPU backend.
+bitsandbytes 0.51.0, whose Hub kernels (`kernels-community/bitsandbytes-mps` @ `df29c19e`, macOS
+27.0.1) serve one-row matmuls only, so training dequantized; `verify` on litert-lm 0.21.0's CPU
+backend. MPS peak: the largest `torch.mps.current_allocated_memory()` sampled while training.
 
 | | `--quantized-base nf4` | LoRA, `--dtype bfloat16` |
 |---|---|---|

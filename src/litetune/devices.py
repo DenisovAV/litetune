@@ -633,16 +633,21 @@ MPS_DEVICE_FACTS = (
 MPS_DEVICE_FACT_RE = re.compile("|".join(MPS_DEVICE_FACTS), re.IGNORECASE)
 
 
-def mps_oom_advice(memory: MpsMemory | None, *, retried_on_cpu: bool = False) -> str:
+def mps_oom_advice(
+    memory: MpsMemory | None, *, retried_on_cpu: bool = False, cpu_helps: bool = True
+) -> str:
     """What to do about an MPS out-of-memory ending, worded by who set the limit.
 
     `retried_on_cpu`: litetune has already run it again on the CPU, so the
-    advice leaves out setting `LITETUNE_DEVICE=cpu` to do that.
+    advice leaves out setting `LITETUNE_DEVICE=cpu` to do that. `cpu_helps`
+    False leaves it out too: a run whose base was held in 4 bits, which on the
+    CPU is either refused or a different run on the whole base.
     """
     cpu = f"set {DEVICE_VARIABLE}=cpu to run on the CPU"
-    tail = "" if retried_on_cpu else f", or {cpu}"
+    offer = cpu_helps and not retried_on_cpu
+    tail = f", or {cpu}" if offer else ""
     if memory is None:
-        return "no MPS memory policy was recorded" if retried_on_cpu else cpu
+        return cpu if offer else "no MPS memory policy was recorded"
     if memory.budget_source == "litetune":
         return (
             f"torch's MPS allocator ran out of memory under the {memory.budget / GIB:.1f} GiB "
