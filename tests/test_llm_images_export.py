@@ -2,7 +2,9 @@
 
 Driven by `test_export`'s `FakeToolchain`: the real repack script reads back a
 fake bundle whose TOML (`repack_toml`) lists its sections and whose LlmMetadata
-text (`metadata_extra`) carries Gemma 4's media fields and the sampler.
+text (`metadata_extra`) carries Gemma 4's media fields and the sampler. Gemma 4
+E2B takes audio clips too, so its bundle carries the audio tower beside the
+vision one (`llm_images.MULTIMODAL_EXPORT_FLAGS`), and is read back for both.
 """
 
 from __future__ import annotations
@@ -19,8 +21,10 @@ from test_export import FAKE_TOML, FakeToolchain
 from litetune import envs, models
 from litetune.checks import Outcome
 from litetune.export import REFUSED_SUFFIX, ExportRequest, run_export
+from litetune.llm_audio import AUDIO_SECTIONS, END_OF_AUDIO, START_OF_AUDIO
 from litetune.llm_images import (
     EXPORT_FLAGS,
+    MULTIMODAL_EXPORT_FLAGS,
     RECORD_KEY,
     TEMPLATE_FILE,
     VISION_TOKENS,
@@ -32,13 +36,28 @@ VISION_TOML = FAKE_TOML + "".join(
     for kind in ("vision_encoder", "vision_adapter", "end_of_vision")
 )
 
+# What a bundle of a model that takes pictures and audio clips carries: both towers.
+MULTIMODAL_TOML = VISION_TOML + "".join(
+    f'\n[[section]]\nmodel_type = "{kind}"\nsection_type = "TFLiteModel"\n'
+    f'data_path = "{kind}.tflite"\n'
+    for kind in ("audio_encoder_hw", "audio_adapter", "end_of_audio")
+)
 
-def _gemma4(patches: int = 2520, start: str | None = "<|image>", end: str | None = "<image|>"):
+
+def _gemma4(
+    patches: int = 2520,
+    start: str | None = "<|image>",
+    end: str | None = "<image|>",
+    audio: bool = True,
+):
     fields: dict = {"max_num_patches": patches}
     if start is not None:
         fields["start_of_image_token"] = {"token_str": start}
     if end is not None:
         fields["end_of_image_token"] = {"token_str": end}
+    if audio:
+        fields["start_of_audio_token"] = {"token_str": START_OF_AUDIO}
+        fields["end_of_audio_token"] = {"token_str": END_OF_AUDIO}
     return "llm_model_type: " + json.dumps({"gemma4": fields}) + "\n"
 
 
@@ -85,7 +104,7 @@ def toolchain(monkeypatch, tmp_path) -> FakeToolchain:
 
 @pytest.fixture
 def vision_bundle(toolchain):
-    toolchain.repack_toml = VISION_TOML
+    toolchain.repack_toml = MULTIMODAL_TOML
     toolchain.metadata_extra = _gemma4() + _sampler("GREEDY")
     return toolchain
 
@@ -98,17 +117,30 @@ def test_a_picture_checkpoint_exports_its_vision_encoder_from_its_template(tmp_p
     (export,) = result.exports
     assert export.ok, export.check.detail
     (call,) = vision_bundle.exports
-    for flag in EXPORT_FLAGS:
+    # Gemma 4 E2B takes audio clips too: its bundle carries both encoders.
+    for flag in MULTIMODAL_EXPORT_FLAGS:
         assert flag in call.argv
+    assert "--task=image_text_to_text" not in call.argv
+    assert sum(a.startswith("--task=") for a in call.argv) == 1
     # The file the pictures were trained on, not the repository the rule names.
     template = f"{models.TEMPLATE_FLAG}={(model / TEMPLATE_FILE).absolute()}"
     assert template in call.argv
     assert sum(a.startswith(models.TEMPLATE_FLAG) for a in call.argv) == 1
+    sections = sorted(
+        [
+            "audio_adapter",
+            "audio_encoder_hw",
+            "embedder",
+            "end_of_audio",
+            "end_of_vision",
+            "prefill_decode",
+            "vision_adapter",
+            "vision_encoder",
+        ]
+    )
     assert export.vision == {
         "vision_encoder": True,
-        "section_types": sorted(
-            ["embedder", "end_of_vision", "prefill_decode", "vision_adapter", "vision_encoder"]
-        ),
+        "section_types": sections,
         "vision_tokens": VISION_TOKENS,
         "max_num_patches": 2520,
         "start_of_image_token": "<|image>",
@@ -117,10 +149,36 @@ def test_a_picture_checkpoint_exports_its_vision_encoder_from_its_template(tmp_p
         "backend_constraints": {},
         "template_sha256": hashlib.sha256(TEMPLATE.encode()).hexdigest(),
     }
+    assert export.audio == {
+        "section_types": sections,
+        "start_of_audio_token": START_OF_AUDIO,
+        "end_of_audio_token": END_OF_AUDIO,
+        "sampler": {"type": "GREEDY", "k": 1, "p": 0.95, "temperature": 1.0},
+        "template_sha256": hashlib.sha256(TEMPLATE.encode()).hexdigest(),
+    }
     assert "takes pictures at 280 soft tokens" in export.check.detail
+    assert "takes audio" in export.check.detail
     report = result.as_dict()
     assert report["exports"][0]["vision"]["vision_encoder"] is True
+    assert report["exports"][0]["audio"] == export.audio
     assert report["request"]["images"]["vision_tokens"] == VISION_TOKENS
+
+
+@pytest.mark.parametrize("missing", AUDIO_SECTIONS)
+def test_a_picture_bundle_of_a_model_that_takes_audio_needs_its_audio_tower(
+    tmp_path, vision_bundle, missing
+):
+    vision_bundle.repack_toml = MULTIMODAL_TOML.replace(
+        f'model_type = "{missing}"', 'model_type = "aux"'
+    )
+    detail, _ = _refused(tmp_path)
+    assert f"carries no {missing} section, so it cannot take audio" in detail
+
+
+def test_a_picture_bundle_without_any_audio_section_is_refused(tmp_path, vision_bundle):
+    vision_bundle.repack_toml = VISION_TOML
+    detail, _ = _refused(tmp_path)
+    assert f"carries no {', '.join(AUDIO_SECTIONS)} section, so it cannot take audio" in detail
 
 
 def test_a_bundle_with_no_sampler_is_greedy_enough(tmp_path, vision_bundle):
@@ -152,6 +210,7 @@ def test_a_text_checkpoint_exports_as_it_did(tmp_path, toolchain):
         "--task=text_generation",
         "--export_vision_encoder=False",
         "--gemma4_vision_max_soft_tokens=140",
+        "--export_audio_encoder=False",
         "--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm",
     ],
 )
@@ -223,7 +282,7 @@ def test_convert_writes_no_vision_section_constraint(tmp_path, vision_bundle):
 
 
 def test_duplicate_vision_section_constraints_are_intersected(tmp_path, vision_bundle):
-    first = VISION_TOML.replace(
+    first = MULTIMODAL_TOML.replace(
         'model_type = "vision_encoder"',
         'model_type = "vision_encoder"\nbackend_constraint = "gpu"',
     )
@@ -238,7 +297,7 @@ def test_duplicate_vision_section_constraints_are_intersected(tmp_path, vision_b
 
 @pytest.mark.parametrize("value", ["npu", "gpu_artisan"])
 def test_convert_accepts_the_builders_other_backends(tmp_path, vision_bundle, value):
-    vision_bundle.repack_toml = VISION_TOML.replace(
+    vision_bundle.repack_toml = MULTIMODAL_TOML.replace(
         'model_type = "vision_encoder"',
         f'model_type = "vision_encoder"\nbackend_constraint = "{value}"',
     )
@@ -249,7 +308,7 @@ def test_convert_accepts_the_builders_other_backends(tmp_path, vision_bundle, va
 
 @pytest.mark.parametrize("value", ["", "bananas", "CPU", "cpu,,gpu", "cpu,gpu,"])
 def test_convert_refuses_an_invalid_vision_backend_constraint(tmp_path, vision_bundle, value):
-    vision_bundle.repack_toml = VISION_TOML.replace(
+    vision_bundle.repack_toml = MULTIMODAL_TOML.replace(
         'model_type = "vision_encoder"',
         f'model_type = "vision_encoder"\nbackend_constraint = {json.dumps(value)}',
     )
@@ -260,7 +319,7 @@ def test_convert_refuses_an_invalid_vision_backend_constraint(tmp_path, vision_b
 
 
 def test_convert_cleanly_refuses_a_non_string_vision_backend_constraint(tmp_path, vision_bundle):
-    vision_bundle.repack_toml = VISION_TOML.replace(
+    vision_bundle.repack_toml = MULTIMODAL_TOML.replace(
         'model_type = "vision_encoder"',
         'model_type = "vision_encoder"\nbackend_constraint = 7',
     )

@@ -2955,6 +2955,7 @@ def cached_environments() -> list[CachedEnv]:
             TRAIN_VISION,
             TRAIN_AUDIO,
             TRAIN_QLORA,
+            TRAIN_VISION_QLORA,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -3937,6 +3938,15 @@ TRAIN_VISION = StageEnv(
     ),
 )
 
+# TRAIN_VISION, plus what loads a base in 4 bits (TRAIN_QLORA's two): the environment
+# `tune` trains a picture checkpoint in when its base does not fit the GPU in bfloat16,
+# Gemma 4 31B's on one A100 40GB. Its own, so that TRAIN_VISION and TRAIN_QLORA stay the
+# environments their measured runs trained in.
+TRAIN_VISION_QLORA = StageEnv(
+    name="train-vision-qlora",
+    requirements=(*TRAIN_VISION.requirements, "bitsandbytes==0.51.0", "accelerate==1.16.0"),
+)
+
 # The environment `tune` trains Gemma 4 E2B on rows that carry an audio clip in, `verify`'s
 # float reference for those rows runs in. The pins are TRAIN_VISION's: torchvision stays for
 # audio rows because `AutoProcessor` builds `Gemma4Processor`, whose image processor imports
@@ -3954,7 +3964,7 @@ TRAIN_AUDIO = StageEnv(
 
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
 # tuned on images in, with its vision encoder, and one tuned on audio clips in,
-# with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
+# with its audio encoder and its vision encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
 # (2026-12-06) exported Gemma 4 E2B's audio encoder with the pins EXPORT had then; plain
 # EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export

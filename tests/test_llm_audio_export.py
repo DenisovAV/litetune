@@ -3,7 +3,9 @@
 Driven by `test_export`'s `FakeToolchain`, as `test_llm_images_export` is: the
 real repack script reads back a fake bundle whose TOML (`repack_toml`) lists its
 sections and whose LlmMetadata text (`metadata_extra`) carries Gemma 4's audio
-markers and the sampler.
+markers and the sampler. Gemma 4 E2B takes pictures too, so the bundle of a checkpoint
+trained on its audio carries the vision tower beside the audio one
+(`llm_images.MULTIMODAL_EXPORT_FLAGS`), and is read back for both.
 """
 
 from __future__ import annotations
@@ -17,10 +19,12 @@ from conftest import buildable_here, mark_provisioned
 from llm_audio_fixtures import write_audio_checkpoint
 from llm_image_fixtures import TEMPLATE, pin_template, write_checkpoint
 from test_export import FAKE_TOML, FakeToolchain
+from test_llm_images_export import MULTIMODAL_TOML, VISION_TOML
 
 from litetune import envs, llm_images, models
+from litetune import export as export_module
 from litetune.checks import Outcome
-from litetune.export import REFUSED_SUFFIX, ExportRequest, run_export
+from litetune.export import REFUSED_SUFFIX, BundleTemplate, ExportRequest, run_export
 from litetune.llm_audio import (
     AUDIO_SECTIONS,
     END_OF_AUDIO,
@@ -41,7 +45,12 @@ SAMPLER_TYPES = {"TOP_K": 1, "TOP_P": 2, "GREEDY": 3}
 
 
 def _gemma4(start: str | None = START_OF_AUDIO, end: str | None = END_OF_AUDIO) -> str:
-    fields: dict = {}
+    # The picture fields too, which Gemma 4 E2B's bundle carries as its vision tower's.
+    fields: dict = {
+        "max_num_patches": llm_images.GEMMA4_E2B.max_num_patches,
+        "start_of_image_token": {"token_str": llm_images.START_OF_IMAGE},
+        "end_of_image_token": {"token_str": llm_images.END_OF_IMAGE},
+    }
     if start is not None:
         fields["start_of_audio_token"] = {"token_str": start}
     if end is not None:
@@ -92,7 +101,7 @@ def toolchain(monkeypatch, tmp_path) -> FakeToolchain:
 @pytest.fixture
 def audio_bundle(toolchain):
     # What the spike's audio bundle declares: TOP_P, k 64 (describe.tuned_A_s0.txt).
-    toolchain.repack_toml = AUDIO_TOML
+    toolchain.repack_toml = MULTIMODAL_TOML
     toolchain.metadata_extra = _gemma4() + _sampler("TOP_P", k=64)
     return toolchain
 
@@ -105,20 +114,38 @@ def test_an_audio_checkpoint_exports_its_audio_encoder_from_its_template(tmp_pat
     (export,) = result.exports
     assert export.ok, export.check.detail
     (call,) = audio_bundle.exports
+    # Both encoders: the model takes pictures as well as audio clips.
+    assert EXPORT_FLAGS == llm_images.MULTIMODAL_EXPORT_FLAGS
     for flag in EXPORT_FLAGS:
         assert flag in call.argv
-    # Nothing of the picture path's.
-    for flag in llm_images.EXPORT_FLAGS:
-        assert flag not in call.argv
+    assert "--export_vision_encoder=False" not in call.argv
+    assert "--task=image_text_to_text" not in call.argv
     template = f"{models.TEMPLATE_FLAG}={(model / TEMPLATE_FILE).absolute()}"
     assert template in call.argv
     assert sum(a.startswith(models.TEMPLATE_FLAG) for a in call.argv) == 1
     assert sum(a.startswith("--task=") for a in call.argv) == 1
-    assert export.vision is None
+    sections = sorted(
+        [
+            "audio_adapter",
+            "audio_encoder_hw",
+            "embedder",
+            "end_of_audio",
+            "end_of_vision",
+            "prefill_decode",
+            "vision_adapter",
+            "vision_encoder",
+        ]
+    )
+    # Read back for pictures too, at the picture budget the model takes.
+    assert export.vision is not None
+    assert export.vision["vision_encoder"] is True
+    assert export.vision["vision_tokens"] == llm_images.VISION_TOKENS
+    assert export.vision["max_num_patches"] == llm_images.GEMMA4_E2B.max_num_patches
+    assert export.vision["start_of_image_token"] == llm_images.START_OF_IMAGE
+    assert export.vision["end_of_image_token"] == llm_images.END_OF_IMAGE
+    assert export.vision["template_sha256"] == hashlib.sha256(TEMPLATE.encode()).hexdigest()
     assert export.audio == {
-        "section_types": sorted(
-            ["audio_adapter", "audio_encoder_hw", "embedder", "end_of_audio", "prefill_decode"]
-        ),
+        "section_types": sections,
         "start_of_audio_token": START_OF_AUDIO,
         "end_of_audio_token": END_OF_AUDIO,
         "sampler": {"type": "TOP_P", "k": 64, "p": 0.95, "temperature": 1.0},
@@ -129,9 +156,10 @@ def test_an_audio_checkpoint_exports_its_audio_encoder_from_its_template(tmp_pat
         export.check.detail
     )
     assert export.check.observed["audio"] == export.audio
+    assert "takes pictures at 280 soft tokens" in export.check.detail
     report = result.as_dict()
     assert report["exports"][0]["audio"] == export.audio
-    assert report["exports"][0]["vision"] is None
+    assert report["exports"][0]["vision"] == export.vision
     assert report["request"]["audio"]["template_sha256"] == export.audio["template_sha256"]
     assert report["request"]["images"] is None
 
@@ -144,23 +172,28 @@ def test_a_bundle_with_no_sampler_is_recorded_so(tmp_path, audio_bundle):
     assert "declares a sampler" not in export.check.detail
 
 
-def test_a_picture_checkpoint_carries_nothing_of_audio(tmp_path, toolchain):
-    from test_llm_images_export import VISION_TOML
+def test_a_picture_checkpoint_carries_the_audio_tower_of_its_model(tmp_path, toolchain):
     from test_llm_images_export import _gemma4 as image_gemma4
 
-    toolchain.repack_toml = VISION_TOML
+    toolchain.repack_toml = MULTIMODAL_TOML
     toolchain.metadata_extra = image_gemma4()
     model = write_checkpoint(tmp_path / "pictures" / "model")
     result = run_export(_request(tmp_path, model))
     (export,) = result.exports
     assert export.ok, export.check.detail
     (call,) = toolchain.exports
-    assert not any(flag in call.argv for flag in EXPORT_FLAGS)
-    assert export.audio is None
+    for flag in EXPORT_FLAGS:
+        assert flag in call.argv
+    assert export.audio is not None
+    assert all(section in export.audio["section_types"] for section in AUDIO_SECTIONS)
+    assert export.audio["start_of_audio_token"] == START_OF_AUDIO
+    assert export.audio["end_of_audio_token"] == END_OF_AUDIO
+    assert export.audio["template_sha256"] == hashlib.sha256(TEMPLATE.encode()).hexdigest()
     report = result.as_dict()
-    assert "audio" not in report["exports"][0]
+    assert report["exports"][0]["audio"] == export.audio
+    # Trained on pictures: the request records no audio of its own.
     assert "audio" not in report["request"]
-    assert "audio" not in export.check.observed
+    assert export.check.observed["audio"] == export.audio
 
 
 def test_a_text_checkpoint_carries_nothing_of_audio(tmp_path, toolchain):
@@ -276,15 +309,33 @@ def _refused(tmp_path) -> tuple[str, Path]:
 def test_a_bundle_missing_an_audio_section_is_refused_and_set_aside(
     tmp_path, audio_bundle, missing
 ):
-    audio_bundle.repack_toml = AUDIO_TOML.replace(f'model_type = "{missing}"', 'model_type = "aux"')
+    audio_bundle.repack_toml = MULTIMODAL_TOML.replace(
+        f'model_type = "{missing}"', 'model_type = "aux"'
+    )
     detail, _ = _refused(tmp_path)
     assert f"carries no {missing} section, so it cannot take audio" in detail
 
 
 def test_a_bundle_without_any_audio_section_names_them_all(tmp_path, audio_bundle):
-    audio_bundle.repack_toml = FAKE_TOML
+    audio_bundle.repack_toml = VISION_TOML
     detail, _ = _refused(tmp_path)
     assert f"carries no {', '.join(AUDIO_SECTIONS)} section" in detail
+
+
+def test_an_audio_bundle_without_the_vision_tower_is_refused(tmp_path, audio_bundle):
+    audio_bundle.repack_toml = AUDIO_TOML
+    detail, _ = _refused(tmp_path)
+    assert (
+        "carries no vision_encoder, vision_adapter, end_of_vision section, so it cannot take a "
+        "picture"
+    ) in detail
+
+
+def test_a_bundle_with_no_section_at_all_is_refused(tmp_path, audio_bundle):
+    audio_bundle.repack_toml = FAKE_TOML
+    detail, _ = _refused(tmp_path)
+    # The audio readback runs first for an audio checkpoint, so the refusal names audio.
+    assert "carries no audio_encoder_hw, audio_adapter, end_of_audio section" in detail
 
 
 @pytest.mark.parametrize(
@@ -312,23 +363,57 @@ def test_a_bundle_that_names_no_audio_marker_keeps_the_runtimes_own(
 
 
 def test_a_bundle_that_is_not_typed_gemma4_is_refused(tmp_path, audio_bundle):
+    # The audio readback runs first for an audio checkpoint.
     audio_bundle.metadata_extra = 'llm_model_type: {"generic_model": {}}\n'
     detail, _ = _refused(tmp_path)
-    assert "Gemma 4" in detail
+    assert "names no Gemma 4 model type" in detail
+
+
+def test_the_audio_readback_refuses_a_bundle_not_typed_gemma4(tmp_path):
+    # The audio readback on its own, as `run_export` reaches it above.
+    carried = BundleTemplate(
+        text=TEMPLATE,
+        audio={"section_types": list(AUDIO_SECTIONS), "generic_model": {}, "sampler": None},
+    )
+    record = {"template_sha256": hashlib.sha256(TEMPLATE.encode()).hexdigest()}
+    refused, facts = export_module._audio_carried(
+        "export", tmp_path / "model.litertlm", record, carried
+    )
+    assert facts is None and refused is not None
+    assert refused.outcome is Outcome.FAILED
+    assert "names no Gemma 4 model type" in refused.detail
 
 
 def test_a_bundle_carrying_another_template_is_refused(tmp_path, audio_bundle):
     audio_bundle.template_embedded = lambda template: "{{ not the trained one }}"
     detail, _ = _refused(tmp_path)
-    assert "not the" in detail and "the audio was trained with" in detail
+    trained = hashlib.sha256(TEMPLATE.encode()).hexdigest()
+    assert f"not the {trained}" in detail
 
 
 def test_a_bundle_whose_audio_could_not_be_read_back_is_not_handed_on(tmp_path, audio_bundle):
     audio_bundle.repack_script_returncode = 1
     (export,) = run_export(_request(tmp_path, _checkpoint(tmp_path))).exports
     assert export.check.outcome is Outcome.UNCHECKED
-    assert "what it carries for audio could not be read back" in export.check.detail
+    assert "could not be read back" in export.check.detail
     assert export.artifact is None
+
+
+@pytest.mark.parametrize(
+    ("setting", "said"),
+    [
+        ("template", "the audio was trained with"),
+        ("unread", "what it carries for audio could not be read back"),
+    ],
+)
+def test_an_audio_checkpoints_refusal_names_audio(tmp_path, audio_bundle, setting, said):
+    if setting == "template":
+        audio_bundle.template_embedded = lambda template: "{{ not the trained one }}"
+    else:
+        audio_bundle.repack_script_returncode = 1
+    (export,) = run_export(_request(tmp_path, _checkpoint(tmp_path))).exports
+    assert said in export.check.detail
+    assert "pictures" not in export.check.detail
 
 
 def test_a_bundle_is_kept_if_the_optional_repack_fails(tmp_path, audio_bundle):
@@ -336,3 +421,20 @@ def test_a_bundle_is_kept_if_the_optional_repack_fails(tmp_path, audio_bundle):
     (export,) = run_export(_request(tmp_path, _checkpoint(tmp_path))).exports
     assert export.ok, export.check.detail
     assert export.audio is not None
+
+
+def test_an_audio_checkpoint_whose_model_cannot_be_named_is_refused_not_read_back_as_e2b(
+    tmp_path, audio_bundle
+):
+    # No base_model in its record and no --base-model: its towers are not held to Gemma 4
+    # E2B's, or any model's, by a guess.
+    model = _checkpoint(tmp_path)
+    record = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    del record["base_model"]
+    (model / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    (export,) = run_export(_request(tmp_path, model)).exports
+    assert not export.ok
+    assert "neither its litetune.json nor --base-model names a model litetune trains on audio" in (
+        export.check.detail
+    )
+    assert export.vision is None

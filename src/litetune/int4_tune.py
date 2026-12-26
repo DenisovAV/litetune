@@ -23,7 +23,9 @@ It needs a GPU (CUDA, or a Mac's through MPS) with room for the float model's la
 and the machine room for the whole float model besides (it is loaded on the CPU first): without
 a GPU, `int4-tuned` is refused, with the reason, before GPTQ runs (`probe`). Where the tuning
 does not bring the held-back KL at least `TUNING["min_gain"]` nearer, nothing is exported for the
-recipe, and the report says so: `int4` is that file already.
+recipe, and the report says so: `int4` is that file already. The gate and the KL the record keeps
+are measured on the rows that chose the step, so they are the chosen step's own: no row the
+choice did not see measures them.
 
 `TUNE_SOURCE` runs inside the export environment, after `int4_gptq.GPTQ_SCRIPT`, whose helpers
 (the rows, their rendering, the report) it uses. `tune_int4` in it is the step itself, apart from
@@ -44,7 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, int4_gptq
+from litetune import envs, int4_gptq, int4_resume
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 
@@ -69,7 +71,8 @@ PROBE_NAME: Final = "probe.json"
 # recorded, `int4_gptq.calibration_source`), some to fit on and others, never fitted, to choose
 # the step by. The phases are SmolVLA's measured ones (`vla_int4_tune.TUNING`, 4e-4 diverged
 # there): each is (steps, learning rate) and starts from the best step so far, on a cosine with
-# ten steps of warm-up. A tuning that does not bring the held-back KL `min_gain` nearer is not kept.
+# ten steps of warm-up. A tuning that does not bring the held-back KL `min_gain` nearer is not kept;
+# that KL is the one on the rows that chose the step.
 TUNING: Final[Mapping[str, Any]] = {
     "fit_rows": 768,
     "choose_rows": 96,
@@ -104,7 +107,12 @@ def tuned_limitation(reason: str) -> str:
 
 def tune_script() -> str:
     """The tuning script: GPTQ's helpers, then `TUNE_SOURCE`."""
-    from litetune.tune import EXAMPLES_SOURCE, PICTURE_EXAMPLES_SOURCE
+    from litetune.llm_audio import AUDIO_CLIP_SOURCE
+    from litetune.tune import (
+        AUDIO_EXAMPLES_SOURCE,
+        EXAMPLES_SOURCE,
+        PICTURE_EXAMPLES_SOURCE,
+    )
 
     return (
         int4_gptq.GPTQ_HEADER
@@ -113,6 +121,8 @@ def tune_script() -> str:
         + int4_gptq.RENDERING_SOURCE
         + EXAMPLES_SOURCE
         + PICTURE_EXAMPLES_SOURCE
+        + AUDIO_CLIP_SOURCE
+        + AUDIO_EXAMPLES_SOURCE
         + int4_gptq.GPTQ_SCRIPT
         + TUNE_SOURCE
     )
@@ -208,8 +218,13 @@ def run_tune(
     target: str = int4_gptq.LITERT_GRID,
     record_of: str | None = None,
     base_model: str | None = None,
+    store: int4_resume.Store | None = None,
 ) -> int4_gptq.Int4Weights:
     """Tune GPTQ's weights (`gptq`, a GPTQ result with its checkpoint) on the GPU.
+
+    `store`: where GPTQ's result is recorded for a rerun (`gptq.resume_record`), the tuning runs
+    in an entry of the store in place of `work`, saves its state there at each check, and in a
+    rerun continues from the last one saved (`int4_resume`); its record says from which step.
 
     `target`: the grid GPTQ was run on (`int4_gptq.LITERT_GRID`, or `ONNX_GRID`, whose result is
     one file, `TUNED_ONNX_NAME`, for `int4_onnx` to write into the builder's graph).
@@ -224,9 +239,6 @@ def run_tune(
     trained on pictures is tuned on rows with their pictures or not at all, as GPTQ was.
     """
     assert gptq.gptq and gptq.checkpoint is not None and gptq.report_path is not None
-    out = work / CHECKPOINT_NAME
-    result = work / REPORT_NAME
-    progress_out = work / PROGRESS_FILE_NAME if events is not None else None
     report = gptq.report or {}
     data = (
         report.get("generated", {}).get("file")
@@ -242,47 +254,83 @@ def run_tune(
         pictures = int4_gptq.checkpoint_pictures(trained, base_model)
     except int4_gptq.PictureRecordError as exc:
         return int4_gptq.unfinished(str(exc), gptq.calibration)
-    if pictures is not None:
+    audio = None
+    if pictures is None:
+        try:
+            audio = int4_gptq.checkpoint_audio(trained, base_model)
+        except int4_gptq.PictureRecordError as exc:
+            return int4_gptq.unfinished(str(exc), gptq.calibration)
+    if pictures is not None or audio is not None:
         rows = int4_gptq.CalibrationSource(
             None if isinstance(report.get("generated"), dict) else Path(data),
             gptq.calibration.origin if gptq.calibration is not None else None,
             f"the rows GPTQ calibrated on, {data}",
         )
-        problem = int4_gptq.picture_rows_problem(trained, rows)
+        check = int4_gptq.picture_rows_problem if audio is None else int4_gptq.audio_rows_problem
+        problem = check(trained, rows)
         if problem is not None:
             return int4_gptq.unfinished(problem, gptq.calibration)
+    fields: dict[str, Any] = {
+        "mode": "tune",
+        "data": data,
+        # How training rendered a row (`int4_gptq.rendering_of`), as GPTQ was given it; a
+        # file of rows the model wrote is rendered by its chat template, as GPTQ did.
+        "rendering": (
+            rendering | {"runtime_rendered": True}
+            if isinstance(report.get("generated"), dict)
+            else rendering
+        ),
+        "settings": tuning_spec(device_setting),
+        "target": target,
+        # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
+        # GPTQ calibrated on them, and loaded with the family's own class.
+        **int4_gptq.picture_fields(pictures, data),
+        # Likewise for one trained on audio clips (`int4_gptq.checkpoint_audio`).
+        **int4_gptq.audio_fields(audio, data),
+        **int4_gptq.loader_fields(trained, base_model),
+    }
+    resume: dict[str, Any] = {}
+    kept = gptq.kept
     try:
+        if store is not None and gptq.resume_record is not None:
+            # GPTQ's result is recorded in the store: the tuning runs in an entry of its own,
+            # keyed by that record and its spec, and resumes from the state its last check
+            # saved there in an earlier attempt.
+            key = int4_resume.tune_key(
+                gptq.resume_record, fields, script=tune_script(), core=int4_gptq.CORE_FILE
+            )
+            work = int4_resume.tune_entry(store, key)
+            kept = (*kept, work)
+            resume = {"resume_state": str(work / int4_resume.STATE_NAME), "resume_key": key}
+            if int4_resume.saved_state(store, work) is not None and events is not None:
+                events.note(
+                    f"int4-tuned: resuming from the state an earlier attempt saved ({key[:12]})"
+                )
+        out = work / CHECKPOINT_NAME
+        result = work / REPORT_NAME
+        progress_out = work / PROGRESS_FILE_NAME if events is not None else None
         if out.exists():
             shutil.rmtree(out)
         progress_out = fresh_progress_file(progress_out) if progress_out is not None else None
         script, spec = _write(
             work,
             {
-                "mode": "tune",
+                **fields,
                 "model": str(model),
                 "gptq_checkpoint": str(gptq.checkpoint),
                 "gptq_report": str(gptq.report_path),
-                "data": data,
-                # How training rendered a row (`int4_gptq.rendering_of`), as GPTQ was given it; a
-                # file of rows the model wrote is rendered by its chat template, as GPTQ did.
-                "rendering": (
-                    rendering | {"runtime_rendered": True}
-                    if isinstance(report.get("generated"), dict)
-                    else rendering
-                ),
                 "out": str(out),
-                "settings": tuning_spec(device_setting),
                 "progress_out": str(progress_out) if progress_out is not None else None,
-                "target": target,
-                # A checkpoint `tune` trained on pictures: tuned on its rows with the picture, as
-                # GPTQ calibrated on them, and loaded with the family's own class.
-                **int4_gptq.picture_fields(pictures, data),
-                **int4_gptq.loader_fields(trained, base_model),
+                **resume,
             },
         )
         result.unlink(missing_ok=True)
-    except OSError as exc:
-        return int4_gptq.unfinished(f"the tuning step could not be set up: {exc}", gptq.calibration)
+    except OSError as exc:  # owned.OwnedPathError among them: a link is refused, not followed
+        failed = int4_gptq.unfinished(
+            f"the tuning step could not be set up: {exc}", gptq.calibration
+        )
+        failed.kept = kept
+        return failed
     if events is not None:
         limit = "no time limit" if timeout is None else f"at most {timeout} s"
         events.note(f"int4-tuned: tuning GPTQ's scales and norms on the GPU ({limit})")
@@ -295,6 +343,7 @@ def run_tune(
     try:
         with watcher:
             weights = _run(env, script, spec, result, out, gptq, timeout, target)
+        weights.kept = kept
     finally:
         if (weights is None or not weights.gptq) and out.exists():
             shutil.rmtree(out, ignore_errors=True)
@@ -315,9 +364,11 @@ def _run(
     try:
         proc = env.run(["python", str(script), str(spec), str(result)], timeout=timeout)
     except subprocess.TimeoutExpired:
-        return int4_gptq.unfinished(
+        stopped = int4_gptq.unfinished(
             f"the tuning step did not finish within --timeout-s ({timeout} s)", source
         )
+        stopped.timed_out = True
+        return stopped
     except OSError as exc:
         return int4_gptq.unfinished(f"the tuning step could not be started: {exc}", source)
     stderr = proc.stderr or ""
@@ -371,8 +422,18 @@ def tuning_said(report: Mapping[str, Any] | None) -> str:
         f"; tuned on {said.get('device')} for {said.get('steps')} steps on "
         f"{said.get('fit_rows')} rows ({said.get('layers')} weights' block scales, "
         f"{said.get('norms')} norms, {said.get('biases')} biases): KL to the float model on "
-        f"{said.get('choose_rows')} held-back rows {said.get('kl_before'):.5f} before, "
-        f"{said.get('kl_after'):.5f} after"
+        f"the {said.get('choose_rows')} held-back rows that chose the step, "
+        f"{said.get('kl_before'):.5f} before, {said.get('kl_after'):.5f} after"
+        + (
+            f", resumed from step {said['resumed_from_step']} of an earlier attempt"
+            if said.get("resumed_from_step") is not None
+            else ""
+        )
+        + (
+            f", with {', '.join(said['student_in_float'])} in float as the tuning computed them"
+            if said.get("student_in_float")
+            else ""
+        )
     )
 
 
@@ -628,8 +689,42 @@ def gained(before, after, min_gain):
     return after <= before * (1 - min_gain)
 
 
+def save_state(torch, path, state):
+    """`state` saved to `path` by `torch.save` into a new file beside it, flushed to disk, then
+    renamed over it: a kill leaves the state of the last check or of the one before, whole."""
+    import os
+    import tempfile
+
+    path = Path(path)
+    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=".litetune-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            torch.save(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def load_state(torch, resume):
+    """The state an earlier attempt saved at `resume["path"]`, or None where there is none. One
+    saved for another key is refused: the host keys the folder, so it is not this tuning's."""
+    path = Path(resume["path"])
+    if not path.is_file():
+        return None
+    state = torch.load(str(path), map_location="cpu", weights_only=True)
+    if state.get("key") != resume["key"]:
+        raise ValueError("the tuning state at %s was saved for another tuning" % path)
+    return state
+
+
 def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="litert",
-              report=None):
+              report=None, resume=None):
     """Tune the int4 `weights` of `model` to its own float outputs.
 
     `model`: the float model, with the language model's modules on the GPU and its embedding
@@ -642,6 +737,12 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
     filled in as the step goes, so a caller has it either way. `target` "onnx" (blocks of
     `int4_gptq.ONNX_BLOCK` with zero points, MatMulNBits' int8 input simulated): `weights` and
     the scales returned are {name: (codes, scales, zero points)}.
+
+    `resume`, where given, is {"path", "key"}: the state at each check -- the parameters, the
+    best step's, the checks, the optimizer's moments, the row order and its generator -- is saved
+    there (`save_state`), and a state found there when the tuning starts is continued from, so
+    that the result is the one an uninterrupted run gives; the record says from which step
+    ("resumed_from_step"). GPTQ's weights and the rows are the caller's, as they were.
     """
     import math
 
@@ -708,19 +809,49 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         if value < best["kl"]:
             best.update(kl=value, step=step, params=[p.detach().cpu().clone() for p in params])
 
+    def save(phase, i, done, order, generator, optimizer):
+        if resume is None:
+            return
+        save_state(torch, resume["path"], {
+            "key": resume["key"], "phase": phase, "i": i, "done": done, "order": list(order),
+            "generator": generator.get_state(), "optimizer": optimizer.state_dict(),
+            "params": [p.detach().cpu().clone() for p in params],
+            "best": dict(best), "checks": checks, "elapsed": time.time() - started,
+        })
+
+    saved = load_state(torch, resume) if resume is not None else None
     try:
-        check(0)
+        if saved is None:
+            check(0)
+        else:
+            checks.extend(saved["checks"])
+            best.update(saved["best"])
+            started -= saved["elapsed"]
+            record["resumed_from_step"] = saved["done"] + saved["i"]
         if best["params"] is None:
             raise NotTuned(f"the KL to the float model on {len(choose)} held-back rows is not a "
                            f"number before tuning ({checks[0][1]})")
         generator = torch.Generator().manual_seed(settings["seed"])
         order, done, stopped = [], 0, None
-        for steps, rate in settings["phases"]:
+        start_phase, start_i = 0, 0
+        if saved is not None:
+            generator.set_state(saved["generator"])
+            order, done = list(saved["order"]), saved["done"]
+            start_phase, start_i = saved["phase"], saved["i"]
+            if start_i == settings["phases"][start_phase][0]:
+                # Saved at the check that ended its phase: the next one starts from the best.
+                done, start_phase, start_i = done + start_i, start_phase + 1, 0
+        for phase, (steps, rate) in enumerate(settings["phases"]):
+            if phase < start_phase:
+                continue
+            mid = saved is not None and phase == start_phase and start_i > 0
             with torch.no_grad():
-                for p, v in zip(params, best["params"]):
+                for p, v in zip(params, saved["params"] if mid else best["params"]):
                     p.copy_(v.to(device))
             optimizer = torch.optim.AdamW(params, lr=rate, weight_decay=0, betas=(0.9, 0.95))
-            for i in range(1, steps + 1):
+            if mid:
+                optimizer.load_state_dict(saved["optimizer"])
+            for i in range(start_i + 1 if mid else 1, steps + 1):
                 for group in optimizer.param_groups:
                     cosine = 0.5 * (1 + math.cos(math.pi * i / steps))
                     group["lr"] = rate * (0.05 + 0.95 * cosine) * min(1.0, i / 10)
@@ -739,6 +870,7 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
                 optimizer.step()
                 if i % settings["check_every"] == 0 or i == steps:
                     check(done + i)
+                    save(phase, i, done, order, generator, optimizer)
             done += i
             if stopped:
                 break
@@ -751,6 +883,8 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         "device": device, "steps": done, "best_step": best["step"], "checks": checks,
         "stopped": stopped, "kl_before": before, "kl_after": after,
         "fit_rows": len(fit), "choose_rows": len(choose), "layers": len(duals),
+        "kl_rows": "the choose rows: they chose best_step, and kl_after and the min_gain gate "
+                   "are measured on them",
         "norms": len(forms), "norms_left": skipped,
         "biases": sum(1 for d in duals.values() if d.shift is not None),
         "loss": "KL(float || int4) of the next-token distribution over the vocabulary, at "
@@ -758,8 +892,8 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
         "phases": settings["phases"], "batch": settings["batch"],
     })
     if not gained(before, after, settings["min_gain"]):
-        raise NotTuned(f"tuning moved the KL to the float model on {len(choose)} held-back rows "
-                       f"from {before:.5f} to {after:.5f}, less than "
+        raise NotTuned(f"tuning moved the KL to the float model on the {len(choose)} held-back "
+                       f"rows that chose the step from {before:.5f} to {after:.5f}, less than "
                        f"{settings['min_gain']:.0%} nearer")
     with torch.no_grad():
         for p, v in zip(params, best["params"]):
@@ -855,6 +989,24 @@ def tuned_row(torch, row, first=0):
     return inputs | {"positions": positions}
 
 
+def audio_rows_for(torch, model, owner, tok, processor, spec, settings):
+    """`picture_rows_for` for rows with an audio clip (`audio_examples`): the clip spliced in by
+    the model's own audio tower and projector, the KL taken from the clip's last soft token on."""
+    rows = rows_of(spec["data"])
+    random.Random(settings["seed"]).shuffle(rows)
+    wanted = settings["fit_rows"] + settings["choose_rows"]
+    examples, _, _ = audio_examples(spec, tok, processor, rows[:wanted])
+    embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
+    fit, choose = split_rows(embedded, settings)
+    audio_id = tok.convert_tokens_to_ids(spec["audio"]["audio_token"])
+
+    def as_row(row):
+        return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == audio_id))
+
+    parts = {"fit": [as_row(r) for r in fit], "choose": [as_row(r) for r in choose]}
+    return lambda part: parts[part]
+
+
 def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     """`rows_for` for rows with a picture: drawn as it draws them, rendered as `tune` trained on
     them (`picture_examples`), each given to the language model as `inputs_embeds` with the
@@ -868,7 +1020,9 @@ def picture_rows_for(torch, model, owner, tok, processor, spec, settings):
     examples, _, _ = picture_examples(spec, tok, processor, rows[:wanted])
     embedded = picture_rows(model, torch, model.get_submodule(owner), examples)
     fit, choose = split_rows(embedded, settings)
-    image_id = tok.convert_tokens_to_ids(spec["images"]["image_token"])
+    # Gemma 4's picture spec names no `image_token` (its processor's own `<|image|>`), as
+    # `build_image_examples` reads it.
+    image_id = tok.convert_tokens_to_ids(spec["images"].get("image_token", "<|image|>"))
 
     def as_row(row):
         return tuned_row(torch, row, max(i for i, t in enumerate(row["ids"]) if t == image_id))
@@ -916,8 +1070,21 @@ def tune_main(spec, result_path):
         finish(result_path, method="unfinished",
                reason="the checkpoint was trained on pictures, and the rows to tune on carry none",
                tuning=record)
-    processor = picture_processor(spec) if pictures else None
-    tok = processor.tokenizer if pictures else AutoTokenizer.from_pretrained(spec["model"])
+    clips = has_clips(spec, rows_of(spec["data"]))
+    if spec.get("audio") and not clips:
+        finish(result_path, method="unfinished",
+               reason="the checkpoint was trained on audio clips, and the rows to tune on carry "
+                      "none",
+               tuning=record)
+    if clips:
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(spec["model"])
+    else:
+        processor = picture_processor(spec) if pictures else None
+    tok = processor.tokenizer if processor is not None else (
+        AutoTokenizer.from_pretrained(spec["model"])
+    )
     loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
     model = loader.from_pretrained(spec["model"], dtype=torch.float32).eval()
     for p in model.parameters():
@@ -975,8 +1142,19 @@ def tune_main(spec, result_path):
             # Before the language model goes to the GPU: the vision tower stays on the CPU.
             rows = picture_rows_for(torch, model, owner, tok, processor, spec, settings)
             record["rows"] = "with their pictures, the KL from the picture's last soft token on"
+        elif clips:
+            rows = audio_rows_for(torch, model, owner, tok, processor, spec, settings)
+            record["rows"] = "with their audio clips, the KL from the clip's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
+        # What the student computes in float that the file stores as the exporter quantizes it:
+        # the token table, and an output projection GPTQ left off the grid (ONNX's, the
+        # builder's 8 bits). The KL leaves their rounding out.
+        table = model.get_input_embeddings()
+        record["student_in_float"] = sorted(
+            n for n, m in model.named_modules()
+            if n and (m is table or (m is head and head_name not in weights))
+        )
         if head is not None and head_name not in weights:
             # The output projection is not tuned (ONNX: the builder's 8 bits): its own copy on
             # the GPU, apart from the table it may share, which stays on the CPU.
@@ -998,11 +1176,15 @@ def tune_main(spec, result_path):
                        reason=f"{len(left)} norms or biases the tuning would train have no key "
                               f"of their own in GPTQ's checkpoint (first: {left[0]})",
                        tuning=record)
-        if not pictures:
+        if not (pictures or clips):
             rows = rows_for(torch, tok, spec["data"], dict(spec["rendering"] or {}), settings)
+        # The state an earlier attempt saved at its last check, and where this one saves its
+        # own (`int4_resume`): the host names the file only where GPTQ's result is the same.
+        resume = ({"path": spec["resume_state"], "key": spec["resume_key"]}
+                  if spec.get("resume_state") else None)
         scales, normed, biases, record = tune_int4(
             torch, np, core, model, rows, weights, norms, settings,
-            target, record)
+            target, record, resume=resume)
     except NotTuned as exc:
         not_tuned(str(exc))
     except RuntimeError as exc:

@@ -44,6 +44,7 @@ from litetune import (
     devices,
     envs,
     int4_gptq,
+    int4_resume,
     int4_scales,
     int4_tune,
     litertlm_source,
@@ -1072,9 +1073,11 @@ class ExportRequest:
             self.env,
             self.exporter_model,
             source,
-            # A folder of this run's own (`owned.fresh_dir`): the GPTQ step removes and
-            # replaces its checkpoint and reports there, and an earlier run's stay as they are.
-            owned.fresh_dir(self.output_dir, int4_gptq.WORK_DIR_NAME, "run."),
+            # The step's entry in the store (`int4_resume`), where an earlier attempt with the
+            # same inputs may have left its result; or, for a checkpoint that is no folder, a
+            # folder of this run's own (`owned.fresh_dir`), and an earlier run's stay as they are.
+            None,
+            store=int4_resume.Store(self.output_dir),
             rendering=int4_gptq.rendering_of(
                 self.model, mode if isinstance(mode, str) else None, self.base_model
             ),
@@ -1116,12 +1119,17 @@ class ExportRequest:
             self.exporter_model,
             gptq,
             gptq.checkpoint.parent / int4_tune.WORK_NAME,
-            rendering=int4_gptq.rendering_of(self.model, mode if isinstance(mode, str) else None),
+            # As GPTQ rendered them (`int4_weights`): `--base-model` names the family whose
+            # thinking setting a checkpoint without a record was rendered with.
+            rendering=int4_gptq.rendering_of(
+                self.model, mode if isinstance(mode, str) else None, self.base_model
+            ),
             device_setting=devices.device_setting(os.environ),
             timeout=self.gptq_timeout_s,
             events=events,
             record_of=self.model,
             base_model=self.base_model,
+            store=int4_resume.Store(self.output_dir),
         )
         object.__setattr__(self, "_int4_tuned", weights)
         return weights
@@ -4394,6 +4402,7 @@ def _int4_said(weights: int4_gptq.Int4Weights) -> str:
         said = (
             f"int4 weights by GPTQ on {report.get('rows')} calibration rows ({source}), "
             f"{len(report.get('layers_rounded') or [])} layers rounded to nearest"
+            + int4_gptq.reused_said(weights)
         )
         if weights.shared_table:
             head = (report.get("head") or {}).get("name")
@@ -4811,19 +4820,65 @@ def _export_recipe_staged(
         )
     if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)
-    vision = None
-    if refused is None and request.images is not None:
-        refused, vision = _vision_carried(
-            name,
-            artifact,
-            request.images,
-            repack.template,
-            request.picture or llm_images.GEMMA4_E2B,
-            _kept_template(request.model),
+    # The spec of the model a checkpoint trained on pictures or on audio clips is of: a bundle
+    # of one that takes both must carry both towers (`llm_images.MULTIMODAL_EXPORT_FLAGS`),
+    # whichever it was trained on, and is read back for both.
+    media_spec = request.picture
+    if media_spec is None and request.audio is not None:
+        # The checkpoint's own model, by its record or `--base-model`; one that cannot be
+        # named is refused, not read back against another model's towers.
+        media_spec = llm_audio.audio_spec_for(request.model) or llm_audio.audio_spec_for(
+            request.base_model
         )
+        if media_spec is None and refused is None:
+            refused = Check.failed(
+                name,
+                f"{request.model} was trained on audio clips, and neither its litetune.json nor "
+                "--base-model names a model litetune trains on audio: its bundle's towers "
+                "cannot be read back against that model's",
+                observed=observed | {"artifact": str(artifact)},
+            )
+    vision = None
     audio = None
-    if refused is None and request.audio is not None:
-        refused, audio = _audio_carried(name, artifact, request.audio, repack.template)
+    media_record = request.audio if request.audio is not None else request.images
+
+    def check_vision() -> None:
+        nonlocal refused, vision
+        if refused is None and media_spec is not None:
+            refused, vision = _vision_carried(
+                name,
+                artifact,
+                request.images
+                if request.images is not None
+                else {
+                    "vision_tokens": media_spec.vision_tokens,
+                    "template_sha256": request.audio["template_sha256"],  # type: ignore[index]
+                },
+                repack.template,
+                media_spec,
+                _kept_template(request.model),
+            )
+
+    def check_audio() -> None:
+        nonlocal refused, audio
+        if (
+            refused is None
+            and media_record is not None
+            and (request.audio is not None or (media_spec is not None and media_spec.takes_audio))
+        ):
+            refused, audio = _audio_carried(name, artifact, media_record, repack.template)
+
+    # The tower the checkpoint was trained through is read first, so that a refusal names what
+    # it was trained on: an audio checkpoint's template or bundle is refused as audio's.
+    for check in (
+        (check_audio, check_vision)
+        if request.audio is not None
+        else (
+            check_vision,
+            check_audio,
+        )
+    ):
+        check()
     if refused is None and weights is not None:
         # The file that ships holds GPTQ's integers, or it is not shipped. The comparison has
         # the GPTQ step's limit (none by default), apart from what the export used: a limit
@@ -5521,6 +5576,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         request.output_dir.mkdir(parents=True, exist_ok=True)
         shadow = repaired_checkpoint(model_path, vocab_config, request.output_dir)
         object.__setattr__(request, "_exporter_model", str(shadow))
+    interrupted = False
     try:
         for recipe in request.recipes:
             events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
@@ -5557,11 +5613,24 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
                     verified=False,
                 )
                 events.metric(f"{recipe} bytes", export.artifact_bytes, recipe=recipe)
+    except BaseException as exc:
+        # Interrupted (Ctrl-C, an exit), not failed: what the store holds is left for a rerun.
+        interrupted = not isinstance(exc, Exception)
+        raise
     finally:
-        # The GPTQ checkpoint is a float copy of the model, removed however the sweep ends;
-        # its report stays beside the recipes.
-        int4_gptq.discard_checkpoint(request._int4)  # type: ignore[attr-defined]
-        int4_gptq.discard_checkpoint(request._int4_tuned)  # type: ignore[attr-defined]
+        # The GPTQ checkpoint is a float copy of the model, removed when the sweep ends, and
+        # so is what the store kept for a rerun (`int4_resume.settle`); its report stays beside
+        # the recipes. A sweep interrupted, or a step killed, leaves the store as it is.
+        held_int4 = [request._int4, request._int4_tuned]  # type: ignore[attr-defined]
+        keep = int4_resume.keeps(held_int4, interrupted=interrupted)
+        for weights in held_int4:
+            if not keep or not (weights is not None and weights.kept):
+                int4_gptq.discard_checkpoint(weights)
+        int4_resume.settle(
+            int4_resume.Store(request.output_dir),
+            [entry for w in held_int4 if w is not None for entry in w.kept],
+            keep=keep,
+        )
         if shadow is not None:
             # Links and one file of this run's own; the links are removed, never followed.
             shutil.rmtree(shadow, ignore_errors=True)

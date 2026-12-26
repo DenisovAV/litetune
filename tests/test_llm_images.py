@@ -107,9 +107,18 @@ def test_an_image_that_is_not_a_string_is_refused(tmp_path):
         split_images(path)
 
 
-def test_only_gemma_4_e2b_is_the_image_model():
-    assert is_image_model("google/gemma-4-E2B-it")
-    assert not is_image_model("google/gemma-4-E4B-it")
+def test_the_gemma_4_image_models_are_their_checkpoints_by_id():
+    for model in (
+        "google/gemma-4-E2B-it",
+        "google/gemma-4-E4B-it",
+        "google/gemma-4-31B-it",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+    ):
+        assert is_image_model(model), model
+    # The id itself, not another of its family.
+    assert not is_image_model("google/gemma-4-E4B")
+    assert not is_image_model("google/gemma-4-31B")
     assert not is_image_model("Qwen/Qwen3-0.6B")
     assert not is_image_model(None)
 

@@ -60,11 +60,10 @@ IMAGE_FAMILY = "gemma-4-e2b"
 IMAGE_MODEL = "google/gemma-4-E2B-it"
 
 # The families whose rows with a picture are refused by name, as of
-# `IMAGE_MODEL`'s family, rather than trained as their text: `IMAGE_FAMILY` and
-# NVIDIA's Nemotron 3.5 Bolt E2B, post-trained from `IMAGE_MODEL`, whose
-# config.json is its config.json (MEASUREMENTS.md, *NVIDIA Nemotron 3.5 Bolt E2B
-# and E4B*). Neither is trained on pictures but `IMAGE_MODEL` itself.
-IMAGE_FAMILIES = (IMAGE_FAMILY, "nemotron-3.5-bolt-e2b")
+# `IMAGE_MODEL`'s family, rather than trained as their text: `IMAGE_FAMILY` alone.
+# Nemotron 3.5 Bolt E2B, post-trained from `IMAGE_MODEL`, has a spec of its own
+# (`BOLT_E2B`).
+IMAGE_FAMILIES = (IMAGE_FAMILY,)
 
 # Soft tokens per picture, at most. `processor_config.json` at
 # google/gemma-4-E2B-it 3e22461f gives `max_soft_tokens` 280; Google's bundle
@@ -220,6 +219,20 @@ EXPORT_FLAGS = (
 )
 
 
+# What `convert` adds for a checkpoint of a model that takes audio clips too
+# (`PictureSpec.takes_audio`), whether it was trained on pictures or on audio clips: the
+# vision and the audio encoder both, at the picture budget, so that the bundle takes
+# everything the checkpoint takes (`lora_export.base_media_flags` exports a base with LoRA
+# slots so). litert-torch 0.11.1 picks this task itself for a config with an `audio_config`
+# (`model_ext/gemma4/extension.py:78-96`).
+MULTIMODAL_EXPORT_FLAGS = (
+    "--task=multimodal_lm",
+    "--export_audio_encoder=True",
+    "--export_vision_encoder=True",
+    f"--gemma4_vision_max_soft_tokens={VISION_TOKENS}",
+)
+
+
 @dataclass(frozen=True)
 class PictureSpec:
     """One model litetune trains on pictures, and what every stage holds it to.
@@ -297,12 +310,15 @@ class PictureSpec:
     # The tokens around a picture's soft tokens, which `picture_tokens` counts.
     marker_tokens: int = 2
     # Whether `convert`'s int4 GPTQ step calibrates the language model on the rows with their
-    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds` alone, the
-    # picture spliced in by the model's own code). Gemma 4 E2B's language model also takes
-    # `per_layer_inputs`, computed from the token ids (`Gemma4TextModel.forward`,
-    # transformers 5.27.1), which that seam does not carry: its GPTQ calibrates on its rows'
-    # text, as measured (MEASUREMENTS.md, "int4 by GPTQ").
+    # picture (`int4_gptq.picture_rows`: the language model given `inputs_embeds`, the picture
+    # spliced in by the model's own code, and for Gemma 4 the per-layer inputs its multimodal
+    # model computes from the token ids beside them).
     gptq_pictures: bool = False
+    # Whether the checkpoint takes audio clips too (its `config.json` has an `audio_config`),
+    # and so `tune` trains rows with one and `convert` exports its audio encoder beside the
+    # vision one (`llm_audio`): Gemma 4 E2B, E4B and Nemotron 3.5 Bolt E2B and E4B do;
+    # Gemma 4 31B, whose `audio_config` is null, and the other picture models do not.
+    takes_audio: bool = False
 
     @property
     def max_num_patches(self) -> int:
@@ -327,9 +343,109 @@ GEMMA4_E2B = PictureSpec(
     frozen_prefixes=FROZEN_PREFIXES,
     template_revision=TEMPLATE_REVISION,
     template_sha256=TEMPLATE_SHA256,
-    export_flags=EXPORT_FLAGS,
+    export_flags=MULTIMODAL_EXPORT_FLAGS,
     refused_families=IMAGE_FAMILIES,
+    gptq_pictures=True,
+    takes_audio=True,
 )
+
+# The other Gemma 4 checkpoints litetune trains on what they take. Their
+# `processor_config.json` is Gemma 4 E2B's byte for byte (sha256 32bdf45d..., read at
+# google/gemma-4-E4B-it 4ecc2ba6, gemma-4-31B-it 842da379,
+# nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 a72c56a6 and -E4B-BF16 45cdd367), and so are the
+# picture and audio token ids in `config.json` and the markers in `tokenizer_config.json`:
+# the budget, pooling and markers above hold for each. E4B's and both Bolts' `vision_config`
+# and `audio_config` are E2B's; only their text towers differ. 31B's `audio_config` is null:
+# it takes pictures alone, through a vision tower of its own (hidden 1152, 27 layers), and its
+# text tower has no per-layer embeddings, so its frozen tensors are the vision tower, its
+# embedder and the token embeddings.
+_GEMMA4_31B_FROZEN = (
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.language_model.embed_tokens.",
+)
+
+# litert-community/gemma-4-E4B-it-litert-lm at f254b5ba: its `chat_template.jinja` hashes to
+# `TEMPLATE_SHA256`, as does the template inside its bundle. `TEMPLATE_REVISION` is a revision
+# of the E2B repository only, and the E4B repository's `main` since 2026-12-14 carries a
+# bundle whose own template is another (LiteRT-LM's `models/gemma4` pbtext, 5cdb725e...).
+E4B_TEMPLATE_REVISION = "f254b5ba6e36f7d89cc7892e268e9877bc20f0a0"
+
+# Gemma 4 31B's bundle template is the one its export rule packages
+# (`models.GEMMA4_31B_TEMPLATE`): Google's 31B bundle repository publishes no template file.
+GEMMA4_31B_TEMPLATE = (
+    Path(models.packaged_template(models.GEMMA4_31B_TEMPLATE)).read_bytes().decode("utf-8")
+)
+
+
+def _gemma4_spec(
+    family: str,
+    model: str,
+    name: str,
+    template_revision: str,
+    takes_audio: bool,
+    frozen_prefixes: tuple[str, ...] = FROZEN_PREFIXES,
+    template_text: str | None = None,
+    template_source: str | None = None,
+    template_sha256: str = TEMPLATE_SHA256,
+) -> PictureSpec:
+    """A Gemma 4 checkpoint other than E2B, with E2B's budget, markers and export flags."""
+    return PictureSpec(
+        family=family,
+        model=model,
+        name=name,
+        vision_tokens=VISION_TOKENS,
+        patches_per_soft_token=PATCHES_PER_SOFT_TOKEN,
+        image_token=IMAGE_TOKEN,
+        start_of_image=START_OF_IMAGE,
+        end_of_image=END_OF_IMAGE,
+        frozen_prefixes=frozen_prefixes,
+        template_revision=template_revision,
+        template_sha256=template_sha256,
+        export_flags=MULTIMODAL_EXPORT_FLAGS if takes_audio else EXPORT_FLAGS,
+        refused_families=(family,),
+        template_text=template_text,
+        template_source=template_source,
+        gptq_pictures=True,
+        takes_audio=takes_audio,
+    )
+
+
+GEMMA4_E4B = _gemma4_spec(
+    "gemma-4-e4b", "google/gemma-4-E4B-it", "Gemma 4", E4B_TEMPLATE_REVISION, True
+)
+# Bolt's bundles carry Google's Gemma 4 template (`models._BOLT_TEMPLATE_LIMITATION`), from
+# the repository its export rule names: E2B's for Bolt E2B, E4B's for Bolt E4B.
+BOLT_E2B = _gemma4_spec(
+    "nemotron-3.5-bolt-e2b",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+    "Nemotron 3.5 Bolt",
+    TEMPLATE_REVISION,
+    True,
+)
+BOLT_E4B = _gemma4_spec(
+    "nemotron-3.5-bolt-e4b",
+    "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+    "Nemotron 3.5 Bolt",
+    E4B_TEMPLATE_REVISION,
+    True,
+)
+GEMMA4_31B = _gemma4_spec(
+    "gemma-4-31b",
+    "google/gemma-4-31B-it",
+    "Gemma 4",
+    # LiteRT-LM's tag v0.20.0, whose models/gemma4 template the packaged file edits
+    # (`models.GEMMA4_31B_TEMPLATE`), as for LFM2.5-VL-450M.
+    "95df4c2a932b4917ace66fcfef6c154e8d2a6699",
+    False,
+    frozen_prefixes=_GEMMA4_31B_FROZEN,
+    template_text=GEMMA4_31B_TEMPLATE,
+    template_source="google-ai-edge/LiteRT-LM",
+    template_sha256="23c1b7acc706cf4a3f40b34a3dddf2e7ef0a8a5c8a0573269c6ab6fc3df0314f",
+)
+
+# The Gemma 4 checkpoints, E2B first.
+GEMMA4_SPECS = (GEMMA4_E2B, GEMMA4_E4B, BOLT_E2B, BOLT_E4B, GEMMA4_31B)
 
 # LiquidAI/LFM2.5-VL-450M at fc6221ca597f3315e4f82fc2df606783267b34ba, `main` since
 # 2026-04-08 (the Hub's model API, read 2026-12-23) and the revision Google's
@@ -547,7 +663,7 @@ INTERNVL3_1B = PictureSpec(
     gptq_pictures=True,
 )
 
-PICTURE_SPECS = (GEMMA4_E2B, LFM25_VL_450M, SMOLVLM2_500M, INTERNVL3_1B)
+PICTURE_SPECS = (*GEMMA4_SPECS, LFM25_VL_450M, SMOLVLM2_500M, INTERNVL3_1B)
 
 
 # `convert` adds no `backend_constraint` to the sections a picture runs
@@ -692,7 +808,8 @@ def sha256_hex(path: Path) -> str:
 MEDIA = {"image": "picture", "audio": "audio clip"}
 
 # What `split_media` reads unless asked for more: pictures, as it always has.
-# Only a split for Gemma 4 E2B's family is read for audio clips too
+# Only a split for a model whose spec takes audio clips (Gemma 4 E2B and E4B,
+# Nemotron 3.5 Bolt E2B and E4B) is read for audio clips too
 # (`llm_audio.split_media_for`), so an `audio` column in any other split is not
 # a medium.
 PICTURE_MEDIA = ("image",)

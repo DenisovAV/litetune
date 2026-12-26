@@ -252,11 +252,27 @@ def test_the_config_images_value_that_is_neither_spec_nor_null_is_refused(tmp_pa
         int4_gptq.checkpoint_pictures(str(model))
 
 
-def test_gemma_4_e2bs_audio_or_picture_checkpoints_are_not_held_to_this(tmp_path):
-    # Its kept template may be an audio run's; its GPTQ calibrates on text either way.
+def test_gemma_4_e2bs_picture_checkpoints_are_held_to_this(tmp_path):
+    # Its GPTQ calibrates on pictures now (`PictureSpec.gptq_pictures`): a kept template with
+    # neither a picture record nor an audio one, beside a config that records none, disagrees.
     model, _ = _tuned(tmp_path, "google/gemma-4-E2B-it", pictures=False, template=True)
     (model / TEMPLATE_FILE).write_text("t", encoding="utf-8")
-    assert int4_gptq.picture_evidence(str(model)).spec is None
+    assert int4_gptq.picture_evidence(str(model)).spec is llm_images.GEMMA4_E2B
+    with pytest.raises(int4_gptq.PictureRecordError, match="disagrees on whether"):
+        int4_gptq.checkpoint_pictures(str(model))
+
+
+def test_a_gemma_4_audio_checkpoint_is_not_read_as_a_disagreeing_picture_one(tmp_path, monkeypatch):
+    # `tune` keeps the bundle template beside an audio checkpoint too, and records `audio`, not
+    # `images`: that is an audio run's, not a picture run whose record is missing.
+    from llm_audio_fixtures import write_audio_checkpoint
+    from llm_image_fixtures import pin_template
+
+    pin_template(monkeypatch)
+    model = write_audio_checkpoint(tmp_path / "tuned" / "model")
+    assert llm_images.template_file(model).is_file()
+    evidence = int4_gptq.picture_evidence(str(model))
+    assert int4_gptq.picture_evidence_problem(None, evidence) is None
     assert int4_gptq.checkpoint_pictures(str(model)) is None
 
 
@@ -634,12 +650,12 @@ def test_a_text_checkpoints_picture_evidence_opens_no_record_beside_it(tmp_path,
 BOLT = "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
 
 
-@pytest.mark.parametrize("base", [GEMMA, BOLT, "google/gemma-4-E2B-it"])
+@pytest.mark.parametrize("base", [GEMMA])
 def test_a_readable_text_checkpoint_of_gemmas_picture_family_opens_no_record(
     tmp_path, monkeypatch, base
 ):
-    # Bolt is in Gemma 4's family for refusing picture rows, and Gemma 4 E2B's GPTQ calibrates
-    # on text: neither weighs what is beside a readable checkpoint, so neither opens it.
+    # A model whose GPTQ does not calibrate on pictures does not weigh what is beside a
+    # readable checkpoint, so it does not open it.
     from test_onnx_convert import _checkpoint
     from test_onnx_convert import _record as onnx_record
 
@@ -654,6 +670,28 @@ def test_a_readable_text_checkpoint_of_gemmas_picture_family_opens_no_record(
     for named in (None, base):
         assert int4_gptq.picture_evidence(str(model), named).beside == ()
         assert export._recorded_images(str(model), named) == (None, None)
+
+
+@pytest.mark.parametrize("base", [BOLT, "google/gemma-4-E2B-it"])
+def test_a_readable_text_checkpoint_of_a_gemma_4_picture_model_weighs_its_records(
+    tmp_path, monkeypatch, base
+):
+    # Their GPTQ calibrates on pictures (`PictureSpec.gptq_pictures`), so what is beside a
+    # readable checkpoint of theirs is weighed, as for every such model.
+    from test_onnx_convert import _checkpoint
+    from test_onnx_convert import _record as onnx_record
+
+    model = _checkpoint(tmp_path / "m", onnx_record(base_model=base))
+    opened: list[Path] = []
+
+    def records(model_: Path) -> Any:
+        opened.append(model_)
+        return [], "none beside it"
+
+    monkeypatch.setattr(int4_gptq, "_tune_records", records)
+    assert int4_gptq.picture_evidence(str(model)).beside == ()
+    assert opened == [model]
+    assert int4_gptq.checkpoint_pictures(str(model)) is None
 
 
 def test_convert_litertlm_int8_of_a_text_checkpoint_with_deep_records_is_planned(tmp_path):
@@ -864,3 +902,46 @@ def test_a_copied_runs_split_is_still_found_beside_another_checkpoints_record(tm
         inner["model_dir"] = str(tmp_path / "A" / "model")
         (model.parent / name).write_text(json.dumps(record), encoding="utf-8")
     assert int4_gptq.calibration_source(str(model), None).path == split
+
+
+def test_gptq_and_the_tuning_render_with_the_base_models_thinking(tmp_path, monkeypatch):
+    # A folder with no record: `--base-model` Qwen3.5-4B names the thinking setting its rows are
+    # rendered with (`models.trained_thinking`), for both steps on both convert paths.
+    model = tmp_path / "custom"
+    model.mkdir()
+    qwen = "Qwen/Qwen3.5-4B"
+    expected = int4_gptq.rendering_of(str(model), None, qwen)
+    assert expected != int4_gptq.rendering_of(str(model), None)
+    seen: dict[str, dict[str, Any]] = {}
+    gptq = _gptq_weights(tmp_path)
+
+    def run_gptq(env, model_, source, work, **kwargs):
+        seen["gptq"] = kwargs
+        return gptq
+
+    def run_tune(env, model_, weights, work, **kwargs):
+        seen["tune"] = kwargs
+        return int4_gptq.unfinished("stop here")
+
+    monkeypatch.setattr(int4_tune, "probe", lambda *a, **k: None)
+    monkeypatch.setattr(int4_gptq, "run_gptq", run_gptq)
+    monkeypatch.setattr(int4_tune, "run_tune", run_tune)
+    request = export.ExportRequest(
+        model=str(model),
+        base_model=qwen,
+        output_dir=tmp_path / "out",
+        recipes=("dynamic_wi4b32_afp32",),
+        gptq=True,
+        calibration_data=_text_rows(tmp_path),
+        env=SpecEnv(),
+    )
+    request.int4_tuned_weights()
+    assert seen["gptq"]["rendering"] == expected == seen["tune"]["rendering"]
+    seen.clear()
+    onnx = OnnxExportRequest(
+        model=str(model), output_dir=tmp_path / "o", recipes=("int4-tuned",), base_model=qwen
+    )
+    onnx_convert._tuned_int4(
+        onnx, OnnxExportResult(request=onnx), EventStream(echo_json=False), {}, tmp_path / "w"
+    )
+    assert seen["gptq"]["rendering"] == expected == seen["tune"]["rendering"]

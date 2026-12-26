@@ -301,9 +301,13 @@ toward the float model's answers:
   language model gets the row's embeddings with the picture spliced in by the float model's own
   vision tower and projector, for teacher and student alike, and the KL is taken from the
   picture's last soft token on. The schedule is 160 steps at 2e-4, then 240 at
-  1e-4, batch 8. The step kept is the one whose held-back KL is least. The student computes as
+  1e-4, batch 8. The step kept is the one whose held-back KL is least, and the 10% below and
+  the KL the record reports are measured on those same rows: they are the kept step's own, not
+  a measurement on rows the choice did not see. The student computes as
   LiteRT-LM's CPU does: its inputs dynamic int8 a row, as XNNPACK makes them, its scales in the
-  format the bundle stores. A norm that takes more than its input (Qwen 3.5's gated norm) is
+  format the bundle stores. The token table, and on ONNX the output projection, which the
+  builder stores in 8 bits, are computed in float, so the KL leaves their rounding out; the
+  record names them (`student_in_float`). A norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's
@@ -328,6 +332,21 @@ and after, and what was trained, whether or not the tuning was kept. The measure
 [MEASUREMENTS.md](../MEASUREMENTS.md#int4-tuned-on-language-models), and those of checkpoints
 tuned on pictures under
 [Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
+
+A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` that is stopped part way
+(a machine that goes away) and run again with the same command and the same `--output-dir`
+does not redo what it finished. GPTQ's result is reused where the earlier attempt finished it
+for the same inputs: the checkpoint's files, the calibration rows and the pictures or clips
+they name, the step's settings, litetune's version and the environment it runs in. A changed
+input runs GPTQ again. The tuning saves its state at each check
+of the held-back rows and continues from the last one, to the result an uninterrupted run
+gives. Both are kept under `_litetune-int4-gptq/resume/` in the output directory. The check's
+text says when either was used, and so does the record: `exports[].int4.resume` for GPTQ under
+`convert litertlm`, and the tuning's `resumed_from_step`.
+A convert that finishes removes the checkpoints and the state kept there, its own and any an
+earlier run left for other inputs, unless one of its steps was killed or ran out of
+`--timeout-s`. GPTQ itself is not resumed part way through its layers. One output directory
+serves one convert at a time.
 
 With `--npu` (an LLM checkpoint) the default is `dynamic_wi8_afp32`, then
 A16W8 static quantization; `--recipe int8` or `--recipe dynamic_wi8_afp32` says

@@ -3421,6 +3421,15 @@ def _verify_artifact(
     if live.outcome is Outcome.UNCHECKED:
         return run.finish(Status.FAILED_HARNESS)
     if live.outcome is Outcome.FAILED:
+        # The rows it ran, unscored, where they were asked for: which rows were empty or ran
+        # on is what a reader needs to find why, and the manifest names only counts.
+        if request.dump_rows is not None and not pair.candidate.scores_structurally:
+            _dump_rows(
+                run,
+                request.dump_rows,
+                lambda: verify_rows.unscored_rows(split.examples, candidate.generations),
+                unscored=True,
+            )
         return run.finish(Status.FAILED_SMOKE)
 
     # -- do we need the reference? ----------------------------------------
@@ -4196,8 +4205,16 @@ def _rows_not_reached(request: VerifyRequest, manifest: dict[str, Any], status: 
         )
 
 
-def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[str, Any]]]) -> None:
-    """Write the rows file and record it, or record why it was not written.
+def _dump_rows(
+    run: _Run,
+    path: Path,
+    rows_for: Callable[[], Sequence[Mapping[str, Any]]],
+    *,
+    unscored: bool = False,
+) -> None:
+    """Write the rows file and record it, or record why it was not written. `unscored`: the
+    rows of a run that ended before anything was scored (`verify_rows.unscored_rows`), said so
+    in the record (`unscored`), which `verify_rows.pointer` reads.
 
     Not a verdict: the measurement is complete by the time this runs, so a file
     that could not be written leaves the status alone and is named in the
@@ -4206,7 +4223,10 @@ def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[st
     letting it out here would turn a finished measurement into a crash.
     """
     try:
-        run.manifest["rows_file"] = verify_rows.write_rows(path, rows_for())
+        block = verify_rows.write_rows(path, rows_for())
+        if unscored:
+            block["unscored"] = True
+        run.manifest["rows_file"] = block
     except Exception as exc:  # noqa: BLE001 - the verdict is already measured; see above
         logger.exception("the rows file %s was not written", path)
         # A `RowsError` names the path itself; anything else is a fault in

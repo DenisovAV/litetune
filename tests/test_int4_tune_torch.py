@@ -260,6 +260,91 @@ def test_a_tuning_returns_the_weights_of_the_step_it_reports(script, family):
     )
 
 
+class _Killed(BaseException):
+    """The machine went away right after a check's state was saved."""
+
+
+def _tuning(script, family, settings, resume=None):
+    core = script["core"]
+    model = _model(family)
+    weights = {}
+    for name, m in model.named_modules():
+        if isinstance(m, torch.nn.Linear) and name.startswith("model.layers."):
+            q, s = core.rtn(m.weight.detach().numpy())
+            weights[name] = (q, core.stored_scale(s))
+    norms = script["norms_in"](torch, model, "model")
+    record: dict[str, Any] = {}
+    out = script["tune_int4"](
+        torch, np, core, model, _rows(), weights, norms, settings, "litert", record, resume
+    )
+    script["Mode"].student = False
+    return out
+
+
+@pytest.mark.parametrize(
+    "killed_after", [2, 8, 10], ids=["mid-phase", "at-the-phase-end", "past-the-best-step"]
+)
+def test_a_tuning_resumed_from_its_last_check_ends_as_an_uninterrupted_one(
+    script, tmp_path, monkeypatch, killed_after
+):
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        # Two phases, the second from the best step of the first: a resume at the first one's
+        # end starts the second as an uninterrupted run does.
+        "phases": [[8, 0.02], [4, 3.0]],
+        "check_every": 1,
+        # One row a step of three: what is left of a draw of the order is carried past a check.
+        "batch": 1,
+        "min_gain": 0.0,
+    }
+    want_scales, want_norms, want_biases, want = _tuning(script, "qwen2", settings)
+
+    resume = {"path": str(tmp_path / "tune_state.pt"), "key": "k" * 64}
+    save_state = script["save_state"]
+    saves: list[int] = []
+
+    def save_then_die(torch_, path, state):
+        save_state(torch_, path, state)
+        saves.append(state["done"] + state["i"])
+        if len(saves) == killed_after:
+            raise _Killed
+
+    monkeypatch.setitem(script, "save_state", save_then_die)
+    with pytest.raises(_Killed):
+        _tuning(script, "qwen2", settings, resume)
+    script["Mode"].student = False
+    monkeypatch.setitem(script, "save_state", save_state)
+
+    scales, norms, biases, got = _tuning(script, "qwen2", settings, resume)
+
+    assert got["resumed_from_step"] == killed_after and "resumed_from_step" not in want
+    assert got["best_step"] == want["best_step"] and got["steps"] == want["steps"]
+    assert [c[:2] for c in got["checks"]] == [c[:2] for c in want["checks"]]
+    assert got["kl_after"] == want["kl_after"]
+    for name, (q, s) in want_scales.items():
+        np.testing.assert_array_equal(scales[name][0], q)
+        np.testing.assert_array_equal(scales[name][1], s)
+    assert set(norms) == set(want_norms) and set(biases) == set(want_biases)
+    for name, value in {**want_norms, **want_biases}.items():
+        np.testing.assert_array_equal({**norms, **biases}[name], value)
+
+
+def test_a_state_saved_for_another_tuning_is_refused(script, tmp_path):
+    settings = {
+        **int4_tune.TUNING,
+        "device_in_use": "cpu",
+        "phases": [[2, 0.02]],
+        "check_every": 1,
+        "batch": 2,
+        "min_gain": 0.0,
+    }
+    path = str(tmp_path / "tune_state.pt")
+    _tuning(script, "qwen2", settings, {"path": path, "key": "a" * 64})
+    with pytest.raises(ValueError, match="saved for another tuning"):
+        _tuning(script, "qwen2", settings, {"path": path, "key": "b" * 64})
+
+
 def test_a_tuning_that_gains_nothing_keeps_its_record(script):
     core = script["core"]
     model = _model("qwen2")

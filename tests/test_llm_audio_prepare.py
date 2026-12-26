@@ -26,6 +26,7 @@ from litetune.prepare import (
     SEQUENCE_OVERHEAD_TOKENS,
     PrepareError,
     PrepareRequest,
+    llm_audio_read,
     prepare,
 )
 
@@ -385,8 +386,6 @@ def test_no_model_with_clips_is_refused(tmp_path):
     [
         "google/gemma-4-E2B",
         "someone/gemma-4-e2b-it-mirror",
-        # Post-trained from it: refused by name, not trained as its text.
-        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
     ],
 )
 def test_another_id_of_the_audio_family_is_refused_naming_the_one(tmp_path, model):
@@ -394,6 +393,53 @@ def test_another_id_of_the_audio_family_is_refused_naming_the_one(tmp_path, mode
         PrepareError, match=r"carry an 'audio'.*pass --base-model google/gemma-4-E2B-it"
     ):
         prepare(_request(tmp_path, base_model=model))
+
+
+@pytest.mark.parametrize(
+    ("model", "named"),
+    [
+        ("google/gemma-4-E4B", "google/gemma-4-E4B-it"),
+        ("someone/gemma-4-e4b-it-mirror", "google/gemma-4-E4B-it"),
+    ],
+)
+def test_another_id_of_a_new_audio_family_is_refused_naming_its_own(tmp_path, model, named):
+    with pytest.raises(
+        PrepareError,
+        match=rf"is of {named}'s family, and the rows carry an 'audio'.*pass --base-model {named}",
+    ):
+        prepare(_request(tmp_path, base_model=model))
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "google/gemma-4-E4B-it",
+        # Post-trained from Gemma 4 E2B, and a model of its own now: its clips are read.
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+    ],
+)
+def test_the_other_audio_models_read_their_clips(tmp_path, model):
+    result = prepare(_request(tmp_path, base_model=model))
+    assert result.outcome is not Outcome.FAILED
+    report = json.loads((tmp_path / "split" / "prepare.json").read_text())
+    assert report["modality"] == "audio"
+    assert report["audio"]["rows"] == 36
+    assert llm_audio_read(model) in result.limitations
+    assert model in llm_audio_read(model)
+    assert LLM_AUDIO_READ not in result.limitations
+
+
+def test_gemma_4_e2b_keeps_its_audio_limitation():
+    assert llm_audio_read(AUDIO_MODEL) == LLM_AUDIO_READ
+
+
+def test_gemma_4_31b_takes_no_audio_and_trains_the_rows_as_their_text(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
+    result = prepare(_request(tmp_path, rows, base_model="google/gemma-4-31B-it"))
+    assert result.outcome is not Outcome.FAILED
+    assert AUDIO_IGNORED.format(count=40, model="google/gemma-4-31B-it") in result.limitations
+    assert LLM_AUDIO_READ not in result.limitations
 
 
 def test_the_lengths_count_each_clip_at_its_most(tmp_path):
@@ -516,3 +562,11 @@ def test_a_tokenizer_that_cannot_run_on_audio_rows_is_could_not_check(tmp_path):
     check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert "offline" in check.detail
+
+
+def test_bolt_e2b_audio_rows_were_refused_before_not_trained_as_text():
+    # 0.13.2 and earlier refused audio rows for Bolt E2B, so no earlier checkpoint of it was
+    # trained on their text; Gemma 4 E4B's rows were left out and trained as text.
+    bolt = llm_audio_read("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    assert bolt.endswith("0.13.2 and earlier refused them")
+    assert "trained each row as its text" in llm_audio_read("google/gemma-4-E4B-it")
