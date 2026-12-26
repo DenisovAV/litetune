@@ -974,6 +974,14 @@ const Map<String, ModelIntro> kGemmaIntros = {
             source: "gemma-4-e4b-on-beans-and-speech-commands",
           ),
           (
+            runtime: "LiteRT-LM 0.21.0, CPU",
+            precision: "int4 by GPTQ",
+            float: "0.9333",
+            cost: "−0.0133 ±0.0131",
+            verdict: CostVerdict.gain,
+            source: "gemma-4-e4b-on-beans-and-speech-commands",
+          ),
+          (
             runtime: "ONNX Runtime GenAI 0.20.0, CPU",
             precision: "fp32",
             float: "0.9333",
@@ -1399,6 +1407,14 @@ const Map<String, ModelIntro> kGemmaIntros = {
             float: "0.8600",
             cost: "+0.0067 ±0.0160",
             verdict: CostVerdict.noise,
+            source: "nemotron-35-bolt-e4b-on-beans-and-speech-commands",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, CPU",
+            precision: "int4 by GPTQ",
+            float: "0.8600",
+            cost: "−0.0233 ±0.0173",
+            verdict: CostVerdict.gain,
             source: "nemotron-35-bolt-e4b-on-beans-and-speech-commands",
           ),
           (

@@ -6739,7 +6739,8 @@ string 0.13.0).
 
 - **Machines.** `tune`, int4 by GPTQ, the fp16 ONNX folders and their rows ran on one NVIDIA
   A100-SXM4-40GB beside a 12-vCPU Intel Xeon @ 2.20GHz. The other converts and every CPU row
-  ran on a 32-vCPU Intel Xeon @ 2.80GHz with 251 GB of memory. The `.litertlm` rows are
+  ran on a 32-vCPU Intel Xeon @ 2.80GHz with 251 GB of memory, and so did int4 by GPTQ for
+  E4B and Bolt E4B on pictures, with `convert --timeout-s 36000`. The `.litertlm` rows are
   LiteRT-LM 0.21.0 on the CPU (text, vision and audio backends), the ONNX rows onnxruntime-genai
   0.20.0 on the CPU or with CUDA on the A100 (`onnxruntime-genai-cuda` 0.20.0,
   `onnxruntime-gpu` 1.32.0). The float reference is the tuned checkpoint in transformers
@@ -6813,6 +6814,7 @@ NVIDIA A100 under Linux.
 | fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
 | fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.8767 | +0.0567 ±0.0269, 17 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9367 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9333 | 0.9467 | −0.0133 ±0.0131, 4 of 300 discordant, resolved |
 | fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
 | fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | int8 ONNX folder, CPU | 11,545,556,178 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
@@ -6880,6 +6882,7 @@ NVIDIA A100 under Linux.
 | fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.8600 | 0.8567 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.8600 | 0.7700 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
 | int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.8600 | 0.8533 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.8600 | 0.8833 | −0.0233 ±0.0173, 7 of 300 discordant, resolved |
 | fp32 ONNX folder, CPU | 34,728,191,550 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 | fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
 | int8 ONNX folder, CPU | 11,344,244,766 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
