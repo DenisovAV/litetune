@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -3281,6 +3282,8 @@ def test_a_text_in_both_splits_is_refused_before_any_run(fake, tmp_path):
     (failed,) = _failed(result.manifest)
     assert failed["name"] == ROWS_CHECK
     assert "1 text(s) are in both the training split" in failed["detail"]
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", failed["detail"])
+    assert json.loads(train_rows[0])["prompt"] not in failed["detail"]
     assert fake.runs == []
 
 
@@ -5036,6 +5039,15 @@ def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp
     assert result.status is Status.PASSED
     assert "twin" not in result.manifest["reference"]
     assert not any("candidate's source" in t for t in result.manifest["limitations"])
+
+
+@pytest.mark.parametrize("threshold", [1e-310, 0.0, -0.01])
+def test_a_gate_no_finite_split_can_pass_for_an_agreeing_file_says_so(threshold):
+    straddle = Difference(value=0.0, ci95=0.01, n_a=100, n_b=100, detail="", method="paired")
+    status, check = gate([straddle], threshold)
+    assert status == "inconclusive"
+    assert "no finite number of agreeing held-out rows passes" in check.detail
+    assert f"a gate of {threshold:.1e}" in check.detail
 
 
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():

@@ -353,7 +353,7 @@ def _as_number(value: Any) -> int | float | None:
     return None
 
 
-def _same_value(x: Any, y: Any) -> bool:
+def _same_value(x: Any, y: Any, *, lists_as_text: bool = False) -> bool:
     """Whether two argument values are the same answer, for scoring.
 
     Untyped, as scoring has always been (`_stringify` compared everything as
@@ -368,7 +368,9 @@ def _same_value(x: Any, y: Any) -> bool:
     integer that fits an i64), and `hour:7` returning as `7.0` is the answer
     `7` either way. Two strings are compared as strings, so `"1.0"`
     and `"1"` stay two answers; a list or an object item by item, and never equal to a string
-    or a number, whatever text `str()` or `json.dumps` would give it.
+    or a number, whatever text `str()` or `json.dumps` would give it -- except with
+    `lists_as_text`, the text path's rule: `parse_call` reads no array or object, so there a
+    list or an object can only come back as the string `_stringify` gives it, and is compared so.
 
     Not an equivalence -- `"3"` and `"3.0"` both match `3` and not each other --
     so it is a question asked of two values, never `ToolCall`'s equality.
@@ -376,27 +378,32 @@ def _same_value(x: Any, y: Any) -> bool:
     if isinstance(x, str) and isinstance(y, str):
         return x.strip() == y.strip()
     if isinstance(x, list) and isinstance(y, list):
-        return len(x) == len(y) and all(_same_value(a, b) for a, b in zip(x, y, strict=True))
+        return len(x) == len(y) and all(
+            _same_value(a, b, lists_as_text=lists_as_text) for a, b in zip(x, y, strict=True)
+        )
     if isinstance(x, dict) and isinstance(y, dict):
-        return same_arguments(x, y)
+        return same_arguments(x, y, lists_as_text=lists_as_text)
     if isinstance(x, list | dict) or isinstance(y, list | dict):
         # A list or an object against a scalar: `_stringify` would make `[1, 2]` equal the
-        # string "[1, 2]", which is what json.dumps writes.
-        return False
+        # string "[1, 2]", which is what json.dumps writes. The tool path reads arrays and
+        # objects, so there that string is another answer; the text path reads none.
+        return lists_as_text and _stringify(x) == _stringify(y)
     nx, ny = _as_number(x), _as_number(y)
     if nx is not None and ny is not None:
         return nx == ny
     return _stringify(x) == _stringify(y)
 
 
-def same_arguments(a: dict[str, Any], b: dict[str, Any]) -> bool:
+def same_arguments(a: dict[str, Any], b: dict[str, Any], *, lists_as_text: bool = False) -> bool:
     """Whether two calls' typed arguments are the same answer, key by key."""
-    return set(a) == set(b) and all(_same_value(a[key], b[key]) for key in a)
+    return set(a) == set(b) and all(
+        _same_value(a[key], b[key], lists_as_text=lists_as_text) for key in a
+    )
 
 
-def same_answer(a: ToolCall, b: ToolCall) -> bool:
+def same_answer(a: ToolCall, b: ToolCall, *, lists_as_text: bool = False) -> bool:
     """Whether two calls are the same answer: scoring's question, see `_same_value`."""
-    return a.name == b.name and same_arguments(a.raw, b.raw)
+    return a.name == b.name and same_arguments(a.raw, b.raw, lists_as_text=lists_as_text)
 
 
 def _same_json(x: Any, y: Any) -> bool:
@@ -1708,10 +1715,15 @@ def score(targets: Sequence[ToolCall], outputs: Sequence[str]) -> QualityMetrics
     `could not check` rather than a fabricated number.
     """
     _require_alignment(targets, outputs)
-    return score_parsed(targets, [parse_call(text) for text in outputs])
+    return score_parsed(targets, [parse_call(text) for text in outputs], lists_as_text=True)
 
 
-def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None]) -> QualityMetrics:
+def score_parsed(
+    targets: Sequence[ToolCall],
+    parsed: Sequence[ToolCall | None],
+    *,
+    lists_as_text: bool = False,
+) -> QualityMetrics:
     """The same scoring rule, over calls somebody else parsed.
 
     `score` reaches here after parsing text with `parse_call`; the tool path
@@ -1724,14 +1736,17 @@ def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None])
     litetune's parser found none; on the tool path the model answered without
     calling anything, called more than once, or the runtime gave no reply. It
     is a wrong answer rather than a missing one; the tool path counts the
-    reasons apart.
+    reasons apart. `lists_as_text` is the text path's: see `_same_value`.
     """
     n = _require_alignment(targets, parsed)
     parsed = list(parsed)
     n_parsed = sum(p is not None for p in parsed)
     name_hits = [p is not None and p.name == t.name for p, t in zip(parsed, targets, strict=True)]
     n_name = sum(name_hits)
-    correct = [p is not None and same_answer(p, t) for p, t in zip(parsed, targets, strict=True)]
+    correct = [
+        p is not None and same_answer(p, t, lists_as_text=lists_as_text)
+        for p, t in zip(parsed, targets, strict=True)
+    ]
     n_exact = sum(correct)
 
     if n_name:

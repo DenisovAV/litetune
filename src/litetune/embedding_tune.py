@@ -2837,8 +2837,10 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
         heldout = _read_split(request.heldout, decision, "held-out")
         if both := texts_in_both(train, heldout):
             raise EmbeddingTuneError(
-                f"{where or request.data}: {len(both)} text(s) are in both training and held-out "
-                f"(sha256 {', '.join(both[:3])})"
+                f"{where or request.data}: {len(both)} text(s) are in both the training split "
+                f"{request.data} and the held-out split {request.heldout} (sha256 of the text, "
+                f"whitespace collapsed: {', '.join(both[:3])}); the held-out accuracy would score "
+                "states the model was trained on. Split them with prepare"
             )
         return _Checked(decision, modality, train, heldout, labels_for(decision, train))
     if request.vision_tokens is None:

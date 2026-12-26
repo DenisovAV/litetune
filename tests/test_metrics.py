@@ -1140,6 +1140,20 @@ def test_a_candidate_better_than_its_reference_can_pass_on_fewer_rows():
     assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)
 
 
+def test_a_list_argument_is_text_on_the_text_path_and_a_list_on_the_tool_path():
+    from litetune.metrics import parse_call, score, score_parsed
+
+    target = ToolCall.from_target({"name": "f", "args": {"xs": [1, 2]}})
+    text = "<start_function_call>call:f{xs:<escape>[1, 2]<escape>}<end_function_call>"
+    # `parse_call` reads no array: on the text path the string is the only way to say it.
+    assert parse_call(text) is not None and parse_call(text).raw == {"xs": "[1, 2]"}
+    assert score([target], [text]).exact_match.value == 1.0
+    # The tool path's parser reads arrays, so there the string is another answer.
+    assert score_parsed([target], [parse_call(text)]).exact_match.value == 0.0
+    listed = ToolCall.from_target({"name": "f", "args": {"xs": [1, 2]}})
+    assert score_parsed([target], [listed]).exact_match.value == 1.0
+
+
 @pytest.mark.parametrize("args", [[], "", 0, False])
 def test_a_target_whose_args_are_not_an_object_is_refused_even_when_empty(args):
     with pytest.raises(ValueError, match="'args' must be an object"):

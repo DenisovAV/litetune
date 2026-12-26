@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -541,21 +542,26 @@ def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
     split.heldout.write_text(
         split.heldout.read_text(encoding="utf-8") + train[0] + "\n", encoding="utf-8"
     )
-    with pytest.raises(EmbeddingTuneError, match=r"1 text\(s\) are in both training and held-out"):
+    with pytest.raises(
+        EmbeddingTuneError, match=r"1 text\(s\) are in both the training split"
+    ) as e:
         run_embedding_tune(_request(split, tmp_path))
     assert toolchain.calls == []
+    # Named by digest, never by the row's text.
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", str(e.value))
+    assert json.loads(train[0])["prompt"] not in str(e.value)
 
 
 def test_a_text_differing_only_in_whitespace_is_in_both_splits():
     from litetune.embedding_tune import texts_in_both
 
-    both = texts_in_both([LabelledText("a  b ", "x")], [LabelledText("a b", "y")])
+    both = texts_in_both([LabelledText("a  b ", "x")], [LabelledText(" a\tb", "y")])
     assert both == [hashlib.sha256(b"a b").hexdigest()]
 
 
 def test_the_held_out_split_given_as_the_training_data_is_refused(toolchain, split, tmp_path):
     # `--data split/heldout.jsonl` with no `--heldout`: both name the same file.
-    with pytest.raises(EmbeddingTuneError, match=r"are in both training and held-out"):
+    with pytest.raises(EmbeddingTuneError, match=r"are in both the training split"):
         run_embedding_tune(_request(split, tmp_path, data=split.heldout))
     assert toolchain.calls == []
 

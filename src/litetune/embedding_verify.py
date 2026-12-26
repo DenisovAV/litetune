@@ -1491,8 +1491,9 @@ accuracy of every decider, the k-shot decider's crossFit abstention (the
 app's default calibration, fitted on the same k examples), and, per held-out
 row, whether each centroid decider was right; and the per-row cosine between
 each pair of sides on the held-out rows.
-A side with too few or too many vectors, or with a vector that has a
-non-finite value or a zero norm, is {"error": ...} and exit 3.
+A side with too few or too many vectors, with a vector that has a
+non-finite value or a zero norm, or with a label whose training vectors
+cancel out (`centroids`), is {"error": ...} and exit 3.
 """
 import json
 import sys
@@ -2035,8 +2036,8 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         f"pass a file that costs nothing, and this split has {rows}"
         if need is not None and rows < need
         else (
-            f": a gate of {threshold:.1e} is below what any finite split resolves under the "
-            "rule of three"
+            f": no finite number of agreeing held-out rows passes a gate of {threshold:.1e}; only "
+            "a file measurably better than the fine-tune can"
             if need is None
             else ""
         )
@@ -2892,7 +2893,8 @@ def verify_embedding(
         return refuse(
             ROWS_CHECK,
             f"{len(both)} text(s) are in both the training split {job.train_path} and the "
-            f"held-out split {job.heldout} (sha256 {', '.join(both[:3])}); the decider "
+            f"held-out split {job.heldout} (sha256 of the text, whitespace collapsed: "
+            f"{', '.join(both[:3])}); the decider "
             "would be scored on states it was fitted on. Split them with prepare",
         )
     if record.train_sha256 is not None and record.train_sha256 != train_sha256:
