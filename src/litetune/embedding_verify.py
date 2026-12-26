@@ -1719,8 +1719,14 @@ def main():
         return linear_correct(torch, xtr, ytr_, xte, yte_, n, spec["decay"])
 
     for name, v in vectors.items():
-        out["accuracy"][name], out["correct"][name] = evaluate(
-            v, ytr, yte, n, spec["ks"], spec["draws"], linear, spec["keep"])
+        try:
+            out["accuracy"][name], out["correct"][name] = evaluate(
+                v, ytr, yte, n, spec["ks"], spec["draws"], linear, spec["keep"])
+        except Uncalibrated as exc:
+            # A label whose rows cancel out has no centroid (`centroid_correct`).
+            Path(spec["report"]).write_text(
+                json.dumps({"error": f"{name}: {exc}"}), encoding="utf-8")
+            return 3
     for a, b in spec["pairs"]:
         out["cosine"][f"{a}|{b}"] = cosine_rows(vectors[a][ntr:], vectors[b][ntr:])
     Path(spec["report"]).write_text(json.dumps(out), encoding="utf-8")
@@ -2028,7 +2034,12 @@ def gate(costs: Sequence[Difference], threshold: float) -> tuple[str, Check]:
         f"rule of three), so a gate of {threshold:.4f} needs at least {need} held-out rows to "
         f"pass a file that costs nothing, and this split has {rows}"
         if need is not None and rows < need
-        else ""
+        else (
+            f": a gate of {threshold:.1e} is below what any finite split resolves under the "
+            "rule of three"
+            if need is None
+            else ""
+        )
     )
     return "inconclusive", Check.unchecked(
         GATE_CHECK,

@@ -367,7 +367,8 @@ def _same_value(x: Any, y: Any) -> bool:
     every `NUMBER` with `text.parse::<f64>()` up to v0.16.1; v0.17.1 and v0.18.0 keep an
     integer that fits an i64), and `hour:7` returning as `7.0` is the answer
     `7` either way. Two strings are compared as strings, so `"1.0"`
-    and `"1"` stay two answers; a list or an object item by item.
+    and `"1"` stay two answers; a list or an object item by item, and never equal to a string
+    or a number, whatever text `str()` or `json.dumps` would give it.
 
     Not an equivalence -- `"3"` and `"3.0"` both match `3` and not each other --
     so it is a question asked of two values, never `ToolCall`'s equality.

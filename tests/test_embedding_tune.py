@@ -9,6 +9,7 @@ refuses, exits non-zero, times out. The script's helpers import nothing and are
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -311,7 +312,7 @@ def test_the_script_is_given_the_states_not_the_rendered_prompts(toolchain, spli
     assert len(rows) == 20
     assert all("Question:" not in r["text"] for r in rows)
     heldout = [json.loads(line) for line in Path(spec["heldout_rows"]).read_text().splitlines()]
-    assert len(heldout) == 6
+    assert len(heldout) == 6 and heldout[0]["text"] == "held-out message 0"
 
 
 def test_the_run_happens_in_embed_train(toolchain, split, tmp_path):
@@ -542,12 +543,21 @@ def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
     )
     with pytest.raises(EmbeddingTuneError, match=r"1 text\(s\) are in both training and held-out"):
         run_embedding_tune(_request(split, tmp_path))
+    assert toolchain.calls == []
+
+
+def test_a_text_differing_only_in_whitespace_is_in_both_splits():
+    from litetune.embedding_tune import texts_in_both
+
+    both = texts_in_both([LabelledText("a  b ", "x")], [LabelledText("a b", "y")])
+    assert both == [hashlib.sha256(b"a b").hexdigest()]
 
 
 def test_the_held_out_split_given_as_the_training_data_is_refused(toolchain, split, tmp_path):
     # `--data split/heldout.jsonl` with no `--heldout`: both name the same file.
     with pytest.raises(EmbeddingTuneError, match=r"are in both training and held-out"):
         run_embedding_tune(_request(split, tmp_path, data=split.heldout))
+    assert toolchain.calls == []
 
 
 def test_a_missing_heldout_split_is_refused(toolchain, split, tmp_path):

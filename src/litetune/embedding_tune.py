@@ -1791,9 +1791,14 @@ def pictures_in_both(train: Sequence[LabelledImage], heldout: Sequence[LabelledI
 
 def texts_in_both(train: Sequence[LabelledText], heldout: Sequence[LabelledText]) -> list[str]:
     """The sha256 of each text both splits hold, sorted: the held-out accuracy would score a
-    state the model was trained on. Compared as given, character for character, and named by
-    digest, as a picture is, so that a refusal carries no row's text."""
-    both = {row.text for row in train} & {row.text for row in heldout}
+    state the model was trained on. Named by digest, as a picture is, so that a refusal carries
+    no row's text. Keyed as `prepare` keys duplicates, whitespace collapsed
+    (`metrics.collapse_whitespace`)."""
+    from litetune.metrics import collapse_whitespace
+
+    both = {collapse_whitespace(r.text) for r in train} & {
+        collapse_whitespace(r.text) for r in heldout
+    }
     return sorted(hashlib.sha256(text.encode("utf-8")).hexdigest() for text in both)
 
 

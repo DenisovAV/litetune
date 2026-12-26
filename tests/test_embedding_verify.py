@@ -142,6 +142,42 @@ def test_a_label_whose_rows_cancel_out_is_refused_not_answered_everywhere(ev):
         ev["centroid_correct"](xtr, ytr, xte, np.array([1, 1]), 2)
 
 
+def test_a_side_whose_label_cancels_out_is_reported_by_the_script(ev, tmp_path, monkeypatch):
+    def cancel(*a, **k):
+        raise ev["Uncalibrated"]("option 1's inputs cancel out; their centroid has no direction")
+
+    monkeypatch.setitem(ev, "evaluate", cancel)
+    torch = types.ModuleType("torch")
+    torch.__version__ = "0"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    vectors = tmp_path / "v.npy"
+    np.save(vectors, np.eye(4))
+    spec = tmp_path / "spec.json"
+    report = tmp_path / "report.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "train_labels": [0, 1],
+                "heldout_labels": [0, 1],
+                "n_labels": 2,
+                "vectors": {"candidate": str(vectors)},
+                "report": str(report),
+                "ks": [],
+                "draws": 1,
+                "keep": None,
+                "pairs": [],
+                "decay": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["eval.py", str(spec)])
+    assert ev["main"]() == 3
+    assert json.loads(report.read_text())["error"] == (
+        "candidate: option 1's inputs cancel out; their centroid has no direction"
+    )
+
+
 def _clusters(rng, labels: list[int], noise: float = 0.05, dim: int = 6):
     v = np.eye(dim)[labels] + noise * rng.standard_normal((len(labels), dim))
     return v / np.linalg.norm(v, axis=1, keepdims=True)
