@@ -889,9 +889,11 @@ def test_a_genai_config_of_the_wrong_shape_has_no_provider(tmp_path, config):
 
 
 def _sessions(**options: Any) -> dict[str, Any]:
+    # Each section names its graph, as every section the builder and mobius write for a model
+    # that has that part does.
     return {
         "model": {
-            name: {"session_options": {"provider_options": value}}
+            name: {"filename": f"{name}.onnx", "session_options": {"provider_options": value}}
             for name, value in options.items()
         }
     }
@@ -918,6 +920,16 @@ def test_the_sessions_providers_are_named_one_by_one(tmp_path):
     folder = _genai(tmp_path, _sessions(decoder=[{"webgpu": {}}], vision=[]))
     assert onnx_convert.session_providers(folder) == {"decoder": "webgpu", "vision": "cpu"}
     assert onnx_convert._sessions_said(folder) == "different providers: decoder webgpu, vision cpu"
+
+
+def test_a_section_naming_no_graph_opens_no_session(tmp_path):
+    # mobius writes a speech block for a model that takes no audio, naming no graph: the runtime
+    # opens no session for it, so its empty provider list does not make a cuda folder mixed.
+    config = _sessions(decoder=[{"cuda": {}}], vision=[{"cuda": {}}])
+    config["model"]["speech"] = {"session_options": {"provider_options": []}}
+    folder = _genai(tmp_path, config)
+    assert onnx_convert.session_providers(folder) == {"decoder": "cuda", "vision": "cuda"}
+    assert onnx_convert.provider_of(folder) == "cuda"
 
 
 def test_a_folder_without_genai_config_has_no_provider(tmp_path):
