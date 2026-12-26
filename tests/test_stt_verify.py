@@ -200,9 +200,7 @@ def test_an_onnx_candidate_runs_on_the_provider_it_was_built_for(
 
 
 @pytest.mark.parametrize("provider", [None, "cuda", "webgpu"])
-def test_only_a_cuda_candidate_is_shown_the_cuda_libraries(
-    staged, tmp_path, monkeypatch, provider
-):
+def test_only_a_cuda_candidate_is_shown_the_cuda_libraries(staged, tmp_path, monkeypatch, provider):
     asked: list[envs.StageEnv] = []
 
     def libraries(env: envs.StageEnv) -> str:
