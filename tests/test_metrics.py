@@ -1166,6 +1166,8 @@ def test_a_resolved_cost_shows_the_interval_it_was_resolved_on():
     text = resolved_cost_limitation(cost, candidate="c", metric="m")
     assert text is not None and "±" not in text
     assert f"95 % interval [{cost.lower:+.4f}, {cost.upper:+.4f}]" in text
+    assert "lies outside zero" in cost.detail and "±" not in cost.detail
+    assert f"[{cost.lower:+.4f}, {cost.upper:+.4f}]" in cost.detail
 
 
 def test_a_paired_interval_is_shown_by_its_ends_and_any_other_by_its_half_width():

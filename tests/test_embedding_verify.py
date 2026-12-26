@@ -5073,7 +5073,9 @@ def test_the_gate_reads_an_asymmetric_interval_by_its_ends(mirror, threshold, ve
     lost = [True] * 100
     won = [False] * 4 + [True] * 96
     cost = paired_difference(won, lost) if mirror else paired_difference(lost, won)
-    assert gate([cost], threshold)[0] == verdict
+    got, check = gate([cost], threshold)
+    assert got == verdict
+    assert f"[{cost.lower:+.4f}, {cost.upper:+.4f}]" in check.detail and "±" not in check.detail
 
 
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():

@@ -1654,12 +1654,17 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
 COST_RESOLVED = "conversion cost resolved"
 
 
-def interval_text(entry: Mapping[str, Any]) -> str | None:
+def interval_text(entry: Mapping[str, Any], *, negated: bool = False) -> str | None:
     """`[low, high]` from an entry that carries an interval's ends (`Difference.as_dict` of a
     paired difference), or None. A paired interval is not symmetric, so `value ± ci95` is not
-    the interval its verdict was read from."""
+    the interval its verdict was read from. `negated` gives the interval of minus the value,
+    for a line that states the value's magnitude the other way round."""
     low, high = entry.get("low"), entry.get("high")
-    if all(isinstance(x, int | float) and not isinstance(x, bool) for x in (low, high)):
+    if isinstance(low, int | float) and isinstance(high, int | float):
+        if isinstance(low, bool) or isinstance(high, bool):
+            return None
+        if negated:
+            low, high = -high, -low
         return f"[{low:+.4f}, {high:+.4f}]"
     return None
 

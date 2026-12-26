@@ -715,12 +715,17 @@ def test_both_gates_read_an_asymmetric_interval_by_its_ends(
     a, b = _LOST_FOUR
     cost = paired_difference(b, a) if mirror else paired_difference(a, b)
     assert cost.value - cost.ci95 < cost.lower or cost.upper < cost.value + cost.ci95
-    assert gate(cost, threshold)[0] is status
+    got, check, _ = gate(cost, threshold)
+    assert got is status and check is not None
+    shown = f"{cost.lower:+.4f}..{cost.upper:+.4f}"
+    assert shown in check.detail and "±" not in check.detail
     verify_request = VerifyRequest(
         model=tmp_path / "m", reference="r", data=tmp_path / "d", max_conversion_cost=threshold
     )
     run = _Run(request=verify_request, events=EventStream(echo_json=False))
     assert _gate(run, verify_request, cost) is status
+    (entry,) = run.manifest["gates"]
+    assert shown in entry["detail"] and "±" not in entry["detail"]
 
 
 @pytest.mark.parametrize(
@@ -903,6 +908,11 @@ def test_the_closed_loop_decides_the_verdict(
     assert metric[0].data["value"] == pytest.approx(drop / 400)
     # d/400 > 1.96·√d/400 exactly when d > 3.84
     assert metric[0].data["resolved"] is (drop >= 4)
+    drop_entry = closed["success_drop"]
+    assert (metric[0].data["low"], metric[0].data["high"]) == (
+        pytest.approx(drop_entry["low"], abs=1e-6),
+        pytest.approx(drop_entry["high"], abs=1e-6),
+    )
 
 
 def test_manifest_shape(tmp_path: Path) -> None:

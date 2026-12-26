@@ -3321,6 +3321,33 @@ def test_the_summary_says_which_path_ran_and_prints_both_modes():
     assert "grammar_effect: the grammar lowered the score by 0.1700" in text
 
 
+def test_the_grammar_effect_states_its_interval_the_way_it_states_its_value():
+    from litetune.cli import summarise
+
+    def said(value, low, high):
+        effect = {"available": True, "value": value, "ci95": 0.07, "low": low, "high": high}
+        return "\n".join(summarise({"status": "passed", "tool_path": {"grammar_effect": effect}}))
+
+    # Grammar off minus grammar on: -0.1 is a grammar that raised the score by 0.1.
+    assert "raised the score by 0.1000 [+0.0552, +0.1744]" in said(-0.1, -0.1744, -0.0552)
+    assert "lowered the score by 0.1000 [+0.0552, +0.1744]" in said(0.1, 0.0552, 0.1744)
+
+
+def test_the_constrained_cost_is_shown_by_its_ends():
+    from litetune.cli import summarise
+
+    cost = {"value": 0.0078, "ci95": 0.0103, "low": 0.0018, "high": 0.0182}
+    constrained = {
+        "available": True,
+        "candidate": {"exact_match": {"value": 0.9, "ci95": 0.02, "n": 640}},
+        "conversion_cost": cost,
+    }
+    text = "\n".join(
+        summarise({"status": "passed", "structured_output": {"constrained": constrained}})
+    )
+    assert "against the reference 0.0078 [+0.0018, +0.0182]" in text
+
+
 @pytest.mark.parametrize(
     "value, said",
     [

@@ -2034,7 +2034,9 @@ def summarise(manifest: dict) -> list[str]:
             moved = "did not change the score"
         lines.append(
             f"  grammar_effect: the grammar {moved} "
-            f"{interval_text(grammar) or '±' + _num(grammar.get('ci95'))}{resolved}"
+            # Raised is stated as minus the value, so its interval is the negated one.
+            f"{interval_text(grammar, negated=value < 0) or '±' + _num(grammar.get('ci95'))}"
+            f"{resolved}"
         )
 
     for name, value in _mapping(manifest.get("attribution")).items():
