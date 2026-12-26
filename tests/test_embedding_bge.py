@@ -109,6 +109,33 @@ MAIN_EG2 = {
 }
 
 
+# Every path `_golden` passes in, and the one the spec derives from them.
+_GOLDEN_PATHS = (
+    "/d/train.jsonl",
+    "/d/heldout.jsonl",
+    "/d/decision.json",
+    "/o/tuned",
+    "/o/tuned/model",
+    "/w/train.jsonl",
+    "/w/heldout.jsonl",
+    "/w/m.json",
+)
+
+
+def _posix(value: Any) -> Any:
+    """`value` with this platform's spelling of `_golden`'s paths as main's digests spelled them.
+
+    The digests were taken on macOS; Windows writes the same `Path` with backslashes.
+    """
+    if isinstance(value, dict):
+        return {k: _posix(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_posix(v) for v in value]
+    if isinstance(value, str):
+        return {str(Path(p)): p for p in _GOLDEN_PATHS}.get(value, value)
+    return value
+
+
 def _digest(value: Any) -> str:
     text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -135,7 +162,7 @@ def _golden(model: str | None = None) -> tuple[EmbeddingTuneRequest, dict[str, A
 
 def test_embeddinggemma_2s_spec_script_and_recipe_are_main_s_byte_for_byte():
     request, spec = _golden()
-    assert _digest(spec) == MAIN_EG2["spec"]
+    assert _digest(_posix(spec)) == MAIN_EG2["spec"]
     assert request.text_script == ("embed_train_script.py", _EMBED_TRAIN_SCRIPT)
     assert _digest(_EMBED_TRAIN_SCRIPT) == MAIN_EG2["script"]
     assert _digest(request.recipe.as_dict()) == MAIN_EG2["recipe"]
@@ -145,7 +172,7 @@ def test_embeddinggemma_2s_spec_script_and_recipe_are_main_s_byte_for_byte():
         "identity": envs.EMBED_TRAIN.identity,
         "requirements": envs.shown_requirements(envs.EMBED_TRAIN.requirements),
     }
-    assert _digest(as_dict) == MAIN_EG2["as_dict"]
+    assert _digest(_posix(as_dict)) == MAIN_EG2["as_dict"]
 
 
 def test_bges_spec_is_its_own_files_on_the_same_recipe():
