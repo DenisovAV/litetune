@@ -921,7 +921,7 @@ def _add_tune(sub) -> None:
         "--method",
         choices=list(METHODS),
         help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
-        "--adapter-targets",
+        "--adapter-targets; lora on CUDA holds the base in 4 bits (QLoRA) per --quantized-base",
     )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(

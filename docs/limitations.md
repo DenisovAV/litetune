@@ -112,7 +112,7 @@
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, and
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
-  conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
+  conversion cost against its own float model. The tool-call scorer through the runtime's tool path is
   measured on ten of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,

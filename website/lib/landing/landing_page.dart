@@ -25,13 +25,16 @@ class LandingPage extends StatelessComponent {
     return div(classes: 'page', [
       NavBar(version: version),
       main_(classes: 'content', [
+        // What it is and where to start, then what it does and the commands
+        // that do it, before the pictures and the long lists.
         const Hero(),
+        const WhatItDoes(),
+        const QuickStart(),
+        Hero.pictures(),
         const WhyItExists(),
         const Tasks(),
         const Formats(),
         const WhereToRun(),
-        const WhatItDoes(),
-        const QuickStart(),
       ]),
       div(classes: 'content', [const SiteFooter()]),
     ]);

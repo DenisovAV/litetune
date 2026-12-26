@@ -3639,3 +3639,17 @@ def test_convert_litertlm_refuses_int4_tuned_for_a_vla_policy(tmp_path):
         ]
     )
     assert "is for language models" in _tuned_int4_problem(args)
+
+
+def test_tune_method_help_names_quantized_base() -> None:
+    """`tune --help`'s `--method` line points at the QLoRA choice, which the site names too."""
+    import argparse
+
+    from litetune.cli import build_parser
+
+    parser = build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    tune = sub.choices["tune"]
+    method = next(a for a in tune._actions if "--method" in a.option_strings)
+    assert method.help is not None
+    assert "--quantized-base" in method.help

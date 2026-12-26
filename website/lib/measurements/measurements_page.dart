@@ -77,6 +77,13 @@ class MeasurementsPage extends StatelessComponent {
           h1(id: rendered.titleId, classes: 'measurements-title', [
             Component.text('What was measured, and what it established'),
           ]),
+          // The whole file, kept at this address for the links into it from
+          // outside the site; on the site each section is read on its
+          // model's page or its topic's docs page (`homes.dart`).
+          onThisPage('/measurements', [
+            for (final heading in rendered.headings)
+              if (heading.level == 2) heading,
+          ]),
           // See `ChangelogPage.build`: a first child that is whitespace with a
           // newline is how jaspr recognises parsed HTML and stops indenting
           // it, which otherwise rewrites every newline inside a `<pre>`.
@@ -105,6 +112,7 @@ class MeasurementsPage extends StatelessComponent {
       raw: const {'line-height': '1.2'},
     ),
     ...repoMarkdownStyles('.measurements-body'),
+    ...tocStyles,
     css.media(MediaQuery.screen(maxWidth: 640.px), [
       css('.measurements').styles(padding: Padding.only(top: 1.5.rem)),
       css('.measurements-title').styles(fontSize: 1.5.rem),

@@ -1,6 +1,7 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
+import '../../docs/docs_index.dart';
 import '../../docs/docs_overview.dart';
 import '../../theme/brand.dart';
 
@@ -27,12 +28,12 @@ class NavBar extends StatelessComponent {
           Component.text('v$version'),
         ]),
         nav(classes: 'nav-links', [
+          a(href: Quickstart.path, [Component.text(Quickstart.label)]),
           a(href: DocsOverview.path, [Component.text('Docs')]),
           a(href: '/models', [Component.text('Models')]),
           a(href: '/changelog', [Component.text('Changelog')]),
           _link('https://github.com/DenisovAV/litetune', 'GitHub'),
           _link('https://pypi.org/project/litetune/', 'PyPI'),
-          a(href: '/measurements', [Component.text('Measurements')]),
         ]),
       ]),
     ]);
@@ -40,6 +41,7 @@ class NavBar extends StatelessComponent {
 
   static Component _link(String href, String label) => a(
     href: href,
+    classes: 'nav-out',
     attributes: const {'target': '_blank', 'rel': 'noopener'},
     [Component.text(label)],
   );
@@ -92,8 +94,9 @@ class NavBar extends StatelessComponent {
     ).styles(color: Brand.muted, textDecoration: TextDecoration.none),
     css('.nav-links a:hover').styles(color: Brand.ink),
     // Six links, the wordmark and the version need about 760 px on one line;
-    // below that the links wrap under the wordmark instead of widening the
-    // page.
+    // below that the links go on a row of their own under the wordmark,
+    // instead of widening the page. The internal links come first, so on a
+    // phone the two that leave the site are the ones at the end of the row.
     StyleRule.media(
       query: MediaQuery.screen(maxWidth: 800.px),
       styles: [
@@ -115,6 +118,12 @@ class NavBar extends StatelessComponent {
         ),
         css('.nav-links').styles(gap: Gap.all(1.1.rem), fontSize: 0.8.rem),
       ],
+    ),
+    // On a phone the four pages of the site fit one row; GitHub and PyPI,
+    // which leave it, are in the footer of every page.
+    StyleRule.media(
+      query: MediaQuery.screen(maxWidth: 480.px),
+      styles: [css('.nav .nav-out').styles(display: Display.none)],
     ),
   ];
 }

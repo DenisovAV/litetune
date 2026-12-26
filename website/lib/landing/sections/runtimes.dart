@@ -9,10 +9,13 @@ import '../../theme/brand.dart';
 /// audience this page is written for, "which runtime" is part of deciding
 /// whether the tool is relevant at all, so it sits above the install line.
 ///
-/// Two entries, one per `convert` subcommand: LiteRT-LM loads the `.litertlm`
-/// that `convert litertlm` writes, ONNX Runtime GenAI (the
-/// `onnxruntime-genai` package) the folder `convert onnx` writes. Both notes
-/// are one short line of the same shape; which sizes, providers and recipes
+/// Four entries. A language model's two, one per `convert` subcommand:
+/// LiteRT-LM loads the `.litertlm` that `convert litertlm` writes, ONNX
+/// Runtime GenAI (the `onnxruntime-genai` package) the folder `convert onnx`
+/// writes. A robot policy's two: LiteRT's CompiledModel loads the
+/// `model.tflite` `convert litertlm` writes for it, ONNX Runtime the
+/// `model.onnx` of `convert onnx` (docs/formats.md, *A VLA policy*). Each note
+/// is one short line of the same shape; which sizes, providers and recipes
 /// each takes is under *Output formats* and on /docs/formats. The `flutter_edge_ai` plugin is
 /// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
 /// runtime, and it appears under *Where to run it* instead.
@@ -23,6 +26,8 @@ class RuntimesStrip extends StatelessComponent {
   static const runtimes = [
     ('LiteRT-LM', "Google's on-device LLM runtime"),
     ('ONNX Runtime GenAI', "Microsoft's on-device LLM runtime"),
+    ('LiteRT', "Google's on-device runtime, for a robot policy"),
+    ('ONNX Runtime', "Microsoft's runtime, for a robot policy"),
   ];
 
   @override

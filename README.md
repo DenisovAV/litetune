@@ -15,7 +15,7 @@ conversion cost, with an interval, before you ship it.
 | **In** | your rows as JSONL (`prompt` and `target`), or a LeRobot dataset for a robot policy, and a Hugging Face checkpoint |
 | **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
 | **Checked on** | CPU, GPU and NPU, against the float model it came from |
-| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, pictures (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) and audio (Gemma 4 E2B), robot actions |
+| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) and audio (Gemma 4 E2B), robot actions |
 | **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
 | **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
 | **License** | Apache-2.0 |
@@ -98,9 +98,11 @@ model all five ([A tool-calling model, and the bundle step][formats/a-tool-calli
 `run` would hide which one you are in.
 
 - **prepare** — validate the data and make a reproducible train/held-out split
-- **tune** — LoRA or full fine-tuning, with the wiring the export needs; a language model's
-  merged Hugging Face checkpoint lands in `<output-dir>/model`
-  ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
+- **tune** — a full fine-tune (the default) on text rows, LoRA (the one method for rows
+  with images or audio), LoRA on a 4-bit base (QLoRA) or a LoRA file for a shared base
+  ([how to choose][tasks/how-to-tune-full-lora-qlora-or-a-lora-file]),
+  with the wiring the export needs; a language model's merged Hugging Face checkpoint lands
+  in `<output-dir>/model` ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai
   folder (`convert onnx`), across quantization recipes; a robot policy to LiteRT or ONNX
   files
@@ -127,13 +129,13 @@ litetune prepare --data raw.jsonl --output-dir data --context-length 512 \
 litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \
               --output-dir tuned --method lora --prompt-mode runtime_rendered
 
-# 3. Convert with two quantization recipes.
+# 3. Convert at two precisions: int8, and int4 by GPTQ on the training rows.
 litetune convert litertlm --model tuned/model --output-dir artifacts \
-                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
+                 --recipe int8 --recipe int4
 
 # 4. Compare a converted model with the float model it came from.
-#    Take <name> from the path step 3 prints for that recipe.
-litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \
+#    Take <name> from the path step 3 prints for that precision.
+litetune verify --model artifacts/int8/<name>.litertlm \
                 --reference tuned/model --data data/heldout.jsonl
 ```
 
@@ -177,7 +179,7 @@ and its float checkpoint and run only `verify`.
 
 What each path accepts, as the code stands; the columns and the conditions are explained in [docs/models.md][models/language-models].
 
-| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | images | audio |
 |---|---|---|---|---|---|---|---|
 | FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | yes | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
@@ -222,10 +224,10 @@ A robot policy is not a language model: what each path takes is under
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
 - [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, SmolVLA, GR00T N1.7, pictures, audio clips
-- [What the model does][tasks]: text, structured output (JSON by a schema), tool calling, decisions, robot actions
+- [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, robot actions
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
-- [What verify checks, and what litetune checks for you][verify]: the float twin, which rows were wrong, and what litetune knows that a shell script does not
+- [What verify checks, and what litetune checks for you][verify]: the float model it compares with, which rows were wrong, and what litetune knows that a shell script does not
 - [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, SmolVLA and GR00T N1.7, what is not built yet
 - [Reference][reference]: install in detail, stage environments, where litetune keeps things, runtime versions, device selection, a base held in 4 bits (QLoRA), `--resume`, flags, exit codes
 
@@ -285,6 +287,7 @@ Apache 2.0.
 [reference/training-progress-and---resume]: https://litetune.dev/docs/reference#training-progress-and---resume
 [reference/windows]: https://litetune.dev/docs/reference#windows
 [tasks]: https://litetune.dev/docs/tasks
+[tasks/how-to-tune-full-lora-qlora-or-a-lora-file]: https://litetune.dev/docs/tasks#how-to-tune-full-lora-qlora-or-a-lora-file
 [tasks/tool-calling-through-the-runtime]: https://litetune.dev/docs/tasks#tool-calling-through-the-runtime
 [verify]: https://litetune.dev/docs/verify
 [verify/what-it-knows-that-a-shell-script-does-not]: https://litetune.dev/docs/verify#what-it-knows-that-a-shell-script-does-not

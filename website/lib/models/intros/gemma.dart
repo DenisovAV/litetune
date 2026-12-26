@@ -602,11 +602,10 @@ const Map<String, ModelIntro> kGemmaIntros = {
     tasks: [
       (
         text:
-            "Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, at two revisions of the checkpoint. The float model scored 0.7700 on 600 held-out rows at revision 4adf1574 and 0.7883 at 3e22461f; every cost below is against the float model of its own run.",
+            "Fine-tuned with LoRA on 2,400 rows of banking77 intent classification, in two runs. The float model scored 0.7700 on 600 held-out rows in one and 0.7883 in the other; every cost below is against the float model of its own run.",
         sources: [
           "end-to-end-on-the-seven-projection-checkpoint",
           "gemma-4-e2b-on-litert-lm-0171",
-          "nvidia-nemotron-35-bolt-e2b-and-e4b",
           "int4-by-gptq",
           "int4-tuned-on-language-models",
           "as-a-litertlm",
@@ -627,22 +626,6 @@ const Map<String, ModelIntro> kGemmaIntros = {
             cost: "−0.0017 ±0.0142",
             verdict: CostVerdict.noise,
             source: "as-a-litertlm",
-          ),
-          (
-            runtime: "LiteRT-LM 0.20.0, CPU",
-            precision: "float32 `.litertlm`",
-            float: "0.7700",
-            cost: "0.0000",
-            verdict: CostVerdict.same,
-            source: "nvidia-nemotron-35-bolt-e2b-and-e4b",
-          ),
-          (
-            runtime: "LiteRT-LM 0.20.0, CPU",
-            precision: "int4, rounded to nearest",
-            float: "0.7700",
-            cost: "+0.0583 ±0.0255",
-            verdict: CostVerdict.loss,
-            source: "nvidia-nemotron-35-bolt-e2b-and-e4b",
           ),
           (
             runtime: "LiteRT-LM 0.20.0, CPU",

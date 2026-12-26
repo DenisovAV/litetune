@@ -254,11 +254,13 @@ void main() {
             entry: entry,
             markdown: docsMarkdown[entry.name]!,
             titles: docsTitles,
+            measurements: measurementsMarkdown,
           ),
         DocsPage.quickstart(
           version: '0.0.0',
           readme: readme,
           titles: docsTitles,
+          measurements: measurementsMarkdown,
         ),
         for (final entry in kModelPages)
           ModelPage(
@@ -266,6 +268,7 @@ void main() {
             entry: entry,
             heading: modelPageHeading(entry),
             measurements: measurements,
+            readme: readmeMarkdown,
           ),
         const NotFoundPage(version: '0.0.0'),
       ];
@@ -324,7 +327,11 @@ void main() {
     test('links the bundle step on a docs page that renders its id', () {
       final [path, fragment] = QuickStart.bundleStepPath.split('#');
       final entry = kDocs.singleWhere((entry) => entry.path == path);
-      final ids = DocsPage.render(entry, docsMarkdown[entry.name]!).ids;
+      final ids = DocsPage.render(
+        entry,
+        docsMarkdown[entry.name]!,
+        measurementsMarkdown,
+      ).ids;
       expect(ids, contains(fragment));
     });
   });

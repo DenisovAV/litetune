@@ -22,7 +22,7 @@ as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
 with that checkpoint's conversion cost; the twenty-five are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
-| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | images | audio |
 |---|---|---|---|---|---|---|---|
 | FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | yes | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
@@ -92,7 +92,7 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
-- **Pictures and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
+- **Images and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` and checkpoints tuned from them, rows with an audio clip
   for `google/gemma-4-E2B-it` alone; another id of those families is refused

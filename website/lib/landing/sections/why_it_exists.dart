@@ -11,15 +11,16 @@ import '../../theme/brand.dart';
 /// to the runs where it was actually done.
 ///
 /// The paragraph carries no numbers, deliberately: the measured figures live
-/// in MEASUREMENTS.md, where a reader can see the intervals and the sample
-/// sizes next to them, and quoting a single score here would be the kind of
+/// on each model's page, where a reader can see the intervals and the
+/// sample sizes next to them, and quoting a single score here would be the kind of
 /// decontextualised claim the tool exists to argue against.
 ///
 /// The model cards that used to follow it are on `/models` now (see
 /// `lib/models/`). One card per family made this page grow with every
 /// release; what stays is one line whose counts come from the lists the
 /// models page renders, so a new card changes the count here without an edit
-/// to this file.
+/// to this file. Each link is a tab of `/models`: the numbers are on the
+/// model pages the tabs lead to, so the page links no `/measurements`.
 class WhyItExists extends StatelessComponent {
   const WhyItExists({super.key});
 
@@ -57,7 +58,6 @@ class WhyItExists extends StatelessComponent {
               Component.text('Embedding models'),
             ]),
             a(href: ModelsTab.robots.path, [Component.text('Robot policies')]),
-            a(href: '/measurements', [Component.text('The numbers')]),
           ]),
         ]),
       ]),

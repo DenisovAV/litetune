@@ -110,6 +110,8 @@ const _runtimeWords = {
   RunTarget.linuxGpu: ['Linux', 'GPU'],
   RunTarget.qualcommNpu: ['NPU', 'SM8750'],
   RunTarget.intelNpu: ['Intel', 'NPU'],
+  RunTarget.onnxMacGpu: ['ONNX', 'WebGPU', 'Mac'],
+  RunTarget.onnxLinuxGpu: ['ONNX', 'CUDA'],
 };
 
 void main() {
@@ -302,7 +304,7 @@ void main() {
       final model = LlmModels.measured.singleWhere((m) => m.hubId == hubId);
       expect(
         model.runtimes.map((run) => run.target),
-        contains(RunTarget.linuxGpu),
+        contains(RunTarget.onnxLinuxGpu),
         reason: '${model.name} ran its CUDA folders on an NVIDIA A100',
       );
     }

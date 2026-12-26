@@ -13,11 +13,18 @@ import 'package:test/test.dart';
 void main() {
   test('both runtimes are named wherever the output is described', () {
     final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
-    expect(names, ['LiteRT-LM', 'ONNX Runtime GenAI']);
-    // The two notes are one short line of the same shape; the providers and
-    // sizes are under *Output formats*.
+    expect(names, [
+      'LiteRT-LM',
+      'ONNX Runtime GenAI',
+      'LiteRT',
+      'ONNX Runtime',
+    ]);
+    // A language model's two notes are one short line of the same shape, and
+    // a robot policy's say so; the providers and sizes are under *Output
+    // formats*.
     final notes = [for (final (_, note) in RuntimesStrip.runtimes) note];
-    expect(notes, everyElement(endsWith('on-device LLM runtime')));
+    expect(notes.take(2), everyElement(endsWith('on-device LLM runtime')));
+    expect(notes.skip(2), everyElement(endsWith('for a robot policy')));
     // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
     // named as one list.
     expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));
@@ -47,7 +54,7 @@ void main() {
     );
     expect(
       Formats.loraFile,
-      contains('pictures and audio clips for Gemma 4 E2B'),
+      contains('images and audio clips for Gemma 4 E2B'),
     );
   });
 
@@ -76,10 +83,6 @@ void main() {
       expect(Hero.vlaPictureAlt, contains(word));
     }
     expect(Hero.vlaPictureAlt, isNot(matches(RegExp(r'\d\.\d|%'))));
-  });
-
-  test('the demo recording carries no score', () {
-    expect(Hero.demoAlt, isNot(matches(RegExp(r'\d\.\d'))));
   });
 
   test('format copy separates runtime support from litetune execution', () {

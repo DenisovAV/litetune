@@ -155,11 +155,14 @@ final Map<String, List<String>> pageSources = {
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/robots': ['website/lib/models', 'website/lib/seo.dart'],
-  // A model's page renders a section of MEASUREMENTS.md: the whole file dates
-  // it, since which part of the file is that section is the file's to say.
+  // A model's page renders sections of MEASUREMENTS.md: the whole file dates
+  // it, since which part of the file is a section is the file's to say, and
+  // so does README.md, whose table its capability block reads.
   for (final entry in kModelPages)
     entry.path: [
       'MEASUREMENTS.md',
+      'README.md',
+      'website/lib/measurements',
       'website/lib/models',
       'website/lib/repo_markdown.dart',
       'website/lib/seo.dart',
@@ -193,10 +196,14 @@ final Map<String, List<String>> pageSources = {
     'website/lib/repo_markdown.dart',
     'website/lib/seo.dart',
   ],
+  // A docs page ends with the sections of MEASUREMENTS.md on its topic, and
+  // sends its links into the file to where each section is read.
   for (final entry in kDocs)
     entry.path: [
       entry.source,
+      'MEASUREMENTS.md',
       'website/lib/docs',
+      'website/lib/measurements',
       'website/lib/repo_markdown.dart',
       'website/lib/seo.dart',
     ],

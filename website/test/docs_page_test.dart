@@ -112,6 +112,7 @@ void main() {
             entry: entry,
             markdown: docsMarkdown[entry.name]!,
             titles: docsTitles,
+            measurements: measurementsMarkdown,
           ),
         ),
       Quickstart.path: await _render(
@@ -119,6 +120,7 @@ void main() {
           version: packageVersion,
           readme: readme,
           titles: docsTitles,
+          measurements: measurementsMarkdown,
         ),
       ),
       '/measurements': await _render(
@@ -197,7 +199,11 @@ void main() {
         final html = pages[entry.path]!;
         final h1s = RegExp(r'<h1[\s>]').allMatches(html).length;
         expect(h1s, 1);
-        final rendered = DocsPage.render(entry, docsMarkdown[entry.name]!);
+        final rendered = DocsPage.render(
+          entry,
+          docsMarkdown[entry.name]!,
+          measurementsMarkdown,
+        );
         expect(rendered.title, docsTitles[entry.name]);
         expect(
           docsMarkdown[entry.name]!.trimLeft(),
@@ -214,7 +220,11 @@ void main() {
         for (final h in headings) {
           expect(h.group(2), contains('id="'), reason: h.group(0));
         }
-        final rendered = DocsPage.render(entry, docsMarkdown[entry.name]!);
+        final rendered = DocsPage.render(
+          entry,
+          docsMarkdown[entry.name]!,
+          measurementsMarkdown,
+        );
         expect(_ids(html), containsAll(rendered.ids));
       });
 
@@ -442,7 +452,7 @@ void main() {
   });
 
   group('the quickstart at /docs/quickstart', () {
-    final rendered = DocsPage.renderQuickstart(readme);
+    final rendered = DocsPage.renderQuickstart(readme, measurementsMarkdown);
 
     test("is the README's section, its heading the h1 with GitHub's id", () {
       final html = pages[Quickstart.path]!;
@@ -493,13 +503,17 @@ void main() {
   });
 
   group('the overview at /docs', () {
-    test('lists exactly the docs pages, in order, with the README lines', () {
+    test('lists the quickstart, then the docs pages in order, with the README '
+        'lines', () {
       final html = pages[DocsOverview.path]!;
       final list = RegExp(
         r'<ol class="docs-overview-list">(.*?)</ol>',
         dotAll: true,
       ).firstMatch(html)!.group(1)!;
-      expect(_hrefs(list), [for (final entry in kDocs) entry.path]);
+      expect(_hrefs(list), [
+        Quickstart.path,
+        for (final entry in kDocs) entry.path,
+      ]);
       final summaries = DocsOverview.summariesIn(readme);
       for (final entry in kDocs) {
         expect(list, contains(docsTitles[entry.name]));

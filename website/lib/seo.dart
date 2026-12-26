@@ -177,12 +177,12 @@ String _list(List<String> items) => items.length < 2
 final String kModelsDescription =
     '${_list(_families(LlmModels.measured))}, checked against float.';
 
-/// What the one card says: a decider fine-tuned on text or on pictures,
+/// What the one card says: a decider fine-tuned on text or on images,
 /// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
 /// NPU (MEASUREMENTS.md, the EmbeddingGemma 2 sections).
 final String kEmbeddingsDescription =
     '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
-    'decider on text or pictures, written into a .litertlm and checked '
+    'decider on text or images, written into a .litertlm and checked '
     'against float on CPU, GPU and NPU.';
 
 /// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
@@ -262,8 +262,10 @@ const String kDocsOverviewDescription =
 /// `/docs/quickstart`, README.md's *From your data to a shippable bundle*:
 /// the five commands it names, the classifier it walks through and the ONNX
 /// path beside it.
-const String kQuickstartTitle =
-    'litetune quickstart: from your data to a shippable model';
+const String kQuickstartName =
+    'Quickstart: from your data to a shippable model';
+
+const String kQuickstartTitle = '$kQuickstartName — litetune';
 
 const String kQuickstartDescription =
     'The five commands from JSONL rows to a model you ship: prepare, tune, '
@@ -277,8 +279,8 @@ const String kQuickstartDescription =
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
-  'models': 'Models litetune takes: LLMs, robot policies, pictures, audio',
-  'tasks': 'Text, JSON, tool calls, decisions, robot actions: litetune',
+  'models': 'Models litetune takes: LLMs, robot policies, images, audio',
+  'tasks': 'Tuning, JSON, tool calls, decisions, robot actions: litetune',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
@@ -296,18 +298,18 @@ const Map<String, String> kDocsDescriptions = {
       'SmolVLA and GR00T N1.7 robot policies, and rows with a picture or an '
       'audio clip.',
   'tasks':
-      'What a model tuned with litetune does: prompt to completion, JSON by '
-      'a schema, tool calls, decisions among options, and a robot '
-      "policy's actions.",
+      'How to tune (full, LoRA, QLoRA, a LoRA file) and what the model does: '
+      'prompt to completion, JSON by a schema, tool calls, decisions, robot '
+      'actions.',
   'formats':
-      'The .litertlm bundle and its recipes, the bundle step, ONNX folders, '
+      'The .litertlm file and its precisions, the bundle step, ONNX folders, '
       'LoRA files, NPU targets, Gemma 4 towers, and a robot '
       "policy's LiteRT and ONNX files.",
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up, holding a reply to a schema, and serving a tool-calling model.',
   'verify':
-      'How verify compares a converted model with its float twin, how to see '
+      'How verify compares a converted model with the float model, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       "What is broken, the limits on litetune's numbers, the conditions on a "
@@ -315,7 +317,7 @@ const Map<String, String> kDocsDescriptions = {
       'is not built.',
   'reference':
       'Install in detail, the runtime each litetune version measures on, the '
-      'device each stage uses, a base held in 4 bits, --resume, flags and exit '
+      'device each stage uses, LoRA on a 4-bit base (QLoRA), --resume, flags and exit '
       'codes.',
 };
 

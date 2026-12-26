@@ -4,7 +4,8 @@ import 'package:jaspr/jaspr.dart';
 import '../../theme/brand.dart';
 import 'runtimes.dart';
 
-/// The first screen: one descriptive sentence, the runtimes, how to install it.
+/// The first screen: one descriptive sentence, where to start, the runtimes,
+/// how to install it.
 ///
 /// The headline is the owner's wording (2026-12-09). It names no file format
 /// and no runtime -- the runtimes strip right under it names both, LiteRT-LM
@@ -37,36 +38,28 @@ class Hero extends StatelessComponent {
       'small LoRA file on a shared base — and checks the converted model '
       'against the one it came from, on CPU, GPU and NPU.';
 
-  /// README, *Install*, and pyproject.toml's classifiers: every stage's
-  /// environment installs on Python 3.12 and 3.13 (`wheels.gaps` finds the
-  /// same gaps on 3.13 as on 3.12, on Linux and macOS), and on 3.14 all but LIBERO's
-  /// simulator (`mujoco==3.3.7`) and `npu-vla` (`numpy==2.2.6`); an LLM's
-  /// `convert litertlm` needs Linux x86_64 or an Apple Silicon Mac, and is
-  /// one of the two stages Windows does not run. A robot policy needs Python
-  /// 3.12 or newer (lerobot 0.7.1's floor); its `convert litertlm` does not run
-  /// on Windows, since litert-converter 0.6.0 has no Windows wheel, nor does
-  /// its `verify` in LIBERO, and its other stages have not been run there
-  /// (README, *Install*).
+  /// README, *Install*, its stage table: every stage runs on Python 3.12 to
+  /// 3.14 but two, which stop at 3.13 -- `verify` in LIBERO's simulator
+  /// (`mujoco==3.3.7`) and SmolVLA's `convert litertlm --npu QCS8275`
+  /// (`npu-vla`, `numpy==2.2.6`). An LLM's `convert litertlm` needs Linux
+  /// x86_64 or an Apple Silicon Mac, and is one of the two stages Windows does
+  /// not run. A robot policy's `convert litertlm` does not run on Windows,
+  /// since litert-converter 0.6.0 has no Windows wheel, nor does its `verify`
+  /// in LIBERO, and its other stages have not been run there (README,
+  /// *Install*).
   static const compatibility =
-      'Apache-2.0 · Python 3.12–3.13 · Linux '
+      'Apache-2.0 · Python 3.12–3.14 (LIBERO and --npu QCS8275: 3.12–3.13) · '
+      'Linux '
       "x86_64 and Apple Silicon macOS · Windows except an LLM's convert "
       'litertlm and robot policies';
 
-  /// A recorded run of litetune 0.9.1, the same file the README shows. The
-  /// name carries the version because `firebase.json` caches images as
-  /// immutable for a year: a new recording needs a new name.
-  static const demoPath = '/images/litetune-0.9.1-demo.gif';
-  static const demoWidth = 1028;
-  static const demoHeight = 686;
-  static const demoAlt =
-      'Terminal recording: litetune prepare, tune, convert and verify on '
-      'google/gemma-3-270m-it, ending with the converted model checked '
-      'against the float model.';
-  static const demoCaption =
-      'A real run of litetune 0.9.1 on an Apple M5 Pro: google/gemma-3-270m-it, '
-      'LoRA, 2,800 banking77 rows to train on and 200 held out. The commands '
-      'ran for nine and a half minutes; the recording cuts every pause to 1.5 s. '
-      'Since 0.11.0, convert is convert litertlm.';
+  /// The two calls to action under the headline: where to start, and which
+  /// models it takes. The quickstart is README.md's own section
+  /// (`docs_index.dart`, `Quickstart`), the models the cards of `/models`.
+  static const actions = [
+    ('Quickstart', '/docs/quickstart'),
+    ('Supported models', '/models'),
+  ];
 
   /// The two ways to install it. `/llms.txt` lists the same commands.
   static const installCommands = [
@@ -100,6 +93,14 @@ class Hero extends StatelessComponent {
   Component build(BuildContext context) {
     return section(classes: 'hero', [
       h1(classes: 'hero-h1', [Component.text(description)]),
+      div(classes: 'hero-actions', [
+        for (final (i, (label, href)) in actions.indexed)
+          a(
+            classes: i == 0 ? 'hero-action hero-action-primary' : 'hero-action',
+            href: href,
+            [Component.text(label)],
+          ),
+      ]),
       const RuntimesStrip(),
       div(classes: 'hero-install-row', [
         for (final command in installCommands)
@@ -109,23 +110,20 @@ class Hero extends StatelessComponent {
           ]),
       ]),
       p(classes: 'hero-meta', [Component.text(compatibility)]),
-      figure(classes: 'hero-demo', [
-        img(
-          src: loraPicturePath,
-          alt: loraPictureAlt,
-          width: 2400,
-          height: 1350,
-        ),
-      ]),
-      figure(classes: 'hero-demo', [
-        img(src: vlaPicturePath, alt: vlaPictureAlt, width: 2400, height: 1350),
-      ]),
-      figure(classes: 'hero-demo', [
-        img(src: demoPath, alt: demoAlt, width: demoWidth, height: demoHeight),
-        figcaption([Component.text(demoCaption)]),
-      ]),
     ]);
   }
+
+  /// The two pictures, the LoRA file on a shared base and the robot policy's
+  /// path, shown under the quick start rather than on the first screen: the
+  /// first screen says what it is and where to start.
+  static Component pictures() => section(classes: 'hero-pictures', [
+    figure(classes: 'hero-demo', [
+      img(src: loraPicturePath, alt: loraPictureAlt, width: 2400, height: 1350),
+    ]),
+    figure(classes: 'hero-demo', [
+      img(src: vlaPicturePath, alt: vlaPictureAlt, width: 2400, height: 1350),
+    ]),
+  ]);
 
   @css
   static List<StyleRule> get styles => [
@@ -184,9 +182,37 @@ class Hero extends StatelessComponent {
       color: Brand.muted,
       margin: Margin.zero,
     ),
+    css('.hero-actions').styles(
+      display: Display.flex,
+      flexWrap: FlexWrap.wrap,
+      gap: Gap.all(0.9.rem),
+    ),
+    css('.hero-action').styles(
+      fontFamily: Brand.fontMono,
+      fontSize: 0.95.rem,
+      color: Brand.ink,
+      padding: Padding.symmetric(vertical: 0.7.rem, horizontal: 1.2.rem),
+      border: Border.all(color: Brand.line, width: 1.px),
+      radius: BorderRadius.circular(0.5.rem),
+      raw: const {'text-decoration': 'none'},
+    ),
+    css('.hero-action:hover').styles(
+      border: Border.all(color: Brand.muted, width: 1.px),
+    ),
+    css('.hero-action-primary').styles(
+      color: Brand.bg,
+      backgroundColor: Brand.ink,
+      border: Border.all(color: Brand.ink, width: 1.px),
+    ),
+    css('.hero-pictures').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(2.25.rem),
+      padding: Padding.only(top: 4.5.rem),
+    ),
     css('.hero-demo').styles(margin: Margin.zero),
     // width and height stay on the element so the browser reserves the box
-    // before the GIF arrives; CSS scales it down on narrow screens.
+    // before the picture arrives; CSS scales it down on narrow screens.
     css('.hero-demo img').styles(
       display: Display.block,
       width: 100.percent,
@@ -194,12 +220,6 @@ class Hero extends StatelessComponent {
       border: Border.all(color: Brand.line, width: 1.px),
       radius: BorderRadius.circular(0.5.rem),
       raw: const {'max-width': '1028px'},
-    ),
-    css('.hero-demo figcaption').styles(
-      fontFamily: Brand.fontMono,
-      fontSize: 0.8.rem,
-      color: Brand.muted,
-      margin: Margin.only(top: 0.6.rem),
     ),
     StyleRule.media(
       query: MediaQuery.screen(maxWidth: 768.px),
