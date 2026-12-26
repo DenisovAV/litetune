@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -650,13 +651,15 @@ def test_a_picture_base_that_does_not_fit_trains_in_4_bits_in_the_picture_enviro
     assert config["quantization"] == {
         **QUANTIZATION,
         # The vision tower and its embedder stay out of the 4 bits, and so does the head.
-        "skip_modules": ["vision_tower", "embed_vision", "lm_head"],
+        "skip_modules": ["model.vision_tower", "model.embed_vision", "lm_head"],
     }
     assert config["images"] is not None
     assert sized.ran_in[-1] == "train-vision-qlora"
     assert "train-qlora" not in sized.ran_in
     assert result.as_dict()["request"]["environment"]["name"] == "train-vision-qlora"
     assert said(result)
+    # No 4-bit run on pictures is measured: the report says so.
+    assert any("Not measured on rows with a picture" in x for x in result.limitations)
 
 
 def test_nf4_on_pictures_trains_in_the_picture_environment(sized, lora, tmp_path):
@@ -664,10 +667,10 @@ def test_nf4_on_pictures_trains_in_the_picture_environment(sized, lora, tmp_path
     result = run_tune(_picture_run(lora, tmp_path, "google/gemma-4-E2B-it", quantized_base="nf4"))
     (config,) = sized.trainer.configs
     assert config["quantization"]["skip_modules"] == [
-        "vision_tower",
-        "embed_vision",
-        "audio_tower",
-        "embed_audio",
+        "model.vision_tower",
+        "model.embed_vision",
+        "model.audio_tower",
+        "model.embed_audio",
         "lm_head",
     ]
     assert set(sized.ran_in) == {"train-vision-qlora"}
@@ -685,10 +688,16 @@ def test_a_picture_base_that_fits_trains_in_train_vision_unquantized(sized, lora
 @pytest.mark.parametrize(
     ("model", "skipped"),
     [
-        ("google/gemma-4-31B-it", ("vision_tower", "embed_vision", "lm_head")),
+        ("google/gemma-4-31B-it", ("model.vision_tower", "model.embed_vision", "lm_head")),
         (
             "google/gemma-4-E4B-it",
-            ("vision_tower", "embed_vision", "audio_tower", "embed_audio", "lm_head"),
+            (
+                "model.vision_tower",
+                "model.embed_vision",
+                "model.audio_tower",
+                "model.embed_audio",
+                "lm_head",
+            ),
         ),
     ],
 )
@@ -956,3 +965,225 @@ def test_verify_says_what_its_reference_was_trained_on(tmp_path, write_split, re
     result = _verify(tmp_path, write_split, _checkpoint(tmp_path, trained))
     assert result.manifest["harness"].get("quantized_base") == record
     assert any("QLoRA" in text for text in result.manifest["limitations"]) is bool(record)
+
+
+# Module names read from the safetensors header of a Gemma 4 E4B checkpoint (every linear
+# layer of layer 0 of each tower, layer 11's `q_proj`, and what sits outside the layers),
+# the names `from_pretrained` matches `llm_int8_skip_modules` against.
+GEMMA4_E4B_MODULES = (
+    "lm_head",
+    "model.audio_tower.layers.0.feed_forward1.ffw_layer_1.linear",
+    "model.audio_tower.layers.0.feed_forward2.ffw_layer_2.linear",
+    "model.audio_tower.layers.0.lconv1d.linear_end.linear",
+    "model.audio_tower.layers.0.lconv1d.linear_start.linear",
+    "model.audio_tower.layers.0.self_attn.k_proj.linear",
+    "model.audio_tower.layers.0.self_attn.post.linear",
+    "model.audio_tower.layers.0.self_attn.q_proj.linear",
+    "model.audio_tower.layers.0.self_attn.relative_k_proj",
+    "model.audio_tower.layers.0.self_attn.v_proj.linear",
+    "model.audio_tower.layers.11.self_attn.q_proj.linear",
+    "model.audio_tower.output_proj",
+    "model.audio_tower.subsample_conv_projection.input_proj_linear",
+    "model.embed_audio.embedding_projection",
+    "model.embed_vision.embedding_projection",
+    "model.language_model.layers.0.mlp.down_proj",
+    "model.language_model.layers.0.mlp.gate_proj",
+    "model.language_model.layers.0.mlp.up_proj",
+    "model.language_model.layers.0.per_layer_input_gate",
+    "model.language_model.layers.0.per_layer_projection",
+    "model.language_model.layers.0.self_attn.k_proj",
+    "model.language_model.layers.0.self_attn.o_proj",
+    "model.language_model.layers.0.self_attn.q_proj",
+    "model.language_model.layers.0.self_attn.v_proj",
+    "model.language_model.layers.11.self_attn.q_proj",
+    "model.language_model.per_layer_model_projection",
+    "model.vision_tower.encoder.layers.0.mlp.down_proj.linear",
+    "model.vision_tower.encoder.layers.0.mlp.gate_proj.linear",
+    "model.vision_tower.encoder.layers.0.mlp.up_proj.linear",
+    "model.vision_tower.encoder.layers.0.self_attn.k_proj.linear",
+    "model.vision_tower.encoder.layers.0.self_attn.o_proj.linear",
+    "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear",
+    "model.vision_tower.encoder.layers.0.self_attn.v_proj.linear",
+    "model.vision_tower.encoder.layers.11.self_attn.q_proj.linear",
+    "model.vision_tower.patch_embedder.input_proj",
+)
+FROZEN_TOWERS = (
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.audio_tower.",
+    "model.embed_audio.",
+)
+
+
+def _converts_5_27_1(full_name, patterns):
+    """transformers 5.27.1's `should_convert_module` (quantizers/quantizers_utils.py:26-37)."""
+    boundary = r"(?:(?<=\.)|(?=\.|$))"
+    return not any(
+        re.match(rf"(?:{key}){boundary}", full_name) or full_name.endswith(key) for key in patterns
+    )
+
+
+def _converts_5_16_1(full_name, patterns):
+    """transformers 5.16.1's `should_convert_module` (quantizers/quantizers_utils.py:26-42)."""
+    return not any(
+        re.match(f"{key}\\.", full_name) or re.match(f"{key}", full_name) or full_name.endswith(key)
+        for key in patterns
+    )
+
+
+def _installed_converts():
+    quantizers_utils = pytest.importorskip("transformers.quantizers.quantizers_utils")
+    return quantizers_utils.should_convert_module
+
+
+@pytest.mark.parametrize(
+    "converts",
+    [
+        pytest.param(lambda: _converts_5_27_1, id="5.27.1"),
+        pytest.param(lambda: _converts_5_16_1, id="5.16.1"),
+        pytest.param(_installed_converts, id="installed"),
+    ],
+)
+def test_no_layer_of_a_gemma_4_tower_is_converted_to_4_bits(converts):
+    from litetune.tune import picture_skip_modules
+
+    should_convert = converts()
+    skip = list(picture_skip_modules("google/gemma-4-E4B-it"))
+    converted = {name for name in GEMMA4_E4B_MODULES if should_convert(name, skip)}
+    assert converted == {
+        name
+        for name in GEMMA4_E4B_MODULES
+        if name.startswith("model.language_model.") and not name.startswith(FROZEN_TOWERS)
+    }
+
+
+def test_the_load_refuses_a_tower_layer_held_in_4_bits():
+    namespace: dict = {"RunRefused": RunRefused}
+    exec(compile(QUANTIZED_BASE_SOURCE, "quantized_base_source.py", "exec"), namespace)
+    four_bit_under = namespace["four_bit_under"]
+    skip = ("model.vision_tower", "model.embed_vision", "model.audio_tower", "model.embed_audio")
+
+    def loaded(four_bit):
+        return Tree({name: _module("w", four_bit=four_bit(name)) for name in GEMMA4_E4B_MODULES})
+
+    # The language model's layers in 4 bits, the towers not: nothing caught.
+    only_text = loaded(lambda name: name.startswith("model.language_model."))
+    assert four_bit_under(only_text, skip, lambda m: m.four_bit) == []
+    # Bare last names left every linear layer in 4 bits, the towers' among them.
+    everything = loaded(lambda name: name != "lm_head")
+    caught = four_bit_under(everything, skip, lambda m: m.four_bit)
+    assert set(caught) == {n for n in GEMMA4_E4B_MODULES if n.startswith(FROZEN_TOWERS)}
+    # A name that only starts like a skipped module is not under it.
+    lookalike = Tree({"model.vision_towers.q": _module("w")})
+    assert four_bit_under(lookalike, skip, lambda m: m.four_bit) == []
+
+
+# -- the script's own 4-bit load and merge, with transformers, peft and bitsandbytes stood in --
+
+
+class _Linear4bit:
+    def __init__(self, value="nf4"):
+        self.weight = SimpleNamespace(data=value, quant_state=None)
+
+
+def _script_namespace(monkeypatch, seen):
+    """`QUANTIZED_BASE_SOURCE` with stand-ins for the packages it imports."""
+    import types
+
+    def bnb_config(**kwargs):
+        seen["config"] = kwargs
+        return kwargs
+
+    bnb = types.ModuleType("bitsandbytes")
+    bnb.__version__ = "0"
+    bnb.nn = SimpleNamespace(Linear4bit=_Linear4bit)
+    bnb.functional = SimpleNamespace(dequantize_4bit=lambda data, state: Weight("dq-" + data))
+    transformers = types.ModuleType("transformers")
+    transformers.BitsAndBytesConfig = bnb_config
+    peft = types.ModuleType("peft")
+    peft.prepare_model_for_kbit_training = lambda model, **kwargs: model
+
+    class _PeftModel:
+        @staticmethod
+        def from_pretrained(base, path):
+            seen["order"].append("merge")
+            return SimpleNamespace(merge_and_unload=lambda: base)
+
+    peft.PeftModel = _PeftModel
+    for name, module in (("bitsandbytes", bnb), ("transformers", transformers), ("peft", peft)):
+        monkeypatch.setitem(sys.modules, name, module)
+    namespace: dict = {"RunRefused": RunRefused}
+    exec(compile(QUANTIZED_BASE_SOURCE, "quantized_base_source.py", "exec"), namespace)
+    return namespace
+
+
+_SPEC = {
+    "model": "m",
+    "dtype": "bfloat16",
+    "attn_implementation": "eager",
+    "quantization": {
+        **QUANTIZATION,
+        "skip_modules": ["model.vision_tower", "model.embed_vision", "lm_head"],
+    },
+}
+_TORCH = SimpleNamespace(
+    bfloat16="bf16", float32="f32", no_grad=lambda: __import__("contextlib").nullcontext()
+)
+
+
+def _loader(modules):
+    class Auto:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return Tree(modules)
+
+    return Auto
+
+
+def test_the_script_asks_transformers_to_keep_the_towers_out_of_4_bits(monkeypatch):
+    seen: dict = {"order": []}
+    ns = _script_namespace(monkeypatch, seen)
+    loaded = {
+        "model.language_model.layers.0.q_proj": _Linear4bit(),
+        "model.vision_tower.q": object(),
+    }
+    ns["load_quantized_base"](_loader(loaded), _SPEC, _TORCH)
+    assert seen["config"]["llm_int8_skip_modules"] == [
+        "model.vision_tower",
+        "model.embed_vision",
+        "lm_head",
+    ]
+    text_only = {**_SPEC, "quantization": dict(QUANTIZATION)}
+    ns["load_quantized_base"](_loader(loaded), text_only, _TORCH)
+    assert "llm_int8_skip_modules" not in seen["config"]
+
+
+def test_the_script_refuses_a_load_that_put_a_tower_in_4_bits(monkeypatch):
+    ns = _script_namespace(monkeypatch, {"order": []})
+    loaded = {
+        "model.language_model.layers.0.q_proj": _Linear4bit(),
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear": _Linear4bit(),
+    }
+    with pytest.raises(RunRefused, match=r"1 layers under .* model\.vision_tower\.encoder"):
+        ns["load_quantized_base"](_loader(loaded), _SPEC, _TORCH)
+
+
+def test_the_merge_reads_the_frozen_tensors_before_the_4_bit_weights_are_copied_in(monkeypatch):
+    seen: dict = {"order": []}
+    ns = _script_namespace(monkeypatch, seen)
+    base_modules = {"model.language_model.q": _module("own")}
+
+    def before(base):
+        seen["order"].append("before")
+        seen["read"] = base.modules["model.language_model.q"].weight.value
+
+    trained = SimpleNamespace(
+        get_base_model=lambda: Tree({"model.language_model.q": _Linear4bit("w")})
+    )
+    ns["merge_into_dequantized_base"](
+        _loader(base_modules), _SPEC, trained, "adapter", "language_model", _TORCH, before=before
+    )
+    assert seen["order"] == ["before", "merge"]
+    # `before` saw the base as loaded; the copy came after it.
+    assert seen["read"] == "own"
+    assert base_modules["model.language_model.q"].weight.value == "dq-w"

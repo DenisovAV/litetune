@@ -102,6 +102,7 @@ from litetune.llm_audio import (
     runtime_tokens,
 )
 from litetune.llm_images import (
+    GEMMA4_31B,
     GEMMA4_E2B,
     IMAGE_MODEL,
     PICTURE_SPECS,
@@ -2366,6 +2367,13 @@ AUDIO_FOR_ANOTHER_ID_OF = (
 )
 
 AUDIO_FOR_ANOTHER_ID = AUDIO_FOR_ANOTHER_ID_OF.replace("{audio_model}", AUDIO_MODEL)
+
+# Gemma 4 31B takes pictures and no audio: its config.json's `audio_config` is null.
+AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO = (
+    "{count} row(s) carry an 'audio', and {model} takes no audio clip: its config.json's "
+    "audio_config is null. " + LLM_AUDIO_ROWS_FOR + "; drop the 'audio' from those rows, or "
+    "name one of those"
+)
 
 LLM_AUDIO_READ = (
     "the rows' 'audio' fields are read as audio clips: for " + AUDIO_MODEL + " litetune 0.10.4 "
@@ -4727,6 +4735,12 @@ def _prepare(
         )
     if ignored_audio and request.base_model is None:
         raise PrepareError(AUDIO_WITHOUT_A_MODEL.format(count=ignored_audio))
+    if ignored_audio and not embedding and picture_spec is GEMMA4_31B:
+        # Trained as text alone, these rows would teach the model answers to clips it never
+        # heard.
+        raise PrepareError(
+            AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO.format(count=ignored_audio, model=GEMMA4_31B.model)
+        )
     if ignored_audio and (audio_kin := audio_family_spec(request.base_model)) is not None:
         raise PrepareError(
             AUDIO_FOR_ANOTHER_ID_OF.format(model=request.base_model, audio_model=audio_kin.model)

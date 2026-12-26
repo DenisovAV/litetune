@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_export import FakeToolchain, toolchain  # noqa: F401
+from test_export import FakeToolchain, RecipeRun, toolchain  # noqa: F401
 from test_int4_tune import TuneFake
 
 import litetune
@@ -210,6 +210,20 @@ def test_another_environment_runs_gptq_again(tmp_path, model, rows):
     first = _gptq(first_env, model, rows, out)
     env = _GptqEnv()
     env.requirements = ("torch==2.9.1",)
+
+    again = _gptq(env, model, rows, out)
+
+    assert len(env.specs) == 1 and not again.reused
+    assert again.resume_key != first.resume_key
+
+
+def test_an_environment_naming_other_system_packages_runs_gptq_again(tmp_path, model, rows):
+    out = tmp_path / "out"
+    first_env = _GptqEnv()
+    first_env.system_requirements = ("libgl1",)
+    first = _gptq(first_env, model, rows, out)
+    env = _GptqEnv()
+    env.system_requirements = ("libgl1", "libsndfile1")
 
     again = _gptq(env, model, rows, out)
 
@@ -552,21 +566,53 @@ def test_a_convert_whose_tuning_ran_out_of_time_keeps_gptq_for_the_rerun(
     assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
 
 
-def test_a_convert_whose_tuning_failed_otherwise_clears_the_store(
-    tune_fake, tmp_path, model, rows, monkeypatch
+def test_a_convert_whose_tuning_failed_otherwise_keeps_gptq_for_the_rerun(
+    tune_fake, tmp_path, model, rows
 ):
-    # On POSIX, where a failure is told from a kill (on Windows the store is kept: below).
-    monkeypatch.setattr(int4_resume, "WINDOWS", False)
+    # A tuning that ran out of memory and exited 1, say: GPTQ's finished result is not redone.
     out = tmp_path / "out"
     tune_fake.tune_returncode = 1
     failed = run_export(_request(model, rows, out))
     assert not failed.exports[0].ok
+    entry = Path(tune_fake.gptq_runs[0]["out"]).parent
+    assert (entry / int4_resume.COMPLETE_NAME).is_file()
+    assert (entry / int4_gptq.CHECKPOINT_DIR_NAME / "config.json").is_file()
+
+    tune_fake.tune_returncode = 0
+    result = run_export(_request(model, rows, out))
+    assert result.exports[0].ok, result.exports[0].check.detail
+    assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
     assert _bulky(out) == []
 
 
-def test_a_gptq_that_ran_out_of_time_is_said_so_for_the_store(tmp_path, model, rows, monkeypatch):
-    monkeypatch.setattr(int4_resume, "WINDOWS", False)
+def test_a_convert_whose_export_failed_after_gptq_keeps_gptq_for_the_rerun(
+    tune_fake,
+    toolchain,
+    tmp_path,
+    model,
+    rows,  # noqa: F811
+):
+    out = tmp_path / "out"
+    toolchain.default = RecipeRun(returncode=1, stderr="Traceback\nRuntimeError: boom")
+    failed = run_export(_request(model, rows, out, ("int4",)))
+    assert not failed.exports[0].ok
+    (gptq_spec,) = tune_fake.gptq_runs
+    entry = Path(gptq_spec["out"]).parent
+    assert (entry / int4_resume.COMPLETE_NAME).is_file()
 
+    toolchain.default = RecipeRun()
+    result = run_export(_request(model, rows, out, ("int4",)))
+    assert result.exports[0].ok, result.exports[0].check.detail
+    assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
+    assert _bulky(out) == []
+
+
+def test_the_store_is_kept_unless_the_convert_succeeded():
+    assert int4_resume.keeps(succeeded=False)
+    assert not int4_resume.keeps(succeeded=True)
+
+
+def test_a_gptq_that_ran_out_of_time_is_said_so(tmp_path, model, rows):
     class _Slow:
         name = "export"
 
@@ -574,11 +620,8 @@ def test_a_gptq_that_ran_out_of_time_is_said_so_for_the_store(tmp_path, model, r
             raise subprocess.TimeoutExpired(args, timeout or 0)
 
     stopped = _gptq(_Slow(), model, rows, tmp_path / "out")
-    assert stopped.unfinished and stopped.timed_out
-    assert int4_resume.keeps([stopped], interrupted=False)
-    failed = int4_gptq.unfinished("exited 1")
-    failed.returncode = 1
-    assert not int4_resume.keeps([failed, None], interrupted=False)
+    assert stopped.unfinished
+    assert stopped.reason == int4_gptq.timed_out(0)
 
 
 def test_the_completion_record_is_written_where_files_cannot_be_flushed_for_reading(
@@ -597,18 +640,3 @@ def test_the_completion_record_is_written_where_files_cannot_be_flushed_for_read
     digest = int4_resume._fsync_digest(report)
     monkeypatch.undo()
     assert digest == owned.sha256_of(report)
-
-
-def test_on_windows_a_step_that_exited_other_than_0_keeps_the_store(monkeypatch):
-    # A process killed on Windows exits with a positive code, as a failure does: the store is
-    # kept, so GPTQ's finished result is reused by the rerun. On POSIX a failure clears it.
-    from types import SimpleNamespace
-
-    failed = SimpleNamespace(returncode=1, timed_out=False)
-    monkeypatch.setattr(int4_resume, "WINDOWS", True)
-    assert int4_resume.keeps([failed], interrupted=False)
-    assert not int4_resume.keeps(
-        [SimpleNamespace(returncode=0, timed_out=False)], interrupted=False
-    )
-    monkeypatch.setattr(int4_resume, "WINDOWS", False)
-    assert not int4_resume.keeps([failed], interrupted=False)

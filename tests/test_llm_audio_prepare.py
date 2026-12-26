@@ -19,6 +19,7 @@ from litetune.checks import Outcome
 from litetune.llm_audio import AUDIO_MODEL, CLIP_TOKENS, FAMILY_MEDIA
 from litetune.llm_images import split_media
 from litetune.prepare import (
+    AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO,
     AUDIO_IGNORED,
     LENGTH_CHECK,
     LLM_AUDIO_LENGTHS,
@@ -434,12 +435,21 @@ def test_gemma_4_e2b_keeps_its_audio_limitation():
     assert llm_audio_read(AUDIO_MODEL) == LLM_AUDIO_READ
 
 
-def test_gemma_4_31b_takes_no_audio_and_trains_the_rows_as_their_text(tmp_path):
+def test_gemma_4_31b_takes_no_audio_and_refuses_rows_with_a_clip(tmp_path):
+    # Trained as their text alone, the rows would teach answers to clips 31B never hears.
     rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
-    result = prepare(_request(tmp_path, rows, base_model="google/gemma-4-31B-it"))
+    with pytest.raises(PrepareError) as refused:
+        prepare(_request(tmp_path, rows, base_model="google/gemma-4-31B-it"))
+    assert str(refused.value) == AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO.format(
+        count=40, model="google/gemma-4-31B-it"
+    )
+
+
+def test_a_text_model_still_trains_rows_with_a_clip_as_their_text(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
+    result = prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-1.7B"))
     assert result.outcome is not Outcome.FAILED
-    assert AUDIO_IGNORED.format(count=40, model="google/gemma-4-31B-it") in result.limitations
-    assert LLM_AUDIO_READ not in result.limitations
+    assert AUDIO_IGNORED.format(count=40, model="Qwen/Qwen3-1.7B") in result.limitations
 
 
 def test_the_lengths_count_each_clip_at_its_most(tmp_path):

@@ -54,7 +54,7 @@ import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 from litetune import owned
 
@@ -126,7 +126,7 @@ def gptq_key(
     """The key of a GPTQ step whose spec, without its folder's paths and its model's path, is
     `spec`: what decides its result. `trained` is the checkpoint whose records were read;
     `media` the sha256 of each picture and clip the rows name, by the path they name it by;
-    `environment` the stage environment's name and requirements."""
+    `environment` the stage environment's name, requirements and system requirements."""
     from litetune import __version__
 
     return hashlib.sha256(
@@ -312,33 +312,20 @@ def completed(store: Store, key: str) -> str | None:
     return hashlib.sha256(data).hexdigest()
 
 
-# Whether a killed step's exit code can be told from a failure's (`keeps`): not on Windows.
-WINDOWS: Final = os.name == "nt"
-
-
-def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
-    """Whether a convert that ends with these step results (`int4_gptq.Int4Weights`, or None)
-    leaves the store as it is for a rerun: it was interrupted, a step was killed by a signal (the
-    machine's out-of-memory killer, a shutdown), or a step did not finish within its time limit
-    (`timed_out`), which a rerun resumes from. Not a step that failed otherwise -- except on
-    Windows, where a process that was killed exits with a positive code that a failure has too, so
-    any step that exited other than 0 keeps the store: what is in it is reused only when its inputs
-    and its files' sha256 still match (`completed`), and the next convert that ends otherwise
-    clears it."""
-    return interrupted or any(
-        r is not None
-        and (
-            getattr(r, "timed_out", False) is True
-            or (r.returncode is not None and r.returncode < 0)
-            or (WINDOWS and r.returncode is not None and r.returncode != 0)
-        )
-        for r in results
-    )
+def keeps(*, succeeded: bool) -> bool:
+    """Whether a convert leaves the store as it is for a rerun: whenever it did not succeed, every
+    recipe it was asked for written. A step that failed, was killed (the machine's out-of-memory
+    killer, a shutdown, which on Windows exits with a positive code as a failure does), ran out
+    of `--timeout-s` or was interrupted, and a later step that failed after GPTQ finished, all
+    leave GPTQ's finished result and the tuning's state for the rerun: what is in the store is
+    reused only when its inputs and its files' sha256 still match (`completed`), and the next
+    convert that succeeds clears it."""
+    return not succeeded
 
 
 def settle(store: Store, entries: Iterable[Path], *, keep: bool, whole: bool = False) -> None:
-    """What a convert does with the store when it ends: with `keep` (it was interrupted, a step
-    was killed or ran out of time), nothing, so a rerun resumes from what is there. Else every
+    """What a convert does with the store when it ends: with `keep` (it did not succeed,
+    `keeps`), nothing, so a rerun resumes from what is there. Else every
     entry of the store is cleared -- the ones this run used (`entries`) and the ones an earlier
     run left that this one did not use, an input having changed since: their completion records
     go first, then their checkpoints and tuning state; with `whole`, the entries themselves, and

@@ -1807,7 +1807,7 @@ def run_onnx_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
     work: Path | None = None
-    interrupted = False
+    finished = False
     layout = layout_for(result.family)
     # Made below (`tempfile.mkdtemp`: a name no other run has) for `_own_parts` to write into,
     # and removed when the run ends only once it is there.
@@ -1865,19 +1865,20 @@ def run_onnx_export(
             )
             result.exports.append(export)
             _build_one(request, result, export, events, parts)
-    except BaseException as exc:
-        # Interrupted (Ctrl-C, an exit), not failed: what the store holds is left for a rerun.
-        interrupted = not isinstance(exc, Exception)
-        raise
+        finished = True
     finally:
         if parts is not None:
             _remove_staging(result, _Staging(parts))
-        # What the store kept for a rerun is cleared once the run ends, unless it was
-        # interrupted or a step was killed (`int4_resume.settle`).
+        # What the store kept for a rerun is cleared once every folder asked for was written,
+        # and left for the rerun otherwise (`int4_resume.keeps`).
         int4_resume.settle(
             int4_resume.Store(request.output_dir),
             [entry for step in result.int4_steps for entry in step.kept],
-            keep=int4_resume.keeps(result.int4_steps, interrupted=interrupted),
+            keep=int4_resume.keeps(
+                succeeded=finished
+                and len(result.exports) == len(request.variants)
+                and all(e.published for e in result.exports)
+            ),
             whole=True,
         )
         # GPTQ's codes and the tuned file are inputs of the folders, not part of them.

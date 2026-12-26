@@ -177,6 +177,45 @@ def test_a_gemma_4_picture_spec_without_an_image_token_reads_its_processors_own(
     assert got("fit")[0]["positions"].tolist() == [[False, False, True, True, True, False]]
 
 
+def test_audio_rows_take_the_kl_from_the_clips_last_soft_token_on(script, tmp_path, monkeypatch):
+    data = tmp_path / "train.jsonl"
+    rows = [{"prompt": f"p{i}", "completion": "c", "audio": f"clips/{i}.wav"} for i in range(100)]
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path)}
+    spec["audio"] = {"audio_token": "<|audio|>"}
+    settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    seen = {}
+
+    def audio_examples(spec_, tok, processor, drawn):
+        seen["drawn"] = [r["prompt"] for r in drawn]
+        # A token, the clip's three soft tokens (77), then the prompt's end and the answer.
+        return [([1, 77, 77, 77, 5, 6, 7], None, {}) for _ in drawn], [7], [3] * len(drawn)
+
+    monkeypatch.setattr(script, "audio_examples", audio_examples)
+    monkeypatch.setattr(
+        script,
+        "picture_rows",
+        lambda model, torch, lm, examples: [
+            {"ids": e[0], "embeds": np.zeros((1, 7, 2), np.float32)} for e in examples
+        ],
+    )
+
+    class _AudioTok:
+        def convert_tokens_to_ids(self, token):
+            return {"<|audio|>": 77}[token]
+
+    got = script.audio_rows_for(
+        _torch(), _Model(), "model.language_model", _AudioTok(), "proc", spec, settings
+    )
+    expected = [r["prompt"] for r in rows]
+    random.Random(5).shuffle(expected)
+    assert seen["drawn"] == expected[:81]
+    assert len(got("fit")) == 72 and len(got("choose")) == 9
+    for row in got("fit") + got("choose"):
+        # From the clip's last soft token (index 3) to the last but one.
+        assert row["positions"].tolist() == [[False, False, False, True, True, True, False]]
+
+
 class _Stop(Exception):
     pass
 

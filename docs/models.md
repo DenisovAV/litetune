@@ -680,7 +680,8 @@ What has and has not been measured
 
 `google/gemma-4-E2B-it` and `google/gemma-4-E4B-it`, and Nemotron 3.5 Bolt E2B and E4B, can
 also be tuned on rows that carry an audio clip, and take audio after `convert litertlm` and
-`convert onnx`. Gemma 4 31B's `config.json` has no `audio_config`, and it takes none. Each row is a prompt, the answer, and a clip: a WAV
+`convert onnx`. Gemma 4 31B's `config.json` has no `audio_config`, and it takes none: `prepare`
+refuses rows with a clip for it. Each row is a prompt, the answer, and a clip: a WAV
 file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
 
 ```json

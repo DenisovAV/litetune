@@ -155,6 +155,24 @@ def test_an_audio_checkpoint_whose_model_cannot_be_named_is_refused_not_calibrat
     assert weights.unfinished and "records an audio run" in weights.reason
 
 
+def test_a_checkpoint_of_an_audio_model_whose_record_cannot_be_read_is_refused(tmp_path):
+    model = _checkpoint(tmp_path, base="google/gemma-4-E4B-it")
+    (model / "litetune.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(int4_gptq.PictureRecordError, match="litetune.json could not be read"):
+        int4_gptq.checkpoint_audio(str(model), "google/gemma-4-E4B-it")
+    # Named by nothing litetune knows, as well.
+    with pytest.raises(int4_gptq.PictureRecordError, match="of no family litetune can name"):
+        int4_gptq.checkpoint_audio(str(model))
+
+
+def test_a_checkpoint_of_a_model_without_audio_whose_record_cannot_be_read_is_no_audio_run(
+    tmp_path,
+):
+    model = _checkpoint(tmp_path, base="google/gemma-4-31B-it")
+    (model / "litetune.json").write_text("{not json", encoding="utf-8")
+    assert int4_gptq.checkpoint_audio(str(model), "google/gemma-4-31B-it") is None
+
+
 def test_a_text_checkpoint_has_no_audio_spec(tmp_path):
     assert int4_gptq.checkpoint_audio("Qwen/Qwen3-0.6B") is None
 
