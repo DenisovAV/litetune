@@ -120,6 +120,7 @@ MAX_TOKENS = @MAX_TOKENS@
 NEG = -1e9
 """
     + stt_dataset.CLIP_SOURCE
+    + stt_dataset.GENERATOR_SOURCE
     + r'''
 
 def write(path, record):
@@ -257,17 +258,13 @@ def main():
     ids = spec["ids"]
     prompt_text = spec["prompt_text"]
     out["stage"] = "decode"
+    chosen = []
     for clip in spec["rows"]:
         started = time.time()
         clip_samples(clip["audio"], clip["sha256"])
         inputs = processor(prompt_text, audios=og.Audios.open(clip["audio"]))
-        named = og.NamedTensors()
-        named["audio_features"] = inputs["audio_features"].as_numpy()
-        params = og.GeneratorParams(model)
-        params.set_search_options(do_sample=False, max_length=MAX_TOKENS, batch_size=1)
-        gen = og.Generator(model, params)
-        gen.set_inputs(named)
-        gen.append_tokens(np.array([ids["prompt"]], np.int32))
+        gen = start_generator(og, np, model, inputs["audio_features"].as_numpy(), ids["prompt"],
+                              MAX_TOKENS, chosen)
         got = []
         while len(ids["prompt"]) + len(got) < MAX_TOKENS:
             t = step(np, gen.get_logits(), not got, ids)

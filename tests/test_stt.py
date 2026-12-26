@@ -1081,3 +1081,66 @@ def test_fp16_rules_keep_the_embedding_table_int8() -> None:
 def test_every_precision_names_what_its_file_stores() -> None:
     assert set(stt_litert.STORAGE) == set(stt_litert.PRECISIONS)
     assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, int8 embedding table")
+
+
+class _FakeOg:
+    """onnxruntime-genai as far as `start_generator` uses it: an encoder that takes one dtype."""
+
+    def __init__(self, np: Any, takes: Any) -> None:
+        self.takes = takes
+        self.fed: list[Any] = []
+        outer = self
+
+        class Generator:
+            def __init__(self, model: Any, params: Any) -> None:
+                self.named: dict[str, Any] = {}
+
+            def set_inputs(self, named: dict[str, Any]) -> None:
+                self.named = named
+
+            def append_tokens(self, tokens: Any) -> None:
+                dtype = self.named["audio_features"].dtype
+                outer.fed.append(dtype)
+                if dtype != outer.takes:
+                    expected = "float16" if outer.takes == np.float16 else "float"  # noqa: B023
+                    raise RuntimeError(
+                        f"Unexpected input data type. expected: (tensor({expected}))"
+                    )
+
+        class GeneratorParams:
+            def __init__(self, model: Any) -> None:
+                pass
+
+            def set_search_options(self, **kw: Any) -> None:
+                pass
+
+        self.Generator = Generator
+        self.GeneratorParams = GeneratorParams
+        self.NamedTensors = dict
+
+
+@pytest.mark.parametrize("takes", ["float32", "float16"])
+def test_an_onnx_encoder_gets_features_in_the_type_it_takes(takes):
+    np = pytest.importorskip("numpy")
+    scope: dict[str, Any] = {}
+    exec(stt_dataset.GENERATOR_SOURCE, scope)  # noqa: S102 - the scripts' own source
+    og = _FakeOg(np, np.dtype(takes).type)
+    chosen: list[Any] = []
+    features = np.zeros((1, 80, 3000), np.float32)
+    for _ in range(2):
+        scope["start_generator"](og, np, None, features, [1, 2], 128, chosen)
+    assert chosen == [np.dtype(takes).type]
+    # float16 is tried once, after float32's refusal; the next clip goes straight to it
+    assert [np.dtype(d).name for d in og.fed] == (
+        ["float32", "float32"] if takes == "float32" else ["float32", "float16", "float16"]
+    )
+
+
+def test_an_onnx_encoder_that_refuses_for_another_reason_is_not_retried():
+    np = pytest.importorskip("numpy")
+    scope: dict[str, Any] = {}
+    exec(stt_dataset.GENERATOR_SOURCE, scope)  # noqa: S102
+    og = _FakeOg(np, np.int8)  # refuses float32 naming tensor(float): not the float16 case
+    with pytest.raises(RuntimeError, match=r"tensor\(float\)"):
+        scope["start_generator"](og, np, None, np.zeros(3, np.float32), [1], 128, [])
+    assert len(og.fed) == 1

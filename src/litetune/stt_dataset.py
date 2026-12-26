@@ -403,3 +403,29 @@ def clip_samples(path, sha256):
     .replace("@MIN_SAMPLES@", repr(MIN_SAMPLES))
     .replace("@MAX_SAMPLES@", repr(WINDOW_SAMPLES))
 )
+
+# Kept as source for the two scripts that run an onnxruntime-genai folder: `stt_onnx`'s probe and
+# `stt_verify`'s ONNX candidate.
+GENERATOR_SOURCE: Final = r"""
+def start_generator(og, np, model, features, prompt, max_length, chosen):
+    # A generator with the clip's features in and the prompt appended. The encoder of a float16
+    # build takes float16 features and onnxruntime-genai 0.20 does not cast them ("Unexpected
+    # input data type ... expected: (tensor(float16))"): float32 is tried first, float16 after
+    # that refusal, and the type that worked is kept in `chosen` for the next clip.
+    for dtype in chosen or [np.float32, np.float16]:
+        named = og.NamedTensors()
+        named["audio_features"] = np.ascontiguousarray(features.astype(dtype))
+        params = og.GeneratorParams(model)
+        params.set_search_options(do_sample=False, max_length=max_length, batch_size=1)
+        gen = og.Generator(model, params)
+        try:
+            gen.set_inputs(named)
+            gen.append_tokens(np.array([prompt], np.int32))
+        except RuntimeError as exc:
+            if dtype is np.float32 and not chosen and "tensor(float16)" in str(exc):
+                continue
+            raise
+        chosen[:] = [dtype]
+        return gen
+    raise RuntimeError("the encoder took neither float32 nor float16 features")
+"""

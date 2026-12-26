@@ -165,6 +165,7 @@ PROBE_TOKENS = @PROBE_TOKENS@
 BUILDER = @BUILDER@
 """
     + stt_dataset.CLIP_SOURCE
+    + stt_dataset.GENERATOR_SOURCE
     + r"""
 
 def write(path, record):
@@ -254,13 +255,7 @@ def main():
             config = og.Config(entry["path"])
             config.clear_providers()
             gm = og.Model(config)
-            params = og.GeneratorParams(gm)
-            params.set_search_options(do_sample=False, max_length=MAX_TOKENS, batch_size=1)
-            gen = og.Generator(gm, params)
-            named = og.NamedTensors()
-            named["audio_features"] = mel
-            gen.set_inputs(named)
-            gen.append_tokens(np.array([prompt], np.int32))
+            gen = start_generator(og, np, gm, mel, prompt, MAX_TOKENS, [])
             got = []
             while len(got) < len(reference) and len(prompt) + len(got) < MAX_TOKENS:
                 t = policy_step(np, gen.get_logits(), not got, end, space)
