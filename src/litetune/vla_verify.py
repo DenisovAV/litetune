@@ -72,8 +72,10 @@ from litetune.metrics import (
     Difference,
     Proportion,
     cost_warnings,
+    interval_text,
     paired_difference,
     resolved_cost_limitation,
+    rows_short_of,
     warning_lines,
 )
 from litetune.progress import POLL_S
@@ -3001,8 +3003,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
 
     With no discordant episode the interval is not zero-wide, so 400 agreeing episodes do not
     pass `--max-conversion-cost 0` as if they proved no cost at all: `metrics.paired_difference`
-    never gives a half-width below the rule of three, 3/n, which this gate once applied on its
-    own and the LLM, decision and embedding paths now share.
+    gives an interval that reaches z²/(n + z²) with no discordant pair, which the LLM,
+    decision and embedding paths share.
     """
     if threshold is None:
         return (
@@ -3010,12 +3012,17 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             None,
             {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": NO_THRESHOLD},
         )
-    half = cost.ci95
-    low, high = cost.value - half, cost.value + half
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": half}
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
         observed["ci95_rule"] = cost.ci95_rule
-    shown = f"success drop {cost.value:+.4f} ±{half:.4f}"
+    shown = f"success drop {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f})"
     if low > threshold:
         status, check = (
             Status.FAILED_GATE,
@@ -3034,7 +3041,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             Check.unchecked(
                 GATE_CHECK,
                 f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-                "these episodes cannot resolve the gate",
+                "these episodes cannot resolve the gate"
+                f"{rows_short_of(threshold, cost.n_a, 'episodes')}",
                 observed=observed,
             ),
         )
@@ -4641,7 +4649,14 @@ def _closed_loop(
     manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
     for label, rate in (("reference", ref_rate), ("candidate", cand_rate)):
         events.metric(f"{label}.success", rate.value, ci95=rate.ci95, n=rate.n)
-    events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+    events.metric(
+        "conversion_cost",
+        cost.value,
+        ci95=cost.ci95,
+        low=cost.lower,
+        high=cost.upper,
+        resolved=cost.resolved,
+    )
     state.limitations.extend(LIMITATIONS)
     if reference_run["source"] == "reused":
         produced = _mapping(reference_run.get("produced"))
@@ -4762,7 +4777,8 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
         drop = _mapping(closed.get("success_drop"))
         resolved = drop.get("resolved")
         lines.append(
-            f"  success drop: {_fmt(drop.get('value'))} ±{_fmt(drop.get('ci95'))} "
+            f"  success drop: {_fmt(drop.get('value'))} "
+            f"{interval_text(drop) or '±' + _fmt(drop.get('ci95'))} "
             f"({drop.get('discordant')} discordant; "
             + (
                 "resolved"

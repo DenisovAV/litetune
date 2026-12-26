@@ -75,7 +75,7 @@ from litetune.embedding_verify import (
     weights_of,
 )
 from litetune.embedding_vision import VISION_FILE
-from litetune.metrics import Difference, paired_difference
+from litetune.metrics import Z95, Difference, paired_difference
 from litetune.storage import hash_file
 from litetune.verify import ReferenceRole, Status, VerifyRequest, run_verify
 
@@ -1310,10 +1310,10 @@ def _write_split(path: Path, decision: Decision, per_label: int, stem: str = "me
     return path
 
 
-# 300 held-out rows: with no discordant row the paired interval is ±3/n (the rule of three,
-# `metrics.paired_difference`), and n = 300 is the smallest at which it clears the default
+# 381 held-out rows: with no discordant row the paired interval reaches z²/(n + z²)
+# (`metrics.paired_difference`), and n = 381 is the smallest at which it clears the default
 # threshold of 0.01. Fewer agreeing rows do not show a cost that small.
-HELDOUT_PER_LABEL = 100
+HELDOUT_PER_LABEL = 127
 HELDOUT_ROWS = HELDOUT_PER_LABEL * 3
 
 
@@ -1485,11 +1485,15 @@ def test_a_large_cost_on_few_rows_against_a_loose_threshold_is_inconclusive(fake
 
 
 def test_eighteen_agreeing_rows_do_not_pass_the_default_threshold(fake, tmp_path):
-    # Audit 2026-12-17 #3: 0 discordant of 18 read as 0 ±0 and passed 0.01. It is ±3/18.
+    # Audit 2026-12-17 #3: 0 discordant of 18 read as 0 ±0 and passed 0.01. It reaches
+    # z²/(18 + z²) on either side.
     result = _verify(_setup(tmp_path, heldout_per_label=6))
     assert result.status is Status.INCONCLUSIVE
     gate = next(c for c in result.manifest["checks"] if c["name"] == GATE_CHECK)
-    assert all(d["ci95"] == pytest.approx(3 / 18) for d in gate["observed"]["draws"])
+    reach = Z95**2 / (18 + Z95**2)
+    for d in gate["observed"]["draws"]:
+        assert d["low"] == pytest.approx(-reach, abs=1e-6)
+        assert d["high"] == pytest.approx(reach, abs=1e-6)
 
 
 _UNSET: Any = object()
@@ -3097,7 +3101,7 @@ def test_verify_reads_the_split_prepare_wrote(fake, tmp_path):
     record["soft_tokens"] = dict.fromkeys(pictures, 63)
     record["rows"] = {"train": prepared.train.n, "heldout": prepared.heldout.n}
     (s.reference / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
-    # A threshold the rule of three clears on prepare's dozen held-out pictures (3/n).
+    # A threshold an agreeing interval clears on prepare's dozen held-out pictures.
     result = run_verify(
         VerifyRequest(
             model=s.model,
@@ -5059,6 +5063,21 @@ def test_a_gate_some_split_can_pass_does_not_say_none_can():
     assert status == "inconclusive" and "no finite number" not in check.detail
 
 
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "verdict"),
+    [(False, 0.0, "failed_gate"), (True, 0.01, "passed")],
+)
+def test_the_gate_reads_an_asymmetric_interval_by_its_ends(mirror, threshold, verdict):
+    # Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984]. value ± ci95 would
+    # read inconclusive on both (`metrics.paired_difference`).
+    lost = [True] * 100
+    won = [False] * 4 + [True] * 96
+    cost = paired_difference(won, lost) if mirror else paired_difference(lost, won)
+    got, check = gate([cost], threshold)
+    assert got == verdict
+    assert f"[{cost.lower:+.4f}, {cost.upper:+.4f}]" in check.detail and "±" not in check.detail
+
+
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
     """Audit 2026-12-17: 210 agreeing held-out rows read +0.0000 ±0.0143 against 0.01."""
     from litetune.metrics import paired_difference
@@ -5066,8 +5085,8 @@ def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
     agreeing = [True] * 210
     status, check = gate([paired_difference(agreeing, agreeing)], 0.01)
     assert status == "inconclusive"
-    assert "at least 300 held-out rows" in check.detail and "this split has 210" in check.detail
-    enough = [True] * 300
+    assert "at least 381 held-out rows" in check.detail and "this split has 210" in check.detail
+    enough = [True] * 381
     assert gate([paired_difference(enough, enough)], 0.01)[0] == "passed"
     # A straddle on enough rows is not blamed on their number.
     straddle = Difference(value=0.008, ci95=0.01, n_a=400, n_b=400, detail="", method="paired")

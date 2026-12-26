@@ -162,9 +162,9 @@ The rows and `questions.json` are the ones in
   on the paired accuracy difference between the fine-tune and the file: it
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
   (0.01), fails when any draw's lower bound is above it, and is inconclusive
-  otherwise. The bound is never closer than 3/n (the rule of three), so the
-  default gate passes a file that costs nothing only on at least 300 held-out
-  rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
+  otherwise. With no row in disagreement the bound is z²/(n + z²), about
+  3.84/n, so the default gate passes a file that costs nothing only on at least
+  381 held-out rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
   refuses a file grafted from another checkpoint; without it, it says the
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
@@ -660,7 +660,8 @@ What has and has not been measured
   0.9287, the int8 file 0.9347, the int4 file 0.9413 and Google's 440m file
   0.8233. Both files' gate was inconclusive: the conversion cost per draw was
   -0.0100 to -0.0033 (int8) and -0.0167 to -0.0067 (int4), with intervals of
-  ±0.016 to ±0.023 at 300 held-out rows, wider than the 0.01 threshold. Their
+  ±0.016 to ±0.023 at 300 held-out rows under the interval litetune used before
+  Tango's, wider than the 0.01 threshold. Their
   gain over Google's file, +0.1113 (int8) and +0.1180 (int4), was resolved in
   every draw. This was litetune's first int4 image file.
 - The same int8 file was measured first with its text tower given a Mac's GPU

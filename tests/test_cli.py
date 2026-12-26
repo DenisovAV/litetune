@@ -656,6 +656,25 @@ def test_summary_never_prints_a_bare_number():
     assert "conversion_cost: +0.0297 ±0.0170" in text
 
 
+def test_summary_shows_a_paired_difference_by_its_ends():
+    # A paired interval is not symmetric: the summary shows the ends the verdict read.
+    manifest = {
+        "status": "passed",
+        "attribution": {
+            "conversion_cost": {
+                "available": True,
+                "value": 0.0078,
+                "ci95": 0.0103,
+                "low": 0.0018,
+                "high": 0.0182,
+                "resolved": True,
+            }
+        },
+    }
+    text = "\n".join(summarise(manifest))
+    assert "conversion_cost: +0.0078 [+0.0018, +0.0182]" in text and "±0.0103" not in text
+
+
 def test_summary_says_when_a_difference_is_unresolved():
     manifest = {
         "status": "passed",
@@ -3300,6 +3319,33 @@ def test_the_summary_says_which_path_ran_and_prints_both_modes():
     # Grammar on scored lower, so the grammar lowered the score; the manifest's
     # +0.17 printed bare read as a gain.
     assert "grammar_effect: the grammar lowered the score by 0.1700" in text
+
+
+def test_the_grammar_effect_states_its_interval_the_way_it_states_its_value():
+    from litetune.cli import summarise
+
+    def said(value, low, high):
+        effect = {"available": True, "value": value, "ci95": 0.07, "low": low, "high": high}
+        return "\n".join(summarise({"status": "passed", "tool_path": {"grammar_effect": effect}}))
+
+    # Grammar off minus grammar on: -0.1 is a grammar that raised the score by 0.1.
+    assert "raised the score by 0.1000 [+0.0552, +0.1744]" in said(-0.1, -0.1744, -0.0552)
+    assert "lowered the score by 0.1000 [+0.0552, +0.1744]" in said(0.1, 0.0552, 0.1744)
+
+
+def test_the_constrained_cost_is_shown_by_its_ends():
+    from litetune.cli import summarise
+
+    cost = {"value": 0.0078, "ci95": 0.0103, "low": 0.0018, "high": 0.0182}
+    constrained = {
+        "available": True,
+        "candidate": {"exact_match": {"value": 0.9, "ci95": 0.02, "n": 640}},
+        "conversion_cost": cost,
+    }
+    text = "\n".join(
+        summarise({"status": "passed", "structured_output": {"constrained": constrained}})
+    )
+    assert "against the reference 0.0078 [+0.0018, +0.0182]" in text
 
 
 @pytest.mark.parametrize(

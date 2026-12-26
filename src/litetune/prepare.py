@@ -430,12 +430,12 @@ EMBEDDING_THIN_OPTIONS = (
     "training rows for them or leave them out of the decision"
 )
 # `verify`'s default conversion-cost gate on the embedding path, read on the
-# held-out rows (`embedding_verify.gate`): its interval is never narrower than
-# the rule of three, 3/n (`metrics.paired_difference`).
+# held-out rows (`embedding_verify.gate`): with no discordant row its interval still
+# reaches z²/(n + z²) (`metrics.paired_difference`).
 EMBEDDING_GATE_ROWS = (
     "the held-out split has {n} rows, and `verify`'s default conversion-cost gate, {gate}, "
     "needs at least {need} to pass a bundle that costs nothing: with no row on which the two "
-    "sides disagree, the interval on the cost is still 3/n wide (the rule of three), so on {n} "
+    "sides disagree, the interval on the cost still reaches z²/(n + z²), about 3.84/n, so on {n} "
     "rows a bundle as good as the fine-tune, and no better, ends inconclusive. Give prepare "
     "more rows or a larger --heldout-fraction or --heldout-size"
 )

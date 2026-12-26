@@ -1974,9 +1974,10 @@ def test_onnx_ids_other_than_the_checkpoints_fail_the_run(fake, tmp_path):
     result = _verify(s)
     assert result.status is Status.FAILED_HARNESS
     detail = _checks(result.manifest)["candidate embeddings"]["detail"]
-    assert "for 335 of 336 texts only" in detail and ("candidate", envs.ONNX_RUNTIME.name) not in (
-        fake.runs
-    )
+    # Every training and held-out text of the fixture, one of them given other ids.
+    texts = 12 * len(verify_tests.OPTIONS) + verify_tests.HELDOUT_ROWS
+    assert f"for {texts - 1} of {texts} texts only" in detail
+    assert ("candidate", envs.ONNX_RUNTIME.name) not in fake.runs
 
 
 def _onnx_folder(tmp_path: Path, fake: Any) -> Any:

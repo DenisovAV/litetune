@@ -115,6 +115,7 @@ from litetune.metrics import (
     read_row_target,
     reasoning_unclosed,
     resolved_cost_limitation,
+    rows_short_of,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -4048,7 +4049,14 @@ def _verify_artifact(
         "sign": "positive conversion_cost means the converted model scores below the reference",
     }
     if isinstance(cost, Difference):
-        events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+        events.metric(
+            "conversion_cost",
+            cost.value,
+            ci95=cost.ci95,
+            low=cost.lower,
+            high=cost.upper,
+            resolved=cost.resolved,
+        )
         if not cost.resolved:
             run.limitation(cost.detail)
         said = resolved_cost_limitation(
@@ -4591,11 +4599,17 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         return Status.FAILED_HARNESS
 
     threshold = request.max_conversion_cost
-    low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    # The interval's own ends: the paired score interval is not symmetric about the value
+    # (`metrics.paired_difference`).
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
-        # Which rule gave the width: McNemar's, or the rule of three when no pair,
-        # or one or two, were discordant (`metrics.paired_difference`).
         observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between
@@ -4608,8 +4622,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
     if low > threshold:
         check = Check.failed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is entirely above "
-            f"{threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"entirely above {threshold:.4f}",
             observed=observed,
         )
         status = Status.FAILED_GATE
@@ -4632,7 +4646,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         # flat offset -- is its own change.
         check = Check.passed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is within {threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"within {threshold:.4f}",
             observed=observed,
         )
         status = Status.PASSED
@@ -4643,7 +4658,7 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         check = Check.unchecked(
             name,
             f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-            f"this split cannot resolve the gate",
+            f"this split cannot resolve the gate{rows_short_of(threshold, cost.n_a)}",
             observed=observed,
         )
         status = Status.INCONCLUSIVE
