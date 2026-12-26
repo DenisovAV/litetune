@@ -2371,8 +2371,8 @@ AUDIO_FOR_ANOTHER_ID = AUDIO_FOR_ANOTHER_ID_OF.replace("{audio_model}", AUDIO_MO
 # Gemma 4 31B takes pictures and no audio: its config.json's `audio_config` is null.
 AUDIO_FOR_A_GEMMA4_WITHOUT_AUDIO = (
     "{count} row(s) carry an 'audio', and {model} takes no audio clip: its config.json's "
-    "audio_config is null. " + LLM_AUDIO_ROWS_FOR + "; drop the 'audio' from those rows, or "
-    "name one of those"
+    "audio_config is null, and " + LLM_AUDIO_ROWS_FOR + ". Drop the 'audio' from those rows, or "
+    "name one of those models"
 )
 
 LLM_AUDIO_READ = (

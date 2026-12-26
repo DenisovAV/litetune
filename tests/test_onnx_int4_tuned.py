@@ -200,7 +200,7 @@ def test_a_tuning_that_gains_too_little_builds_no_tuned_folder_and_int4_still(ru
     run.tune_answer = {
         "method": "not_tuned",
         "reason": "tuning moved the KL from 0.30000 to 0.29000, less than 10% nearer",
-        "tuning": {"tuned": False},
+        "tuning": {"tuned": False, "kl_before": 0.3, "kl_after": 0.29},
     }
     result = run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4", "int4-tuned")))
 
@@ -252,6 +252,16 @@ def test_a_tuning_that_did_not_finish_keeps_gptqs_result_for_the_rerun(run, tmp_
     assert again.outcome is Outcome.PASSED, _not_passed(again)
     assert len(run.gptq_specs) == 1  # GPTQ did not run again
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
+
+
+def test_a_tuning_step_that_raised_keeps_gptqs_result(run, tmp_path, monkeypatch):
+    def raised(*args, **kwargs):
+        raise RuntimeError("a bug in the tuning step's caller")
+
+    monkeypatch.setattr(int4_tune, "run_tune", raised)
+    run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
 
 
 def test_gptq_that_did_not_run_leaves_nothing_to_tune(run, tmp_path):

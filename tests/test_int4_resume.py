@@ -614,20 +614,89 @@ def test_a_tuning_that_gained_too_little_ends_the_convert_and_clears_the_store(
     tune_fake.tune_answer = {
         "method": "not_tuned",
         "reason": "tuning moved the KL from 0.30000 to 0.29000, less than 10% nearer",
-        "tuning": {"tuned": False},
+        "tuning": {"tuned": False, "kl_before": 0.3, "kl_after": 0.29},
     }
     run_export(_request(model, rows, out))
     assert len(tune_fake.gptq_runs) == 1
     assert _bulky(out) == []
 
 
-def test_a_step_that_gave_no_answer_is_told_from_a_tuning_that_gained_too_little():
+def _gptq_kept_for_the_rerun(tune_fake):
+    """GPTQ's entry is still complete after the convert that did not succeed."""
+    entry = Path(tune_fake.gptq_runs[0]["out"]).parent
+    assert (entry / int4_resume.COMPLETE_NAME).is_file()
+    assert (entry / int4_gptq.CHECKPOINT_DIR_NAME / "config.json").is_file()
+
+
+def test_a_tuning_that_never_started_for_want_of_gpu_memory_keeps_gptq(
+    tune_fake, tmp_path, model, rows
+):
+    # Another process held the GPU: no KL was measured, so the rerun is to tune, on GPTQ's result.
+    out = tmp_path / "out"
+    tune_fake.tune_answer = {
+        "method": "not_tuned",
+        "reason": "the tuning needs about 20 GB of free memory on cuda, which has 3 GB",
+        "tuning": {"tuned": False},
+    }
+    run_export(_request(model, rows, out))
+    _gptq_kept_for_the_rerun(tune_fake)
+
+
+def test_a_tuning_step_that_raised_keeps_gptq(tune_fake, tmp_path, model, rows, monkeypatch):
+    def raised(*args, **kwargs):
+        raise RuntimeError("a bug in the tuning step's caller")
+
+    monkeypatch.setattr(int4_tune, "run_tune", raised)
+    run_export(_request(model, rows, tmp_path / "out"))
+    _gptq_kept_for_the_rerun(tune_fake)
+
+
+@pytest.mark.parametrize(
+    "exporter",
+    [
+        RecipeRun(returncode=-9, stderr="Killed"),
+        RecipeRun(raises=OSError(28, "No space left on device")),
+    ],
+    ids=["killed", "raised"],
+)
+def test_an_export_killed_or_raising_after_gptq_keeps_gptq(
+    tune_fake,
+    toolchain,  # noqa: F811
+    tmp_path,
+    model,
+    rows,
+    exporter,
+):
+    toolchain.default = exporter
+    failed = run_export(_request(model, rows, tmp_path / "out", ("int4",)))
+    assert not failed.exports[0].ok
+    _gptq_kept_for_the_rerun(tune_fake)
+
+
+def test_a_recipe_gptq_does_not_serve_does_not_hold_the_store(
+    tune_fake,
+    toolchain,  # noqa: F811
+    tmp_path,
+    model,
+    rows,
+):
+    failing = RecipeRun(returncode=1, stderr="Traceback\nRuntimeError: boom")
+    toolchain.runs["dynamic_wi8_afp32"] = failing
+    result = run_export(_request(model, rows, tmp_path / "out", ("int4", "int8")))
+    assert [e.ok for e in result.exports] == [True, False]
+    assert _bulky(tmp_path / "out") == []
+
+
+def test_a_tuning_that_gained_too_little_is_told_from_one_that_gave_no_answer():
     failed = int4_gptq.unfinished("the tuning step exited 1: boom")
+    busy = int4_gptq.unfinished("needs about 20 GB of free memory")
+    busy.report = {"tuning": {"tuned": False}}
     declined = int4_gptq.unfinished("less than 10% nearer")
-    declined.report = {"tuning": {"tuned": False}}
-    assert int4_resume.did_not_finish(failed)
-    assert not int4_resume.did_not_finish(declined)
-    assert not int4_resume.did_not_finish(None)
+    declined.report = {"tuning": {"tuned": False, "kl_after": 0.29}}
+    assert int4_resume.declined(declined)
+    assert not int4_resume.declined(failed)
+    assert not int4_resume.declined(busy)
+    assert not int4_resume.declined(None)
 
 
 def test_the_store_is_kept_unless_the_convert_succeeded():

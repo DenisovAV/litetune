@@ -165,6 +165,15 @@ def test_a_checkpoint_of_an_audio_model_whose_record_cannot_be_read_is_refused(t
         int4_gptq.checkpoint_audio(str(model))
 
 
+def test_a_text_checkpoint_whose_record_cannot_be_read_is_calibrated_on_text_as_before(tmp_path):
+    model = tmp_path / "qwen"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")
+    (model / "litetune.json").write_text("{not json", encoding="utf-8")
+    assert int4_gptq.checkpoint_audio(str(model)) is None
+    assert int4_gptq.checkpoint_audio(str(model), "Qwen/Qwen3-0.6B") is None
+
+
 def test_a_checkpoint_of_a_model_without_audio_whose_record_cannot_be_read_is_no_audio_run(
     tmp_path,
 ):
