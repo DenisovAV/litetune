@@ -128,8 +128,11 @@ class PhoneRow:
     conversation_error: str | None
     send_error: str | None
     ms: float
-    # The tokens of the last prefill turn the runtime counted when the prompt was sent, as the
-    # host's rendering check reads `last_prefill_token_count`; None with `benchmark_error`.
+    # The tokens of the first prefill turn the runtime counted when the prompt was sent: the
+    # prompt's own, as the runner opens a conversation per prompt. A thinking model's reply adds
+    # a later turn after its thought channel closes (Qwen3-0.6B on the NPU, LiteRT-LM 0.21.0: 4-5
+    # tokens on every row), which the host's check keeps out by not filtering channel content
+    # from the KV cache. None with `benchmark_error`.
     prefill_tokens: int | None
     benchmark_error: str | None
     log: str
@@ -163,8 +166,8 @@ class PhoneRow:
         prefill_tokens = None
         if isinstance(bench, dict):
             turns = bench.get("prefill")
-            last = turns[-1] if isinstance(turns, list) and turns else None
-            tokens = last.get("tokens") if isinstance(last, dict) else None
+            first = turns[0] if isinstance(turns, list) and turns else None
+            tokens = first.get("tokens") if isinstance(first, dict) else None
             if _int(tokens):
                 prefill_tokens = tokens
             elif bench_error is None:

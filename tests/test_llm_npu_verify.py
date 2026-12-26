@@ -259,13 +259,13 @@ def test_a_run_json_that_does_not_describe_this_run_fails(phone, tmp_path, chang
     assert says in gen.mode(llm_npu_verify.TEXT_MODE).failure
 
 
-def test_the_prefill_count_is_the_last_turns_and_a_missing_one_is_said(phone, tmp_path):
+def test_the_prefill_count_is_the_first_turns_and_a_missing_one_is_said(phone, tmp_path):
     phone.benchmark_for[llm_npu_verify.TEXT_MODE] = {
         "prefill": [{"tokens": 128, "tps": 1.0}, {"tokens": 7, "tps": 1.0}]
     }
     gen = _generation(phone, tmp_path)
     gen.run(PROMPTS)
-    assert {r.prefill_tokens for r in gen.mode(llm_npu_verify.TEXT_MODE).rows} == {7}
+    assert {r.prefill_tokens for r in gen.mode(llm_npu_verify.TEXT_MODE).rows} == {128}
 
     other = tmp_path / "b"
     other.mkdir()
@@ -573,6 +573,16 @@ def _reference(prompts):
 
 
 def test_equal_renderings_and_prefill_counts_pass_on_every_prompt(phone, tmp_path):
+    comparison = _probe(phone, tmp_path, _reference).observe(PROMPTS)
+    check = comparison.check()
+    assert check.outcome.value == "passed", check.detail
+    assert comparison.prefill_sent == 3 and len(comparison.prefill) == 3
+
+
+def test_a_prefill_after_the_thought_channel_closes_is_not_read_as_the_prompts(phone, tmp_path):
+    # Qwen3-0.6B on the NPU (LiteRT-LM 0.21.0): every reply's benchmark held the prompt's turn,
+    # then one of 4-5 tokens after its thought channel closed.
+    phone.later_prefills[llm_npu_verify.TEXT_MODE] = [5]
     comparison = _probe(phone, tmp_path, _reference).observe(PROMPTS)
     check = comparison.check()
     assert check.outcome.value == "passed", check.detail
