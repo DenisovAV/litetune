@@ -7,7 +7,7 @@ Newest first. Full notes for each release are on
 - `prepare`, `tune`, `convert litertlm` and `verify` take pictures for Gemma 4 E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, and audio clips for Gemma 4 E4B and Bolt E2B and E4B, as they do for Gemma 4 E2B.
 - `convert onnx` takes Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, with their vision towers and, but for 31B, which has none, their audio towers, and `verify` checks their folders.
 - int4 by GPTQ calibrates a Gemma 4 or Bolt checkpoint trained on pictures or audio clips on its rows with them.
-- A Gemma 4 E2B checkpoint trained on audio clips converts to a `.litertlm` that carries the vision encoder too and takes pictures as well; one made with 0.13.1 takes clips alone.
+- A Gemma 4 E2B checkpoint trained on audio clips converts to a `.litertlm` that carries the vision encoder too and takes pictures as well; one made with 0.13.2 or earlier takes clips alone.
 - A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` run again with the same command and `--output-dir` reuses GPTQ's finished result and continues the tuning from its last check.
 - `verify --dump-rows` writes the rows it ran when the run ends at the liveness check.
 
