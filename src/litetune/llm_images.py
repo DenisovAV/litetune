@@ -808,7 +808,8 @@ def sha256_hex(path: Path) -> str:
 MEDIA = {"image": "picture", "audio": "audio clip"}
 
 # What `split_media` reads unless asked for more: pictures, as it always has.
-# Only a split for Gemma 4 E2B's family is read for audio clips too
+# Only a split for a model whose spec takes audio clips (Gemma 4 E2B and E4B,
+# Nemotron 3.5 Bolt E2B and E4B) is read for audio clips too
 # (`llm_audio.split_media_for`), so an `audio` column in any other split is not
 # a medium.
 PICTURE_MEDIA = ("image",)

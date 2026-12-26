@@ -562,3 +562,11 @@ def test_a_tokenizer_that_cannot_run_on_audio_rows_is_could_not_check(tmp_path):
     check = next(c for c in result.checks.checks if c.name == LENGTH_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert "offline" in check.detail
+
+
+def test_bolt_e2b_audio_rows_were_refused_before_not_trained_as_text():
+    # 0.13.2 and earlier refused audio rows for Bolt E2B, so no earlier checkpoint of it was
+    # trained on their text; Gemma 4 E4B's rows were left out and trained as text.
+    bolt = llm_audio_read("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    assert bolt.endswith("0.13.2 and earlier refused them")
+    assert "trained each row as its text" in llm_audio_read("google/gemma-4-E4B-it")

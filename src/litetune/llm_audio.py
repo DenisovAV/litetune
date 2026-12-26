@@ -43,8 +43,9 @@ encodes it whole; that was not measured.
 the audio attention mask checked (`AUDIO_ATTENTION_SOURCE`), and the
 towers left as the base's (`llm_images.FROZEN_PREFIXES`).
 
-**`convert`** exports with litert-torch's `multimodal_lm` task and the audio
-encoder (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and reads the bundle back:
+**`convert`** exports with litert-torch's `multimodal_lm` task and both
+encoders, the vision and the audio one (`EXPORT_FLAGS`), in `envs.EXPORT_VISION`, and
+reads the bundle back:
 it must carry `AUDIO_SECTIONS`, and Gemma 4's audio markers where its metadata
 names them (LiteRT-LM uses its own defaults, the same markers, for one that does
 not: `gemma4_data_processor_config.h:59-62` at v0.20.0 and v0.21.0).
@@ -81,8 +82,8 @@ from litetune.llm_images import RECORD_KEY as IMAGE_RECORD_KEY
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
-# The one model this path trains, as for pictures: the checkpoint whose template,
-# processor and towers the spike measured.
+# Gemma 4 E2B: the first model this path trained, whose template, processor and
+# towers the spike measured; the others are in `AUDIO_SPECS`.
 AUDIO_FAMILY = IMAGE_FAMILY
 AUDIO_MODEL = IMAGE_MODEL
 # Every checkpoint litetune trains on audio clips: the picture specs that take them
@@ -192,8 +193,9 @@ FAMILY_MEDIA = ("image", "audio")
 
 
 def split_media_for(model: str | None) -> tuple[str, ...]:
-    """The media `split_media` reads in a split for `model`: `FAMILY_MEDIA` for `AUDIO_FAMILY`
-    (a checkpoint whose record names `AUDIO_MODEL` included), pictures alone for any other."""
+    """The media `split_media` reads in a split for `model`: `FAMILY_MEDIA` for a model or family
+    whose spec takes audio clips (`AUDIO_SPECS`, a checkpoint whose record names one of them
+    included), pictures alone for any other."""
     if is_audio_model(model) or in_audio_family(model):
         return FAMILY_MEDIA
     return llm_images.PICTURE_MEDIA

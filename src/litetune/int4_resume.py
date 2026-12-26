@@ -32,8 +32,9 @@ GPTQ is not resumed in the middle of its layer loop: each layer is solved on the
 the layers before it give every calibration row, so a resume there would need all of them saved
 after each layer.
 
-What a convert used is cleared when it ends (`settle`), unless it was interrupted or a step was
-killed by a signal, which a rerun resumes from: the checkpoints, the tuning state and the
+What a convert used is cleared when it ends (`settle`), unless it was interrupted, a step was
+killed by a signal or ran out of time (on Windows, exited other than 0), which a rerun resumes
+from: the checkpoints, the tuning state and the
 completion records go. `convert litertlm` leaves the reports and specs, which are small, where
 its record names them, until a run with the same key clears the entry; `convert onnx`, which
 keeps no work folder, removes the entries whole. A convert that is not kept also clears the
@@ -315,12 +316,17 @@ def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
     """Whether a convert that ends with these step results (`int4_gptq.Int4Weights`, or None)
     leaves the store as it is for a rerun: it was interrupted, a step was killed by a signal (the
     machine's out-of-memory killer, a shutdown), or a step did not finish within its time limit
-    (`timed_out`), which a rerun resumes from. Not a step that failed otherwise."""
+    (`timed_out`), which a rerun resumes from. Not a step that failed otherwise -- except on
+    Windows, where a process that was killed exits with a positive code that a failure has too, so
+    any step that exited other than 0 keeps the store: what is in it is reused only when its inputs
+    and its files' sha256 still match (`completed`), and the next convert that ends otherwise
+    clears it."""
     return interrupted or any(
         r is not None
         and (
             getattr(r, "timed_out", False) is True
             or (r.returncode is not None and r.returncode < 0)
+            or (os.name == "nt" and r.returncode is not None and r.returncode != 0)
         )
         for r in results
     )

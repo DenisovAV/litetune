@@ -2378,6 +2378,13 @@ def llm_audio_read(model: str) -> str:
     spec: Gemma 4 E2B's since 0.10.5, the others' since the release after 0.13.2."""
     if model.casefold() == AUDIO_MODEL.casefold():
         return LLM_AUDIO_READ
+    if model.casefold() == "nvidia/nvidia-nemotron-3.5-bolt-e2b-bf16":
+        # 0.13.2 and earlier refused Bolt E2B's audio rows (`AUDIO_FOR_ANOTHER_ID`): its family was
+        # in the audio families, its model was not the audio model.
+        return (
+            f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.2 and "
+            "earlier refused them"
+        )
     return (
         f"the rows' 'audio' fields are read as audio clips: for {model} litetune 0.13.2 and "
         "earlier ignored them and trained each row as its text"

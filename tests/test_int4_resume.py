@@ -591,3 +591,18 @@ def test_the_completion_record_is_written_where_files_cannot_be_flushed_for_read
     digest = int4_resume._fsync_digest(report)
     monkeypatch.undo()
     assert digest == owned.sha256_of(report)
+
+
+def test_on_windows_a_step_that_exited_other_than_0_keeps_the_store(monkeypatch):
+    # A process killed on Windows exits with a positive code, as a failure does: the store is
+    # kept, so GPTQ's finished result is reused by the rerun. On POSIX a failure clears it.
+    from types import SimpleNamespace
+
+    failed = SimpleNamespace(returncode=1, timed_out=False)
+    monkeypatch.setattr(int4_resume.os, "name", "nt")
+    assert int4_resume.keeps([failed], interrupted=False)
+    assert not int4_resume.keeps(
+        [SimpleNamespace(returncode=0, timed_out=False)], interrupted=False
+    )
+    monkeypatch.setattr(int4_resume.os, "name", "posix")
+    assert not int4_resume.keeps([failed], interrupted=False)
