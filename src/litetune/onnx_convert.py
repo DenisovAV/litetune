@@ -550,11 +550,41 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-# Gemma 4 through mobius: what is measured of each model on this path.
-GEMMA4_MEASURED: Final = (
-    f"built through mobius {onnx_mobius.MOBIUS_COMMIT[:8]} (onnx_mobius); {{model}} was not "
-    "measured through verify on this path"
+# Gemma 4 through mobius: what is measured of each model on this path (MEASUREMENTS.md, "Gemma 4
+# and Nemotron 3.5 Bolt tuned on pictures and audio clips"), by the spec's model.
+_GEMMA4_SECTION: Final = (
+    "MEASUREMENTS.md, Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips"
 )
+_GEMMA4_EVERY_PRECISION: Final = (
+    "tuned on beans pictures and, apart, on Speech Commands clips, 300 held-out rows each: fp32, "
+    "int8 and int4 folders on the CPU and fp16 with CUDA on an NVIDIA A100, on picture and on "
+    "audio rows"
+)
+GEMMA4_MEASURED: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        llm_images.GEMMA4_E2B.model: (
+            "tuned on beans pictures, 300 held-out rows: fp32, int8 and int4 folders on the CPU "
+            "and fp16 with CUDA on an NVIDIA A100; tuned on Speech Commands clips, 300 held-out "
+            "rows: fp16 with CUDA"
+        ),
+        llm_images.GEMMA4_E4B.model: _GEMMA4_EVERY_PRECISION,
+        llm_images.BOLT_E2B.model: _GEMMA4_EVERY_PRECISION,
+        llm_images.BOLT_E4B.model: _GEMMA4_EVERY_PRECISION,
+    }
+)
+
+
+def gemma4_measured(model: str) -> str:
+    """What this path measured of a Gemma 4 spec's model (`GEMMA4_MEASURED`)."""
+    built = f"built through mobius {onnx_mobius.MOBIUS_COMMIT[:8]} (onnx_mobius); "
+    said = GEMMA4_MEASURED.get(model)
+    if said is None:
+        return built + f"{model} was not measured through verify on this path"
+    return (
+        built + f"measured through convert onnx and verify ({_GEMMA4_SECTION}): {model} {said}; "
+        "int4-tuned was not measured on this path"
+    )
+
 
 # What was measured for each family on this path.
 FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
@@ -668,18 +698,7 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "on the Mac and fp16 on CUDA gave the reference's text on every row; the one cost "
             "that resolved is int4's on the A100's 0.8B, +0.0267 ±0.0244"
         ),
-        **{
-            spec.family: GEMMA4_MEASURED.format(model=spec.model)
-            for spec in llm_images.GEMMA4_SPECS
-        },
-        # 2026-12-24 on an Apple M5 Pro Mac: the untuned checkpoint with a picture record written
-        # over it, built at fp32 for the CPU, verified on the first 5 rows of a beans split.
-        llm_images.BOLT_E2B.family: (
-            f"built through mobius {onnx_mobius.MOBIUS_COMMIT[:8]} (onnx_mobius); "
-            f"{llm_images.BOLT_E2B.model} untuned, its cpu-fp32 folder verified on 5 beans "
-            "pictures (2026-12-24): the same answer as the float reference on every row; int8, "
-            "int4, audio rows and a tuned checkpoint were not measured on this path"
-        ),
+        **{spec.family: gemma4_measured(spec.model) for spec in llm_images.GEMMA4_SPECS},
     }
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
@@ -3606,8 +3625,8 @@ def _section_options(section: Any) -> list[dict[str, Any]] | None:
 
 def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
     """Each session's `provider_options` in genai_config.json -- the decoder's and those of the
-    models beside it the folder has (`OTHER_SESSIONS`) -- [] for one that names none; None when
-    the file cannot be read or any of them is not what the builder writes."""
+    models beside it the folder has (`OTHER_SESSIONS`) that name a graph -- [] for one that names
+    none; None when the file cannot be read or any of them is not what the builder writes."""
     try:
         config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
@@ -3618,6 +3637,11 @@ def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
     out: dict[str, list[dict[str, Any]]] = {}
     for name in ("decoder", *OTHER_SESSIONS):
         if name not in model and name != "decoder":
+            continue
+        section = model.get(name)
+        if name != "decoder" and isinstance(section, dict) and not section.get("filename"):
+            # A section naming no graph opens no session: the speech block `convert onnx`
+            # writes for a model that takes no audio (`onnx_mobius.edit_genai_config`).
             continue
         options = _section_options(model.get(name, {}))
         if options is None:

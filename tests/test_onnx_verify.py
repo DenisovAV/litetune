@@ -3107,6 +3107,22 @@ def test_the_audio_limitation_names_the_runtime_s_wrap_for_a_mobius_family():
     assert "gemma4_multimodal_processor.cpp:219" in said
 
 
+def test_a_folder_without_its_convert_json_is_read_as_the_reference_s_family(tmp_path):
+    # The audio limitation, as the refusals before it, names the wrap of the family the folder
+    # is taken for, not none.
+    from litetune import onnx_convert
+
+    folder = _mobius_folder(tmp_path)
+    (folder / "convert.json").unlink(missing_ok=True)
+    onnx = onnx_convert.onnx_folder(folder)
+    assert onnx is not None and onnx.family is None
+    reference = _reference(tmp_path, base_model="nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    request = _request(tmp_path, model=folder, reference=reference)
+    family = verify_module._onnx_family(onnx, request)
+    assert family == BOLT_FAMILY
+    assert "'\\n\\n' before and '\\n\\n' after" in onnx_verify.audio_compared(family)
+
+
 def test_a_mobius_folder_s_ids_are_held_to_the_reference_s_with_only_the_audio_wrap_declared(
     tmp_path,
 ):

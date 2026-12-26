@@ -131,7 +131,7 @@ def _not_passed(result) -> list[tuple[str, str]]:
     return [(c.name, c.detail) for c in every if c.outcome is not Outcome.PASSED]
 
 
-def _folder(tmp_path: Path, takes_audio: bool = True) -> Path:
+def _folder(tmp_path: Path, takes_audio: bool = True, provider: str = "cpu") -> Path:
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     config = dict(BOLT_CONFIG)
@@ -141,7 +141,7 @@ def _folder(tmp_path: Path, takes_audio: bool = True) -> Path:
     (checkpoint / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     out = tmp_path / "folder"
     out.mkdir()
-    write_mobius_folder(out, checkpoint, "cpu")
+    write_mobius_folder(out, checkpoint, provider)
     return out
 
 
@@ -282,6 +282,16 @@ def test_a_model_that_takes_no_audio_gets_a_speech_block_naming_no_processor(tmp
         "config_filename": ""
     }
     assert onnx_mobius.folder_problem(folder, takes_audio=False) is None
+
+
+@pytest.mark.parametrize("provider", ["cuda", "webgpu"])
+def test_a_picture_only_gpu_folder_still_opens_on_one_provider_after_the_edits(tmp_path, provider):
+    # The speech block the edits write names no graph, so no session is opened for it.
+    folder = _folder(tmp_path, takes_audio=False, provider=provider)
+    assert onnx_convert.provider_of(folder) == provider
+    onnx_mobius.edit_genai_config(folder, takes_audio=False)
+    assert onnx_convert.provider_of(folder) == provider
+    assert "speech" not in (onnx_convert.session_providers(folder) or {})
 
 
 def test_the_folder_mobius_writes_takes_what_the_checkpoint_takes(tmp_path):
@@ -684,3 +694,59 @@ def test_int4_tuned_on_an_audio_checkpoint_calibrates_where_its_processor_loads(
     text.mkdir()
     (text / "config.json").write_text("{}", encoding="utf-8")
     assert _request(text, tmp_path).tuning_env is _request(text, tmp_path).build_env
+
+
+def test_a_cpu_twin_that_cannot_be_made_is_the_harness_s_failure_not_the_folder_s(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    source = onnx_mobius.media_script(onnx_convert.CPU_CONFIG_SOURCE)
+    namespace: dict = {"__name__": "litetune_media_check"}
+    exec(compile(source, "media_check.py", "exec"), namespace)
+
+    def no_twin(folder):
+        raise OSError(28, "No space left on device")
+
+    namespace["cpu_folder"] = no_twin
+    processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace())
+    transformers = types.SimpleNamespace(
+        AutoProcessor=types.SimpleNamespace(from_pretrained=lambda path: processor)
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", types.ModuleType("onnxruntime_genai"))
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    spec = {
+        "work": str(tmp_path / "work"),
+        "checkpoint": "ckpt",
+        "template": "t",
+        "folder": str(tmp_path),
+        "audio": False,
+    }
+    with pytest.raises(namespace["Stopped"]) as stopped:
+        namespace["main"](spec)
+    assert stopped.value.phase == "cpu_twin"
+    answer = {"ok": False, "phase": stopped.value.phase, "reason": str(stopped.value)}
+    problem, about_folder = onnx_mobius.media_problem(answer, False)
+    assert problem is not None and "cpu_twin" in problem and about_folder is False
+
+
+def test_each_gemma_4_model_s_record_says_what_this_path_measured_of_it():
+    section = "Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips"
+    for spec in (
+        llm_images.GEMMA4_E2B,
+        llm_images.GEMMA4_E4B,
+        llm_images.BOLT_E2B,
+        llm_images.BOLT_E4B,
+    ):
+        said = onnx_convert.FAMILIES[spec.family]
+        assert section in said and "was not measured through verify" not in said, spec.model
+        assert "int4-tuned was not measured" in said
+    assert (
+        "Speech Commands clips, 300 held-out rows: fp16 with CUDA"
+        in (onnx_convert.FAMILIES[llm_images.GEMMA4_E2B.family])
+    )
+    assert (
+        "was not measured through verify on this path"
+        in (onnx_convert.FAMILIES[llm_images.GEMMA4_31B.family])
+    )

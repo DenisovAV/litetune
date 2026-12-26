@@ -2866,11 +2866,7 @@ def _verify_artifact(
     if onnx is not None and split.images:
         # A folder without its convert.json is taken for the reference's family, which the
         # comparability check above has held it to where convert.json names one.
-        reference_rules = models.identify(request.reference)
-        refused = onnx_verify.picture_refusal(
-            onnx.path,
-            onnx.family or (reference_rules.family if reference_rules is not None else None),
-        )
+        refused = onnx_verify.picture_refusal(onnx.path, _onnx_family(onnx, request))
         if refused is None:
             # What the folder's processor is held to around each picture: the reference's ids.
             refused = _reference_around(request)[1]
@@ -2878,11 +2874,8 @@ def _verify_artifact(
             run.record(Check.failed("candidate", refused))
             return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.audio_clips:
-        reference_rules = models.identify(request.reference)
         refused = onnx_verify.audio_refusal(
-            onnx.path,
-            onnx.family or (reference_rules.family if reference_rules is not None else None),
-            request.reference,
+            onnx.path, _onnx_family(onnx, request), request.reference
         )
         if refused is None:
             # What the folder's processor is held to in place of each clip: the reference's ids.
@@ -3120,7 +3113,7 @@ def _verify_artifact(
         )
         run.manifest["harness"]["audio"] = audio.as_dict()
         if onnx is not None:
-            run.limitation(onnx_verify.audio_compared(onnx.family))
+            run.limitation(onnx_verify.audio_compared(_onnx_family(onnx, request)))
         else:
             run.limitation(AUDIO_COMPARED)
             run.limitation(AUDIO_PREFILL_UNCHECKED)
@@ -4288,6 +4281,15 @@ def _rows_not_reached(request: VerifyRequest, manifest: dict[str, Any], status: 
         manifest["rows_file"] = verify_rows.not_written(
             request.dump_rows, ROWS_NOT_REACHED.format(status=status)
         )
+
+
+def _onnx_family(onnx: onnx_convert.OnnxFolder, request: VerifyRequest) -> str | None:
+    """The family an ONNX folder is read as: its convert.json's, else the reference's, which
+    the comparability check holds it to where convert.json names one."""
+    if onnx.family is not None:
+        return onnx.family
+    rules = models.identify(request.reference)
+    return rules.family if rules is not None else None
 
 
 def _dump_rows(
