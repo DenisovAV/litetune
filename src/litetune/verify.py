@@ -115,6 +115,7 @@ from litetune.metrics import (
     read_row_target,
     reasoning_unclosed,
     resolved_cost_limitation,
+    rows_short_of,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -4657,7 +4658,7 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         check = Check.unchecked(
             name,
             f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-            f"this split cannot resolve the gate",
+            f"this split cannot resolve the gate{rows_short_of(threshold, cost.n_a)}",
             observed=observed,
         )
         status = Status.INCONCLUSIVE

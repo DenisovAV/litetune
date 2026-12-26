@@ -75,6 +75,7 @@ from litetune.metrics import (
     interval_text,
     paired_difference,
     resolved_cost_limitation,
+    rows_short_of,
     warning_lines,
 )
 from litetune.progress import POLL_S
@@ -3040,7 +3041,8 @@ def gate(cost: Difference, threshold: float | None) -> tuple[Status, Check | Non
             Check.unchecked(
                 GATE_CHECK,
                 f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-                "these episodes cannot resolve the gate",
+                "these episodes cannot resolve the gate"
+                f"{rows_short_of(threshold, cost.n_a, 'episodes')}",
                 observed=observed,
             ),
         )

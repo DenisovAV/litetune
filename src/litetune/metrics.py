@@ -94,6 +94,10 @@ def rows_to_resolve(threshold: float) -> int | None:
     if not math.isfinite(rows):
         return None
     need = max(1, math.ceil(rows))
+    if need > 2**53:
+        # Past a float's integers a row no longer moves the end, and the interval cannot
+        # take a row count that large: the closed form is the answer.
+        return need
     # On a threshold that is itself an end, the closed form and the bisected end the gate
     # reads can round apart by a row: step to the row count the gate agrees with. A row or
     # two at most, so the steps are bounded: past about 1e15 rows a row no longer moves the end.
@@ -106,6 +110,18 @@ def rows_to_resolve(threshold: float) -> int | None:
             break
         need -= 1
     return need
+
+
+def rows_short_of(threshold: float, rows: int, unit: str = "rows") -> str:
+    """What a straddling gate's message adds when the sample is too small for any agreeing
+    file to pass (`rows_to_resolve`), or "". Its ends can round to the threshold itself."""
+    need = rows_to_resolve(threshold)
+    if need is None or rows >= need:
+        return ""
+    return (
+        f"; with no {unit[:-1]} on which the two sides disagree, a gate of {threshold:.4f} "
+        f"needs at least {need} {unit} to pass, and this split has {rows}"
+    )
 
 
 # ---------------------------------------------------------------------------

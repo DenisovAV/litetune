@@ -621,7 +621,7 @@ def _false_pass(n: int, threshold: float, upper) -> float:
 
 
 @pytest.mark.parametrize(
-    ("threshold", "n", "before"), [(0.01, 500, 0.1234), (0.02, 320, 0.1164), (0.05, 300, 0.0650)]
+    ("threshold", "n", "before"), [(0.01, 500, 0.1234), (0.02, 320, 0.1164), (0.05, 324, 0.0659)]
 )
 def test_a_positive_gate_passes_a_cost_at_its_threshold_at_its_nominal_rate(threshold, n, before):
     from litetune.metrics import tango_interval
@@ -1239,6 +1239,26 @@ def test_the_rows_a_cost_gate_needs_are_where_an_agreeing_interval_reaches_it(th
     assert paired_difference(agreeing, agreeing).upper <= threshold
     fewer = [True] * (rows - 1)
     assert paired_difference(fewer, fewer).upper > threshold
+
+
+@pytest.mark.parametrize("threshold", [2.2e-308, 4.4e-308, 1e-307, 1e-200])
+def test_a_tiny_gate_gets_its_closed_form_row_count_without_an_overflow(threshold):
+    from litetune.metrics import rows_to_resolve
+
+    need = rows_to_resolve(threshold)
+    assert need is not None and need == math.ceil(Z95 * Z95 * (1 - threshold) / threshold)
+
+
+@pytest.mark.parametrize(
+    ("threshold", "rows", "said"),
+    [(0.01, 380, "needs at least 381 rows to pass, and this split has 380"), (0.01, 381, None)],
+)
+def test_a_straddle_on_too_few_rows_says_how_many_a_gate_needs(threshold, rows, said):
+    from litetune.metrics import rows_short_of
+
+    note = rows_short_of(threshold, rows)
+    assert (said in note) if said else note == ""
+    assert "with no episode" in rows_short_of(threshold, 10, "episodes")
 
 
 @pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan"), 1e-310])
