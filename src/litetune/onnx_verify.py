@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, get_args
 
-from litetune import envs
+from litetune import envs, onnx_mobius
 from litetune.evaluate import (
     BACKEND_OBSERVED,
     DARWIN_EVIDENCE,
@@ -72,6 +72,7 @@ from litetune.onnx_convert import (
     PICTURE_SIZES,
     PROCESSOR_CONFIG,
     backend_for_provider,
+    exporter_for,
     picture_size_of,
     read_search,
     sampling_limitation,
@@ -203,6 +204,24 @@ PICTURES_COMPARED: Final = (
     "the ids the generator was given are held to them, the picture's soft tokens taken as one "
     "run between the processor's markers, and the soft tokens are counted from those ids"
 )
+# What the two sides do with an audio clip, beside the score (a folder mobius built).
+AUDIO_COMPARED: Final = (
+    "the held-out rows carry audio clips. The reference reads each with the standard library's "
+    "`wave` as 16-bit samples scaled to float32 and gives them to the checkpoint's own processor "
+    "with the template `tune` trained with, the text before the clip; the candidate opens the "
+    "clip's file with og.Audios.open and runs it through the folder's own feature extraction "
+    f"({onnx_mobius.AUDIO_PROCESSOR}, onnxruntime-extensions). The two sides do not decode a clip "
+    "or compute its features with the same code, so a difference here holds that as well as the "
+    "conversion. The audio model runs on the provider the folder was built for. The rendering "
+    "check compares the text around each clip's placeholder as token ids; the ids the generator "
+    "was given are held to them, the clip's soft tokens taken as one run between the "
+    "processor's markers and the runtime's own text around them ({wrap}), and the folder's "
+    "count of a clip's soft tokens is not compared with the reference processor's"
+)
+AUDIO_REFUSAL: Final = (
+    "the held-out rows carry audio clips, and this ONNX folder {why}: `convert onnx` builds an "
+    "audio model for the checkpoints mobius exports that take audio"
+)
 PROMPT_MODE_REFUSAL: Final = (
     "an ONNX folder renders every prompt through its chat template, as an app's "
     "apply_chat_template does; the prompt mode here is {mode}, which that path does not send"
@@ -225,6 +244,8 @@ class RenderSpec(TypedDict):
     # The declarations every prompt is rendered with, as an app hands them to
     # `apply_chat_template`; absent for none.
     tools: NotRequired[list[Any]]
+    # Rows with an audio clip, likewise: the text and then one audio part.
+    audios: NotRequired[list[dict[str, str]]]
 
 
 class GenerateSpec(TypedDict):
@@ -241,16 +262,45 @@ class GenerateSpec(TypedDict):
     # the processor's are counted by.
     images: NotRequired[list[dict[str, str]]]
     image_token: NotRequired[str]
-    # The reference's ids for a picture's opening marker, its soft token and its closing marker
-    # (`reference_picture_ids`), which the folder's processor must give around each picture.
+    # The reference's ids for what the folder's processor must give in place of the placeholder,
+    # the soft token standing for its run (`reference_picture_ids`): a picture's opening marker,
+    # its soft token and its closing marker. For a folder mobius built, the text the trained
+    # image part writes around them is held through `trained_ids`, not here.
     reference_around: NotRequired[list[int]]
     tools: NotRequired[list[Any]]
+    # Rows with an audio clip, as pictures: each prompt's clip, the placeholder, and what the
+    # folder's processor must give in its place (with the runtime's own wrap, which training
+    # did not have: `onnx_mobius.MobiusPath.runtime_wrap`).
+    audios: NotRequired[list[dict[str, str]]]
+    audio_token: NotRequired[str]
+    reference_audio_around: NotRequired[list[int]]
+    # Rows with a picture or a clip in a folder mobius built: each prompt's ids as the
+    # reference's tokenizer gives them (`TrainedIds`), its placeholder one id, which the
+    # processor's ids are held to in place of the folder's own rendering.
+    expected: NotRequired[list[list[int]]]
 
 
 class DecodeSpec(TypedDict):
     tokenizer: str
     rows: dict[str, list[int]]
     out: str
+
+
+@dataclass(frozen=True)
+class TrainedIds:
+    """Where the ids a folder's processor is held to come from, for a folder mobius built: the
+    reference's tokenizer rendering each row with the template `tune` trained with
+    (`rendering._REFERENCE_SCRIPT`, in `env`), and for a clip its placeholder written as
+    `form[1]`, the runtime's own text around it, which training did not have. The folder's
+    template writes the trained picture part bare and the runtime writes the rest
+    (`onnx_mobius.folder_template`), so its ids are held to the trained ones, not to its own
+    rendering."""
+
+    reference: str
+    env: envs.StageEnv
+    template: str
+    media: Literal["picture", "audio"]
+    form: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +312,8 @@ class GeneratedRow:
     # A row with a picture: the placeholder's ids among the ones the generator was given, as the
     # folder's processor expanded it; `None` for text.
     image_tokens: int | None = None
+    # A row with an audio clip, likewise.
+    audio_tokens: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -271,6 +323,7 @@ class GeneratedRow:
             "generated_tokens": len(self.ids),
             "ids": list(self.ids),
             **({"image_tokens": self.image_tokens} if self.image_tokens is not None else {}),
+            **({"audio_tokens": self.audio_tokens} if self.audio_tokens is not None else {}),
         }
 
 
@@ -324,12 +377,17 @@ def parse_rows(path: Path) -> tuple[dict[int, GeneratedRow], dict[int, str]]:
         if pictured is not None and not _count(pictured):
             faults[index] = "the runtime's row for this prompt counts its picture's ids unreadably"
             continue
+        heard = raw.get("audio_tokens")
+        if heard is not None and not _count(heard):
+            faults[index] = "the runtime's row for this prompt counts its clip's ids unreadably"
+            continue
         rows[index] = GeneratedRow(
             index,
             tuple(ids),
             stop,
             prompt if isinstance(prompt, int) else 0,
             pictured if isinstance(pictured, int) else None,
+            heard if isinstance(heard, int) else None,
         )
     return rows, faults
 
@@ -492,11 +550,18 @@ class OnnxTextBackend:
     image_token: str | None = None
     vision_tokens: int | None = None
     # The reference's ids for the opening marker, the soft token and the closing marker of a
-    # picture (`reference_picture_ids`): what the folder's processor is held to around each one,
-    # not the ids the folder's own tokenizer gives its markers.
-    reference_around: tuple[int, int, int] | None = None
+    # picture (`reference_picture_ids`), and for a folder mobius built the trained text around
+    # them: what the folder's processor is held to in place of each placeholder, not the ids the
+    # folder's own tokenizer gives its markers.
+    reference_around: tuple[int, ...] | None = None
     # The declarations every prompt is rendered with (`OnnxToolPathBackend`); `None` for none.
     declarations: list[Any] | None = None
+    # Rows with an audio clip: each prompt's `{"path", "sha256"}`, the placeholder, and what
+    # the folder's processor is held to in its place; `None` for text and pictures.
+    audios: tuple[Mapping[str, str], ...] | None = None
+    audio_token: str | None = None
+    reference_audio_around: tuple[int, ...] | None = None
+    trained_ids: TrainedIds | None = None
     report: OnnxRunReport | None = field(default=None, init=False)
     rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
 
@@ -530,6 +595,22 @@ class OnnxTextBackend:
                 "rows with a picture need the placeholder, the soft tokens and the reference's "
                 "ids around a picture"
             )
+        if self.audios is not None and (
+            self.audio_token is None or self.reference_audio_around is None
+        ):
+            raise ValueError("rows with an audio clip need the placeholder and the ids around it")
+        if self.audios is not None and self.images is not None:
+            raise ValueError("a split's rows carry pictures or audio clips, not both")
+
+    def unlike_training(self, image_tokens: int | None) -> bool:
+        """Whether a picture's soft tokens are not what `tune` trained with: another number than
+        `vision_tokens`, or for a folder mobius built (`trained_ids`) more than it. Gemma 4's
+        processor gives a picture at most that many, fewer by its aspect and size
+        (`max_soft_tokens` in transformers' Gemma4ImageProcessor and in the folder's
+        Gemma4ImageTransform, `onnx_mobius.image_processor_problem`)."""
+        if self.trained_ids is not None and image_tokens is not None:
+            return self.vision_tokens is not None and image_tokens > self.vision_tokens
+        return image_tokens != self.vision_tokens
 
     @property
     def prompt_mode(self) -> PromptMode:
@@ -595,10 +676,21 @@ class OnnxTextBackend:
                     ),
                     "vision_tokens": self.vision_tokens,
                     "image_tokens_unlike_training": [
-                        r.index for r in rows if r.image_tokens != self.vision_tokens
+                        r.index for r in rows if self.unlike_training(r.image_tokens)
                     ],
                 }
                 if self.images is not None
+                else {}
+            ),
+            **(
+                {
+                    "audio_backend": self.backend,
+                    "audio_execution_provider": (session_providers(self.folder) or {}).get(
+                        "speech"
+                    ),
+                    "audio_tokens": [r.audio_tokens for r in rows],
+                }
+                if self.audios is not None
                 else {}
             ),
             "prompt_mode": self.prompt_mode.value,
@@ -622,6 +714,8 @@ class OnnxTextBackend:
     ) -> list[Generation]:
         self.report, self.rows = None, None
         blocked = self._ensure(self.env, events) or self._ensure(self.decode_env, events)
+        if blocked is None and self.trained_ids is not None:
+            blocked = self._ensure(self.trained_ids.env, events)
         if blocked is not None:
             return [Generation(i, p, harness_error=blocked) for i, p in enumerate(prompts)]
         if not prompts:
@@ -651,6 +745,18 @@ class OnnxTextBackend:
                 spec["reference_around"] = [int(i) for i in self.reference_around]
             if self.declarations is not None:
                 spec["tools"] = list(self.declarations)
+            if self.audios is not None:
+                spec["audios"] = [
+                    {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audios
+                ]
+                spec["audio_token"] = str(self.audio_token)
+                assert self.reference_audio_around is not None
+                spec["reference_audio_around"] = [int(i) for i in self.reference_audio_around]
+            if self.trained_ids is not None:
+                expected, unread = self._trained(work, prompts)
+                if expected is None:
+                    return [Generation(i, p, harness_error=unread) for i, p in enumerate(prompts)]
+                spec["expected"] = expected
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
             if events:
                 events.note(
@@ -695,6 +801,44 @@ class OnnxTextBackend:
             reason = f"no result after {budget}s on onnxruntime-genai's {self.provider} (timeout)"
             return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
         return assemble_generations(prompts, texts, proc, faults)
+
+    def _trained(self, work: Path, prompts: Sequence[str]) -> tuple[list[list[int]] | None, str]:
+        """Each prompt's ids from the reference's tokenizer (`TrainedIds`), or None and why."""
+        trained = self.trained_ids
+        assert trained is not None
+        script, spec_path, out = work / "trained_ids.py", work / "trained.json", work / "trained"
+        script.write_text(_REFERENCE_SCRIPT, encoding="utf-8")
+        spec: dict[str, Any] = {
+            "model": trained.reference,
+            "prompts": list(prompts),
+            "tools": None,
+            "template": trained.template,
+            **({"media": "audio"} if trained.media == "audio" else {}),
+            **({"audio_form": list(trained.form)} if trained.form is not None else {}),
+            "out": str(out),
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        try:
+            proc = trained.env.run(
+                ["python", str(script), str(spec_path)], timeout=self.timeout_s, env=None
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.exception("the reference's ids for the media rows were not read")
+            return None, f"the reference's ids were not read: {type(exc).__name__}"
+        try:
+            rows = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            said = (proc.stderr or "").strip()[-300:] or "no stderr"
+            return None, f"the reference's ids script exited {proc.returncode}: {said}"
+        ids = (
+            {r.get("index"): r.get("ids") for r in rows if isinstance(r, dict)}
+            if isinstance(rows, list)
+            else {}
+        )
+        found = [ids.get(i) for i in range(len(prompts))]
+        if not all(isinstance(r, list) and all(_count(i) for i in r) for r in found):
+            return None, "the reference's ids script did not give every prompt's ids"
+        return [[int(i) for i in r] for r in found if isinstance(r, list)], ""
 
     def _decode(self, work: Path, events: EventStream | None) -> tuple[dict[int, str], str | None]:
         """Each row's ids through the reference's decode call, or why that did not run."""
@@ -813,10 +957,12 @@ class OnnxRenderingProbe(RenderingProbe):
     image_form: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
-        if self.audio is not None:
-            raise ValueError("an ONNX folder's rendering check renders no audio")
-        if (self.images is None) != (self.template is None):
-            raise ValueError("rows with a picture are rendered with the template `tune` used")
+        if self.images is not None and self.audio is not None:
+            raise ValueError("a split's rows carry pictures or audio clips, not both")
+        if (self.images is None and self.audio is None) != (self.template is None):
+            raise ValueError(
+                "rows with a picture or a clip are rendered with the template `tune` used"
+            )
 
     def observe(
         self, prompts: Sequence[str], events: EventStream | None = None
@@ -833,6 +979,10 @@ class OnnxRenderingProbe(RenderingProbe):
             ]
         if self.declarations is not None:
             spec["tools"] = list(self.declarations)
+        if self.audio is not None:
+            spec["audios"] = [
+                {"path": str(c["path"]), "sha256": str(c["sha256"])} for c in self.audio
+            ]
         runtime_rows, _ = self._run(self.runtime_env, RUNTIME_SCRIPT, dict(spec), events)
         reference_rows, _ = self._run(
             self.reference_env,
@@ -843,6 +993,7 @@ class OnnxRenderingProbe(RenderingProbe):
                 "tools": self.declarations,
                 "enable_thinking": self.enable_thinking,
                 **({"template": self.template} if self.template is not None else {}),
+                **({"media": "audio"} if self.audio is not None else {}),
                 **({"image_form": list(self.image_form)} if self.image_form is not None else {}),
             },
             events,
@@ -975,7 +1126,12 @@ def eos_comparison(
 def picture_refusal(folder: Path, family: str | None) -> str | None:
     """Why the folder cannot be sent the held-out rows' pictures as `tune` trained on them, or
     None: it has a vision model, and its processor resizes every picture to the size the
-    family's were trained at (`onnx_convert.PICTURE_SIZES`)."""
+    family's were trained at (`onnx_convert.PICTURE_SIZES`); for a family mobius builds, its
+    processor gives a picture the budget `tune` trained with
+    (`onnx_mobius.image_processor_problem`)."""
+    exporter = exporter_for(family)
+    if isinstance(exporter, onnx_mobius.MobiusPath):
+        return _mobius_picture_refusal(folder, exporter)
     try:
         config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
         model = config.get("model") if isinstance(config, dict) else None
@@ -1014,19 +1170,104 @@ def picture_refusal(folder: Path, family: str | None) -> str | None:
     )
 
 
+def _mobius_picture_refusal(folder: Path, exporter: onnx_mobius.MobiusPath) -> str | None:
+    try:
+        sections = onnx_mobius.sections_present(folder)
+        vision = onnx_mobius.read_config(folder)["model"].get("vision")
+        if "vision" not in sections:
+            return PICTURES_REFUSAL
+        if not isinstance(vision, dict) or vision.get("config_filename") != (
+            onnx_mobius.IMAGE_PROCESSOR
+        ):
+            return (
+                f"the held-out rows carry pictures, and the folder's {GENAI_CONFIG} names no "
+                f"vision model reading {onnx_mobius.IMAGE_PROCESSOR}, the processor mobius writes "
+                "and `convert onnx` checks"
+            )
+        problem = onnx_mobius.image_processor_problem(folder, exporter.spec)
+    except (OSError, ValueError) as exc:
+        return (
+            "the held-out rows carry pictures, and the folder's picture processor could not be "
+            f"read ({type(exc).__name__}: {exc})"
+        )
+    if problem is not None:
+        return f"the held-out rows carry pictures, and {problem}. Convert the checkpoint again"
+    return None
+
+
+def audio_refusal(folder: Path, family: str | None, reference: str) -> str | None:
+    """Why the folder cannot be sent the held-out rows' audio clips as `tune` trained on them,
+    or None: it is a folder mobius built for a family that takes audio, it has a speech model
+    reading `onnx_mobius.AUDIO_PROCESSOR`, and that file computes the reference checkpoint's
+    log-mel features (`onnx_mobius.audio_processor_problem`)."""
+    exporter = exporter_for(family)
+    if not isinstance(exporter, onnx_mobius.MobiusPath) or not exporter.takes_audio:
+        return AUDIO_REFUSAL.format(
+            why=f"is of {family or 'no family'}, for which `convert onnx` builds no audio model"
+        )
+    try:
+        if "speech" not in onnx_mobius.sections_present(folder):
+            return AUDIO_REFUSAL.format(why=f"has no speech model (its {GENAI_CONFIG} names none)")
+        speech = onnx_mobius.read_config(folder)["model"]["speech"]
+        if speech.get("config_filename") != onnx_mobius.AUDIO_PROCESSOR:
+            return AUDIO_REFUSAL.format(
+                why=f"has a speech model reading no {onnx_mobius.AUDIO_PROCESSOR}"
+            )
+        ref = Path(reference)
+        if not ref.is_dir():
+            return (
+                f"the held-out rows carry audio clips, and the reference {reference} is not a "
+                "local folder, so the folder's feature extraction was not compared with its "
+                "processor_config.json"
+            )
+        problem = onnx_mobius.audio_processor_problem(folder, ref)
+    except (OSError, ValueError, KeyError, AttributeError) as exc:
+        return (
+            "the held-out rows carry audio clips, and the folder's or the reference's audio "
+            f"processor could not be read ({type(exc).__name__}: {exc})"
+        )
+    if problem is not None:
+        return f"the held-out rows carry audio clips, and {problem}. Convert the checkpoint again"
+    return None
+
+
+def audio_compared(family: str | None) -> str:
+    """`AUDIO_COMPARED` with the runtime's wrap of a clip for `family`'s exporter."""
+    exporter = exporter_for(family)
+    wrap = (
+        exporter.runtime_wrap.get("audio") if isinstance(exporter, onnx_mobius.MobiusPath) else None
+    )
+    said = (
+        f"{wrap[0]!r} before and {wrap[1]!r} after, {onnx_mobius.AUDIO_WRAP}"
+        if wrap is not None
+        else "none"
+    )
+    return AUDIO_COMPARED.format(wrap=said)
+
+
 def limitations(backend: OnnxTextBackend) -> list[str]:
     """What an ONNX candidate's number holds that its score does not show."""
     out: list[str] = []
     rows = sorted((backend.rows or {}).values(), key=lambda r: r.index)
     unlike = [
-        r for r in rows if backend.images is not None and r.image_tokens != backend.vision_tokens
+        r for r in rows if backend.images is not None and backend.unlike_training(r.image_tokens)
     ]
     if unlike:
         shown = ", ".join(f"row {r.index}: {r.image_tokens}" for r in unlike[:5])
+        budget = (
+            f"more soft tokens than the {backend.vision_tokens} at most"
+            if backend.trained_ids is not None
+            else f"another number of soft tokens than the {backend.vision_tokens}"
+        )
         out.append(
-            f"the folder's processor gave {len(unlike)} of {len(rows)} pictures another number "
-            f"of soft tokens than the {backend.vision_tokens} `tune` trained with ({shown}), so "
-            "those rows hold that as well as the conversion"
+            f"the folder's processor gave {len(unlike)} of {len(rows)} pictures {budget} `tune` "
+            f"trained with ({shown}), so those rows hold that as well as the conversion"
+        )
+    if backend.images is not None and backend.trained_ids is not None:
+        out.append(
+            f"a picture gets at most {backend.vision_tokens} soft tokens from Gemma 4's "
+            "processor, fewer by its aspect and size; how many the folder's processor gave each "
+            "one (per_row image_tokens) was not compared with the reference processor's count"
         )
     ran = backend.runtime_version
     if ran is None:
@@ -1126,13 +1367,16 @@ def versions():
     return out
 
 
-def render(tok, prompt, picture=None, tools=None):
+def render(tok, prompt, picture=None, clip=None, tools=None):
     """The app's path: one user message through the folder's template, then encode. A row with
-    a picture is one image part and then the text, as `tune` rendered it; declarations are
-    handed to the template as an app hands them."""
+    a picture is one image part and then the text, as `tune` rendered it; a row with an audio
+    clip the text and then one audio part (`llm_audio.AUDIO_ORDER`); declarations are handed to
+    the template as an app hands them."""
     content = prompt
     if picture is not None:
         content = [{"type": "image"}, {"type": "text", "text": prompt}]
+    elif clip is not None:
+        content = [{"type": "text", "text": prompt}, {"type": "audio"}]
     messages = [{"role": "user", "content": content}]
     given = {"tools": json.dumps(tools)} if tools is not None else {}
     text = tok.apply_chat_template(json.dumps(messages), add_generation_prompt=True, **given)
@@ -1140,10 +1384,10 @@ def render(tok, prompt, picture=None, tools=None):
 
 
 def checked_picture(picture):
-    """The picture's path, once its bytes are the ones the split names."""
+    """The picture's or clip's path, once its bytes are the ones the split names."""
     data = Path(picture["path"]).read_bytes()
     if hashlib.sha256(data).hexdigest() != picture["sha256"]:
-        raise ValueError("the picture %s is not the one the split names (sha256 %s)"
+        raise ValueError("the file %s is not the one the split names (sha256 %s)"
                          % (picture["path"], picture["sha256"]))
     return picture["path"]
 
@@ -1272,10 +1516,11 @@ def run_render(spec, og):
     tok = og.Tokenizer(og.Model(cpu_config(og, spec["folder"])))
     rows = []
     pictures = spec.get("images")
+    clips = spec.get("audios")
     for index, prompt in enumerate(spec["prompts"]):
         try:
-            text, ids = render(
-                tok, prompt, pictures[index] if pictures else None, spec.get("tools"))
+            text, ids = render(tok, prompt, pictures[index] if pictures else None,
+                               clips[index] if clips else None, spec.get("tools"))
             rows.append({"index": index, "rendered": text, "ids": ids})
         except Exception as exc:
             rows.append({"index": index, "rendered": "", "ids": [],
@@ -1327,16 +1572,18 @@ def run_generate(spec, og):
     model = og.Model(str(folder))
     tok = og.Tokenizer(model)
     pictures = spec.get("images")
-    processor = model.create_multimodal_processor() if pictures else None
-    if pictures:
-        placeholder = [int(i) for i in tok.encode(spec["image_token"])]
+    clips = spec.get("audios")
+    processor = model.create_multimodal_processor() if pictures or clips else None
+    if pictures or clips:
+        token = spec["image_token"] if pictures else spec["audio_token"]
+        placeholder = [int(i) for i in tok.encode(token)]
         if len(placeholder) != 1:
-            raise ValueError("the folder encodes %r as %s, not one id"
-                             % (spec["image_token"], placeholder))
+            raise ValueError("the folder encodes %r as %s, not one id" % (token, placeholder))
         # The reference's ids for the markers and the soft token, not the ones the folder's own
         # tokenizer gives its names: a folder whose names sit on other ids gives those, and its
         # processor would write them too.
-        around = [int(i) for i in spec["reference_around"]]
+        around = [int(i) for i in (spec["reference_around"] if pictures
+                                   else spec["reference_audio_around"])]
     if provider != "cpu":
         report["device"] = {"at_engine": device_report()}
         write_report()
@@ -1344,25 +1591,33 @@ def run_generate(spec, og):
         for index, prompt in enumerate(spec["prompts"]):
             try:
                 picture = pictures[index] if pictures else None
-                text, ids = render(tok, prompt, picture, spec.get("tools"))
+                clip = clips[index] if clips else None
+                text, ids = render(tok, prompt, picture, clip, spec.get("tools"))
                 rendered_ids = ids
                 inputs = None
-                if picture is not None:
+                if picture is not None or clip is not None:
                     # The processor expands the placeholder into the picture's soft tokens
                     # and markers; those ids, not the rendering's, are what the model is given.
-                    inputs = processor(text, images=og.Images.open(checked_picture(picture)))
+                    if picture is not None:
+                        inputs = processor(text, images=og.Images.open(checked_picture(picture)))
+                    else:
+                        inputs = processor(text, audios=og.Audios.open(checked_picture(clip)))
                     given = inputs["input_ids"]
                     given = given.as_numpy() if hasattr(given, "as_numpy") else np.asarray(given)
                     ids = [int(i) for i in given.reshape(-1)]
                     # The rendering check compares the rendered ids; the model is given these.
                     # With the picture's run of soft tokens as one, they must be the rendered
                     # ones, id for id, the placeholder written as the reference's markers around
-                    # its soft token.
-                    expected = expand(rendered_ids, placeholder[0], around)
+                    # its soft token; for a folder mobius built, the reference's own ids for the
+                    # row (`TrainedIds`) in place of the folder's rendering.
+                    base = spec["expected"][index] if "expected" in spec else rendered_ids
+                    expected = expand(base, placeholder[0], around)
                     if collapse(ids, placeholder[0]) != expected:
                         raise ValueError(
-                            "the folder's processor gave the prompt %s around its picture, and "
-                            "the rendering gives %s" % (collapse(ids, placeholder[0]), expected))
+                            "the folder's processor gave the prompt %s around its %s, and "
+                            "the rendering gives %s" % (collapse(ids, placeholder[0]),
+                                                        "picture" if picture else "clip",
+                                                        expected))
                 params = og.GeneratorParams(model)
                 params.set_search_options(
                     **spec["search"], max_length=max_length(len(ids), cap, floor), batch_size=1
@@ -1381,6 +1636,8 @@ def run_generate(spec, og):
                        "prompt_tokens": len(ids)}
                 if picture is not None:
                     row["image_tokens"] = ids.count(placeholder[0])
+                if clip is not None:
+                    row["audio_tokens"] = ids.count(placeholder[0])
             except Exception as exc:
                 row = {"index": index, "error": f"{type(exc).__name__}: {exc}"}
             sink.write(json.dumps(row) + "\n")

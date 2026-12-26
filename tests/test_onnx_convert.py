@@ -129,6 +129,17 @@ class FakeRun:
     written_options: dict[str, Any] = field(default_factory=dict)
     # Every spec the probe was handed, read before the staging folder goes.
     probe_specs: list[dict[str, Any]] = field(default_factory=list)
+    # `mobius build` (`onnx_mobius.mobius_argv`), for the families mobius builds: what it exits,
+    # the picture budget its image_processor.json writes, and a hook to change its folder.
+    mobius_returncode: int = 0
+    mobius_soft_tokens: int = 280
+    on_mobius: Callable[[Path], None] | None = None
+    # The quantize and media scripts' answers (None: the passing one), and the specs handed them.
+    quantize_answer: Any = None
+    media_answer: Any = None
+    graph_names_answer: Any = None
+    quantize_specs: list[dict[str, Any]] = field(default_factory=list)
+    media_specs: list[dict[str, Any]] = field(default_factory=list)
 
     def __call__(
         self, args, timeout: int = 3600, env=None, **kwargs
@@ -138,9 +149,40 @@ class FakeRun:
             return subprocess.CompletedProcess(args, 0, "onnxruntime-genai==0.20.0\n", "")
         if _is_build(args):
             return self._build(args)
+        if args[:2] == ["mobius", "build"]:
+            return self._mobius(args)
         if args[0] == "python" and Path(args[1]).name == PROBE_SCRIPT_NAME:
             return self._probe(args)
+        if args[0] == "python" and Path(args[1]).name == onnx_convert.QUANTIZE_SCRIPT_NAME:
+            spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            self.quantize_specs.append(spec)
+            got = self.quantize_answer or quantized_answer(spec["bits"])
+            Path(spec["answer"]).write_text(json.dumps(got), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "python" and Path(args[1]).name == onnx_convert.GRAPH_NAMES_SCRIPT_NAME:
+            spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            names = {g: f"{spec['shown']}/{Path(g).parent.name}" for g in spec["graphs"]}
+            got = self.graph_names_answer or {"ok": True, "names": names}
+            Path(spec["answer"]).write_text(json.dumps(got), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "python" and Path(args[1]).name == onnx_convert.MEDIA_SCRIPT_NAME:
+            spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+            self.media_specs.append(spec)
+            got = self.media_answer or MEDIA_OK
+            Path(spec["answer"]).write_text(json.dumps(got), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
         raise AssertionError(args)
+
+    def _mobius(self, args) -> subprocess.CompletedProcess:
+        flags = dict(zip(args[2::2], args[3::2], strict=True))
+        assert set(flags) == {"--model", "--output", "--runtime", "--dtype", "--ep"}, args
+        assert flags["--runtime"] == "ort-genai" and flags["--dtype"] in ("f32", "f16"), args
+        out, model = Path(flags["--output"]), Path(flags["--model"])
+        out.mkdir(parents=True)
+        write_mobius_folder(out, model, flags["--ep"], self.mobius_soft_tokens)
+        if self.on_mobius is not None:
+            self.on_mobius(out)
+        return subprocess.CompletedProcess(args, self.mobius_returncode, "", "mobius said no")
 
     def _build(self, args) -> subprocess.CompletedProcess:
         if self.builder_raises is not None:
@@ -206,6 +248,165 @@ class FakeRun:
             for c in self.calls
             if c["argv"][0] == "python" and Path(c["argv"][1]).name == PROBE_SCRIPT_NAME
         ]
+
+
+# The Gemma4LogMel settings mobius fe7043a1 wrote for Nemotron 3.5 Bolt E2B (its
+# audio_feature_extraction.json, 2026-12-24), and the checkpoint feature_extractor they read.
+LOG_MEL = {
+    "feature_size": 128,
+    "sampling_rate": 16000,
+    "frame_length_ms": 20.0,
+    "hop_length_ms": 10.0,
+    "min_frequency": 0.0,
+    "max_frequency": 8000.0,
+    "preemphasis": 0.0,
+    "preemphasis_htk_flavor": 1,
+    "fft_overdrive": 0,
+    "mel_floor": 0.001,
+}
+FEATURE_EXTRACTOR = {
+    "feature_size": 128,
+    "sampling_rate": 16000,
+    "frame_length": 320,
+    "hop_length": 160,
+    "min_frequency": 0.0,
+    "max_frequency": 8000.0,
+    "preemphasis": 0.0,
+    "mel_floor": 0.001,
+}
+
+
+def write_mobius_folder(out: Path, model: Path, provider: str, soft_tokens: int = 280) -> None:
+    """The folder `mobius build --runtime ort-genai` wrote for Bolt E2B (2026-12-24), its graphs
+    stood in for: a speech model only where the checkpoint's config.json has an audio_config."""
+    config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    takes_audio = isinstance(config.get("audio_config"), dict)
+    options: Any = [] if provider == "cpu" else [{provider: {}}]
+    sessions = {"session_options": {"log_id": "onnxruntime-genai", "provider_options": options}}
+    sections: dict[str, Any] = {
+        "decoder": {"filename": "decoder/model.onnx", **sessions},
+        "embedding": {"filename": "embedding/model.onnx", **sessions},
+        "vision": {
+            "filename": "vision_encoder/model.onnx",
+            "config_filename": "image_processor.json",
+            **sessions,
+        },
+    }
+    if takes_audio:
+        sections["speech"] = {
+            "filename": "audio_encoder/model.onnx",
+            "config_filename": "audio_feature_extraction.json",
+            **sessions,
+        }
+    genai = {
+        "model": {
+            "type": "gemma4",
+            "vocab_size": 262144,
+            "eos_token_id": [1, 106, 50],
+            **sections,
+        },
+        "search": {**GEMMA_SEARCH, "max_length": 131072, "past_present_share_buffer": True},
+    }
+    (out / GENAI_CONFIG).write_text(json.dumps(genai, indent=1), encoding="utf-8")
+    for part in sections.values():
+        graph = out / part["filename"]
+        graph.parent.mkdir(exist_ok=True)
+        graph.write_bytes(b"graph" * 100)
+        (graph.parent / "model.onnx.data").write_bytes(b"\x01" * 4096)
+    transform = {"patch_size": 16, "max_soft_tokens": soft_tokens, "pooling_kernel_size": 3}
+    (out / "image_processor.json").write_text(
+        json.dumps(
+            {
+                "processor": {
+                    "name": "gemma_4_image_processing",
+                    "transforms": [
+                        {"operation": {"name": "decode_image", "type": "DecodeImage"}},
+                        {
+                            "operation": {
+                                "name": "gemma4_image_transform",
+                                "type": "Gemma4ImageTransform",
+                                "attrs": transform,
+                            }
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    if takes_audio:
+        (out / "audio_feature_extraction.json").write_text(
+            json.dumps(
+                {
+                    "feature_extraction": {
+                        "sequence": [
+                            {"operation": {"name": "audio_decoder", "type": "AudioDecoder"}},
+                            {
+                                "operation": {
+                                    "name": "gemma4_log_mel",
+                                    "type": "Gemma4LogMel",
+                                    "attrs": LOG_MEL,
+                                }
+                            },
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    (out / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (out / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    source = json.loads((model / "tokenizer_config.json").read_text(encoding="utf-8"))
+    (out / "tokenizer_config.json").write_text(json.dumps(source), encoding="utf-8")
+
+
+def quantized_answer(bits: int) -> dict[str, Any]:
+    """What `onnx_mobius.QUANTIZE_SOURCE` read back from Bolt E2B's graphs at `bits`: 276
+    decoder MatMuls, one of them the output projection, and the embedding graph's two tables and
+    one MatMul."""
+    by_bits = {"4": 275, "8": 1} if bits == 4 else {"8": 276}
+    return {
+        "ok": True,
+        "graphs": {
+            "decoder": {
+                "float_matmul": 0,
+                "matmulnbits": by_bits,
+                "gather_block_quantized": {},
+                "blocks": [32],
+                "float_gather": 0,
+                "four_bit_without_zero_points": 0,
+                "lm_head_bits": 8,
+            },
+            "embedding": {
+                "float_matmul": 0,
+                "matmulnbits": {"8": 1},
+                "gather_block_quantized": {"8": 2},
+                "blocks": [32],
+                "float_gather": 0,
+                "four_bit_without_zero_points": 0,
+                "lm_head_bits": None,
+            },
+        },
+    }
+
+
+MEDIA_OK = {
+    "ok": True,
+    "picture": {
+        "same": True,
+        "og": [2, 105, 255999, 258880, 258882],
+        "hf": [2, 105, 255999, 258880, 258882],
+        "og_tokens": 284,
+        "hf_tokens": 284,
+    },
+    "audio": {
+        "same": True,
+        "og": [2, 105, 256000, 258881, 258883],
+        "hf": [2, 105, 256000, 258881, 258883],
+        "og_tokens": 35,
+        "hf_tokens": 35,
+    },
+}
 
 
 @pytest.fixture(autouse=True)
@@ -688,9 +889,11 @@ def test_a_genai_config_of_the_wrong_shape_has_no_provider(tmp_path, config):
 
 
 def _sessions(**options: Any) -> dict[str, Any]:
+    # Each section names its graph, as every section the builder and mobius write for a model
+    # that has that part does.
     return {
         "model": {
-            name: {"session_options": {"provider_options": value}}
+            name: {"filename": f"{name}.onnx", "session_options": {"provider_options": value}}
             for name, value in options.items()
         }
     }
@@ -717,6 +920,16 @@ def test_the_sessions_providers_are_named_one_by_one(tmp_path):
     folder = _genai(tmp_path, _sessions(decoder=[{"webgpu": {}}], vision=[]))
     assert onnx_convert.session_providers(folder) == {"decoder": "webgpu", "vision": "cpu"}
     assert onnx_convert._sessions_said(folder) == "different providers: decoder webgpu, vision cpu"
+
+
+def test_a_section_naming_no_graph_opens_no_session(tmp_path):
+    # mobius writes a speech block for a model that takes no audio, naming no graph: the runtime
+    # opens no session for it, so its empty provider list does not make a cuda folder mixed.
+    config = _sessions(decoder=[{"cuda": {}}], vision=[{"cuda": {}}])
+    config["model"]["speech"] = {"session_options": {"provider_options": []}}
+    folder = _genai(tmp_path, config)
+    assert onnx_convert.session_providers(folder) == {"decoder": "cuda", "vision": "cuda"}
+    assert onnx_convert.provider_of(folder) == "cuda"
 
 
 def test_a_folder_without_genai_config_has_no_provider(tmp_path):
@@ -946,7 +1159,8 @@ def test_a_lora_adapter_directory_is_refused(run, tmp_path):
         ("Qwen/Qwen3.5-9B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-35B-A3B", "convert onnx has not been built for this size"),
         ("Qwen/Qwen3.5-27B", "convert onnx has not been built for this size"),
-        ("google/gemma-4-E2B-it", "gemma-4-26B-A4B"),
+        ("google/gemma-4-26B-A4B-it", "not 26B-A4B (a mixture of experts) or 12B"),
+        ("google/gemma-4-12B-it", "gemma-4: not built through mobius here"),
         ("org/some-llama", "no rule of litetune's names this checkpoint's family"),
         ("google/gemma-3-4b-it", "convert onnx has not been built for this size"),
         ("google/gemma-3-27b-it", "convert onnx has not been built for this size"),
@@ -1146,10 +1360,10 @@ def test_one_failed_recipe_does_not_stop_the_next(run, tmp_path):
 def test_an_unexpected_fault_in_one_recipe_keeps_the_other_published(run, tmp_path, monkeypatch):
     real = onnx_convert._probe
 
-    def flaky(request, export, events, staging, tools=False):
+    def flaky(request, export, events, staging, *rest):
         if export.recipe == "int8":
             raise RuntimeError("something nobody expected")
-        return real(request, export, events, staging, tools)
+        return real(request, export, events, staging, *rest)
 
     monkeypatch.setattr(onnx_convert, "_probe", flaky)
     model = _checkpoint(tmp_path, _record())

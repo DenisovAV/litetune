@@ -625,7 +625,7 @@ def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, monkeypatch):
     for refusal in ("_refuse_pictures_here", "_refuse_audio_here"):
         monkeypatch.setattr(f"litetune.tune.{refusal}", lambda *a, **k: None)
     result = run_tune(lora(quantized_base="nf4"))
-    assert "text and picture rows only" in the_check(result).detail
+    assert "takes text rows and rows with a picture" in the_check(result).detail
     assert "carry audio clips" in the_check(result).detail
     assert sized.trainer.configs == []
     # And `auto` does not ask: the base loads as those rows' path always loaded it.

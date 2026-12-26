@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from test_int4_gptq_pictures import IMAGES, _expected, _np_torch, _picture_rows, _tuned
 
-from litetune import envs, int4_gptq, int4_tune, llm_images, tune
+from litetune import envs, int4_gptq, int4_tune, llm_images, onnx_convert, tune
 from litetune.onnx_convert import OnnxExportRequest
 
 
@@ -287,12 +287,23 @@ class _FakeModel:
     def named_modules(self):
         return [("", self), ("model.embed_tokens", self.table), ("model.norm", object())]
 
+    def get_submodule(self, name):
+        weight = types.SimpleNamespace(
+            detach=lambda: types.SimpleNamespace(
+                float=lambda: types.SimpleNamespace(
+                    numpy=lambda: types.SimpleNamespace(copy=lambda: name)
+                )
+            )
+        )
+        return types.SimpleNamespace(weight=weight)
+
 
 RECORDS: list[dict] = []
 RESUMES: list[dict | None] = []
+NORMS: list[list[str]] = []
 
 
-def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
+def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), gptq_extra=None):
     """`tune_main` from the model's load to the tuning, every step a stand-in: the order they
     ran in."""
     order = []
@@ -324,7 +335,8 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     monkeypatch.setattr(
         script, "picture_processor", lambda spec: types.SimpleNamespace(tokenizer="ptok")
     )
-    monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: [])
+    monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: list(norms))
+    monkeypatch.setattr(script, "norm_form", lambda torch, norm, device: "plain")
     monkeypatch.setattr(
         script, "picture_rows_for", lambda *a: order.append("picture rows") or "picture"
     )
@@ -334,6 +346,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     def tune_int4(torch, np, core, model, rows, *args, resume=None):
         order.append(f"tune on {rows}")
         RECORDS.append(args[-1])
+        NORMS.append(list(args[1]))
         RESUMES.append(resume)
         raise _Stop
 
@@ -342,7 +355,10 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row):
     data.write_text(row * 4, encoding="utf-8")
     report = tmp_path / "gptq.json"
     report.write_text(
-        json.dumps({"language_model": "model.language_model", "grid_keys": {}}), encoding="utf-8"
+        json.dumps(
+            {"language_model": "model.language_model", "grid_keys": {}} | (gptq_extra or {})
+        ),
+        encoding="utf-8",
     )
     (tmp_path / "gptq").mkdir()
     spec = {
@@ -384,6 +400,55 @@ def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, m
     assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
 
 
+def test_what_the_exporter_keeps_as_the_float_models_is_neither_tuned_nor_said_to_be_on_the_grid(
+    script, tmp_path, monkeypatch
+):
+    # Gemma 4 on ONNX: mobius computes the per-layer projection and its norm in the embedding
+    # graph from the float checkpoint. GPTQ left the projection off its grid (`dense`); the norm
+    # is not tuned, and the record names both, the projection among what the student computes
+    # in float.
+    RECORDS.clear()
+    NORMS.clear()
+    lm = "model.language_model"
+    _tune_main_order(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"target": "onnx"},
+        '{"prompt": "p", "completion": "c"}\n',
+        norms=(f"{lm}.layers.0.input_layernorm", f"{lm}.per_layer_projection_norm"),
+        gptq_extra={
+            "dense": [f"{lm}.per_layer_model_projection"],
+            "dense_endings": list(onnx_convert.GEMMA4_EMBEDDING_GRAPH),
+        },
+    )
+    assert NORMS[-1] == [f"{lm}.layers.0.input_layernorm"]
+    assert RECORDS[-1]["norms_untuned"] == [f"{lm}.per_layer_projection_norm"]
+    assert RECORDS[-1]["student_in_float"] == [
+        "model.embed_tokens",
+        f"{lm}.per_layer_model_projection",
+    ]
+
+
+def test_a_norm_is_tuned_where_the_exporter_keeps_nothing_as_the_float_models(
+    script, tmp_path, monkeypatch
+):
+    NORMS.clear()
+    RECORDS.clear()
+    lm = "model.language_model"
+    norms = (f"{lm}.layers.0.input_layernorm", f"{lm}.per_layer_projection_norm")
+    _tune_main_order(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"target": "onnx"},
+        '{"prompt": "p", "completion": "c"}\n',
+        norms=norms,
+    )
+    assert NORMS[-1] == list(norms)
+    assert RECORDS[-1]["norms_untuned"] == []
+
+
 def test_the_script_hands_the_tuning_the_state_file_the_spec_names(script, tmp_path, monkeypatch):
     # The host names where the state is saved and resumed from (`int4_resume`); the script
     # gives exactly that to `tune_int4`, and nothing where the spec names none.
@@ -415,6 +480,12 @@ def test_the_tuning_says_its_kl_is_on_the_rows_that_chose_the_step():
     assert "the 96 held-back rows that chose the step" in text
     assert "with lm_head, model.embed_tokens in float" in text
     assert "in float" not in int4_tune.tuning_said({"tuning": said | {"student_in_float": []}})
+    untuned = said | {"norms_untuned": ["model.language_model.per_layer_projection_norm"]}
+    assert (
+        "model.language_model.per_layer_projection_norm left as the float model's"
+        in int4_tune.tuning_said({"tuning": untuned})
+    )
+    assert "left as the float model's" not in text
 
 
 # -- the host side ---------------------------------------------------------------------------------

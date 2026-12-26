@@ -1384,12 +1384,12 @@ litetune (standalone scripts; transformers 5.16.1, `google/gemma-4-E2B-it` at
 `3e22461f`), the untuned checkpoint scored 0.1771 exact match on its 700 held-out
 Speech Commands clips with the audio attention mask transformers builds under eager
 attention, and 0.4171 with that mask made bool: −0.2400 ±0.0406, resolved. The bool
-mask is what `tune` and `verify`'s reference gave the audio tower in the runs below ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+mask is what `tune` and `verify`'s reference gave the audio tower in the runs below ([docs/models.md](docs/models.md#gemma-4-and-nemotron-35-bolt-tuned-on-audio-clips)).
 
 **Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
 24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of
 one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16.1
-([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+([docs/models.md](docs/models.md#gemma-4-and-nemotron-35-bolt-tuned-on-audio-clips)).
 
 - Each clip became 8 to 25 soft tokens.
 - The padding check on the first clip moved the audio tower's output by 3.5e-6 in
@@ -6725,6 +6725,176 @@ values.
 | `int4` | 675,630,912 | Mac GPU text, CPU vision | 0.8267 | +0.0333 ±0.0244, resolved |
 | `int4-tuned` | 675,630,912 | CPU | 0.8533 | +0.0067 ±0.0185, 8 discordant, unresolved |
 | `int4-tuned` | 675,630,912 | Mac GPU text, CPU vision | 0.8467 | +0.0133 ±0.0207, 10 discordant, unresolved |
+
+## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips
+
+Measured 2026-12-24 to 2026-12-26: Gemma 4 E2B and E4B and Nemotron 3.5 Bolt E2B and E4B, each
+tuned once on pictures and once on audio clips, each tuned checkpoint converted to every
+`.litertlm` and ONNX precision below and verified on its held-out rows. The commands were
+`prepare` → `tune` → `convert litertlm` at fp32, fp16, int8 and int4 → `convert onnx` at fp32,
+int8 and int4 for the CPU and fp16 for CUDA → `verify --scorer exact-text`, from wheels built on this branch (version
+string 0.13.0).
+
+- **Machines.** `tune`, int4 by GPTQ, the fp16 ONNX folders and their rows ran on one NVIDIA
+  A100-SXM4-40GB beside a 12-vCPU Intel Xeon @ 2.20GHz. The other converts and every CPU row
+  ran on a 32-vCPU Intel Xeon @ 2.80GHz with 251 GB of memory. The `.litertlm` rows are
+  LiteRT-LM 0.21.0 on the CPU (text, vision and audio backends), the ONNX rows onnxruntime-genai
+  0.20.0 on the CPU or with CUDA on the A100 (`onnxruntime-genai-cuda` 0.20.0,
+  `onnxruntime-gpu` 1.32.0). The float reference is the tuned checkpoint in transformers
+  5.27.1 and torch 2.15.0, on the CPU for a CPU row and on the A100 for a CUDA row; where both
+  ran for one tuned checkpoint, they scored the same.
+- **Pictures.** The beans rows of [Gemma 4 E2B tuned on pictures](#gemma-4-e2b-tuned-on-pictures-beans):
+  865 to tune on and 300 held out (`heldout.jsonl` sha256 `2fdc1372…`), the question naming
+  the three labels, up to 280 soft tokens per picture.
+- **Audio clips.** The 4,200 Speech Commands rows of
+  [Gemma 4 E2B tuned on audio clips](#gemma-4-e2b-tuned-on-audio-clips-speech-commands)
+  (sha256 `217c1877…`), split by speaker with `prepare --heldout-size 700 --seed 0` into
+  3,544 training and 656 held-out rows; `verify --limit 300` scored the first 300 held-out
+  clips.
+- **Tune.** LoRA r16/α32 on the seven projections of the text tower, lr 2e-4, 2 epochs, batch 8
+  as micro-batches of one row, bfloat16, seed 0, the towers and token embeddings frozen.
+- **Converts.** `.litertlm` fp32 is `none`, fp16 `weight_only_wf16_afp32`, int8
+  `dynamic_wi8_afp32`; int4 is GPTQ on 256 training rows with their pictures or clips, exported
+  at `dynamic_wi4b32_afp32`. ONNX folders are built by mobius; fp16 is the CUDA folder.
+- **The cost.** Positive means the converted file scored below the float reference on the same
+  300 rows; the interval is McNemar's at 95%.
+
+On each of the five inputs where it was scored, the fp16 `.litertlm` cost more than the int8
+one and its cost resolved; no fp16 ONNX folder's cost resolved. This run does not say which part
+of the fp16 `.litertlm` path the loss comes from.
+
+### Gemma 4 E2B on beans and Speech Commands
+
+`google/gemma-4-E2B-it`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,370 s, final loss 0.0890, peak CUDA memory allocated 11.42 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9167 | 0.9100 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | 0.9167 | 0.5800 | +0.3367 ±0.0701, 115 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9167 | 0.9100 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9167 | 0.9033 | +0.0133 ±0.0185, 8 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,339,334 | 0.9167 | 0.9233 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,873,046 | 0.9167 | 0.9233 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,385,767 | 0.9167 | 0.9200 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,602,455 | 0.9167 | 0.8933 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 5,464 s, final loss 0.0568, peak CUDA memory allocated 10.71 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 3 of 300 answers empty after decoding |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9333 | 0.9200 | +0.0133 ±0.0160, 6 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,339,334 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,873,046 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,385,767 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,602,455 | 0.9333 | 0.9333 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
+
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on audio clips and was not scored:
+3 of 300 answers were empty after decoding.
+
+### Gemma 4 E4B on beans and Speech Commands
+
+`google/gemma-4-E4B-it`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,711 s, final loss 0.0351, peak CUDA memory allocated 17.27 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.8767 | +0.0567 ±0.0269, 17 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9367 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,545,556,178 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,655,604,188 | 0.9333 | 0.9400 | −0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 6,392 s, final loss 0.0646, peak CUDA memory allocated 16.60 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9167 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.9100 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,545,556,178 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,655,604,188 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+
+### Nemotron 3.5 Bolt E2B on beans and Speech Commands
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,358 s, final loss 0.0416, peak CUDA memory allocated 11.42 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9367 | 0.9333 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 1 of 300 answers carried `</s>` (index 226) |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9367 | 0.9200 | +0.0167 ±0.0146, 5 of 300 discordant, resolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9367 | 0.9567 | −0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 22,508,354,262 | 0.9367 | 0.9400 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,887,974 | 0.9367 | 0.9400 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,400,695 | 0.9367 | 0.9400 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,617,383 | 0.9367 | 0.9200 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 5,104 s, final loss 0.0547, peak CUDA memory allocated 10.71 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 2 of 300 answers empty after decoding |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9400 | 0.9367 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,354,262 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,887,974 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| int8 ONNX folder, CPU | 8,044,400,695 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| int4 ONNX folder, CPU | 7,154,617,383 | 0.9400 | 0.9400 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
+
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on both inputs and was not scored:
+on pictures one answer of 300 carried `</s>` (at index 226), on audio clips 2 of 300 answers were
+empty after decoding.
+
+### Nemotron 3.5 Bolt E4B on beans and Speech Commands
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,781 s, final loss 0.0457, peak CUDA memory allocated 17.27 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.8600 | 0.8567 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.8600 | 0.7700 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.8600 | 0.8533 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 34,728,191,550 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,344,244,766 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,454,292,716 | 0.8600 | 0.8867 | −0.0267 ±0.0207, 10 of 300 discordant, resolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 6,364 s, final loss 0.0601, peak CUDA memory allocated 16.60 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9267 | 0.8233 | +0.1033 ±0.0375, 33 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9267 | 0.9100 | +0.0167 ±0.0196, 9 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 34,728,191,550 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.9267 | 0.9300 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,344,244,766 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,454,292,716 | 0.9267 | 0.9233 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 
 ## A robot policy: SmolVLA in LIBERO
 

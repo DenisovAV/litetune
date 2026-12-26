@@ -46,6 +46,7 @@ class TuneFake(GptqFake):
         self.tune_returncode = 0
         # The tuning runs past its time limit (`StageEnv.run` raising `TimeoutExpired`).
         self.tune_timeout = False
+        self.tune_stderr = "Traceback\nRuntimeError: boom"
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if args[0] == "python" and Path(args[1]).name == "litetune_int4_tune.py":
@@ -58,9 +59,7 @@ class TuneFake(GptqFake):
             if self.tune_timeout:
                 raise subprocess.TimeoutExpired(args, timeout or 0)
             if self.tune_returncode:
-                return subprocess.CompletedProcess(
-                    args, self.tune_returncode, "", "Traceback\nRuntimeError: boom"
-                )
+                return subprocess.CompletedProcess(args, self.tune_returncode, "", self.tune_stderr)
             if self.tune_answer.get("method") == "tuned":
                 Path(spec["out"]).mkdir(parents=True)
                 (Path(spec["out"]) / "config.json").write_text("{}", encoding="utf-8")
@@ -198,6 +197,26 @@ def test_a_tuning_step_that_fails_exports_nothing(
     assert export.artifact is None and export.check.outcome is Outcome.UNCHECKED
     assert "the tuning step exited 1" in export.check.detail
     assert tune_fake.toolchain.exports == []
+
+
+def test_a_tuning_step_that_raised_says_where(
+    tune_fake,
+    request_for,  # noqa: F811
+    split,  # noqa: F811
+):
+    tune_fake.tune_returncode = 1
+    tune_fake.tune_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "/work/tuned/litetune_int4_tune.py", line 812, in fit\n'
+        "    loss.backward()\n"
+        "RuntimeError: boom\n"
+    )
+    result = run_export(gptq_request(request_for, split, ("int4-tuned",)))
+    (export,) = result.exports
+    assert (
+        "the tuning step exited 1: RuntimeError: boom (litetune_int4_tune.py line 812, in fit)"
+        in export.check.detail
+    )
 
 
 def test_gptq_rounded_leaves_nothing_to_tune(

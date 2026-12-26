@@ -2840,7 +2840,35 @@ _RELEASES = (
             "colorama-0.4.6.tar.gz",
         ),
     ),
+    # `envs.ONNX_MOBIUS`'s, read 2026-12-24; neither names an `==` requirement.
+    Release(
+        "onnx-shape-inference==0.4.6",
+        "https://pypi.org/pypi/onnx-shape-inference/0.4.6/json",
+        files=(
+            "onnx_shape_inference-0.4.6-py3-none-any.whl",
+            "onnx_shape_inference-0.4.6.tar.gz",
+        ),
+    ),
+    Release(
+        "rfc8785==0.1.4",
+        "https://pypi.org/pypi/rfc8785/0.1.4/json",
+        files=(
+            "rfc8785-0.1.4-py3-none-any.whl",
+            "rfc8785-0.1.4.tar.gz",
+        ),
+    ),
 )
+
+# Pins installed from an archive that is not on PyPI (`envs.StageEnv.install_as`), so this table
+# has no file list to read for them, and why. `gaps` does not judge them, as it does not judge
+# any requirement without a release on record; pip checks the archive's sha256.
+OFF_PYPI: Mapping[str, str] = {
+    "mobius-onnx==0.2.0": (
+        "mobius v0.2.0 is a git tag (commit fe7043a1); PyPI's mobius-onnx releases stop at 0.1.0 "
+        "(https://pypi.org/pypi/mobius-onnx/json, read 2026-12-24). It is pure Python, built from "
+        "its commit archive (`envs.MOBIUS_ARCHIVE_URL`)"
+    ),
+}
 
 
 def _index(releases: Iterable[Release]) -> dict[str, Release]:

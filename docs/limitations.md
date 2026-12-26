@@ -323,9 +323,9 @@
   machine, and no `--calibration-data` (or fewer than 16 usable rows in it): the model writes
   up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
   on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A Gemma 4 E2B checkpoint trained on pictures or audio calibrates its
-  language model on the text of its rows, without the pictures or clips (measured on one
-  tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
+  been measured. A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
+  calibrates on its rows with their pictures or clips
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)), and an
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
   their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
   300 held-out pictures), and never on rows it writes itself: with no rows with their pictures
@@ -375,10 +375,9 @@
   on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not;
   each was compared with the float reference only, not with the other on the same rows. On
   an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
-  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A Gemma 4 E2B trained
-  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;
-  LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B are tuned on their rows with the picture
-  ([the note](notes/vlm-pictures.md#int4-tuned)).
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). An
+  LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures is tuned on its
+  rows with the picture, as GPTQ calibrates it ([the note](notes/vlm-pictures.md#int4-tuned)).
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.
@@ -458,10 +457,9 @@ bundle carries the litert-community template, which writes the text after. `veri
 check compares the bundle's template with the checkpoint's own on your rows' prompts, a user turn
 and the declarations, not the turns after a call; on the banking77 rows
 and the tool-call rows measured they gave the same token ids for every prompt
-([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Of Gemma 4's
-family, pictures and audio clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a
-Bolt E2B split with them and names that checkpoint, and leaves them out of a Bolt E4B split with a
-note, as for every model litetune does not train on them.
+([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Bolt E2B and E4B
+are trained on pictures and audio clips as the Gemma 4 sizes they were post-trained from are
+([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
 ## LiquidAI LFM2 and LFM2.5
 

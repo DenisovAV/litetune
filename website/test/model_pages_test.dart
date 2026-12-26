@@ -170,7 +170,7 @@ void main() {
     );
     final patterns = [
       for (final m in RegExp(
-        r'Size\("[^"]+", "[^"]+", r"([^"]+)"',
+        r'Size\(\s*"[^"]+",\s*"[^"]+",\s*r"([^"]+)"',
       ).allMatches(table))
         RegExp(m.group(1)!),
     ];

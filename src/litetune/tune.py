@@ -5841,7 +5841,7 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                 events,
                 Check.failed(
                     QUANTIZED_BASE_CHECK,
-                    f"{QUANTIZED_BASE_FLAG} nf4 has been run on text and picture rows only, and "
+                    f"{QUANTIZED_BASE_FLAG} nf4 takes text rows and rows with a picture, and "
                     "this split's rows carry audio clips; leave it out",
                     observed={"asked": NF4},
                 ),

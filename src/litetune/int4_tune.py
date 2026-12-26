@@ -380,7 +380,7 @@ def _run(
             else f"exited {proc.returncode}"
         )
         weights = int4_gptq.unfinished(
-            f"the tuning step {how}: {int4_gptq._last_line(stderr)}", source
+            f"the tuning step {how}: {int4_gptq.failure_line(stderr)}", source
         )
         weights.returncode, weights.stderr_tail = proc.returncode, stderr[-2000:]
         return weights
@@ -432,6 +432,12 @@ def tuning_said(report: Mapping[str, Any] | None) -> str:
         + (
             f", with {', '.join(said['student_in_float'])} in float as the tuning computed them"
             if said.get("student_in_float")
+            else ""
+        )
+        + (
+            f", {', '.join(said['norms_untuned'])} left as the float model's, as the exporter "
+            "keeps them"
+            if said.get("norms_untuned")
             else ""
         )
     )
@@ -1133,6 +1139,13 @@ def tune_main(spec, result_path):
         not_tuned("the output projection shares the embedding table (--no-externalize-embedder), "
                   "whose lookup the tuned scales would change too")
     norms = norms_in(torch, model, owner)
+    # A norm the exporter keeps as the float model's (`dense`: mobius computes Gemma 4's
+    # per-layer projection and its norm in the embedding graph, from the float values) is not
+    # tuned: the file would not hold the tuned value.
+    endings = gptq_report.get("dense_endings") or ()
+    record["norms_untuned"] = [n for n in norms if any(n == d or n.endswith("." + d)
+                                                      for d in endings)]
+    norms = [n for n in norms if n not in record["norms_untuned"]]
     norms_before = {n: model.get_submodule(n).weight.detach().float().numpy().copy()
                     for n in norms}
     biases_before = {n: model.get_submodule(n).bias.detach().float().numpy().copy()
@@ -1151,9 +1164,11 @@ def tune_main(spec, result_path):
         # the token table, and an output projection GPTQ left off the grid (ONNX's, the
         # builder's 8 bits). The KL leaves their rounding out.
         table = model.get_input_embeddings()
+        # And what GPTQ left off the grid as the exporter keeps it (`dense`).
         record["student_in_float"] = sorted(
-            n for n, m in model.named_modules()
-            if n and (m is table or (m is head and head_name not in weights))
+            {n for n, m in model.named_modules()
+             if n and (m is table or (m is head and head_name not in weights))}
+            | set(gptq_report.get("dense") or ())
         )
         if head is not None and head_name not in weights:
             # The output projection is not tuned (ONNX: the builder's 8 bits): its own copy on
