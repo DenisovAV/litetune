@@ -572,6 +572,27 @@ on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
 with it alone. `--apply_gpu_composites=True` turns it on with the exporter's other GPU
 flags, and that bundle runs.
 
+## Whisper
+
+- **One language measured.** The numbers are FLEURS Swahili's, a language the small Whisper
+  checkpoints write poorly before tuning ⟨MEAS-LIM-1⟩. Another language, or speech unlike
+  FLEURS' read sentences, is yours to measure: `verify --with-base` reports what tuning gained
+  on your held-out clips.
+- **int4.** ⟨MEAS-LIM-INT4⟩ `verify` prints a resolved cost under the status and, without
+  `--max-conversion-cost`, still says `passed`.
+- **The LiteRT file decodes without a key-value cache.** It is the app's layout: each step runs
+  the decoder over all 128 positions with the app's mask. It is slower per token than the ONNX
+  folders, which keep their cache, and `verify`'s LiteRT runs take longer for it.
+- **128 tokens.** The app decodes at most 128 tokens, prompt included; `tune` refuses a
+  training transcript that does not fit, and `verify --dump-rows` marks each held-out clip
+  whose decode ran to the cap.
+- **Memory.** whisper-small at the default batch 16 ran out of an NVIDIA L4's 24 GB; batch 8 fit
+  (`--batch-size 8`).
+- **ONNX in a Flutter app.** `flutter_edge_ai_onnx` does not take audio today; the ONNX folders
+  run in onnxruntime-genai itself, which is what `verify` measures.
+- **Not taken.** A Whisper that takes 128 mel bins (large-v3, large-v3-turbo), and speech models
+  other than Whisper.
+
 ## SmolVLA
 
 - **int4 needs the policy's training split.** With it, int4 costs `lerobot/smolvla_libero` no

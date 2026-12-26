@@ -110,6 +110,7 @@ class SttOnnxResult:
     request: SttOnnxRequest
     checks: CheckSet
     checkpoint: str | None = None
+    checkpoint_sha256: dict[str, str] | None = None
     language: str | None = None
     folders: dict[str, dict[str, Any]] = field(default_factory=dict)
     script: dict[str, Any] = field(default_factory=dict)
@@ -129,6 +130,7 @@ class SttOnnxResult:
             "outcome": self.outcome.value,
             "model": self.request.model,
             "checkpoint": self.checkpoint,
+            "checkpoint_sha256": self.checkpoint_sha256,
             "language": self.language,
             "folders": self.folders,
             "probe": self.script.get("probe"),
@@ -341,6 +343,7 @@ def _run(
     checkpoint = str(stt_dataset.checkpoint_dir(path)) if path.is_dir() else request.model
     revision = None if path.is_dir() else stt_dataset.MODELS.get(request.model)
     result.checkpoint = checkpoint
+    result.checkpoint_sha256 = stt_dataset.checkpoint_digests(path) if path.is_dir() else None
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
     probe_clip: dict[str, Any] | None = None
     recorded = ((record or {}).get("split") or {}).get("path")

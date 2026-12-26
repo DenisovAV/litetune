@@ -224,6 +224,7 @@ class SttConvertResult:
     request: SttConvertRequest
     checks: CheckSet
     checkpoint: str | None = None
+    checkpoint_sha256: dict[str, str] | None = None
     revision: str | None = None
     language: str | None = None
     calibration: dict[str, Any] | None = None
@@ -245,6 +246,7 @@ class SttConvertResult:
             "outcome": self.outcome.value,
             "model": self.request.model,
             "checkpoint": self.checkpoint,
+            "checkpoint_sha256": self.checkpoint_sha256,
             "revision": self.revision,
             "language": self.language,
             "precisions": list(self.request.precisions),
@@ -841,6 +843,7 @@ def _run(
 ) -> None:
     checkpoint, revision, record = _checkpoint(request)
     result.checkpoint, result.revision = checkpoint, revision
+    result.checkpoint_sha256 = stt_dataset.checkpoint_digests(Path(checkpoint))
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
     if record is None:
         result.limitations.append(

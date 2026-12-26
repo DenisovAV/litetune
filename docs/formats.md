@@ -13,6 +13,8 @@ In reading order:
   Intel NPU, and a SmolVLA policy for a robot board's Qualcomm NPU;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
+- a speech-to-text model: a Whisper as one two-signature LiteRT file per precision, or as one
+  onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
   one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe.
 
@@ -1262,6 +1264,52 @@ which was not tried), where what this command wrote answered an image and an
 audio turn and its text answers did not change; a turn carrying both was
 answered for the image alone, as Google's own bundles answer it through the same
 runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).
+
+## A Whisper: `convert litertlm` and `convert onnx`
+
+A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with the same two
+subcommands; `--model` being a Whisper (a folder `tune` wrote, a Whisper checkpoint folder, or
+`openai/whisper-tiny`, `-base` or `-small`) is what selects this path.
+
+```bash
+litetune convert litertlm --model tuned --output-dir conv     # fp32, fp16, int8, int4
+litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgpu × the same four
+```
+
+**LiteRT.** Each precision becomes `conv/<precision>/`: `model.tflite` beside the checkpoint's
+tokenizer and processor files, the folder
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The file
+has the layout of Google's `litert-community/whisper-*` files, which the app's Whisper profile
+runs: one stateless graph with two signatures,
+`encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
+`decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128]) -> output_0 f32[1, 128, vocab]`,
+the decoder taking the caller's additive mask. Before export the encoder and decoder are checked
+against transformers, and after it each file's prompt logits against the float graph's. What
+each precision stores (`convert.json` names it under `storage`):
+
+| Precision | Weights | Why |
+|---|---|---|
+| `fp32` | float32 | the export as it is |
+| `fp16` | fp16 weights, int8 embedding table | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
+| `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
+| `int4` | int4 weights in blocks of 32 by GPTQ, int8 embedding table | GPTQ's weights, checked value for value in the file |
+
+int4's GPTQ statistics come from 128 training clips of the split `tune` recorded, or
+`--calibration-data`; each LayerNorm's scale and shift is moved into the weights it feeds
+first, so the converter cannot take GPTQ's weights off the int4 grid. Without calibration clips
+the weights are rounded to nearest on the same grid, and the check says so. The export runs in
+the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
+ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
+and `--no-provision`; every other `convert litertlm` flag is refused by name.
+
+**ONNX.** Each provider and precision becomes `onnx/<provider>-<precision>/`, onnxruntime-genai
+0.20.0's own Whisper build: `encoder.onnx`, a decoder with its key-value cache,
+`genai_config.json`, the audio front end's `audio_processor_config.json` and the tokenizer. An
+app hands the folder to `og.Model`, gives the runtime's processor the clip and the prompt, and
+decodes with the app's policy. int4 is the builder's block-32 int4 (`k_quant_last`). Every CPU
+folder decodes one training clip in onnxruntime-genai during `convert`, and the fp32 one must
+give the checkpoint's own tokens; a CUDA or WebGPU folder is run by `verify` where that provider
+is.
 
 ## A VLA policy: `convert litertlm` and `convert onnx`
 

@@ -650,6 +650,8 @@ def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
     assert record["language"] == "sw" and record["format"] == "litertlm"
     assert record["files"]["int8"]["recipe"] == stt_litert.INT8_RECIPE
     assert record["files"]["fp16"]["storage"] == stt_litert.STORAGE["fp16"]
+    assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
+    assert "model.safetensors" in record["checkpoint_sha256"]
 
 
 def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
@@ -772,6 +774,8 @@ def test_convert_onnx_writes_a_folder_per_provider_and_precision(toolchain, tmp_
     int4 = next(v for v in spec["variants"] if v["name"] == "cpu-int4")
     assert int4["options"] == ["--extra_options", "algo_config=k_quant_last"]
     assert spec["probe_clip"] is not None
+    record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
+    assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
 
 
 def test_an_fp32_folder_that_decodes_otherwise_fails(toolchain, tmp_path):
@@ -1144,3 +1148,60 @@ def test_an_onnx_encoder_that_refuses_for_another_reason_is_not_retried():
     with pytest.raises(RuntimeError, match=r"tensor\(float\)"):
         scope["start_generator"](og, np, None, np.zeros(3, np.float32), [1], 128, [])
     assert len(og.fed) == 1
+
+
+def _record_digests(folder: Path, digests: dict[str, str] | None) -> None:
+    record_path = folder.parent / "convert.json"
+    record = json.loads(record_path.read_text())
+    record["checkpoint_sha256"] = digests
+    record_path.write_text(json.dumps(record))
+
+
+def test_checkpoint_digests_cover_the_weights_and_the_config(tmp_path):
+    folder = tmp_path / "t" / "model"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text("{}")
+    assert stt_dataset.checkpoint_digests(tmp_path / "t") is None  # no weights
+    (folder / "model.safetensors").write_bytes(b"w")
+    (folder / "tokenizer.json").write_text("{}")
+    digests = stt_dataset.checkpoint_digests(tmp_path / "t")
+    assert digests is not None and set(digests) == {"config.json", "model.safetensors"}
+    assert stt_dataset.checkpoint_digests(tmp_path / "absent") is None
+
+
+def test_verify_of_a_file_from_its_reference_says_so(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    _record_digests(folder, stt_dataset.checkpoint_digests(tmp_path / "tune"))
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"))
+    )
+    assert run.status == "passed" and run.manifest["reference_twin"] == "same"
+    assert not any("not shown" in str(t) for t in run.manifest["limitations"])
+
+
+@pytest.mark.parametrize(("gate", "status"), [(None, "unmeasured"), (0.05, "failed_harness")])
+def test_verify_against_another_checkpoint_measures_no_cost(toolchain, tmp_path, gate, status):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    digests = dict(stt_dataset.checkpoint_digests(tmp_path / "tune") or {})
+    digests["model.safetensors"] = "0" * 64
+    _record_digests(folder, digests)
+    before = len(toolchain.specs)
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune"), max_conversion_cost=gate
+        )
+    )
+    assert run.status == status and run.manifest["reference_twin"] == "different"
+    assert "differ" in json.dumps(run.manifest["checks"])
+    assert len(toolchain.specs) == before  # nothing decoded
+
+
+def test_verify_without_digests_to_compare_says_the_source_is_unshown(toolchain, tmp_path):
+    run = verify(tmp_path, toolchain)
+    assert run.manifest["reference_twin"] == "unknown"
+    assert any("not shown to be the source" in str(t) for t in run.manifest["limitations"])

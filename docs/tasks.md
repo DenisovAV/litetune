@@ -5,7 +5,8 @@ model that picks one of a fixed list of options — as its own `.litertlm`, abst
 included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
-shared base](formats.md#lora-files-on-one-base). The last section is not a language model:
+shared base](formats.md#lora-files-on-one-base). The last two sections are not chat models:
+[speech to text](#speech-to-text-a-whisper), a Whisper that writes down what a clip says, and
 [robot actions](#robot-actions-a-vla-policy), a SmolVLA or GR00T N1.7 policy that turns camera
 images, the robot's state and an instruction into actions.
 
@@ -666,6 +667,73 @@ What has and has not been measured
   35 (int4) on 11,775 rows with `--with-base`, Google's file embedded beside
   the candidate; the previous litetune, embedding one after the other on the
   same machine, took 76 and 62.
+
+## Speech to text: a Whisper
+
+A speech-to-text model writes down what a clip says. litetune takes OpenAI's Whisper tiny, base
+and small (`openai/whisper-tiny`, `openai/whisper-base`, `openai/whisper-small`, each at a
+pinned commit) through the same four commands, with no flag of its own: each stage recognises a
+Whisper, or a split of speech rows, by what it is given. The model it ships is the one
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) runs: a 30-second window, at most 128 tokens, greedy, the
+transcript's language named in the prompt.
+
+```bash
+# 1. Split speech rows: {"audio": "clip.wav", "completion": "what it says", "language": "sw"}.
+#    Every clip is a 16 kHz mono 16-bit PCM WAV of at most 30 s; "language" is optional and
+#    "group" keeps rows of one recording or speaker on one side.
+litetune prepare --data rows.jsonl --base-model openai/whisper-tiny --output-dir split
+
+# 2. Fine-tune: LoRA on the encoder and the decoder, merged into a plain Whisper checkpoint.
+#    Chooses CUDA, then MPS on a Mac, then the CPU.
+litetune tune --model openai/whisper-tiny --data split/split.json --output-dir tuned
+
+# 3. Convert: the app's two-signature LiteRT file (encode, decode) at fp32, fp16, int8 and int4,
+#    or with `convert onnx` onnxruntime-genai folders for the CPU, CUDA and WebGPU.
+litetune convert litertlm --model tuned --output-dir conv
+#    or ONNX:  litetune convert onnx --model tuned --output-dir onnx
+
+# 4. Compare the file with the tuned checkpoint: word error rate on the held-out clips.
+litetune verify --model conv/int8 --reference tuned --data split/split.json
+#    an ONNX folder the same way:  litetune verify --model onnx/cpu-int8 --reference tuned \
+#                                  --data split/split.json
+```
+
+Before you start:
+
+- **The clips.** `prepare` copies each clip into the split and refuses, naming the row, a file
+  that is not a 16 kHz mono 16-bit PCM WAV, one shorter than 161 samples or longer than 30 s, and
+  a row with a `"prompt"` (Whisper takes none). Convert other audio with ffmpeg first:
+  `ffmpeg -i in.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav`.
+- **The transcripts.** The app decodes at most 128 tokens, the four prompt tokens and the end
+  token included. `tune` counts each training transcript with the checkpoint's tokenizer and
+  refuses the run, naming every row that does not fit; shorten or split those clips.
+- **The language.** A row's `"language"` is a Whisper language code. Rows without one get the
+  language the base checkpoint detects on them (the most common answer), recorded in
+  `tuned/litetune.json`; `verify` decodes those rows with it.
+- **What `tune` does by default.** LoRA rank 32, alpha 64, on every attention and MLP projection
+  of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0; `--method full`
+  trains every weight at 1e-5. The loss is taken on the transcript and the end token, the
+  prompt being what the app writes. `--batch-size` lowers the memory a run needs.
+- **What `tune` writes.** `tuned/model/` is a plain Hugging Face Whisper checkpoint (weights,
+  config, tokenizer, feature extractor), read back and compared tensor by tensor before it is
+  moved into place; `tuned/litetune.json` records the run and `tuned/tune.json` is the report.
+  `convert` and `verify` take `tuned` itself.
+
+`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.tflite`
+beside the checkpoint's tokenizer and processor files, what the app is given
+([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)). `convert onnx` writes
+`onnx/<provider>-<precision>/` for `cpu`, `cuda` and `webgpu`.
+
+`verify` decodes the held-out clips on both sides with the app's policy and scores corpus word
+error rate (WER) after one language-neutral normalisation (NFKC, case folded, punctuation and
+symbols removed), character error rate beside it. The conversion cost is the file's WER minus
+the tuned checkpoint's, with a 95 % interval over clips, and a cost whose interval lies above
+zero is printed under the status. `--with-base` also decodes the checkpoint `tune` started from,
+so the report says what tuning gained. A LiteRT file runs on `--backend cpu` or `gpu` with no
+CPU fallback; an ONNX folder runs on the provider it was built for.
+
+What was measured, on FLEURS Swahili: ⟨MEAS⟩. Its conditions are under
+[Whisper](limitations.md#whisper).
 
 ## Robot actions: a VLA policy
 

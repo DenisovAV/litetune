@@ -63,6 +63,7 @@ ROWS_CHECK: Final = "speech rows"
 CANDIDATE_CHECK: Final = "candidate decode"
 REFERENCE_CHECK: Final = "reference decode"
 GATE_CHECK: Final = "conversion cost"
+TWIN_CHECK: Final = "reference is the file's source"
 CANDIDATE_ENV_CHECK: Final = "candidate environment"
 REFERENCE_ENV_CHECK: Final = "reference environment"
 
@@ -501,6 +502,33 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         return finish("failed_harness")
     add(Check.passed(ROWS_CHECK, f"{len(rows)} held-out clips of {data}"))
     manifest["data"] = {"path": str(data), "sha256": split.sha256, "rows": len(rows)}
+
+    # -- the reference is the file's source ------------------------------------------------------
+    # The difference is a conversion cost only against the checkpoint the file was converted
+    # from: convert.json records that checkpoint's digests, and the reference's are compared.
+    converted_from = record.get("checkpoint_sha256")
+    reference_digests = stt_dataset.checkpoint_digests(tuned) if tuned.is_dir() else None
+    if isinstance(converted_from, dict) and reference_digests is not None:
+        if converted_from != reference_digests:
+            manifest["reference_twin"] = "different"
+            add(
+                Check.failed(
+                    TWIN_CHECK,
+                    f"{folder} was converted from a checkpoint whose files differ from "
+                    f"{tuned}'s; the difference would not be a conversion cost",
+                )
+            )
+            return finish(
+                "failed_harness" if request.max_conversion_cost is not None else "unmeasured"
+            )
+        manifest["reference_twin"] = "same"
+        add(Check.passed(TWIN_CHECK, f"{tuned} holds the files {folder} was converted from"))
+    else:
+        manifest["reference_twin"] = "unknown"
+        limitations.append(
+            f"the reference was not shown to be the source of {folder}: convert.json or the "
+            "reference names no local checkpoint files to compare"
+        )
 
     # -- the candidate ---------------------------------------------------------------------------
     candidate_dir = folder

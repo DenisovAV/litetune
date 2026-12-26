@@ -139,6 +139,23 @@ def checkpoint_dir(path: Path) -> Path:
     return inner if (inner / "config.json").is_file() else path
 
 
+def checkpoint_digests(path: Path) -> dict[str, str] | None:
+    """sha256 of a local checkpoint's weights and `config.json`, by file name: what `convert`
+    records and `verify` compares, so that a file is measured only against the checkpoint it
+    was converted from. None when `path` is not a folder holding them (a Hub id)."""
+    folder = checkpoint_dir(path)
+    if not folder.is_dir():
+        return None
+    names = sorted(
+        p.name
+        for p in folder.iterdir()
+        if p.is_file() and (p.suffix in (".safetensors", ".bin") or p.name == "config.json")
+    )
+    if not any(n != "config.json" for n in names):
+        return None
+    return {n: sha256_file(folder / n) for n in names}
+
+
 @dataclass(frozen=True)
 class Clip:
     """One row of a split: a clip in the split's `audio/` folder and what it says."""
