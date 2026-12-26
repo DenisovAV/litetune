@@ -139,6 +139,7 @@ from litetune.embedding_tune import (
     processor_digests,
     read_image_split,
     states_of,
+    texts_in_both,
 )
 from litetune.evaluate import (
     GPU_IDLE_READING,
@@ -1517,9 +1518,9 @@ def kshot_picks(ytr, n_labels, k, draw):
 
 
 def centroid_correct(xtr, ytr, xte, yte, n_labels):
-    """Per held-out row, whether the nearest normalised label mean is its label."""
-    c = np.stack([xtr[ytr == k].mean(0) for k in range(n_labels)])
-    c /= np.linalg.norm(c, axis=1, keepdims=True)
+    """Per held-out row, whether the nearest normalised label mean is its label. A label whose
+    rows cancel out is refused as `centroids` refuses it: its NaN column would win every row."""
+    c = centroids(xtr, ytr, n_labels)
     return (xte @ c.T).argmax(1) == yte
 
 
@@ -2873,6 +2874,15 @@ def verify_embedding(
             ROWS_CHECK,
             f"the training split {job.train_path} and the held-out split {job.heldout} are the "
             f"same content ({train_sha256}); the decider would be measured on its own examples",
+        )
+    texts = [row for row in train if isinstance(row, LabelledText)]
+    held_texts = [row for row in heldout if isinstance(row, LabelledText)]
+    if both := texts_in_both(texts, held_texts):
+        return refuse(
+            ROWS_CHECK,
+            f"{len(both)} text(s) are in both the training split {job.train_path} and the "
+            f"held-out split {job.heldout} ({', '.join(map(repr, both[:3]))}); the decider "
+            "would be scored on states it was fitted on. Split them with prepare",
         )
     if record.train_sha256 is not None and record.train_sha256 != train_sha256:
         detail = (

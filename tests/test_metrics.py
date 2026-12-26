@@ -228,6 +228,11 @@ def test_a_key_given_twice_keeps_its_first_value():
         ("007", 7, False),  # not a number the lexer reads
         (True, 1, False),
         (False, None, False),
+        # A list or an object is not the string json.dumps or str() writes for it.
+        ([1, 2], "[1, 2]", False),
+        ([], "[]", False),
+        ({}, "{}", False),
+        ({"a": 1}, "{'a': 1}", False),
     ],
 )
 def test_the_same_answer_whatever_its_spelling(one, other, same):
@@ -1119,7 +1124,7 @@ def test_the_rows_a_cost_gate_needs_are_where_the_rule_of_three_reaches_it(thres
     assert paired_difference(fewer, fewer).ci95 > threshold
 
 
-@pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan")])
+@pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan"), 1e-310])
 def test_no_rows_resolve_a_gate_no_interval_can_be_under(threshold):
     from litetune.metrics import rows_to_resolve
 
@@ -1133,3 +1138,14 @@ def test_a_candidate_better_than_its_reference_can_pass_on_fewer_rows():
     candidate = [True] * 100
     cost = paired_difference(reference, candidate)
     assert cost.value + cost.ci95 <= 0.01 and 100 < rows_to_resolve(0.01)
+
+
+@pytest.mark.parametrize("args", [[], "", 0, False])
+def test_a_target_whose_args_are_not_an_object_is_refused_even_when_empty(args):
+    with pytest.raises(ValueError, match="'args' must be an object"):
+        ToolCall.from_target({"name": "f", "args": args})
+
+
+@pytest.mark.parametrize("target", [{"name": "f"}, {"name": "f", "args": None}])
+def test_a_target_with_no_args_is_a_call_with_none(target):
+    assert ToolCall.from_target(target).args == {}

@@ -134,6 +134,14 @@ def test_the_centroid_is_normalised_before_the_cosine(ev):
     assert ev["centroid_correct"](xtr, ytr, xte, np.array([1]), 2).tolist() == [True]
 
 
+def test_a_label_whose_rows_cancel_out_is_refused_not_answered_everywhere(ev):
+    xtr = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
+    ytr = np.array([0, 1, 1])
+    xte = np.array([[1.0, 0.0], [0.9, 0.1]])
+    with pytest.raises(ev["Uncalibrated"], match="option 1's inputs cancel out"):
+        ev["centroid_correct"](xtr, ytr, xte, np.array([1, 1]), 2)
+
+
 def _clusters(rng, labels: list[int], noise: float = 0.05, dim: int = 6):
     v = np.eye(dim)[labels] + noise * rng.standard_normal((len(labels), dim))
     return v / np.linalg.norm(v, axis=1, keepdims=True)
@@ -3225,6 +3233,18 @@ def test_a_group_in_both_splits_is_refused_before_any_run(fake, tmp_path):
     assert failed["name"] == ROWS_CHECK
     assert "1 supplied group(s) are in both the training split" in failed["detail"]
     assert "'run-7'" in failed["detail"]
+    assert fake.runs == []
+
+
+def test_a_text_in_both_splits_is_refused_before_any_run(fake, tmp_path):
+    s = _setup(tmp_path)
+    train_rows = s.train.read_text(encoding="utf-8").splitlines()
+    held_rows = s.heldout.read_text(encoding="utf-8").splitlines()
+    s.heldout.write_text("\n".join([*held_rows, train_rows[0]]) + "\n", encoding="utf-8")
+    result = _verify(s)
+    (failed,) = _failed(result.manifest)
+    assert failed["name"] == ROWS_CHECK
+    assert "1 text(s) are in both the training split" in failed["detail"]
     assert fake.runs == []
 
 

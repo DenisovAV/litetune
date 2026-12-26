@@ -51,7 +51,9 @@ def rows_to_resolve(threshold: float) -> int | None:
     """
     if not threshold > 0:
         return None
-    return math.ceil(RULE_OF_THREE / threshold)
+    rows = RULE_OF_THREE / threshold
+    # A threshold below about 1e-308 makes 3/threshold infinite, which ceil cannot take.
+    return math.ceil(rows) if math.isfinite(rows) else None
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +378,10 @@ def _same_value(x: Any, y: Any) -> bool:
         return len(x) == len(y) and all(_same_value(a, b) for a, b in zip(x, y, strict=True))
     if isinstance(x, dict) and isinstance(y, dict):
         return same_arguments(x, y)
+    if isinstance(x, list | dict) or isinstance(y, list | dict):
+        # A list or an object against a scalar: `_stringify` would make `[1, 2]` equal the
+        # string "[1, 2]", which is what json.dumps writes.
+        return False
     nx, ny = _as_number(x), _as_number(y)
     if nx is not None and ny is not None:
         return nx == ny
@@ -468,7 +474,10 @@ class ToolCall:
                 "target must be an object with a 'name' field (a tool call) or a string "
                 f"(the answer itself), got {obj!r}"
             )
-        args = obj.get("args") or {}
+        args = obj.get("args")
+        if args is None:
+            # A missing or null `args` is a call with none; `[]`, `0` or `""` is refused below.
+            args = {}
         if not isinstance(args, dict):
             raise ValueError(f"target 'args' must be an object, got {args!r}")
         name = obj["name"]

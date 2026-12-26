@@ -4,6 +4,10 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Verify again a tool-call checkpoint whose targets give a list or an object as an argument: a reply giving the string `json.dumps` or `str()` writes for it, such as `"[1, 2]"`, was scored right; it is now scored wrong (#PR).
+- Verify again an embedding model whose text splits share a state between training and held-out, which neither `tune` nor `verify` caught: both now refuse such splits, and `tune` refuses `--data` naming the held-out split itself (#PR).
+- A tool-call target whose `args` is `[]`, `0`, `false` or `""` is refused, where it read as a call with no arguments; a missing or null `args` still means none (#PR).
+- `verify` of an embedding model refuses a label whose training vectors cancel out, where its centroid answered every held-out row, and takes a `--max-conversion-cost` below about 1e-308 without an OverflowError (#PR).
 - Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#238).
 - `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#238).
 - `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#238).

@@ -180,8 +180,10 @@ def _write_split(path: Path, decision: Decision, rows: list[tuple[str, str]]) ->
     return path
 
 
-def _rows(n: int, labels: tuple[str, ...] = OPTIONS) -> list[tuple[str, str]]:
-    return [(f"customer message {i}", labels[i % len(labels)]) for i in range(n)]
+def _rows(
+    n: int, labels: tuple[str, ...] = OPTIONS, text: str = "customer message"
+) -> list[tuple[str, str]]:
+    return [(f"{text} {i}", labels[i % len(labels)]) for i in range(n)]
 
 
 @dataclass
@@ -200,7 +202,7 @@ def _split(
 ) -> Split:
     decision = decision or _decision()
     train = train if train is not None else _rows(20)
-    heldout = heldout if heldout is not None else _rows(6)
+    heldout = heldout if heldout is not None else _rows(6, text="held-out message")
     root = tmp_path / "split"
     root.mkdir(exist_ok=True)
     decision_path = root / "decision.json"
@@ -531,6 +533,21 @@ def test_a_row_not_rendered_with_the_decision_is_refused(toolchain, split, tmp_p
     )
     with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1"):
         run_embedding_tune(_request(split, tmp_path))
+
+
+def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
+    train = split.train.read_text(encoding="utf-8").splitlines()
+    split.heldout.write_text(
+        split.heldout.read_text(encoding="utf-8") + train[0] + "\n", encoding="utf-8"
+    )
+    with pytest.raises(EmbeddingTuneError, match=r"1 text\(s\) are in both training and held-out"):
+        run_embedding_tune(_request(split, tmp_path))
+
+
+def test_the_held_out_split_given_as_the_training_data_is_refused(toolchain, split, tmp_path):
+    # `--data split/heldout.jsonl` with no `--heldout`: both name the same file.
+    with pytest.raises(EmbeddingTuneError, match=r"are in both training and held-out"):
+        run_embedding_tune(_request(split, tmp_path, data=split.heldout))
 
 
 def test_a_missing_heldout_split_is_refused(toolchain, split, tmp_path):
