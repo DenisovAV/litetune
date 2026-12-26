@@ -119,7 +119,7 @@ from litetune.embedding_export import (
     check_vision_file,
     download,
 )
-from litetune.embedding_models import EmbeddingFamily, family_of
+from litetune.embedding_models import UNIT_NORM_TOLERANCE, EmbeddingFamily, family_of
 from litetune.embedding_tune import (
     DECIDER_PREFIX,
     EMBEDDING_MODEL,
@@ -826,14 +826,17 @@ ONNX_ENGINE_SCRIPT = (
     r'''
 """Embed token ids with an ONNX sentence-embedding graph through onnxruntime on spec["backend"].
 
-Reads JSON {model, ids, backend, threads, output, out, report, max_input_tokens, weight_ops}
-from argv[1]: `ids` a JSON file of one id list per text, `output` the graph output to read,
-`max_input_tokens` the length convert.json records the file takes, `weight_ops` the graph's
-MatMul and MatMulNBits by convert's audit. Writes the L2-normalised vectors, float32, one row
-per text, to spec["out"] (numpy.save) and JSON to spec["report"]. A text past
-`max_input_tokens` (refused before any session), a vector with a non-finite value or a zero
-norm, a GPU session that does not list the WebGPU provider, or a GPU run that did not run each
-of `weight_ops` on WebGPU (`placement_problem`) is {"error": ...} and exit 3.
+Reads JSON {model, ids, backend, threads, output, out, report, max_input_tokens, weight_ops,
+unit_tolerance} from argv[1]: `ids` a JSON file of one id list per text, `output` the graph
+output to read, `max_input_tokens` the length convert.json records the file takes,
+`weight_ops` the graph's MatMul and MatMulNBits by convert's audit, `unit_tolerance` how far
+from 1 a raw vector's norm may be (None: the model does not normalise). Writes the
+L2-normalised vectors, float32, one row per text, to spec["out"] (numpy.save) and JSON to
+spec["report"]. A text past `max_input_tokens` (refused before any session), a vector with a
+non-finite value or a zero norm, or a raw norm past `unit_tolerance`, a GPU session that does
+not list the WebGPU provider before the run or after it, or a GPU run that did not run each of
+`weight_ops` on WebGPU (`placement_problem`) is {"error": ...} and exit 3. A GPU session runs
+with onnxruntime's CPU fallback off (`session_for`): a WebGPU failure stops the script.
 """
 import importlib.metadata
 import json
@@ -856,7 +859,11 @@ def unusable_rows(v):
 
 
 def session_for(ort, spec, options=None):
-    """The session on the CPU provider at spec["threads"], or on the WebGPU plugin provider."""
+    """The session on the CPU provider at spec["threads"], or on the WebGPU plugin provider.
+
+    onnxruntime's Python session runs a model again on the CPU when a provider fails, unless
+    told not to; a GPU session here is told not to, so a WebGPU failure is an error, never a
+    CPU run counted as the GPU's."""
     options = options or ort.SessionOptions()
     if spec["backend"] != "gpu":
         options.intra_op_num_threads = spec["threads"]
@@ -872,7 +879,9 @@ def session_for(ort, spec, options=None):
     if not devices:
         raise RuntimeError(f"onnxruntime lists no device for {name}")
     options.add_provider_for_devices(devices, {})
-    return ort.InferenceSession(spec["model"], options)
+    session = ort.InferenceSession(spec["model"], options)
+    session.disable_fallback()
+    return session
 
 
 def feeds_of(row):
@@ -981,6 +990,13 @@ def main():
         out.append(vector)
     if on_gpu:
         device["after_generation"] = device_report()
+        # The providers once every text ran, not only before the first.
+        after = session.get_providers()
+        if "WebGpuExecutionProvider" not in after:
+            report.write_text(json.dumps({"error": (
+                f"the session was asked for WebGPU and lists {after} after the run")}),
+                encoding="utf-8")
+            return REFUSED_EXIT
     raw = np.array(out, dtype=np.float64)
     bad = unusable_rows(raw)
     if len(bad):
@@ -988,7 +1004,14 @@ def main():
             f"{len(bad)} of {raw.shape[0]} vectors have a non-finite value or a zero "
             f"norm (rows {bad[:10].tolist()})")}), encoding="utf-8")
         return REFUSED_EXIT
-    v = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+    norms = np.linalg.norm(raw, axis=1)
+    tol = spec["unit_tolerance"]
+    if tol is not None and (worst := float(np.abs(norms - 1.0).max())) > tol:
+        report.write_text(json.dumps({"error": (
+            f"the graph's vectors are not unit length: a norm {worst:.6g} from 1, past "
+            f"{tol}; the graph does not end in the model's normalisation")}), encoding="utf-8")
+        return REFUSED_EXIT
+    v = raw / norms[:, None]
     np.save(spec["out"], v.astype(np.float32))
     runtime = {}
     for dist in ("onnxruntime", "onnxruntime-ep-webgpu"):
@@ -3246,6 +3269,7 @@ def verify_embedding(
                         "profile_prefix": str(work / "candidate-placement"),
                         "max_input_tokens": family.max_input_tokens,
                         "weight_ops": onnx_weight_ops,
+                        "unit_tolerance": UNIT_NORM_TOLERANCE if family.normalize else None,
                     },
                     work,
                     "candidate",

@@ -82,6 +82,9 @@ def test_a_real_export_passes_its_parity_and_names_no_local_path(fmt, tmp_path):
     floor = embedding_encoder.PARITY_FLOORS["fp32"]
     assert report["parity"]["within"] is True and report["parity"]["unusable_rows"] == 0
     assert report["parity"]["cos_min"] >= floor
+    # The graph's own vectors are unit length, the .litertlm's with the engine not normalising.
+    assert report["parity"]["norms"]["within"] is True
+    assert report["parity"]["inputs"]["long"]["norms"]["within"] is True
     long, over = report["parity"]["inputs"]["long"], report["parity"]["inputs"]["over"]
     assert long["within"] is True and long["cos"] >= floor
     kind, part = embedding_encoder.OVER_REFUSALS[fmt]
@@ -93,7 +96,9 @@ def test_a_real_export_passes_its_parity_and_names_no_local_path(fmt, tmp_path):
         assert over["tokens"] >= embedding_encoder.OVER_INPUT_TOKENS
         assert over["past_limit"] is True and report["max_input_tokens"] == 512
         assert embedding_tokenizer.cut_problem(folder, 512) is None
-        assert report["parity"]["padded"]["cos_min"] >= floor
+        padded = report["parity"]["padded"]
+        assert padded["cos_min"] >= floor and padded["norms"]["within"] is True
+        assert padded["padding"] > 0 and len(padded["lengths"]) > 1
         assert report["audit"]["weights"] == {"FLOAT": 72}
     else:
         assert report["audit"]["text_encoder"]["weights"] == {"FLOAT32": 72}

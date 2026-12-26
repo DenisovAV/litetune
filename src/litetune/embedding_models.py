@@ -28,6 +28,13 @@ from typing import Final, Literal
 # flutter_edge_ai's `TaskType.sentenceSimilarity.prefix` (module docstring).
 DECIDER_PREFIX: Final = "task: sentence similarity | query: "
 
+# How far a vector's L2 norm may be from 1 where a family's own modules end in Normalize: every
+# file's raw output, before anything normalises it again, is held to it (`embedding_encoder`'s
+# parity, `embedding_verify`'s ONNX runner). float32 rounding of a 384-wide normalisation is
+# near 1e-7; float16 arithmetic, which a GPU may run, rounds at 2**-11 (about 4.9e-4); 1e-3 is
+# above both. A graph without the normalisation is caught unless its vectors happen to come out
+# within 1e-3 of unit length.
+UNIT_NORM_TOLERANCE: Final = 1e-3
 GRAFT: Final = "graft"
 EXPORT: Final = "export"
 ConvertPath = Literal["graft", "export"]

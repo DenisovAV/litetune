@@ -204,24 +204,29 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
 - **convert litertlm** writes `<output-dir>/<precision>/model.litertlm`: a token table and a
   text encoder with one signature per input length, 16 to 512, and the checkpoint's tokenizer.
   The recipes are the language models' fp16, int8 and int4 ([Recipes](formats.md#recipes)); int4's encoder weights are computed by
-  GPTQ on 256 training rows, and the file is refused unless every one of them reads back as GPTQ
+  GPTQ on up to 256 training rows, and the file is refused unless every one of them reads back as GPTQ
   wrote it.
 - **convert onnx** writes `<output-dir>/<precision>/model.onnx` with its tokenizer files: one
   graph from token ids and attention mask to `sentence_embedding`, the pooling and the
   normalisation inside it, the output name flutter_edge_ai's ONNX embedding backend reads. int8 and
   int4 are `MatMulNBits` in blocks of 32.
-- Each precision is compared with sentence-transformers' vectors of the float checkpoint on 256
-  held-out texts before it is written, and kept only when every vector is finite with a norm
-  above zero and the least cosine clears its floor (0.9999 for fp32, 0.999 for fp16, 0.99 for
+- Each precision is compared with sentence-transformers' vectors of the float checkpoint on up
+  to 256 held-out texts before it is written, and kept only when every vector is finite and
+  unit length as the file gives it (within 0.001 of 1) and the least cosine clears its floor (0.9999 for fp32, 0.999 for fp16, 0.99 for
   int8, 0.9 for int4). Each file must also embed a long input of 284 to 300 tokens whole, to
   the same floor, refuse one of 600 or more with its runtime's error for a text past its
   positions (any other error fails the file), and hold every one of its 72 encoder weights in its
-  precision's type. Both inputs are decoded from the held-out texts' token ids, cut to length. `convert.json` beside the file records the comparison, the versions and the
-  sha256 of every file in the folder.
+  precision's type. Both inputs are decoded from the held-out texts' token ids, cut to length.
+  `convert.json` beside the file records the comparison, the versions and the sha256 of every
+  file in the folder.
 - **verify** takes the `.litertlm` on LiteRT-LM's CPU or, with `--backend gpu`, the GPU, and
   the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider; a GPU run
   passes only when onnxruntime's profiler shows every MatMul and MatMulNBits `convert.json`'s
-  audit counts in the graph on WebGPU, none elsewhere. The gate is EmbeddingGemma 2's. With the
+  audit counts in the graph on WebGPU, none elsewhere, with onnxruntime's CPU fallback off and
+  the providers read again after the last text. The ONNX graph's own vectors must be unit
+  length (within 0.001 of 1) before verify normalises them; the `.litertlm` runs as
+  flutter_edge_ai runs it, with the engine asked to normalise, and `convert` checked the
+  graph's own norms. The gate is EmbeddingGemma 2's. With the
   `convert.json` beside the file it refuses a folder whose tokenizer files are not the ones
   convert wrote, and an ONNX folder whose tokenizer gives other ids than the checkpoint's.
   `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is no Google file of

@@ -648,7 +648,7 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
   builder in the `export` environment. The recipes are the language models' own:
   `weight_only_wf16_afp32` (fp16), `dynamic_wi8_afp32` (int8) and `dynamic_wi4b32_afp32`
   (int4), the token table included. int4's encoder weights are GPTQ's, computed
-  on 256 seeded training rows, and the file is refused unless every one of its 72 int4 weights
+  on up to 256 seeded training rows (all of them when there are fewer), and the file is refused unless every one of its 72 int4 weights
   reads back equal to GPTQ's.
 - **ONNX**: one `model.onnx` with no external data and the tokenizer files, from `input_ids` and
   `attention_mask` to `sentence_embedding` with the CLS pooling and the normalisation in the
@@ -661,15 +661,20 @@ litetune verify --model ./onnx/int8/model.onnx --reference ./tuned/model \
   expand shape"), the error `convert` requires of it. The token table
   stays float32 in int8, so that file is larger than fp16's. It is not an onnxruntime-genai
   folder: there is no `genai_config.json`, and it runs on onnxruntime alone.
-- **Parity, before writing**: each precision embeds 256 held-out texts against
-  sentence-transformers' vectors of the float checkpoint and is kept only when every vector is
-  finite with a norm above zero and the least cosine clears 0.9999 (fp32), 0.999 (fp16), 0.99
-  (int8) or 0.9 (int4). Each file also embeds a long input of 284 to 300 tokens, decoded from
+- **Parity, before writing**: each precision embeds up to 256 held-out texts (the first 256,
+  or all of them when there are fewer) against sentence-transformers' vectors of the float
+  checkpoint and is kept only when every vector is finite, unit length as the file gives it
+  (within 0.001 of 1, since the model's modules end in Normalize), and the least cosine clears
+  0.9999 (fp32), 0.999 (fp16), 0.99 (int8) or 0.9 (int4). The `.litertlm` is run with the
+  engine asked not to normalise, so the norms are the graph's own. Each file also embeds a long input of 284 to 300 tokens, decoded from
   the held-out texts' token ids, held to the same floor against sentence-transformers' vector
   of the whole text, and must refuse one of 600 or more with its runtime's error for a text
   past its positions (LiteRT-LM's `LiteRtLmError` "exceeds maximum supported signature length",
-  onnxruntime's `InvalidArgument` "invalid expand shape"); any other error fails the file; the ONNX graph is also run on a right-padded batch of 8
-  against each text alone, held to the same floor. A file is refused unless all 72 encoder
+  onnxruntime's `InvalidArgument` "invalid expand shape"); any other error fails the file. The
+  ONNX graph is also run on a right-padded batch of up to eight of those texts, the first of
+  each token length before the rest, so it holds padding (a split whose texts are all one
+  length is refused), and must give one unit-length vector per text, each held to the same
+  floor against the text alone. A file is refused unless all 72 encoder
   weights are in its precision's type (float32, float16, 8-bit or 4-bit).
 - **Refused**: `--npu`, `--calibration-data` and the language-model flags of each format, with
   the reason.

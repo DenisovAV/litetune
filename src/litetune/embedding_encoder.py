@@ -72,8 +72,13 @@ position table), which it must embed whole, to the floor against the reference's
 whole text, and an input past the position table (`OVER_INPUT_TOKENS` or more), which it must
 refuse rather than cut, with the error the runtime gives a text past its positions
 (`OVER_REFUSALS`); any other error fails the file. Both are decoded from the held-out texts'
-token ids, cut to their length, never joined texts. The ONNX graph
-is run on one right-padded batch of eight texts against the same texts alone. The tokenizer
+token ids, cut to their length, never joined texts. Where the family's modules end in
+Normalize, every vector the file gives -- each text, the long input, the padded batch -- must be
+unit length as it comes out (`UNIT_NORM_TOLERANCE`): the cosine alone would pass a graph
+without the normalisation. LiteRT-LM's engine is asked not to normalise here, so the norms are
+the graph's; `verify` runs it asked to, as flutter_edge_ai does. The ONNX graph is run on one
+right-padded batch of up to eight texts, the first of each token length before the rest, and
+must give one vector per text, each against the same text alone. The tokenizer
 shipped is the checkpoint's with no truncation and no padding (`embedding_tokenizer`). Every
 weight must be held in its recipe's type (`WEIGHT_TYPES`): a quantizer that skipped a weight
 leaves the file refused, not published under a name it does not hold.
@@ -107,7 +112,12 @@ from litetune.embedding_export import (
     ONNX_OUTPUT,
     REPORT_NAME,
 )
-from litetune.embedding_models import DECIDER_PREFIX, EmbeddingFamily, family_of
+from litetune.embedding_models import (
+    DECIDER_PREFIX,
+    UNIT_NORM_TOLERANCE,
+    EmbeddingFamily,
+    family_of,
+)
 from litetune.embedding_tokenizer import (
     TOKENIZER_FILES,
     TokenizerFileError,
@@ -461,6 +471,7 @@ def script_spec(
         "answer": str(answer),
         "output_name": OUTPUT_NAME,
         "over_refusal": list(OVER_REFUSALS[request.format]),
+        "unit_tolerance": UNIT_NORM_TOLERANCE if family.normalize else None,
     }
     if request.format == "onnx":
         spec |= {
@@ -737,6 +748,23 @@ def usable(np, v):
     return np.isfinite(v).all(axis=1) & np.isfinite(norms) & (norms > 0)
 
 
+def unit_norms(np, v, tol):
+    """How far the L2 norm of each row of `v` is from 1, as the file gave it: {"max_dev",
+    "tolerance", "within"}, `within` when every row's is at most `tol`. None when `tol` is None
+    (a family whose modules do not normalise)."""
+    if tol is None:
+        return None
+    v = np.asarray(v, dtype=np.float64)
+    if v.ndim != 2 or not len(v):
+        return {"max_dev": None, "tolerance": tol, "within": False}
+    with np.errstate(invalid="ignore", over="ignore"):
+        dev = np.abs(np.linalg.norm(v, axis=1) - 1.0)
+    if not np.isfinite(dev).all():
+        return {"max_dev": None, "tolerance": tol, "within": False}
+    worst = float(dev.max())
+    return {"max_dev": worst, "tolerance": tol, "within": worst <= tol}
+
+
 def parity(np, got, ref, floor):
     """The cosine of each file vector to the reference's, and whether every one reaches `floor`.
     A row with a value that is not finite or a zero norm, on either side, is a failure whatever
@@ -763,18 +791,27 @@ def parity(np, got, ref, floor):
     }
 
 
-def padded_check(np, batch, alone):
-    """The least cosine of each padded-batch vector to the same text's vector alone; None, with
-    the count, when a row on either side is unusable (`usable`) or a cosine is not finite."""
+def padded_check(np, batch, alone, mask, tol):
+    """The least cosine of each padded-batch vector to the same text's vector alone (`alone`,
+    those texts' vectors in the batch's order), with `mask` the batch's attention mask; None,
+    with the count, when the batch is not one vector per text, holds no padding, a row on either
+    side is unusable (`usable`) or a cosine is not finite. The batch's raw norms are
+    `unit_norms`'."""
     batch = np.asarray(batch, dtype=np.float64)
-    alone = np.asarray(alone, dtype=np.float64)[: len(batch)]
-    bad = int((~(usable(np, batch) & usable(np, alone))).sum()) if len(batch) else 0
-    if bad or not len(batch):
-        return {"rows": int(len(batch)), "unusable_rows": bad, "cos_min": None}
+    alone = np.asarray(alone, dtype=np.float64)
+    mask = np.asarray(mask)
+    said = {"rows": int(len(alone)), "padding": int((mask == 0).sum()),
+            "lengths": sorted({int(n) for n in mask.sum(axis=1)}),
+            "norms": unit_norms(np, batch, tol)}
+    if batch.shape != alone.shape or not len(alone):
+        return {**said, "unusable_rows": None, "cos_min": None,
+                "shape": [list(batch.shape), list(alone.shape)]}
+    bad = int((~(usable(np, batch) & usable(np, alone))).sum())
+    if bad:
+        return {**said, "unusable_rows": bad, "cos_min": None}
     c = cosines(np, batch, alone)
     least = float(np.min(c))
-    return {"rows": int(len(batch)), "unusable_rows": 0,
-            "cos_min": least if bool(np.isfinite(c).all()) else None}
+    return {**said, "unusable_rows": 0, "cos_min": least if bool(np.isfinite(c).all()) else None}
 
 
 def pool(torch, hidden, mask, pooling, normalize):
@@ -864,11 +901,13 @@ def over_outcome(run, expected):
     return {"refused": None}
 
 
-def input_checks(np, long_vector, long_ref, long_tokens, over_tokens, over, floor):
-    """What the file did with the long input (embedded whole, against the reference's vector)
-    and the input past the model (`over_outcome`): `parity_verdict` reads it."""
+def input_checks(np, long_vector, long_ref, long_tokens, over_tokens, over, floor, tol):
+    """What the file did with the long input (embedded whole, against the reference's vector,
+    its raw norm `unit_norms`') and the input past the model (`over_outcome`): `parity_verdict`
+    reads it."""
     one = parity(np, np.asarray([long_vector]), np.asarray([long_ref]), floor)
-    return {"long": {"tokens": long_tokens, "cos": one["cos_min"], "within": one["within"]},
+    return {"long": {"tokens": long_tokens, "cos": one["cos_min"], "within": one["within"],
+                     "norms": unit_norms(np, np.asarray([long_vector]), tol)},
             "over": {"tokens": over_tokens, **over}}
 
 
@@ -1011,18 +1050,39 @@ def audit(path):
             "initializer_bytes": dict(sorted(sizes.items()))}
 
 
+def padded_rows(ids, size=8):
+    """The indices of up to `size` id lists of `ids` for the padded batch: the first of each
+    length in order, so the batch holds as many lengths as there are, then the next lists in
+    order; an error when the lists are all one length, which pads nothing."""
+    picked, lengths = [], set()
+    for i, row in enumerate(ids):
+        if len(row) not in lengths and len(picked) < size:
+            lengths.add(len(row))
+            picked.append(i)
+    for i in range(len(ids)):
+        if len(picked) >= size:
+            break
+        if i not in picked:
+            picked.append(i)
+    if len(lengths) < 2:
+        raise ValueError("the parity texts are all one token length: a batch of them pads nothing")
+    return sorted(picked)
+
+
 def padded_batch(np, ids, pad, size=8):
-    """The first `size` id lists right-padded with `pad` to the longest, and their mask."""
-    rows = ids[:size]
+    """The `padded_rows` of `ids` right-padded with `pad` to the longest, their mask, and their
+    indices."""
+    picked = padded_rows(ids, size)
+    rows = [ids[i] for i in picked]
     width = max(len(r) for r in rows)
     x = np.array([r + [pad] * (width - len(r)) for r in rows], dtype=np.int64)
     m = np.array([[1] * len(r) + [0] * (width - len(r)) for r in rows], dtype=np.int64)
-    return x, m
+    return x, m, picked
 
 
 def run_file(np, ort, path, ids, pad, threads):
-    """The file's session, its vectors of each text alone, then one right-padded batch of the
-    first eight (`padded_batch`)."""
+    """The file's session, its vectors of each text alone, then one right-padded batch of up to
+    eight of them (`padded_batch`), with its mask and which texts it holds."""
     options = ort.SessionOptions()
     options.intra_op_num_threads = threads
     session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
@@ -1030,13 +1090,14 @@ def run_file(np, ort, path, ids, pad, threads):
     for row in ids:
         x = np.array([row], dtype=np.int64)
         alone.append(session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0][0])
-    x, m = padded_batch(np, ids, pad)
+    x, m, picked = padded_batch(np, ids, pad)
     batch = session.run(None, {"input_ids": x, "attention_mask": m})[0]
     io = {"inputs": [{"name": i.name, "type": i.type, "shape": [str(d) for d in i.shape]}
                      for i in session.get_inputs()],
           "outputs": [{"name": o.name, "type": o.type, "shape": [str(d) for d in o.shape]}
                       for o in session.get_outputs()]}
-    return session, np.array(alone, dtype=np.float64), np.array(batch, dtype=np.float64), io
+    padded = {"batch": np.array(batch, dtype=np.float64), "mask": m, "rows": picked}
+    return session, np.array(alone, dtype=np.float64), padded, io
 
 
 def run_inputs(np, session, shipped, spec, long_ref, long_ref_ids, floor):
@@ -1051,7 +1112,8 @@ def run_inputs(np, session, shipped, spec, long_ref, long_ref_ids, floor):
     outcome = over_outcome(
         lambda: session.run(None, {"input_ids": over, "attention_mask": np.ones_like(over)}),
         spec["over_refusal"])
-    checks = input_checks(np, vector, long_ref, len(long_ids), len(over_ids), outcome, floor)
+    checks = input_checks(np, vector, long_ref, len(long_ids), len(over_ids), outcome, floor,
+                          spec["unit_tolerance"])
     checks["long"]["ids_as_reference"] = list(long_ids) == list(long_ref_ids)
     # The runtime contract convert.json's max_input_tokens states: a runner refuses this input
     # before its session, as embedding_verify does.
@@ -1134,10 +1196,12 @@ def main():
                                   "the one-file limit")
                 onnx.save(graph, str(path))
                 del graph
-                session, got, batch, io = phase("session", lambda: run_file(
+                session, got, padded, io = phase("session", lambda: run_file(
                     np, ort, path, ids, spec["pad_token_id"], 4))
                 check = parity(np, got, ref, floor)
-                check["padded"] = padded_check(np, batch, got)
+                check["norms"] = unit_norms(np, got, spec["unit_tolerance"])
+                check["padded"] = padded_check(np, padded["batch"], got[padded["rows"]],
+                                               padded["mask"], spec["unit_tolerance"])
                 check["inputs"] = phase("inputs", lambda: run_inputs(
                     np, session, shipped, spec, long_ref, long_ref_ids, floor))
                 del session
@@ -1602,8 +1666,9 @@ def gptq_encoder(torch, np, model, tokenizer, spec, ids, ref, where):
 def run_bundle(np, path, texts, spec, cache, long_ref, floor):
     """The bundle's vectors through LiteRT-LM's EmbeddingEngine on the CPU at spec["cpu_threads"]
     (`devices.runtime_cpu_threads`): its tokenizer, its special tokens, the decider's prefix on
-    each text, normalised by the engine; then the long input, embedded whole, and the input
-    past the model, which the engine must refuse (`input_checks`)."""
+    each text, as the graph gives it (the engine asked not to normalise, so the vectors' norms
+    are the graph's own, `unit_norms`); then the long input, embedded whole, and the input past
+    the model, which the engine must refuse (`input_checks`)."""
     import litert_lm
 
     threads = spec["cpu_threads"]
@@ -1614,7 +1679,7 @@ def run_bundle(np, path, texts, spec, cache, long_ref, floor):
     with litert_lm.EmbeddingEngine(str(path), backend=backend, cache_dir=str(cache),
                                    max_input_length=max(spec["signatures"])) as engine:
         options = litert_lm.EmbeddingOptions(
-            normalize=True, insert_special_tokens=True,
+            normalize=False, insert_special_tokens=True,
             input_overflow_strategy=litert_lm.InputOverflowStrategy.ERROR)
 
         def embed(text):
@@ -1624,7 +1689,8 @@ def run_bundle(np, path, texts, spec, cache, long_ref, floor):
             out.append(embed(text))
         long_vector = embed(given["long_text"])
         outcome = over_outcome(lambda: embed(given["over_text"]), spec["over_refusal"])
-    checks = input_checks(np, long_vector, long_ref, None, None, outcome, floor)
+    checks = input_checks(np, long_vector, long_ref, None, None, outcome, floor,
+                          spec["unit_tolerance"])
     return np.array(out, dtype=np.float64), checks
 
 
@@ -1707,6 +1773,7 @@ def main():
                 got, inputs = phase("engine", lambda: run_bundle(
                     np, folder / "model.litertlm", texts, spec, cache, long_ref, floor))
                 check = parity(np, got, ref, floor)
+                check["norms"] = unit_norms(np, got, spec["unit_tolerance"])
                 check["inputs"] = inputs
                 answer["recipes"][recipe] = {
                     "ok": True, "parity": check, "audit": audit,
@@ -1981,7 +2048,9 @@ def _export(
                 observed={"audit": one.get("audit")},
             ),
         )
-        verdict = parity_verdict(fmt, recipe, one.get("parity"), reference)
+        verdict = parity_verdict(
+            fmt, recipe, one.get("parity"), reference, normalize=family.normalize
+        )
         _add(result, events, verdict)
         if verdict.outcome is not Outcome.PASSED:
             continue
@@ -2131,10 +2200,24 @@ def _number(value: Any) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
-def parity_verdict(fmt: str, recipe: str, parity: Any, reference: Any = None) -> Check:
+def _norms_problem(what: str, norms: Any) -> str | None:
+    """Why `norms` (the script's `unit_norms`) does not show unit vectors, or None."""
+    n = _mapping(norms)
+    if n.get("within") is True and _number(n.get("max_dev")) is not None:
+        return None
+    return (
+        f"{what} not unit length as the file gave them ({n!r}; tolerance "
+        f"{UNIT_NORM_TOLERANCE}): the graph does not end in the model's normalisation"
+    )
+
+
+def parity_verdict(
+    fmt: str, recipe: str, parity: Any, reference: Any = None, *, normalize: bool
+) -> Check:
     """The parity check of one file from the script's record of it: every vector usable and at
-    the floor, the ONNX graph's padded batch too, the long input embedded whole and the one
-    past the model refused (`reference`, the reference's long inputs, gives their tokens)."""
+    the floor, unit length as the file gave it where the family normalises (`normalize`), the
+    ONNX graph's padded batch too, the long input embedded whole and the one past the model
+    refused (`reference`, the reference's long inputs, gives their tokens)."""
     name = PARITY_CHECK.format(format=fmt, recipe=recipe)
     p = _mapping(parity)
     floor = PARITY_FLOORS[recipe]
@@ -2158,6 +2241,19 @@ def parity_verdict(fmt: str, recipe: str, parity: Any, reference: Any = None) ->
     if fmt == "onnx":
         padded = _mapping(p.get("padded"))
         padded_least = _number(padded.get("cos_min"))
+        lengths = padded.get("lengths")
+        if (
+            not isinstance(padded.get("padding"), int)
+            or padded["padding"] < 1
+            or not isinstance(lengths, list)
+            or len(lengths) < 2
+        ):
+            return Check.failed(
+                name,
+                f"the padded batch holds no padding: {padded!r}; it cannot show that padding "
+                "stays out of the embedding",
+                observed=p,
+            )
         if padded.get("unusable_rows") != 0 or padded_least is None:
             return Check.failed(
                 name,
@@ -2174,12 +2270,26 @@ def parity_verdict(fmt: str, recipe: str, parity: Any, reference: Any = None) ->
             )
     if (problem := _inputs_problem(fmt, recipe, p.get("inputs"), reference, floor)) is not None:
         return Check.failed(name, problem, observed=p)
+    if normalize:
+        inputs = _mapping(p.get("inputs"))
+        probes = [
+            ("the texts' vectors are", p.get("norms")),
+            ("the long input's vector is", _mapping(inputs.get("long")).get("norms")),
+        ]
+        if fmt == "onnx":
+            probes.append(
+                ("the padded batch's vectors are", _mapping(p.get("padded")).get("norms"))
+            )
+        for what, norms in probes:
+            if (problem := _norms_problem(what, norms)) is not None:
+                return Check.failed(name, problem, observed=p)
     long = _mapping(_mapping(p.get("inputs")).get("long"))
     return Check.passed(
         name,
         f"cosine to sentence-transformers over {p.get('rows')} texts: least {least:.6f}, mean "
         f"{p.get('cos_mean'):.6f} (floor {floor}); a long input embedded whole at "
-        f"{long.get('cos'):.6f}, one past the model refused",
+        f"{long.get('cos'):.6f}, one past the model refused"
+        + ("; every vector unit length as the file gave it" if normalize else ""),
         observed=p,
     )
 

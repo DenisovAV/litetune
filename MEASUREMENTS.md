@@ -4173,10 +4173,11 @@ onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. E
 - `tune` took 369.0 s, two epochs (354.7 s of training); the throwaway head scored 0.9075 on the
   held-out rows. It trains at 128 tokens and writes the checkpoint's tokenizer with no
   truncation and a `model_max_length` of 512, the model's own limit.
-- `convert litertlm` of the four precisions took 276.5 s, 213.0 s of it the int4 recipe, which
-  is GPTQ's arithmetic (169.4 s), the GPTQ encoder's export (28.5 s), quantizing, packing and
-  parity; `convert onnx` took 32.4 s. The Mac ran other jobs at the same time (a load average
-  of 18 at one reading during `verify`), so these and the times below are not a benchmark.
+- `convert litertlm` of the four precisions took 476.3 s, 398.2 s of it the int4 recipe, which
+  is GPTQ's arithmetic (302.5 s), the GPTQ encoder's export (71.3 s), quantizing, packing and
+  parity; `convert onnx` took 32.6 s. The Mac ran other jobs at the same time (a load average
+  of 29 at one reading after `convert litertlm`), so these and the times below are not a
+  benchmark; the previous run of the same converts took 276.5 s and 32.4 s.
   Before writing, each file embedded 256 held-out texts against
   sentence-transformers' vectors of the checkpoint (least / mean cosine):
 
@@ -4190,8 +4191,11 @@ onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. E
   The ONNX int8 file is larger than fp16 because its token table, which a Gather reads, stays
   float32; LiteRT's int8 and int4 quantize the table too. Every file held all 72 encoder
   weights in its precision's type (float32, float16, 8-bit, 4-bit; counted once per buffer in
-  the `.litertlm`, whose six signatures share them). The ONNX graph run on a padded batch of 8
-  was at a cosine of at least 0.99991 to each text alone, at every precision.
+  the `.litertlm`, whose six signatures share them). Every vector each file gave, before
+  anything normalised it again, was within 6.0e-7 of unit length (the gate allows 0.001); the
+  `.litertlm` ran with the engine asked not to normalise. The ONNX graph run on a right-padded
+  batch of 8 texts of 8 token lengths, 17 to 24 (28 padding tokens), gave one vector per text,
+  at a cosine of at least 0.99986 to each text alone, at every precision.
 - The input limit: each file embedded a long input of 300 tokens, prefix and special tokens
   included, decoded from the held-out texts' token ids, at a cosine to sentence-transformers'
   vector of the whole text of 1.000000 (fp32 and fp16), 0.999377 (`.litertlm` int8), 0.999917
@@ -4219,22 +4223,22 @@ and 0.9209 (a linear layer on every training row):
 
 | file | precision | backend | status | k=10 mean | cost per draw | largest upper bound | draws resolved | all rows | linear | cosine to float, mean / min | ms per text | wall s |
 |---|---|---|---|---:|---|---:|---|---:|---:|---|---:|---:|
-| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.2 | 137 |
-| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 4.87 | 95 |
-| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 2.79 | 60 |
-| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.93 | 113 |
-| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 2.34 | 64 |
-| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 7.95 | 126 |
-| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 13.53 | 263 |
-| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 8.28 | 137 |
-| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 6.88 | 185 |
-| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.43 | 93 |
-| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 3.88 | 95 |
-| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.58 | 99 |
-| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 4.66 | 110 |
-| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 9.06 | 196 |
-| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 10.29 | 304 |
-| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 8.39 | 157 |
+| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 11.1 | 187 |
+| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 7.46 | 162 |
+| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 13.01 | 228 |
+| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.47 | 132 |
+| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 6.63 | 124 |
+| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 7.25 | 161 |
+| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 13.86 | 286 |
+| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 6.39 | 145 |
+| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 19.95 | 364 |
+| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 11.58 | 205 |
+| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 15.18 | 285 |
+| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 9.91 | 187 |
+| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 6.49 | 155 |
+| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 8.54 | 181 |
+| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 11.72 | 246 |
+| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 8.38 | 153 |
 
 The conversion cost is the reference's accuracy less the file's on the same rows; the gate
 passes when
@@ -4260,6 +4264,9 @@ process at work on the GPU.
   on the GPU, largest upper bound 0.0126 on both). The ONNX int4's draws were +0.0042 ±0.0043,
   +0.0027 ±0.0042, +0.0011 ±0.0044, +0.0046 ±0.0045 and -0.0011 ±0.0034, with the same
   accuracies and cosines to six places on the CPU and on WebGPU; int8's differ between the two.
+- `verify` ran each WebGPU session with onnxruntime's CPU fallback off, and the session still
+  listed the WebGPU provider after the last text; every ONNX vector, on both backends, was
+  within 0.001 of unit length before `verify` normalised it.
 - On WebGPU onnxruntime's profiler, on one text, saw each MatMul and MatMulNBits `convert.json`'s
   audit counts in the graph run on the WebGPU provider, as the gate requires: 96 MatMuls in
   fp32 and fp16, 72 MatMulNBits and 24 MatMuls in int8 and int4;

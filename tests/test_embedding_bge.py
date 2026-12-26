@@ -37,6 +37,7 @@ from litetune.embedding_models import (
     EMBEDDING_GEMMA_2,
     EXPORT,
     GRAFT,
+    UNIT_NORM_TOLERANCE,
     EmbeddingFamily,
     family_of,
     is_embedding_model,
@@ -489,7 +490,7 @@ REFUSALS = {
 def _inputs(fmt: str, long_tokens: int = 298, over_tokens: int = 620) -> dict[str, Any]:
     """The scripts' record of the long inputs for a file that embeds the long one whole and
     refuses the one past the model."""
-    long = {"tokens": None, "cos": 0.99999, "within": True}
+    long = {"tokens": None, "cos": 0.99999, "within": True, "norms": UNIT}
     over: dict[str, Any] = {"tokens": None, "refused": REFUSALS[fmt]}
     if fmt == "onnx":
         long |= {"tokens": long_tokens, "ids_as_reference": True}
@@ -498,6 +499,20 @@ def _inputs(fmt: str, long_tokens: int = 298, over_tokens: int = 620) -> dict[st
 
 
 REFERENCE = {"long_tokens": 298, "over_tokens": 620}
+# `unit_norms` of vectors a normalising graph gave.
+UNIT: dict[str, Any] = {"max_dev": 1e-7, "tolerance": 1e-3, "within": True}
+
+
+def _padded(**changes: Any) -> dict[str, Any]:
+    """`padded_check` of a batch with padding, as close to the texts alone as `cos_min`."""
+    return {
+        "rows": 4,
+        "unusable_rows": 0,
+        "cos_min": 0.9999,
+        "padding": 9,
+        "lengths": [5, 7, 9],
+        "norms": UNIT,
+    } | changes
 
 
 def _parity(fmt: str = "onnx", **changes: Any) -> dict[str, Any]:
@@ -507,15 +522,16 @@ def _parity(fmt: str = "onnx", **changes: Any) -> dict[str, Any]:
         "unusable_rows": 0,
         "cos_min": 0.99995,
         "cos_mean": 0.99999,
+        "norms": UNIT,
         "inputs": _inputs(fmt),
     }
     if fmt == "onnx":
-        parity["padded"] = {"rows": 4, "unusable_rows": 0, "cos_min": 0.9999}
+        parity["padded"] = _padded()
     return parity | changes
 
 
-def _verdict(fmt: str, recipe: str, parity: Any) -> Any:
-    return embedding_encoder.parity_verdict(fmt, recipe, parity, REFERENCE)
+def _verdict(fmt: str, recipe: str, parity: Any, normalize: bool = True) -> Any:
+    return embedding_encoder.parity_verdict(fmt, recipe, parity, REFERENCE, normalize=normalize)
 
 
 def test_parity_verdict_passes_at_the_floor_and_fails_under_it():
@@ -542,15 +558,15 @@ def _inputs_with(fmt: str, part: str, **changes: Any) -> dict[str, Any]:
         ("litertlm", _parity("litertlm", cos_min=None), "no least cosine"),
         ("litertlm", _parity("litertlm", cos_min=True), "no least cosine"),
         ("litertlm", _parity("litertlm", cos_min=float("nan")), "no least cosine"),
-        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": 0.5}), "padding leaks"),
-        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": None}), "no usable"),
+        ("onnx", _parity(padded=_padded(cos_min=0.5)), "padding leaks"),
+        ("onnx", _parity(padded=_padded(cos_min=None)), "no usable"),
         (
             "onnx",
-            _parity(padded={"rows": 4, "unusable_rows": 0, "cos_min": float("nan")}),
+            _parity(padded=_padded(cos_min=float("nan"))),
             "no usable",
         ),
-        ("onnx", _parity(padded={"rows": 4, "unusable_rows": 1, "cos_min": 1.0}), "no usable"),
-        ("onnx", _parity(padded=None), "no usable"),
+        ("onnx", _parity(padded=_padded(unusable_rows=1, cos_min=1.0)), "no usable"),
+        ("onnx", _parity(padded=None), "holds no padding"),
         ("onnx", _parity(inputs=None), "no long inputs"),
         ("onnx", _parity(inputs=_inputs_with("onnx", "long", tokens=130)), "cuts or changes"),
         (
@@ -739,10 +755,11 @@ class FakeExport:
                     "unusable_rows": 0,
                     "cos_min": least,
                     "cos_mean": least,
+                    "norms": UNIT,
                     "inputs": _inputs(fmt),
                 }
                 if fmt == "onnx":
-                    parity["padded"] = {"rows": 3, "unusable_rows": 0, "cos_min": 0.99999}
+                    parity["padded"] = _padded(rows=3, cos_min=0.99999)
                 one = {
                     "ok": True,
                     "parity": parity,
@@ -1380,21 +1397,102 @@ def test_the_scripts_parity_fails_a_zero_or_non_finite_row_on_either_side():
     assert parity(np, ref[:2], ref, 0.5)["within"] is False
 
 
+MASK = np.array([[1, 1, 1], [1, 1, 0], [1, 0, 0]])
+
+
 def test_the_padded_check_takes_the_least_cosine_and_none_for_an_unusable_row():
     check = _script_space("onnx")["padded_check"]
     alone = np.eye(3)
     batch = alone.copy()
     batch[1] = [0.0, 1.0, 1.0]
-    said = check(np, batch, alone)
+    said = check(np, batch, alone, MASK, 1e-3)
     assert said["cos_min"] == pytest.approx(1 / np.sqrt(2)) and said["unusable_rows"] == 0
+    assert (said["padding"], said["lengths"], said["rows"]) == (3, [1, 2, 3], 3)
+    # The scaled row's norm is sqrt(2): not unit length.
+    assert said["norms"]["within"] is False
+    assert said["norms"]["max_dev"] == pytest.approx(np.sqrt(2) - 1)
     batch[2] = np.nan
-    assert check(np, batch, alone) == {"rows": 3, "unusable_rows": 1, "cos_min": None}
-    assert check(np, alone[:2], alone)["cos_min"] == 1.0
+    nan = check(np, batch, alone, MASK, 1e-3)
+    assert nan["unusable_rows"] == 1 and nan["cos_min"] is None
+    assert check(np, alone, alone, MASK, None)["norms"] is None
+
+
+def test_a_padded_batch_of_fewer_rows_than_texts_is_not_usable():
+    # Codex's case: one row back for the texts given; the check is the texts', not the batch's.
+    check = _script_space("onnx")["padded_check"]
+    alone = np.eye(3)
+    said = check(np, alone[:1], alone, MASK, 1e-3)
+    assert said["unusable_rows"] is None and said["cos_min"] is None
+    assert said["rows"] == 3 and said["shape"] == [[1, 3], [3, 3]]
+    verdict = _verdict("onnx", "fp32", _parity(padded=said))
+    assert verdict.outcome is Outcome.FAILED and "no usable vectors" in verdict.detail
 
 
 def test_the_padded_batch_is_right_padded_with_its_mask():
-    x, m = _script_space("onnx")["padded_batch"](np, [[1, 2, 3], [4]], 0)
+    x, m, picked = _script_space("onnx")["padded_batch"](np, [[1, 2, 3], [4]], 0)
     assert x.tolist() == [[1, 2, 3], [4, 0, 0]] and m.tolist() == [[1, 1, 1], [1, 0, 0]]
+    assert picked == [0, 1]
+
+
+def test_the_padded_batch_holds_texts_of_differing_lengths_when_the_first_are_equal():
+    padded_rows = _script_space("onnx")["padded_rows"]
+    ids = [[1, 2]] * 9 + [[1, 2, 3], [1], [1, 2]]
+    # The first of each length, then the next in order: three lengths among eight.
+    assert padded_rows(ids) == [0, 1, 2, 3, 4, 5, 9, 10]
+    assert padded_rows([[1], [1, 2]], size=8) == [0, 1]
+    with pytest.raises(ValueError, match="all one token length"):
+        padded_rows([[1, 2]] * 9)
+
+
+def test_a_padded_batch_without_padding_fails_the_verdict():
+    for padded in (_padded(padding=0), _padded(lengths=[7]), _padded(padding=None)):
+        verdict = _verdict("onnx", "fp32", _parity(padded=padded))
+        assert verdict.outcome is Outcome.FAILED and "holds no padding" in verdict.detail
+
+
+@pytest.mark.parametrize(
+    "fmt, part",
+    [
+        ("onnx", "texts"),
+        ("onnx", "long"),
+        ("onnx", "padded"),
+        ("litertlm", "texts"),
+        ("litertlm", "long"),
+    ],
+)
+def test_vectors_that_are_not_unit_length_fail_the_verdict(fmt, part):
+    scaled = {"max_dev": 6.0, "tolerance": 1e-3, "within": False}
+    parity = _parity(fmt)
+    if part == "texts":
+        parity["norms"] = scaled
+    elif part == "long":
+        parity["inputs"]["long"] = parity["inputs"]["long"] | {"norms": scaled}
+    else:
+        parity["padded"] = _padded(norms=scaled)
+    verdict = _verdict(fmt, "fp32", parity)
+    assert verdict.outcome is Outcome.FAILED and "not unit length" in verdict.detail
+    # A family whose modules do not normalise is not held to it.
+    assert _verdict(fmt, "fp32", parity, normalize=False).outcome is Outcome.PASSED
+    missing = _parity(fmt, norms=None)
+    assert _verdict(fmt, "fp32", missing).outcome is Outcome.FAILED
+
+
+def test_codexs_scaled_reference_passes_the_cosine_and_fails_the_norms():
+    space = _script_space("onnx")
+    ref = np.eye(4)[:3]
+    got = 7.0 * ref
+    one = space["parity"](np, got, ref, 0.9999)
+    assert one["within"] is True and one["cos_min"] == 1.0 and one["max_abs"] == 6.0
+    norms = space["unit_norms"](np, got, 1e-3)
+    assert norms == {"max_dev": 6.0, "tolerance": 1e-3, "within": False}
+    assert space["unit_norms"](np, ref, 1e-3)["within"] is True
+    assert space["unit_norms"](np, ref * (1 + 1.5e-3), 1e-3)["within"] is False
+    assert space["unit_norms"](np, np.zeros((0, 4)), 1e-3)["within"] is False
+    assert space["unit_norms"](np, np.full((1, 4), np.nan), 1e-3) == {
+        "max_dev": None,
+        "tolerance": 1e-3,
+        "within": False,
+    }
 
 
 def test_the_export_reads_sentence_transformers_vectors_only_for_the_same_ids(tmp_path):
@@ -1928,7 +2026,7 @@ def _onnx_engine(monkeypatch, tmp_path, rows: list[list[int]], backend: str = "c
 
         def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
             fed.append(feeds)
-            return [np.ones((1, 4))]
+            return [np.full((1, 4), 0.5)]
 
     ort = types.ModuleType("onnxruntime")
     ort.SessionOptions = types.SimpleNamespace  # type: ignore[attr-defined]
@@ -1950,6 +2048,7 @@ def _onnx_engine(monkeypatch, tmp_path, rows: list[list[int]], backend: str = "c
         "profile_prefix": str(tmp_path / "profile"),
         "max_input_tokens": 4,
         "weight_ops": {"MatMul": 2},
+        "unit_tolerance": 1e-3,
     }
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "spec.json")])
@@ -2166,6 +2265,7 @@ def _onnx_inputs_spec(**changes: Any) -> dict[str, Any]:
         "reference": {"long_text": "a", "over_text": "a b c d e"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["onnx"]),
         "max_input_tokens": 4,
+        "unit_tolerance": 1e-3,
     } | changes
 
 
@@ -2192,7 +2292,13 @@ def test_the_onnx_script_embeds_the_long_input_whole_and_records_the_refusal():
     session, fed = _past_four(InvalidArgument(ONNX_OVER))
     spec = _onnx_inputs_spec()
     checks = run_inputs(np, session, _Shipped(), spec, np.array([0.0, 1.0]), [101, 0, 1, 102], 0.99)
-    assert checks["long"] == {"tokens": 4, "cos": 1.0, "within": True, "ids_as_reference": True}
+    assert checks["long"] == {
+        "tokens": 4,
+        "cos": 1.0,
+        "within": True,
+        "ids_as_reference": True,
+        "norms": {"max_dev": 0.0, "tolerance": 1e-3, "within": True},
+    }
     assert checks["over"] == {
         "tokens": 8,
         "refused": f"InvalidArgument: {ONNX_OVER}",
@@ -2260,6 +2366,8 @@ def _fake_litert_lm(monkeypatch, refuses: bool, error: Exception | None = None) 
             return None
 
         def compute_embedding(self, text: str, options: Any) -> Any:
+            # The graph's own vectors: the engine is not asked to normalise them.
+            assert options["normalize"] is False
             calls.append(text)
             if refuses and text.endswith("past"):
                 raise error or LiteRtLmError(REFUSALS["litertlm"].removeprefix("LiteRtLmError: "))
@@ -2291,6 +2399,7 @@ def test_the_bundle_runs_on_the_threads_given_and_must_refuse_the_input_past_it(
         "prefix": "p: ",
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+        "unit_tolerance": 1e-3,
     }
     got, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert got.tolist() == [[0.0, 1.0]]
@@ -2310,6 +2419,7 @@ def test_a_bundle_that_embeds_the_input_past_the_model_is_recorded_so(monkeypatc
         "prefix": "",
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+        "unit_tolerance": 1e-3,
     }
     _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["over"] == {"tokens": None, "refused": None}
@@ -2333,6 +2443,7 @@ def test_a_bundle_failing_the_input_past_it_otherwise_is_not_a_refusal(
         "prefix": "",
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+        "unit_tolerance": 1e-3,
     }
     _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["over"]["refused"] is None
@@ -2345,6 +2456,7 @@ def test_each_script_is_given_its_runtimes_refusal(export, tmp_path, fmt):
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
     assert export.specs[0]["over_refusal"] == list(embedding_encoder.OVER_REFUSALS[fmt])
     assert export.specs[0]["max_input_tokens"] == 512
+    assert export.specs[0]["unit_tolerance"] == UNIT_NORM_TOLERANCE == 1e-3
 
 
 def test_the_bundle_packs_the_tokenizer_convert_ships_not_the_checkpoints():
@@ -2356,7 +2468,11 @@ def test_the_bundle_packs_the_tokenizer_convert_ships_not_the_checkpoints():
 
 def test_the_onnx_script_records_the_padded_batch_and_the_long_inputs_for_the_verdict():
     source = embedding_encoder.export_script("onnx")
-    assert 'check["padded"] = padded_check(np, batch, got)' in source
+    assert 'check["padded"] = padded_check(np, padded["batch"], got[padded["rows"]],' in source
+    assert 'check["norms"] = unit_norms(np, got, spec["unit_tolerance"])' in source
+    litert = embedding_encoder.export_script("litertlm")
+    main = litert[litert.index("def main():") :]
+    assert 'check["norms"] = unit_norms(np, got, spec["unit_tolerance"])' in main
     assert 'check["inputs"] = phase("inputs", lambda: run_inputs(' in source
 
 
@@ -2374,11 +2490,18 @@ def test_the_webgpu_library_is_registered_once_for_both_sessions(monkeypatch):
         def add_provider_for_devices(self, found: Any, settings: Any) -> None:
             assert found == devices
 
+    class Session:
+        def __init__(self, model: str, options: Any) -> None:
+            self.model, self.fallback = model, True
+
+        def disable_fallback(self) -> None:
+            self.fallback = False
+
     ort = types.SimpleNamespace(
         SessionOptions=Options,
         register_execution_provider_library=register,
         get_ep_devices=lambda: list(devices),
-        InferenceSession=lambda model, options: ("session", model),
+        InferenceSession=Session,
     )
     plugin = types.ModuleType("onnxruntime_ep_webgpu")
     plugin.get_ep_name = lambda: "WebGpuExecutionProvider"
@@ -2387,15 +2510,190 @@ def test_the_webgpu_library_is_registered_once_for_both_sessions(monkeypatch):
     space: dict[str, Any] = {"__name__": "not_main"}
     exec(ONNX_ENGINE_SCRIPT, space)
     spec = {"backend": "gpu", "model": "m.onnx"}
-    assert space["session_for"](ort, spec) == ("session", "m.onnx")
-    assert space["session_for"](ort, spec, Options()) == ("session", "m.onnx")
+    sessions = [space["session_for"](ort, spec), space["session_for"](ort, spec, Options())]
+    assert [s.model for s in sessions] == ["m.onnx", "m.onnx"]
     assert registered == ["WebGpuExecutionProvider"]
+    # Both the placement session and the measured one run with the CPU fallback off.
+    assert [s.fallback for s in sessions] == [False, False]
 
 
-def test_gptq_records_its_own_seconds_apart_from_the_recipes():
-    source = embedding_encoder.export_script("litertlm")
-    body = source[source.index("def gptq_encoder(") : source.index("def run_bundle(")]
-    timed = body[body.index("started = time.time()") : body.index('report["rows"]')]
-    assert "gptq_layers(torch, np, core, encoder, batches)" in timed
-    assert 'report["seconds"] = round(time.time() - started, 1)' in timed
-    assert 'report["export_seconds"] = round(time.time() - started, 1)' in body
+def test_gptq_records_its_own_seconds_apart_from_the_recipes(monkeypatch, tmp_path):
+    # gptq_encoder on fakes and a clock each step moves by its own amount: GPTQ's seconds are
+    # its arithmetic's alone, the export's its own, the folded encoder's and the batches' in
+    # neither.
+    space = _script_space("litertlm")
+    space["__file__"] = str(tmp_path / "script.py")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    now = [0.0]
+
+    def tick(seconds: float, value: Any = None) -> Any:
+        now[0] += seconds
+        return value
+
+    space["time"] = types.SimpleNamespace(time=lambda: now[0])
+    space["folded_encoder"] = lambda torch, model, spec: tick(1000.0, "encoder")
+    space["parity"] = lambda np, got, ref, floor: {"within": True}
+    space["calibration_batches"] = lambda *a: tick(50.0, ["batch"])
+    space["gptq_layers"] = lambda torch, np, core, encoder, batches: tick(
+        100.0, ({"w": 1}, {"weights": 1})
+    )
+
+    class Converter:
+        def signature(self, name: str, encoder: Any, sample_kwargs: Any) -> Any:
+            return tick(3.0, self)
+
+        def convert(self) -> Any:
+            return types.SimpleNamespace(export=lambda path: tick(7.0))
+
+    litert_torch = types.ModuleType("litert_torch")
+    litert_torch.signature = Converter().signature
+    monkeypatch.setitem(sys.modules, "litert_torch", litert_torch)
+    monkeypatch.setitem(sys.modules, "gptq_core", types.ModuleType("gptq_core"))
+
+    class NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    torch = types.SimpleNamespace(
+        no_grad=NoGrad,
+        stack=lambda rows: types.SimpleNamespace(numpy=lambda: np.zeros((0, 4))),
+        zeros=lambda shape: None,
+        ones=lambda shape: None,
+    )
+    (tmp_path / "calibration.json").write_text(json.dumps(["a", "b"]))
+    spec = {
+        "gptq": {"calibration": str(tmp_path / "calibration.json"), "batch": 1},
+        "parity_floors": {"fp32": 0.9999},
+        "embedding_dim": 4,
+        "signatures": [16, 32],
+    }
+    _, written, report = space["gptq_encoder"](torch, np, None, None, spec, [], None, tmp_path)
+    assert written == {"w": 1}
+    assert report["seconds"] == 100.0 and report["export_seconds"] == 7.0
+    assert report["rows"] == 2
+
+
+class _FallingBackSession:
+    """onnxruntime's Python session as it behaves when its provider fails mid-run: with the
+    fallback on (its default), the run goes on on the CPU and the providers say so; with it
+    off, the run raises."""
+
+    def __init__(self, model: str, options: Any, fail_at: int) -> None:
+        self.providers = ["WebGpuExecutionProvider", "CPUExecutionProvider"]
+        self.fallback, self.runs, self.fail_at = True, 0, fail_at
+
+    def disable_fallback(self) -> None:
+        self.fallback = False
+
+    def get_providers(self) -> list[str]:
+        return list(self.providers)
+
+    def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+        self.runs += 1
+        if self.runs == self.fail_at:
+            if not self.fallback:
+                raise RuntimeError("WebGPU: device lost")
+            self.providers = ["CPUExecutionProvider"]
+        return [np.full((1, 4), 0.5)]
+
+
+def _webgpu_engine(monkeypatch, tmp_path, fail_at: int) -> Any:
+    space, _ = _onnx_engine(monkeypatch, tmp_path, [[101, 102]] * 3, backend="gpu")
+    devices = [types.SimpleNamespace(ep_name="WebGpuExecutionProvider")]
+    options = types.SimpleNamespace(add_provider_for_devices=lambda found, settings: None)
+    ort = sys.modules["onnxruntime"]
+    ort.SessionOptions = lambda: options  # type: ignore[attr-defined]
+    ort.get_ep_devices = lambda: devices  # type: ignore[attr-defined]
+    ort.InferenceSession = lambda model, opts: _FallingBackSession(  # type: ignore[attr-defined]
+        model, opts, fail_at
+    )
+    plugin = types.ModuleType("onnxruntime_ep_webgpu")
+    plugin.get_ep_name = lambda: "WebGpuExecutionProvider"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime_ep_webgpu", plugin)
+    space["placement"] = lambda ort, spec, row: {"WebGpuExecutionProvider": {"MatMul": 2}}
+    return space
+
+
+def test_a_webgpu_failure_inside_the_measured_run_stops_it(monkeypatch, tmp_path):
+    space = _webgpu_engine(monkeypatch, tmp_path, fail_at=2)
+    with pytest.raises(RuntimeError, match="device lost"):
+        space["main"]()
+    assert not (tmp_path / "out.npy").exists()
+
+
+def test_a_measured_session_that_left_webgpu_is_refused(monkeypatch, tmp_path):
+    # Were the fallback left on, the CPU would have run the second text: the providers after
+    # the run say so.
+    space = _webgpu_engine(monkeypatch, tmp_path, fail_at=2)
+    real = space["session_for"]
+
+    def fallback_on(ort: Any, spec: Any, options: Any = None) -> Any:
+        session = real(ort, spec, options)
+        session.fallback = True
+        return session
+
+    space["session_for"] = fallback_on
+    assert space["main"]() == space["REFUSED_EXIT"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert "lists ['CPUExecutionProvider'] after the run" in report["error"]
+
+
+def test_a_webgpu_run_without_a_failure_passes(monkeypatch, tmp_path):
+    space = _webgpu_engine(monkeypatch, tmp_path, fail_at=0)
+    assert space["main"]() == 0
+
+
+@pytest.mark.parametrize("scale, refused", [(7.0, True), (1.0005, False), (1.0, False)])
+def test_the_onnx_engine_refuses_vectors_the_graph_did_not_normalise(
+    monkeypatch, tmp_path, scale, refused
+):
+    space, _ = _onnx_engine(monkeypatch, tmp_path, [[101, 102], [101, 7, 102]])
+    ort = sys.modules["onnxruntime"]
+
+    class Scaled(ort.InferenceSession):
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            return [np.full((1, 4), 0.5 * scale)]
+
+    ort.InferenceSession = Scaled
+    code = space["main"]()
+    if refused:
+        report = json.loads((tmp_path / "report.json").read_text())
+        assert code == space["REFUSED_EXIT"] and "not unit length" in report["error"]
+        assert not (tmp_path / "out.npy").exists()
+    else:
+        assert code == 0
+        assert np.allclose(np.linalg.norm(np.load(tmp_path / "out.npy"), axis=1), 1.0)
+
+
+def test_a_bundle_that_does_not_normalise_is_recorded_so(monkeypatch, tmp_path):
+    _fake_litert_lm(monkeypatch, refuses=True)
+    module = sys.modules["litert_lm"]
+    engine = module.EmbeddingEngine
+
+    class Scaled(engine):
+        def compute_embedding(self, text: str, options: Any) -> Any:
+            answer = super().compute_embedding(text, options)
+            return types.SimpleNamespace(embedding=[7.0 * x for x in answer.embedding])
+
+    module.EmbeddingEngine = Scaled
+    run_bundle = _script_space("litertlm")["run_bundle"]
+    spec = {
+        "cpu_threads": 1,
+        "signatures": [512],
+        "prefix": "",
+        "reference": {"long_text": "long", "over_text": "past"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+        "unit_tolerance": 1e-3,
+    }
+    _, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+    assert checks["long"]["within"] is True
+    assert checks["long"]["norms"] == {"max_dev": 6.0, "tolerance": 1e-3, "within": False}
+
+
+def test_verify_gives_the_onnx_runner_the_norm_tolerance(fake, tmp_path):
+    s = _onnx_folder(tmp_path, fake)
+    assert _verify(s).status is Status.PASSED
+    assert fake.specs["candidate"]["unit_tolerance"] == UNIT_NORM_TOLERANCE
