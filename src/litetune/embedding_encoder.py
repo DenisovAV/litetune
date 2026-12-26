@@ -748,6 +748,15 @@ def usable(np, v):
     return np.isfinite(v).all(axis=1) & np.isfinite(norms) & (norms > 0)
 
 
+def one_vector(np, output, dim):
+    """The one vector of a single text's `output`, which must be shaped (1, `dim`): a graph
+    giving more rows for one text, or another width, is an error, never its first row."""
+    output = np.asarray(output)
+    if output.shape != (1, dim):
+        raise ValueError(f"one text gave an output shaped {list(output.shape)}, not [1, {dim}]")
+    return output[0]
+
+
 def unit_norms(np, v, tol):
     """How far the L2 norm of each row of `v` is from 1, as the file gave it: {"max_dev",
     "tolerance", "within"}, `within` when every row's is at most `tol`. None when `tol` is None
@@ -1080,7 +1089,7 @@ def padded_batch(np, ids, pad, size=8):
     return x, m, picked
 
 
-def run_file(np, ort, path, ids, pad, threads):
+def run_file(np, ort, path, ids, pad, threads, dim):
     """The file's session, its vectors of each text alone, then one right-padded batch of up to
     eight of them (`padded_batch`), with its mask and which texts it holds."""
     options = ort.SessionOptions()
@@ -1089,7 +1098,8 @@ def run_file(np, ort, path, ids, pad, threads):
     alone = []
     for row in ids:
         x = np.array([row], dtype=np.int64)
-        alone.append(session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0][0])
+        out = session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0]
+        alone.append(one_vector(np, out, dim))
     x, m, picked = padded_batch(np, ids, pad)
     batch = session.run(None, {"input_ids": x, "attention_mask": m})[0]
     io = {"inputs": [{"name": i.name, "type": i.type, "shape": [str(d) for d in i.shape]}
@@ -1107,7 +1117,8 @@ def run_inputs(np, session, shipped, spec, long_ref, long_ref_ids, floor):
     long_ids = shipped.encode(prefix + given["long_text"]).ids
     over_ids = shipped.encode(prefix + given["over_text"]).ids
     x = np.array([long_ids], dtype=np.int64)
-    vector = session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0][0]
+    out = session.run(None, {"input_ids": x, "attention_mask": np.ones_like(x)})[0]
+    vector = one_vector(np, out, spec["embedding_dim"])
     over = np.array([over_ids], dtype=np.int64)
     outcome = over_outcome(
         lambda: session.run(None, {"input_ids": over, "attention_mask": np.ones_like(over)}),
@@ -1197,7 +1208,7 @@ def main():
                 onnx.save(graph, str(path))
                 del graph
                 session, got, padded, io = phase("session", lambda: run_file(
-                    np, ort, path, ids, spec["pad_token_id"], 4))
+                    np, ort, path, ids, spec["pad_token_id"], 4, spec["embedding_dim"]))
                 check = parity(np, got, ref, floor)
                 check["norms"] = unit_norms(np, got, spec["unit_tolerance"])
                 check["padded"] = padded_check(np, padded["batch"], got[padded["rows"]],
@@ -1683,7 +1694,8 @@ def run_bundle(np, path, texts, spec, cache, long_ref, floor):
             input_overflow_strategy=litert_lm.InputOverflowStrategy.ERROR)
 
         def embed(text):
-            return list(engine.compute_embedding(spec["prefix"] + text, options=options).embedding)
+            answer = engine.compute_embedding(spec["prefix"] + text, options=options)
+            return one_vector(np, [list(answer.embedding)], spec["embedding_dim"])
 
         for text in texts:
             out.append(embed(text))

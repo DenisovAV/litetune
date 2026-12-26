@@ -827,16 +827,17 @@ ONNX_ENGINE_SCRIPT = (
 """Embed token ids with an ONNX sentence-embedding graph through onnxruntime on spec["backend"].
 
 Reads JSON {model, ids, backend, threads, output, out, report, max_input_tokens, weight_ops,
-unit_tolerance} from argv[1]: `ids` a JSON file of one id list per text, `output` the graph
-output to read, `max_input_tokens` the length convert.json records the file takes,
-`weight_ops` the graph's MatMul and MatMulNBits by convert's audit, `unit_tolerance` how far
-from 1 a raw vector's norm may be (None: the model does not normalise). Writes the
+unit_tolerance, embedding_dim} from argv[1]: `ids` a JSON file of one id list per text,
+`output` the graph output to read, `max_input_tokens` the length convert.json records the file
+takes, `weight_ops` the graph's MatMul and MatMulNBits by convert's audit, `unit_tolerance`
+how far from 1 a raw vector's norm may be (None: the model does not normalise). Writes the
 L2-normalised vectors, float32, one row per text, to spec["out"] (numpy.save) and JSON to
 spec["report"]. A text past `max_input_tokens` (refused before any session), a vector with a
 non-finite value or a zero norm, or a raw norm past `unit_tolerance`, a GPU session that does
 not list the WebGPU provider before the run or after it, or a GPU run that did not run each of
-`weight_ops` on WebGPU (`placement_problem`) is {"error": ...} and exit 3. A GPU session runs
-with onnxruntime's CPU fallback off (`session_for`): a WebGPU failure stops the script.
+`weight_ops` on WebGPU (`placement_problem`), or a text whose output is not one vector of
+`embedding_dim`, is {"error": ...} and exit 3. A GPU session runs with onnxruntime's CPU
+fallback off (`session_for`): a WebGPU failure stops the script.
 """
 import importlib.metadata
 import json
@@ -985,7 +986,13 @@ def main():
     for row in rows:
         feeds = feeds_of(row)
         t1 = time.perf_counter()
-        vector = session.run([spec["output"]], feeds)[0][0]
+        output = np.asarray(session.run([spec["output"]], feeds)[0])
+        if output.shape != (1, spec["embedding_dim"]):
+            report.write_text(json.dumps({"error": (
+                f"text {len(out)} gave an output shaped {list(output.shape)}, not "
+                f"[1, {spec['embedding_dim']}]: one text is one vector")}), encoding="utf-8")
+            return REFUSED_EXIT
+        vector = output[0]
         times.append(time.perf_counter() - t1)
         out.append(vector)
     if on_gpu:
@@ -3270,6 +3277,7 @@ def verify_embedding(
                         "max_input_tokens": family.max_input_tokens,
                         "weight_ops": onnx_weight_ops,
                         "unit_tolerance": UNIT_NORM_TOLERANCE if family.normalize else None,
+                        "embedding_dim": family.embedding_dim,
                     },
                     work,
                     "candidate",

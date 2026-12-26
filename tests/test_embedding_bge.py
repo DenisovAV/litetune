@@ -2049,6 +2049,7 @@ def _onnx_engine(monkeypatch, tmp_path, rows: list[list[int]], backend: str = "c
         "max_input_tokens": 4,
         "weight_ops": {"MatMul": 2},
         "unit_tolerance": 1e-3,
+        "embedding_dim": 4,
     }
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "spec.json")])
@@ -2266,6 +2267,7 @@ def _onnx_inputs_spec(**changes: Any) -> dict[str, Any]:
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["onnx"]),
         "max_input_tokens": 4,
         "unit_tolerance": 1e-3,
+        "embedding_dim": 2,
     } | changes
 
 
@@ -2400,6 +2402,7 @@ def test_the_bundle_runs_on_the_threads_given_and_must_refuse_the_input_past_it(
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
         "unit_tolerance": 1e-3,
+        "embedding_dim": 2,
     }
     got, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert got.tolist() == [[0.0, 1.0]]
@@ -2420,6 +2423,7 @@ def test_a_bundle_that_embeds_the_input_past_the_model_is_recorded_so(monkeypatc
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
         "unit_tolerance": 1e-3,
+        "embedding_dim": 2,
     }
     _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["over"] == {"tokens": None, "refused": None}
@@ -2444,6 +2448,7 @@ def test_a_bundle_failing_the_input_past_it_otherwise_is_not_a_refusal(
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
         "unit_tolerance": 1e-3,
+        "embedding_dim": 2,
     }
     _, checks = run_bundle(np, tmp_path / "m", [], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["over"]["refused"] is None
@@ -2687,6 +2692,7 @@ def test_a_bundle_that_does_not_normalise_is_recorded_so(monkeypatch, tmp_path):
         "reference": {"long_text": "long", "over_text": "past"},
         "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
         "unit_tolerance": 1e-3,
+        "embedding_dim": 2,
     }
     _, checks = run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
     assert checks["long"]["within"] is True
@@ -2697,3 +2703,75 @@ def test_verify_gives_the_onnx_runner_the_norm_tolerance(fake, tmp_path):
     s = _onnx_folder(tmp_path, fake)
     assert _verify(s).status is Status.PASSED
     assert fake.specs["candidate"]["unit_tolerance"] == UNIT_NORM_TOLERANCE
+
+
+def _two_rows(first: list[float]) -> Any:
+    """A graph that gives a valid first row and an extra NaN row for one text."""
+    return np.array([first, [np.nan] * len(first)])
+
+
+def test_one_vector_takes_only_a_one_row_output_of_the_width():
+    one_vector = _script_space("onnx")["one_vector"]
+    assert one_vector(np, [[0.0, 1.0]], 2).tolist() == [0.0, 1.0]
+    for bad in (_two_rows([0.0, 1.0]), [[0.0, 1.0, 0.0]], [0.0, 1.0], np.zeros((0, 2))):
+        with pytest.raises(ValueError, match="one text gave an output shaped"):
+            one_vector(np, bad, 2)
+
+
+def test_the_onnx_script_refuses_a_text_that_gives_two_vectors(monkeypatch, tmp_path):
+    space = _script_space("onnx")
+
+    class Session:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            if feeds["input_ids"].shape[0] == 1:
+                return [_two_rows([0.0, 1.0])]
+            return [np.tile([0.0, 1.0], (feeds["input_ids"].shape[0], 1))]
+
+    ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(), InferenceSession=Session
+    )
+    with pytest.raises(ValueError, match=r"shaped \[2, 2\], not \[1, 2\]"):
+        space["run_file"](np, ort, tmp_path / "m.onnx", [[101, 102], [101, 7, 102]], 0, 1, 2)
+    run_inputs = space["run_inputs"]
+    with pytest.raises(ValueError, match=r"shaped \[2, 2\], not \[1, 2\]"):
+        run_inputs(np, Session(), _Shipped(), _onnx_inputs_spec(), np.zeros(2), [101], 0.99)
+
+
+def test_the_onnx_engine_refuses_a_text_that_gives_two_vectors(monkeypatch, tmp_path):
+    space, _ = _onnx_engine(monkeypatch, tmp_path, [[101, 102], [101, 7, 102]])
+    ort = sys.modules["onnxruntime"]
+
+    class TwoRows(ort.InferenceSession):
+        def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+            return [_two_rows([0.5, 0.5, 0.5, 0.5])]
+
+    ort.InferenceSession = TwoRows
+    assert space["main"]() == space["REFUSED_EXIT"]
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert "text 0 gave an output shaped [2, 4], not [1, 4]" in report["error"]
+    assert not (tmp_path / "out.npy").exists()
+
+
+def test_verify_gives_the_onnx_runner_the_models_width(fake, tmp_path):
+    s = _onnx_folder(tmp_path, fake)
+    assert _verify(s).status is Status.PASSED
+    assert fake.specs["candidate"]["embedding_dim"] == 384
+
+
+def test_a_bundle_giving_a_vector_of_another_width_is_refused(monkeypatch, tmp_path):
+    _fake_litert_lm(monkeypatch, refuses=True)
+    run_bundle = _script_space("litertlm")["run_bundle"]
+    spec = {
+        "cpu_threads": 1,
+        "signatures": [512],
+        "prefix": "",
+        "reference": {"long_text": "long", "over_text": "past"},
+        "over_refusal": list(embedding_encoder.OVER_REFUSALS["litertlm"]),
+        "unit_tolerance": 1e-3,
+        "embedding_dim": 3,
+    }
+    with pytest.raises(ValueError, match=r"shaped \[1, 2\], not \[1, 3\]"):
+        run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
