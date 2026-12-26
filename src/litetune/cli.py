@@ -1986,6 +1986,12 @@ def summarise(manifest: dict) -> list[str]:
         )
         if constrained.get("held_all") is False:
             lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
+        for gate in manifest.get("gates") or []:
+            if gate.get("name") == "constraint_effect" and gate.get("outcome") == "failed":
+                lines.append(
+                    f"  {'':<9}  loses {_num(-gate['value'])} of exact match against the same "
+                    f"model unconstrained ({gate['lost']} replies lost, {gate['gained']} gained)"
+                )
     elif constrained.get("applicable") is False:
         reason = str(constrained.get("reason")).removeprefix("not applicable: ")
         lines.append(f"  constrained to the schema: not applicable — {reason}")

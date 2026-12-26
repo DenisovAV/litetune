@@ -156,14 +156,14 @@ def test_canonical_forgives_key_order_and_integral_floats_and_nothing_else():
 def test_the_answer_is_rendered_in_the_schema_s_property_order():
     value = {"extra": 1, "kind": "pet", "name": "Rex", "tags": ["a"]}
     assert structured.render(value, SCHEMA) == (
-        '{"name": "Rex", "tags": ["a"], "kind": "pet", "extra": 1}'
+        '{"name":"Rex","tags":["a"],"kind":"pet","extra":1}'
     )
     nested = {
         "type": "object",
         "properties": {"items": {"type": "array", "items": {"properties": {"b": {}, "a": {}}}}},
     }
     assert structured.render({"items": [{"a": 1, "b": "é"}]}, nested) == (
-        '{"items": [{"b": "é", "a": 1}]}'
+        '{"items":[{"b":"é","a":1}]}'
     )
 
 
@@ -308,6 +308,7 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
     record = result.as_dict()
     assert record["structured_output"] == {
         "schema_sha256": structured.schema_digest(SCHEMA),
+        "spelling": "compact",
         "scorer": "json-schema",
     }
     # The argument profile does not apply to a schema row: skipped, not unchecked.
@@ -328,8 +329,22 @@ def test_prepare_renders_the_target_and_carries_the_schema_into_the_split(tmp_pa
     assert all(r.completion == structured.render(r.target.value, SCHEMA) for r in again)
 
 
+def test_prepare_says_to_drop_a_spaced_completion_not_to_prepare_again(tmp_path):
+    rows = [row(i) for i in range(20)]
+    for r in rows:
+        r["completion"] = structured.render_spaced(r["target"], r["schema"])
+    data = write_rows(tmp_path / "raw.jsonl", rows)
+    with pytest.raises(PrepareError, match=":1: the 'completion' is") as refused:
+        prepare(PrepareRequest(data=data, output_dir=tmp_path / "out", context_length=512))
+    assert "Drop the 'completion'" in str(refused.value)
+    assert "Prepare again" not in str(refused.value)
+    # The same rows as a split `tune` reads.
+    with pytest.raises(PrepareError, match="Prepare again from the raw rows"):
+        read_rows(data)
+
+
 def test_a_completion_that_is_not_the_target_s_spelling_is_refused(tmp_path):
-    given = row(1, completion='{"name":"N1","age":1,"kind":"person"}')
+    given = row(1, completion='{"age":1,"name":"N1","kind":"person"}')
     data = write_rows(tmp_path / "raw.jsonl", [given])
     with pytest.raises(PrepareError, match=":1: .*also gives a 'completion'"):
         read_rows(data)
@@ -565,14 +580,14 @@ def test_verify_measures_the_candidate_again_with_the_reply_constrained(
     # wrong both ways and carries nothing.
     assert constrained["constraint_effect"]["discordant"] == 2
     assert constrained["engine"]["runtime_version"] == "0.20.0"
-    # Never gated: the verdict is the unconstrained one.
-    gates = {g["name"]: g for g in manifest.get("gates", [])}
-    assert all("constrained" not in name for name in gates)
+    # Gated on a loss against the unconstrained run alone, and here the constraint gains.
+    gates = {g["name"]: g for g in manifest["gates"]}
+    assert set(gates) == {"conversion_cost", "constraint_effect"}
+    assert gates["constraint_effect"]["outcome"] == "passed"
+    assert (gates["constraint_effect"]["lost"], gates["constraint_effect"]["gained"]) == (0, 2)
 
 
-def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
-    tmp_path, capsys, write_split, backends
-):
+def test_a_resolved_constrained_cost_is_said_loudly(tmp_path, capsys, write_split, backends):
     from litetune.metrics import COST_RESOLVED
 
     rows = [row(i) for i in range(40)]
@@ -595,7 +610,192 @@ def test_a_resolved_constrained_cost_is_said_loudly_and_changes_no_status(
     (loud,) = [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
     assert "constrained to the schema" in loud and "of exact match, constrained" in loud
     assert "10 discordant" in loud
+
+
+LOSS_CHECK = "no significant loss under the constraint"
+
+
+def test_constrained_replies_of_nulls_hold_the_schema_and_fail_the_loss_check(
+    tmp_path, capsys, write_split, backends
+):
+    """#233: every constrained reply was all null, which a schema of nullable fields accepts."""
+    nullable = {"type": ["string", "null"]}
+    schema = {
+        "type": "object",
+        "properties": {"name": nullable, "city": nullable},
+        "required": ["name", "city"],
+        "additionalProperties": False,
+    }
+    rows = [
+        {"prompt": f"p{i}", "schema": schema, "target": {"name": f"N{i}", "city": "Lahore"}}
+        for i in range(40)
+    ]
+    right = [structured.render(r["target"], schema) for r in rows]
+    candidate = _runtime_candidate(tmp_path, right, ['{"name":null,"city":null}'] * 40)
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    code, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered"
+    )
+
+    constrained = manifest["structured_output"]["constrained"]
+    assert constrained["held_all"] is True
+    assert constrained["constraint_effect"]["value"] == -1.0
+    checks = {c["name"]: c for c in manifest["checks"]}
+    assert checks["constrained run held the schema"]["outcome"] == "passed"
+    assert checks[LOSS_CHECK]["outcome"] == "failed"
+    said = checks[LOSS_CHECK]["detail"]
+    assert "loses 1.0000" in said
+    assert """row 0: '{"name":null,"city":null}'""" in said
+    gates = {g["name"]: g for g in manifest["gates"]}
+    assert gates["constraint_effect"]["outcome"] == "failed"
+    assert manifest["status"] == "failed_gate" and code != 0
+
+    from litetune.cli import summarise
+
+    assert "against the same model unconstrained" in str(summarise(manifest))
+
+
+@pytest.mark.parametrize("wrong_free, wrong_held", [(0, 0), (0, 1), (0, 5), (10, 0)])
+def test_no_loss_a_small_one_and_a_gain_pass_the_loss_check(
+    tmp_path, capsys, write_split, backends, wrong_free, wrong_held
+):
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    wrong = ['{"name":"x","kind":"pet"}'] * 40
+    candidate = _runtime_candidate(
+        tmp_path,
+        [*wrong[:wrong_free], *right[wrong_free:]],
+        [*wrong[:wrong_held], *right[wrong_held:]],
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    (check,) = [c for c in manifest["checks"] if c["name"] == LOSS_CHECK]
+    assert check["outcome"] == "passed"
     assert manifest["status"] == "passed"
+
+
+@pytest.mark.parametrize("n", [40, 400])
+@pytest.mark.parametrize("lost, status", [(4, "passed"), (5, "passed"), (6, "failed_gate")])
+def test_the_loss_check_fails_from_six_replies_lost_at_any_split_size(
+    tmp_path, capsys, write_split, backends, n, lost, status
+):
+    rows = [row(i) for i in range(n)]
+    right = _answers(rows)
+    held = ['{"name":"x","kind":"pet"}'] * lost + right[lost:]
+    backends(
+        _runtime_candidate(tmp_path, right, held),
+        FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED),
+    )
+    _, manifest = _verify(tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered")
+    # The normal width calls all three resolved; the gate asks the exact test.
+    assert manifest["structured_output"]["constrained"]["constraint_effect"]["resolved"] is True
+    (gate,) = [g for g in manifest["gates"] if g["name"] == "constraint_effect"]
+    assert (gate["lost"], gate["gained"]) == (lost, 0)
+    assert manifest["status"] == status
+
+
+def test_a_loss_under_the_constraint_outranks_an_inconclusive_cost(
+    tmp_path, capsys, write_split, backends
+):
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    wrong = ['{"name":"x","kind":"pet"}'] * 40
+    argv = ["--prompt-mode", "runtime_rendered", "--max-conversion-cost", "0.05"]
+    statuses = []
+    for wrong_held in (2, 10):
+        backends(
+            _runtime_candidate(
+                tmp_path, [*wrong[:2], *right[2:]], [*wrong[:wrong_held], *right[wrong_held:]]
+            ),
+            FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED),
+        )
+        _, manifest = _verify(tmp_path, capsys, write_split(rows), *argv)
+        statuses.append(manifest["status"])
+    assert statuses == ["inconclusive", "failed_gate"]
+
+
+@pytest.mark.parametrize(
+    "lost, extra, status",
+    [
+        (1, [], "unmeasured"),
+        (10, [], "failed_gate"),
+        # A threshold with no conversion cost to apply it to is the harness's failure, and
+        # stays one beside the failed check.
+        (1, ["--max-conversion-cost", "0.05"], "failed_harness"),
+        (10, ["--max-conversion-cost", "0.05"], "failed_harness"),
+    ],
+)
+def test_a_loss_under_the_constraint_against_a_reference_not_the_source(
+    tmp_path, capsys, write_split, backends, lost, extra, status
+):
+    import hashlib
+
+    from litetune import litertlm_source
+
+    rows = [row(i) for i in range(40)]
+    right = _answers(rows)
+    candidate = _runtime_candidate(
+        tmp_path, right, ['{"name":"x","kind":"pet"}'] * lost + right[lost:]
+    )
+    model = tmp_path / "model.litertlm"
+    model.write_bytes(b"converted from another checkpoint")
+    litertlm_source.write(
+        model, hashlib.sha256(model.read_bytes()).hexdigest(), litertlm_source.describe("org/base")
+    )
+    backends(candidate, FakeBackend(texts=right, prompt_mode=PromptMode.RUNTIME_RENDERED))
+    _, manifest = _verify(
+        tmp_path, capsys, write_split(rows), "--prompt-mode", "runtime_rendered", *extra
+    )
+    assert manifest["reference"]["twin"]["relation"] == "not_shown"
+    (check,) = [c for c in manifest["checks"] if c["name"] == LOSS_CHECK]
+    assert check["outcome"] == ("failed" if lost == 10 else "passed")
+    assert manifest["status"] == status
+
+
+def test_a_split_0_13_2_prepared_is_read_by_verify(tmp_path, capsys, write_split, backends):
+    rows = [row(i) for i in range(4)]
+    spaced = [{**r, "completion": structured.render_spaced(r["target"], r["schema"])} for r in rows]
+    assert ': "' in spaced[0]["completion"]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    _, manifest = _verify(tmp_path, capsys, write_split(spaced))
+    assert manifest["quality"]["candidate"]["exact_match"]["value"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "record, spelling, said",
+    [
+        ({"structured_output_spelling": "compact"}, "compact", "no space after a comma"),
+        # A checkpoint 0.13.2 trained: the schema's digest and no spelling.
+        ({}, "spaced", "json.dumps's default separators"),
+    ],
+)
+def test_the_contract_states_the_spelling_the_model_was_trained_on(
+    tmp_path, capsys, write_split, backends, record, spelling, said
+):
+    rows = [row(i) for i in range(4)]
+    backends(FakeBackend(texts=_answers(rows)), FakeBackend(texts=_answers(rows)))
+    reference = _reference_with_record(
+        tmp_path, structured_output_sha256=structured.schema_digest(SCHEMA), **record
+    )
+    argv = ["verify", "--model", str(tmp_path / "m.litertlm"), "--reference", str(reference)]
+    main([*argv, "--data", str(write_split(rows)), "--json"])
+    manifest = json.loads(capsys.readouterr().out)
+    assert manifest["structured_output"]["spelling"] == spelling
+    section = structured.bundle_section(manifest)
+    assert section is not None and said in section["answer"]
+
+
+def test_a_manifest_from_before_the_spelling_was_recorded_is_the_spaced_one():
+    # 0.13.2 and earlier wrote one spelling, and no key for it.
+    section = structured.bundle_section(_structured_manifest())
+    assert section is not None and "json.dumps's default separators" in section["answer"]
+
+
+def test_the_contract_says_when_the_spelling_is_not_recorded():
+    manifest = _structured_manifest()
+    manifest["structured_output"]["spelling"] = None
+    section = structured.bundle_section(manifest)
+    assert section is not None and "does not record" in section["answer"]
 
 
 def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source_is_no_cost(
@@ -634,7 +834,8 @@ def test_a_constrained_difference_against_a_reference_not_shown_to_be_the_source
     assert cost["available"] is False and "value" not in cost
     assert "not shown to be the checkpoint" in cost["reason"]
     assert not [t for t in manifest["limitations"] if t.startswith(COST_RESOLVED)]
-    assert manifest["status"] == "unmeasured"
+    # The loss under the constraint is against the candidate itself, whatever the reference.
+    assert manifest["status"] == "failed_gate"
 
 
 def test_a_constrained_difference_against_the_untuned_base_is_no_cost(
@@ -1081,7 +1282,7 @@ def test_a_null_target_is_an_answer_not_a_missing_label():
 
 
 def test_an_integral_float_target_is_spelled_as_an_integer():
-    assert structured.render({"name": "a", "age": 3.0}, SCHEMA) == '{"name": "a", "age": 3}'
+    assert structured.render({"name": "a", "age": 3.0}, SCHEMA) == '{"name":"a","age":3}'
     assert structured.render(3.0, {"type": "number"}) == "3.0"
 
 

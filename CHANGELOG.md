@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Prepare and tune again a json-schema model made with 0.13.2 or earlier if your app constrains replies: `prepare` now writes schema completions as compact JSON, with none of the spaces LiteRT-LM's constraint cannot write on a ByteLevel tokenizer, `tune` refuses a split with the old spelling, and `verify` ends `failed_gate` when the constraint costs exact match and an exact McNemar test puts the loss below p=0.05 (#236).
 - Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#238).
 - `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#238).
 - `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#238).
