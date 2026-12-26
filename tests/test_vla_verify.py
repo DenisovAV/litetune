@@ -693,6 +693,36 @@ def test_gate_agrees_with_verify_gate_everywhere(threshold: float | None, tmp_pa
             assert gate(cost, threshold)[0] is expected, (value, ci95, threshold)
 
 
+# Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984], and its mirror. The
+# interval is not symmetric, so value ± ci95 (ci95 the larger side, 0.0584) reads another
+# verdict on each: these are the cases where a gate reading it would be wrong.
+_LOST_FOUR = ([True] * 100, [False] * 4 + [True] * 96)
+
+
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "status"),
+    [
+        (False, 0.0, Status.FAILED_GATE),  # lower +0.0015 is above 0; value - ci95 is not
+        (True, 0.01, Status.PASSED),  # upper -0.0015 is within 0.01; value + ci95 is not
+        (True, 0.0, Status.PASSED),
+    ],
+)
+def test_both_gates_read_an_asymmetric_interval_by_its_ends(
+    mirror: bool, threshold: float, status: Status, tmp_path: Path
+) -> None:
+    from litetune.metrics import paired_difference
+
+    a, b = _LOST_FOUR
+    cost = paired_difference(b, a) if mirror else paired_difference(a, b)
+    assert cost.value - cost.ci95 < cost.lower or cost.upper < cost.value + cost.ci95
+    assert gate(cost, threshold)[0] is status
+    verify_request = VerifyRequest(
+        model=tmp_path / "m", reference="r", data=tmp_path / "d", max_conversion_cost=threshold
+    )
+    run = _Run(request=verify_request, events=EventStream(echo_json=False))
+    assert _gate(run, verify_request, cost) is status
+
+
 @pytest.mark.parametrize(
     ("successes", "floored"), [(0, True), (20, True), (21, False), (400, False)]
 )
@@ -1369,7 +1399,7 @@ def test_summarise_reads_a_measured_manifest(tmp_path: Path) -> None:
     assert text.startswith(f"status: {result.status.value}")
     assert "offline normalized: mean |Δ|" in text
     assert "LIBERO success, reference: 1 ±0" in text
-    assert "success drop: 0.05 ±" in text
+    assert "success drop: 0.05 [+" in text
     assert "discordant; resolved)" in text
     assert "gate conversion_cost: could_not_check" in text
 
@@ -3556,7 +3586,9 @@ def test_a_resolved_success_drop_is_said_loudly_and_leaves_the_status_alone(
     assert drop["resolved"] and drop["value"] == pytest.approx(0.25)
     assert result.status is Status.PASSED
     (loud,) = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
-    assert loud.startswith(f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (±")
+    assert loud.startswith(
+        f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (95 % interval [+"
+    )
     assert "100 discordant" in loud and "not a drop-in replacement" in loud
     lines = vla_verify.summarise(result.manifest)
     assert lines[1] == f"  ⚠ {loud}"

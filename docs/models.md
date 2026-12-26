@@ -660,7 +660,8 @@ What has and has not been measured
   0.9287, the int8 file 0.9347, the int4 file 0.9413 and Google's 440m file
   0.8233. Both files' gate was inconclusive: the conversion cost per draw was
   -0.0100 to -0.0033 (int8) and -0.0167 to -0.0067 (int4), with intervals of
-  ±0.016 to ±0.023 at 300 held-out rows, wider than the 0.01 threshold. Their
+  ±0.016 to ±0.023 at 300 held-out rows under the interval litetune used before
+  Tango's, wider than the 0.01 threshold. Their
   gain over Google's file, +0.1113 (int8) and +0.1180 (int4), was resolved in
   every draw. This was litetune's first int4 image file.
 - The same int8 file was measured first with its text tower given a Mac's GPU

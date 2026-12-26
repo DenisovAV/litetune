@@ -129,7 +129,7 @@ from litetune.lora_export import (
     export_lora_base,
 )
 from litetune.manifest import RunStatus, worst_status
-from litetune.metrics import SCORERS, cost_warnings, warning_lines
+from litetune.metrics import SCORERS, cost_warnings, interval_text, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
     ACCEPTED as ONNX_ACCEPTED,
@@ -1984,7 +1984,7 @@ def summarise(manifest: dict) -> list[str]:
             f"  constrained to the schema: exact match {_num(exact.get('value'))} "
             f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')}), schema-valid "
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
-            f"±{_num(cost.get('ci95'))}"
+            f"{interval_text(cost) or '±' + _num(cost.get('ci95'))}"
         )
         if constrained.get("held_all") is False:
             lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
@@ -2033,7 +2033,8 @@ def summarise(manifest: dict) -> list[str]:
         else:
             moved = "did not change the score"
         lines.append(
-            f"  grammar_effect: the grammar {moved} ±{_num(grammar.get('ci95'))}{resolved}"
+            f"  grammar_effect: the grammar {moved} "
+            f"{interval_text(grammar) or '±' + _num(grammar.get('ci95'))}{resolved}"
         )
 
     for name, value in _mapping(manifest.get("attribution")).items():
@@ -2043,7 +2044,7 @@ def summarise(manifest: dict) -> list[str]:
             resolved = "" if value.get("resolved") else "  (unresolved at this sample size)"
             lines.append(
                 f"  {name}: {_num(value.get('value'), signed=True)} "
-                f"±{_num(value.get('ci95'))}{resolved}"
+                f"{interval_text(value) or '±' + _num(value.get('ci95'))}{resolved}"
             )
         else:
             lines.append(f"  {name}: unavailable — {value.get('reason')}")

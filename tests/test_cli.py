@@ -656,6 +656,25 @@ def test_summary_never_prints_a_bare_number():
     assert "conversion_cost: +0.0297 ±0.0170" in text
 
 
+def test_summary_shows_a_paired_difference_by_its_ends():
+    # A paired interval is not symmetric: the summary shows the ends the verdict read.
+    manifest = {
+        "status": "passed",
+        "attribution": {
+            "conversion_cost": {
+                "available": True,
+                "value": 0.0078,
+                "ci95": 0.0103,
+                "low": 0.0018,
+                "high": 0.0182,
+                "resolved": True,
+            }
+        },
+    }
+    text = "\n".join(summarise(manifest))
+    assert "conversion_cost: +0.0078 [+0.0018, +0.0182]" in text and "±0.0103" not in text
+
+
 def test_summary_says_when_a_difference_is_unresolved():
     manifest = {
         "status": "passed",

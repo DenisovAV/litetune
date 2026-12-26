@@ -5063,6 +5063,19 @@ def test_a_gate_some_split_can_pass_does_not_say_none_can():
     assert status == "inconclusive" and "no finite number" not in check.detail
 
 
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "verdict"),
+    [(False, 0.0, "failed_gate"), (True, 0.01, "passed")],
+)
+def test_the_gate_reads_an_asymmetric_interval_by_its_ends(mirror, threshold, verdict):
+    # Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984]. value ± ci95 would
+    # read inconclusive on both (`metrics.paired_difference`).
+    lost = [True] * 100
+    won = [False] * 4 + [True] * 96
+    cost = paired_difference(won, lost) if mirror else paired_difference(lost, won)
+    assert gate([cost], threshold)[0] == verdict
+
+
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():
     """Audit 2026-12-17: 210 agreeing held-out rows read +0.0000 ±0.0143 against 0.01."""
     from litetune.metrics import paired_difference

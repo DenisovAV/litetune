@@ -1135,8 +1135,8 @@ def test_a_resolved_cost_earns_a_limitation_naming_metric_value_and_interval():
     cost = paired_difference([True] * 100, [True] * 80 + [False] * 20)
     text = resolved_cost_limitation(cost, candidate="LiteRT int4", metric="task success")
     assert text == (
-        f"{COST_RESOLVED}: LiteRT int4 loses 0.2000 of task success (±{cost.ci95:.4f} at 95 %, "
-        "n=100, 20 discordant) — not a drop-in replacement"
+        f"{COST_RESOLVED}: LiteRT int4 loses 0.2000 of task success (95 % interval "
+        f"[{cost.lower:+.4f}, {cost.upper:+.4f}], n=100, 20 discordant) — not a drop-in replacement"
     )
     where = resolved_cost_limitation(cost, candidate="c", metric="m", where=" in draw 2")
     assert where is not None and "20 discordant) in draw 2 — not" in where
@@ -1154,6 +1154,61 @@ def test_an_unresolved_cost_or_a_resolved_improvement_earns_none():
     edge = replace(unresolved, value=0.02, low_end=0.0, high_end=0.04)
     assert resolved_cost_limitation(edge, candidate="c", metric="m") is None
     assert resolved_cost_limitation(replace(edge, low_end=0.0001), candidate="c", metric="m")
+
+
+def test_a_resolved_cost_shows_the_interval_it_was_resolved_on():
+    # 5 of 640 rows lost and none won: [+0.0018, +0.0182] excludes zero, where
+    # value ± ci95, 0.0078 ± 0.0103, would read as reaching below it.
+    from litetune.metrics import paired_difference, resolved_cost_limitation
+
+    cost = paired_difference([True] * 5 + [True] * 635, [False] * 5 + [True] * 635)
+    assert cost.resolved and cost.value - cost.ci95 < 0 < cost.lower
+    text = resolved_cost_limitation(cost, candidate="c", metric="m")
+    assert text is not None and "±" not in text
+    assert f"95 % interval [{cost.lower:+.4f}, {cost.upper:+.4f}]" in text
+
+
+def test_a_paired_interval_is_shown_by_its_ends_and_any_other_by_its_half_width():
+    from litetune.metrics import interval_text, paired_difference
+
+    shown = paired_difference([True] * 4 + [True] * 396, [False] * 4 + [True] * 396).as_dict()
+    assert interval_text(shown) == f"[{shown['low']:+.4f}, {shown['high']:+.4f}]"
+    assert interval_text({"value": 0.1, "ci95": 0.02}) is None
+    assert interval_text({"low": True, "high": 0.1}) is None
+
+
+@pytest.mark.parametrize("n", range(1, 400))
+def test_the_rows_a_gate_needs_agree_with_the_interval_on_a_threshold_that_is_an_end(n):
+    from litetune.metrics import rows_to_resolve, tango_interval
+
+    # A threshold exactly at n rows' end: the closed form alone was a row off on some.
+    threshold = tango_interval(0, 0, n)[1]
+    need = rows_to_resolve(threshold)
+    assert need is not None and tango_interval(0, 0, need)[1] <= threshold
+    assert need == 1 or tango_interval(0, 0, need - 1)[1] > threshold
+
+
+def test_ci95_is_the_larger_side_and_the_manifest_keeps_both_ends():
+    from litetune.metrics import paired_difference, rows_to_resolve
+
+    d = paired_difference([True] * 100, [False] * 4 + [True] * 96)
+    assert d.value - d.ci95 <= d.lower and d.upper <= d.value + d.ci95
+    assert d.ci95 == pytest.approx(max(d.upper - d.value, d.value - d.lower))
+    shown = d.as_dict()
+    assert (shown["low"], shown["high"]) == (
+        pytest.approx(d.lower, abs=1e-6),
+        pytest.approx(d.upper, abs=1e-6),
+    )
+    assert rows_to_resolve(1.0) == 1 and rows_to_resolve(2.0) == 1
+
+
+def test_samples_of_different_lengths_are_not_paired():
+    from litetune.metrics import paired_difference
+
+    with pytest.raises(ValueError, match="1 outcomes against 2: not the same examples"):
+        paired_difference([True], [True, False])
+    with pytest.raises(ValueError, match="0 outcomes against 1"):
+        paired_difference([], [True])
 
 
 def test_an_unpaired_cost_names_no_discordant_count():

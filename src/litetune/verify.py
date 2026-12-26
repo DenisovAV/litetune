@@ -4048,7 +4048,14 @@ def _verify_artifact(
         "sign": "positive conversion_cost means the converted model scores below the reference",
     }
     if isinstance(cost, Difference):
-        events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+        events.metric(
+            "conversion_cost",
+            cost.value,
+            ci95=cost.ci95,
+            low=cost.lower,
+            high=cost.upper,
+            resolved=cost.resolved,
+        )
         if not cost.resolved:
             run.limitation(cost.detail)
         said = resolved_cost_limitation(

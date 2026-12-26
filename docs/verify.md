@@ -40,7 +40,8 @@ Rows on which the two sides never disagreed bound the cost, they do not show it 
 no disagreement the ends are ±z²/(n + z²), about ±3.84/n, so 73 agreeing rows read as 0.0000
 within [−0.0500, +0.0500] and pass `--max-conversion-cost 0.05`, 72 do not, and none pass
 `--max-conversion-cost 0`. Whether the interval holds zero is McNemar's test, so a gate at 0
-and whether a difference is resolved read as they did under the earlier interval. `--max-conversion-cost` takes a finite
+and whether a difference is resolved read as they did under the earlier interval, except on one
+to three rows that all favour the candidate, which passed a gate at 0 then and do not now. `--max-conversion-cost` takes a finite
 number.
 
 When the converted model scores worse than its float twin and the 95 % interval of

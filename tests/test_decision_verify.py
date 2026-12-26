@@ -450,7 +450,8 @@ def test_a_runtime_that_answers_differently_is_refused(split, tmp_path):
     difference = fields["quality"]["accuracy_difference"]
     assert difference["value"] < 0 and difference["resolved"]
     assert f"the runtime loses {-difference['value']:.4f} of decision accuracy" in loud
-    assert f"±{difference['ci95']:.4f} at 95 %" in loud
+    # The cost is the difference reversed, so its interval is the difference's, negated.
+    assert f"95 % interval [{-difference['high']:+.4f}, {-difference['low']:+.4f}]" in loud
 
 
 def test_a_self_check_that_cannot_decide_is_a_harness_failure(split, tmp_path):

@@ -245,8 +245,13 @@ class TerminalRenderer:
         elif event.kind == "metric":
             value = d.get("value")
             ci = d.get("ci95")
+            low, high = d.get("low"), d.get("high")
             shown = f"{value:.4f}" if isinstance(value, float) else value
-            suffix = f" ±{ci:.4f}" if isinstance(ci, float) else ""
+            if isinstance(low, float) and isinstance(high, float):
+                # A paired interval is not symmetric: show the ends its verdict was read from.
+                suffix = f" [{low:+.4f}, {high:+.4f}]"
+            else:
+                suffix = f" ±{ci:.4f}" if isinstance(ci, float) else ""
             print(f"  {d.get('name')}: {shown}{suffix}", file=self._out, flush=True)
         elif event.kind == "check":
             mark = self.SYMBOL.get(d.get("outcome", ""), "?")

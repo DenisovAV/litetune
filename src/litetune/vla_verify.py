@@ -72,6 +72,7 @@ from litetune.metrics import (
     Difference,
     Proportion,
     cost_warnings,
+    interval_text,
     paired_difference,
     resolved_cost_limitation,
     warning_lines,
@@ -4646,7 +4647,14 @@ def _closed_loop(
     manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
     for label, rate in (("reference", ref_rate), ("candidate", cand_rate)):
         events.metric(f"{label}.success", rate.value, ci95=rate.ci95, n=rate.n)
-    events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+    events.metric(
+        "conversion_cost",
+        cost.value,
+        ci95=cost.ci95,
+        low=cost.lower,
+        high=cost.upper,
+        resolved=cost.resolved,
+    )
     state.limitations.extend(LIMITATIONS)
     if reference_run["source"] == "reused":
         produced = _mapping(reference_run.get("produced"))
@@ -4767,7 +4775,8 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
         drop = _mapping(closed.get("success_drop"))
         resolved = drop.get("resolved")
         lines.append(
-            f"  success drop: {_fmt(drop.get('value'))} ±{_fmt(drop.get('ci95'))} "
+            f"  success drop: {_fmt(drop.get('value'))} "
+            f"{interval_text(drop) or '±' + _fmt(drop.get('ci95'))} "
             f"({drop.get('discordant')} discordant; "
             + (
                 "resolved"

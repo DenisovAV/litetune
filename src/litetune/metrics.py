@@ -91,7 +91,21 @@ def rows_to_resolve(threshold: float) -> int | None:
         return 1
     rows = Z95 * Z95 * (1 - threshold) / threshold
     # A threshold below about 1e-308 makes this infinite, which ceil cannot take.
-    return math.ceil(rows) if math.isfinite(rows) else None
+    if not math.isfinite(rows):
+        return None
+    need = max(1, math.ceil(rows))
+    # On a threshold that is itself an end, the closed form and the bisected end the gate
+    # reads can round apart by a row: step to the row count the gate agrees with. A row or
+    # two at most, so the steps are bounded: past about 1e15 rows a row no longer moves the end.
+    for _ in range(3):
+        if tango_interval(0, 0, need)[1] <= threshold:
+            break
+        need += 1
+    for _ in range(3):
+        if need == 1 or tango_interval(0, 0, need - 1)[1] > threshold:
+            break
+        need -= 1
+    return need
 
 
 # ---------------------------------------------------------------------------
@@ -1575,6 +1589,8 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     the larger of the interval's two sides, so `value ± ci95` never reads narrower
     than the interval.
     """
+    if len(a) != len(b):
+        raise ValueError(f"{len(a)} outcomes against {len(b)}: not the same examples")
     n = len(a)
     if n == 0:
         raise ValueError("cannot difference an empty sample")
@@ -1622,6 +1638,16 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
 COST_RESOLVED = "conversion cost resolved"
 
 
+def interval_text(entry: Mapping[str, Any]) -> str | None:
+    """`[low, high]` from an entry that carries an interval's ends (`Difference.as_dict` of a
+    paired difference), or None. A paired interval is not symmetric, so `value ± ci95` is not
+    the interval its verdict was read from."""
+    low, high = entry.get("low"), entry.get("high")
+    if all(isinstance(x, int | float) and not isinstance(x, bool) for x in (low, high)):
+        return f"[{low:+.4f}, {high:+.4f}]"
+    return None
+
+
 def resolved_cost_limitation(
     cost: Difference, *, candidate: str, metric: str, where: str = ""
 ) -> str | None:
@@ -1637,7 +1663,8 @@ def resolved_cost_limitation(
     discordant = f", {cost.discordant} discordant" if cost.discordant is not None else ""
     return (
         f"{COST_RESOLVED}: {candidate} loses {cost.value:.4f} of {metric} "
-        f"(±{cost.ci95:.4f} at 95 %, n={cost.n_a}{discordant}){where} — not a drop-in "
+        f"(95 % interval [{cost.lower:+.4f}, {cost.upper:+.4f}], n={cost.n_a}{discordant}){where}"
+        " — not a drop-in "
         "replacement"
     )
 
