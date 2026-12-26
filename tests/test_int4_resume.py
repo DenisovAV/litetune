@@ -628,6 +628,25 @@ def _gptq_kept_for_the_rerun(tune_fake):
     assert (entry / int4_gptq.CHECKPOINT_DIR_NAME / "config.json").is_file()
 
 
+def test_an_int4_that_failed_beside_a_tuning_that_gained_too_little_keeps_gptq(
+    tune_fake,
+    toolchain,  # noqa: F811
+    tmp_path,
+    model,
+    rows,
+):
+    # The tuning's answer ends int4-tuned by design; int4 failing is still a failure.
+    tune_fake.tune_answer = {
+        "method": "not_tuned",
+        "reason": "tuning moved the KL from 0.30000 to 0.29000, less than 10% nearer",
+        "tuning": {"tuned": False, "kl_before": 0.3, "kl_after": 0.29},
+    }
+    toolchain.default = RecipeRun(returncode=1, stderr="Traceback\nRuntimeError: boom")
+    result = run_export(_request(model, rows, tmp_path / "out", ("int4", "int4-tuned")))
+    assert not result.exports[0].ok
+    _gptq_kept_for_the_rerun(tune_fake)
+
+
 def test_a_tuning_that_never_started_for_want_of_gpu_memory_keeps_gptq(
     tune_fake, tmp_path, model, rows
 ):
@@ -687,6 +706,22 @@ def test_a_recipe_gptq_does_not_serve_does_not_hold_the_store(
     assert _bulky(tmp_path / "out") == []
 
 
+def test_a_convert_gptq_serves_no_recipe_of_leaves_what_a_failed_one_kept(
+    tune_fake, tmp_path, model, rows
+):
+    # The failed int4-tuned run kept GPTQ; an int8 convert into the same folder succeeding says
+    # nothing about it, and the rerun of int4-tuned resumes from it.
+    out = tmp_path / "out"
+    tune_fake.tune_returncode = 1
+    run_export(_request(model, rows, out))
+    kept = _bulky(out)
+    assert kept
+    result = run_export(_request(model, rows, out, ("int8",)))
+    assert [e.ok for e in result.exports] == [True]
+    assert _bulky(out) == kept
+    _gptq_kept_for_the_rerun(tune_fake)
+
+
 def test_a_tuning_that_gained_too_little_is_told_from_one_that_gave_no_answer():
     failed = int4_gptq.unfinished("the tuning step exited 1: boom")
     busy = int4_gptq.unfinished("needs about 20 GB of free memory")
@@ -694,6 +729,17 @@ def test_a_tuning_that_gained_too_little_is_told_from_one_that_gave_no_answer():
     declined = int4_gptq.unfinished("less than 10% nearer")
     declined.report = {"tuning": {"tuned": False, "kl_after": 0.29}}
     assert int4_resume.declined(declined)
+    faulted = int4_gptq.unfinished("less than 10% nearer")
+    faulted.report = {
+        "tuning": {"tuned": False, "kl_after": 0.29, "stopped": "the gradient was not finite"}
+    }
+    assert not int4_resume.declined(faulted)
+    finished = int4_gptq.Int4Weights(method=int4_gptq.GPTQ, reason="")
+    finished.report = {"tuning": {"tuned": False, "kl_after": 0.29}}
+    assert not int4_resume.declined(finished)
+    tuned = int4_gptq.unfinished("the export of the tuned weights failed")
+    tuned.report = {"tuning": {"tuned": True, "kl_after": 0.1}}
+    assert not int4_resume.declined(tuned)
     assert not int4_resume.declined(failed)
     assert not int4_resume.declined(busy)
     assert not int4_resume.declined(None)

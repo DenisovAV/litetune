@@ -1871,20 +1871,21 @@ def run_onnx_export(
             _remove_staging(result, _Staging(parts))
         # What the store kept for a rerun (GPTQ serves `int4-tuned` alone here) is cleared once
         # every such folder passed or the tuning gained too little, and left for the rerun
-        # otherwise (`int4_resume.keeps`).
+        # otherwise (`int4_resume.keeps`), a convert with no such folder included.
+        served = [e for e in result.exports if e.recipe == TUNED_RECIPE]
         int4_resume.settle(
             int4_resume.Store(request.output_dir),
             [entry for step in result.int4_steps for entry in step.kept],
             keep=int4_resume.keeps(
                 succeeded=finished
+                and bool(served)
                 and all(
                     e.outcome is Outcome.PASSED
                     or (
                         result.tuned_file is None
                         and any(int4_resume.declined(step) for step in result.int4_steps)
                     )
-                    for e in result.exports
-                    if e.recipe == TUNED_RECIPE
+                    for e in served
                 )
             ),
             whole=True,

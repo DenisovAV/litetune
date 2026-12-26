@@ -348,7 +348,8 @@ text says when either was used, and so does the record: `exports[].int4.resume` 
 `convert litertlm`, and the tuning's `resumed_from_step`.
 A convert whose `int4` and `int4-tuned` recipes all pass (or whose tuning ran and gained too
 little) removes the checkpoints and the state kept there, its own and any an earlier run left for
-other inputs; any other ending, whatever stopped it, leaves them for the rerun, and removing
+other inputs; any other ending, whatever stopped it, and a convert with neither recipe, leaves
+them for the rerun, and removing
 `_litetune-int4-gptq/resume/` frees that space.
 GPTQ itself is not resumed part way through its layers. One output directory serves one
 convert at a time.

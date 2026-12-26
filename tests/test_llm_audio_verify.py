@@ -23,6 +23,7 @@ import pytest
 from conftest import FakeBackend
 from llm_audio_fixtures import attention_ok, write_audio_checkpoint, write_wav
 from llm_image_fixtures import TEMPLATE, pin_template, write_checkpoint
+from test_llm_audio_prepare import NO_AUDIO
 
 from litetune import envs, llm_audio, verify_rows
 from litetune.checks import Outcome
@@ -223,15 +224,7 @@ def test_unless_asked_for_the_split_reads_no_audio(tmp_path):
     assert plain.id == text.id
 
 
-@pytest.mark.parametrize(
-    "base",
-    [
-        "google/gemma-3-270m-it",
-        "google/gemma-4-31B-it",
-        "LiquidAI/LFM2.5-VL-450M",
-        "Qwen/Qwen3-0.6B",
-    ],
-)
+@pytest.mark.parametrize("base", NO_AUDIO)
 def test_a_reference_that_takes_no_audio_refuses_a_split_with_clips(tmp_path, base):
     reference = tmp_path / "other"
     reference.mkdir()

@@ -689,15 +689,35 @@ def test_a_picture_base_that_fits_trains_in_train_vision_unquantized(sized, lora
     ("model", "skipped"),
     [
         ("google/gemma-4-31B-it", ("model.vision_tower", "model.embed_vision", "lm_head")),
-        (
-            "google/gemma-4-E4B-it",
+        *(
             (
-                "model.vision_tower",
-                "model.embed_vision",
-                "model.audio_tower",
-                "model.embed_audio",
-                "lm_head",
-            ),
+                model,
+                (
+                    "model.vision_tower",
+                    "model.embed_vision",
+                    "model.audio_tower",
+                    "model.embed_audio",
+                    "lm_head",
+                ),
+            )
+            for model in (
+                "google/gemma-4-E2B-it",
+                "google/gemma-4-E4B-it",
+                "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+                "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+            )
+        ),
+        (
+            "LiquidAI/LFM2.5-VL-450M",
+            ("model.vision_tower", "model.multi_modal_projector", "lm_head"),
+        ),
+        (
+            "OpenGVLab/InternVL3-1B-hf",
+            ("model.vision_tower", "model.multi_modal_projector", "lm_head"),
+        ),
+        (
+            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            ("model.vision_model", "model.connector", "lm_head"),
         ),
     ],
 )
@@ -1076,6 +1096,9 @@ def test_the_load_refuses_a_tower_layer_held_in_4_bits():
     # A name that only starts like a skipped module is not under it.
     lookalike = Tree({"model.vision_towers.q": _module("w")})
     assert four_bit_under(lookalike, skip, lambda m: m.four_bit) == []
+    # A skipped module that is itself the layer held in 4 bits, as `lm_head` would be.
+    itself = Tree({"lm_head": _module("w"), "model.language_model.q": _module("w")})
+    assert four_bit_under(itself, ("lm_head",), lambda m: m.four_bit) == ["lm_head"]
 
 
 # -- the script's own 4-bit load and merge, with transformers, peft and bitsandbytes stood in --

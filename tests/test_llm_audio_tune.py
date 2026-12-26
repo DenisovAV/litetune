@@ -256,6 +256,18 @@ def test_tune_refuses_a_split_with_clips_for_a_model_that_takes_none(trainer, tm
     assert trainer.configs == []
 
 
+def test_a_split_that_cannot_be_read_again_for_its_clips_is_refused(trainer, tmp_path, monkeypatch):
+    # The count of rows with a clip fails closed: a read fault is a refusal, never "no clips".
+    def unreadable(path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(tune_module, "audio_rows_in", unreadable)
+    result = run_tune(_request(tmp_path, model="Qwen/Qwen3-0.6B"))
+    refused = check_named(result, AUDIO_CHECK)
+    assert refused.outcome is Outcome.FAILED and "Input/output error" in refused.detail
+    assert trainer.configs == []
+
+
 def test_a_checkpoint_of_another_audio_model_is_refused_naming_its_base(tmp_path):
     checkpoint = tmp_path / "e4b-tuned"
     checkpoint.mkdir()

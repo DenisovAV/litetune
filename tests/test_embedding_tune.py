@@ -514,6 +514,17 @@ def test_a_split_whose_rows_carry_a_clip_is_refused(toolchain, tmp_path, model):
     assert toolchain.calls == []
 
 
+def test_verify_refuses_a_held_out_split_whose_rows_carry_a_clip(tmp_path):
+    from litetune.embedding_verify import _read_states
+
+    s = _split(tmp_path)
+    lines = s.heldout.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"audio": "clips/x.wav"}
+    s.heldout.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the held-out split .* 'audio'"):
+        _read_states(s.heldout, _decision(), "held-out")
+
+
 def test_another_revision_is_refused(split, tmp_path):
     with pytest.raises(EmbeddingTuneError, match="914f7f89"):
         _request(split, tmp_path, revision="main")

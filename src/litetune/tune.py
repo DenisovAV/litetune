@@ -5672,8 +5672,12 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         # answer it teaches would be one to a clip the model never hears.
         try:
             unheard = audio_rows_in(request.data)
-        except (OSError, UnicodeDecodeError):
-            unheard = 0  # the split was read above; a reader's fault is its own refusal
+        except (OSError, UnicodeDecodeError) as exc:
+            return _refused(
+                result,
+                events,
+                Check.failed(AUDIO_CHECK, str(exc), observed={"data": str(request.data)}),
+            )
         if unheard:
             return _refused(
                 result,

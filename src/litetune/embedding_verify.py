@@ -139,6 +139,7 @@ from litetune.embedding_tune import (
     pictures_in_both,
     processor_digests,
     read_image_split,
+    refuse_audio_rows,
     states_of,
     texts_in_both,
 )
@@ -2368,6 +2369,7 @@ def _read_states(path: Path, decision: Decision, what: str) -> list[LabelledText
         rows = read_rows(Path(path))
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
+    refuse_audio_rows(Path(path), what)
     states = states_of(rows, decision, Path(path))
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")

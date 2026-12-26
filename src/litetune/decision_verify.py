@@ -210,6 +210,14 @@ def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
             ) from exc
         if not isinstance(row, dict):
             raise DecisionRowsError(f"{path}:{lineno}: expected an object with a 'prompt'")
+        # A decision is measured on its state's text: a picture or a clip beside it is refused,
+        # not scored as that text (an embedding model's picture decisions are its own verify).
+        carried = [key for key in ("image", "audio") if row.get(key) is not None]
+        if carried:
+            raise DecisionRowsError(
+                f"{path}:{lineno}: the row carries {' and '.join(repr(k) for k in carried)}, and "
+                "a decision is measured on its state's text alone; drop it from the rows"
+            )
         prompt, target = row.get("prompt"), row.get("target", row.get("completion"))
         if not isinstance(prompt, str) or not prompt.endswith(suffix) or prompt == suffix:
             raise DecisionRowsError(

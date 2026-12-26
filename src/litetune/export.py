@@ -5632,13 +5632,16 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         # The GPTQ checkpoint is a float copy of the model, removed when the sweep succeeds, and
         # so is what the store kept for a rerun (`int4_resume.settle`); its report stays beside
         # the recipes. A sweep where a recipe GPTQ serves did not pass leaves the store as it is.
+        # A sweep GPTQ served no recipe of leaves the store too: it did not succeed at what the
+        # store holds, and clearing it would drop what a failed `int4` run left for its rerun.
         held_int4 = [request._int4, request._int4_tuned]  # type: ignore[attr-defined]
+        served = [e for e in result.exports if request.gptq_applies(e.recipe)]
         keep = int4_resume.keeps(
             succeeded=finished
+            and bool(served)
             and all(
                 e.ok or (tuned_recipe(e.recipe) and int4_resume.declined(held_int4[1]))
-                for e in result.exports
-                if request.gptq_applies(e.recipe)
+                for e in served
             )
         )
         for weights in held_int4:

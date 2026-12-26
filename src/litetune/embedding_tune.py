@@ -1727,6 +1727,7 @@ def read_image_split(path: Path, decision: Decision, what: str) -> list[Labelled
     path = Path(path)
     if not path.is_file():
         raise EmbeddingTuneError(f"the {what} split {path} does not exist")
+    refuse_audio_rows(path, what)
     try:
         objects = read_objects(path, images=True)
     except PrepareError as exc:
@@ -2633,6 +2634,22 @@ def write_report(result: EmbeddingTuneResult, path: Path | None = None) -> Path:
     return owned.write_report(result.request.output_dir, WRITTEN_NAMES, result.run_id, text, path)
 
 
+def refuse_audio_rows(path: Path, what: str) -> None:
+    """An embedding model hears no clip: a split with a row that gives one is refused, for `tune`
+    and for `verify`, text and image splits alike, not embedded as its text or its picture."""
+    from litetune.llm_audio import audio_rows_in
+
+    try:
+        unheard = audio_rows_in(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EmbeddingTuneError(f"the {what} split {path} could not be read: {exc}") from exc
+    if unheard:
+        raise EmbeddingTuneError(
+            f"{unheard} row(s) of the {what} split {path} carry an 'audio', and no embedding "
+            "model litetune tunes hears a clip; drop the 'audio' from those rows"
+        )
+
+
 def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]:
     if not path.is_file():
         raise EmbeddingTuneError(f"the {what} split {path} does not exist")
@@ -2640,15 +2657,7 @@ def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]
         rows = read_rows(path)
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
-    # An embedding model hears no clip: a row that gives one is refused, not embedded as its text.
-    from litetune.llm_audio import audio_rows_in
-
-    unheard = audio_rows_in(path)
-    if unheard:
-        raise EmbeddingTuneError(
-            f"{unheard} row(s) of the {what} split {path} carry an 'audio', and the embedding "
-            "models litetune tunes take a text or a picture; drop the 'audio' from those rows"
-        )
+    refuse_audio_rows(path, what)
     states = states_of(rows, decision, path)
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")

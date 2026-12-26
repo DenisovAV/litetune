@@ -254,6 +254,38 @@ def test_a_tuning_that_did_not_finish_keeps_gptqs_result_for_the_rerun(run, tmp_
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
 
 
+def test_a_convert_without_int4_tuned_leaves_what_a_failed_one_kept(run, tmp_path):
+    run.tune_answer = {"method": "unfinished", "reason": "CUDA out of memory"}
+    model = _model(tmp_path)
+    run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+    other = run_onnx_export(_request(model, tmp_path, recipes=("int4",)))
+    assert {e.recipe for e in other.exports} == {"int4"}, other.as_dict()
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+
+def test_a_convert_interrupted_after_int4_tuned_passed_keeps_the_store(run, tmp_path, monkeypatch):
+    from litetune import onnx_convert
+
+    original = onnx_convert._build_one
+    built: list[str] = []
+
+    def interrupted_second(request, result, export, *args, **kwargs):
+        built.append(export.recipe)
+        if export.recipe != "int4-tuned":
+            raise KeyboardInterrupt
+        return original(request, result, export, *args, **kwargs)
+
+    monkeypatch.setattr(onnx_convert, "_build_one", interrupted_second)
+    with pytest.raises(KeyboardInterrupt):
+        run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned", "int4")))
+    assert built[0] == "int4-tuned" and built[-1] == "int4"
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+
 def test_a_tuning_step_that_raised_keeps_gptqs_result(run, tmp_path, monkeypatch):
     def raised(*args, **kwargs):
         raise RuntimeError("a bug in the tuning step's caller")

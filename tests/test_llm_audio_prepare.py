@@ -598,3 +598,31 @@ def test_audio_rows_in_counts_only_rows_that_give_a_clip(tmp_path):
     ]
     split.write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert audio_rows_in(split) == 2
+
+
+def test_audio_rows_in_ends_a_row_at_a_line_feed_alone(tmp_path):
+    # A carriage return is whitespace inside a JSON row, as the split's readers take it.
+    split = tmp_path / "cr.jsonl"
+    split.write_bytes(b'{"prompt": "what is said?",\r"audio": "a.wav", "completion": "x"}\n')
+    assert audio_rows_in(split) == 1
+
+
+def test_the_lists_of_models_refused_media_cover_every_family_litetune_knows():
+    # A family added later is a row of one list or the other, or this fails.
+    from test_llm_images_prepare import NO_PICTURES
+
+    from litetune import llm_images, models
+    from litetune.llm_audio import AUDIO_SPECS
+
+    # Matched from a config.json alone, it has no Hub id to name.
+    every = {rule.family for rule in models.RULES} - {"gemma3-text-unidentified"}
+
+    def families(ids):
+        found = {models.identify(model) for model in ids}
+        assert None not in found
+        return {rules.family for rules in found}
+
+    audio = {spec.family for spec in AUDIO_SPECS}
+    assert families(NO_AUDIO) | audio == every and not families(NO_AUDIO) & audio
+    pictures = {spec.family for spec in llm_images.PICTURE_SPECS}
+    assert families(NO_PICTURES) | pictures == every and not families(NO_PICTURES) & pictures

@@ -4666,6 +4666,22 @@ def test_a_bare_carriage_return_between_rows_is_named(tmp_path):
         read_decision_rows(path, decision)
 
 
+@pytest.mark.parametrize("media", [{"image": "pics/a.png"}, {"audio": "clips/a.wav"}])
+def test_a_decision_row_with_a_picture_or_a_clip_is_refused(tmp_path, media):
+    from litetune.decision_verify import DecisionRowsError, read_decision_rows
+    from litetune.decisions import Decision, Option
+
+    decision = Decision("choice", "Which emotion?", tuple(Option(o) for o in OPTIONS), "none")
+    path = tmp_path / "heldout.jsonl"
+    rows = [{"prompt": decision.render("a"), "target": "none"}] * 2
+    rows[1] = rows[1] | media
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(
+        DecisionRowsError, match=rf"heldout\.jsonl:2: the row carries '{next(iter(media))}'"
+    ):
+        read_decision_rows(path, decision)
+
+
 def test_a_decision_file_converted_from_another_checkpoint_is_refused(split, tmp_path, monkeypatch):
     """Codex 2026-12-17: the decision route returned before the twin check, so a file converted
     from checkpoint A was judged against decision checkpoint B."""
