@@ -391,9 +391,8 @@ enum ModelFamily {
       },
     ),
     for (final family in values)
-      css(
-        '.family-${family.name}',
-      ).styles(raw: {'color': 'var(--lt-family-${family.name})'}),
+      css('.family-${family.name}')
+          .styles(raw: {'color': 'var(--lt-family-${family.name})'}),
   ];
 }
 
@@ -440,6 +439,7 @@ enum RunTarget {
   qualcommNpu(RunRuntime.litert, 'Qualcomm NPU (SM8750)'),
   intelNpu(RunRuntime.litert, 'Intel NPU'),
   onnxCpu(RunRuntime.onnx, 'CPU'),
+  onnxWindowsCpu(RunRuntime.onnx, 'Windows CPU'),
   onnxMacGpu(RunRuntime.onnx, 'Mac GPU (WebGPU)'),
   onnxLinuxGpu(RunRuntime.onnx, 'Linux GPU (CUDA)');
 
@@ -748,9 +748,8 @@ class MeasuredCards extends StatelessComponent {
         'border-radius': 'inherit',
       },
     ),
-    css(
-      '.measured-card-link:focus-visible',
-    ).styles(raw: const {'outline': 'none'}),
+    css('.measured-card-link:focus-visible')
+        .styles(raw: const {'outline': 'none'}),
     css('.measured-card:has(.measured-card-link:focus-visible)').styles(
       raw: const {
         'outline': '2px solid var(--lt-muted)',
@@ -759,9 +758,8 @@ class MeasuredCards extends StatelessComponent {
     ),
     // The kind badge above the link's overlay, so a press opens the name
     // rather than the page.
-    css(
-      '.measured-card .kind',
-    ).styles(raw: const {'position': 'relative', 'z-index': '1'}),
+    css('.measured-card .kind')
+        .styles(raw: const {'position': 'relative', 'z-index': '1'}),
     // The affordance, as a line of the card rather than a generated
     // `::after`: the old one hung off `summary` and its text was read out on
     // top of the platform's own expanded/collapsed announcement. A link needs
@@ -856,9 +854,8 @@ class MeasuredCards extends StatelessComponent {
     ),
     // 32 px files shown at 24 px: a square avatar or a wordmark, its own
     // width at that height.
-    css(
-      '.model-logo-tile',
-    ).styles(raw: const {'background': '#fff', 'padding': '0.15rem'}),
+    css('.model-logo-tile')
+        .styles(raw: const {'background': '#fff', 'padding': '0.15rem'}),
     css('.measured-card-logo').styles(
       raw: const {
         'height': '1.5rem',

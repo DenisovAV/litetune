@@ -100,12 +100,15 @@ bool _namesCheckpoint(String section, MeasuredRun model) {
   return fold(section).contains(fold(model.hubId.split('/').last));
 }
 
-/// What a section has to say for a runtime link to it to be honest.
+/// What a section has to say for a runtime link to it to be honest. A word
+/// with a `|` in it is said by any one of its spellings.
 const _runtimeWords = {
   RunTarget.cpu: ['CPU'],
   // A language model's folders run on onnxruntime-genai, bge-small-en-v1.5's
-  // graph on onnxruntime itself; both are ONNX Runtime on the CPU.
-  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime'],
+  // graph on onnxruntime itself, a robot policy's graphs in what its sections
+  // call ONNX Runtime; all are ONNX Runtime on the CPU.
+  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime|ONNX Runtime'],
+  RunTarget.onnxWindowsCpu: ['ONNX', 'Windows', 'CPU', 'onnxruntime'],
   RunTarget.windowsCpu: ['Windows', 'CPU'],
   RunTarget.macGpu: ['Mac', 'GPU'],
   RunTarget.windowsGpu: ['Windows', 'GPU'],
@@ -266,14 +269,16 @@ void main() {
   });
 
   test('Windows and Linux GPU runs stay scoped to the embedding picture run, '
-      'LFM2.5 230M, Gemma 4 E2B and the Qwen 3.5 ONNX folders', () {
+      'Gemma 3 270M, LFM2.5 230M, Gemma 4 E2B and the Qwen 3.5 ONNX folders', () {
     // *More LiquidAI checkpoints* ran LFM2.5-230M through `verify --backend
     // gpu` on an NVIDIA T4 under Linux, and *Qwen 3.5 as ONNX folders* the
     // three Qwen 3.5 sizes' CUDA folders on an NVIDIA A100 under Linux, and
     // *Gemma 4 E2B tuned on pictures: beans* the beans bundle through
     // `verify --backend gpu` on an NVIDIA A100 under Linux, and *MiniCPM5,
     // Granite 4.1, FunctionGemma and the tool path as ONNX folders*
-    // those three checkpoints' CUDA folders on an NVIDIA A100 under Linux; no other
+    // those three checkpoints' CUDA folders on an NVIDIA A100 under Linux, and
+    // *The GPU on Windows and Linux* a gemma-3-270m-it decision bundle through
+    // `verify --backend gpu` on an NVIDIA L4 under Linux; no other
     // language model card has a checkpoint-named Windows or Linux GPU run.
     for (final model in LlmModels.measured) {
       expect(
@@ -281,6 +286,7 @@ void main() {
         isNot(
           contains(
             const {
+                  'google/gemma-3-270m-it',
                   'LiquidAI/LFM2.5-230M',
                   'google/gemma-4-E2B-it',
                   'Qwen/Qwen3.5-0.8B',
@@ -319,7 +325,8 @@ void main() {
     // picture models* LFM2.5-VL (its int4-tuned folder), SmolVLM2 and
     // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
     // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B,
-    // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph;
+    // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph,
+    // and each robot policy's own section its ONNX graphs in ONNX Runtime;
     // docs/formats.md says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -345,6 +352,8 @@ void main() {
       'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       'OpenGVLab/InternVL3-1B-hf',
       'BAAI/bge-small-en-v1.5',
+      'lerobot/smolvla_libero',
+      'nvidia/gr00t17-lerobot-libero_spatial-640',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -383,6 +392,12 @@ void main() {
             'BAAI/bge-small-en-v1.5' => anchorFor(
               'bge-small-en-v1.5: a decider fine-tuned and exported',
             ),
+            'lerobot/smolvla_libero' => anchorFor(
+              'A robot policy: SmolVLA in LIBERO',
+            ),
+            'nvidia/gr00t17-lerobot-libero_spatial-640' => anchorFor(
+              'A robot policy: GR00T N1.7 in LIBERO',
+            ),
             _ => LlmModels.onnxFolders,
           });
         }
@@ -415,8 +430,8 @@ void main() {
         );
         for (final word in _runtimeWords[run.target]!) {
           expect(
-            section,
-            contains(word),
+            word.split('|').any(section.contains),
+            isTrue,
             reason:
                 '${model.name}: ${run.target.label} links to #${run.anchor}, '
                 'which never says "$word"',
