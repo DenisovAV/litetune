@@ -92,8 +92,15 @@ class LlmModels extends StatelessComponent {
 
   /// *NVIDIA Nemotron 3.5 Bolt E2B and E4B*, which ran both on banking77 as
   /// `.litertlm` files on a Linux CPU, beside the Gemma 4 checkpoints they were
-  /// post-trained from; the Gemma 4 E2B and E4B cards link it for that reason.
+  /// post-trained from. Gemma 4 E4B, measured nowhere else, names it as the
+  /// source of its rows; its page does not show it (`homes.dart`).
   static const _bolt = 'nvidia-nemotron-35-bolt-e2b-and-e4b';
+
+  /// Gemma 4 E2B's own section, *A third family, and the marker the
+  /// vocabulary did not know*, whose subsections tune it and run it on
+  /// LiteRT-LM's CPU backend.
+  static const _gemma4 =
+      'a-third-family-and-the-marker-the-vocabulary-did-not-know';
 
   /// *Gemma 4 E2B tuned on pictures: beans*, which ran the beans bundle on
   /// an NVIDIA A100's GPU under Linux and on an Apple M5 Pro's GPU.
@@ -136,10 +143,11 @@ class LlmModels extends StatelessComponent {
       anchor: 'the-headline-numbers',
       runtimes: [
         (target: RunTarget.cpu, anchor: 'the-headline-numbers'),
-        (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.macGpu, anchor: _mac),
-        (target: RunTarget.linuxGpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuFunctionGemma),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
+        (target: RunTarget.onnxMacGpu, anchor: _newOnnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _newOnnx),
       ],
     ),
     (
@@ -162,8 +170,8 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-second-family-and-the-second-scorer',
         ),
-        (target: RunTarget.onnxCpu, anchor: onnxFolders),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
+        (target: RunTarget.onnxCpu, anchor: onnxFolders),
       ],
     ),
     (
@@ -206,8 +214,8 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-fourth-family-and-the-first-that-is-not-gemma',
         ),
-        (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
       ],
     ),
     (
@@ -266,8 +274,8 @@ class LlmModels extends StatelessComponent {
           anchor:
               'a-fifth-family-and-the-first-where-channelwise-four-bits-answered',
         ),
-        (target: RunTarget.onnxCpu, anchor: onnxFolders),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
+        (target: RunTarget.onnxCpu, anchor: onnxFolders),
       ],
     ),
     (
@@ -312,8 +320,8 @@ class LlmModels extends StatelessComponent {
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
-        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
-        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxMacGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
@@ -337,8 +345,8 @@ class LlmModels extends StatelessComponent {
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
-        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
-        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxMacGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
@@ -359,8 +367,8 @@ class LlmModels extends StatelessComponent {
       runtimes: [
         (target: RunTarget.cpu, anchor: 'qwen35-4b-with-thinking-off'),
         (target: RunTarget.onnxCpu, anchor: _qwen35Onnx),
-        (target: RunTarget.macGpu, anchor: _qwen35Onnx),
-        (target: RunTarget.linuxGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxMacGpu, anchor: _qwen35Onnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _qwen35Onnx),
       ],
     ),
     (
@@ -383,10 +391,10 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
-        (target: RunTarget.onnxCpu, anchor: _newOnnx),
-        (target: RunTarget.macGpu, anchor: _newOnnx),
-        (target: RunTarget.linuxGpu, anchor: _newOnnx),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
+        (target: RunTarget.onnxCpu, anchor: _newOnnx),
+        (target: RunTarget.onnxMacGpu, anchor: _newOnnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _newOnnx),
       ],
     ),
     (
@@ -409,7 +417,7 @@ class LlmModels extends StatelessComponent {
           anchor: 'three-more-families-granite-41-minicpm5-and-qwen-35',
         ),
         (target: RunTarget.onnxCpu, anchor: _newOnnx),
-        (target: RunTarget.linuxGpu, anchor: _newOnnx),
+        (target: RunTarget.onnxLinuxGpu, anchor: _newOnnx),
       ],
     ),
     (
@@ -449,8 +457,8 @@ class LlmModels extends StatelessComponent {
       anchor: _lfm,
       runtimes: [
         (target: RunTarget.cpu, anchor: _lfm),
-        (target: RunTarget.onnxCpu, anchor: _lfm),
         (target: RunTarget.linuxGpu, anchor: _lfm),
+        (target: RunTarget.onnxCpu, anchor: _lfm),
       ],
     ),
     (
@@ -508,15 +516,14 @@ class LlmModels extends StatelessComponent {
           'because all three use the same projection names and a run scoped '
           'by name alone reaches every one of them.',
       hubId: 'google/gemma-4-E2B-it',
-      // The newest banking77 run of this checkpoint: the Bolt section's,
-      // litert-lm 0.20.0, every tune pinned with `--revision`. The card used
-      // to link *End to end, on the seven-projection checkpoint* (litetune
-      // 0.1.8, litert-lm 0.16.1), whose commit was read back from the cache
-      // rather than pinned.
-      revision: '4adf1574',
-      anchor: _bolt,
+      // Its own section, whose subsections tune it on banking77, pictures
+      // and sound clips at this revision. The Bolt section measures it too,
+      // as the checkpoint Bolt was post-trained from, but is about Bolt, and
+      // a Gemma 4 page does not open on it (owner, 2026-12-26).
+      revision: '3e22461f',
+      anchor: _gemma4,
       runtimes: [
-        (target: RunTarget.cpu, anchor: _bolt),
+        (target: RunTarget.cpu, anchor: _gemma4),
         (target: RunTarget.macGpu, anchor: _gemma4Beans),
         (target: RunTarget.linuxGpu, anchor: _gemma4Beans),
       ],
@@ -610,8 +617,8 @@ class LlmModels extends StatelessComponent {
       anchor: _lfmVl,
       runtimes: [
         (target: RunTarget.cpu, anchor: _lfmVl),
-        (target: RunTarget.onnxCpu, anchor: _lfmVl),
         (target: RunTarget.macGpu, anchor: _lfmVl),
+        (target: RunTarget.onnxCpu, anchor: _lfmVl),
       ],
     ),
     (
@@ -632,8 +639,8 @@ class LlmModels extends StatelessComponent {
       anchor: _smolVlm,
       runtimes: [
         (target: RunTarget.cpu, anchor: _smolVlm),
-        (target: RunTarget.onnxCpu, anchor: _smolVlm),
         (target: RunTarget.macGpu, anchor: _smolVlm),
+        (target: RunTarget.onnxCpu, anchor: _smolVlm),
       ],
     ),
     (
@@ -654,8 +661,8 @@ class LlmModels extends StatelessComponent {
       anchor: _internVl,
       runtimes: [
         (target: RunTarget.cpu, anchor: _internVl),
-        (target: RunTarget.onnxCpu, anchor: _internVl),
         (target: RunTarget.macGpu, anchor: _internVl),
+        (target: RunTarget.onnxCpu, anchor: _internVl),
       ],
     ),
   ];

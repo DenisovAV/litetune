@@ -29,14 +29,18 @@ class QuickStart extends StatelessComponent {
   /// README, *A classifier: text in, one label out*, and the caption of its
   /// recording ("google/gemma-3-270m-it, LoRA, 2,800 banking77 rows"). Leaving
   /// out `--method` is a full fine-tune: `full` is `tune`'s default
-  /// (`tune.METHODS`).
+  /// (`tune.METHODS`). `int8` and `int4` are precision names `--recipe` takes
+  /// (`recipes.ALIASES`); under `convert litertlm` an `int4` is GPTQ's,
+  /// calibrated by default on the training split `tune` recorded (`convert
+  /// litertlm --calibration-data`'s help).
   static const intro =
       'The README\'s example, prepare → tune → convert → verify: a classifier '
       'that takes a customer\'s message and answers one of 77 intent labels, '
       'as in banking77. google/gemma-3-270m-it is fine-tuned with LoRA (leave '
-      'out --method for a full fine-tune, the default), converted to .litertlm '
-      'with two quantization recipes, and compared with the float model on the '
-      'held-out split, scored exact-text because its targets are strings.';
+      'out --method for a full fine-tune, the default), converted to a '
+      '.litertlm file at int8 and at int4, and compared with the float model '
+      'on the held-out split, scored exact-text because its targets are '
+      'strings.';
 
   static const commands = [
     '# 1. Validate and split the data: a fifth is held out and never trained on.',
@@ -49,13 +53,13 @@ class QuickStart extends StatelessComponent {
     r'litetune tune --model google/gemma-3-270m-it --data data/train.jsonl \',
     '              --output-dir tuned --method lora --prompt-mode runtime_rendered',
     '',
-    '# 3. Convert with two quantization recipes.',
+    '# 3. Convert at two precisions: int8, and int4 by GPTQ on the training rows.',
     r'litetune convert litertlm --model tuned/model --output-dir artifacts \',
-    '                 --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32',
+    '                 --recipe int8 --recipe int4',
     '',
     '# 4. Compare a converted model with the float model it came from.',
-    '#    Take <name> from the path step 3 prints for that recipe.',
-    r'litetune verify --model artifacts/dynamic_wi8_afp32/<name>.litertlm \',
+    '#    Take <name> from the path step 3 prints for that precision.',
+    r'litetune verify --model artifacts/int8/<name>.litertlm \',
     '                --reference tuned/model --data data/heldout.jsonl',
   ];
 

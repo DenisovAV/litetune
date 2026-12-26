@@ -36,6 +36,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
 
 /// What the reading below needs, refused by name: it runs before any test,
@@ -567,6 +568,7 @@ void main() {
             entry: entry,
             heading: entry.run.name,
             measurements: measurements,
+            readme: readmeMarkdown,
           ),
         );
         final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');

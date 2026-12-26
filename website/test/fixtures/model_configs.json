@@ -138,7 +138,7 @@
       "audio_config": false
     },
     "google/gemma-4-E2B-it": {
-      "revision": "4adf1574",
+      "revision": "3e22461f",
       "architectures": [
         "Gemma4ForConditionalGeneration"
       ],

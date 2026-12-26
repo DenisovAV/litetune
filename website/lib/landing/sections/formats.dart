@@ -83,7 +83,7 @@ class Formats extends StatelessComponent {
   const Formats({super.key});
 
   static const acceleration =
-      'LiteRT-LM runs compatible bundles on CPU and GPU, with '
+      'LiteRT-LM runs compatible .litertlm files on CPU and GPU, with '
       'platform-specific NPU support';
 
   static const accelerationQualifier =
@@ -100,6 +100,25 @@ class Formats extends StatelessComponent {
 
   static const heading = 'Output formats';
 
+  /// The precision names `--recipe` takes on both paths
+  /// (`recipes.ALIASES`, `onnx_convert.RECIPES`), each a recipe the report
+  /// records beside it. `int4` is GPTQ's under `convert litertlm`
+  /// (`int4_gptq`); `int4-tuned` is that file with its scales, norms and
+  /// biases tuned on a GPU, refused without one (`convert --recipe`'s help;
+  /// docs/formats.md, *int4-tuned*). `/llms.txt` says the same.
+  static const precisions =
+      'fp32 · fp16 · int8 · int4 (by GPTQ, for a .litertlm) · int4-tuned '
+      "(GPTQ's int4 with its scales, norms and biases tuned on a GPU)";
+
+  /// The families `convert onnx` takes, for its own row: the families part
+  /// of [onnx], and the three families it refuses that `convert litertlm`
+  /// takes (README matrix, `convert onnx` column: Gemma 4, Nemotron 3.5 Bolt,
+  /// Qwen3 8B).
+  static const onnxModels =
+      'Gemma 3 270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B '
+      'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and '
+      'LFM2.5 checkpoints, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B';
+
   /// What `convert litertlm --for-base` writes (docs/formats.md, *LoRA files on
   /// one base*): an adapter trained with `tune --delivery adapter`, which
   /// LiteRT-LM attaches per session to a base `convert litertlm --lora-slots`
@@ -114,7 +133,7 @@ class Formats extends StatelessComponent {
       '(attention only), '
       'tool calls through the runtime '
       'for FunctionGemma, '
-      'pictures and audio clips for Gemma 4 E2B';
+      'images and audio clips for Gemma 4 E2B';
 
   /// What `convert onnx` writes, for which families and where it runs
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
@@ -133,7 +152,7 @@ class Formats extends StatelessComponent {
       '270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, '
       'Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and LFM2.5 '
       'checkpoints, and LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B with '
-      'their pictures, with tool calls for FunctionGemma, Qwen and LFM, '
+      'their images, with tool calls for FunctionGemma, Qwen and LFM, '
       'measured on Gemma 3 270M, FunctionGemma, Qwen3 0.6B, Qwen2.5 0.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, LFM2.5 230M/350M/2.6B, LFM2 '
       '700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B';
@@ -158,8 +177,8 @@ class Formats extends StatelessComponent {
         _row('LiteRT-LM', [
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(
-            ' — a whole model, or a small LoRA file (.lora.tflite) on one '
-            'shared .litertlm base',
+            ' file — a whole model, or a LoRA file (.lora.tflite, an adapter) '
+            'on one shared .litertlm base',
           ),
         ]),
         _row('LiteRT', [
@@ -178,12 +197,17 @@ class Formats extends StatelessComponent {
         ]),
         _row('ONNX Runtime GenAI', [
           Component.text(
-            'An ONNX folder per execution provider: CPU, CUDA or WebGPU',
+            'An ONNX folder per execution provider: CPU, CUDA or WebGPU, for '
+            '$onnxModels',
           ),
           span(classes: 'qualifier', [
-            Component.text(' — the rows below are about .litertlm'),
+            Component.text(
+              ' — Gemma 4, Nemotron 3.5 Bolt and Qwen3 8B are refused; the '
+              'rows below are about .litertlm',
+            ),
           ]),
         ]),
+        _row('Precisions', [Component.text(precisions)]),
         _row('Platforms', [
           Component.text('Android, iOS, macOS, Linux and Windows natively'),
           span(classes: 'qualifier', [
@@ -198,7 +222,7 @@ class Formats extends StatelessComponent {
           Component.text(acceleration),
           span(classes: 'qualifier', [Component.text(accelerationQualifier)]),
         ]),
-        _row('Models', [
+        _row('Models (.litertlm)', [
           Component.text(models),
           span(classes: 'qualifier', [
             Component.text(measuredQualifier),

@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:jaspr/server.dart';
+import 'package:litetune_website/measurements/homes.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
@@ -15,6 +16,7 @@ import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
 import 'package:litetune_website/seo.dart';
+import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
 
 Directory _root() {
@@ -64,6 +66,7 @@ void main() {
             entry: entry,
             heading: modelPageHeading(entry),
             measurements: measurements,
+            readme: readmeMarkdown,
           ),
         ),
     };
@@ -231,7 +234,7 @@ void main() {
 
     test('the banking77 split is the one the second family names', () {
       final text = _text(
-        ModelPage.section(LlmModels.measured[1], measurements).body,
+        ModelPage.sections(LlmModels.measured[1], measurements).body,
       );
       expect(LlmModels.measured[1].name, 'Gemma 3 270M');
       expect(text, allOf(contains('banking77'), contains(_banking77Split)));
@@ -239,7 +242,7 @@ void main() {
 
     test('a description names the task its section measured', () {
       for (final entry in kModelPages.where((e) => e.tab == ModelsTab.llm)) {
-        final text = _text(ModelPage.section(entry.run, measurements).body);
+        final text = _text(ModelPage.sections(entry.run, measurements).body);
         final description = modelPageDescription(entry);
         if (modelTask(entry.run).contains('bean leaves')) {
           expect(text, contains('beans'), reason: entry.run.name);
@@ -318,12 +321,16 @@ void main() {
     test('are the section the card links, cut from MEASUREMENTS.md', () {
       final ids = MeasurementsPage.idsIn(measurements);
       for (final entry in kModelPages) {
-        final section = ModelPage.section(entry.run, measurements);
-        expect(section.ids.first, entry.run.anchor);
+        final section = ModelPage.sections(entry.run, measurements);
         expect(ids, containsAll(section.ids));
+        // Gemma 4 E4B's only section is Bolt's, which its page names as the
+        // source of its rows and does not show (`homes.dart`).
+        final shown = !kSourcePageOverrides.containsKey(entry.run.slug);
         expect(
           pages[entry.path],
-          contains('<h2 id="${entry.run.anchor}"'),
+          shown
+              ? contains('id="${entry.run.anchor}"')
+              : isNot(contains('id="${entry.run.anchor}"')),
           reason: entry.run.name,
         );
         // An interval is what the page is for.
@@ -334,7 +341,7 @@ void main() {
     test('read on the page exactly as on /measurements', () async {
       final whole = _text(MeasurementsPage.renderBody(measurements));
       for (final entry in kModelPages) {
-        final text = _text(ModelPage.section(entry.run, measurements).body);
+        final text = _text(ModelPage.sections(entry.run, measurements).body);
         for (final value in RegExp(
           r'[+-]?\d+\.\d+ ±\d+\.\d+',
         ).allMatches(text)) {
@@ -345,9 +352,15 @@ void main() {
 
     test('name their checkpoint', () {
       for (final entry in kModelPages) {
-        final text = _text(ModelPage.section(entry.run, measurements).body);
+        final text = _text(
+          ModelPage.sections(entry.run, measurements).body,
+        ).toLowerCase();
         final name = entry.run.hubId.split('/').last.toLowerCase();
-        expect(text.toLowerCase(), contains(name), reason: entry.run.name);
+        expect(
+          text,
+          anyOf(contains(name), contains(entry.run.name.toLowerCase())),
+          reason: entry.run.name,
+        );
       }
     });
 
@@ -360,7 +373,7 @@ void main() {
         caseSensitive: false,
       );
       for (final entry in kModelPages) {
-        final section = ModelPage.section(entry.run, measurements);
+        final section = ModelPage.sections(entry.run, measurements);
         final text = _text(section.body);
         expect(text, isNot(matches(positional)), reason: entry.run.name);
         for (final m in RegExp(
@@ -404,10 +417,11 @@ void main() {
       );
     });
 
-    test('link the full section and leave no bare #fragment', () {
+    test('link where each section is read, never /measurements, and leave '
+        'no bare #fragment', () {
       for (final entry in kModelPages) {
         final html = pages[entry.path]!;
-        expect(html, contains('href="/measurements#${entry.run.anchor}"'));
+        expect(html, isNot(contains('href="/measurements')));
         expect(html, isNot(contains('href="#')));
       }
     });

@@ -4,9 +4,12 @@ import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
 import '../landing/sections/nav_bar.dart';
+import '../measurements/homes.dart';
+import '../measurements/section_homes.dart';
 import '../landing/sections/site_footer.dart';
 import '../repo_markdown.dart';
 import '../theme/brand.dart';
+import 'capabilities.dart';
 import 'embedding_models.dart';
 import 'llm_models.dart';
 import 'measured_cards.dart';
@@ -123,6 +126,7 @@ class ModelPage extends StatelessComponent {
     required this.entry,
     required this.heading,
     required this.measurements,
+    required this.readme,
     super.key,
   });
 
@@ -139,17 +143,32 @@ class ModelPage extends StatelessComponent {
   /// `MEASUREMENTS.md`, as written.
   final String measurements;
 
-  /// The section that measured [run], its heading an `<h2>` under the page's
-  /// `<h1>`. Its links are rewritten as on `/measurements`, where its bare
-  /// `#x` fragments point.
-  static RepoMarkdown section(MeasuredRun run, String measurements) =>
-      RepoMarkdown.section(
-        measurements,
-        source: 'MEASUREMENTS.md',
-        page: '/measurements',
-        anchor: run.anchor,
-        level: 2,
-      );
+  /// README.md, as written: its *Language models* table is where the page's
+  /// capability block comes from ([capabilitiesOf]).
+  final String readme;
+
+  /// Every section of `MEASUREMENTS.md` that measured [run], newest first
+  /// ([sectionsForModel]), each heading an `<h2>` under the page's `<h1>`,
+  /// with the id it has on `/measurements`. A link into the file goes to
+  /// this page where the page shows its section, and else to the page that
+  /// does ([MeasurementsHomes.hrefFrom]).
+  static RepoMarkdown sections(MeasuredRun run, String measurements) {
+    final homes = MeasurementsHomes.of(measurements);
+    return RepoMarkdown.sections(
+      measurements,
+      source: 'MEASUREMENTS.md',
+      page: '/measurements',
+      anchors: sectionsForModel(run.slug),
+      level: 2,
+      fold: true,
+      relink: (href) =>
+          homes.relink(href, (id) => homes.hrefFrom(run.slug, id)),
+    );
+  }
+
+  /// The ids of the page's own headings, which no section of
+  /// `MEASUREMENTS.md` may take.
+  static const ownIds = ['about-the-model', 'with-litetune', 'measured'];
 
   /// The card's scorer and sample, for a page alone: a card's "the same 600
   /// held-out rows" means the rows the cards share, which a page does not
@@ -183,6 +202,7 @@ class ModelPage extends StatelessComponent {
   static Component costTable(
     MeasuredTask task, {
     required String reference,
+    required String Function(String anchor) hrefOf,
   }) => div(classes: 'model-page-costs-scroll', [
     table(classes: 'model-page-costs', [
       thead([
@@ -196,9 +216,7 @@ class ModelPage extends StatelessComponent {
           tr([
             for (final (i, cell) in [
               [
-                a(href: '/measurements#${row.source}', [
-                  Component.text(row.runtime),
-                ]),
+                a(href: hrefOf(row.source), [Component.text(row.runtime)]),
               ],
               introComponents(row.precision),
               [Component.text(row.float)],
@@ -217,8 +235,27 @@ class ModelPage extends StatelessComponent {
   Component build(BuildContext context) {
     final run = entry.run;
     final intro = introOf(run);
-    final rendered = section(run, measurements);
-    final full = '/measurements#${run.anchor}';
+    final homes = MeasurementsHomes.of(measurements);
+    String hrefOf(String anchor) => homes.hrefFrom(run.slug, anchor);
+    final rendered = sections(run, measurements);
+    final capabilities = capabilitiesOf(run, readme);
+    final shown = sectionsForModel(run.slug).toSet();
+    // A row whose section this page does not show (Gemma 4 E4B's, measured
+    // in the Bolt section): the page names where it was measured.
+    final elsewhere = <String>{
+      for (final task in intro.tasks)
+        for (final row in task.rows)
+          if (!shown.contains(homes.section(row.source)))
+            homes.section(row.source),
+    };
+    final toc = <PageHeading>[
+      (level: 2, id: 'with-litetune', text: 'What litetune does with it'),
+      (level: 2, id: 'measured', text: 'What litetune measured'),
+      // The sections only: each is folded, and what is inside it shows
+      // when it is opened.
+      for (final heading in rendered.headings)
+        if (heading.level == 2) heading,
+    ];
     return div(classes: 'page', [
       NavBar(version: version),
       main_(classes: 'content', [
@@ -242,8 +279,11 @@ class ModelPage extends StatelessComponent {
               div(classes: 'model-page-maker', [
                 ModelLogo.of(run).image(classes: 'model-page-logo'),
                 // The image's alt text says the same to a screen reader, and
-                // a wordmark already spells the name.
-                if (!ModelLogo.of(run).isWordmark)
+                // a wordmark already spells the name. The family's name is
+                // the label above the title; the maker's is not, and is
+                // shown where it differs.
+                if (!ModelLogo.of(run).isWordmark &&
+                    ModelLogo.of(run).name != ModelFamily.of(run).label)
                   span(
                     attributes: const {'aria-hidden': 'true'},
                     [Component.text(ModelLogo.of(run).name)],
@@ -270,21 +310,12 @@ class ModelPage extends StatelessComponent {
                 ]),
                 if (run.runtimes.isNotEmpty) ...[
                   dt([Component.text('Where it has run')]),
-                  dd([
-                    for (final (i, ran) in MeasuredCards.inOrder(
-                      run.runtimes,
-                    ).indexed) ...[
-                      if (i > 0) Component.text(' · '),
-                      a(href: '/measurements#${ran.anchor}', [
-                        Component.text(ran.target.label),
-                      ]),
-                    ],
-                  ]),
+                  dd(classes: 'model-page-runs', whereItHasRun(run, hrefOf)),
                 ],
               ]),
             ]),
             div(classes: 'model-page-about', [
-              h2(classes: 'model-page-heading', [
+              h2(id: 'about-the-model', classes: 'model-page-heading', [
                 Component.text('About the model'),
               ]),
               p(classes: 'model-page-what', [
@@ -303,22 +334,59 @@ class ModelPage extends StatelessComponent {
               ]),
             ]),
           ]),
-          h2(classes: 'model-page-heading', [
+          onThisPage(entry.path, toc),
+          h2(id: 'with-litetune', classes: 'model-page-heading', [
+            Component.text('What litetune does with it'),
+          ]),
+          dl(classes: 'model-page-facts model-page-can', [
+            for (final row in capabilities.rows) ...[
+              dt([Component.text(row.label)]),
+              dd([
+                ...introComponents(row.value),
+                if (row.link case final link?) ...[
+                  Component.text(' '),
+                  a(href: link, classes: 'model-page-more', [
+                    Component.text('docs'),
+                  ]),
+                ],
+              ]),
+            ],
+          ]),
+          p(
+            classes: 'model-page-task',
+            introComponents(capabilities.commandsNote),
+          ),
+          div(classes: 'model-page-commands', [
+            pre([
+              code([Component.text(capabilities.commands)]),
+            ]),
+          ]),
+          h2(id: 'measured', classes: 'model-page-heading', [
             Component.text('What litetune measured'),
           ]),
           div(classes: 'model-page-measured', [
             for (final task in intro.tasks) ...[
               p(classes: 'model-page-task', introComponents(task.text)),
-              costTable(task, reference: entry.reference),
+              costTable(task, reference: entry.reference, hrefOf: hrefOf),
             ],
           ]),
+          for (final section in elsewhere)
+            p(classes: 'model-page-source', [
+              Component.text('Rows above that link '),
+              a(href: hrefOf(section), [
+                Component.text(homes.titleOf(section)),
+              ]),
+              Component.text(
+                ' were measured there, beside the checkpoint that section is '
+                'about; it is read on that model\'s page.',
+              ),
+            ]),
           p(classes: 'model-page-source', [
             Component.text(
-              'Below, the section of the measurements page that measured '
-              'this checkpoint (${measuredHow(run)}), as it is written there: ',
+              'Below, every section of the measurements that measured this '
+              'checkpoint (${measuredHow(run)}), newest first, as it is '
+              'written there.',
             ),
-            a(href: full, [Component.text('read it in place')]),
-            Component.text(', beside every other run.'),
           ]),
           // See `ChangelogPage.build`: a first child that is whitespace with a
           // newline is how jaspr recognises parsed HTML and stops indenting
@@ -327,11 +395,9 @@ class ModelPage extends StatelessComponent {
             Component.text('\n'),
             RawText(rendered.body),
           ]),
+          // Opens a folded section a link points into (`RepoMarkdown._folded`).
+          const script(src: '/open-target.js', defer: true),
           p(classes: 'model-page-source', [
-            a(href: full, [
-              Component.text('This section on the measurements page'),
-            ]),
-            Component.text(' · '),
             a(href: entry.tab.path, [
               Component.text('Every card under ${entry.tab.label}'),
             ]),
@@ -468,6 +534,25 @@ class ModelPage extends StatelessComponent {
       raw: const {'line-height': '1.55'},
     ),
     ...repoMarkdownStyles('.model-page-body'),
+    ...repoMarkdownStyles('.model-page-commands'),
+    ...tocStyles,
+    css('.model-page-can').styles(
+      raw: const {'grid-template-columns': 'max-content minmax(0, 1fr)'},
+    ),
+    css(
+      '.model-page-can code',
+    ).styles(fontFamily: Brand.fontMono, fontSize: 0.85.em, color: Brand.ink),
+    css('.model-page-more').styles(
+      color: Brand.muted,
+      fontSize: 0.85.rem,
+      raw: const {'text-underline-offset': '3px'},
+    ),
+    css('.model-page-runs').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      gap: Gap.all(0.2.rem),
+    ),
+    css('.model-page-runs .ran-on-runtime').styles(color: Brand.muted),
     // The measured costs are tables of the same kind as the section's, so
     // they scroll and read the same way.
     ...repoMarkdownStyles('.model-page-measured'),

@@ -911,7 +911,7 @@ places; the discordant rows are 30 and 12, against 34 and 16.
 
 ## A third family, and the marker the vocabulary did not know
 
-The two sections above measure models this project fine-tuned. This one opens
+[The headline numbers](#the-headline-numbers) and [A second family](#a-second-family-and-the-second-scorer) measure models this project fine-tuned. This one opens
 with neither: it compares two *conversions of the same base weights* --
 `google/gemma-4-E2B-it`, untouched -- because `models.py` records that a Google
 engineer recommends two recipes "to remain the model quality" and, in the same
@@ -3805,7 +3805,7 @@ it as committed, with a third run whose MPS limit was set too low on purpose
   Between readings they were not read, so these are not peaks.
 - Not measured: other families, a Mac with less memory, a float twin on MPS.
 - The runtime's scores in these runs, and so the agreement and KL, are the M5
-  Pro's SME2 CPU at four threads; the last bullet of the previous section says
+  Pro's SME2 CPU at four threads; the last bullet of [The reference, sixteen rows at a time](#the-reference-sixteen-rows-at-a-time) says
   what that changed on 50 rows. The reference's MPS-against-CPU figures are
   torch's and are not affected.
 
@@ -5038,7 +5038,7 @@ the phone, from creating the prompt's conversation to closing it; loading the bu
 
 ### The same fine-tunes, exported by litert-torch 0.11.1 (2026-12-21)
 
-The four checkpoints and the 600 held-out rows of the section above, converted again after
+The four checkpoints and the 600 held-out rows of [`verify --backend npu` on SM8750](#verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05), converted again after
 stages 1–3 of `convert litertlm --npu` moved to the `export` environment: litert-torch 0.11.1,
 litert-quantizer 0.12.0, ai-edge-litert 2.4.1 and litert-lm-builder 0.21.0. Stage 4 is
 unchanged (litert-torch-nightly 0.10.0.dev20260926, QAIRT 2.50.0.260828). Same calibration
@@ -5986,7 +5986,7 @@ and how a folder's `convert.json` is read, not what is built or measured).
 Two checkpoints were trained for this, with that same code: `google/gemma-3-270m-it` @
 `ac82b4e8` and `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760`, LoRA α32, rank 16, lr 2e-4, one
 epoch, batch 8 as microbatches of 1, float32, `max_seq_length` 256, on the 2,400 training
-rows of the banking77 split `0c7505b2b6f69ab1` the sections above use, on an Apple M5 Pro's
+rows of the banking77 split `0c7505b2b6f69ab1` [The two Qwen families, one size up](#the-two-qwen-families-one-size-up) uses, on an Apple M5 Pro's
 GPU (MPS). Trained parameters 3,796,992 and 8,798,208, final loss 0.5281 and 0.4533. Prompt
 mode `runtime_rendered`, which `tune` inferred and `verify` read back. These are new
 checkpoints, so their float scores are not the earlier sections' (0.6717 and 0.7700 there).
@@ -6087,7 +6087,7 @@ Two checkpoints, trained for this with litetune 0.11.0 on an NVIDIA L4 (CUDA):
 `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, LoRA α32, rank 16, lr 2e-4, one epoch,
 batch 8, float32, `max_seq_length` 256, on the split's 2,400 training rows. Trained parameters
 3,796,992 and 8,798,208, final loss 0.5262 and 0.4557. These are new checkpoints, so their float
-scores are not the previous section's.
+scores are not those of [The same checkpoints as ONNX folders](#the-same-checkpoints-as-onnx-folders).
 
 `convert onnx --recipe fp32 --recipe fp16 --recipe int8 --recipe int4` wrote ten folders per
 checkpoint: `cpu-fp32`, `cpu-int8`, `cpu-int4`, `cuda-fp16`, `cuda-int8`, `cuda-int4`,
@@ -6326,7 +6326,7 @@ other families keep their markers either way.
 
 ## `.litertlm` with float32 and float16 weights
 
-`convert litertlm` of litetune 0.11.0 on the gemma-3-270m-it fine-tune of the previous section, with
+`convert litertlm` of litetune 0.11.0 on the gemma-3-270m-it fine-tune of [ONNX folders per execution provider](#onnx-folders-per-execution-provider), with
 `--recipe none` (no quantization: fp32 weights) and with the recipe file
 `weight_only_wf16_afp32.json` (ai-edge-quantizer's `float_casting`, 16-bit float weights for the
 fully connected and embedding ops, passed through to the toolchain as a file; #165 ships it as

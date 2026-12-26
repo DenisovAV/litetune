@@ -1,0 +1,288 @@
+/// What litetune does with a model, the same block on every model page:
+/// how it tunes, what it converts to, at which precisions, on which
+/// accelerators, on which inputs, which tasks, and the commands for that
+/// checkpoint.
+///
+/// A language model's rows are read from README.md's *Language models*
+/// table at build time ([readmeMatrix]), the one place the repository says
+/// what each path accepts, so a page cannot drift from it; its tool-call row
+/// from the README's sentence under that table ([kToolCallSlugs], which
+/// `capabilities_test.dart` checks against the sentence). EmbeddingGemma 2
+/// and the robot policies have no row there: theirs are what
+/// `docs/models.md` says of them, under the headings it links.
+library;
+
+import 'measured_cards.dart';
+
+/// One line of the block: what it is about, what it says, and where the
+/// docs say more. [value] may hold `` `code` ``.
+typedef CapabilityRow = ({String label, String value, String? link});
+
+/// A model's block: its rows, then the commands that tune and convert it,
+/// with a line saying what they assume.
+typedef Capabilities = ({
+  List<CapabilityRow> rows,
+  String commands,
+  String commandsNote,
+});
+
+/// README.md's *Language models* table: each row's cells by column heading,
+/// keyed by the row's model name. Refused when the table is missing, so a
+/// renamed section fails the build rather than emptying every page.
+Map<String, Map<String, String>> readmeMatrix(String readme) {
+  final lines = readme.split('\n');
+  final start = lines.indexWhere(
+    (line) => line.startsWith('| model | measured end to end |'),
+  );
+  if (start < 0) {
+    throw StateError(
+      "README.md has no '| model | measured end to end |' table; the model "
+      'pages read their capabilities from it',
+    );
+  }
+  List<String> cells(String line) {
+    final row = line.trim();
+    return [
+      for (final cell in row.substring(1, row.length - 1).split(' | '))
+        cell.trim(),
+    ];
+  }
+
+  final headings = cells(lines[start]);
+  final rows = <String, Map<String, String>>{};
+  for (final line in lines.skip(start + 2)) {
+    if (!line.startsWith('|')) break;
+    final row = cells(line);
+    if (row.length != headings.length) {
+      throw StateError(
+        "README.md's '| model | measured end to end |' table has a row of "
+        '${row.length} cells under ${headings.length} headings: $line',
+      );
+    }
+    rows[row.first] = {
+      for (final (i, heading) in headings.indexed) heading: row[i],
+    };
+  }
+  return rows;
+}
+
+/// The README row a card's model is in, where its name is not the card's:
+/// Qwen 3.5's sizes share one row.
+const Map<String, String> kReadmeRowOf = {
+  'qwen3-5-0-8b': 'Qwen 3.5',
+  'qwen3-5-2b': 'Qwen 3.5',
+  'qwen3-5-4b': 'Qwen 3.5',
+};
+
+/// The cards whose model takes tool calls through the runtime
+/// (`--declarations`), as README.md's sentence under the table names them.
+const Set<String> kToolCallSlugs = {
+  'functiongemma-270m',
+  'gemma-4-e2b',
+  'gemma-4-e4b',
+  'gemma-4-31b',
+  'nemotron-3-5-bolt-e2b',
+  'nemotron-3-5-bolt-e4b',
+  'qwen3-0-6b',
+  'qwen3-1-7b',
+  'qwen3-8b',
+  'qwen2-5-0-5b-instruct',
+  'qwen2-5-1-5b-instruct',
+  'qwen3-5-0-8b',
+  'qwen3-5-2b',
+  'qwen3-5-4b',
+  'lfm2-5-350m',
+  'lfm2-700m',
+  'lfm2-5-vl-450m',
+};
+
+const _howToTune = '/docs/tasks#how-to-tune-full-lora-qlora-or-a-lora-file';
+const _loraFiles = '/docs/formats#lora-files-on-one-base';
+const _onnx = '/docs/formats#an-onnx-folder-for-onnxruntime-genai-convert-onnx';
+const _litertlm =
+    '/docs/formats#a-litertlm-bundle-for-litert-lm-convert-litertlm';
+const _toolCalls = '/docs/tasks#tool-calling-through-the-runtime';
+const _json = '/docs/tasks#structured-output-json-by-a-schema';
+const _decisions = '/docs/tasks#decisions-a-model-that-chooses-among-options';
+const _models = '/docs/models#language-models';
+
+/// A README cell as a yes or a no: "refused (why)", "no (why)" and "no" are
+/// a no, anything else a yes.
+bool _yes(String cell) => !RegExp(r'^(no|refused)\b').hasMatch(cell);
+
+/// [run]'s block. [readme] is README.md as written.
+Capabilities capabilitiesOf(MeasuredRun run, String readme) {
+  if (run.formats.contains(ModelFormat.litert)) return _policy(run);
+  if (run.output == ModelOutput.vector) return _embedding(run);
+  final name = kReadmeRowOf[run.slug] ?? run.name;
+  final row = readmeMatrix(readme)[name];
+  if (row == null) {
+    throw StateError(
+      "README.md's Language models table has no row '$name' for ${run.slug}; "
+      'add one, or name its row in kReadmeRowOf',
+    );
+  }
+  final lora = row['LoRA files']!;
+  final onnx = row['`convert onnx`']!;
+  final npu = row['NPU (Qualcomm)']!;
+  final images = _yes(row['images']!);
+  final audio = _yes(row['audio']!);
+  // `prepare` refuses a row with a picture or a clip that carries
+  // declarations or reads as a decision (`prepare.py`, the `llm_images` and
+  // `llm_audio` refusals), so on such a model both work on text rows.
+  final onText = images || audio ? ', on text rows' : '';
+  return (
+    rows: [
+      (
+        label: 'How it tunes',
+        value:
+            'a full fine-tune (the default), LoRA (`--method lora`), and on '
+            'text rows on CUDA a LoRA on a 4-bit base (QLoRA, '
+            '`--quantized-base`), chosen for you when the bfloat16 base does '
+            'not fit the GPU',
+        link: _howToTune,
+      ),
+      (
+        label: 'LoRA file on a shared base',
+        value: !_yes(lora)
+            ? 'not for this model'
+            : lora.startsWith('attention only')
+            ? 'yes, on the attention projections (`--delivery adapter`)'
+            : 'yes, on the attention and MLP projections '
+                  '(`--delivery adapter`)',
+        link: _loraFiles,
+      ),
+      (
+        label: 'Converts to',
+        value: _yes(onnx)
+            ? 'a `.litertlm` file for LiteRT-LM, and an ONNX folder for '
+                  'ONNX Runtime GenAI'
+            : 'a `.litertlm` file for LiteRT-LM; `convert onnx` refuses it',
+        link: _yes(onnx) ? _litertlm : _onnx,
+      ),
+      (
+        label: 'Precisions',
+        value: 'fp32 · fp16 · int8 · int4 · int4-tuned (tuned on a GPU)',
+        link: _litertlm,
+      ),
+      (
+        label: 'Qualcomm NPU',
+        value: _yes(npu)
+            ? 'yes, `convert litertlm --npu`'
+            : 'not for this model',
+        link: _models,
+      ),
+      (
+        label: 'Tunes on',
+        value: ['Text', if (images) 'Images', if (audio) 'Audio'].join(', '),
+        link: _models,
+      ),
+      (
+        label: 'Tool calls through the runtime',
+        value: kToolCallSlugs.contains(run.slug)
+            ? 'yes, `--declarations`$onText'
+            : 'no call format recorded for this model',
+        link: _toolCalls,
+      ),
+      (label: 'JSON by a schema', value: 'yes, on text rows', link: _json),
+      (
+        label: 'Decisions among options',
+        value: 'yes, `--questions`$onText',
+        link: _decisions,
+      ),
+    ],
+    commands:
+        'litetune prepare --data rows.jsonl --output-dir data \\\n'
+        '    --tokenizer ${run.hubId} --context-length 512\n'
+        'litetune tune --model ${run.hubId} --data data/train.jsonl \\\n'
+        '    --output-dir tuned --method lora\n'
+        'litetune convert litertlm --model tuned/model --output-dir artifacts \\\n'
+        '    --recipe int8 --recipe int4\n'
+        'litetune verify --model artifacts/int8/<name>.litertlm \\\n'
+        '    --reference tuned/model --data data/heldout.jsonl',
+    commandsNote:
+        'On your own rows of text (`prompt` and `target`), LoRA merged into '
+        'the checkpoint; leave out `--method` for a full fine-tune. Take '
+        '`<name>` from the path `convert` prints for that precision.',
+  );
+}
+
+/// EmbeddingGemma 2's block, from `docs/models.md`'s section on it and
+/// `docs/tasks.md`'s on its decisions.
+Capabilities _embedding(MeasuredRun run) => (
+  rows: [
+    (
+      label: 'How it tunes',
+      value:
+          'a fixed recipe of its own, for decisions among your options; '
+          '`--method` is refused',
+      link:
+          '/docs/tasks#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options',
+    ),
+    (
+      label: 'Converts to',
+      value: 'a `.litertlm` file for LiteRT-LM',
+      link: '/docs/models#embeddinggemma-2-an-embedding-model',
+    ),
+    (
+      label: 'Tunes on',
+      value: 'Text, Images',
+      link: '/docs/models#embeddinggemma-2-on-images',
+    ),
+  ],
+  commands:
+      'litetune prepare --data rows.jsonl --questions questions.json \\\n'
+      '    --output-dir data --context-length 128 \\\n'
+      '    --base-model ${run.hubId} --tokenizer ${run.hubId}\n'
+      'litetune tune --model ${run.hubId} --data data/train.jsonl \\\n'
+      '    --decision data/decision.json --output-dir tuned\n'
+      'litetune convert litertlm --model tuned/model --output-dir artifacts',
+  commandsNote:
+      'On your own rows and the options they choose among, as '
+      '`docs/models.md` writes it.',
+);
+
+/// A robot policy's block, from `docs/models.md`'s section on it and
+/// `docs/tasks.md`'s *Robot actions*.
+Capabilities _policy(MeasuredRun run) => (
+  rows: [
+    (
+      label: 'How it tunes',
+      value:
+          "LeRobot's own `lerobot-train`: a full fine-tune (the default) or "
+          'LoRA (`--method lora`), merged into a plain policy',
+      link: '/docs/tasks#robot-actions-a-vla-policy',
+    ),
+    (
+      label: 'Converts to',
+      value:
+          'LiteRT files (`convert litertlm`) and ONNX graphs '
+          '(`convert onnx`)',
+      link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
+    ),
+    (
+      label: 'Precisions',
+      value: 'fp32 · fp16 · int8 · int4',
+      link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
+    ),
+    (
+      label: 'Checked',
+      value:
+          "offline against the float policy, then by the tasks it completes "
+          "in LIBERO's simulator",
+      link: '/docs/tasks#robot-actions-a-vla-policy',
+    ),
+  ],
+  commands:
+      'litetune prepare --data lerobot/libero --output-dir split\n'
+      'litetune tune --model <policy> --data split/split.json \\\n'
+      '    --output-dir tuned --method lora\n'
+      'litetune convert litertlm --model tuned --output-dir conv \\\n'
+      '    --recipe fp32 --recipe int8\n'
+      'litetune convert onnx --model tuned --output-dir onnx \\\n'
+      '    --recipe fp32 --recipe int8',
+  commandsNote:
+      'On a LeRobot dataset, as `docs/tasks.md` writes it. `<policy>` is a '
+      'LeRobot checkpoint such as `lerobot/smolvla_base`, or for GR00T N1.7 '
+      'a local directory.',
+);

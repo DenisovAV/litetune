@@ -94,7 +94,7 @@ what `verify` measured with the reply constrained to it
 ([Structured output](tasks.md#structured-output-json-by-a-schema)).
 
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
-with `--backend gpu`, its GPU, against the float twin on the held-out rows. In
+with `--backend gpu`, its GPU, against the float model on the held-out rows. In
 `runtime_rendered` it first checks that the runtime renders every held-out prompt
 to the reference's token ids; then it reports the conversion cost with its interval and
 gives the verdict as the exit code ([Exit codes](reference.md#exit-codes)). With tool
@@ -381,7 +381,7 @@ litetune tune --model google/functiongemma-270m-it --data data/train.jsonl \
 litetune convert litertlm --model tuned/model --output-dir artifacts \
                  --recipe dynamic_wi8_afp32 --recipe weight_only_wi8_afp32
 
-# 4. Compare the converted model with its float twin.
+# 4. Compare the converted model with the float model it came from.
 #    `convert litertlm` names the artifact; look the filename up rather than build it.
 #    The prompt mode is read from the record step 2 left beside tuned/model,
 #    and a --prompt-mode that disagrees with it is refused.
@@ -625,8 +625,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
 
 ## LoRA files on one base
 
-Instead of one `.litertlm` per task, a task can ship as a small LoRA file that
-LiteRT-LM 0.20.0 attaches per session to one shared base: a decision, text in and
+Instead of one `.litertlm` per task, a task can ship as a small LoRA file — a
+`.lora.tflite`, the adapter `tune --delivery adapter` trained, written by
+`convert litertlm --for-base` — that LiteRT-LM 0.20.0 attaches per session to one
+shared base: a decision, text in and
 text out, structured output, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
 with a picture or an audio clip. On Gemma 3 270M
 at rank 16 the int8 base is 285 MB and each task's file 15.3 MB (6.0 MB with

@@ -64,12 +64,13 @@ String llmsTxt({
     '- Families `convert litertlm` exports: ${Formats.models}.',
     '- Tasks: ${Tasks.tasks}.',
     '- Inputs: ${Tasks.inputs}.',
-    // `tune.METHODS`; the embedding recipe refuses `--method`
-    // (`cli._LLM_ONLY_TUNE_FLAGS`).
-    '- Fine-tuning: a language model takes `tune --method full` (the default) '
-        'or `--method lora`; EmbeddingGemma 2 is a full fine-tune with a '
-        'fixed recipe; a SmolVLA or GR00T N1.7 policy trains through LeRobot, '
-        '`--method full` (the default) or `--method lora`, merged.',
+    // `tune.METHODS`, `tune.DELIVERIES`, `--quantized-base`; the embedding
+    // recipe refuses `--method` (`cli._LLM_ONLY_TUNE_FLAGS`).
+    '- Fine-tuning: a language model takes ${Tasks.tuning} '
+        '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 is a full fine-tune '
+        'with a fixed recipe; a SmolVLA or GR00T N1.7 policy trains through '
+        'LeRobot, `--method full` (the default) or `--method lora`, merged.',
+    '- Precisions (`--recipe`): ${Formats.precisions}.',
     '',
     'Converted and compared with their float references end to end, each '
         'with a page of its own and the section that measured it:',
@@ -103,7 +104,7 @@ String llmsTxt({
     '- [README]($kReadmeUrl): what litetune is, install, a four-command '
         'classifier example, the language-model matrix and the list of docs',
     '- [Docs]($kSiteOrigin/docs): $kDocsOverviewDescription',
-    '- [${Quickstart.label}]($kSiteOrigin${Quickstart.path}): '
+    '- [$kQuickstartName]($kSiteOrigin${Quickstart.path}): '
         '$kQuickstartDescription',
     for (final entry in kDocs)
       '- [${docsTitles[entry.name] ?? entry.name}]'
