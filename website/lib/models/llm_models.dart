@@ -294,7 +294,8 @@ class LlmModels extends StatelessComponent {
       runtimes: [
         (
           target: RunTarget.cpu,
-          anchor: 'a-fifth-family-and-the-first-where-channelwise-four-bits-answered',
+          anchor:
+              'a-fifth-family-and-the-first-where-channelwise-four-bits-answered',
         ),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
         (target: RunTarget.onnxCpu, anchor: onnxFolders),
@@ -327,7 +328,8 @@ class LlmModels extends StatelessComponent {
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
-      how: 'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '0.8B parameters, and litetune tunes it on text. Most of its layers '
           'are not attention: 18 of its 24 are linear attention. It takes '
@@ -353,7 +355,8 @@ class LlmModels extends StatelessComponent {
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
       inputs: [ModelInput.text, ModelInput.images],
       output: ModelOutput.text,
-      how: 'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
+      how:
+          'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
           '2B parameters, tuned on text under the same rule as the 0.8B: its '
           'bundle carries the same edited template, byte for byte, and verify '
