@@ -243,6 +243,18 @@ def main():
     import onnxruntime_genai as og
 
     out = {"stage": "load", "rows": {}}
+    if spec["provider"] == "webgpu":
+        # WebGPU is a plugin library onnxruntime-genai loads only when it is registered.
+        try:
+            import onnxruntime_ep_webgpu
+
+            og.register_execution_provider_library(
+                onnxruntime_ep_webgpu.get_ep_name(), onnxruntime_ep_webgpu.get_library_path())
+        except Exception as exc:
+            out.update(refused="the WebGPU provider could not be registered: %s: %s"
+                       % (type(exc).__name__, exc))
+            write(spec["result_out"], out)
+            sys.exit(3)
     config = og.Config(spec["folder"])
     if spec["provider"] == "cpu":
         config.clear_providers()

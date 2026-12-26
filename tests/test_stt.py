@@ -1163,6 +1163,17 @@ def test_a_type_once_chosen_is_not_changed_by_a_later_refusal():
     assert chosen == [np.float32]
 
 
+def test_the_onnx_script_registers_the_webgpu_plugin_before_it_loads_a_folder():
+    # onnxruntime-genai 0.20 has no WebGPU provider of its own: without the plugin's
+    # registration a webgpu folder is refused ("WebGPU execution provider is not supported in
+    # this build", a Mac run on 2026-12-26).
+    script = stt_verify.ONNX_SCRIPT
+    registered = script.index("og.register_execution_provider_library(")
+    assert script.index('if spec["provider"] == "webgpu":') < registered
+    assert "onnxruntime_ep_webgpu.get_library_path()" in script
+    assert registered < script.index('config = og.Config(spec["folder"])')
+
+
 def _record_digests(folder: Path, digests: dict[str, str] | None) -> None:
     record_path = folder.parent / "convert.json"
     record = json.loads(record_path.read_text())
