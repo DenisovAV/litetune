@@ -117,6 +117,16 @@ def test_an_audio_record_of_another_template_is_refused(tmp_path):
     assert "audio record could not be read" in weights.reason
 
 
+def test_an_audio_checkpoint_whose_model_cannot_be_named_is_refused_not_calibrated_on_text(
+    tmp_path,
+):
+    model = _checkpoint(tmp_path, base="someone/not-a-model-litetune-knows")
+    with pytest.raises(int4_gptq.PictureRecordError, match="records an audio run, and neither"):
+        int4_gptq.checkpoint_audio(str(model))
+    weights = _run(tmp_path, model, _clip_rows(tmp_path))
+    assert weights.unfinished and "records an audio run" in weights.reason
+
+
 def test_a_text_checkpoint_has_no_audio_spec(tmp_path):
     assert int4_gptq.checkpoint_audio("Qwen/Qwen3-0.6B") is None
 

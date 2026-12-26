@@ -415,7 +415,15 @@ def checkpoint_audio(model: str, base_model: str | None = None) -> dict[str, Any
     base = read[0].get("base_model") if read is not None else None
     named = base_model or (base if isinstance(base, str) else None)
     spec = llm_audio.audio_spec_for(named)
-    if spec is None or not spec.gptq_pictures:
+    if spec is None:
+        # Trained on clips, of a model that cannot be named: calibrating it on its rows' text
+        # would leave GPTQ fitted to inputs it was not trained on, said nowhere.
+        raise PictureRecordError(
+            f"{model}: its litetune.json records an audio run, and neither its base_model nor "
+            f"--base-model ({named!r}) names a model litetune trains on audio clips, whose "
+            "settings its rows would be rendered with"
+        )
+    if not spec.gptq_pictures:
         return None
     built = audio_script_spec(spec.model)
     if record.get("template_sha256") != built["template_sha256"]:
@@ -703,6 +711,9 @@ class Int4Weights:
     resume_record: str | None = None
     reused: bool = False
     kept: tuple[Path, ...] = ()
+    # The step did not finish within its time limit: a convert keeps the store for a rerun
+    # (`int4_resume.keeps`), as for a step killed by a signal.
+    timed_out: bool = False
 
     @property
     def gptq(self) -> bool:
@@ -986,7 +997,7 @@ def run_gptq(
             # that decides its result; one an earlier attempt finished is taken as it is. Only
             # whole: a resume inside the layer loop would need every calibration row's hidden
             # state after each layer, which each next layer is solved on.
-            key = gptq_key(fields, model=folder, rows=source.path, trained=trained)
+            key = gptq_key(fields, model=folder, rows=source.path, trained=trained, env=env)
             if (record := int4_resume.completed(store, key)) is not None:
                 return _reused(store, key, record, source, events)
             work = int4_resume.open_entry(store, key)
@@ -1040,10 +1051,19 @@ def run_gptq(
     return weights
 
 
-def gptq_key(fields: Mapping[str, Any], *, model: Path, rows: Path | None, trained: str) -> str:
+def gptq_key(
+    fields: Mapping[str, Any],
+    *,
+    model: Path,
+    rows: Path | None,
+    trained: str,
+    env: envs.StageEnv | None = None,
+) -> str:
     """The store key of a GPTQ step with `run_gptq`'s spec `fields` (`_spec_dict`): the spec as
     the script reads it, but for the paths of its own folder (named relative to it) and of the
-    model (a repaired copy is a new folder each run), whose files' content is hashed instead."""
+    model (a repaired copy is a new folder each run), whose files' content is hashed instead;
+    the pictures and clips the rows name (`media_digests`); and the environment it runs in, by
+    name and requirements (`env`)."""
     spec = _spec_dict(
         model="",
         work=Path("."),
@@ -1053,8 +1073,35 @@ def gptq_key(fields: Mapping[str, Any], *, model: Path, rows: Path | None, train
     )
     del spec["model"]
     return int4_resume.gptq_key(
-        spec, model=model, rows=rows, script=gptq_script(), core=CORE_FILE, trained=trained
+        spec,
+        model=model,
+        rows=rows,
+        script=gptq_script(),
+        core=CORE_FILE,
+        trained=trained,
+        media=media_digests(rows),
+        environment=(
+            None
+            if env is None
+            else {"name": env.name, "requirements": list(getattr(env, "requirements", ()))}
+        ),
     )
+
+
+def media_digests(rows: Path | None) -> dict[str, str]:
+    """The sha256 of every picture and clip the rows name, by the path they name it by, as the
+    one reader of a split's media finds them (`llm_images.split_media`); empty for text rows.
+    Rows it refuses are keyed by what it said, which names the file and, for one that changed,
+    its digest."""
+    from litetune import llm_audio, llm_images
+
+    if rows is None or not rows.is_file():
+        return {}
+    try:
+        refs = llm_images.split_media(rows, media=llm_audio.FAMILY_MEDIA)
+    except (llm_images.ImageRowError, OSError, UnicodeDecodeError) as exc:
+        return {"refused": str(exc)}
+    return {ref.relative: owned.sha256_of(ref.file) for ref in refs or ()}
 
 
 def _published(store: int4_resume.Store, key: str, work: Path, weights: Int4Weights) -> Int4Weights:
@@ -1283,7 +1330,9 @@ def _run(
             ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
         )
     except subprocess.TimeoutExpired:
-        return unfinished(timed_out(timeout or 0), source)
+        stopped = unfinished(timed_out(timeout or 0), source)
+        stopped.timed_out = True
+        return stopped
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""

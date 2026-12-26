@@ -364,9 +364,11 @@ def _run(
     try:
         proc = env.run(["python", str(script), str(spec), str(result)], timeout=timeout)
     except subprocess.TimeoutExpired:
-        return int4_gptq.unfinished(
+        stopped = int4_gptq.unfinished(
             f"the tuning step did not finish within --timeout-s ({timeout} s)", source
         )
+        stopped.timed_out = True
+        return stopped
     except OSError as exc:
         return int4_gptq.unfinished(f"the tuning step could not be started: {exc}", source)
     stderr = proc.stderr or ""
