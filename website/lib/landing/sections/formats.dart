@@ -26,7 +26,9 @@ import '../../theme/brand.dart';
 /// in the language-model rows. The graph counts are the code's:
 /// `vla_groot.GRAPHS` is four (embed, vision, llm, head) and
 /// `vla_groot_onnx.GRAPHS` five (the head split into head_prefix and
-/// head_step).
+/// head_step). A bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX
+/// Runtime too (docs/formats.md, *An embedding model exported*), so the
+/// ONNX Runtime row names it.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
@@ -195,7 +197,8 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('model.onnx')]),
           Component.text(
             ' — a robot policy for ONNX Runtime: SmolVLA, one graph per '
-            'recipe; GR00T N1.7, five graphs per recipe',
+            'recipe; GR00T N1.7, five graphs per recipe; and a '
+            'bge-small-en-v1.5 fine-tune, one graph per precision',
           ),
         ]),
         _row('ONNX Runtime GenAI', [

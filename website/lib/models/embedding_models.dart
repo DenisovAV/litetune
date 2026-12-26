@@ -95,8 +95,9 @@ class EmbeddingModels extends StatelessComponent {
     anchor: _bgeSection,
     runtimes: [
       (target: RunTarget.cpu, anchor: _bgeSection),
-      (target: RunTarget.onnxCpu, anchor: _bgeSection),
       (target: RunTarget.macGpu, anchor: _bgeSection),
+      (target: RunTarget.onnxCpu, anchor: _bgeSection),
+      (target: RunTarget.onnxMacGpu, anchor: _bgeSection),
     ],
   );
 

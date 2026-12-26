@@ -59,7 +59,7 @@ Where each stage runs:
 |---|---|---|---|---|
 | `prepare`, `bundle` | yes | yes | yes | 3.12–3.14 |
 | `tune` | yes | yes | yes, on the CPU unless [you ask for CUDA][reference/windows] | 3.12–3.14 |
-| `convert litertlm` of a language model | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.12–3.14 |
+| `convert litertlm` of a language model or bge-small-en-v1.5 | x86_64 only | yes | no: [why, and two ways round it][reference/windows] | 3.12–3.14 |
 | `convert litertlm` of EmbeddingGemma 2 | yes | yes | yes; only `--npu PTL\|LNL` of a text checkpoint has been run there | 3.12–3.14 |
 | `verify` of a `.litertlm` | yes | yes | yes | 3.12–3.14 |
 | `convert onnx` | yes | yes | yes | 3.12–3.14 |

@@ -9,7 +9,9 @@ import 'package:litetune_website/docs/docs_index.dart';
 import 'package:litetune_website/measurements/homes.dart';
 import 'package:litetune_website/measurements/section_homes.dart';
 import 'package:litetune_website/models/capabilities.dart';
+import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_intros.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/project.dart';
@@ -292,5 +294,63 @@ void main() {
     );
     expect(tunes('gemma-4-e2b'), startsWith('on text rows a full fine-tune'));
     expect(tunes('gemma-3-270m'), isNot(contains('LoRA only')));
+  });
+  test('each embedding model has a block of its own', () {
+    Map<String, String> rows(MeasuredRun run) => {
+      for (final row in capabilitiesOf(run, readmeMarkdown).rows)
+        row.label: row.value,
+    };
+    // docs/models.md: EmbeddingGemma 2 is grafted into Google's .litertlm,
+    // int4 or int8, tunes on text and images, and has NPU files;
+    // bge-small-en-v1.5 is exported as a .litertlm and an ONNX graph in four
+    // precisions, tunes on text, and has no NPU file.
+    final gemma = rows(EmbeddingModels.embeddingGemma2);
+    expect(gemma['Converts to'], contains('`convert onnx` refuses it'));
+    expect(gemma['Precisions'], startsWith('int4'));
+    expect(gemma['Qualcomm NPU'], startsWith('yes'));
+    expect(gemma['Tunes on'], 'Text, Images');
+    final bge = rows(EmbeddingModels.bgeSmallEnV15);
+    expect(bge['Converts to'], contains('ONNX graph'));
+    expect(bge['Converts to'], isNot(contains('refuses')));
+    expect(bge['Precisions'], startsWith('fp32 · fp16 · int8 · int4'));
+    expect(bge['Qualcomm NPU'], 'not for this model');
+    expect(bge.containsKey('Intel NPU'), isFalse);
+    expect(bge['Tunes on'], 'Text');
+    expect(
+      capabilitiesOf(EmbeddingModels.bgeSmallEnV15, readmeMarkdown).commands,
+      contains('litetune convert onnx --model tuned/model'),
+    );
+    final other = (
+      name: 'other',
+      slug: 'other-embedding',
+      formats: EmbeddingModels.bgeSmallEnV15.formats,
+      inputs: EmbeddingModels.bgeSmallEnV15.inputs,
+      output: EmbeddingModels.bgeSmallEnV15.output,
+      what: '',
+      how: '',
+      hubId: 'x/other',
+      revision: null,
+      anchor: '',
+      runtimes: <RanOn>[],
+    );
+    expect(() => capabilitiesOf(other, readmeMarkdown), throwsStateError);
+  });
+
+  test("an embedding model's ONNX graph runs on ONNX Runtime, a language "
+      "model's folder on ONNX Runtime GenAI", () {
+    // bge-small-en-v1.5's `verify` runs its graph on onnxruntime itself; its
+    // .litertlm on LiteRT-LM, as every .litertlm.
+    expect(
+      RunRuntime.onnx.labelFor(EmbeddingModels.bgeSmallEnV15),
+      'ONNX Runtime',
+    );
+    expect(
+      RunRuntime.litert.labelFor(EmbeddingModels.bgeSmallEnV15),
+      'LiteRT-LM',
+    );
+    expect(
+      RunRuntime.onnx.labelFor(LlmModels.measured.first),
+      'ONNX Runtime GenAI',
+    );
   });
 }
