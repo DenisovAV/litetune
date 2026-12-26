@@ -103,7 +103,9 @@ bool _namesCheckpoint(String section, MeasuredRun model) {
 /// What a section has to say for a runtime link to it to be honest.
 const _runtimeWords = {
   RunTarget.cpu: ['CPU'],
-  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime-genai'],
+  // A language model's folders run on onnxruntime-genai, bge-small-en-v1.5's
+  // graph on onnxruntime itself; both are ONNX Runtime on the CPU.
+  RunTarget.onnxCpu: ['ONNX', 'CPU', 'onnxruntime'],
   RunTarget.windowsCpu: ['Windows', 'CPU'],
   RunTarget.macGpu: ['Mac', 'GPU'],
   RunTarget.windowsGpu: ['Windows', 'GPU'],
@@ -316,7 +318,8 @@ void main() {
     // three more, *Qwen 3.5 as ONNX folders* three Qwen 3.5 sizes and *Three
     // picture models* LFM2.5-VL (its int4-tuned folder), SmolVLM2 and
     // InternVL3, each in its own subsection, and *MiniCPM5, Granite 4.1,
-    // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B;
+    // FunctionGemma and the tool path as ONNX folders* those three and Qwen3-0.6B,
+    // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph;
     // docs/formats.md says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -341,6 +344,7 @@ void main() {
       'LiquidAI/LFM2.5-VL-450M',
       'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       'OpenGVLab/InternVL3-1B-hf',
+      'BAAI/bge-small-en-v1.5',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -375,6 +379,9 @@ void main() {
             ),
             'OpenGVLab/InternVL3-1B-hf' => anchorFor(
               'InternVL3-1B on beans pictures',
+            ),
+            'BAAI/bge-small-en-v1.5' => anchorFor(
+              'bge-small-en-v1.5: a decider fine-tuned and exported',
             ),
             _ => LlmModels.onnxFolders,
           });

@@ -113,9 +113,9 @@ const String kMeasurementsTitle =
 /// ("What four bits cost") but the NPU files are int8, so a recipe beside a
 /// backend would claim a run that was not made. The robot policies are named
 /// by what was measured on them, task success in LIBERO. Granite 4.1, LFM2,
-/// LFM2.5 and the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) are
-/// measured too and left out: naming them as well takes the description past
-/// 155 characters.
+/// LFM2.5, the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) and
+/// bge-small-en-v1.5 are measured too and left out: naming them as well takes
+/// the description past 155 characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
     'conversion for LiteRT-LM and ONNX, and VLA task success, with '
