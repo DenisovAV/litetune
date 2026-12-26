@@ -408,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
             "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
             "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
             "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
-            "simulator."
+            "simulator, and so does a Whisper (tiny, base or small), compared on word error rate."
         ),
     )
     # A real `--version`, because argparse's prefix matching gave it away.
@@ -464,7 +464,8 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            f"policy (scored by action). {EXIT_CODE_HELP}"
+            "policy (scored by action), or a Whisper's LiteRT file or ONNX folder against the "
+            f"checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -749,8 +750,9 @@ def _add_prepare(sub) -> None:
         help="split a dataset and report every reason it might not be measurable",
         description=(
             "Read a raw JSONL dataset, profile it, and write a content-keyed train/held-out "
-            "split; or split a LeRobot dataset by episode for a robot policy. Runs before anyone "
-            f"books a GPU. {STAGE_EXIT_CODE_HELP}"
+            "split; or split a LeRobot dataset by episode for a robot policy; or, with "
+            "--base-model a Whisper, split speech rows (a 16 kHz WAV clip and its transcript) by "
+            f"group or clip. Runs before anyone books a GPU. {STAGE_EXIT_CODE_HELP}"
         ),
     )
     prep.add_argument(
@@ -881,6 +883,8 @@ def _add_tune(sub) -> None:
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
             "or a local GR00T N1.7 policy directory given as --model, with LeRobot's "
             "lerobot-train, full or LoRA (merged). "
+            "--data a split.json prepare wrote with a Whisper as --base-model trains that "
+            "Whisper on the speech rows, LoRA merged by default. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1170,6 +1174,9 @@ def _add_convert_onnx(formats) -> None:
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
             "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
             "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
+            "A Whisper's (tiny, base or small) is exported as an encoder and a decoder per "
+            "provider and precision, fp32, fp16, int8 or int4, into <output-dir>/<provider>-"
+            "<precision>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1199,7 +1206,9 @@ def _add_convert(sub) -> None:
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
-            "graphs or five ONNX graphs per recipe."
+            "graphs or five ONNX graphs per recipe. So does a Whisper: one LiteRT file with "
+            "two signatures, encode and decode, per precision, or an onnxruntime-genai folder per "
+            "provider and precision."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1253,6 +1262,10 @@ def _add_convert(sub) -> None:
             "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md); a "
             "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
             "llm.tflite and head.tflite. "
+            "A Whisper's (tiny, base or small) is exported as one LiteRT file with two "
+            "signatures, encode and decode, the layout flutter_edge_ai_speech's Whisper profile "
+            "runs, per precision, fp32, fp16, int8 or int4, as <output-dir>/<precision>/"
+            "model.tflite with the checkpoint's tokenizer. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
