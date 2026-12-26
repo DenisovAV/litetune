@@ -34,8 +34,9 @@ train, and `--delivery` says what ships.
   `convert litertlm --lora-slots`. Which families take one, with which projections,
   and which tasks: [LoRA files on one base](formats.md#lora-files-on-one-base).
 
-EmbeddingGemma 2 has a fixed recipe of its own and refuses `--method`
-([Decisions on EmbeddingGemma 2](#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, trains with a fixed recipe of its
+own and refuses `--method`
+([Decisions on an embedding model](#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 A robot policy trains through LeRobot: full, the default, or `--method lora`, merged
 ([Robot actions](#robot-actions-a-vla-policy)).
 
@@ -609,7 +610,7 @@ What has and has not been measured:
   used, and another order than the trained one is not measured. Without
   `--questions` the prompt asks a generic question, which is not measured.
 
-### Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options
+### Decisions on an embedding model: EmbeddingGemma 2 and bge-small-en-v1.5
 
 The other decider flutter_edge_ai has, `EmbeddingModel.createDecider`, embeds
 the input and answers with the option whose examples' centroid is nearest; any
@@ -649,7 +650,8 @@ gates on every request answered, which is
 `calibration: const EmbeddingDeciderCalibration.none()`, and reports the
 `crossFit` abstention beside it, ungated, for options without a description.
 
-Every EmbeddingGemma 2 int4 file is the same size, and every file is named `model.litertlm` (`model.onnx`), so two
+Every EmbeddingGemma 2 int4 file is the same size, and every file is named `model.litertlm` (bge-small-en-v1.5's
+ONNX graph `model.onnx`), so two
 fine-tunes are told apart only by their bytes: give the decider an
 `embedderId` that changes with the file, the same one to `loadDecider` for a
 saved decider, and rename the file before shipping more than one.
@@ -739,8 +741,9 @@ litetune verify --model conv/int8 --reference tuned --data split/split.json
 
 Before you start:
 
-- **Python and system packages.** The robot-policy stages run on Python 3.12 or 3.13 (run on
-  3.12), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
+- **Python and system packages.** The robot-policy stages install on Python 3.12 to 3.14, but
+  LIBERO's simulator and `convert litertlm --npu QCS8275` stop at 3.13 (run on 3.12;
+  [Python versions](reference.md#python-versions)), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
   `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
 - **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.1 reads;
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each

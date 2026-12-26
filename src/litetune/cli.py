@@ -402,9 +402,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="litetune",
         description=(
-            "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
-            "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
-            "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
+            "Fine-tune a small language or embedding model, convert it for LiteRT-LM on native "
+            "devices -- a whole model or a LoRA file on a shared base -- or for onnxruntime-genai "
+            "(onnxruntime for an embedding model), and compare it with the model it came from, "
+            "on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
             "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
             "simulator."
         ),
@@ -607,6 +608,8 @@ def _add_verify(sub) -> None:
             "path has no such check. An EmbeddingGemma 2 file runs on gpu on macOS, Windows and "
             "Linux, without the fp32 option, which its engine does not take; image verification "
             "gives its vision encoder gpu too unless its encoder constraints exclude it. A "
+            "bge-small-en-v1.5 file runs on gpu too: its .litertlm on LiteRT-LM's GPU, its "
+            "model.onnx on onnxruntime's WebGPU provider with the CPU fallback off. A "
             "language model's picture verification also selects vision from encoder constraints "
             "only; adapter "
             "constraints are recorded and left to LiteRT-LM. A cpu request is refused when the "

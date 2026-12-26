@@ -14,7 +14,8 @@ import '../../theme/brand.dart';
 /// Runtime GenAI (the `onnxruntime-genai` package) the folder `convert onnx`
 /// writes. A robot policy's two: LiteRT's CompiledModel loads the
 /// `model.tflite` `convert litertlm` writes for it, ONNX Runtime the
-/// `model.onnx` of `convert onnx` (docs/formats.md, *A VLA policy*). Each note
+/// `model.onnx` of `convert onnx` (docs/formats.md, *A VLA policy*), as it
+/// does bge-small-en-v1.5's `model.onnx` (docs/models.md, *bge-small-en-v1.5*). Each note
 /// is one short line of the same shape; which sizes, providers and recipes
 /// each takes is under *Output formats* and on /docs/formats. The `flutter_edge_ai` plugin is
 /// deliberately NOT listed here: it embeds LiteRT-LM rather than being a
@@ -27,7 +28,10 @@ class RuntimesStrip extends StatelessComponent {
     ('LiteRT-LM', "Google's on-device LLM runtime"),
     ('ONNX Runtime GenAI', "Microsoft's on-device LLM runtime"),
     ('LiteRT', "Google's on-device runtime, for a robot policy"),
-    ('ONNX Runtime', "Microsoft's runtime, for a robot policy"),
+    (
+      'ONNX Runtime',
+      "Microsoft's runtime, for a robot policy or an embedding graph",
+    ),
   ];
 
   @override

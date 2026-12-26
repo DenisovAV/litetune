@@ -3,13 +3,16 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.13.2 — 2026-12-26
+- Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).
 - Convert again an ONNX folder of LFM2 or LFM2.5 (not LFM2.5-2.6B) made with 0.13.1 or earlier if your app constrains replies through onnxruntime-genai's guidance: it refused the folder's tokenizer, and `convert onnx` now writes its decoder as llguidance reads it (#235).
-- `tune`, `convert litertlm`, `convert onnx` and `verify` take BAAI/bge-small-en-v1.5 in fp32, fp16, int8 and int4, and `verify` checks both formats on CPU and GPU (#234).
 - Convert again an ONNX folder of Qwen3, Qwen3.5, LFM2.5-230M, LFM2.5-350M, LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP or LFM2.5-2.6B made with 0.13.1 if your app sends earlier replies with their think blocks: its template kept those blocks, where transformers drops them (#231).
+- `tune` fine-tunes BAAI/bge-small-en-v1.5 for a decision, `convert litertlm` and `convert onnx` export it in fp32, fp16, int8 and int4, and `verify` checks both formats on CPU and GPU (#234).
 - `convert onnx` takes MiniCPM5 1B, Granite 4.1 3B and FunctionGemma, and `verify` checks their folders (#231).
 - `convert onnx` takes a checkpoint trained with declarations of every FunctionGemma, Qwen and LFM model whose tool path litetune records, writing a template that renders them as transformers does, and `verify` scores its folders on their tool calls (#231).
 - `convert onnx` renders five more conversations through the folder's template and through transformers, sixteen more with declarations for a family with a tool path, and fails a folder whose two renders differ (#231).
+- Each model on the site has a page of its own: a type badge from what its checkpoint takes, its logo, one capability block that follows the README's matrix, and the MEASUREMENTS sections about it, newest first (#226, #227, #228, #229, #230, #232).
+- Docs, summaries, the PyPI description and the CLI's help name every embedding model and ONNX Runtime where they named EmbeddingGemma 2 alone, and each model's page lists where `verify` ran it (#237).
 
 ## 0.13.1 — 2026-12-24
 - Tune again a Qwen3.5-4B, -9B, -27B or -35B-A3B checkpoint made with 0.13.0: their template opens a think block when thinking is not set, and a 4B tuned on that prompt wrote its answer inside the block and never closed it; litetune now trains, converts and verifies these sizes with thinking off (#221).

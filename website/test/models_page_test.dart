@@ -137,7 +137,9 @@ void main() {
   if (!bgeSource.contains('## bge-small-en-v1.5: a decider fine-tuned')) {
     throw StateError('MEASUREMENTS.md has no bge-small-en-v1.5 section');
   }
-  if (!docsSource.contains('### Decisions on EmbeddingGemma 2')) {
+  if (!docsSource.contains(
+    '### Decisions on an embedding model: EmbeddingGemma 2',
+  )) {
     throw StateError('docs/tasks.md has no EmbeddingGemma 2 decider section');
   }
   final source = _normalise(

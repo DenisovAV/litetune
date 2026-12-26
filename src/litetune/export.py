@@ -4459,9 +4459,20 @@ def _install_recipe(
     -- refuses the recipe, could-not-check, and is kept; the staged files are discarded. A
     refused bundle (`REFUSED_SUFFIX`) goes to a name nothing holds (`_new_aside`). Each new
     digest is recorded as pending before its file is moved, so a run stopped part way can be
-    run again."""
+    run again.
+
+    An export that gave no artifact -- it failed, timed out, or wrote no single bundle -- puts
+    nothing in place but a refused bundle: whatever else it staged stays in the staging
+    folder, which is discarded, so a bundle an earlier run left in the recipe folder keeps its
+    bytes and its record."""
     final = request.output_dir / recipe
-    staged = sorted(p for p in staging.rglob("*") if p.is_file() and not p.is_symlink())
+    staged = sorted(
+        p
+        for p in staging.rglob("*")
+        if p.is_file()
+        and not p.is_symlink()
+        and (done.artifact is not None or p.name.endswith(REFUSED_SUFFIX))
+    )
     renames: list[tuple[str, str]] = []
     places: list[tuple[Path, Path, str]] = []
     foreign: list[str] = []

@@ -39,7 +39,7 @@ void main() {
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
-      tasks.any((h) => h.startsWith('Decisions on EmbeddingGemma 2')),
+      tasks.any((h) => h.startsWith('Decisions on an embedding model')),
       isTrue,
     );
     expect(

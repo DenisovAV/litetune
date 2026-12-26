@@ -209,7 +209,7 @@ class Formats extends StatelessComponent {
           span(classes: 'qualifier', [
             Component.text(
               ' — Gemma 4, Nemotron 3.5 Bolt and Qwen3 8B are refused; the '
-              'rows below are about .litertlm',
+              'rows below the precisions are about .litertlm',
             ),
           ]),
         ]),

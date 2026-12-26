@@ -99,6 +99,8 @@ class RecipeRun:
     # (filename, bytes) written into the recipe's output directory.
     writes: tuple[tuple[str, int], ...] = (("model.litertlm", 4096),)
     raises: BaseException | None = None
+    # Raise only after `writes` are on disk: an exporter stopped part way through a bundle.
+    raises_after_writes: bool = False
 
 
 @dataclass
@@ -233,7 +235,7 @@ class FakeToolchain:
         assert args[:2] == ["litert-torch", "export_hf"], args
         flags = dict(a.removeprefix("--").split("=", 1) for a in args[2:] if "=" in a)
         run = self.runs.get(flags["quantization_recipe"], self.default)
-        if run.raises is not None:
+        if run.raises is not None and not run.raises_after_writes:
             raise run.raises
         out_dir = Path(flags["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -254,6 +256,8 @@ class FakeToolchain:
                 body[24:32] = self.bundle_header_end.to_bytes(8, "little")
             (out_dir / name).write_bytes(bytes(body))
             self.embedded[str((out_dir / name).absolute())] = template
+        if run.raises is not None:
+            raise run.raises
         return subprocess.CompletedProcess(args, run.returncode, run.stdout, run.stderr)
 
     @property
@@ -1117,6 +1121,53 @@ def test_two_artifacts_are_ambiguous_rather_than_a_guess(toolchain, request_for)
 
     assert result.exports[0].check.outcome is Outcome.FAILED
     assert "ambiguous" in result.exports[0].check.detail
+
+
+# A second run into the same --output-dir whose export gives no artifact. Each staged
+# what looks like a bundle; none of it may take the place of the bundle the first run left.
+_NO_ARTIFACT_RUNS = {
+    "a timeout after 7 bytes": RecipeRun(
+        writes=(("model.litertlm", 7),),
+        raises=subprocess.TimeoutExpired(cmd="litert-torch", timeout=1),
+        raises_after_writes=True,
+    ),
+    "exit 1 after a bundle": RecipeRun(returncode=1, writes=(("model.litertlm", 1000),)),
+    "two bundles": RecipeRun(writes=(("model.litertlm", 1000), ("model_v2.litertlm", 1000))),
+}
+
+
+@pytest.mark.parametrize("second", list(_NO_ARTIFACT_RUNS), ids=list(_NO_ARTIFACT_RUNS))
+def test_a_failed_rerun_leaves_the_earlier_bundle_and_its_record(toolchain, request_for, second):
+    request = request_for(("weight_only_wi8_afp32",))
+    first = run_export(request)
+    assert first.exports[0].ok
+    bundle = request.dir_for("weight_only_wi8_afp32") / "model.litertlm"
+    ledger = request.output_dir / export_module.CONVERT_MARKER
+    before, recorded = bundle.read_bytes(), ledger.read_bytes()
+    listed = sorted(p.name for p in bundle.parent.iterdir())
+
+    toolchain.default = _NO_ARTIFACT_RUNS[second]
+    again = run_export(request_for(("weight_only_wi8_afp32",)))
+
+    assert again.exports[0].artifact is None
+    assert bundle.read_bytes() == before
+    assert ledger.read_bytes() == recorded
+    assert sorted(p.name for p in bundle.parent.iterdir()) == listed
+
+
+@pytest.mark.parametrize("second", list(_NO_ARTIFACT_RUNS), ids=list(_NO_ARTIFACT_RUNS))
+def test_a_failed_run_into_a_fresh_folder_puts_no_bundle_in_place(toolchain, request_for, second):
+    request = request_for(("weight_only_wi8_afp32",))
+    toolchain.default = _NO_ARTIFACT_RUNS[second]
+
+    result = run_export(request)
+
+    assert result.exports[0].artifact is None
+    recipe_dir = request.dir_for("weight_only_wi8_afp32")
+    assert not list(recipe_dir.rglob("*.litertlm")) if recipe_dir.exists() else True
+    assert [
+        p.name for p in request.output_dir.iterdir() if p.name.startswith(".litetune-staging-")
+    ] == []
 
 
 def test_companions_ship_with_the_artifact(toolchain, request_for):

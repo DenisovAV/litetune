@@ -20,7 +20,7 @@ enum ModelsTab {
   llm(
     path: '/models',
     label: 'LLMs',
-    heading: 'Small language models converted and checked with litetune',
+    heading: 'Small language models fine-tuned and checked with litetune',
   ),
   embeddings(
     path: '/models/embeddings',
@@ -29,7 +29,7 @@ enum ModelsTab {
   ),
   robots(
     path: '/models/robots',
-    label: 'Robots',
+    label: 'Robot policies',
     heading: 'Robot policies converted and checked with litetune',
   );
 

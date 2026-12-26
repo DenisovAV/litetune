@@ -440,6 +440,7 @@ enum RunTarget {
   qualcommNpu(RunRuntime.litert, 'Qualcomm NPU (SM8750)'),
   intelNpu(RunRuntime.litert, 'Intel NPU'),
   onnxCpu(RunRuntime.onnx, 'CPU'),
+  onnxWindowsCpu(RunRuntime.onnx, 'Windows CPU'),
   onnxMacGpu(RunRuntime.onnx, 'Mac GPU (WebGPU)'),
   onnxLinuxGpu(RunRuntime.onnx, 'Linux GPU (CUDA)');
 

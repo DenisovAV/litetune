@@ -31,16 +31,23 @@ import 'measured_cards.dart';
 ///
 /// Where a checkpoint has run is in the panel, one link per runtime, and only
 /// where a section of `MEASUREMENTS.md` names that checkpoint and that
-/// runtime: the CPU for every card (its own section), a Mac's GPU for
-/// FunctionGemma (*The CPU and the GPU on a Mac* names
-/// `google/functiongemma-270m-it`), and SM8750 for the four checkpoints
-/// *Bundles `convert --npu` built, on SM8750 (2026-11-02)* names and for
-/// FunctionGemma (*The same model on an NPU*, its base weights). The runs
+/// runtime, and only for a run of litetune's own `verify`: the CPU for every
+/// card (its own section), a Mac's GPU for FunctionGemma (*The CPU and the GPU
+/// on a Mac* names `google/functiongemma-270m-it`), and SM8750 for the four
+/// checkpoints *Bundles `convert --npu` built, on SM8750 (2026-11-02)* names.
+/// FunctionGemma's NPU run (*The same model on an NPU*) was its base weights
+/// through litert-torch's own stages, not `verify`, and the phone runs of
+/// bundles through Firebase Test Lab or flutter_edge_ai are not `verify`
+/// either, so neither is listed. Gemma 3 270M also links a Mac's GPU
+/// (*`.litertlm` with float32 and float16 weights*) and an NVIDIA L4 under
+/// Linux (*The GPU on Windows and Linux*). The runs
 /// those links name were not banking77 or tool-call scores of the card's
 /// checkpoint (a later section scores fresh banking77 fine-tunes of four of
 /// these bases on SM8750); the panel says "has run" and no more. Gemma 3 270M and Qwen2.5 0.5B Instruct also link *The same
 /// checkpoints as ONNX folders*, which ran a fine-tune of each as an ONNX
-/// folder on onnxruntime-genai's CPU. LFM2.5 350M links its own section for
+/// folder on onnxruntime-genai's CPU, Gemma 3 270M's on Windows too, and
+/// *ONNX folders per execution provider*, which ran them through WebGPU on a
+/// Mac and through CUDA on an NVIDIA T4 under Linux. LFM2.5 350M links its own section for
 /// both, *LiquidAI LFM2.5*, which ran its fine-tune as a `.litertlm` and as ONNX
 /// folders on a Mac's CPU. The three picture models link their own subsections
 /// of *Three picture models*: the CPU and a Mac's GPU for each, and ONNX on the
@@ -80,10 +87,6 @@ class LlmModels extends StatelessComponent {
   /// MiniCPM5-1B, on a Galaxy S25 Ultra.
   static const _npuBundles = 'bundles-convert---npu-built-on-sm8750-2026-11-02';
 
-  /// *The same model on an NPU*, under *The headline numbers*:
-  /// `functiongemma-270m-it` with its base weights, SM8750, a Galaxy S25.
-  static const _npuFunctionGemma = 'the-same-model-on-an-npu';
-
   /// *More LiquidAI checkpoints*, which ran LFM2.5-230M, LFM2-700M and
   /// LFM2.5-2.6B on banking77 as `.litertlm` files and ONNX folders on a
   /// Linux CPU, and LFM2.5-230M also on an NVIDIA T4 under Linux.
@@ -113,6 +116,22 @@ class LlmModels extends StatelessComponent {
   /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, each converted
   /// by `convert onnx` and verified on onnxruntime-genai on a Mac's CPU.
   static const onnxFolders = 'the-same-checkpoints-as-onnx-folders';
+
+  /// *ONNX folders per execution provider*: fine-tunes of
+  /// `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, their
+  /// `webgpu-*` folders verified on an Apple M5 Pro's GPU and their `cuda-*`
+  /// folders on an NVIDIA T4 under Linux.
+  static const _onnxPerProvider = 'onnx-folders-per-execution-provider';
+
+  /// *`.litertlm` with float32 and float16 weights*: a gemma-3-270m-it
+  /// fine-tune's bundles verified on an Apple M5 Pro's CPU and GPU.
+  static const _floatWeights = 'litertlm-with-float32-and-float16-weights';
+
+  /// *The GPU on Windows and Linux*: `verify --backend gpu` of the emotion
+  /// decision bundle, a gemma-3-270m-it fine-tune (*Decisions: a model that
+  /// chooses among options*), passed on an NVIDIA L4 under Linux. Its Windows
+  /// run on an Intel Arc failed the harness, so no Windows GPU is listed.
+  static const _gpuWindowsLinux = 'the-gpu-on-windows-and-linux';
 
   /// MEASUREMENTS.md's section on Qwen3.5 0.8B, 2B and 4B as ONNX folders.
   static const _qwen35Onnx = 'qwen-35-as-onnx-folders';
@@ -144,7 +163,6 @@ class LlmModels extends StatelessComponent {
       runtimes: [
         (target: RunTarget.cpu, anchor: 'the-headline-numbers'),
         (target: RunTarget.macGpu, anchor: _mac),
-        (target: RunTarget.qualcommNpu, anchor: _npuFunctionGemma),
         (target: RunTarget.onnxCpu, anchor: _newOnnx),
         (target: RunTarget.onnxMacGpu, anchor: _newOnnx),
         (target: RunTarget.onnxLinuxGpu, anchor: _newOnnx),
@@ -170,8 +188,13 @@ class LlmModels extends StatelessComponent {
           target: RunTarget.cpu,
           anchor: 'a-second-family-and-the-second-scorer',
         ),
+        (target: RunTarget.macGpu, anchor: _floatWeights),
+        (target: RunTarget.linuxGpu, anchor: _gpuWindowsLinux),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
         (target: RunTarget.onnxCpu, anchor: onnxFolders),
+        (target: RunTarget.onnxWindowsCpu, anchor: onnxFolders),
+        (target: RunTarget.onnxMacGpu, anchor: _onnxPerProvider),
+        (target: RunTarget.onnxLinuxGpu, anchor: _onnxPerProvider),
       ],
     ),
     (
@@ -276,6 +299,8 @@ class LlmModels extends StatelessComponent {
         ),
         (target: RunTarget.qualcommNpu, anchor: _npuBundles),
         (target: RunTarget.onnxCpu, anchor: onnxFolders),
+        (target: RunTarget.onnxMacGpu, anchor: _onnxPerProvider),
+        (target: RunTarget.onnxLinuxGpu, anchor: _onnxPerProvider),
       ],
     ),
     (
@@ -306,8 +331,8 @@ class LlmModels extends StatelessComponent {
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
-          '0.8B parameters, text only, and most of its layers are not '
-          'attention: 18 of its 24 are linear attention. It takes '
+          '0.8B parameters, and litetune tunes it on text. Most of its layers '
+          'are not attention: 18 of its 24 are linear attention. It takes '
           "LiteRT-LM's own Qwen 3.5 template, edited to render a single "
           'turn as the checkpoint does, and verify gives every prompt an '
           'Engine of its own.',
@@ -333,7 +358,7 @@ class LlmModels extends StatelessComponent {
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
       what:
-          '2B parameters, text only, under the same rule as the 0.8B: its '
+          '2B parameters, tuned on text under the same rule as the 0.8B: its '
           'bundle carries the same edited template, byte for byte, and verify '
           'gives every prompt an Engine of its own.',
       hubId: 'Qwen/Qwen3.5-2B',
@@ -357,7 +382,7 @@ class LlmModels extends StatelessComponent {
       output: ModelOutput.text,
       how: 'exact-text scoring, 300 held-out rows',
       what:
-          '4B parameters, text only. Its own chat template opens a think '
+          '4B parameters, and litetune tunes it on text. Its own chat template opens a think '
           'block by default, so litetune trains, converts and verifies it '
           'with thinking off, and its bundle carries the edited Qwen 3.5 '
           'template that closes the block.',
