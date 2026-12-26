@@ -399,7 +399,7 @@ def pointer(block: Any) -> str | None:
     """The one console line about the rows file; `None` when none was asked for."""
     if not isinstance(block, Mapping):
         return None
-    if block.get("written") is True and not block.get("candidate_scored") and block.get("rows"):
+    if block.get("written") is True and block.get("unscored") is True:
         return (
             f"  rows: {block.get('rows')} candidate generations, none scored (verification "
             f"ended before the reference ran); rows in {block.get('path')}"

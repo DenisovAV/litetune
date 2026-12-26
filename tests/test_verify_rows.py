@@ -250,7 +250,22 @@ def test_a_run_that_ends_at_liveness_writes_the_rows_it_ran_unscored(write_split
     block = result.manifest["rows_file"]
     assert block["written"] is True
     assert (block["rows"], block["candidate_scored"], block["candidate_wrong"]) == (10, 0, 0)
+    assert block["unscored"] is True
     assert "none scored" in verify_rows.pointer(block)
+
+
+def test_a_scored_run_with_no_scorable_row_is_not_said_to_have_ended_before_the_reference():
+    # Scored, every row unscorable: the reference ran, and the line does not say it did not.
+    block = {
+        "written": True,
+        "path": "rows.jsonl",
+        "rows": 5,
+        "candidate_scored": 0,
+        "candidate_wrong": 0,
+    }
+    line = verify_rows.pointer(block)
+    assert line is not None and "none scored" not in line
+    assert "0 of 0 candidate answers wrong" in line
 
 
 # -- never over a file, never half a file ------------------------------------------

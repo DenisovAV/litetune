@@ -142,6 +142,26 @@ def _change_version(model: Path, rows: Path, monkeypatch) -> dict[str, Any]:
     return {}
 
 
+def _with_picture(rows: Path) -> Path:
+    picture = rows.parent / "pictures" / "a.png"
+    picture.parent.mkdir(exist_ok=True)
+    picture.write_bytes(b"a picture")
+    row = {
+        "prompt": "p",
+        "completion": "c",
+        "image": "pictures/a.png",
+        "image_sha256": owned.sha256_of(picture),
+    }
+    rows.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    return picture
+
+
+def _change_picture(model: Path, rows: Path, monkeypatch) -> dict[str, Any]:
+    # The same rows file, naming the same file; the picture's bytes are another's.
+    (rows.parent / "pictures" / "a.png").write_bytes(b"another picture")
+    return {}
+
+
 def _change_template(model: Path, rows: Path, monkeypatch) -> dict[str, Any]:
     # Not a weight file: the chat template the rows are rendered by is in the model folder too.
     (model / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
@@ -150,11 +170,19 @@ def _change_template(model: Path, rows: Path, monkeypatch) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     "change",
-    [_change_rows, _change_weights, _change_grid, _change_version, _change_template],
-    ids=["rows", "weights", "grid", "version", "template"],
+    [
+        _change_rows,
+        _change_weights,
+        _change_grid,
+        _change_version,
+        _change_template,
+        _change_picture,
+    ],
+    ids=["rows", "weights", "grid", "version", "template", "picture"],
 )
 def test_any_input_changed_runs_gptq_again(tmp_path, model, rows, monkeypatch, change):
     out = tmp_path / "out"
+    _with_picture(rows)
     first = _gptq(_GptqEnv(), model, rows, out)
     kwargs = change(model, rows, monkeypatch)
     env = _GptqEnv()
@@ -162,6 +190,30 @@ def test_any_input_changed_runs_gptq_again(tmp_path, model, rows, monkeypatch, c
     again = _gptq(env, model, rows, out, **kwargs)
 
     assert len(env.specs) == 1 and again.gptq and not again.reused
+    assert again.resume_key != first.resume_key
+
+
+def test_a_picture_the_rows_name_is_in_the_key_by_its_content(tmp_path, model, rows):
+    picture = _with_picture(rows)
+    key = _gptq(_GptqEnv(), model, rows, tmp_path / "out").resume_key
+    # Back to the bytes the key was made from: the same key, so it is the content that counts.
+    picture.write_bytes(b"another picture")
+    picture.write_bytes(b"a picture")
+    again = _gptq(_MustNotRun(), model, rows, tmp_path / "out")
+    assert again.reused and again.resume_key == key
+
+
+def test_another_environment_runs_gptq_again(tmp_path, model, rows):
+    out = tmp_path / "out"
+    first_env = _GptqEnv()
+    first_env.requirements = ("torch==2.9.0",)
+    first = _gptq(first_env, model, rows, out)
+    env = _GptqEnv()
+    env.requirements = ("torch==2.9.1",)
+
+    again = _gptq(env, model, rows, out)
+
+    assert len(env.specs) == 1 and not again.reused
     assert again.resume_key != first.resume_key
 
 
@@ -461,3 +513,81 @@ def test_an_interrupted_convert_keeps_the_store(tune_fake, tmp_path, model, rows
     assert (entry / int4_resume.COMPLETE_NAME).is_file()
     assert (entry / int4_gptq.CHECKPOINT_DIR_NAME / "config.json").is_file()
     assert owned.real_folder(entry)
+
+
+def test_a_finished_convert_clears_what_an_earlier_run_left_for_other_inputs(
+    tune_fake, tmp_path, model, rows
+):
+    out = tmp_path / "out"
+    tune_fake.tune_returncode = -9
+    run_export(_request(model, rows, out))
+    old = Path(tune_fake.gptq_runs[0]["out"]).parent
+    assert (old / int4_resume.COMPLETE_NAME).is_file()
+    assert (old / int4_gptq.CHECKPOINT_DIR_NAME).is_dir()
+
+    # The rows changed: this run's GPTQ has another key, and the earlier entry is not its.
+    rows.write_text('{"prompt": "q", "completion": "c"}\n', encoding="utf-8")
+    tune_fake.tune_returncode = 0
+    result = run_export(_request(model, rows, out))
+
+    assert result.exports[0].ok, result.exports[0].check.detail
+    assert Path(tune_fake.gptq_runs[1]["out"]).parent != old
+    assert _bulky(out) == []
+    assert not (old / int4_gptq.CHECKPOINT_DIR_NAME).exists()
+
+
+def test_a_convert_whose_tuning_ran_out_of_time_keeps_gptq_for_the_rerun(
+    tune_fake, tmp_path, model, rows
+):
+    out = tmp_path / "out"
+    tune_fake.tune_timeout = True
+    stopped = run_export(_request(model, rows, out))
+    assert not stopped.exports[0].ok
+    entry = Path(tune_fake.gptq_runs[0]["out"]).parent
+    assert (entry / int4_resume.COMPLETE_NAME).is_file()
+    assert (entry / int4_gptq.CHECKPOINT_DIR_NAME / "config.json").is_file()
+
+    tune_fake.tune_timeout = False
+    run_export(_request(model, rows, out))
+    assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
+
+
+def test_a_convert_whose_tuning_failed_otherwise_clears_the_store(tune_fake, tmp_path, model, rows):
+    out = tmp_path / "out"
+    tune_fake.tune_returncode = 1
+    failed = run_export(_request(model, rows, out))
+    assert not failed.exports[0].ok
+    assert _bulky(out) == []
+
+
+def test_a_gptq_that_ran_out_of_time_is_said_so_for_the_store(tmp_path, model, rows):
+    class _Slow:
+        name = "export"
+
+        def run(self, args, timeout=None, **kwargs):
+            raise subprocess.TimeoutExpired(args, timeout or 0)
+
+    stopped = _gptq(_Slow(), model, rows, tmp_path / "out")
+    assert stopped.unfinished and stopped.timed_out
+    assert int4_resume.keeps([stopped], interrupted=False)
+    failed = int4_gptq.unfinished("exited 1")
+    failed.returncode = 1
+    assert not int4_resume.keeps([failed, None], interrupted=False)
+
+
+def test_the_completion_record_is_written_where_files_cannot_be_flushed_for_reading(
+    tmp_path, monkeypatch
+):
+    # Windows: `os.fsync` of a file opened for reading raises; litetune flushes none there.
+    report = tmp_path / "report.json"
+    report.write_text("{}", encoding="utf-8")
+    str(report)  # the path's text is made now, by this host's rules, not by Windows's below
+
+    def refused(fd):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(os, "fsync", refused)
+    monkeypatch.setattr(int4_resume.os, "name", "nt")
+    digest = int4_resume._fsync_digest(report)
+    monkeypatch.undo()
+    assert digest == owned.sha256_of(report)

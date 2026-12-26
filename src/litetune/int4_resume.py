@@ -4,10 +4,16 @@ the expensive parts: GPTQ's result, and the tuning's state at its last check.
 
 Each is an entry of the store, `<output>/<int4_gptq.WORK_DIR_NAME>/resume/<key>/`, made only by
 `owned.make_owned_dir` (no link on the way, the entry itself no link), where the step runs. The
-key is a sha256 over everything that decides the result (`gptq_key`, `tune_key`): the step's
-spec as written, with the paths of its own folder left out; litetune's version; the script and
-`gptq_core.py`; and the content of what the spec names -- the rows file, and every file at the
-top of the model's folder (weights, config, tokenizer, chat template, the records `tune` wrote).
+key is a sha256 (`gptq_key`) over: the step's spec as written, with the paths of its own folder
+and of the model left out; litetune's version; the script and `gptq_core.py`; the content of the
+rows file, of every picture and clip its rows name, and of every file at the top of the model's
+folder but hidden ones (weights, config, tokenizer, chat template, its `litetune.json`); the
+path of the checkpoint whose records were read; and the stage environment's name and pinned
+requirements. Not in it: files in subfolders of the model's folder; the records `tune` keeps
+beside that folder (`int4_gptq._tune_records`), which reach the key only through the spec
+fields they set; and what the environment has installed beyond its pins. A model named by its Hub id is not resumed at all
+(`local_model`). The tuning's key (`tune_key`) is GPTQ's completion record, the tuning's spec,
+litetune's version, the script and `gptq_core.py`.
 
 A GPTQ entry is reused only when its completion record (`COMPLETE_NAME`) is there, repeats the
 key, and every file it lists is a regular file, reached through real folders, with the sha256 it
@@ -30,7 +36,11 @@ What a convert used is cleared when it ends (`settle`), unless it was interrupte
 killed by a signal, which a rerun resumes from: the checkpoints, the tuning state and the
 completion records go. `convert litertlm` leaves the reports and specs, which are small, where
 its record names them, until a run with the same key clears the entry; `convert onnx`, which
-keeps no work folder, removes the entries whole.
+keeps no work folder, removes the entries whole. A convert that is not kept also clears the
+entries an earlier run left that it did not use (an input changed since).
+
+One output folder serves one convert at a time: two converts run at once into the same
+`--output-dir` share the store, and one that ends clears what the other is using.
 """
 
 from __future__ import annotations
@@ -91,7 +101,7 @@ def local_model(model: str) -> Path | None:
 
 def model_digests(model: Path) -> dict[str, str]:
     """The sha256 of every file at the top of the model folder but hidden ones, by name: the
-    weights and config, and the tokenizer, chat template and records the steps read. A file
+    weights and config, the tokenizer, the chat template and its `litetune.json`. A file
     there may be a link (a repaired copy is links to the checkpoint's files); it is read through,
     never written."""
     return {
@@ -109,9 +119,13 @@ def gptq_key(
     script: str,
     core: Path,
     trained: str,
+    media: Mapping[str, str] | None = None,
+    environment: Mapping[str, Any] | None = None,
 ) -> str:
     """The key of a GPTQ step whose spec, without its folder's paths and its model's path, is
-    `spec`: what decides its result. `trained` is the checkpoint whose records were read."""
+    `spec`: what decides its result. `trained` is the checkpoint whose records were read;
+    `media` the sha256 of each picture and clip the rows name, by the path they name it by;
+    `environment` the stage environment's name and requirements."""
     from litetune import __version__
 
     return hashlib.sha256(
@@ -126,6 +140,8 @@ def gptq_key(
                 "rows": owned.sha256_of(rows) if rows is not None else None,
                 "model": model_digests(model),
                 "trained": trained,
+                "media": dict(media or {}),
+                "environment": dict(environment) if environment is not None else None,
             }
         )
     ).hexdigest()
@@ -228,7 +244,10 @@ def _fsync_digest(path: Path) -> str:
     with path.open("rb") as reader:
         for chunk in iter(lambda: reader.read(1 << 20), b""):
             digest.update(chunk)
-        os.fsync(reader.fileno())
+        # Windows flushes no file opened only for reading (`FlushFileBuffers` needs write
+        # access, `os.fsync` there raises `PermissionError`); as for folders, it is skipped.
+        if os.name != "nt":
+            os.fsync(reader.fileno())
     return digest.hexdigest()
 
 
@@ -294,22 +313,37 @@ def completed(store: Store, key: str) -> str | None:
 
 def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
     """Whether a convert that ends with these step results (`int4_gptq.Int4Weights`, or None)
-    leaves the store as it is for a rerun: it was interrupted, or a step was killed by a signal
-    (the machine's out-of-memory killer, a shutdown), which a rerun resumes from."""
+    leaves the store as it is for a rerun: it was interrupted, a step was killed by a signal (the
+    machine's out-of-memory killer, a shutdown), or a step did not finish within its time limit
+    (`timed_out`), which a rerun resumes from. Not a step that failed otherwise."""
     return interrupted or any(
-        r is not None and r.returncode is not None and r.returncode < 0 for r in results
+        r is not None
+        and (
+            getattr(r, "timed_out", False) is True
+            or (r.returncode is not None and r.returncode < 0)
+        )
+        for r in results
     )
 
 
 def settle(store: Store, entries: Iterable[Path], *, keep: bool, whole: bool = False) -> None:
-    """What a convert does with the entries it used when it ends: with `keep` (it was
-    interrupted, or a step was killed), nothing, so a rerun resumes from them. Else their
-    completion records go first, then their checkpoints and tuning state; with `whole`, the
-    entries themselves, and the store's folder where nothing else is left in it. A removal that
-    fails is logged and left: the convert's own outcome is decided already."""
+    """What a convert does with the store when it ends: with `keep` (it was interrupted, a step
+    was killed or ran out of time), nothing, so a rerun resumes from what is there. Else every
+    entry of the store is cleared -- the ones this run used (`entries`) and the ones an earlier
+    run left that this one did not use, an input having changed since: their completion records
+    go first, then their checkpoints and tuning state; with `whole`, the entries themselves, and
+    the store's folder where nothing else is left in it. A removal that fails is logged and
+    left: the convert's own outcome is decided already."""
     if keep:
         return
-    for entry in dict.fromkeys(entries):
+    used = list(dict.fromkeys(entries))
+    others: list[Path] = []
+    try:
+        if owned.link_below(store.root, store.folder) is None and owned.real_folder(store.folder):
+            others = [e for e in sorted(store.folder.iterdir()) if e not in used]
+    except OSError:
+        logger.exception("the store %s was not read for entries left by earlier runs", store.folder)
+    for entry in [*used, *others]:
         try:
             owned.check_owned(store.root, entry)
             if not owned.real_folder(entry):

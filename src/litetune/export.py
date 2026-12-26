@@ -4823,11 +4823,21 @@ def _export_recipe_staged(
     # The spec of the model a checkpoint trained on pictures or on audio clips is of: a bundle
     # of one that takes both must carry both towers (`llm_images.MULTIMODAL_EXPORT_FLAGS`),
     # whichever it was trained on, and is read back for both.
-    media_spec = request.picture or (
-        (llm_audio.audio_spec_for(request.model) or llm_images.GEMMA4_E2B)
-        if request.audio is not None
-        else None
-    )
+    media_spec = request.picture
+    if media_spec is None and request.audio is not None:
+        # The checkpoint's own model, by its record or `--base-model`; one that cannot be
+        # named is refused, not read back against another model's towers.
+        media_spec = llm_audio.audio_spec_for(request.model) or llm_audio.audio_spec_for(
+            request.base_model
+        )
+        if media_spec is None and refused is None:
+            refused = Check.failed(
+                name,
+                f"{request.model} was trained on audio clips, and neither its litetune.json nor "
+                "--base-model names a model litetune trains on audio: its bundle's towers "
+                "cannot be read back against that model's",
+                observed=observed | {"artifact": str(artifact)},
+            )
     vision = None
     audio = None
     media_record = request.audio if request.audio is not None else request.images

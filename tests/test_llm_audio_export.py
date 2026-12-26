@@ -421,3 +421,20 @@ def test_a_bundle_is_kept_if_the_optional_repack_fails(tmp_path, audio_bundle):
     (export,) = run_export(_request(tmp_path, _checkpoint(tmp_path))).exports
     assert export.ok, export.check.detail
     assert export.audio is not None
+
+
+def test_an_audio_checkpoint_whose_model_cannot_be_named_is_refused_not_read_back_as_e2b(
+    tmp_path, audio_bundle
+):
+    # No base_model in its record and no --base-model: its towers are not held to Gemma 4
+    # E2B's, or any model's, by a guess.
+    model = _checkpoint(tmp_path)
+    record = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    del record["base_model"]
+    (model / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+    (export,) = run_export(_request(tmp_path, model)).exports
+    assert not export.ok
+    assert "neither its litetune.json nor --base-model names a model litetune trains on audio" in (
+        export.check.detail
+    )
+    assert export.vision is None
