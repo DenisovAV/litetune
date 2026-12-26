@@ -587,10 +587,10 @@ def test_a_convert_whose_tuning_failed_otherwise_keeps_gptq_for_the_rerun(
 
 def test_a_convert_whose_export_failed_after_gptq_keeps_gptq_for_the_rerun(
     tune_fake,
-    toolchain,
+    toolchain,  # noqa: F811
     tmp_path,
     model,
-    rows,  # noqa: F811
+    rows,
 ):
     out = tmp_path / "out"
     toolchain.default = RecipeRun(returncode=1, stderr="Traceback\nRuntimeError: boom")
@@ -605,6 +605,29 @@ def test_a_convert_whose_export_failed_after_gptq_keeps_gptq_for_the_rerun(
     assert result.exports[0].ok, result.exports[0].check.detail
     assert len(tune_fake.gptq_runs) == 1  # GPTQ did not run again
     assert _bulky(out) == []
+
+
+def test_a_tuning_that_gained_too_little_ends_the_convert_and_clears_the_store(
+    tune_fake, tmp_path, model, rows
+):
+    out = tmp_path / "out"
+    tune_fake.tune_answer = {
+        "method": "not_tuned",
+        "reason": "tuning moved the KL from 0.30000 to 0.29000, less than 10% nearer",
+        "tuning": {"tuned": False},
+    }
+    run_export(_request(model, rows, out))
+    assert len(tune_fake.gptq_runs) == 1
+    assert _bulky(out) == []
+
+
+def test_a_step_that_gave_no_answer_is_told_from_a_tuning_that_gained_too_little():
+    failed = int4_gptq.unfinished("the tuning step exited 1: boom")
+    declined = int4_gptq.unfinished("less than 10% nearer")
+    declined.report = {"tuning": {"tuned": False}}
+    assert int4_resume.did_not_finish(failed)
+    assert not int4_resume.did_not_finish(declined)
+    assert not int4_resume.did_not_finish(None)
 
 
 def test_the_store_is_kept_unless_the_convert_succeeded():

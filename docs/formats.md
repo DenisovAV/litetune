@@ -346,9 +346,10 @@ of the held-back rows and continues from the last one, to the result an uninterr
 gives. Both are kept under `_litetune-int4-gptq/resume/` in the output directory. The check's
 text says when either was used, and so does the record: `exports[].int4.resume` for GPTQ under
 `convert litertlm`, and the tuning's `resumed_from_step`.
-A convert that writes every recipe it was asked for removes the checkpoints and the state kept
-there, its own and any an earlier run left for other inputs; one that did not, whatever stopped
-it, leaves them for the rerun, and removing `_litetune-int4-gptq/resume/` frees that space.
+A convert that ends with no recipe failed and GPTQ and the tuning finished removes the
+checkpoints and the state kept there, its own and any an earlier run left for other inputs; any
+other ending, whatever stopped it, leaves them for the rerun, and removing
+`_litetune-int4-gptq/resume/` frees that space.
 GPTQ itself is not resumed part way through its layers. One output directory serves one
 convert at a time.
 

@@ -313,14 +313,24 @@ def completed(store: Store, key: str) -> str | None:
 
 
 def keeps(*, succeeded: bool) -> bool:
-    """Whether a convert leaves the store as it is for a rerun: whenever it did not succeed, every
-    recipe it was asked for written. A step that failed, was killed (the machine's out-of-memory
-    killer, a shutdown, which on Windows exits with a positive code as a failure does), ran out
-    of `--timeout-s` or was interrupted, and a later step that failed after GPTQ finished, all
-    leave GPTQ's finished result and the tuning's state for the rerun: what is in the store is
-    reused only when its inputs and its files' sha256 still match (`completed`), and the next
-    convert that succeeds clears it."""
+    """Whether a convert leaves the store as it is for a rerun: whenever it did not succeed -- a
+    recipe failed, GPTQ or the tuning did not finish (it failed, was killed by the machine's
+    out-of-memory killer or a shutdown, which on Windows exits with a positive code as a failure
+    does, or ran out of `--timeout-s`), or the convert was interrupted. A failure after GPTQ
+    finished keeps its result for the rerun as well: what is in the store is reused only when its
+    inputs and its files' sha256 still match (`completed`), and the next convert that succeeds
+    clears it. A tuning that ran and gained too little is a finished one."""
     return not succeeded
+
+
+def did_not_finish(step: Any) -> bool:
+    """Whether a GPTQ or tuning step (`int4_gptq.Int4Weights`, or None) gave no answer, so that a
+    convert keeps the store (`keeps`). A tuning that ran and gained too little gave one: its
+    report records the tuning with `tuned` false."""
+    if step is None or not step.unfinished:
+        return False
+    tuning = (step.report or {}).get("tuning")
+    return not (isinstance(tuning, dict) and tuning.get("tuned") is False)
 
 
 def settle(store: Store, entries: Iterable[Path], *, keep: bool, whole: bool = False) -> None:

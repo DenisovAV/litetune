@@ -27,7 +27,7 @@ from test_onnx_convert import (  # noqa: F401
     provisions,
 )
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, onnx_convert
+from litetune import envs, int4_gptq, int4_onnx, int4_resume, int4_tune, onnx_convert
 from litetune.checks import Outcome
 from litetune.onnx_convert import run_onnx_export
 
@@ -216,17 +216,42 @@ def test_a_tuning_that_gains_too_little_builds_no_tuned_folder_and_int4_still(ru
     tuned_checks = [c for e in result.exports if e.recipe == "int4-tuned" for c in e.checks.checks]
     assert [c.outcome.value for c in tuned_checks] == ["could_not_check"] * 3
     assert all(c.detail == said for c in tuned_checks)
+    # A tuning that ran and gained too little finished: nothing is left for a rerun.
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
 
 
 def test_a_write_that_fails_publishes_nothing_for_that_recipe(run, tmp_path):
     run.write_answer = {"passed": False, "reason": "7 tuned weights are in no 4-bit node"}
-    result = run_onnx_export(_request(_model(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    model = _model(tmp_path)
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
 
     assert result.outcome is Outcome.FAILED, result.as_dict()
     assert not [p for p in (tmp_path / "out").iterdir() if p.name.endswith("int4-tuned")]
     name = int4_onnx.WRITE_CHECK.format(variant="cpu-int4-tuned")
     assert _checks(result)[name] == "failed"
     assert _detail_of(result, name) == "7 tuned weights are in no 4-bit node"
+    # GPTQ finished: its result stays for the rerun, which does not run it again.
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+    run.write_answer = TunedRun().write_answer
+    again = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert again.outcome is Outcome.PASSED, _not_passed(again)
+    assert len(run.gptq_specs) == 1
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
+
+
+def test_a_tuning_that_did_not_finish_keeps_gptqs_result_for_the_rerun(run, tmp_path):
+    run.tune_answer = {"method": "unfinished", "reason": "CUDA out of memory"}
+    model = _model(tmp_path)
+    run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    store = int4_resume.Store(tmp_path / "out").folder
+    assert len(list(store.glob(f"*/{int4_resume.COMPLETE_NAME}"))) == 1
+
+    run.tune_answer = TunedRun().tune_answer
+    again = run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
+    assert again.outcome is Outcome.PASSED, _not_passed(again)
+    assert len(run.gptq_specs) == 1  # GPTQ did not run again
+    assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()
 
 
 def test_gptq_that_did_not_run_leaves_nothing_to_tune(run, tmp_path):

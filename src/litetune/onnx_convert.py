@@ -1869,15 +1869,16 @@ def run_onnx_export(
     finally:
         if parts is not None:
             _remove_staging(result, _Staging(parts))
-        # What the store kept for a rerun is cleared once every folder asked for was written,
-        # and left for the rerun otherwise (`int4_resume.keeps`).
+        # What the store kept for a rerun is cleared once the run ends with no folder failed and
+        # GPTQ and the tuning finished, and left for the rerun otherwise (`int4_resume.keeps`).
         int4_resume.settle(
             int4_resume.Store(request.output_dir),
             [entry for step in result.int4_steps for entry in step.kept],
             keep=int4_resume.keeps(
                 succeeded=finished
                 and len(result.exports) == len(request.variants)
-                and all(e.published for e in result.exports)
+                and not any(e.outcome is Outcome.FAILED for e in result.exports)
+                and not any(int4_resume.did_not_finish(step) for step in result.int4_steps)
             ),
             whole=True,
         )
