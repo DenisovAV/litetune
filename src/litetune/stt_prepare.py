@@ -185,7 +185,11 @@ def read_rows(data: Path) -> tuple[list[SourceRow], str]:
     content = hashlib.sha256(raw).hexdigest()
     rows: list[SourceRow] = []
     bad_clips: list[str] = []
-    for lineno, line in enumerate(raw.decode("utf-8", errors="strict").splitlines(), 1):
+    try:
+        source_text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise _refuse(ROWS_CHECK, f"--data {data} is not UTF-8 text: {exc}") from exc
+    for lineno, line in enumerate(source_text.splitlines(), 1):
         if not line.strip():
             continue
         where = f"{data}:{lineno}"

@@ -366,3 +366,13 @@ def test_rows_with_their_own_clips_and_groups_split_as_groups_alone():
     for g in {r.group for r in rows}:
         members = {i for i, r in enumerate(rows) if r.group == g}
         assert members <= set(held) or not members & set(held)
+
+
+def test_rows_that_are_not_utf8_are_refused_not_a_traceback(tmp_path):
+    data = tmp_path / "rows.jsonl"
+    data.write_bytes(b'{"audio": "a.wav", "completion": "caf\xe9"}\n')
+    result = stt_prepare.run_stt_prepare(
+        stt_prepare.SttPrepareRequest(data=data, output_dir=tmp_path / "prep", base_model=WHISPER)
+    )
+    [(name, detail)] = _failed(result)
+    assert name == stt_prepare.ROWS_CHECK and "is not UTF-8 text" in detail

@@ -95,6 +95,8 @@ class SttOnnxRequest:
             raise SttOnnxError(
                 f"--recipe {', '.join(unknown)}: a Whisper is built at {', '.join(PRECISIONS)}"
             )
+        if len(set(self.recipes)) != len(self.recipes):
+            raise SttOnnxError(f"--recipe names a precision twice: {', '.join(self.recipes)}")
         if self.timeout_s < 1:
             raise SttOnnxError(f"--timeout-s must be at least 1, got {self.timeout_s}")
         if not stt_dataset.is_stt_model(self.model):
@@ -345,6 +347,11 @@ def _run(
     result.checkpoint = checkpoint
     result.checkpoint_sha256 = stt_dataset.checkpoint_digests(path) if path.is_dir() else None
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
+    if not (record or {}).get("language"):
+        result.limitations.append(
+            f"{request.model} records no language from tune: the folders are built for "
+            f"{result.language!r}, litetune's default"
+        )
     probe_clip: dict[str, Any] | None = None
     recorded = ((record or {}).get("split") or {}).get("path")
     if isinstance(recorded, str):
@@ -393,14 +400,18 @@ def _run(
             ["python", str(staging / SCRIPT_NAME), str(staging / SPEC_NAME)],
             timeout=request.timeout_s,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")
         _add(
             result,
             events,
             Check.unchecked(
-                FOLDER_CHECK, f"no result after {request.timeout_s}s (timeout); nothing was kept"
+                FOLDER_CHECK,
+                f"no result after {request.timeout_s}s (timeout); no folder was kept, the "
+                f"builder's output is in {LOG_NAME}",
             ),
         )
+        _keep(folder, [LOG_NAME])
         return
     except OSError as exc:
         _add(result, events, Check.unchecked(FOLDER_CHECK, f"the build could not start: {exc}"))
@@ -512,6 +523,16 @@ def _run(
         events,
         Check.passed(FOLDER_CHECK, f"{len(variants)} folders in {request.output_dir}"),
     )
+
+
+def _drained(exc: subprocess.TimeoutExpired) -> str:
+    """What a timed-out script wrote before it was stopped (`envs` drains it into `exc`)."""
+    parts = []
+    for out in (exc.output, exc.stderr):
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        parts.append(out or "")
+    return "".join(parts)
 
 
 def _keep(folder: OwnedFolder, names: list[str]) -> None:

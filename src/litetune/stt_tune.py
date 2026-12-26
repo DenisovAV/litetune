@@ -657,8 +657,10 @@ def _run(
 
     staging = folder.stage()
     model_out = staging / MODEL_DIR
+    local = Path(request.model)
     spec = {
-        "model": request.model,
+        # A tune output is read through its merged checkpoint, as `convert` reads it.
+        "model": str(stt_dataset.checkpoint_dir(local)) if local.is_dir() else request.model,
         "revision": request.resolved_revision,
         "device": probe.device,
         "seed": settings["seed"],
@@ -699,18 +701,19 @@ def _run(
             timeout=request.timeout_s,
             env=child_env,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         result.seconds = time.perf_counter() - started
+        (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")
         _add(
             result,
             events,
             Check.unchecked(
                 TRAINING_CHECK,
                 f"no result after {request.timeout_s}s (timeout): the run did not finish, which "
-                "says "
-                "nothing about the model or the data; nothing was kept",
+                "says nothing about the model or the data; no checkpoint was kept",
             ),
         )
+        _install_log(result, folder)
         return
     except OSError as exc:
         _add(
@@ -853,6 +856,16 @@ def _run(
             observed={"changed_tensors": result.script.get("changed_tensors")},
         ),
     )
+
+
+def _drained(exc: subprocess.TimeoutExpired) -> str:
+    """What a timed-out script wrote before it was stopped (`envs` drains it into `exc`)."""
+    parts = []
+    for out in (exc.output, exc.stderr):
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        parts.append(out or "")
+    return "".join(parts)
 
 
 def _install_log(result: SttTuneResult, folder: OwnedFolder) -> None:

@@ -831,11 +831,16 @@ def converted_folder(tmp_path: Path, tuned: Path) -> Path:
     (root / "int8").mkdir(parents=True)
     (root / "int8" / "model.tflite").write_bytes(b"x")
     (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
-    (root / "convert.json").write_text(
-        json.dumps(
-            {"direction": "stt", "format": "litertlm", "language": "sw", "model": str(tuned)}
-        )
-    )
+    digest = stt_dataset.sha256_file(root / "int8" / "model.tflite")
+    record = {
+        "direction": "stt",
+        "format": "litertlm",
+        "outcome": "passed",
+        "language": "sw",
+        "model": str(tuned),
+        "files": {"int8": {"sha256": digest}},
+    }
+    (root / "convert.json").write_text(json.dumps(record))
     return root / "int8"
 
 
@@ -1249,6 +1254,7 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
     assert tune(tmp_path).outcome is Outcome.PASSED
     folder = converted_folder(tmp_path, tmp_path / "tune")
     toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    before = len(toolchain.specs)
     run = stt_verify.run_stt_verify(
         stt_verify.SttVerifyRequest(
             model=folder, reference=str(tmp_path / "tune"), max_conversion_cost=0.05
@@ -1256,7 +1262,7 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
     )
     assert run.manifest["reference_twin"] == "unknown"
     assert run.status == "failed_harness"
-    assert run.manifest["gate"]["outcome"] == "passed"  # measured, but not the file's own source
+    assert "gate" not in run.manifest and len(toolchain.specs) == before  # refused before decoding
     twin = next(c for c in run.manifest["checks"] if c["name"] == stt_verify.TWIN_CHECK)
     assert twin["outcome"] == "could_not_check" and "--max-conversion-cost" in twin["detail"]
 
@@ -1325,3 +1331,34 @@ def test_a_cpu_folder_the_probe_says_nothing_about_is_not_installed(toolchain, t
     )
     assert probe.outcome is Outcome.UNCHECKED
     assert not (tmp_path / "onx" / "cpu-int8").exists()
+
+
+def test_a_quantized_file_with_logits_that_are_not_numbers_fails():
+    entry = {"signatures": SIGNATURES, "logits_max_abs": float("nan"), "prompt_argmax_same": True}
+    assert stt_litert._signature_check("int8", entry).outcome is Outcome.FAILED
+    assert stt_litert._signature_check("int8", {**entry, "logits_max_abs": None}).outcome is (
+        Outcome.FAILED
+    )
+
+
+def test_a_quantized_file_whose_first_token_moved_passes_with_a_caveat():
+    entry = {"signatures": SIGNATURES, "logits_max_abs": 0.3, "prompt_argmax_same": False}
+    check = stt_litert._signature_check("int4", entry)
+    assert check.outcome is Outcome.PASSED and check.caveat
+    same = stt_litert._signature_check("int4", {**entry, "prompt_argmax_same": True})
+    assert same.outcome is Outcome.PASSED and not same.caveat
+
+
+def test_onnx_refuses_a_recipe_named_twice(tmp_path):
+    with pytest.raises(stt_onnx.SttOnnxError, match="names a precision twice"):
+        stt_onnx.SttOnnxRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path, recipes=("int8", "int8")
+        )
+
+
+def test_onnx_of_a_checkpoint_with_no_tuned_language_says_which_it_built_for(toolchain, tmp_path):
+    toolchain.answer = built()
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onx")
+    )
+    assert any("built for 'en', litetune's default" in n for n in result.limitations)

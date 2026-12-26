@@ -54,6 +54,9 @@ MANIFEST_SCHEMA: Final = "litetune.verify/1"
 DEFAULT_TIMEOUT_S: Final = 12 * 3600
 BACKENDS: Final = ("cpu", "gpu")
 ONNX_ENVS: Final[Mapping[str, str]] = {"cpu": "cpu", "cuda": "gpu", "webgpu": "gpu"}
+# Below this many held-out clips a run is noted as `verify` notes an LLM's (its
+# MIN_HELDOUT_EXAMPLES): the interval is too wide, or empty of width, to read much into.
+MIN_HELDOUT_CLIPS: Final = 200
 NO_THRESHOLD: Final = (
     "no threshold configured; 'passed' here means WER was measured on both sides, not that the "
     "difference met a bar"
@@ -85,6 +88,10 @@ class SttVerifyRequest:
     dump_rows: Path | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
     not_applicable: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.limit is not None and self.limit < 1:
+            raise SttVerifyError(f"--limit {self.limit}: give at least one clip")
 
 
 @dataclass
@@ -453,6 +460,16 @@ def gate(
     )
 
 
+def _capped_note(per_row: Sequence[Mapping[str, Any]]) -> str | None:
+    capped = sum(1 for e in per_row if e["capped"]["reference"] or e["capped"]["candidate"])
+    if not capped:
+        return None
+    return (
+        f"{capped} held-out clip(s) ran to the {stt_dataset.MAX_TOKENS}-token cap on one side "
+        "or both, so their transcripts are cut short in the scores (--dump-rows marks them)"
+    )
+
+
 def _exit_detail(proc: subprocess.CompletedProcess[str] | None) -> str:
     """What a script's exit says when it wrote nothing to stderr: its return code, or the signal
     that ended it (a negative return code on POSIX)."""
@@ -509,6 +526,28 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     folder = Path(request.model)
     record = _record(folder)
     fmt = record.get("format")
+    listed = (record.get("files") if fmt == "litertlm" else record.get("folders")) or {}
+    entry = listed.get(folder.name)
+    problem = None
+    if record.get("outcome") != "passed":
+        problem = (
+            f"its convert.json records a conversion whose outcome is {record.get('outcome')!r}"
+        )
+    elif not isinstance(entry, dict):
+        problem = f"its convert.json does not list {folder.name!r} among the files it wrote"
+    elif fmt == "litertlm":
+        digest = stt_dataset.sha256_file(folder / "model.tflite")
+        manifest["candidate_sha256"] = digest
+        if entry.get("sha256") != digest:
+            problem = "its model.tflite is not the file convert.json records (sha256 differs)"
+    if problem is not None:
+        add(
+            Check.failed(
+                TWIN_CHECK,
+                f"{folder} cannot be tied to the checkpoint convert.json names: {problem}",
+            )
+        )
+        return finish("failed_harness")
     tuned = Path(request.reference) if request.reference else Path(str(record.get("model")))
     reference_dir = stt_dataset.checkpoint_dir(tuned) if tuned.is_dir() else tuned
     language = record.get("language") or stt_dataset.DEFAULT_LANGUAGE
@@ -533,6 +572,12 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         add(Check.unchecked(ROWS_CHECK, f"{data} has no held-out clips"))
         return finish("failed_harness")
     add(Check.passed(ROWS_CHECK, f"{len(rows)} held-out clips of {data}"))
+    if len(rows) < MIN_HELDOUT_CLIPS:
+        limitations.append(
+            f"{len(rows)} held-out clips, below {MIN_HELDOUT_CLIPS}: the interval is wide, or "
+            "zero wide when the two sides agree on these few clips; treat a difference as "
+            "unresolved unless the interval says otherwise"
+        )
     manifest["data"] = {"path": str(data), "sha256": split.sha256, "rows": len(rows)}
 
     # -- the reference is the file's source ------------------------------------------------------
@@ -557,6 +602,16 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         add(Check.passed(TWIN_CHECK, f"{tuned} holds the files {folder} was converted from"))
     else:
         manifest["reference_twin"] = "unknown"
+        if request.max_conversion_cost is not None:
+            add(
+                Check.unchecked(
+                    TWIN_CHECK,
+                    f"--max-conversion-cost needs the reference shown to be the source of "
+                    f"{folder}; convert.json or the reference names no local checkpoint files "
+                    "to compare",
+                )
+            )
+            return finish("failed_harness")
         limitations.append(
             f"the reference was not shown to be the source of {folder}: convert.json or the "
             "reference names no local checkpoint files to compare"
@@ -590,9 +645,15 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         cfg = json.loads((folder / "genai_config.json").read_text(encoding="utf-8"))
         options = ((cfg.get("model") or {}).get("decoder") or {}).get("session_options") or {}
         provider = next(
-            (next(iter(p)) for p in options.get("provider_options") or [] if isinstance(p, dict)),
+            (
+                next(iter(p))
+                for p in options.get("provider_options") or []
+                if isinstance(p, dict) and p
+            ),
             "cpu",
         )
+        if provider not in ONNX_ENVS:
+            raise SttVerifyError(f"{folder}: genai_config.json names the provider {provider!r}")
         wanted = ONNX_ENVS.get(provider)
         if wanted != request.backend:
             raise SttVerifyError(
@@ -605,6 +666,16 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             "webgpu": envs.ONNX_RUNTIME_WEBGPU,
         }[provider]
         source = ONNX_SCRIPT
+        if provider != "cpu":
+            limitations.append(
+                f"the folder ran with the {provider} provider its genai_config.json names; "
+                "verify does not read which provider each node of the graph ran on"
+            )
+        if request.threads:
+            limitations.append(
+                "--threads sets the reference's CPU threads only; onnxruntime-genai chooses "
+                "the candidate's"
+            )
         tokenizer = json.loads((folder / "tokenizer.json").read_text(encoding="utf-8"))
         names = {int(t["id"]): t["content"] for t in tokenizer.get("added_tokens", [])}
         spec = {
@@ -663,6 +734,9 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         )
 
         sides: list[dict[str, Any]] = [{"name": "reference", "model": str(reference_dir)}]
+        if not tuned.is_dir() and isinstance(record.get("revision"), str):
+            # A Hub id: decoded at the commit the file was converted from, not today's main.
+            sides[0]["revision"] = record["revision"]
         if request.with_base:
             base = (trecord or {}).get("base_model")
             if not isinstance(base, str):
@@ -742,6 +816,9 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             scored["base"].append(stt_dataset.score(c.text, b["text"]))
         per_row.append(entry)
     metrics = {name: side_metrics(s) for name, s in scored.items() if s}
+    note = _capped_note(per_row)
+    if note is not None:
+        limitations.append(note)
     metrics["candidate"]["rows_identical_to_reference"] = sum(e["same_ids"] for e in per_row)
     manifest["metrics"] = metrics
     cost = stt_dataset.paired_difference(
@@ -787,15 +864,6 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     manifest["gate"] = entry
     if check is not None:
         add(check)
-    if request.max_conversion_cost is not None and manifest["reference_twin"] == "unknown":
-        add(
-            Check.unchecked(
-                TWIN_CHECK,
-                f"--max-conversion-cost needs the reference shown to be the source of {folder}; "
-                "convert.json or the reference names no local checkpoint files to compare",
-            )
-        )
-        return finish("failed_harness")
     return finish(status)
 
 

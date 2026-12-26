@@ -43,6 +43,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import random
 import shutil
 import subprocess
@@ -911,14 +912,18 @@ def _run(
             ["python", str(staging / SCRIPT_NAME), str(staging / SPEC_NAME)],
             timeout=request.timeout_s,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")
         _add(
             result,
             events,
             Check.unchecked(
-                EXPORT_CHECK, f"no result after {request.timeout_s}s (timeout); nothing was kept"
+                EXPORT_CHECK,
+                f"no result after {request.timeout_s}s (timeout); no file was kept, the "
+                f"script's output is in {LOG_NAME}",
             ),
         )
+        _keep_log(folder)
         return
     except OSError as exc:
         _add(result, events, Check.unchecked(EXPORT_CHECK, f"the export could not start: {exc}"))
@@ -1026,12 +1031,27 @@ def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
         return Check.unchecked(name, f"the {precision} file was not written")
     if found != want:
         return Check.failed(name, f"signatures {found}, where the app calls {want}")
-    return Check.passed(
+    observed = {k: entry.get(k) for k in ("logits_max_abs", "prompt_argmax_same", "seconds")}
+    diff = entry.get("logits_max_abs")
+    if not isinstance(diff, int | float) or not math.isfinite(diff):
+        return Check.failed(
+            name,
+            f"the {precision} file's prompt logits are not finite numbers ({diff!r})",
+            observed,
+        )
+    check = Check.passed(
         name,
         f"{ENCODE} and {DECODE} take and give what the app's Whisper profile calls; the prompt's "
-        f"logits are within {entry.get('logits_max_abs', float('nan')):.3g} of the float graph's",
-        observed={k: entry.get(k) for k in ("logits_max_abs", "prompt_argmax_same", "seconds")},
+        f"logits are within {diff:.3g} of the float graph's",
+        observed=observed,
     )
+    if entry.get("prompt_argmax_same") is False:
+        check = dataclasses.replace(
+            check,
+            caveat="the file's first token after the prompt is not the float graph's; verify "
+            "measures what that costs",
+        )
+    return check
 
 
 def _int4_check(info: Mapping[str, Any]) -> Check:
@@ -1066,6 +1086,16 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         f"the one GPTQ wrote from {info.get('clips')} calibration clips",
         observed=dict(info),
     )
+
+
+def _drained(exc: subprocess.TimeoutExpired) -> str:
+    """What a timed-out script wrote before it was stopped (`envs` drains it into `exc`)."""
+    parts = []
+    for out in (exc.output, exc.stderr):
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        parts.append(out or "")
+    return "".join(parts)
 
 
 def _keep_log(folder: OwnedFolder) -> None:

@@ -20,6 +20,7 @@ import pytest
 from test_stt import (
     TOKENIZER,
     FakeSttToolchain,
+    _record_digests,
     converted_folder,
     decoded,
     prepare,
@@ -87,7 +88,16 @@ def _onnx_folder(tmp_path: Path, tuned: Path, provider: str | None) -> Path:
     (folder / "genai_config.json").write_text(json.dumps(cfg))
     (folder / "tokenizer.json").write_text(json.dumps(TOKENIZER))
     (folder.parent / "convert.json").write_text(
-        json.dumps({"direction": "stt", "format": "onnx", "language": "sw", "model": str(tuned)})
+        json.dumps(
+            {
+                "direction": "stt",
+                "format": "onnx",
+                "outcome": "passed",
+                "language": "sw",
+                "model": str(tuned),
+                "folders": {folder.name: {"path": str(folder)}},
+            }
+        )
     )
     return folder
 
@@ -386,6 +396,7 @@ def test_targets_without_words_are_unmeasured(staged, tmp_path):
         return [{**r, "completion": "?!"} for r in rows]
 
     _rewrite_heldout(tmp_path, wordless)
+    _record_digests(folder, stt_dataset.checkpoint_digests(tuned))
     staged.answer = decoded(lambda i: [7], lambda ids: "habari")
     run = _run(folder, tuned, max_conversion_cost=0.05)
     assert run.status == "unmeasured"
@@ -567,3 +578,199 @@ def test_a_litert_file_fully_on_the_gpu_is_measured(staged, tmp_path):
     run = _run(folder, tuned, backend="gpu")
     assert run.status == "passed", run.manifest["checks"]
     assert run.manifest["runtime"]["fully_accelerated"] is True
+
+
+# --- the file is the one convert.json records ----------------------------------------------------
+
+
+def _edit_record(folder: Path, change) -> None:
+    path = folder.parent / "convert.json"
+    record = json.loads(path.read_text())
+    change(record)
+    path.write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: r.update(outcome="failed"), "whose outcome is 'failed'"),
+        (lambda r: r.update(files={}), "does not list 'int8'"),
+        (lambda r: r["files"]["int8"].update(sha256="0" * 64), "sha256 differs"),
+    ],
+)
+def test_a_file_convert_json_does_not_vouch_for_is_could_not_check(staged, tmp_path, change, said):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _edit_record(folder, change)
+    before = len(staged.specs)
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_verify.TWIN_CHECK)
+    assert len(staged.specs) == before  # nothing decoded
+
+
+def test_the_candidates_digest_is_recorded(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+
+
+def test_an_onnx_folder_convert_json_does_not_list_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _edit_record(folder, lambda r: r.update(folders={}))
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert "does not list 'cpu-int4'" in _detail(run, stt_verify.TWIN_CHECK)
+
+
+def test_a_hub_reference_is_decoded_at_the_commit_the_file_came_from(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _edit_record(folder, lambda r: r.update(revision="169d4a43"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    _run(folder, "openai/whisper-tiny", data=tmp_path / "prep" / "split.json")
+    sides = _spec(staged, "reference.py")["sides"]
+    assert sides[0] == {"name": "reference", "model": "openai/whisper-tiny", "revision": "169d4a43"}
+
+
+def test_a_local_reference_carries_no_revision(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _edit_record(folder, lambda r: r.update(revision="169d4a43"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    _run(folder, tuned)
+    assert "revision" not in _spec(staged, "reference.py")["sides"][0]
+
+
+# --- what a run notes ----------------------------------------------------------------------------
+
+
+def test_few_clips_and_clips_cut_at_the_cap_are_noted(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def capped(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["rows"][spec["rows"][0]["id"]]["capped"] = True
+        return out
+
+    staged.answer = capped
+    notes = _run(folder, tuned).manifest["limitations"]
+    assert any(n.startswith("8 held-out clips, below 200") for n in notes)
+    assert any(n.startswith("1 held-out clip(s) ran to the 128-token cap") for n in notes)
+
+
+def test_clips_within_the_cap_carry_no_cap_note(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    notes = _run(folder, tuned).manifest["limitations"]
+    assert not any("token cap" in n for n in notes)
+
+
+def test_a_gpu_onnx_folder_and_threads_are_noted(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, "cuda")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    notes = _run(folder, tuned, backend="gpu", threads=2).manifest["limitations"]
+    assert any("the cuda provider its genai_config.json names" in n for n in notes)
+    assert any(n.startswith("--threads sets the reference's CPU threads only") for n in notes)
+
+
+def test_a_cpu_onnx_folder_carries_no_provider_note(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    notes = _run(folder, tuned).manifest["limitations"]
+    assert not any("provider its genai_config.json names" in n for n in notes)
+    assert not any("--threads" in n for n in notes)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_limit_below_one_clip_is_refused(tmp_path, limit):
+    with pytest.raises(stt_verify.SttVerifyError, match="at least one clip"):
+        stt_verify.SttVerifyRequest(model=tmp_path, reference=None, limit=limit)
+
+
+def test_an_empty_provider_entry_is_the_cpu_and_an_unknown_one_is_refused(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    cfg = {"model": {"decoder": {"session_options": {"provider_options": [{}]}}}}
+    (folder / "genai_config.json").write_text(json.dumps(cfg))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    assert _run(folder, tuned).status == "passed"
+    cfg = {"model": {"decoder": {"session_options": {"provider_options": [{"qnn": {}}]}}}}
+    (folder / "genai_config.json").write_text(json.dumps(cfg))
+    with pytest.raises(stt_verify.SttVerifyError, match="names the provider 'qnn'"):
+        _run(folder, tuned)
+
+
+# --- a timed-out stage keeps what it said ---------------------------------------------------------
+
+
+def test_a_tune_that_times_out_keeps_its_output(staged, tmp_path):
+    from test_stt import prepare as prep
+
+    from litetune import stt_tune
+
+    assert prep(tmp_path).outcome is Outcome.PASSED
+    staged.faults[stt_tune.SCRIPT_NAME] = subprocess.TimeoutExpired(
+        ["python"], 5, output=b"step 3 loss 1.2\n", stderr="slow"
+    )
+    result = tune(tmp_path, timeout_s=5)
+    assert result.outcome is not Outcome.PASSED
+    log = (tmp_path / "tune" / stt_tune.LOG_NAME).read_text()
+    assert "step 3 loss 1.2" in log and "slow" in log
+
+
+def test_a_convert_that_times_out_keeps_its_output(staged, tmp_path):
+    from litetune import stt_litert, stt_onnx
+
+    tuned = _tuned(tmp_path, staged)
+    staged.faults[stt_litert.SCRIPT_NAME] = subprocess.TimeoutExpired(
+        ["python"], 5, output="exporting fp32\n"
+    )
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tuned), output_dir=tmp_path / "lit", timeout_s=5)
+    )
+    assert "exporting fp32" in (tmp_path / "lit" / stt_litert.LOG_NAME).read_text()
+    staged.faults[stt_onnx.SCRIPT_NAME] = subprocess.TimeoutExpired(
+        ["python"], 5, stderr=b"building cpu-int4\n"
+    )
+    stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model=str(tuned), output_dir=tmp_path / "onx", timeout_s=5)
+    )
+    assert "building cpu-int4" in (tmp_path / "onx" / stt_onnx.LOG_NAME).read_text()
+
+
+def test_a_tune_from_a_tune_output_reads_its_merged_checkpoint(staged, tmp_path):
+    from litetune import stt_tune
+
+    first = _tuned(tmp_path, staged)
+    staged.answer = trained
+    result = stt_tune.run_stt_tune(
+        stt_tune.SttTuneRequest(
+            data=tmp_path / "prep" / "split.json", output_dir=tmp_path / "again", model=str(first)
+        )
+    )
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert _spec(staged, stt_tune.SCRIPT_NAME)["model"] == str(first / "model")
+
+
+def test_a_limit_of_one_clip_is_taken(tmp_path):
+    assert stt_verify.SttVerifyRequest(model=tmp_path, reference=None, limit=1).limit == 1
+
+
+@pytest.mark.parametrize(("floor", "noted"), [(8, False), (9, True)])
+def test_the_few_clips_note_starts_below_the_floor(staged, tmp_path, monkeypatch, floor, noted):
+    monkeypatch.setattr(stt_verify, "MIN_HELDOUT_CLIPS", floor)
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    notes = _run(folder, tuned).manifest["limitations"]
+    assert any(n.startswith("8 held-out clips, below") for n in notes) is noted
