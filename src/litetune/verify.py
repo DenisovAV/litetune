@@ -1434,7 +1434,7 @@ def _onnx_backends(
             declarations=list(declarations),
             decode=request.decode,
             text=text,
-            wire=wire_format_for(request.reference).name,
+            wire=wire_format_for(_tools_model(request)).name,
             # No `enable_thinking`: this backend renders nothing itself; the folder's template
             # does, written to render as training did (`onnx_convert.thinking_off_template`).
         )
@@ -1551,28 +1551,36 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
-        if rules is not None and rules.config_only:
-            # The reference's config.json says only what FunctionGemma and Gemma 3 share
-            # (`gemma3-text-unidentified`): no family to compare. Convert took the identity
-            # it was given, which convert.json records, once config.json was that size's;
-            # the same check here, and only a reference that is not that size is refused.
-            identity = folder.report.identity if folder.report is not None else None
-            size = onnx_convert.size_of(identity) if identity else None
-            refusal = (
-                onnx_convert.config_refusal(Path(request.reference), size)
-                if size is not None
-                else None
-            )
-            if refusal is not None:
-                return (
-                    f"the folder's convert.json says it was built from {identity}, and the "
-                    f"reference {request.reference} is not that model: {refusal}"
-                )
-            return None
-        if rules is not None and rules.family != folder.family:
+        if rules is not None and not rules.config_only and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
                 f"and the reference {request.reference} is {rules.family}: they are not one model"
+            )
+        # Convert took the identity it was given, which convert.json records, once the
+        # checkpoint's config.json was that size's (`onnx_convert.config_refusal`); the same
+        # check here, so that a reference of the family at another size (Qwen3-1.7B for a folder
+        # built from Qwen3-0.6B) is refused too, and so is a local reference no family rule
+        # claims, by its config.json alone. A reference whose config.json says only what
+        # FunctionGemma and Gemma 3 share (`gemma3-text-unidentified`) has no family to compare,
+        # and this is its only check.
+        identity = folder.report.identity if folder.report is not None else None
+        size = onnx_convert.size_of(identity) if identity else None
+        if size is None:
+            return None
+        reference = Path(request.reference)
+        if (rules is not None and rules.config_only) or (reference / "config.json").is_file():
+            refusal = onnx_convert.config_refusal(reference, size)
+        else:
+            named = onnx_convert.size_of(request.reference)
+            refusal = (
+                f"it is {named.name}, where the folder is {size.name}"
+                if named is not None and named != size
+                else None
+            )
+        if refusal is not None:
+            return (
+                f"the folder's convert.json says it was built from {identity}, and the "
+                f"reference {request.reference} is not that model: {refusal}"
             )
     return None
 
@@ -1616,7 +1624,7 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
     except (OSError, ValueError) as exc:
         return f"the reference's litetune.json cannot be read: {exc}"
     if (request.declarations is not None or recorded is not None) and wire_format_for(
-        request.reference
+        _tools_model(request)
     ).name is None:
         why = (
             "--declarations was given"
@@ -1882,6 +1890,17 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
         if rules is not None:
             return candidate, rules
     return request.reference, None
+
+
+def _tools_model(request: VerifyRequest) -> str:
+    """The model whose family's call format the run reads and writes calls in: the reference,
+    or, for a reference whose config.json cannot say its family (`config_only`), the identity
+    `_model_rules` recovers from what convert recorded (FunctionGemma converted with
+    `--base-model`)."""
+    rules = models.identify(request.reference)
+    if rules is not None and rules.config_only:
+        return _model_rules(request)[0]
+    return request.reference
 
 
 def _conversion_identity(request: VerifyRequest) -> tuple[str | None, str]:

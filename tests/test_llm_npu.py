@@ -224,6 +224,22 @@ def test_calibration_rows_skip_blank_lines_and_need_eight(tmp_path):
         read_calibration_rows(_rows(tmp_path / "seven.jsonl", n=7))
 
 
+def test_a_line_separator_inside_a_row_does_not_cut_it(tmp_path):
+    path = _rows(tmp_path / "rows.jsonl", n=8)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    row = {"prompt": "one\u2028two\u0085three", "completion": "x"}
+    lines[0] = json.dumps(row, ensure_ascii=False)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rows = read_calibration_rows(path)
+    assert len(rows) == 8 and rows[0]["prompt"] == "one\u2028two\u0085three"
+
+
+def test_calibration_rows_with_windows_line_ends_are_read(tmp_path):
+    path = _rows(tmp_path / "crlf.jsonl", n=8)
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    assert len(read_calibration_rows(path)) == 8
+
+
 def test_unreadable_calibration_data_is_refused(tmp_path):
     with pytest.raises(LlmNpuError, match="calibration-data") as missing:
         read_calibration_rows(tmp_path / "missing.jsonl")
@@ -1071,7 +1087,34 @@ def test_the_compile_half_gets_what_the_quantize_half_left_of_the_time(
     assert len(fake.specs) == 1
     check = _check(result, llm_npu.NPU_COMPILE_CHECK)
     assert check.outcome is Outcome.UNCHECKED
-    assert check.detail == "run: compile: the export did not finish within 60s"
+    assert check.detail == "run: compile: the 60s limit was spent before this half started"
+
+
+def test_the_template_step_is_inside_the_time_limit(monkeypatch, tmp_path, ready_env):
+    import litetune.export as export
+
+    now = [1000.0]
+    monkeypatch.setattr(llm_npu.time, "monotonic", lambda: now[0])
+    composed = export.compose_chat_template
+    given = []
+
+    def compose(request):
+        given.append(request.timeout_s)
+        now[0] += 60
+        return composed(request)
+
+    monkeypatch.setattr(export, "compose_chat_template", compose)
+    fake = FakeRun()
+    model = _checkpoint(tmp_path, base=QWEN25, model_type="qwen2")
+    result = _run(tmp_path, model, fake=fake, monkeypatch=monkeypatch, timeout_s=100)
+    assert result.outcome is Outcome.PASSED, result.as_dict()["checks"]
+    # The step is given the whole limit, and the halves what it left of it.
+    assert given == [100] and fake.timeouts == [40, 40]
+    # A limit above the template step's own default reaches it too.
+    (tmp_path / "long").mkdir()
+    model = _checkpoint(tmp_path / "long", base=QWEN25, model_type="qwen2")
+    _run(tmp_path / "long", model, fake=FakeRun(), monkeypatch=monkeypatch, timeout_s=7200)
+    assert given[-1] == 7200
 
 
 def test_a_failed_compile_still_reports_what_the_quantize_half_found(

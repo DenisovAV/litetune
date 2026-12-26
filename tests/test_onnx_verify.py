@@ -322,6 +322,18 @@ def _calls(tmp_path: Path) -> list[dict[str, Any]]:
     return [e for e in _og_log(tmp_path) if "call" in e]
 
 
+# The checkpoint each family's folder is taken to be built from: the size verify checks the
+# reference against (`verify._onnx_comparable`).
+FOLDER_IDENTITY = {
+    "gemma-3-text": "gemma-3-270m-it",
+    "qwen-3.5": "Qwen3.5-4B",
+    "functiongemma": "functiongemma-270m-it",
+    "lfm2.5-vl": "LFM2.5-VL-450M",
+}
+# gemma-3-270m's shapes, as its config.json gives them.
+GEMMA_270M_CONFIG = {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18}
+
+
 def _folder(
     tmp_path: Path,
     report: bool = True,
@@ -331,6 +343,7 @@ def _folder(
     provider: str = "cpu",
     options: Any = None,
     processor: dict[str, Any] | None = None,
+    identity: str | None = None,
 ) -> Path:
     """A folder as `convert onnx` publishes one; genai_config.json names `provider` as the
     builder's `-e` does (none for the CPU), or `options` verbatim. With `processor`, an
@@ -371,7 +384,7 @@ def _folder(
         written = OnnxFolderReport(
             recipe="fp32",
             family=family,
-            identity="gemma-3-270m-it",
+            identity=identity or FOLDER_IDENTITY.get(family, "gemma-3-270m-it"),
             prompt_mode="runtime_rendered",
             outcome="passed",
             checks=(),
@@ -394,7 +407,7 @@ def _folder(
 def _reference(tmp_path: Path, eos: Any = (1, EOS), **record: Any) -> Path:
     ref = tmp_path / "ref"
     ref.mkdir(exist_ok=True)
-    (ref / "config.json").write_text(json.dumps({"model_type": "gemma3_text"}), encoding="utf-8")
+    (ref / "config.json").write_text(json.dumps(GEMMA_270M_CONFIG), encoding="utf-8")
     if eos is not None:
         (ref / "generation_config.json").write_text(
             json.dumps({"eos_token_id": list(eos)}), encoding="utf-8"
@@ -700,7 +713,15 @@ def _qwen35_reference(tmp_path: Path, added: list[dict[str, Any]]) -> Path:
     """A Qwen3.5-4B `tune` wrote: its config.json names <|endoftext|> alone as its end."""
     ref = _reference(tmp_path, eos=None, base_model="Qwen/Qwen3.5-4B", enable_thinking=False)
     (ref / "config.json").write_text(
-        json.dumps({"model_type": "qwen3_5_text", "eos_token_id": 248044}), encoding="utf-8"
+        json.dumps(
+            {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 32,
+                "eos_token_id": 248044,
+            }
+        ),
+        encoding="utf-8",
     )
     (ref / "tokenizer.json").write_text(json.dumps({"added_tokens": added}), encoding="utf-8")
     return ref
@@ -985,6 +1006,63 @@ def test_a_folder_built_from_another_family_than_the_reference_is_not_compared(t
     result = run_verify(_request(tmp_path, model=folder), EventStream())
     assert result.status is Status.FAILED_HARNESS
     assert "qwen-2.5" in _detail(result, "comparable measurement")
+
+
+def test_a_folder_built_from_another_size_of_the_family_is_not_compared(tmp_path):
+    # Built from gemma-3-270m-it; the reference is a gemma-3-1b-it fine-tune.
+    reference = _reference(tmp_path, base_model="google/gemma-3-1b-it")
+    config = {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    request = _request(tmp_path, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(request.model))
+    assert said is not None and "built from gemma-3-270m-it" in said and "1152" in said, said
+
+
+def test_a_local_reference_no_family_rule_claims_is_checked_by_its_config(tmp_path):
+    # A Qwen3-4B fine-tune in a folder whose name and record say nothing of its family.
+    folder = _folder(tmp_path, family="qwen-3", identity="Qwen3-0.6B")
+    reference = tmp_path / "ckpt"
+    reference.mkdir()
+    config = {"model_type": "qwen3", "hidden_size": 2560, "num_hidden_layers": 36}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (reference / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
+    )
+    assert verify_module.models.identify(str(reference)) is None
+    request = _request(tmp_path, model=folder, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(folder))
+    assert said is not None and "built from Qwen3-0.6B" in said and "2560" in said, said
+
+
+@pytest.mark.parametrize(
+    "reference, refused",
+    [("google/gemma-3-1b-it", True), ("google/gemma-3-270m-it", False)],
+)
+def test_a_reference_named_by_its_hub_id_is_checked_by_the_size_it_names(
+    tmp_path, monkeypatch, reference, refused
+):
+    monkeypatch.setattr(onnx_verify, "eos_comparison", lambda *a, **k: (None, None))
+    folder = onnx_convert.onnx_folder(_folder(tmp_path))
+    request = _request(tmp_path, model=folder.path, reference=reference)
+    said = verify_module._onnx_comparable(request, folder)
+    assert (said is not None) is refused, said
+    if refused:
+        assert "it is gemma-3-1b, where the folder is gemma-3-270m" in said
+
+
+def test_a_functiongemma_folder_against_its_bare_checkpoint_reads_functiongemma_calls(tmp_path):
+    # `convert onnx --base-model google/functiongemma-270m-it` of a checkpoint whose config.json
+    # says only gemma3_text: its family is the one convert recorded, calls and all.
+    folder = _folder(tmp_path, family="functiongemma", identity="google/functiongemma-270m-it")
+    reference = str(_unrecorded_reference(tmp_path))
+    request = _request(
+        tmp_path, model=folder, reference=reference, declarations=tmp_path / "tools.json"
+    )
+    assert verify_module._tools_model(request) == "google/functiongemma-270m-it"
+    assert verify_module._onnx_refusal(request, onnx_convert.onnx_folder(folder)) is None
+    pair = verify_module._onnx_backends(request, None, DECLARATIONS)
+    assert isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+    assert pair.candidate.wire == "functiongemma"
 
 
 def _unrecorded_reference(tmp_path: Path, hidden_size: int = 640, layers: int = 18) -> Path:
@@ -2281,6 +2359,10 @@ def _vl_reference(tmp_path: Path) -> Path:
     from litetune.llm_images import processor_digests
 
     reference = _vl_checkpoint(tmp_path)
+    # LFM2.5-VL-450M's shapes, which its folder is checked against.
+    shapes = {"hidden_size": 1024, "num_hidden_layers": 16}
+    config = {"model_type": "lfm2_vl", "text_config": shapes}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (reference / "generation_config.json").write_text(
         json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
     )
