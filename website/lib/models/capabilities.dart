@@ -141,8 +141,9 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
         label: 'How it tunes',
         value:
             '${media.isEmpty ? 'a full fine-tune (the default)' : 'on text rows a full fine-tune (the default)'}'
-            ', LoRA (`--method lora`), and on text rows on CUDA a LoRA on a '
-            '4-bit base (QLoRA, `--quantized-base`), chosen for you when the '
+            ', LoRA (`--method lora`), and on CUDA a LoRA on a 4-bit base '
+            '(QLoRA, `--quantized-base`) on text rows'
+            '${images ? ' and rows with images' : ''}, chosen for you when the '
             'bfloat16 base does not fit the GPU'
             '${media.isEmpty ? '' : '; rows with $media train with LoRA only (`--method lora`, merged)'}',
         link: _howToTune,

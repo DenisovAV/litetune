@@ -607,7 +607,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9167",
             cost: "+0.0067 ±0.0160",
             verdict: CostVerdict.noise,
@@ -615,7 +615,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float16 `.litertlm`, `weight_only_wf16_afp32`",
+            precision: "fp16 weights, `weight_only_wf16_afp32`",
             float: "0.9167",
             cost: "+0.3367 ±0.0701",
             verdict: CostVerdict.loss,
@@ -903,7 +903,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9333",
             cost: "−0.0067 ±0.0100",
             verdict: CostVerdict.noise,
@@ -911,7 +911,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float16 `.litertlm`, `weight_only_wf16_afp32`",
+            precision: "fp16 weights, `weight_only_wf16_afp32`",
             float: "0.9333",
             cost: "+0.0567 ±0.0269",
             verdict: CostVerdict.loss,
@@ -966,7 +966,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9333",
             cost: "+0.0167 ±0.0173",
             verdict: CostVerdict.noise,
@@ -974,7 +974,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float16 `.litertlm`, `weight_only_wf16_afp32`",
+            precision: "fp16 weights, `weight_only_wf16_afp32`",
             float: "0.9333",
             cost: "+0.0233 ±0.0196",
             verdict: CostVerdict.loss,
@@ -1114,7 +1114,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9367",
             cost: "+0.0033 ±0.0100",
             verdict: CostVerdict.noise,
@@ -1177,7 +1177,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9400",
             cost: "−0.0033 ±0.0100",
             verdict: CostVerdict.noise,
@@ -1331,7 +1331,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.8600",
             cost: "+0.0033 ±0.0113",
             verdict: CostVerdict.noise,
@@ -1339,7 +1339,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float16 `.litertlm`, `weight_only_wf16_afp32`",
+            precision: "fp16 weights, `weight_only_wf16_afp32`",
             float: "0.8600",
             cost: "+0.0900 ±0.0364",
             verdict: CostVerdict.loss,
@@ -1394,7 +1394,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
         rows: [
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float32 `.litertlm`",
+            precision: "fp32 `.litertlm`",
             float: "0.9267",
             cost: "+0.0200 ±0.0207",
             verdict: CostVerdict.noise,
@@ -1402,7 +1402,7 @@ const Map<String, ModelIntro> kGemmaIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.21.0, CPU",
-            precision: "float16 `.litertlm`, `weight_only_wf16_afp32`",
+            precision: "fp16 weights, `weight_only_wf16_afp32`",
             float: "0.9267",
             cost: "+0.1033 ±0.0375",
             verdict: CostVerdict.loss,
