@@ -22,7 +22,9 @@ train, and `--delivery` says what ships.
 | LoRA file | `--method lora --delivery adapter` | a LoRA adapter on the projections the base has slots for | the adapter alone, which `convert litertlm --for-base` writes as a LoRA file (`.lora.tflite`) for one shared base |
 
 - **Full** refuses the flags that shape an adapter: `--lora-rank`, `--lora-alpha`,
-  `--lora-dropout`, `--adapter-targets` and `--quantized-base`.
+  `--lora-dropout`, `--adapter-targets` and `--quantized-base`. It takes text rows
+  only: rows with images or audio train with `--method lora`, merged, and `tune`
+  refuses them under `--method full`.
 - **QLoRA** is chosen for you on CUDA: with `auto`, `tune` holds the base in 4 bits
   only when its bfloat16 weights do not fit the GPU, because where both fit 4 bits
   scored lower. `nf4` asks for 4 bits on a base that fits, and `none` rules them out.

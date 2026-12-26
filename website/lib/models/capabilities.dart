@@ -131,15 +131,19 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
   // declarations or reads as a decision (`prepare.py`, the `llm_images` and
   // `llm_audio` refusals), so on such a model both work on text rows.
   final onText = images || audio ? ', on text rows' : '';
+  // `tune` refuses a picture or a clip under any `--method` but lora
+  // (`tune.py`, the picture and audio checks).
+  final media = [if (images) 'images', if (audio) 'audio'].join(' or ');
   return (
     rows: [
       (
         label: 'How it tunes',
         value:
-            'a full fine-tune (the default), LoRA (`--method lora`), and on '
-            'text rows on CUDA a LoRA on a 4-bit base (QLoRA, '
-            '`--quantized-base`), chosen for you when the bfloat16 base does '
-            'not fit the GPU',
+            '${media.isEmpty ? 'a full fine-tune (the default)' : 'on text rows a full fine-tune (the default)'}'
+            ', LoRA (`--method lora`), and on text rows on CUDA a LoRA on a '
+            '4-bit base (QLoRA, `--quantized-base`), chosen for you when the '
+            'bfloat16 base does not fit the GPU'
+            '${media.isEmpty ? '' : '; rows with $media train with LoRA only (`--method lora`, merged)'}',
         link: _howToTune,
       ),
       (

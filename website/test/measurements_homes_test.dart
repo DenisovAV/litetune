@@ -279,4 +279,18 @@ void main() {
       '</details>'.allMatches(body).length,
     );
   });
+
+  test('a model that takes images or audio tunes them with LoRA only', () {
+    String tunes(String slug) => capabilitiesOf(
+      kModelPages.firstWhere((e) => e.run.slug == slug).run,
+      readmeMarkdown,
+    ).rows.firstWhere((row) => row.label == 'How it tunes').value;
+    // `tune` refuses a picture or a clip under any --method but lora.
+    expect(
+      tunes('gemma-4-e2b'),
+      contains('rows with images or audio train with LoRA only'),
+    );
+    expect(tunes('gemma-4-e2b'), startsWith('on text rows a full fine-tune'));
+    expect(tunes('gemma-3-270m'), isNot(contains('LoRA only')));
+  });
 }

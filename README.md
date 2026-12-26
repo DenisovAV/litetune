@@ -98,8 +98,9 @@ model all five ([A tool-calling model, and the bundle step][formats/a-tool-calli
 `run` would hide which one you are in.
 
 - **prepare** — validate the data and make a reproducible train/held-out split
-- **tune** — a full fine-tune (the default), LoRA, LoRA on a 4-bit base (QLoRA) or a
-  LoRA file for a shared base ([how to choose][tasks/how-to-tune-full-lora-qlora-or-a-lora-file]),
+- **tune** — a full fine-tune (the default) on text rows, LoRA (the one method for rows
+  with images or audio), LoRA on a 4-bit base (QLoRA) or a LoRA file for a shared base
+  ([how to choose][tasks/how-to-tune-full-lora-qlora-or-a-lora-file]),
   with the wiring the export needs; a language model's merged Hugging Face checkpoint lands
   in `<output-dir>/model` ([what tune writes][verify/what-it-knows-that-a-shell-script-does-not])
 - **convert** — checkpoint to `.litertlm` (`convert litertlm`) or to an onnxruntime-genai

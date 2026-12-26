@@ -43,9 +43,11 @@ class Tasks extends StatelessComponent {
 
   /// How `tune` trains a language model (`tune.METHODS`, `tune.DELIVERIES`,
   /// `cli` `--quantized-base`), as docs/tasks.md, *How to tune*, sets out.
-  /// `/llms.txt` says the same.
+  /// `/llms.txt` says the same. Rows with images or audio train with LoRA
+  /// only: `tune` refuses them under any other `--method` (`tune.py`).
   static const tuning =
-      'a full fine-tune, the default; LoRA (--method lora); LoRA on a 4-bit '
+      'a full fine-tune, the default, on text rows; LoRA (--method lora), '
+      'the one method for rows with images or audio; LoRA on a 4-bit '
       'base (QLoRA, --quantized-base), which tune picks on CUDA for text rows '
       "when the base's bfloat16 weights do not fit the GPU; or a LoRA file "
       '(.lora.tflite) for one shared base (--delivery adapter)';

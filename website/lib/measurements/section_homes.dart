@@ -233,7 +233,7 @@ const Map<String, SectionHome> kSectionHomes = {
     date: '2026-12-23',
   ),
   'qwen-35-int4-blocks-stored-with-a-scale-of-0': (
-    models: ['qwen3-5-0-8b', 'qwen3-5-4b'],
+    models: ['qwen3-5-0-8b'],
     docs: null,
     date: '2026-12-23',
   ),
