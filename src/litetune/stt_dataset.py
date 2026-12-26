@@ -220,12 +220,14 @@ def read_split(path: str | Path) -> SttSplit:
     if record is None or record.get("kind") != SPLIT_KIND:
         raise SttError(f"{path} is not a split prepare wrote for speech rows (kind {SPLIT_KIND!r})")
     root = path.parent
-    return SttSplit(
-        path=path,
-        record=record,
-        train=_clips(root, "train", record.get("train")),
-        heldout=_clips(root, "heldout", record.get("heldout")),
-    )
+    train = _clips(root, "train", record.get("train"))
+    heldout = _clips(root, "heldout", record.get("heldout"))
+    seen: set[str] = set()
+    for clip in (*train, *heldout):
+        if clip.id in seen:
+            raise SttError(f"{path}: the clip id {clip.id!r} is listed twice; ids name one row")
+        seen.add(clip.id)
+    return SttSplit(path=path, record=record, train=train, heldout=heldout)
 
 
 # --- scoring -----------------------------------------------------------------------------------

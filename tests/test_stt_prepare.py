@@ -323,3 +323,46 @@ def test_the_summary_of_a_refusal_names_the_failed_check_and_no_split(tmp_path):
 def test_the_summary_notes_rows_without_a_language(tmp_path):
     result = _run(tmp_path, _speech(tmp_path, 3))
     assert stt_prepare.summarise(result)[-1].startswith("  note: 3 row(s) give no 'language'")
+
+
+# --- one clip, one side --------------------------------------------------------------------------
+
+
+def _row(sha: str, group: str | None):
+    return stt_prepare.SourceRow(
+        line=1,
+        source=Path("x.wav"),
+        sha256=sha,
+        samples=16000,
+        text="t",
+        language="sw",
+        group=group,
+        id=None,
+    )
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_clip_under_two_groups_or_none_never_lands_on_both_sides(seed):
+    rows = [
+        _row("a", "g1"),
+        _row("a", "g2"),
+        _row("b", None),
+        _row("b", "g3"),
+        *(_row(f"c{i}", f"h{i}") for i in range(8)),
+    ]
+    train, held = stt_prepare.split(rows, "content", seed, 3)
+    assert held, "the split held nothing out"
+    for sha in ("a", "b"):
+        sides = {("held" if i in held else "train") for i, r in enumerate(rows) if r.sha256 == sha}
+        assert len(sides) == 1, (sha, train, held)
+    # the groups the clip joined travel with it
+    joined = {i for i, r in enumerate(rows) if r.group in ("g1", "g2")}
+    assert joined <= set(held) or not joined & set(held)
+
+
+def test_rows_with_their_own_clips_and_groups_split_as_groups_alone():
+    rows = [_row(f"c{i}", f"g{i // 2}") for i in range(12)]
+    train, held = stt_prepare.split(rows, "content", 0, 3)
+    for g in {r.group for r in rows}:
+        members = {i for i, r in enumerate(rows) if r.group == g}
+        assert members <= set(held) or not members & set(held)

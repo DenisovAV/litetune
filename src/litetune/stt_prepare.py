@@ -273,11 +273,26 @@ def read_rows(data: Path) -> tuple[list[SourceRow], str]:
 def split(
     rows: Sequence[SourceRow], content: str, seed: int, heldout: int
 ) -> tuple[list[int], list[int]]:
-    """(train, held-out) row indices: groups (a row's `group`, else its clip) permuted as text
-    prepare permutes rows, the held-out side taking whole groups from the front until it holds
-    at least `heldout` rows, and at least one group left for training."""
+    """(train, held-out) row indices: groups permuted as text prepare permutes rows, the
+    held-out side taking whole groups from the front until it holds at least `heldout` rows, and
+    at least one group left for training. Rows that share a `group` or a clip (the same bytes)
+    are one group, so a clip listed twice under two groups, or once with a group and once
+    without, never lands on both sides. Groups are numbered by their first row."""
+    parent: dict[str, str] = {}
+
+    def root(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for r in rows:
+        clip = root(f"clip:{r.sha256}")
+        if r.group is not None:
+            parent[root(f"group:{r.group}")] = clip
     order_of: dict[str, int] = {}
-    keys = [f"group:{r.group}" if r.group is not None else f"clip:{r.sha256}" for r in rows]
+    keys = [root(f"clip:{r.sha256}") for r in rows]
     for key in keys:
         order_of.setdefault(key, len(order_of))
     members: list[list[int]] = [[] for _ in order_of]

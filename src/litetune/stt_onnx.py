@@ -453,6 +453,11 @@ def _run(
         if entry["provider"] == "cpu":
             found = probe.get(name) or {}
             check_name = PROBE_CHECK.format(variant=name)
+            if not found:
+                _add(
+                    result, events, Check.unchecked(check_name, "the probe reports nothing for it")
+                )
+                continue
             if "error" in found:
                 _add(result, events, Check.failed(check_name, f"did not run: {found['error']}"))
                 continue

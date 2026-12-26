@@ -1264,7 +1264,8 @@ def _add_convert(sub) -> None:
             "llm.tflite and head.tflite. "
             "A Whisper's (tiny, base or small) is exported as one LiteRT file with two "
             "signatures, encode and decode, the layout flutter_edge_ai_speech's Whisper profile "
-            "runs, per precision, fp32, fp16, int8 or int4, as <output-dir>/<precision>/"
+            "runs, per precision, fp32, fp16 (fp16 weights, int8 embedding table), int8 or int4, "
+            "as <output-dir>/<precision>/"
             "model.tflite with the checkpoint's tokenizer. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),

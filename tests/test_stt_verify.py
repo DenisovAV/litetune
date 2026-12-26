@@ -468,3 +468,102 @@ def test_a_whisper_run_is_known_by_its_folder_or_its_reference(staged, tmp_path)
     assert stt_verify.is_stt_run(tmp_path / "x.litertlm", "openai/whisper-tiny") is True
     assert stt_verify.is_stt_run(tmp_path / "x.litertlm", "google/gemma-3-270m") is False
     assert stt_verify.is_stt_run(tmp_path / "x.litertlm", None) is False
+
+
+# --- review fixes ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fully", [False, None])
+def test_a_litert_file_not_fully_on_the_gpu_is_could_not_check(staged, tmp_path, fully):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def partly(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["runtime"] = {"accelerator": "gpu", "fully_accelerated": fully}
+        return out
+
+    staged.answer = partly
+    run = _run(folder, tuned, backend="gpu")
+    assert run.status == "failed_harness"
+    assert "not fully accelerated" in _detail(run, stt_verify.CANDIDATE_CHECK)
+    assert not any(name == "reference.py" for name, _ in staged.specs)
+
+
+def test_a_litert_file_on_the_cpu_is_not_asked_to_be_fully_accelerated(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def cpu(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["runtime"] = {"accelerator": "cpu", "fully_accelerated": False}
+        return out
+
+    staged.answer = cpu
+    assert _run(folder, tuned).status == "passed"
+
+
+def test_a_clip_that_comes_back_without_a_transcription_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def drops(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "reference.py" and out is not None:
+            out["texts"].pop(spec["rows"][0]["id"])
+        return out
+
+    staged.answer = drops
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert any(
+        c["outcome"] == "could_not_check" and "without a transcription" in c["detail"]
+        for c in run.manifest["checks"]
+        if c["name"] == stt_verify.REFERENCE_CHECK
+    )
+    assert "conversion_cost" not in run.manifest
+
+
+@pytest.mark.parametrize(
+    ("code", "said"), [(-9, "ended by signal 9"), (1, "exit code 1"), (0, "exit code 0")]
+)
+def test_a_script_that_dies_silently_says_how(staged, tmp_path, code, said):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = lambda script, spec: None
+    staged.codes["candidate.py"] = code
+    staged.errors["candidate.py"] = ""
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_verify.CANDIDATE_CHECK)
+
+
+def test_the_summary_counts_clips_transcribed_differently_not_error_counts():
+    manifest = {
+        "status": "passed",
+        "metrics": {
+            "candidate": {"wer": 0.5, "cer": 0.25, "rows": 8, "rows_identical_to_reference": 5}
+        },
+        "conversion_cost": {
+            "difference": 0.0,
+            "interval_95": [-0.1, 0.1],
+            "rows": 8,
+            "rows_differing": 1,
+        },
+    }
+    lines = stt_verify.summarise(manifest)
+    assert any("3 of 8 clips transcribed differently" in line for line in lines)
+
+
+def test_a_litert_file_fully_on_the_gpu_is_measured(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned, backend="gpu")
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["runtime"]["fully_accelerated"] is True

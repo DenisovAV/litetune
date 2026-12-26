@@ -216,8 +216,9 @@ class SttTuneRequest:
 
 
 def plan_steps(epochs: float, rows: int, batch_size: int) -> int:
-    """Optimizer steps for `epochs` passes over `rows` at `batch_size`, the last batch partial."""
-    return max(1, math.ceil(epochs * rows / batch_size))
+    """Optimizer steps for `epochs` passes over `rows` at `batch_size`: each pass ends on its own
+    partial batch, as the training loop takes them (one shuffled order per pass)."""
+    return max(1, math.ceil(epochs * math.ceil(rows / batch_size)))
 
 
 @dataclass
@@ -402,8 +403,8 @@ def main():
                    len(long), MAX_TOKENS, ", ".join(long[:10]),
                    " and more" if len(long) > 10 else ""))
     out["languages"] = languages
-    out["language"] = detected["language"] if detected else (
-        max(sorted(languages), key=lambda k: languages[k]))
+    # The rows' own majority, the detected language counted only for the rows that gave none.
+    out["language"] = max(sorted(languages), key=lambda k: languages[k])
 
     # -- training ---------------------------------------------------------------------------------
     out["stage"] = "train"

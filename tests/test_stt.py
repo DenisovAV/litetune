@@ -153,6 +153,14 @@ def test_a_split_with_a_broken_row_is_refused_by_name(tmp_path, rows, said):
         stt_dataset.read_split(path)
 
 
+def test_a_split_listing_one_clip_id_twice_is_refused(tmp_path):
+    row = {"id": "a", "audio": "a.wav", "sha256": "0" * 64, "samples": 16000, "completion": "x"}
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": [row], "heldout": [row]}))
+    with pytest.raises(stt_dataset.SttError, match="'a' is listed twice"):
+        stt_dataset.read_split(path)
+
+
 @pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
 def test_a_precision_folder_is_known_by_its_file_and_its_runs_record(tmp_path, fmt):
     folder = tmp_path / "c" / "x"
@@ -838,7 +846,8 @@ def decoded(candidate_ids: Callable[[int], list[int]], text: Callable[[list[int]
                 r["id"]: {"ids": candidate_ids(i), "capped": False}
                 for i, r in enumerate(spec["rows"])
             }
-            return {"stage": "done", "rows": rows, "runtime": {"accelerator": spec.get("backend")}}
+            runtime = {"accelerator": spec.get("backend"), "fully_accelerated": True}
+            return {"stage": "done", "rows": rows, "runtime": runtime}
         if script == "reference.py":
             sides = {}
             for side in spec["sides"]:
@@ -874,6 +883,7 @@ def test_verify_scores_both_sides_on_the_held_out_clips(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     folder = converted_folder(tmp_path, tmp_path / "tune")
+    _record_digests(folder, stt_dataset.checkpoint_digests(tmp_path / "tune"))
     toolchain.answer = folder_answer
     run = stt_verify.run_stt_verify(
         stt_verify.SttVerifyRequest(
@@ -894,6 +904,7 @@ def test_a_resolved_cost_fails_the_gate_and_warns(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     folder = converted_folder(tmp_path, tmp_path / "tune")
+    _record_digests(folder, stt_dataset.checkpoint_digests(tmp_path / "tune"))
     toolchain.answer = decoded(lambda i: [9], lambda ids: "kwaheri sana")
     run = stt_verify.run_stt_verify(
         stt_verify.SttVerifyRequest(
@@ -1229,3 +1240,88 @@ def test_verify_without_digests_to_compare_says_the_source_is_unshown(toolchain,
     run = verify(tmp_path, toolchain)
     assert run.manifest["reference_twin"] == "unknown"
     assert any("not shown to be the source" in str(t) for t in run.manifest["limitations"])
+
+
+def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pass(
+    toolchain, tmp_path
+):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune"), max_conversion_cost=0.05
+        )
+    )
+    assert run.manifest["reference_twin"] == "unknown"
+    assert run.status == "failed_harness"
+    assert run.manifest["gate"]["outcome"] == "passed"  # measured, but not the file's own source
+    twin = next(c for c in run.manifest["checks"] if c["name"] == stt_verify.TWIN_CHECK)
+    assert twin["outcome"] == "could_not_check" and "--max-conversion-cost" in twin["detail"]
+
+
+# --- int4 and probe checks that found nothing to compare ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("info", "outcome"),
+    [
+        ({"method": "gptq", "clips": 4, "match": {"pairs": 0}}, Outcome.UNCHECKED),
+        ({"method": "gptq", "clips": 4, "match": {}}, Outcome.UNCHECKED),
+        (
+            {
+                "method": "gptq",
+                "clips": 4,
+                "unreached": ["decoder.layers.0.fc1"],
+                "match": {"pairs": 65},
+            },
+            Outcome.FAILED,
+        ),
+        ({"method": "gptq", "clips": 4, "unreached": [], "match": {"pairs": 65}}, Outcome.PASSED),
+    ],
+)
+def test_an_int4_check_passes_only_on_weights_every_clip_reached_and_paired(info, outcome):
+    check = stt_litert._int4_check(info)
+    assert check.outcome is outcome, check.detail
+    if info.get("unreached"):
+        assert "decoder.layers.0.fc1" in check.detail
+
+
+def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    record = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=True)
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path / "rtn", recipes=("int4",)
+        )
+    )
+    record = json.loads((tmp_path / "rtn" / "convert.json").read_text())
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=False)
+
+
+def test_a_cpu_folder_the_probe_says_nothing_about_is_not_installed(toolchain, tmp_path):
+    answer = built()
+
+    def silent(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if out is not None:
+            out["probe"]["folders"].pop("cpu-int8", None)
+        return out
+
+    toolchain.answer = silent
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onx")
+    )
+    probe = next(
+        c for c in result.checks.checks if c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int8")
+    )
+    assert probe.outcome is Outcome.UNCHECKED
+    assert not (tmp_path / "onx" / "cpu-int8").exists()

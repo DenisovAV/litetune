@@ -1041,11 +1041,19 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
             caveat="no calibration clips: the int4 weights are not GPTQ'd",
         )
     match = info.get("match") or {}
+    if not match.get("pairs"):
+        return Check.unchecked(
+            INT4_CHECK, "no int4 weight of the file was paired with one GPTQ wrote", dict(info)
+        )
     problems = [
         f"{key} {match[key]}"
         for key in ("unmatched", "absent", "not_int4_block32")
         if match.get(key)
     ]
+    if info.get("unreached"):
+        problems.append(
+            f"no calibration clip reached {info['unreached']}, so GPTQ had no Hessian for them"
+        )
     if problems:
         return Check.failed(
             INT4_CHECK,
@@ -1099,7 +1107,7 @@ def _install(
             "path": str(path),
             "bytes": path.stat().st_size,
             "sha256": stt_dataset.sha256_file(path),
-            "recipe": recipe_name(precision, gptq=result.calibration is not None),
+            "recipe": recipe_name(precision, gptq=bool((result.calibration or {}).get("clips"))),
             "storage": STORAGE[precision],
         }
         events.artifact(str(path), name=f"{precision}/{FILE_NAME}")

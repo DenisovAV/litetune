@@ -144,6 +144,9 @@ def test_a_request_cannot_be_changed_after_its_checks(tmp_path):
 def test_a_single_small_batch_is_one_step():
     assert stt_tune.plan_steps(1.0, 1, 16) == 1
     assert stt_tune.plan_steps(1.0, 33, 16) == 3
+    # each pass ends on its own partial batch: 20 rows at 16 is two steps a pass
+    assert stt_tune.plan_steps(5.0, 20, 16) == 10
+    assert stt_tune.plan_steps(5.0, 2931, 16) == 920
 
 
 # --- what the script is handed -------------------------------------------------------------------
@@ -421,3 +424,12 @@ def test_model_language_skips_another_stages_record(tmp_path):
 def test_model_language_is_none_for_a_record_without_one(tmp_path, record):
     (tmp_path / stt_dataset.RECORD_NAME).write_text(json.dumps(record))
     assert stt_tune.model_language(tmp_path / "model") is None
+
+
+def test_the_tuned_language_is_the_rows_majority_not_the_detected_one():
+    # 1000 rows tagged sw and 5 untagged ones Whisper hears as en must tune and verify as sw: the
+    # detected language fills in only the rows that gave none.
+    script = stt_tune._TRAIN_SCRIPT
+    assert 'out["language"] = max(sorted(languages), key=lambda k: languages[k])' in script
+    assert 'out["language"] = detected["language"] if detected' not in script
+    assert 'lang = r.get("language") or detected["language"]' in script

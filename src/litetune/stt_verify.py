@@ -453,6 +453,16 @@ def gate(
     )
 
 
+def _exit_detail(proc: subprocess.CompletedProcess[str] | None) -> str:
+    """What a script's exit says when it wrote nothing to stderr: its return code, or the signal
+    that ended it (a negative return code on POSIX)."""
+    if proc is None:
+        return "no stderr"
+    if proc.returncode < 0:
+        return f"no stderr; ended by signal {-proc.returncode}"
+    return f"no stderr; exit code {proc.returncode}"
+
+
 def side_metrics(scores: Sequence[stt_dataset.RowScore]) -> dict[str, Any]:
     return {
         "wer": stt_dataset.corpus_wer(scores),
@@ -624,11 +634,26 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
                 failed
                 or cand.get("refused")
                 or _tail((proc.stderr if proc else "") or "")
-                or "no stderr"
+                or _exit_detail(proc)
             )
             add(Check.unchecked(CANDIDATE_CHECK, f"the candidate did not decode the rows: {why}"))
             return finish("failed_harness")
         manifest["runtime"] = cand.get("runtime")
+        runtime = cand.get("runtime") or {}
+        if (
+            fmt == "litertlm"
+            and request.backend != "cpu"
+            and runtime.get("fully_accelerated") is not True
+        ):
+            add(
+                Check.unchecked(
+                    CANDIDATE_CHECK,
+                    f"LiteRT compiled {folder} for {request.backend} and reports it not fully "
+                    f"accelerated (is_fully_accelerated {runtime.get('fully_accelerated')!r}): "
+                    "some of it ran elsewhere, which is not the run asked for",
+                )
+            )
+            return finish("failed_harness")
         add(
             Check.passed(
                 CANDIDATE_CHECK,
@@ -666,7 +691,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             ref_env, work, "reference", REFERENCE_SCRIPT, rspec, request.timeout_s
         )
         if failed or proc is None or proc.returncode != 0 or ref.get("stage") != "done":
-            why = failed or _tail((proc.stderr if proc else "") or "") or "no stderr"
+            why = failed or _tail((proc.stderr if proc else "") or "") or _exit_detail(proc)
             add(Check.unchecked(REFERENCE_CHECK, f"the reference did not decode the rows: {why}"))
             return finish("failed_harness")
         add(
@@ -681,6 +706,21 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
 
     # -- the score -------------------------------------------------------------------------------
     texts = ref.get("texts") or {}
+    missing = [
+        c.id
+        for c in rows
+        if c.id not in texts
+        or c.id not in cand["rows"]
+        or c.id not in (ref.get("sides") or {}).get("reference", {})
+    ]
+    if missing:
+        add(
+            Check.unchecked(
+                REFERENCE_CHECK,
+                f"{len(missing)} clip(s) came back without a transcription, first {missing[0]!r}",
+            )
+        )
+        return finish("failed_harness")
     per_row = []
     scored: dict[str, list[stt_dataset.RowScore]] = {"reference": [], "candidate": [], "base": []}
     for c in rows:
@@ -690,7 +730,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             "id": c.id,
             "target": c.text,
             "reference": r["text"],
-            "candidate": texts.get(c.id, ""),
+            "candidate": texts[c.id],
             "same_ids": r["ids"] == k["ids"],
             "capped": {"reference": r["capped"], "candidate": k["capped"]},
         }
@@ -740,12 +780,22 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         limitations.append(
             f"{COST_RESOLVED}: {folder} loses {cost.difference:.4f} WER "
             f"([{cost.low:+.4f}, {cost.high:+.4f}] at 95 %, n={cost.rows}, "
-            f"{cost.rows_differing} rows differing) — not a drop-in replacement"
+            f"{cost.rows_differing} clips with a different word error count) — not a drop-in "
+            "replacement"
         )
     status, check, entry = gate(cost, request.max_conversion_cost)
     manifest["gate"] = entry
     if check is not None:
         add(check)
+    if request.max_conversion_cost is not None and manifest["reference_twin"] == "unknown":
+        add(
+            Check.unchecked(
+                TWIN_CHECK,
+                f"--max-conversion-cost needs the reference shown to be the source of {folder}; "
+                "convert.json or the reference names no local checkpoint files to compare",
+            )
+        )
+        return finish("failed_harness")
     return finish(status)
 
 
@@ -761,9 +811,14 @@ def summarise(manifest: Mapping[str, Any]) -> list[str]:
     cost = manifest.get("conversion_cost")
     if cost:
         low, high = cost["interval_95"]
+        identical = (metrics.get("candidate") or {}).get("rows_identical_to_reference")
+        shown = (
+            f"{cost['rows'] - identical} of {cost['rows']} clips transcribed differently"
+            if isinstance(identical, int)
+            else f"{cost['rows_differing']} of {cost['rows']} clips with a different error count"
+        )
         lines.append(
-            f"  conversion cost: WER {cost['difference']:+.4f} [{low:+.4f}, {high:+.4f}], "
-            f"{cost['rows_differing']} of {cost['rows']} clips differ"
+            f"  conversion cost: WER {cost['difference']:+.4f} [{low:+.4f}, {high:+.4f}], {shown}"
         )
     gain = manifest.get("tuning_gain")
     if gain:
