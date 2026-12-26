@@ -9,7 +9,9 @@ refuses, exits non-zero, times out. The script's helpers import nothing and are
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -180,8 +182,10 @@ def _write_split(path: Path, decision: Decision, rows: list[tuple[str, str]]) ->
     return path
 
 
-def _rows(n: int, labels: tuple[str, ...] = OPTIONS) -> list[tuple[str, str]]:
-    return [(f"customer message {i}", labels[i % len(labels)]) for i in range(n)]
+def _rows(
+    n: int, labels: tuple[str, ...] = OPTIONS, text: str = "customer message"
+) -> list[tuple[str, str]]:
+    return [(f"{text} {i}", labels[i % len(labels)]) for i in range(n)]
 
 
 @dataclass
@@ -200,7 +204,7 @@ def _split(
 ) -> Split:
     decision = decision or _decision()
     train = train if train is not None else _rows(20)
-    heldout = heldout if heldout is not None else _rows(6)
+    heldout = heldout if heldout is not None else _rows(6, text="held-out message")
     root = tmp_path / "split"
     root.mkdir(exist_ok=True)
     decision_path = root / "decision.json"
@@ -309,7 +313,7 @@ def test_the_script_is_given_the_states_not_the_rendered_prompts(toolchain, spli
     assert len(rows) == 20
     assert all("Question:" not in r["text"] for r in rows)
     heldout = [json.loads(line) for line in Path(spec["heldout_rows"]).read_text().splitlines()]
-    assert len(heldout) == 6
+    assert len(heldout) == 6 and heldout[0]["text"] == "held-out message 0"
 
 
 def test_the_run_happens_in_embed_train(toolchain, split, tmp_path):
@@ -531,6 +535,36 @@ def test_a_row_not_rendered_with_the_decision_is_refused(toolchain, split, tmp_p
     )
     with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1"):
         run_embedding_tune(_request(split, tmp_path))
+
+
+def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
+    train = split.train.read_text(encoding="utf-8").splitlines()
+    split.heldout.write_text(
+        split.heldout.read_text(encoding="utf-8") + train[0] + "\n", encoding="utf-8"
+    )
+    with pytest.raises(
+        EmbeddingTuneError, match=r"1 text\(s\) are in both the training split"
+    ) as e:
+        run_embedding_tune(_request(split, tmp_path))
+    assert toolchain.calls == []
+    # Named by digest, never by the row's text.
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", str(e.value))
+    assert json.loads(train[0])["prompt"] not in str(e.value)
+    assert "customer message 0" not in str(e.value)
+
+
+def test_a_text_differing_only_in_whitespace_is_in_both_splits():
+    from litetune.embedding_tune import texts_in_both
+
+    both = texts_in_both([LabelledText("a  b ", "x")], [LabelledText(" a\tb", "y")])
+    assert both == [hashlib.sha256(b"a b").hexdigest()]
+
+
+def test_the_held_out_split_given_as_the_training_data_is_refused(toolchain, split, tmp_path):
+    # `--data split/heldout.jsonl` with no `--heldout`: both name the same file.
+    with pytest.raises(EmbeddingTuneError, match=r"are in both the training split"):
+        run_embedding_tune(_request(split, tmp_path, data=split.heldout))
+    assert toolchain.calls == []
 
 
 def test_a_missing_heldout_split_is_refused(toolchain, split, tmp_path):

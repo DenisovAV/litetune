@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -132,6 +133,50 @@ def test_the_centroid_is_normalised_before_the_cosine(ev):
     ytr = np.array([0, 1])
     xte = np.array([[0.4, 0.6]])
     assert ev["centroid_correct"](xtr, ytr, xte, np.array([1]), 2).tolist() == [True]
+
+
+def test_a_label_whose_rows_cancel_out_is_refused_not_answered_everywhere(ev):
+    xtr = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
+    ytr = np.array([0, 1, 1])
+    xte = np.array([[1.0, 0.0], [0.9, 0.1]])
+    with pytest.raises(ev["Uncalibrated"], match="option 1's inputs cancel out"):
+        ev["centroid_correct"](xtr, ytr, xte, np.array([1, 1]), 2)
+
+
+def test_a_side_whose_label_cancels_out_is_reported_by_the_script(ev, tmp_path, monkeypatch):
+    def cancel(*a, **k):
+        raise ev["Uncalibrated"]("option 1's inputs cancel out; their centroid has no direction")
+
+    monkeypatch.setitem(ev, "evaluate", cancel)
+    torch = types.ModuleType("torch")
+    torch.__version__ = "0"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    vectors = tmp_path / "v.npy"
+    np.save(vectors, np.eye(4))
+    spec = tmp_path / "spec.json"
+    report = tmp_path / "report.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "train_labels": [0, 1],
+                "heldout_labels": [0, 1],
+                "n_labels": 2,
+                "vectors": {"candidate": str(vectors)},
+                "report": str(report),
+                "ks": [],
+                "draws": 1,
+                "keep": None,
+                "pairs": [],
+                "decay": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["eval.py", str(spec)])
+    assert ev["main"]() == 3
+    assert json.loads(report.read_text())["error"] == (
+        "candidate: option 1's inputs cancel out; their centroid has no direction"
+    )
 
 
 def _clusters(rng, labels: list[int], noise: float = 0.05, dim: int = 6):
@@ -3228,6 +3273,21 @@ def test_a_group_in_both_splits_is_refused_before_any_run(fake, tmp_path):
     assert fake.runs == []
 
 
+def test_a_text_in_both_splits_is_refused_before_any_run(fake, tmp_path):
+    s = _setup(tmp_path)
+    train_rows = s.train.read_text(encoding="utf-8").splitlines()
+    held_rows = s.heldout.read_text(encoding="utf-8").splitlines()
+    s.heldout.write_text("\n".join([*held_rows, train_rows[0]]) + "\n", encoding="utf-8")
+    result = _verify(s)
+    (failed,) = _failed(result.manifest)
+    assert failed["name"] == ROWS_CHECK
+    assert "1 text(s) are in both the training split" in failed["detail"]
+    assert re.search(r"whitespace collapsed: [0-9a-f]{64}\)", failed["detail"])
+    assert json.loads(train_rows[0])["prompt"] not in failed["detail"]
+    assert " 0 about " not in failed["detail"]
+    assert fake.runs == []
+
+
 def test_a_text_checkpoint_keeps_its_text_scripts_and_reports_text(fake, tmp_path):
     m = _verify(_setup(tmp_path)).manifest
     assert fake.sources["reference"] == REFERENCE_SCRIPT
@@ -4980,6 +5040,23 @@ def test_an_embedding_file_without_a_source_record_says_nothing_of_one(fake, tmp
     assert result.status is Status.PASSED
     assert "twin" not in result.manifest["reference"]
     assert not any("candidate's source" in t for t in result.manifest["limitations"])
+
+
+@pytest.mark.parametrize("threshold", [1e-310, 0.0, -0.01])
+def test_a_gate_no_finite_split_can_pass_for_an_agreeing_file_says_so(threshold):
+    straddle = Difference(value=0.0, ci95=0.01, n_a=100, n_b=100, detail="", method="paired")
+    status, check = gate([straddle], threshold)
+    assert status == "inconclusive"
+    assert "no finite number of agreeing held-out rows passes" in check.detail
+    assert f"a gate of {threshold:.1e}" in check.detail
+
+
+def test_a_gate_some_split_can_pass_does_not_say_none_can():
+    straddle = Difference(value=0.0, ci95=0.02, n_a=1000, n_b=1000, detail="", method="paired")
+    status, check = gate([straddle], 0.01)
+    assert status == "inconclusive" and "no finite number" not in check.detail
+    status, check = gate([straddle], float("nan"))
+    assert status == "inconclusive" and "no finite number" not in check.detail
 
 
 def test_an_inconclusive_gate_on_too_few_rows_names_the_rows_it_needs():

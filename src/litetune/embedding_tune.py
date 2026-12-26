@@ -1789,6 +1789,19 @@ def pictures_in_both(train: Sequence[LabelledImage], heldout: Sequence[LabelledI
     return sorted({row.sha256 for row in train} & {row.sha256 for row in heldout})
 
 
+def texts_in_both(train: Sequence[LabelledText], heldout: Sequence[LabelledText]) -> list[str]:
+    """The sha256 of each text both splits hold, sorted: the held-out accuracy would score a
+    state the model was trained on. Named by digest, as a picture is, so that a refusal carries
+    no row's text. Keyed as `prepare` keys duplicates, whitespace collapsed
+    (`metrics.collapse_whitespace`)."""
+    from litetune.metrics import collapse_whitespace
+
+    both = {collapse_whitespace(r.text) for r in train} & {
+        collapse_whitespace(r.text) for r in heldout
+    }
+    return sorted(hashlib.sha256(text.encode("utf-8")).hexdigest() for text in both)
+
+
 def groups_in_both(train: Sequence[LabelledImage], heldout: Sequence[LabelledImage]) -> list[str]:
     """The supplied groups both splits hold, sorted: none in a split `prepare` wrote."""
     return sorted(
@@ -2822,6 +2835,13 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
         _refuse_heldout_modality(request, modality)
         train = _read_split(request.data, decision, "training")
         heldout = _read_split(request.heldout, decision, "held-out")
+        if both := texts_in_both(train, heldout):
+            raise EmbeddingTuneError(
+                f"{where or request.data}: {len(both)} text(s) are in both the training split "
+                f"{request.data} and the held-out split {request.heldout} (sha256 of the text, "
+                f"whitespace collapsed: {', '.join(both[:3])}); the held-out accuracy would score "
+                "states the model was trained on. Split them with prepare"
+            )
         return _Checked(decision, modality, train, heldout, labels_for(decision, train))
     if request.vision_tokens is None:
         raise EmbeddingTuneError(
