@@ -188,7 +188,8 @@ CALIBRATION_DECODE_STEPS = REPLY_TOKENS
 # The smallest cache that leaves one prefill chunk for a prompt besides the reply.
 MIN_CACHE_LENGTH = PREFILL_LENGTH + REPLY_TOKENS
 # 64 calibration prompts, as the packaged configs' calibration runs measured here used: half
-# the data's own prompts, half long ones packed from its examples.
+# the data's own prompts (every row, when the data has fewer than 32), half long ones packed
+# from its examples.
 CALIBRATION_SHORT = 32
 CALIBRATION_LONG = 32
 # Fewer training rows than this cannot make a calibration set worth the name.
@@ -474,7 +475,9 @@ def read_calibration_rows(path: Path) -> list[dict[str, str]]:
     cause `input` when the file cannot be read or holds too few rows (could-not-check), `data`
     when what it holds is not the training JSONL (failed)."""
     try:
-        lines = path.read_bytes().decode("utf-8").splitlines()
+        # On `\n` alone, as training reads the file (`int4_gptq.rows_of`): splitlines() also
+        # cuts at U+2028, U+2029 and U+0085, which a row may hold inside a string.
+        lines = path.read_bytes().decode("utf-8").split("\n")
     except OSError as exc:
         raise LlmNpuError("input", f"--calibration-data {path}: {exc}") from exc
     except UnicodeDecodeError as exc:
@@ -734,6 +737,8 @@ def run_llm_npu_export(
             auto_provision=request.auto_provision,
             # They are for a CPU and GPU bundle; `NPU_EXPORTER_SETTINGS` are this path's.
             exporter_settings=(),
+            # The template step runs under it, and `--timeout-s` bounds the whole run.
+            timeout_s=request.timeout_s,
         )
     except ValueError as exc:
         return _cannot(result, events, NPU_REQUEST_CHECK, str(exc))
@@ -867,6 +872,8 @@ def run_llm_npu_export(
         if not version_check.conclusive:
             result.limitations.append(version_check.detail)
 
+    # Started before the template step, so that the step and both halves share one limit.
+    deadline = time.monotonic() + request.timeout_s
     template: Path | None = None
     if export_request.composes_chat_template:
         check, composed = compose_chat_template(export_request)
@@ -895,7 +902,7 @@ def run_llm_npu_export(
                 else request.model
             )
             try:
-                _compile(request, result, rows, mode, template, work, exporter_model)
+                _compile(request, result, rows, mode, template, work, deadline, exporter_model)
             except LlmNpuError as exc:
                 check = (Check.unchecked if exc.cause in RUN_CAUSES else Check.failed)(
                     NPU_COMPILE_CHECK, f"{exc.cause}: {exc}"
@@ -964,6 +971,7 @@ def _compile(
     mode: str,
     template: Path | None,
     work: Path,
+    deadline: float,
     exporter_model: str | None = None,
 ) -> None:
     """Runs both halves and leaves what they answered on `result.answer`: the quantize half's as
@@ -978,7 +986,6 @@ def _compile(
         "cache_length": request.cache_length,
         "work": str(work),
     }
-    deadline = time.monotonic() + request.timeout_s
     quantized = _run_half(
         request,
         "quantize",

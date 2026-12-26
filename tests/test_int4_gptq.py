@@ -804,6 +804,27 @@ def test_a_refused_readback_is_exported_again_rounded_and_said(gptq_fake, reques
     assert export.check.caveat.startswith(int4_gptq.rounded_caveat("the export of GPTQ's"))
 
 
+ZERO_SCALES = {
+    "tensors": [{"tensor": "layer0/in_proj_qkv", "blocks": 448, "rows": 14, "set_to": 0.00116}],
+    "unmendable": [],
+    "unread": [],
+    "written": True,
+}
+
+
+def test_a_rounded_export_keeps_its_zero_scales_record(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.toolchain.scales_report = ZERO_SCALES
+    gptq_fake.toolchain.runs = {
+        str(readback_recipe("int4")): RecipeRun(returncode=1, stderr="RuntimeError: recover")
+    }
+    (refused,) = run_export(gptq_request(request_for, split)).exports
+    (unrun,) = run_export(request_for(("int4",), gptq=True)).exports
+    for export in (refused, unrun):
+        assert export.ok and export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
+        assert export.int4["zero_scales"]["blocks"] == 448, export.int4
+        assert export.int4["zero_scales"]["passed"] is True
+
+
 def test_an_export_of_gptq_weights_out_of_memory_is_not_repeated_rounded(
     gptq_fake,
     request_for,  # noqa: F811

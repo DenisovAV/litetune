@@ -2885,8 +2885,12 @@ def _publish(
     needles: Sequence[bytes],
 ) -> None:
     name = PUBLISH_CHECK.format(recipe=export.variant)
-    text = json.dumps(report.as_dict(), indent=2, ensure_ascii=False, default=str) + "\n"
-    if any(n in text.encode("utf-8") for n in needles):
+    recorded = report.as_dict()
+    text = json.dumps(recorded, indent=2, ensure_ascii=False, default=str) + "\n"
+    # The builder's command is recorded with placeholders (`recorded_argv`), never a local
+    # path; searched, `<output>/cpu-fp32` would hold a root folder `/cpu` given as a path.
+    searched = recorded | {"builder": {**recorded["builder"], "argv": []}}
+    if any(n in json.dumps(searched, ensure_ascii=False, default=str).encode() for n in needles):
         # A defect here, not in the model: the report is built from names, not paths.
         _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
     target = request.dir_for(export.execution_provider, export.recipe)

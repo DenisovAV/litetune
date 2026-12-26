@@ -770,6 +770,22 @@ def test_a_checkpoint_named_only_by_its_path_publishes_under_its_basename(run, t
     assert str(tmp_path) not in text
 
 
+@pytest.mark.parametrize("home", ["/cpu", "/webgpu"])
+def test_a_root_folder_named_as_a_provider_is_not_found_in_the_recorded_command(
+    run, tmp_path, monkeypatch, home
+):
+    # The home folder is always a needle, so this stands for `--output-dir /cpu` (or a model
+    # there) without writing to /: each report's builder command names `<output>/cpu-fp32`.
+    # A CUDA folder is not built on every host this suite runs on.
+    monkeypatch.setenv("HOME", home)
+    model = _checkpoint(tmp_path, None, name="Qwen2.5-0.5B-Instruct", config=QWEN_CONFIG)
+    result = run_onnx_export(_request(model, tmp_path))
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    folder = tmp_path / "out" / f"{home.strip('/')}-fp32"
+    report = json.loads((folder / "convert.json").read_text(encoding="utf-8"))
+    assert f"<output>/{folder.name}" in report["builder"]["argv"]
+
+
 def test_a_relative_model_path_is_a_basename_in_the_report_and_a_needle(run, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _checkpoint(tmp_path / "ckpts" / "secret", None, "Qwen2.5-0.5B-Instruct", QWEN_CONFIG)

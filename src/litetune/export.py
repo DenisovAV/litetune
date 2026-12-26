@@ -4302,7 +4302,11 @@ def export_recipe(
         )
     if not weights.gptq:
         done = _export_recipe(request, recipe, composed)
-        return replace(done, int4=weights.as_dict(), check=_with_int4(done.check, weights))
+        return replace(
+            done,
+            int4=_zero_scales_kept(weights.as_dict(), done),
+            check=_with_int4(done.check, weights),
+        )
     done = _export_recipe(request, recipe, composed, weights)
     if done.int4 is None:
         # An export that never ran to an exit (a timeout, a process that did not start)
@@ -4336,7 +4340,17 @@ def export_recipe(
     )
     again = _export_recipe(request, recipe, composed)
     record = fallback.as_dict() | {"gptq_attempt": weights.as_dict()}
-    return replace(again, int4=record, check=_with_int4(again.check, fallback))
+    return replace(
+        again, int4=_zero_scales_kept(record, again), check=_with_int4(again.check, fallback)
+    )
+
+
+def _zero_scales_kept(record: dict[str, Any], done: RecipeExport) -> dict[str, Any]:
+    """`record`, the int4 weights' own, with the `zero_scales` `_export_recipe` wrote into
+    `done.int4` for this bundle kept: replacing the record must not drop what was done to the
+    file."""
+    given = (done.int4 or {}).get("zero_scales")
+    return record if given is None else record | {"zero_scales": given}
 
 
 def _export_tuned(
