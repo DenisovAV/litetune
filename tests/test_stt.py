@@ -1,0 +1,1083 @@
+"""Speech to text (Whisper): prepare, tune, convert and verify, with no torch or runtime here.
+
+`StageEnv.run` is faked by `FakeSttToolchain`, this file's own: it answers the device probe and,
+for each stage script, reads the spec the stage wrote and writes what a real run would. The
+scripts' pure helpers (the clip reader, the app's mask, the decode step) are `exec`'d against
+plain values.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import wave
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import mark_provisioned, probe_answer
+
+from litetune import envs, stt_dataset, stt_litert, stt_onnx, stt_prepare, stt_tune, stt_verify
+from litetune.checks import Outcome
+from litetune.cli import build_parser, main
+
+RATE = stt_dataset.SAMPLE_RATE
+
+
+def write_wav(
+    path: Path, samples: int, *, rate: int = RATE, channels: int = 1, width: int = 2, value: int = 0
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as clip:
+        clip.setnchannels(channels)
+        clip.setsampwidth(width)
+        clip.setframerate(rate)
+        frame = int(value).to_bytes(width, "little", signed=True) * channels
+        clip.writeframes(frame * samples)
+    return path
+
+
+def write_rows(tmp_path: Path, n: int = 40, groups: int | None = None, **extra: Any) -> Path:
+    rows = []
+    for i in range(n):
+        clip = write_wav(tmp_path / "clips" / f"c{i}.wav", RATE + i, value=i)
+        row: dict[str, Any] = {"audio": str(clip), "completion": f"habari {i}", "language": "sw"}
+        if groups:
+            row["group"] = f"g{i % groups}"
+        row.update(extra)
+        rows.append(row)
+    data = tmp_path / "rows.jsonl"
+    data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return data
+
+
+def prepare(tmp_path: Path, n: int = 40, **kw: Any) -> stt_prepare.SttPrepareResult:
+    data = write_rows(tmp_path, n, **kw)
+    request = stt_prepare.SttPrepareRequest(
+        data=data,
+        output_dir=tmp_path / "prep",
+        base_model="openai/whisper-tiny",
+        heldout_size=8,
+        min_heldout_examples=4,
+    )
+    return stt_prepare.run_stt_prepare(request)
+
+
+# --- the shared module ---------------------------------------------------------------------------
+
+
+def test_normalize_is_language_neutral():
+    assert stt_dataset.normalize("  Habari, Dunia!  ") == "habari dunia"
+    assert stt_dataset.normalize("ＡＢＣ") == "abc"  # NFKC folds full-width letters
+    assert stt_dataset.normalize("l'eau — «oui»") == "l eau oui"
+
+
+def test_scores_count_words_and_characters():
+    s = stt_dataset.score("a b c d", "a x c")
+    assert (s.word_errors, s.words) == (2, 4)
+    assert s.chars == len("a b c d") and not s.exact
+    assert stt_dataset.score("Same.", "same").exact
+
+
+def test_corpus_wer_weights_rows_by_their_words():
+    scores = [stt_dataset.score("a b c d", "a b c d"), stt_dataset.score("e", "f")]
+    assert stt_dataset.corpus_wer(scores) == pytest.approx(1 / 5)
+    assert stt_dataset.corpus_wer([]) is None
+
+
+def test_paired_difference_resolves_a_clear_cost_and_not_none():
+    worse = stt_dataset.paired_difference([0] * 50, [1] * 50, [10] * 50)
+    assert worse is not None and worse.difference == pytest.approx(0.1)
+    assert worse.resolved_worse and not worse.resolved_better
+    same = stt_dataset.paired_difference([1] * 50, [1] * 50, [10] * 50)
+    assert same is not None and same.difference == 0 and not same.resolved_worse
+    assert same.rows_differing == 0
+    assert stt_dataset.paired_difference([], [], []) is None
+
+
+def test_paired_difference_is_the_same_on_every_call():
+    a = stt_dataset.paired_difference([0, 1, 2, 0], [1, 1, 0, 3], [5, 6, 7, 8])
+    b = stt_dataset.paired_difference([0, 1, 2, 0], [1, 1, 0, 3], [5, 6, 7, 8])
+    assert a == b
+
+
+def test_models_are_recognised_by_id_config_or_record(tmp_path):
+    assert stt_dataset.is_stt_model("openai/whisper-small")
+    assert not stt_dataset.is_stt_model("openai/whisper-large-v3")
+    folder = tmp_path / "w"
+    folder.mkdir()
+    (folder / "config.json").write_text('{"model_type": "whisper"}')
+    assert stt_dataset.is_stt_model(folder)
+    (folder / "config.json").write_text('{"model_type": "gemma3"}')
+    assert not stt_dataset.is_stt_model(folder)
+
+
+def test_nothing_given_and_a_missing_path_are_not_a_whisper(tmp_path):
+    assert not stt_dataset.is_stt_model(None)
+    assert not stt_dataset.is_stt_model(tmp_path / "absent")
+    assert not stt_dataset.is_stt_split(None)
+    assert not stt_dataset.is_stt_litert_folder(None)
+    assert not stt_dataset.is_stt_onnx_folder(None)
+    record = tmp_path / "t"
+    record.mkdir()
+    (record / stt_dataset.RECORD_NAME).write_text(json.dumps({"direction": stt_dataset.DIRECTION}))
+    assert stt_dataset.is_stt_model(record)
+    (record / stt_dataset.RECORD_NAME).write_text(json.dumps({"direction": "vla"}))
+    assert not stt_dataset.is_stt_model(record)
+
+
+def test_a_split_is_known_by_its_kind(tmp_path):
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": [], "heldout": []}))
+    assert stt_dataset.is_stt_split(path)
+    path.write_text(json.dumps({"kind": "text", "train": [], "heldout": []}))
+    assert not stt_dataset.is_stt_split(path)
+    with pytest.raises(stt_dataset.SttError, match="not a split prepare wrote"):
+        stt_dataset.read_split(path)
+
+
+@pytest.mark.parametrize(
+    ("rows", "said"),
+    [
+        ({"train": {}, "heldout": []}, "'train' is not a list"),
+        ({"train": [1], "heldout": []}, r"train\[0\] is not an object"),
+        ({"train": [], "heldout": [{"id": "a"}]}, r"heldout\[0\] lacks"),
+    ],
+)
+def test_a_split_with_a_broken_row_is_refused_by_name(tmp_path, rows, said):
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, **rows}))
+    with pytest.raises(stt_dataset.SttError, match=said):
+        stt_dataset.read_split(path)
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+def test_a_precision_folder_is_known_by_its_file_and_its_runs_record(tmp_path, fmt):
+    folder = tmp_path / "c" / "x"
+    folder.mkdir(parents=True)
+    (folder / stt_dataset.FOLDER_FILES[fmt]).write_text("x")
+    record = tmp_path / "c" / stt_dataset.CONVERT_RECORD_NAME
+    other = "onnx" if fmt == "litertlm" else "litertlm"
+    is_folder = {
+        "litertlm": stt_dataset.is_stt_litert_folder,
+        "onnx": stt_dataset.is_stt_onnx_folder,
+    }
+    assert not is_folder[fmt](folder)  # no record
+    record.write_text(json.dumps({"direction": "vla", "format": fmt}))
+    assert not is_folder[fmt](folder)
+    record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": other}))
+    assert not is_folder[fmt](folder)
+    record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": fmt}))
+    assert is_folder[fmt](folder)
+    assert not is_folder[other](folder)
+
+
+def test_sha256_file_reads_a_file_longer_than_one_block(tmp_path):
+    import hashlib
+
+    data = bytes(range(256)) * 9000  # 2.3 MB, three blocks
+    (tmp_path / "f").write_bytes(data)
+    assert stt_dataset.sha256_file(tmp_path / "f") == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "distance"),
+    [
+        ("", "", 0),
+        ("", "abc", 3),
+        ("abc", "", 3),
+        ("kitten", "sitting", 3),
+        ("ab", "ba", 2),
+        ("a", "abcd", 3),
+        ("flaw", "lawn", 2),
+    ],
+)
+def test_edit_distance_counts_each_edit_once(a, b, distance):
+    assert stt_dataset.edit_distance(list(a), list(b)) == distance
+    assert stt_dataset.edit_distance(list(b), list(a)) == distance
+
+
+def test_corpus_cer_weights_rows_by_their_characters():
+    scores = [stt_dataset.score("abcd", "abcd"), stt_dataset.score("e", "f")]
+    assert stt_dataset.corpus_cer(scores) == pytest.approx(1 / 5)
+    assert stt_dataset.corpus_cer([]) is None
+
+
+def test_paired_difference_refuses_rows_that_do_not_pair():
+    assert stt_dataset.paired_difference([0], [0, 1], [1, 1]) is None
+    assert stt_dataset.paired_difference([0, 1], [0], [1, 1]) is None
+    assert stt_dataset.paired_difference([0, 0], [0, 0], [0, 0]) is None
+
+
+def test_paired_difference_interval_is_the_rows_percentiles():
+    better = stt_dataset.paired_difference([1] * 30, [0] * 30, [4] * 30)
+    assert better is not None and better.resolved_better and not better.resolved_worse
+    assert (better.low, better.high) == (pytest.approx(-0.25), pytest.approx(-0.25))
+    assert better.rows == 30 and better.rows_differing == 30
+    # one row in ten worse: the interval brackets the difference and is not one point
+    d = stt_dataset.paired_difference([0] * 40, [1] * 4 + [0] * 36, [1] * 40)
+    assert d is not None and d.difference == pytest.approx(0.1) and d.rows_differing == 4
+    assert 0 < d.low < 0.1 < d.high < 0.25
+    # an interval whose top is zero is not resolved better
+    edge = stt_dataset.PairedDifference(0.2, 0.1, -0.1, -0.2, 0.0, 10, 3)
+    assert not edge.resolved_better and not edge.resolved_worse
+    as_dict = better.as_dict()
+    assert as_dict["interval_95"] == [better.low, better.high]
+    assert as_dict["method"] == "percentile bootstrap over rows, 10000 resamples, seed 0"
+
+
+def test_paired_difference_interval_matches_a_plain_bootstrap():
+    import random
+
+    rng = random.Random(7)
+    ref = [rng.randrange(4) for _ in range(25)]
+    cand = [rng.randrange(4) for _ in range(25)]
+    units = [rng.randrange(1, 9) for _ in range(25)]
+    d = stt_dataset.paired_difference(ref, cand, units)
+    assert d is not None
+    draws_rng = random.Random(0)
+    draws = []
+    for _ in range(10_000):
+        picked = [draws_rng.randrange(25) for _ in range(25)]
+        draws.append(sum(cand[i] - ref[i] for i in picked) / sum(units[i] for i in picked))
+    draws.sort()
+    assert (d.low, d.high) == (draws[249], draws[9750])
+
+
+def test_a_clip_and_a_split_cannot_be_changed_after_reading():
+    import dataclasses
+
+    clip = stt_dataset.Clip("a", Path("a.wav"), "0", 1, "t", None, None)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        clip.text = "u"
+    split = stt_dataset.SttSplit(Path("s"), {}, (), ())
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        split.train = (clip,)
+    score = stt_dataset.score("a", "b")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        score.words = 0
+    difference = stt_dataset.PairedDifference(0.2, 0.1, -0.1, -0.2, 0.0, 10, 3)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        difference.low = 0.0
+
+
+def test_a_split_hashes_its_own_file(tmp_path):
+    import hashlib
+
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": [], "heldout": []}))
+    split = stt_dataset.read_split(path)
+    assert split.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_paired_difference_of_one_row_and_of_a_draw_without_units():
+    one = stt_dataset.paired_difference([0], [1], [2])
+    assert one is not None and one.difference == pytest.approx(0.5)
+    # a resample that draws only the row without units counts as no difference, not as a cost
+    d = stt_dataset.paired_difference([0, 0], [0, 1], [0, 1])
+    assert d is not None and d.low == 0.0 and d.high == 1.0
+
+
+def test_the_app_profile_constants():
+    # The flutter_edge_ai_speech Whisper profile: 80 mel bins, 16 kHz, a 128-token decode window;
+    # one feature hop (160) plus one sample is the shortest clip.
+    assert stt_dataset.MEL_BINS == 80
+    assert stt_dataset.SAMPLE_RATE == 16_000
+    assert stt_dataset.WINDOW_SAMPLES == 480_000
+    assert stt_dataset.MAX_TOKENS == 128
+    assert stt_dataset.MIN_SAMPLES == 161
+
+
+def _clip_reader() -> dict[str, Any]:
+    scope: dict[str, Any] = {}
+    exec(stt_dataset.CLIP_SOURCE, scope)  # noqa: S102 - the scripts' own source
+    return scope
+
+
+@pytest.mark.parametrize(
+    ("kw", "said"),
+    [
+        ({"rate": 8000}, "at 8000 Hz"),
+        ({"channels": 2}, "2 channel(s)"),
+        ({"width": 1}, "8-bit"),
+    ],
+)
+def test_the_clip_reader_refuses_another_format(tmp_path, kw, said):
+    path = write_wav(tmp_path / "x.wav", 2000, **kw)
+    *_, problem = _clip_reader()["read_wav"](str(path))
+    assert problem is not None and said in problem
+
+
+def test_the_clip_reader_refuses_a_clip_too_short_or_too_long(tmp_path):
+    reader = _clip_reader()["read_wav"]
+    *_, short = reader(str(write_wav(tmp_path / "s.wav", stt_dataset.MIN_SAMPLES - 1)))
+    *_, long = reader(str(write_wav(tmp_path / "l.wav", stt_dataset.WINDOW_SAMPLES + 1)))
+    *_, fits = reader(str(write_wav(tmp_path / "f.wav", stt_dataset.WINDOW_SAMPLES)))
+    assert short is not None and "fewer than" in short
+    assert long is not None and "30 s window" in long
+    assert fits is None
+
+
+def test_the_clip_reader_refuses_a_cut_file(tmp_path):
+    path = write_wav(tmp_path / "c.wav", 4000)
+    path.write_bytes(path.read_bytes()[:-100])
+    *_, problem = _clip_reader()["read_wav"](str(path))
+    assert problem is not None and "cut short" in problem
+
+
+def test_clip_samples_refuses_changed_bytes(tmp_path):
+    path = write_wav(tmp_path / "c.wav", 4000, value=3)
+    scope = _clip_reader()
+    with pytest.raises(ValueError, match="changed after prepare"):
+        scope["clip_samples"](str(path), "0" * 64)
+
+
+# --- prepare -------------------------------------------------------------------------------------
+
+
+def test_prepare_writes_a_split_with_its_clips(tmp_path):
+    result = prepare(tmp_path)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    split = stt_dataset.read_split(tmp_path / "prep" / "split.json")
+    assert len(split.train) + len(split.heldout) == 40
+    assert len(split.heldout) == 8
+    for clip in (*split.train, *split.heldout):
+        assert clip.audio.is_file() and clip.audio.parent.name == "audio"
+        assert stt_dataset.sha256_file(clip.audio) == clip.sha256
+
+
+def test_prepare_keeps_a_group_on_one_side(tmp_path):
+    result = prepare(tmp_path, groups=10)
+    assert result.outcome is Outcome.PASSED
+    split = stt_dataset.read_split(tmp_path / "prep" / "split.json")
+    assert not {c.group for c in split.train} & {c.group for c in split.heldout}
+
+
+def test_prepare_runs_again_into_its_own_folder(tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+
+
+def test_prepare_refuses_a_folder_it_did_not_write(tmp_path):
+    (tmp_path / "prep").mkdir()
+    (tmp_path / "prep" / "mine.txt").write_text("x")
+    result = prepare(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    assert not (tmp_path / "prep" / "split.json").exists()
+
+
+def test_prepare_refuses_a_prompt_and_names_the_row(tmp_path):
+    data = write_rows(tmp_path, 4, prompt="say it")
+    result = stt_prepare.run_stt_prepare(
+        stt_prepare.SttPrepareRequest(
+            data=data, output_dir=tmp_path / "p", base_model="openai/whisper-tiny"
+        )
+    )
+    detail = " ".join(c.detail for c in result.checks.checks)
+    assert result.outcome is not Outcome.PASSED and "prompt" in detail
+
+
+def test_prepare_names_every_clip_it_cannot_read_and_hints_at_ffmpeg(tmp_path):
+    data = write_rows(tmp_path, 6)
+    write_wav(tmp_path / "clips" / "c1.wav", 3000, rate=44100)
+    write_wav(tmp_path / "clips" / "c4.wav", 3000, channels=2)
+    result = stt_prepare.run_stt_prepare(
+        stt_prepare.SttPrepareRequest(
+            data=data, output_dir=tmp_path / "p", base_model="openai/whisper-tiny"
+        )
+    )
+    detail = " ".join(c.detail for c in result.checks.checks)
+    assert "c1.wav" in detail and "c4.wav" in detail and "ffmpeg" in detail
+    assert not (tmp_path / "p" / "split.json").exists()
+
+
+def test_prepare_refuses_an_unknown_language(tmp_path):
+    data = write_rows(tmp_path, 4, language="xx")
+    result = stt_prepare.run_stt_prepare(
+        stt_prepare.SttPrepareRequest(
+            data=data, output_dir=tmp_path / "p", base_model="openai/whisper-tiny"
+        )
+    )
+    assert result.outcome is not Outcome.PASSED
+    assert "xx" in " ".join(c.detail for c in result.checks.checks)
+
+
+def test_prepare_refuses_a_base_model_that_is_not_a_whisper(tmp_path):
+    data = write_rows(tmp_path, 4)
+    result = stt_prepare.run_stt_prepare(
+        stt_prepare.SttPrepareRequest(
+            data=data, output_dir=tmp_path / "p", base_model="google/gemma-3-270m-it"
+        )
+    )
+    assert result.outcome is Outcome.UNCHECKED
+
+
+# --- a fake toolchain ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeSttToolchain:
+    """Stands in for `envs.StageEnv.run`: the device probe, then whichever stage script ran."""
+
+    probe_device: str | None = "cuda"
+    returncode: int = 0
+    stderr: str = ""
+    # Called with (script name, spec) and returns the result the script writes, or None.
+    answer: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None
+    specs: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
+        if len(args) >= 2 and args[1] == "-c":
+            fields = (
+                {"cuda_build": "12.8", "device_count": 1} if self.probe_device == "cuda" else {}
+            )
+            return subprocess.CompletedProcess(
+                args, 0, probe_answer(self.probe_device, **fields) + "\n", ""
+            )
+        script = Path(args[1]).name
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        self.specs.append((script, spec))
+        result = self.answer(script, spec) if self.answer else None
+        if result is not None:
+            Path(spec["result_out"]).write_text(json.dumps(result), encoding="utf-8")
+        return subprocess.CompletedProcess(args, self.returncode, "", self.stderr)
+
+
+@pytest.fixture
+def toolchain(monkeypatch, tmp_path) -> FakeSttToolchain:
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    monkeypatch.delenv("LITETUNE_DEVICE", raising=False)
+
+    def fake_provision(self, events=None, force: bool = False) -> Path:
+        mark_provisioned(self)
+        return self.path
+
+    fake = FakeSttToolchain()
+    monkeypatch.setattr(envs.StageEnv, "provision", fake_provision)
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    return fake
+
+
+MODEL_FILES = {
+    "config.json": json.dumps({"model_type": "whisper", "num_mel_bins": 80}),
+    "model.safetensors": "weights",
+    "tokenizer.json": "{}",
+    "generation_config.json": "{}",
+}
+
+
+def trained(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+    if script != stt_tune.SCRIPT_NAME:
+        return None
+    out = Path(spec["model_out"])
+    out.mkdir(parents=True)
+    for name, text in MODEL_FILES.items():
+        (out / name).write_text(text)
+    return {
+        "stage": "done",
+        "versions": {"torch": "2.15.0"},
+        "language": "sw",
+        "languages": {"sw": len(spec["train"])},
+        "detected": None,
+        "loss": {"first": 2.5, "last": 0.5, "last_20_mean": 0.7},
+        "changed_tensors": 64,
+        "train_seconds": 3.0,
+    }
+
+
+def tune(tmp_path: Path, **kw: Any) -> stt_tune.SttTuneResult:
+    if not (tmp_path / "prep" / "split.json").exists():
+        assert prepare(tmp_path).outcome is Outcome.PASSED
+    request = stt_tune.SttTuneRequest(
+        data=tmp_path / "prep" / "split.json", output_dir=tmp_path / "tune", **kw
+    )
+    return stt_tune.run_stt_tune(request)
+
+
+# --- tune ----------------------------------------------------------------------------------------
+
+
+def test_tune_writes_the_merged_checkpoint_and_its_record(toolchain, tmp_path):
+    toolchain.answer = trained
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    record = json.loads((tmp_path / "tune" / "litetune.json").read_text())
+    assert record["direction"] == "stt" and record["language"] == "sw"
+    assert record["base_revision"] == stt_dataset.MODELS["openai/whisper-tiny"]
+    assert set(record["files"]) == set(MODEL_FILES)
+    assert stt_dataset.is_stt_model(tmp_path / "tune")
+    assert stt_dataset.checkpoint_dir(tmp_path / "tune") == tmp_path / "tune" / "model"
+    assert (tmp_path / "tune" / "tune.json").is_file()
+
+
+def test_tune_hands_the_script_the_defaults_and_the_steps(toolchain, tmp_path):
+    toolchain.answer = trained
+    result = tune(tmp_path)
+    script, spec = toolchain.specs[-1]
+    assert script == stt_tune.SCRIPT_NAME
+    assert spec["method"] == "lora" and spec["lora_rank"] == 32 and spec["lora_alpha"] == 64
+    assert spec["learning_rate"] == 1e-3 and spec["batch_size"] == 16
+    assert spec["steps"] == result.steps == stt_tune.plan_steps(5.0, 32, 16) == 10
+    assert spec["device"] == "cuda"
+    assert all(Path(r["audio"]).is_file() for r in spec["train"])
+
+
+def test_full_tuning_takes_its_own_rate_and_no_lora(toolchain, tmp_path):
+    toolchain.answer = trained
+    tune(tmp_path, method="full")
+    spec = toolchain.specs[-1][1]
+    assert spec["learning_rate"] == 1e-5 and spec["lora_rank"] is None
+
+
+def test_a_transcript_too_long_fails_the_rows_check(toolchain, tmp_path):
+    toolchain.returncode = stt_tune.REFUSED_EXIT
+    toolchain.answer = lambda s, spec: {
+        "stage": "data",
+        "refused": "row-000003 (140 tokens)",
+        "refused_check": "rows",
+    }
+    result = tune(tmp_path)
+    failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert [c.name for c in failed] == [stt_tune.ROWS_CHECK]
+    assert not (tmp_path / "tune" / "model").exists()
+    assert (tmp_path / "tune" / "train.log").is_file()
+
+
+def test_a_killed_run_is_could_not_check(toolchain, tmp_path):
+    toolchain.returncode = -9
+    toolchain.answer = lambda s, spec: {"stage": "train"}
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    assert not (tmp_path / "tune" / "model").exists()
+
+
+def test_a_run_that_ends_before_saving_keeps_nothing(toolchain, tmp_path):
+    toolchain.answer = lambda s, spec: {"stage": "train"}
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.UNCHECKED
+    assert not (tmp_path / "tune" / "litetune.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("kw", "said"),
+    [
+        ({"method": "qlora"}, "--method"),
+        ({"method": "full", "lora_rank": 8}, "--lora-rank"),
+        ({"batch_size": 0}, "--batch-size"),
+        ({"epochs": float("nan")}, "--epochs"),
+        ({"model": "google/gemma-3-270m-it"}, "Whisper"),
+    ],
+)
+def test_tune_refuses_a_request_it_cannot_run(tmp_path, kw, said):
+    with pytest.raises(stt_tune.SttTuneError, match=said):
+        stt_tune.SttTuneRequest(data=tmp_path / "s.json", output_dir=tmp_path / "t", **kw)
+
+
+def test_the_training_script_compiles():
+    compile(stt_tune._TRAIN_SCRIPT, "stt_train_script.py", "exec")
+    assert "@" not in stt_tune._TRAIN_SCRIPT.split("def write")[0].replace("@property", "")
+
+
+# --- convert litertlm -------------------------------------------------------------------------
+
+
+SIGNATURES = {
+    "encode": {"inputs": ["args_0"], "outputs": ["output_0"]},
+    "decode": {"inputs": ["args_0", "args_1", "args_2"], "outputs": ["output_0"]},
+}
+
+
+def exported(match: dict[str, Any] | None = None, fp32_diff: float = 1e-5):
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if script != stt_litert.SCRIPT_NAME:
+            return None
+        files = {}
+        for entry in spec["precisions"]:
+            Path(entry["path"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(entry["path"]).write_bytes(b"tflite " + entry["precision"].encode())
+            files[entry["precision"]] = {
+                "signatures": SIGNATURES,
+                "logits_max_abs": fp32_diff if entry["precision"] == "fp32" else 0.3,
+                "prompt_argmax_same": True,
+                "seconds": 1.0,
+            }
+        result: dict[str, Any] = {
+            "stage": "done",
+            "wrapper": {"encoder_max_abs": 5e-5, "decoder_max_abs": 4e-5},
+            "files": files,
+        }
+        if any(e["precision"] == "int4" for e in spec["precisions"]):
+            gptq = bool(spec["calibration"])
+            result["int4"] = {
+                "method": "gptq" if gptq else "round_to_nearest",
+                "clips": len(spec["calibration"]),
+                "match": match
+                if match is not None
+                else {"pairs": 65, "unmatched": [], "absent": [], "not_int4_block32": []},
+            }
+        return result
+
+    return answer
+
+
+def convert(tmp_path: Path, toolchain: FakeSttToolchain, **kw: Any) -> stt_litert.SttConvertResult:
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    return stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(tmp_path / "tune"), output_dir=tmp_path / "lit", **kw
+        )
+    )
+
+
+def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    for precision in stt_litert.PRECISIONS:
+        folder = tmp_path / "lit" / precision
+        assert (folder / "model.tflite").is_file() and (folder / "tokenizer.json").is_file()
+        assert not (folder / "config.json").exists()
+        assert stt_dataset.is_stt_litert_folder(folder)
+        assert not stt_dataset.is_stt_model(folder)
+    record = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert record["language"] == "sw" and record["format"] == "litertlm"
+    assert record["files"]["int8"]["recipe"] == stt_litert.INT8_RECIPE
+    assert record["files"]["fp16"]["storage"] == stt_litert.STORAGE["fp16"]
+
+
+def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    spec = toolchain.specs[-1][1]
+    assert len(spec["calibration"]) == 32  # every training clip: fewer than CALIBRATION_CLIPS
+    int4 = next(e for e in spec["precisions"] if e["precision"] == "int4")
+    assert any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in int4["rules"])
+
+
+def test_int4_weights_that_are_not_gptqs_fail(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported(match={"pairs": 64, "unmatched": ["proj_out"], "absent": []})
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_litert.INT4_CHECK]
+    assert not (tmp_path / "lit" / "int4").exists()
+
+
+def test_an_fp32_file_off_the_graph_fails_parity(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported(fp32_diff=0.5)
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    assert stt_litert.PARITY_CHECK in [
+        c.name for c in result.checks.checks if c.outcome is Outcome.FAILED
+    ]
+
+
+def test_a_base_without_a_split_rounds_int4_with_a_caveat(toolchain, tmp_path):
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path / "lit", recipes=("int4",)
+        )
+    )
+    check = next(c for c in result.checks.checks if c.name == stt_litert.INT4_CHECK)
+    assert check.outcome is Outcome.PASSED and check.caveat
+    spec = toolchain.specs[-1][1]
+    assert spec["revision"] == stt_dataset.MODELS["openai/whisper-tiny"]
+    assert spec["calibration"] == []
+
+
+def test_wrong_signatures_fail(toolchain, tmp_path):
+    check = stt_litert._signature_check("fp16", {"signatures": {"serving_default": {}}})
+    assert check.outcome is Outcome.FAILED
+    assert stt_litert._signature_check("fp16", {}).outcome is Outcome.UNCHECKED
+
+
+def test_convert_refuses_an_unknown_precision(tmp_path):
+    with pytest.raises(stt_litert.SttConvertError, match="int2"):
+        stt_litert.SttConvertRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path, recipes=("int2",)
+        )
+
+
+def test_the_export_script_compiles():
+    compile(stt_litert._EXPORT_SCRIPT, "stt_export_script.py", "exec")
+
+
+def test_the_app_mask_is_causal_and_masks_padding():
+    import types
+
+    np = pytest.importorskip("numpy")
+    scope: dict[str, Any] = {"__file__": "stt_export_script.py"}
+    exec(stt_litert._EXPORT_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+    m = scope["app_mask"](types.SimpleNamespace(full=np.full), 4)[0, 0]
+    assert m[0, 0] == 0 and m[0, 1] < -1e8
+    assert (m[3, :4] == 0).all() and m[3, 4] < -1e8
+    assert (m[10, :4] == 0).all() and (m[10, 4:] < -1e8).all()
+
+
+# --- convert onnx ------------------------------------------------------------------------------
+
+
+def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignore[assignment]
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if script != stt_onnx.SCRIPT_NAME:
+            return None
+        builds, folders = {}, {}
+        for v in spec["variants"]:
+            ok = v["name"] not in fail
+            if ok:
+                Path(v["path"]).mkdir(parents=True)
+                (Path(v["path"]) / "genai_config.json").write_text("{}")
+                (Path(v["path"]) / "tokenizer.json").write_text("{}")
+            builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
+            if ok and v["provider"] == "cpu":
+                folders[v["name"]] = {"tokens": [1, 2], "same": probe_same}
+        return {
+            "stage": "done",
+            "builds": builds,
+            "probe": {"reference": [1, 2], "folders": folders},
+        }
+
+    return answer
+
+
+def test_convert_onnx_writes_a_folder_per_provider_and_precision(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = built()
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "onnx")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert len(result.folders) == 12
+    assert stt_dataset.is_stt_onnx_folder(tmp_path / "onnx" / "cpu-int4")
+    spec = toolchain.specs[-1][1]
+    int4 = next(v for v in spec["variants"] if v["name"] == "cpu-int4")
+    assert int4["options"] == ["--extra_options", "algo_config=k_quant_last"]
+    assert spec["probe_clip"] is not None
+
+
+def test_an_fp32_folder_that_decodes_otherwise_fails(toolchain, tmp_path):
+    toolchain.answer = built(probe_same=False)
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path / "onnx", providers=("cpu",)
+        )
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_onnx.PROBE_CHECK.format(variant="cpu-fp32")]
+    assert not (tmp_path / "onnx" / "cpu-int8").exists()
+
+
+def test_a_build_that_fails_is_named(toolchain, tmp_path):
+    toolchain.answer = built(fail={"cuda-fp16"})
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_onnx.BUILD_CHECK.format(variant="cuda-fp16")]
+
+
+def test_the_onnx_script_compiles():
+    compile(stt_onnx._ONNX_SCRIPT, "stt_onnx_script.py", "exec")
+
+
+# --- verify --------------------------------------------------------------------------------------
+
+
+TOKENIZER = {
+    "added_tokens": [
+        {"id": 50257, "content": "<|endoftext|>"},
+        {"id": 50258, "content": "<|startoftranscript|>"},
+        {"id": 50318, "content": "<|sw|>"},
+        {"id": 50359, "content": "<|transcribe|>"},
+        {"id": 50363, "content": "<|notimestamps|>"},
+    ],
+    "model": {"vocab": {"Ġ": 220}},
+}
+
+
+def converted_folder(tmp_path: Path, tuned: Path) -> Path:
+    root = tmp_path / "lit"
+    (root / "int8").mkdir(parents=True)
+    (root / "int8" / "model.tflite").write_bytes(b"x")
+    (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    (root / "convert.json").write_text(
+        json.dumps(
+            {"direction": "stt", "format": "litertlm", "language": "sw", "model": str(tuned)}
+        )
+    )
+    return root / "int8"
+
+
+def decoded(candidate_ids: Callable[[int], list[int]], text: Callable[[list[int]], str]):
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if script == "candidate.py":
+            rows = {
+                r["id"]: {"ids": candidate_ids(i), "capped": False}
+                for i, r in enumerate(spec["rows"])
+            }
+            return {"stage": "done", "rows": rows, "runtime": {"accelerator": spec.get("backend")}}
+        if script == "reference.py":
+            sides = {}
+            for side in spec["sides"]:
+                sides[side["name"]] = {
+                    r["id"]: {"ids": [7], "capped": False, "text": "habari"} for r in spec["rows"]
+                }
+            texts = {k: text(v) for k, v in spec["decode"].items()}
+            return {"stage": "done", "sides": sides, "texts": texts}
+        return None
+
+    return answer
+
+
+def verify(tmp_path: Path, toolchain: FakeSttToolchain, **kw: Any) -> stt_verify.SttVerifyRun:
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    return stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"), **kw)
+    )
+
+
+def test_special_ids_come_from_the_folders_tokenizer(tmp_path):
+    (tmp_path / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    ids = stt_verify.special_ids(tmp_path, "sw")
+    assert ids == {"prompt": [50258, 50318, 50359, 50363], "end": 50257, "space": 220}
+    with pytest.raises(stt_verify.SttVerifyError, match="<|fr|>"):
+        stt_verify.special_ids(tmp_path, "fr")
+
+
+def test_verify_scores_both_sides_on_the_held_out_clips(toolchain, tmp_path):
+    folder_answer = decoded(lambda i: [7], lambda ids: "habari")
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = folder_answer
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune"), max_conversion_cost=0.05
+        )
+    )
+    assert run.status == "passed", run.manifest
+    m = run.manifest["metrics"]
+    assert m["reference"]["rows"] == 8 and m["candidate"]["wer"] == m["reference"]["wer"]
+    assert m["candidate"]["rows_identical_to_reference"] == 8
+    cost = run.manifest["conversion_cost"]
+    assert cost["difference"] == 0 and cost["rows_differing"] == 0
+    script, spec = toolchain.specs[-2]
+    assert script == "candidate.py" and spec["ids"]["prompt"][1] == 50318
+
+
+def test_a_resolved_cost_fails_the_gate_and_warns(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [9], lambda ids: "kwaheri sana")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune"), max_conversion_cost=0.05
+        )
+    )
+    assert run.status == "failed_gate"
+    assert any(str(t).startswith("conversion cost resolved") for t in run.manifest["limitations"])
+    assert any("⚠" in line for line in stt_verify.summarise(run.manifest))
+
+
+def test_without_a_threshold_a_measured_cost_passes_and_still_warns(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [9], lambda ids: "kwaheri")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"))
+    )
+    assert run.status == "passed"
+    assert run.manifest["gate"]["outcome"] == "unchecked"
+    assert any(str(t).startswith("conversion cost resolved") for t in run.manifest["limitations"])
+
+
+def test_with_base_decodes_the_untuned_checkpoint_too(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"), with_base=True)
+    )
+    sides = toolchain.specs[-1][1]["sides"]
+    assert [s["name"] for s in sides] == ["reference", "base"]
+    assert sides[1]["model"] == "openai/whisper-tiny"
+    assert run.manifest["tuning_gain"] is not None
+
+
+def test_a_candidate_the_gpu_refuses_is_could_not_check(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.returncode = 3
+    toolchain.answer = lambda s, spec: {"stage": "load", "refused": "LiteRT could not compile"}
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"), backend="gpu")
+    )
+    assert run.status == "failed_harness"
+    assert "could not compile" in json.dumps(run.manifest["checks"])
+
+
+def test_the_gate_reads_the_interval():
+    cost = stt_dataset.PairedDifference(0.3, 0.32, 0.02, 0.01, 0.03, 100, 10)
+    assert stt_verify.gate(cost, 0.005)[0] == "failed_gate"
+    assert stt_verify.gate(cost, 0.05)[0] == "passed"
+    assert stt_verify.gate(cost, 0.02)[0] == "inconclusive"
+
+
+def test_the_verify_scripts_compile():
+    for source in (stt_verify.LITERT_SCRIPT, stt_verify.ONNX_SCRIPT, stt_verify.REFERENCE_SCRIPT):
+        compile(source, "script.py", "exec")
+
+
+def test_the_decode_step_suppresses_as_the_app_does():
+    np = pytest.importorskip("numpy")
+    scope: dict[str, Any] = {}
+    exec(stt_verify.REFERENCE_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+    ids = {"prompt": [1, 2], "end": 5, "space": 3}
+    logits = np.array([0, 0, 0, 9, 0, 8, 0, 10], np.float32)
+    assert scope["step"](np, logits, False, ids) == 3  # 7, above <|endoftext|>, suppressed
+    assert scope["step"](np, logits, True, ids) in (0, 1, 2, 4)  # Ġ and the end too at step 0
+
+
+# --- the CLI ---------------------------------------------------------------------------------
+
+
+def test_prepare_with_a_whisper_base_model_is_the_speech_path(tmp_path, capsys):
+    data = write_rows(tmp_path, 40)
+    code = main(
+        [
+            "prepare",
+            "--data",
+            str(data),
+            "--base-model",
+            "openai/whisper-tiny",
+            "--output-dir",
+            str(tmp_path / "p"),
+            "--heldout-size",
+            "8",
+            "--min-heldout-examples",
+            "4",
+        ]
+    )
+    assert code == 0, capsys.readouterr()
+    assert stt_dataset.is_stt_split(tmp_path / "p" / "split.json")
+
+
+def test_prepare_refuses_a_text_flag_on_speech_rows(tmp_path, capsys):
+    data = write_rows(tmp_path, 4)
+    code = main(
+        [
+            "prepare",
+            "--data",
+            str(data),
+            "--base-model",
+            "openai/whisper-tiny",
+            "--output-dir",
+            str(tmp_path / "p"),
+            "--context-length",
+            "512",
+        ]
+    )
+    assert code == 4
+    assert "--context-length" in capsys.readouterr().err
+
+
+def test_tune_on_a_speech_split_refuses_an_llm_flag(toolchain, tmp_path, capsys):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    code = main(
+        [
+            "tune",
+            "--model",
+            "openai/whisper-tiny",
+            "--data",
+            str(tmp_path / "prep" / "split.json"),
+            "--output-dir",
+            str(tmp_path / "t"),
+            "--dtype",
+            "bfloat16",
+        ]
+    )
+    assert code == 4 and "--dtype" in capsys.readouterr().err
+
+
+def test_tune_on_a_speech_split_runs_the_whisper_path(toolchain, tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained
+    code = main(
+        [
+            "tune",
+            "--model",
+            "openai/whisper-tiny",
+            "--data",
+            str(tmp_path / "prep" / "split.json"),
+            "--output-dir",
+            str(tmp_path / "t"),
+            "--epochs",
+            "1",
+        ]
+    )
+    assert code == 0
+    assert toolchain.specs[-1][1]["steps"] == 2
+
+
+def test_convert_of_a_whisper_refuses_an_llm_flag(tmp_path, capsys):
+    code = main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            "openai/whisper-tiny",
+            "--output-dir",
+            str(tmp_path / "c"),
+            "--base-model",
+            "x/y",
+        ]
+    )
+    assert code == 4 and "--base-model" in capsys.readouterr().err
+
+
+def test_verify_takes_wer_as_its_scorer():
+    args = build_parser().parse_args(
+        ["verify", "--model", "m", "--reference", "r", "--data", "d", "--scorer", "wer"]
+    )
+    assert args.scorer == "wer"
+
+
+def test_fp16_rules_keep_the_embedding_table_int8() -> None:
+    rules = stt_litert.precision_rules("fp16", gptq=False)
+    ops = [r["operation"] for r in rules]
+    assert ops.count("EMBEDDING_LOOKUP") == 1
+    emb = next(r for r in rules if r["operation"] == "EMBEDDING_LOOKUP")
+    assert emb["op_config"]["weight_tensor_config"]["num_bits"] == 8
+    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
+    assert fc and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 16 for r in fc)
+    assert stt_litert.precision_rules("int8", gptq=False) == "dynamic_wi8_afp32"
+
+
+def test_every_precision_names_what_its_file_stores() -> None:
+    assert set(stt_litert.STORAGE) == set(stt_litert.PRECISIONS)
+    assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, int8 embedding table")

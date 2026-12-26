@@ -34,7 +34,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import calibration, envs, jsonfile, models, structured, verify_rows
+from litetune import calibration, envs, jsonfile, models, structured, stt_dataset, verify_rows
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
@@ -162,6 +162,7 @@ from litetune.recipes import DEFINED_RECIPES, readback_recipe
 from litetune.recipes import tuned as recipe_tuned
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.storage import hash_file
+from litetune.stt_dataset import SCORER as STT_SCORER
 from litetune.towers import TOWER_SECTIONS, TowersError, add_towers, drop_towers
 from litetune.towers import summarise as summarise_towers
 from litetune.tune import (
@@ -219,6 +220,9 @@ REFUSALS = (
     # A VLA (LeRobot) dataset, split, policy or export litetune cannot use, or an LLM flag
     # given on that path (`vla_dataset.VlaError` and its subclasses in vla_*.py).
     VlaError,
+    # A speech split, checkpoint or folder litetune cannot use, or a text flag given on that
+    # path (`stt_dataset.SttError` and its subclasses in stt_*.py).
+    stt_dataset.SttError,
     NoRecipesRequested,
     BundleError,
     TuneError,
@@ -505,7 +509,9 @@ def _add_verify(sub) -> None:
     verify.add_argument(
         "--scorer",
         # `json-schema` is chosen by rows that give a `schema`, never by this flag.
-        choices=sorted({*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER}),
+        choices=sorted(
+            {*(name for name in SCORERS if name != structured.SCORER), VLA_SCORER, STT_SCORER}
+        ),
         help=(
             "what counts as correct. Without it, verify chooses from what it is given: rows "
             "whose targets are calls (objects with a 'name') are scored tool-call, rows whose "
@@ -1753,7 +1759,59 @@ def _report(payload: dict[str, Any], render: Callable[[], Sequence[str]], as_jso
 # ---------------------------------------------------------------------------
 
 
+# `verify`'s flags a Whisper run does not read: recorded as not applied, as the VLA path does.
+_NOT_FOR_STT_VERIFY = (
+    ("prompt_mode", "--prompt-mode"),
+    ("contract", "--contract"),
+    ("declarations", "--declarations"),
+    ("calibration", "--calibration"),
+    ("float_twin", "--float-twin"),
+    ("lora_file", "--lora-file"),
+    ("train_data", "--train-data"),
+    ("base_litertlm", "--base-litertlm"),
+    ("max_tokens", "--max-tokens"),
+)
+
+
+def _verify_stt(args: argparse.Namespace) -> int:
+    """`verify` of a converted Whisper against its checkpoint (`stt_verify`), chosen by what
+    --model and --reference are, not by a flag."""
+    from litetune import stt_verify
+
+    if args.scorer not in (None, stt_verify.SCORER):
+        raise stt_verify.SttVerifyError(
+            f"--scorer {args.scorer}: a Whisper's transcripts are scored by {stt_verify.SCORER}"
+        )
+    if args.reference_role != ReferenceRole.FLOAT_TWIN.value:
+        raise stt_verify.SttVerifyError(
+            "--reference-role: a Whisper run compares the file with the checkpoint it was "
+            "converted from (float_twin)"
+        )
+    request = stt_verify.SttVerifyRequest(
+        model=args.model,
+        reference=args.reference,
+        data=args.data,
+        backend=args.backend,
+        limit=args.limit,
+        max_conversion_cost=args.max_conversion_cost,
+        with_base=args.with_base,
+        threads=args.threads,
+        dump_rows=args.dump_rows,
+        not_applicable=tuple(
+            flag for name, flag in _NOT_FOR_STT_VERIFY if getattr(args, name, None) is not None
+        ),
+    )
+    run = stt_verify.run_stt_verify(request, _stream())
+    code = EXIT_CODES[Status(run.status)]
+    delivered = _report(run.manifest, lambda: stt_verify.summarise(run.manifest), args.json)
+    return code if delivered else EXIT_CODES[Status.ERROR]
+
+
 def _verify(args: argparse.Namespace) -> int:
+    from litetune import stt_verify
+
+    if stt_verify.is_stt_run(args.model, args.reference):
+        return _verify_stt(args)
     events = _stream()
     request = VerifyRequest(
         model=args.model,
@@ -2116,6 +2174,8 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
 def _prepare(args: argparse.Namespace) -> int:
     if looks_like_lerobot_dataset(args.data):
         return _prepare_vla(args)
+    if args.base_model is not None and stt_dataset.is_stt_model(args.base_model):
+        return _prepare_stt(args)
     events = _stream()
     counter = _token_counter(args)
     request = PrepareRequest(
@@ -2179,6 +2239,46 @@ def _prepare_vla(args: argparse.Namespace) -> int:
     )
     result = vla_prepare.run_vla_prepare(request, _stream())
     if not _report(result.as_dict(), lambda: vla_prepare.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _prepare_stt(args: argparse.Namespace) -> int:
+    """`prepare --base-model <Whisper>`: speech rows split by group or clip (`stt_prepare`).
+
+    Chosen by the base model, not by a flag. The text-only flags are refused by name.
+    """
+    from litetune import stt_prepare
+
+    given = [
+        flag
+        for name, flag in (
+            ("context_length", "--context-length"),
+            ("tokenizer", "--tokenizer"),
+            ("tokenizer_revision", "--tokenizer-revision"),
+            ("declarations", "--declarations"),
+            ("questions", "--questions"),
+            ("calibration_fraction", "--calibration-fraction"),
+            ("calibration_size", "--calibration-size"),
+        )
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise stt_dataset.SttError(
+            f"{', '.join(given)}: --base-model is a Whisper, which takes speech rows; "
+            "these flags apply to text rows only"
+        )
+    request = stt_prepare.SttPrepareRequest(
+        data=args.data,
+        output_dir=args.output_dir,
+        base_model=args.base_model,
+        seed=args.seed,
+        heldout_fraction=args.heldout_fraction,
+        heldout_size=args.heldout_size,
+        min_heldout_examples=args.min_heldout_examples,
+    )
+    result = stt_prepare.run_stt_prepare(request, _stream())
+    if not _report(result.as_dict(), lambda: stt_prepare.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2287,6 +2387,8 @@ def _tune(args: argparse.Namespace) -> int:
         return _tune_embedding(args)
     if args.data is not None and is_vla_split(args.data):
         return _tune_vla(args)
+    if args.data is not None and stt_dataset.is_stt_split(args.data):
+        return _tune_stt(args)
     if args.heldout is not None:
         raise TuneError(f"--heldout is read only with --model {EMBEDDING_MODEL}")
     if args.tasks is not None:
@@ -2533,6 +2635,48 @@ def _tune_vla(args: argparse.Namespace) -> int:
         events.artifact(str(report), name="tune.json")
     if not _report(
         jsonfile.finite(result.as_dict()), lambda: vla_tune.summarise(result), args.json
+    ):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _tune_stt(args: argparse.Namespace) -> int:
+    """`tune --data <speech split.json>`: a Whisper checkpoint trained and merged (`stt_tune`).
+
+    Chosen by the split prepare wrote, not by a flag. Every flag this path does not read is
+    refused by name rather than ignored.
+    """
+    from litetune import stt_tune
+
+    given = [
+        flag
+        for name, flag in stt_tune.OTHER_FLAGS
+        if getattr(args, name, None) not in (None, False)
+    ]
+    if given:
+        raise stt_tune.SttTuneError(
+            f"{', '.join(given)}: --data is a speech split, which trains a Whisper checkpoint; "
+            "these flags apply to the LLM path only"
+        )
+    request = stt_tune.SttTuneRequest(
+        model=args.model,
+        data=args.data,
+        output_dir=args.output_dir,
+        method=args.method or stt_tune.DEFAULT_METHOD,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        seed=args.seed,
+        revision=args.revision,
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_tune.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    events = _stream()
+    result = stt_tune.run_stt_tune(request, events)
+    if not _report(
+        jsonfile.finite(result.as_dict()), lambda: stt_tune.summarise(result), args.json
     ):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
@@ -2798,6 +2942,8 @@ def _convert_onnx(args: argparse.Namespace) -> int:
     graph per recipe (`vla_convert`). Its parser takes none of `convert litertlm`'s flags."""
     if is_vla_policy(Path(args.model)):
         return _convert_vla_onnx(args)
+    if stt_dataset.is_stt_model(args.model):
+        return _convert_stt_onnx(args)
     request = OnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -2809,6 +2955,34 @@ def _convert_onnx(args: argparse.Namespace) -> int:
     )
     result = run_onnx_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: summarise_onnx(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_stt_onnx(args: argparse.Namespace) -> int:
+    """`convert onnx --model <Whisper>`: one onnxruntime-genai Whisper folder per provider and
+    precision (`stt_onnx`), chosen by what the checkpoint is, not by a flag."""
+    from litetune import stt_onnx
+
+    given = [
+        flag
+        for name, flag in (("base_model", "--base-model"), ("train_metrics", "--train-metrics"))
+        if getattr(args, name) is not None
+    ]
+    if given:
+        raise stt_onnx.SttOnnxError(
+            f"{', '.join(given)}: {args.model} is a Whisper, which records its own base; "
+            "these flags apply to LLM checkpoints only"
+        )
+    request = stt_onnx.SttOnnxRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_onnx.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = stt_onnx.run_stt_onnx(request, events=_stream())
+    if not _report(result.as_dict(), lambda: stt_onnx.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 
@@ -2927,6 +3101,35 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
+def _convert_stt_litert(args: argparse.Namespace) -> int:
+    """`convert litertlm --model <Whisper>`: one `.tflite` per precision (`stt_litert`),
+    chosen by what the checkpoint is, not by a flag."""
+    from litetune import stt_litert
+
+    given = [
+        flag
+        for name, flag in (*_NOT_FOR_VLA_LITERT, ("npu", "--npu"))
+        if getattr(args, name, None) is not None and getattr(args, name) not in ([], False)
+    ]
+    if given:
+        raise stt_litert.SttConvertError(
+            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export reads only "
+            "--recipe, --output-dir, --calibration-data, --timeout-s and --no-provision"
+        )
+    request = stt_litert.SttConvertRequest(
+        model=args.model,
+        output_dir=args.output_dir,
+        recipes=tuple(args.recipe or ()),
+        calibration_data=args.calibration_data,
+        timeout_s=args.timeout_s if args.timeout_s is not None else stt_litert.DEFAULT_TIMEOUT_S,
+        auto_provision=not args.no_provision,
+    )
+    result = stt_litert.run_stt_convert(request, events=_stream())
+    if not _report(result.as_dict(), lambda: stt_litert.summarise(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
 def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
     """`convert litertlm --npu` of a VLA policy: the policy compiled per SoC, nothing else."""
     from litetune import vla_npu
@@ -2982,6 +3185,8 @@ def _convert(args: argparse.Namespace) -> int:
         raise EmbeddingExportError(tuned_problem)
     if is_vla_policy(Path(args.model)):
         return _convert_vla_litert(args)
+    if stt_dataset.is_stt_model(args.model):
+        return _convert_stt_litert(args)
     if args.lora_slot_targets is not None and args.lora_slots is None:
         # Refused rather than ignored: a plain convert or `--for-base` would
         # otherwise run as if the MLP slots had been asked for and not given.
