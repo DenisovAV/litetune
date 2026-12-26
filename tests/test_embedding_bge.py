@@ -98,12 +98,14 @@ def test_bge_is_exported_and_embeddinggemma_2_is_grafted():
 # ---------------------------------------------------------------------------
 
 # sha256 of what origin/main at 85a253a0 gave for EmbeddingGemma 2 (`_golden`): the spec of one
-# request (json, sorted keys), the text training script, the recipe and the request's as_dict.
+# request (json, sorted keys), the text training script, the recipe and the request's as_dict
+# without its "environment", whose identity hashes the running interpreter's version
+# (`StageEnv.identity`); that entry is checked against EMBED_TRAIN itself.
 MAIN_EG2 = {
     "spec": "bf8ddf40aa0e3c8e2f97da2b7967e77d9d242ab81e0d1627f77598da260c1cae",
     "script": "1cc5b2edf1370c9e265a0a013cb02d9479bf9fb004a5356378c988083429b712",
     "recipe": "e08db19ab4d1d8ed60b748a5276f2c171d8b44d1b8a5cd29d237b66c6dae0612",
-    "as_dict": "e1ab32d22701d7f35ea532e1553fd2d7d7af1a3c31deb4133b144b9902b66e4c",
+    "as_dict": "d052cfc5c99792294ccc9fea829e6c09ea770378d3bd607cb8d7e7ad0d3504f0",
 }
 
 
@@ -137,7 +139,13 @@ def test_embeddinggemma_2s_spec_script_and_recipe_are_main_s_byte_for_byte():
     assert request.text_script == ("embed_train_script.py", _EMBED_TRAIN_SCRIPT)
     assert _digest(_EMBED_TRAIN_SCRIPT) == MAIN_EG2["script"]
     assert _digest(request.recipe.as_dict()) == MAIN_EG2["recipe"]
-    assert _digest(request.as_dict()) == MAIN_EG2["as_dict"]
+    as_dict = request.as_dict()
+    assert as_dict.pop("environment") == {
+        "name": "embed-train",
+        "identity": envs.EMBED_TRAIN.identity,
+        "requirements": envs.shown_requirements(envs.EMBED_TRAIN.requirements),
+    }
+    assert _digest(as_dict) == MAIN_EG2["as_dict"]
 
 
 def test_bges_spec_is_its_own_files_on_the_same_recipe():
@@ -1090,7 +1098,7 @@ def test_a_bge_onnx_file_runs_on_onnxruntimes_cpu_provider(fake, tmp_path):
 
 
 def test_a_bge_onnx_file_runs_on_webgpu_with_the_gpu(fake, tmp_path, monkeypatch):
-    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the fakes' GPU readings are macOS's
     fake.gpu_device = GPU_WORKED
     s = _onnx_folder(tmp_path, fake)
     result = _verify(s, backend="gpu")
@@ -2151,7 +2159,7 @@ def test_the_onnx_engine_refuses_a_text_past_the_files_limit_before_any_session(
 
 
 def test_a_bge_onnx_gpu_run_records_where_its_nodes_ran(fake, tmp_path, monkeypatch):
-    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the fakes' GPU readings are macOS's
     fake.gpu_device = GPU_WORKED
     s = _onnx_folder(tmp_path, fake)
     result = _verify(s, backend="gpu")
@@ -2173,7 +2181,7 @@ def test_a_bge_onnx_gpu_run_records_where_its_nodes_ran(fake, tmp_path, monkeypa
 def test_a_gpu_run_of_an_onnx_file_whose_audit_counts_no_weights_is_refused(
     fake, tmp_path, monkeypatch, ops
 ):
-    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the fakes' GPU readings are macOS's
     fake.gpu_device = GPU_WORKED
     s = _onnx_folder(tmp_path, fake)
     report = json.loads((s.model.parent / REPORT_NAME).read_text())
@@ -2184,7 +2192,7 @@ def test_a_gpu_run_of_an_onnx_file_whose_audit_counts_no_weights_is_refused(
 
 
 def test_a_gpu_run_of_an_untied_onnx_file_is_refused(fake, tmp_path, monkeypatch):
-    monkeypatch.setattr(embedding_verify, "gpu_read_here", lambda: True)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the fakes' GPU readings are macOS's
     fake.gpu_device = GPU_WORKED
     result = _verify(_bge_setup(tmp_path, "onnx"), backend="gpu")
     assert result.status is Status.FAILED_HARNESS and fake.runs == []
