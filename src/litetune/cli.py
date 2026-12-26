@@ -938,7 +938,8 @@ def _add_tune(sub) -> None:
         "--method",
         choices=list(METHODS),
         help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
-        "--adapter-targets; lora on CUDA holds the base in 4 bits (QLoRA) per --quantized-base",
+        "--adapter-targets; lora on CUDA or a Mac's GPU holds the base in 4 bits (QLoRA) per "
+        "--quantized-base",
     )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(
@@ -1016,10 +1017,11 @@ def _add_tune(sub) -> None:
         "--quantized-base",
         choices=QUANTIZED_BASE_CHOICES,
         help=(
-            "with --method lora on CUDA: hold the frozen base in 4 bits (NF4, as QLoRA does) "
-            "while the adapter trains. auto, the default, does so only when the base's bfloat16 "
-            "weights do not fit the GPU; nf4 always, for a base that fits and runs out of memory "
-            "on long rows; none never. Measured where both fit, 4 bits scored lower"
+            "with --method lora on CUDA or a Mac's GPU: hold the frozen base in 4 bits (NF4, as "
+            "QLoRA does) while the adapter trains. auto, the default, does so only when the "
+            "base's weights do not fit the GPU in the dtype the run trains in (on a Mac, "
+            "Metal's recommended working set); nf4 always, for a base that fits and runs out of "
+            "memory on long rows; none never. Measured where both fit, 4 bits scored lower"
         ),
     )
     tune.add_argument(

@@ -29,7 +29,7 @@ import logging
 import re
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from litetune.envs import StageEnv, redact_text
@@ -59,6 +59,9 @@ QUANTIZATION: dict[str, Any] = {
 LEAST_WORKING_BYTES = 1 << 30
 
 BFLOAT16_BYTES = 2
+# What a parameter of the base takes in the dtype a run that keeps it whole trains in:
+# bfloat16 on CUDA, and on mps whatever `tune` decides there (float32 unless declared).
+PLAIN_BYTES = {"bfloat16": BFLOAT16_BYTES, "float32": 4}
 # A parameter of a 4-bit linear layer, with its share of the block scales: one for
 # 64 parameters, themselves quantized to 8 bits with a float32 pair for 256 of them
 # (the QLoRA paper's double quantization, 0.127 bits a parameter).
@@ -69,6 +72,33 @@ NF4_BYTES = (4 + 0.127) / 8
 UNQUANTIZED_BYTES = 4
 
 SIZE_PROBE_TIMEOUT_S = 180
+
+# The memory a base is measured against on Apple's GPU (mps): Metal's recommended
+# working set, `torch.mps.recommended_max_memory()`. Read in pytorch/pytorch at tag
+# v2.15.0, the torch `envs.TRAIN` pins:
+#
+# - torch/mps/__init__.py:130-137: `recommended_max_memory()` returns
+#   `device.recommendedMaxWorkingSetSize`; aten/src/ATen/mps/MPSAllocator.h:484-486,
+#   `max_device_size()`, is the same call.
+# - aten/src/ATen/mps/MPSAllocator.mm:37-40 reads PYTORCH_MPS_HIGH_WATERMARK_RATIO
+#   (default 1.7, MPSAllocator.h:400), and :110-113 sets the hard limit to that ratio
+#   times `max_device_size()`.
+# - MPSAllocator.mm:138 and :333-334 refuse an allocation once
+#   `current_allocated_size()` plus the request is past the limit, and
+#   MPSAllocator.h:489-491 makes that `[m_device currentAllocatedSize]`: everything
+#   Metal holds for the process, cached blocks and MPS's own buffers included, which
+#   is what `torch.mps.driver_allocated_memory()` reports (MPSAllocator.h:380-382).
+#
+# litetune sets the ratio itself for every run on mps, at budget / R with the budget
+# never above R (`devices.mps_memory_policy`), so R is the most a run's tensors can
+# ever hold there unless the operator sets the ratio higher. That makes it what CUDA's
+# total memory is to this decision: a fixed property of the machine, where the
+# budget a run is given moves with what else is running (`decide` says why that must
+# not choose the base). The GPU's memory is the machine's memory: R is a share of it
+# (MPSAllocator.h:483 calls it "typically 75%"; 55,662,788,608 bytes of a 64 GiB Mac
+# mini's 68,719,476,736 on 2026-12-26), and the CPU side of the process -- Python,
+# the rows, the merge's base -- is in the rest, outside Metal's count. The merge is
+# checked against the whole machine's memory (`merge_memory_warning`), as on CUDA.
 
 # Builds the model `tune` would load on torch's meta device, from its config alone,
 # and counts what 4-bit loading does to each parameter. From the model and not from
@@ -135,15 +165,25 @@ if not quantized:
                 largest = max(largest, count)
                 if "expert" in path:
                     experts += count
+def gpu_memory():
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_properties(0).total_memory, "cuda"
+    if torch.backends.mps.is_available():
+        # Metal's recommended working set: the ceiling of a run's MPS allocations under
+        # litetune's watermark (quantized_base.py, "The memory a base is measured against").
+        return torch.mps.recommended_max_memory(), "mps"
+    return None, None
+
+
+gpu_total_bytes, gpu = gpu_memory()
 print(json.dumps({
     "linear_parameters": linear,
     "other_parameters": other,
     "largest_other": largest,
     "expert_parameters": experts,
     "quantized_already": quantized,
-    "gpu_total_bytes": (
-        torch.cuda.get_device_properties(0).total_memory if torch.cuda.is_available() else None
-    ),
+    "gpu_total_bytes": gpu_total_bytes,
+    "gpu": gpu,
     "ram_bytes": ram_bytes(),
 }))
 """
@@ -162,6 +202,12 @@ class BaseSize:
     expert_parameters: int = 0
     quantized_already: bool = False
     ram_bytes: int | None = None
+    # Which GPU `gpu_total_bytes` is: "cuda", the first device's total memory, or
+    # "mps", Metal's recommended working set (above).
+    gpu: str = "cuda"
+    # The dtype the base trains in when it is not held in 4 bits: bfloat16 on CUDA,
+    # float32 by default on mps. The run's, not the probe's: `decide` sets it.
+    plain_dtype: str = COMPUTE_DTYPE
 
     @property
     def bfloat16_bytes(self) -> int:
@@ -170,6 +216,16 @@ class BaseSize:
     @property
     def needed_in_bfloat16(self) -> int:
         return self.bfloat16_bytes + LEAST_WORKING_BYTES
+
+    @property
+    def plain_bytes(self) -> int:
+        """The base's weights in `plain_dtype`."""
+        return (self.linear_parameters + self.other_parameters) * PLAIN_BYTES[self.plain_dtype]
+
+    @property
+    def needed_plain(self) -> int:
+        """The least a run that keeps the base in `plain_dtype` needs."""
+        return self.plain_bytes + LEAST_WORKING_BYTES
 
     @property
     def nf4_load_bytes(self) -> int:
@@ -197,6 +253,9 @@ class BaseSize:
             "needed_in_nf4": self.needed_in_nf4,
             "gpu_total_bytes": self.gpu_total_bytes,
             "ram_bytes": self.ram_bytes,
+            "gpu": self.gpu,
+            "plain_dtype": self.plain_dtype,
+            "needed_plain": self.needed_plain,
         }
 
 
@@ -214,13 +273,15 @@ class QuantizedBaseDecision:
     refusal: str | None = None
     # The checkpoint's own weights are quantized, and load that way.
     as_stored: bool = False
+    # What the base is held in when it is not in 4 bits.
+    plain_dtype: str = COMPUTE_DTYPE
 
     def __post_init__(self) -> None:
         if self.quantized and self.refusal is not None:
             raise ValueError("a refused run has no base to hold in 4 bits")
 
     def as_dict(self) -> dict[str, Any]:
-        loaded = NF4 if self.quantized else "as stored" if self.as_stored else COMPUTE_DTYPE
+        loaded = NF4 if self.quantized else "as stored" if self.as_stored else self.plain_dtype
         return {
             # What the base was held in; null for a run refused here, which loaded none.
             "base": None if self.refusal is not None else loaded,
@@ -236,21 +297,44 @@ def _gib(size: float) -> str:
     return f"{size / 2**30:.1f} GiB"
 
 
+def _gpu_has(size: BaseSize) -> str:
+    """What the GPU offers the base, in the words of the GPU it is."""
+    if size.gpu == "mps":
+        return f"Metal recommends at most {_gib(size.gpu_total_bytes)} for this Mac's GPU"
+    return f"this GPU has {_gib(size.gpu_total_bytes)}"
+
+
 def decide(
-    asked: str, size: BaseSize | None, unknown: str = "", resumed: bool | None = None
+    asked: str,
+    size: BaseSize | None,
+    unknown: str = "",
+    resumed: bool | None = None,
+    plain_dtype: str = COMPUTE_DTYPE,
 ) -> QuantizedBaseDecision:
-    """4 bits or bfloat16 for this base on this GPU. Pure.
+    """4 bits or `plain_dtype` for this base on this GPU. Pure.
 
     Against the GPU's total memory, not what is free at the moment: which base a
     run trains on changes what it scores, and must not turn on what else was
-    using the GPU when it started.
+    using the GPU when it started. On mps that is Metal's recommended working set
+    ("The memory a base is measured against", above).
 
+    `plain_dtype` is what the run trains in when the base is not in 4 bits:
+    bfloat16 on CUDA, and on mps the dtype `tune` decides there.
     `size` is None when it could not be read, and `unknown` then says why. `auto`
-    loads bfloat16 in that case, as every run did before this was asked.
+    loads `plain_dtype` in that case, as every run did before this was asked.
     `resumed` is whether the checkpoint a `--resume` run continues was trained in
     4 bits: `auto` continues on that base wherever it is run, because an adapter is
     not continued against another one.
     """
+    if size is not None:
+        size = replace(size, plain_dtype=plain_dtype)
+    decision = _decide(asked, size, unknown, resumed, plain_dtype)
+    return replace(decision, plain_dtype=plain_dtype)
+
+
+def _decide(
+    asked: str, size: BaseSize | None, unknown: str, resumed: bool | None, dtype: str
+) -> QuantizedBaseDecision:
     if size is not None and size.quantized_already:
         reason = "the checkpoint's weights are quantized already"
         if asked != NF4:
@@ -266,7 +350,7 @@ def decide(
         return QuantizedBaseDecision(False, asked, f"{QUANTIZED_BASE_FLAG} none")
     kept = asked == AUTO and resumed is not None
     if kept and (not resumed or size is None or size.needed_in_nf4 <= size.gpu_total_bytes):
-        held = "in 4 bits" if resumed else "in bfloat16"
+        held = "in 4 bits" if resumed else f"in {dtype}"
         return QuantizedBaseDecision(
             bool(resumed),
             asked,
@@ -277,15 +361,12 @@ def decide(
         reason = f"the base's size was not read ({unknown or 'not asked'})"
         if asked == NF4:
             return QuantizedBaseDecision(True, asked, f"{QUANTIZED_BASE_FLAG} nf4; {reason}")
-        return QuantizedBaseDecision(False, asked, f"{reason}, so it is loaded in bfloat16")
+        return QuantizedBaseDecision(False, asked, f"{reason}, so it is loaded in {dtype}")
 
-    plain = (
-        f"its weights take {_gib(size.bfloat16_bytes)} in bfloat16 and this GPU has "
-        f"{_gib(size.gpu_total_bytes)}"
-    )
-    fits = size.needed_in_bfloat16 <= size.gpu_total_bytes
+    plain = f"its weights take {_gib(size.plain_bytes)} in {dtype} and {_gpu_has(size)}"
+    fits = size.needed_plain <= size.gpu_total_bytes
     if asked == AUTO and fits and not kept:
-        return QuantizedBaseDecision(False, asked, f"bfloat16 fits: {plain}", size)
+        return QuantizedBaseDecision(False, asked, f"{dtype} fits: {plain}", size)
     if size.needed_in_nf4 > size.gpu_total_bytes:
         if size.nf4_load_bytes > size.gpu_total_bytes:
             needs = f"{_gib(size.nf4_load_bytes)} to load with its linear layers in 4 bits"
@@ -308,17 +389,17 @@ def decide(
             )
         if fits and kept:
             refusal += (
-                ". It fits in bfloat16, but the checkpoint this run resumes trained in 4 bits: "
+                f". It fits in {dtype}, but the checkpoint this run resumes trained in 4 bits: "
                 "resume on a GPU with more memory, or start a new run"
             )
         elif fits:
-            refusal += f". It fits in bfloat16: leave {QUANTIZED_BASE_FLAG} nf4 out"
+            refusal += f". It fits in {dtype}: leave {QUANTIZED_BASE_FLAG} nf4 out"
         else:
             refusal += ". Train on a GPU with more memory, or a smaller base"
         return QuantizedBaseDecision(False, asked, refusal, size, refusal=refusal)
     if asked == NF4:
         return QuantizedBaseDecision(True, asked, f"{QUANTIZED_BASE_FLAG} nf4; {plain}", size)
-    return QuantizedBaseDecision(True, asked, f"bfloat16 does not fit: {plain}", size)
+    return QuantizedBaseDecision(True, asked, f"{dtype} does not fit: {plain}", size)
 
 
 def out_of_memory_advice(decision: QuantizedBaseDecision | None) -> str:
@@ -331,7 +412,7 @@ def out_of_memory_advice(decision: QuantizedBaseDecision | None) -> str:
         return ""
     size = decision.size
     if size is not None:
-        if size.needed_in_nf4 >= size.needed_in_bfloat16:
+        if size.needed_in_nf4 >= size.needed_plain:
             return ""
         return (
             f". {QUANTIZED_BASE_FLAG} nf4 holds the base in 4 bits, which takes less memory and "
@@ -385,7 +466,7 @@ def read_size(
     try:
         answer: Mapping[str, Any] = json.loads(lines[-1])
         if answer["gpu_total_bytes"] is None:
-            return None, "torch found no CUDA device when asked for the GPU's memory"
+            return None, "torch found no CUDA device and no MPS when asked for the GPU's memory"
         size = BaseSize(
             linear_parameters=int(answer["linear_parameters"]),
             other_parameters=int(answer["other_parameters"]),
@@ -394,6 +475,7 @@ def read_size(
             gpu_total_bytes=int(answer["gpu_total_bytes"]),
             quantized_already=bool(answer["quantized_already"]),
             ram_bytes=int(answer["ram_bytes"]) if answer.get("ram_bytes") else None,
+            gpu=str(answer["gpu"]),
         )
     except (IndexError, KeyError, TypeError, ValueError) as exc:
         return None, f"the size probe gave no usable answer ({type(exc).__name__})"
@@ -407,7 +489,7 @@ def read_size(
 QUANTIZED_BASE_SOURCE = r'''
 
 def load_quantized_base(auto_class, spec, torch, **kwargs):
-    """The base with its linear layers in 4 bits, on the first GPU, ready for an adapter.
+    """The base with its linear layers in 4 bits, on the GPU, ready for an adapter.
 
     `prepare_model_for_kbit_training` freezes it, holds what stays unquantized in
     float32 and turns gradient checkpointing on: peft's own recipe, and the one the
@@ -434,7 +516,8 @@ def load_quantized_base(auto_class, spec, torch, **kwargs):
             bnb_4bit_compute_dtype=getattr(torch, wanted["compute_dtype"]),
             **({"llm_int8_skip_modules": list(skip)} if skip else {})
         ),
-        device_map={"": 0},
+        # The first CUDA device, as it always was; on a Mac, Apple's GPU by its name.
+        device_map={"": "mps" if spec.get("device") == "mps" else 0},
         **kwargs
     )
     if skip:

@@ -27,6 +27,7 @@ STAGES = (
     envs.TRAIN_VISION,
     envs.TRAIN_AUDIO,
     envs.TRAIN_QLORA,
+    envs.TRAIN_VISION_QLORA,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
     envs.NPU_LLM,
@@ -151,6 +152,23 @@ def test_every_release_on_record_is_the_one_it_names(release: Release):
         (envs.TRAIN, "macosx_arm64", 13, []),
         (envs.RUNTIME, "macosx_11_arm64", 12, ["litert-lm-api==0.21.0"]),
         (envs.TRAIN, "macosx_12_arm64", 12, ["torch==2.15.0"]),
+        # A base held in 4 bits on a Mac's GPU: bitsandbytes publishes for macOS 14 on arm64.
+        (envs.TRAIN_QLORA, "macosx_arm64", 13, []),
+        (envs.TRAIN_QLORA, "macosx_12_arm64", 12, ["bitsandbytes==0.51.0", "torch==2.15.0"]),
+        (
+            envs.TRAIN_QLORA,
+            "macosx_x86_64",
+            12,
+            ["bitsandbytes==0.51.0", "sentencepiece==0.2.3", "torch==2.15.0"],
+        ),
+        # The same with pictures: torchvision publishes for macOS 14 on arm64 too.
+        (envs.TRAIN_VISION_QLORA, "macosx_arm64", 13, []),
+        (
+            envs.TRAIN_VISION_QLORA,
+            "macosx_12_arm64",
+            12,
+            ["bitsandbytes==0.51.0", "torch==2.15.0", "torchvision==0.29.2"],
+        ),
         (envs.RUNTIME, "macosx_12_arm64", 12, []),
         (envs.EXPORT, "macosx_12_arm64", 12, []),
         # Windows x64: verify and tune install; convert does not, for one pin.
