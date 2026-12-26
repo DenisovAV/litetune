@@ -963,7 +963,7 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   128 and `--cache-length` (default 1024), the family's own exporter flags; static-range
   calibration; A16W8 quantization; the Qualcomm compile per SoC.
 - **Calibration decides the longest prompt it serves.** The calibration prompts are 32 of
-  the data's own (every row, when it has fewer) and 32 packed from its examples up to
+  the data's own (every row, when it has fewer) and up to 32 packed from its examples up to
   `--cache-length` minus 128 tokens for the reply; each is rendered once with the template the bundle carries, its
   text handed over as text parts the way LiteRT-LM hands it, and decoded for up to 128
   steps, stopping at a stop token. The report records how many steps the

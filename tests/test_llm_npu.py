@@ -1081,7 +1081,7 @@ def test_the_compile_half_gets_what_the_quantize_half_left_of_the_time(
     assert len(fake.specs) == 1
     check = _check(result, llm_npu.NPU_COMPILE_CHECK)
     assert check.outcome is Outcome.UNCHECKED
-    assert check.detail == "run: compile: the export did not finish within 60s"
+    assert check.detail == "run: compile: the 60s limit was spent before this half started"
 
 
 def test_the_template_step_is_inside_the_time_limit(monkeypatch, tmp_path, ready_env):

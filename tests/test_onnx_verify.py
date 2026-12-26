@@ -1019,6 +1019,22 @@ def test_a_folder_built_from_another_size_of_the_family_is_not_compared(tmp_path
     assert "built from gemma-3-270m-it" in said and "1152" in said, said
 
 
+def test_a_local_reference_no_family_rule_claims_is_checked_by_its_config(tmp_path):
+    # A Qwen3-4B fine-tune in a folder whose name and record say nothing of its family.
+    folder = _folder(tmp_path, family="qwen-3", identity="Qwen3-0.6B")
+    reference = tmp_path / "ckpt"
+    reference.mkdir()
+    config = {"model_type": "qwen3", "hidden_size": 2560, "num_hidden_layers": 36}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (reference / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
+    )
+    assert verify_module.models.identify(str(reference)) is None
+    request = _request(tmp_path, model=folder, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(folder))
+    assert said is not None and "built from Qwen3-0.6B" in said and "2560" in said, said
+
+
 @pytest.mark.parametrize(
     "reference, refused",
     [("google/gemma-3-1b-it", True), ("google/gemma-3-270m-it", False)],

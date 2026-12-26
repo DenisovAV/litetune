@@ -1551,9 +1551,7 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
-        if rules is None:
-            return None
-        if not rules.config_only and rules.family != folder.family:
+        if rules is not None and not rules.config_only and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
                 f"and the reference {request.reference} is {rules.family}: they are not one model"
@@ -1561,7 +1559,8 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         # Convert took the identity it was given, which convert.json records, once the
         # checkpoint's config.json was that size's (`onnx_convert.config_refusal`); the same
         # check here, so that a reference of the family at another size (Qwen3-1.7B for a folder
-        # built from Qwen3-0.6B) is refused too. A reference whose config.json says only what
+        # built from Qwen3-0.6B) is refused too, and so is a local reference no family rule
+        # claims, by its config.json alone. A reference whose config.json says only what
         # FunctionGemma and Gemma 3 share (`gemma3-text-unidentified`) has no family to compare,
         # and this is its only check.
         identity = folder.report.identity if folder.report is not None else None
@@ -1569,7 +1568,7 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         if size is None:
             return None
         reference = Path(request.reference)
-        if rules.config_only or (reference / "config.json").is_file():
+        if (rules is not None and rules.config_only) or (reference / "config.json").is_file():
             refusal = onnx_convert.config_refusal(reference, size)
         else:
             named = onnx_convert.size_of(request.reference)

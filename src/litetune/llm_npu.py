@@ -1073,7 +1073,9 @@ def _run_half(
     left = min(request.timeout_s, math.ceil(deadline - time.monotonic()))
     late = f"{half}: the export did not finish within {request.timeout_s}s"
     if left <= 0:
-        raise LlmNpuError("run", late)
+        raise LlmNpuError(
+            "run", f"{half}: the {request.timeout_s}s limit was spent before this half started"
+        )
     try:
         proc = env.run(["python", str(script), str(spec_path)], timeout=left)
     except subprocess.TimeoutExpired as exc:
