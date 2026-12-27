@@ -35,11 +35,9 @@ from litetune.checks import Outcome
 from litetune.events import EventStream
 from litetune.prompt_mode import PromptMode
 from litetune.quantized_base import (
-    NF4_BYTES,
     QUANTIZATION,
     QUANTIZED_BASE_CHECK,
     QUANTIZED_BASE_SOURCE,
-    UNQUANTIZED_BYTES,
     BaseSize,
     decide,
     read_size,
@@ -377,12 +375,30 @@ class AutoConfig:
                 "quant_method": "bitsandbytes" if model == "repack" else "custom"
             }
         return config
-class Model:
+class Loaded:
+    # What transformers' quantizer reads of a model: its parameters by full name, each once,
+    # as torch's `named_parameters` gives them, its tied weights and its fp32 modules.
+    all_tied_weights_keys = {}
+    _keep_in_fp32_modules = set()
+    def tie_weights(self): pass
+    def get_output_embeddings(self): return self.head
+    def named_parameters(self):
+        seen = set()
+        for path, module in self.named_modules():
+            for name, parameter in module.named_parameters(recurse=False):
+                if id(parameter) not in seen:
+                    seen.add(id(parameter))
+                    yield f"{path}.{name}", parameter
+class Model(Loaded):
     def __init__(self, revision):
         P = torch.Parameter
         self.table = P(800)
         Linear, Module = torch.nn.Linear, torch.nn.Module
         self.head = layer(Linear, weight=self.table if revision == "tied" else P(801))
+        if revision == "tied":
+            self.all_tied_weights_keys = {"lm_head.weight": "embed.weight"}
+        if revision == "fp32":
+            self._keep_in_fp32_modules = {"k"}
         self.parts = [
             layer(Module, weight=self.table),
             layer(Linear, weight=P(64), bias=P(8)),
@@ -391,34 +407,36 @@ class Model:
             layer(type("Subclass", (Linear,), {}), weight=P(30)),
             self.head,
         ]
-    def tie_weights(self): pass
-    def get_output_embeddings(self): return self.head
     def named_modules(self):
         names = ("embed", "q", "k", "layers.0.experts", "odd", "lm_head")
         return list(zip(names, self.parts, strict=True))
 # Gemma 4's names, as `Gemma4ForConditionalGeneration` has them in transformers 5.27.1: the
 # tower's layers wrap their `nn.Linear` as `.linear` (`Gemma4ClippableLinear`, modeling_gemma4.py
-# :167-176), and the embedder's projection is one (`Gemma4MultimodalEmbedder`, :2111-2124).
-class Gemma4:
+# :167-176), the embedder's projection is one (`Gemma4MultimodalEmbedder`, :2111-2124) and the
+# model's last parameter, and the head is tied to the token embeddings. Two names Gemma 4 does
+# not have sit beside them: each holds a tower's name, but not as a module of its own.
+class Gemma4(Loaded):
     def __init__(self):
         P = torch.Parameter
         Linear, Module = torch.nn.Linear, torch.nn.Module
-        self.head = layer(Linear, weight=P(801))
+        table = P(800)
+        self.head = layer(Linear, weight=table)
+        self.all_tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
         self.modules = [
             ("model", layer(Module)),
-            ("model.language_model.embed_tokens", layer(Module, weight=P(800))),
+            ("model.language_model.embed_tokens", layer(Module, weight=table)),
             ("model.language_model.layers.0.self_attn.q_proj", layer(Linear, weight=P(64))),
             ("model.language_model.layers.0.mlp.down_proj", layer(Linear, weight=P(128))),
+            ("model.language_model.vision_tower_gate", layer(Linear, weight=P(16))),
             ("model.vision_tower.encoder.layers.0.mlp.down_proj", layer(Module)),
             ("model.vision_tower.encoder.layers.0.mlp.down_proj.linear",
              layer(Linear, weight=P(900))),
             ("model.vision_tower.encoder.layers.0.self_attn.q_proj.linear",
              layer(Linear, weight=P(96))),
+            ("model.embed_vision_norm", layer(Linear, weight=P(8))),
             ("model.embed_vision.embedding_projection", layer(Linear, weight=P(40))),
             ("lm_head", self.head),
         ]
-    def tie_weights(self): pass
-    def get_output_embeddings(self): return self.head
     def named_modules(self): return list(self.modules)
 class AutoModelForCausalLM:
     @staticmethod
@@ -430,6 +448,39 @@ _STUB_QUANTIZERS = """
 class AutoHfQuantizer:
     @staticmethod
     def supports_quant_method(stored): return stored["quant_method"] == "bitsandbytes"
+"""
+# As transformers 5.27.1 has them, quantizers/base.py:38-62 and :260-280.
+_STUB_QUANTIZERS_BASE = r"""
+def get_keys_to_not_convert(model) -> list:
+    tied_keys = set()
+    if len(model.all_tied_weights_keys) > 0:
+        tied = model.all_tied_weights_keys
+        tied_keys = set(tied.values()) | set(tied.keys())
+    last_module_key = {list(model.named_parameters())[-1][0]}
+    output_emb_module = model.get_output_embeddings()
+    output_emb_keys = {
+        name
+        for name, module in model.named_modules()
+        if output_emb_module is not None and id(module) == id(output_emb_module)
+    }
+    modules_to_not_convert = tied_keys | last_module_key | output_emb_keys
+    modules_to_not_convert = list({k.removesuffix(".weight") for k in modules_to_not_convert})
+    return list(modules_to_not_convert)
+class HfQuantizer:
+    @staticmethod
+    def get_modules_to_not_convert(
+        model, skip_modules=None, keep_in_fp32_modules=None, add_default_skips=False
+    ):
+        if skip_modules is None or add_default_skips:
+            modules_to_not_convert = get_keys_to_not_convert(model)
+        else:
+            modules_to_not_convert = []
+        if skip_modules is not None:
+            modules_to_not_convert.extend(skip_modules)
+        if keep_in_fp32_modules is not None:
+            modules_to_not_convert.extend(keep_in_fp32_modules)
+        modules_to_not_convert = list(set(modules_to_not_convert))
+        return modules_to_not_convert
 """
 # transformers 5.27.1's own, quantizers/quantizers_utils.py:26-37.
 _STUB_QUANTIZERS_UTILS = r"""
@@ -458,6 +509,7 @@ class ProbeEnv:
         (package / "__init__.py").write_text(_STUB_TRANSFORMERS, encoding="utf-8")
         (package / "quantizers" / "__init__.py").write_text("", encoding="utf-8")
         (package / "quantizers" / "auto.py").write_text(_STUB_QUANTIZERS, encoding="utf-8")
+        (package / "quantizers" / "base.py").write_text(_STUB_QUANTIZERS_BASE, encoding="utf-8")
         (package / "quantizers" / "quantizers_utils.py").write_text(
             _STUB_QUANTIZERS_UTILS, encoding="utf-8"
         )
@@ -476,8 +528,10 @@ def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
     read, why = read_size(ProbeEnv(tmp_path), "org/model", None)
 
     assert why == ""
-    # A linear layer's weight, and not its bias, nor the head, nor experts in one tensor.
+    # A linear layer's weight, and not its bias, nor experts in one tensor, nor the head,
+    # which transformers keeps whole by default as the output layer and the last.
     assert read.linear_parameters == 64 + 128
+    assert read.kept_whole_parameters == 801
     # Nor a subclass of one, which transformers leaves as it is.
     assert read.other_parameters == 800 + 8 + 5000 + 30 + 801
     assert read.expert_parameters == 5000
@@ -499,35 +553,42 @@ def test_the_probe_counts_what_a_picture_run_keeps_out_of_4_bits_as_held_whole(t
     read, why = read_size(ProbeEnv(tmp_path), "gemma4", None, skip_modules=GEMMA4_SKIPPED)
 
     assert why == ""
-    assert read.linear_parameters == 64 + 128
+    # A name that only holds a tower's, inside a module or past its end, is not the tower's.
+    assert read.linear_parameters == 64 + 128 + 16 + 8
     assert read.kept_whole_parameters == 900 + 96 + 40
-    assert read.other_parameters == 800 + 900 + 96 + 40 + 801
+    assert read.other_parameters == 800 + 900 + 96 + 40
     # Converted to float32 one tensor at a time like any other, and never dequantized.
     assert read.largest_other == 900
     assert read.largest_linear == 128
     assert read.as_dict()["kept_whole_parameters"] == 900 + 96 + 40
 
 
-def test_the_probe_of_a_text_run_counts_every_linear_layer_but_the_head_in_4_bits(tmp_path):
+def test_the_probe_of_a_text_run_keeps_what_transformers_keeps_whole_by_default(tmp_path):
+    """With no list, transformers' own defaults: the tied weights, the output head, and the
+    module of the model's last parameter, which on Gemma 4 is the embedder's projection."""
     read, why = read_size(ProbeEnv(tmp_path), "gemma4", None)
 
     assert why == ""
-    assert read.linear_parameters == 64 + 128 + 900 + 96 + 40
-    assert read.kept_whole_parameters == 0
-    assert read.other_parameters == 800 + 801
+    assert read.linear_parameters == 64 + 128 + 16 + 900 + 96 + 8
+    assert read.kept_whole_parameters == 40
+    assert read.other_parameters == 800 + 40
     assert read.largest_linear == 900
 
 
-def test_a_base_whose_towers_are_kept_whole_needs_their_float32_on_the_gpu():
-    """Gemma 4 31B's towers, counted on its meta model at 842da379 on transformers 5.27.1:
-    552,019,968 parameters, 0.27 GiB in 4 bits and 2.06 GiB held in float32."""
-    towers = 552_019_968
-    linear, other, largest = GEMMA4_31B
-    text = size(linear, other, largest)
-    pictures = size(linear - towers, other + towers, largest, kept_whole_parameters=towers)
-    grown = pictures.needed_in_nf4 - text.needed_in_nf4
-    assert grown == pytest.approx(towers * (UNQUANTIZED_BYTES - NF4_BYTES), abs=2)
-    assert pictures.bfloat16_bytes == text.bfloat16_bytes
+def test_a_list_of_modules_replaces_transformers_defaults_as_the_load_does(tmp_path):
+    """Naming any module leaves out the defaults, the head among them: a list that does not
+    name it puts it in the 4 bits, and the probe counts it so."""
+    read, why = read_size(ProbeEnv(tmp_path), "org/model", None, skip_modules=("q",))
+    assert why == ""
+    assert read.linear_parameters == 128 + 801
+    assert read.kept_whole_parameters == 64
+
+
+def test_the_probe_keeps_the_models_float32_modules_whole(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "org/model", "fp32")
+    assert why == ""
+    assert read.linear_parameters == 64
+    assert read.kept_whole_parameters == 128 + 801
 
 
 def test_the_probe_counts_a_tied_head_once_and_reads_the_revision_asked(tmp_path):

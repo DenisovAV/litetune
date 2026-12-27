@@ -117,11 +117,15 @@ SIZE_PROBE_TIMEOUT_S = 180
 # text class ignores) or rearranges (experts stored one by one and held as a single
 # tensor). No weight is read or downloaded. Prints one JSON line.
 #
-# argv[3], when given, is the JSON list of modules the run keeps out of the 4 bits
-# (`skip_modules`, a run on pictures). transformers leaves a module whole when that list
-# names it from the start of its full name or as its end (`should_convert_module`,
-# quantizers/quantizers_utils.py:26-37 in 5.27.1, which `replace_with_bnb_linear` asks of
-# every module, integrations/bitsandbytes.py:184-186), and peft then holds its weight in
+# Which linear layers stay whole is asked of transformers, as its bitsandbytes quantizer
+# decides it (quantizers/quantizer_bnb_4bit.py:121-133 in 5.27.1): the modules from
+# `get_modules_to_not_convert` (quantizers/base.py:261-280) given the run's
+# `llm_int8_skip_modules` -- argv[3], the JSON list the training script passes, a run on
+# pictures' towers and head, or none -- and the model's `_keep_in_fp32_modules`. With no
+# list, that is transformers' defaults (`get_keys_to_not_convert`, base.py:38-62): tied
+# weights, the last parameter's module and the output head. Then `replace_with_bnb_linear`
+# leaves each module `should_convert_module` matches (integrations/bitsandbytes.py:184-189,
+# quantizers/quantizers_utils.py:26-37), and peft holds the weight of a layer left whole in
 # float32 like every other parameter that is not 4-bit (`prepare_model_for_kbit_training`,
 # peft 0.22.0 utils/other.py:233-238). So such a linear weight counts with the others.
 SIZE_PROBE = r"""
@@ -163,26 +167,28 @@ stored = getattr(config, "quantization_config", None) or getattr(
 # A method transformers does not know is one it skips, loading plain weights.
 quantized = stored is not None and AutoHfQuantizer.supports_quant_method(stored)
 skip = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else []
-if skip:
-    from transformers.quantizers.quantizers_utils import should_convert_module
 linear = other = largest = experts = largest_linear = kept_whole = 0
 if not quantized:
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config)
     model.tie_weights()
-    head = model.get_output_embeddings()
+    from transformers.quantizers.base import HfQuantizer
+    from transformers.quantizers.quantizers_utils import should_convert_module
+
+    whole = HfQuantizer.get_modules_to_not_convert(
+        model, skip or None, model._keep_in_fp32_modules
+    )
     seen = set()
     for path, module in model.named_modules():
-        skipped = bool(skip) and not should_convert_module(path, skip)
+        skipped = not should_convert_module(path, whole)
         for name, parameter in module.named_parameters(recurse=False):
             if id(parameter) in seen:
                 continue
             seen.add(id(parameter))
             count = parameter.numel()
             # What transformers replaces for bitsandbytes: `nn.Linear` itself, not a
-            # subclass, with the output head and the modules the run names left out.
-            linear_weight = type(module) is torch.nn.Linear and name == "weight"
-            quantizable = linear_weight and module is not head
+            # subclass, where the modules it keeps whole do not name it.
+            quantizable = type(module) is torch.nn.Linear and name == "weight"
             if quantizable and not skipped:
                 linear += count
                 largest_linear = max(largest_linear, count)
@@ -244,8 +250,8 @@ class BaseSize:
     # The dtype the base trains in when it is not held in 4 bits: bfloat16 on CUDA,
     # float32 by default on mps. The run's, not the probe's: `decide` sets it.
     plain_dtype: str = COMPUTE_DTYPE
-    # Those of `other_parameters` in linear layers the run keeps out of the 4 bits
-    # (`skip_modules`): a run on pictures' towers, held in float32 like the rest.
+    # Those of `other_parameters` in linear layers transformers keeps out of the 4 bits:
+    # the output head and its other defaults, or a run on pictures' `skip_modules`.
     kept_whole_parameters: int = 0
 
     @property
@@ -278,7 +284,7 @@ class BaseSize:
         dequantized for its matmul (`DEQUANTIZED_BYTES`), whichever is more.
 
         The first is what torch had allocated when training began: 9.13 GiB computed
-        and 9.15 measured on Qwen3-8B, 22.31 and 22.34 on Gemma 4 31B (2026-12-18).
+        and 9.15 measured on Qwen3-8B, 22.32 and 22.34 on Gemma 4 31B (2026-12-18).
         """
         held = self.linear_parameters * NF4_BYTES + self.other_parameters * UNQUANTIZED_BYTES
         training = held + LEAST_WORKING_BYTES + self.largest_linear * DEQUANTIZED_BYTES[self.gpu]
@@ -530,7 +536,8 @@ def read_size(
     """The base's size, or None and why it was not read. Never raises on an answer it cannot use.
 
     `skip_modules` is what the run keeps out of the 4 bits, as the training script's
-    `skip_modules` names it: their linear layers count as held whole.
+    `skip_modules` names it; none leaves transformers' defaults. Linear layers kept out
+    count as held whole.
     """
     args = [model, revision or "", json.dumps(list(skip_modules))]
     try:
