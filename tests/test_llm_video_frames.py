@@ -6,6 +6,8 @@ The script itself runs on a real clip in `test_llm_video_frames_real.py`.
 
 from __future__ import annotations
 
+import builtins
+import hashlib
 import json
 import subprocess
 import sys
@@ -253,3 +255,158 @@ def test_the_scripts_recipes_are_the_specs():
     namespace: dict[str, Any] = {"__name__": "frames"}
     exec(compile(llm_video.FRAMES_SCRIPT, "frames script", "exec"), namespace)  # noqa: S102
     assert sorted(namespace["RECIPES"]) == sorted(llm_video.RECIPES)
+
+
+# -- the script's clip, with stand-ins for torch, torchcodec and the processor -----------------
+
+
+class _Array:
+    """What the script asks of a torch tensor, over numpy."""
+
+    def __init__(self, data: Any) -> None:
+        import numpy as np
+
+        self.data = np.asarray(data)
+        self.shape = self.data.shape
+
+    def permute(self, *axes: int) -> _Array:
+        return _Array(self.data.transpose(axes))
+
+    def contiguous(self) -> _Array:
+        return self
+
+    def numpy(self) -> Any:
+        return self.data
+
+    def float(self) -> _Array:
+        return _Array(self.data.astype("float64"))
+
+    def __sub__(self, other: _Array) -> _Array:
+        return _Array(self.data - other.data)
+
+    def abs(self) -> _Array:
+        return _Array(abs(self.data))
+
+    def max(self) -> builtins.float:
+        return float(self.data.max())
+
+    def __getitem__(self, index: int) -> _Array:
+        return _Array(self.data[index])
+
+    def __iter__(self):
+        return (_Array(row) for row in self.data)
+
+    def tolist(self) -> list[Any]:
+        return self.data.tolist()
+
+
+class _Decoder:
+    def __init__(self, source: bytes, **kwargs: Any) -> None:
+        self.metadata = types.SimpleNamespace(
+            num_frames=4, average_fps=2.0, duration_seconds=2.0, height=2, width=2
+        )
+
+    def get_frames_at(self, indices: list[int]) -> Any:
+        import numpy as np
+
+        frames = np.stack([np.full((3, 2, 2), 10 * i, dtype=np.uint8) for i in indices])
+        return types.SimpleNamespace(data=_Array(frames))
+
+
+class _Processor:
+    """Records the path its video path is given and what that file holds then."""
+
+    image_token = "<image>"
+
+    def __init__(self) -> None:
+        self.video_paths: list[tuple[str, bytes]] = []
+        self.video_processor = types.SimpleNamespace(sample_frames=lambda metadata, **kw: [0, 2])
+        self.tokenizer = lambda text, **kw: {"input_ids": list(range(len(text.split("<i>"))))}
+
+    def apply_chat_template(self, messages: Any, tokenize: bool = False, **kwargs: Any) -> Any:
+        content = messages[0]["content"]
+        video = [c for c in content if c["type"] == "video"]
+        if video:
+            path = video[0]["path"]
+            self.video_paths.append((path, Path(path).read_bytes()))
+            return {"input_ids": _Array([[1, 2, 3]]), "pixel_values": _Array([[0.0]])}
+        return "".join(c.get("text", "<image>") for c in content)
+
+    def __call__(self, **kwargs: Any) -> Any:
+        return {"input_ids": _Array([[1, 2, 3]]), "pixel_values": _Array([[0.0]])}
+
+
+def _run_clip(tmp_path: Path, data: bytes) -> tuple[dict[str, Any], _Processor, Path]:
+    from PIL import Image
+
+    namespace: dict[str, Any] = {"__name__": "frames"}
+    exec(compile(llm_video.FRAMES_SCRIPT, "frames script", "exec"), namespace)  # noqa: S102
+    source = tmp_path / "rows" / "clip.mp4"
+    source.parent.mkdir()
+    source.write_bytes(data)
+    processor = _Processor()
+    out = tmp_path / "video"
+    (out / "frames").mkdir(parents=True)
+    tools = {
+        "torch": types.SimpleNamespace(equal=lambda a, b: a.tolist() == b.tolist()),
+        "Image": Image,
+        "VideoDecoder": _Decoder,
+        "VideoMetadata": lambda **kw: types.SimpleNamespace(**kw, frames_indices=None),
+        "processor": processor,
+        "parts_of": lambda metadata: [{"text": "a"}, {"frame": 0}, {"frame": 1}, {"text": "b"}],
+        "frame_text": "<i>",
+        "versions": {},
+    }
+    spec = {
+        **llm_video._script_spec(SPEC),
+        "out": str(out),
+    }
+    job = {"path": str(source), "sha256": hashlib.sha256(data).hexdigest(), "turns": []}
+    return namespace["clip"](spec, job, out, tools), processor, source
+
+
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"frames"
+
+
+def test_the_checkpoints_video_path_is_given_a_copy_of_the_hashed_bytes(tmp_path):
+    facts, processor, source = _run_clip(tmp_path, MP4)
+    assert facts["error"] is None
+    [(path, held)] = processor.video_paths
+    assert path != str(source)
+    assert Path(path).parent == tmp_path / "video"
+    assert held == MP4
+    # Gone once the clip is done: nothing of it reaches the split.
+    assert not Path(path).exists()
+
+
+def test_the_script_refuses_a_playlist_before_anything_opens_it(tmp_path):
+    playlist = b"#EXTM3U\nhttps://example.com/segment0.ts\n"
+    facts, processor, _ = _run_clip(tmp_path, playlist)
+    assert facts["error"].startswith("ValueError: is not an MP4, MOV, Matroska, WebM or AVI")
+    assert processor.video_paths == []
+    assert list((tmp_path / "video").iterdir()) == [tmp_path / "video" / "frames"]
+
+
+SECRET = "https://user:hunter2@example.com/clip.m3u8?token=abc"
+
+
+def test_a_clips_error_is_redacted():
+    facts = facts_from({"sha256": SHA, "error": f"RuntimeError: could not open {SECRET}"}, 1)
+    assert "hunter2" not in str(facts.error) and "token=abc" not in str(facts.error)
+    assert "example.com" in str(facts.error)
+
+
+def test_the_scripts_stderr_is_redacted(monkeypatch, tmp_path):
+    run, _ = _answering(None, 1, f"OSError: {SECRET}")
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    with pytest.raises(VideoCheckUnavailable) as failed:
+        TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)
+    assert "hunter2" not in str(failed.value) and "example.com" in str(failed.value)
+
+
+def test_the_no_ffmpeg_message_is_redacted(monkeypatch, tmp_path):
+    run, _ = _answering(None, NO_FFMPEG_EXIT, f"torchcodec could not load an FFmpeg: {SECRET}")
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    with pytest.raises(VideoCheckUnavailable) as failed:
+        TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)
+    assert "hunter2" not in str(failed.value)

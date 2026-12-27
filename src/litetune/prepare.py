@@ -113,6 +113,7 @@ from litetune.llm_images import (
     sha256_hex,
 )
 from litetune.llm_video import (
+    CONTAINER_HEAD,
     FRAMES_DIR,
     VIDEO_DIR,
     VIDEO_MEDIA,
@@ -124,6 +125,7 @@ from litetune.llm_video import (
     VideoCheckUnavailable,
     VideoDecoder,
     VideoSpec,
+    container_problem,
     has_video,
     video_spec_for,
 )
@@ -2739,10 +2741,14 @@ def _clip_requests(
     for row, file in zip(rows, located, strict=True):
         if file not in digests:
             try:
+                with file.open("rb") as handle:
+                    head = handle.read(CONTAINER_HEAD)
                 digests[file] = sha256_hex(file)
                 sizes[digests[file]] = file.stat().st_size
             except OSError as exc:
                 raise PrepareError(f"{path}:{row.lineno}: {file} could not be read: {exc}") from exc
+            if (problem := container_problem(head)) is not None:
+                raise PrepareError(f"{path}:{row.lineno}: the video {file} {problem}")
         sha = digests[file]
         sources.setdefault(sha, file)
         asked = turns.setdefault(sha, [])

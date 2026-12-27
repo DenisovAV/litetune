@@ -437,6 +437,59 @@ class VideoDecoder(Protocol):
         Raises `VideoCheckUnavailable` if it could not run."""
 
 
+# The containers a clip may be, by the bytes it starts with; kept as source because
+# `FRAMES_SCRIPT` checks the bytes it hashed with it, and `prepare` runs the same source here
+# (`container_problem`) to refuse the row before anything is decoded.
+#
+# Only self-contained containers: FFmpeg opens a playlist (HLS, DASH), an ffconcat list, an SDP
+# description and other text formats by reading the URLs and paths written in them, so a
+# "video" of that kind would make the decoder read whatever it names into frames. Neither
+# torchcodec 0.17.0 (`VideoDecoder.__init__` takes no FFmpeg options,
+# `decoders/_video_decoder.py:180-194`) nor transformers 5.27.1's video path
+# (`read_video_torchcodec`, `video_utils.py:639-646`) lets a caller restrict FFmpeg's demuxers
+# or protocols, so the bytes are checked before either sees them. The magic numbers:
+# - ISO base media (MP4, MOV, M4V): the file begins with a box, a 4-byte size and its 4-byte
+#   type, and the first is `ftyp` (ISO/IEC 14496-12, 4.2 and 4.3);
+# - Matroska and WebM: the EBML header's element ID 0x1A45DFA3 (RFC 8794, 11.2.1);
+# - AVI: a RIFF file, `RIFF`, a 4-byte size, then the form type `AVI ` (RFC 2361).
+CONTAINER_SOURCE = r"""
+VIDEO_CONTAINER_HEAD = 12
+
+
+def video_container(head):
+    '''The container the bytes `head` begin, as (name, extension); `None` for any other.'''
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        return "ISO base media (MP4, MOV)", ".mp4"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "Matroska or WebM", ".mkv"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "AVI", ".avi"
+    return None
+
+
+def video_container_problem(head):
+    '''Why a clip starting with `head` is not one litetune decodes, or `None`.'''
+    if video_container(head) is not None:
+        return None
+    return (
+        "is not an MP4, MOV, Matroska, WebM or AVI file: it begins %r. A playlist, a list "
+        "of files or a stream description makes FFmpeg read what it names, so only a "
+        "self-contained container is decoded" % bytes(head[:VIDEO_CONTAINER_HEAD])
+    )
+"""
+
+_CONTAINER: dict[str, Any] = {}
+exec(compile(CONTAINER_SOURCE, "litetune video container source", "exec"), _CONTAINER)  # noqa: S102
+
+CONTAINER_HEAD: Final[int] = _CONTAINER["VIDEO_CONTAINER_HEAD"]
+
+
+def container_problem(head: bytes) -> str | None:
+    """Why a clip starting with `head` is not one litetune decodes (`CONTAINER_SOURCE`)."""
+    problem: str | None = _CONTAINER["video_container_problem"](head)
+    return problem
+
+
 # Runs inside envs.VIDEO_FRAMES, after `VIDEO_TURN_SOURCE`, whose `video_turn` builds the turn
 # from the parts here as every later stage builds it from the manifest. Per clip:
 #
@@ -456,6 +509,7 @@ class VideoDecoder(Protocol):
 # environment's, and ends the script with NO_FFMPEG_EXIT.
 FRAMES_SCRIPT = (
     VIDEO_TURN_SOURCE
+    + CONTAINER_SOURCE
     + r'''
 
 def sha256_hex(data):
@@ -574,6 +628,7 @@ def clip(spec, job, out, tools):
         "sha256": job["sha256"], "error": None, "manifest": None, "manifest_sha256": None,
         "frames": [], "seconds": None, "proof": {}, "tokens": [],
     }
+    copy = None
     # Every failure is this clip's answer, reported per clip: torchcodec, the processor and
     # Pillow raise RuntimeError, ValueError, OSError and more, and one clip must not hide what
     # the others are.
@@ -584,6 +639,13 @@ def clip(spec, job, out, tools):
                 "its bytes hash to %s, not the %s prepare read; it changed since"
                 % (sha256_hex(data), job["sha256"])
             )
+        problem = video_container_problem(data[:VIDEO_CONTAINER_HEAD])
+        if problem is not None:
+            raise ValueError(problem)
+        # The checkpoint's own video path opens a file by its path: it is given a copy of the
+        # bytes hashed and checked here, never the row's path, which could change in between.
+        copy = out / (".source-%s%s" % (job["sha256"], video_container(data)[1]))
+        copy.write_bytes(data)
         torch, Image, processor = tools["torch"], tools["Image"], tools["processor"]
         decoder = tools["VideoDecoder"](data, seek_mode="exact", num_ffmpeg_threads=0)
         stream = decoder.metadata
@@ -632,7 +694,7 @@ def clip(spec, job, out, tools):
         question = spec["proof_question"]
         own = processor.apply_chat_template(
             [{"role": "user", "content": [
-                {"type": "video", "path": job["path"]}, {"type": "text", "text": question}]}],
+                {"type": "video", "path": str(copy)}, {"type": "text", "text": question}]}],
             add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt",
         )
         content, _ = video_turn(question, read, spec["order"])
@@ -699,6 +761,9 @@ def clip(spec, job, out, tools):
         )
     except Exception as exc:
         facts["error"] = "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        if copy is not None:
+            copy.unlink(missing_ok=True)
     return facts
 
 
@@ -724,7 +789,9 @@ def facts_from(answer: Mapping[str, Any], turns: int) -> ClipFacts:
     if error is not None:
         if not isinstance(error, str):
             raise VideoCheckUnavailable(f"the video check answered an error of {error!r}")
-        return ClipFacts(sha256=sha, error=error)
+        # Redacted as every stage's subprocess text is: FFmpeg's and the Hub's errors can name
+        # a URL with its credentials.
+        return ClipFacts(sha256=sha, error=envs.redact_text(error))
     manifest, digest = answer.get("manifest"), answer.get("manifest_sha256")
     if not (isinstance(digest, str) and _SHA256.fullmatch(digest)) or manifest != f"{digest}.json":
         raise VideoCheckUnavailable(
@@ -856,7 +923,7 @@ class TorchcodecVideoDecoder:
             except OSError as exc:
                 logger.exception("could not start the video check script")
                 raise VideoCheckUnavailable(f"{type(exc).__name__}: {exc}") from exc
-            stderr = (proc.stderr or "").strip()
+            stderr = envs.redact_text(proc.stderr or "").strip()
             if proc.returncode == NO_FFMPEG_EXIT:
                 raise VideoCheckUnavailable(NO_FFMPEG.format(why=stderr[-300:] or "no stderr"))
             if proc.returncode != 0 or not answer.is_file():

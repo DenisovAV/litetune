@@ -39,10 +39,14 @@ QUESTIONS = ("What colour is the cube?", "How many spheres are there?", "Is the 
 CLIPS = 8
 
 
+# What an MP4 file begins with: its first box, 24 bytes long, of type `ftyp`.
+MP4_HEAD = b"\x00\x00\x00\x18ftypisom"
+
+
 def _clip(tmp_path: Path, name: str, data: bytes | None = None) -> str:
     path = tmp_path / "clips" / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data if data is not None else f"clip {name}".encode())
+    path.write_bytes(data if data is not None else MP4_HEAD + f"clip {name}".encode())
     return f"clips/{name}"
 
 
@@ -364,3 +368,46 @@ def test_a_decoder_that_cannot_run_stops_prepare(tmp_path):
     with pytest.raises(PrepareError, match=r"could not be decoded, so no split was written: "):
         prepare(_request(tmp_path, videos=Broken()))
     assert not (tmp_path / "split" / "video").exists()
+
+
+# -- what a clip may be --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"#EXTM3U\n#EXT-X-VERSION:3\nhttps://example.com/segment0.ts\n",
+        b"ffconcat version 1.0\nfile /etc/hosts\n",
+        b"v=0\no=- 0 0 IN IP4 127.0.0.1\n",
+        b'<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011">',
+        # `ftyp` where a box's size belongs, not after it.
+        b"ftyp\x00\x00\x00\x18isom",
+        # A RIFF file of another form: a WAV.
+        b"RIFF\x24\x00\x00\x00WAVEfmt ",
+        b"",
+    ],
+)
+def test_a_video_that_is_not_a_self_contained_container_is_refused_by_its_line(tmp_path, data):
+    rows = _rows(tmp_path)
+    (tmp_path / "clips" / "scene-1.mp4").write_bytes(data)
+    decoder = FakeVideoDecoder()
+    with pytest.raises(PrepareError, match=r":4: the video .*scene-1.mp4 is not an MP4, MOV"):
+        prepare(_request(tmp_path, rows, videos=decoder))
+    assert decoder.calls == []
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        MP4_HEAD,
+        b"\x00\x00\x00\x14ftypqt  ",
+        b"\x1a\x45\xdf\xa3\x01\x00\x00\x00",
+        b"RIFF\x24\x00\x00\x00AVI LIST",
+    ],
+)
+def test_mp4_mov_matroska_and_avi_are_decoded(tmp_path, head):
+    rows = _rows(tmp_path)
+    (tmp_path / "clips" / "scene-1.mp4").write_bytes(head + b"rest")
+    assert llm_video.container_problem(head) is None
+    result = prepare(_request(tmp_path, rows))
+    assert result.outcome is not Outcome.FAILED
