@@ -18,10 +18,13 @@ from litetune import capabilities as c
 from litetune import (
     embedding_npu,
     embedding_vision,
+    llm_audio,
+    llm_images,
     llm_npu,
     models,
     npu_intel,
     onnx_convert,
+    onnx_mobius,
     prepare,
     stt_litert,
     stt_onnx,
@@ -31,21 +34,10 @@ from litetune import (
 from litetune.recipes import ALIASES
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIGS = json.loads(
-    (ROOT / "website" / "test" / "fixtures" / "model_configs.json").read_text(encoding="utf-8")
-)["models"]
+# Each checkpoint's config.json, read from the Hub at the revision `_revisions.json` names.
+SNAPSHOTS = ROOT / "tests" / "fixtures" / "hf_configs"
+REVISIONS = json.loads((SNAPSHOTS / "_revisions.json").read_text(encoding="utf-8"))
 
-# The six README checkpoints with no site card, which the site's fixture therefore leaves out.
-# Read from each config.json on the Hub at main, 2026-12-27: `model_type` lfm2,
-# `Lfm2ForCausalLM`, no vision_config and no audio_config.
-UNCARDED_TEXT_MODELS = (
-    "LiquidAI/LFM2.5-1.2B-Instruct",
-    "LiquidAI/LFM2.5-1.2B-Thinking",
-    "LiquidAI/LFM2.5-1.2B-JP",
-    "LiquidAI/LFM2.5-1.2B-JP-202606",
-    "LiquidAI/LFM2-2.6B",
-    "LiquidAI/LFM2-2.6B-Exp",
-)
 
 # The README row of each checkpoint, by its Hub id. The Qwen 3.5 row stands for three
 # checkpoints.
@@ -82,17 +74,12 @@ ROWS: dict[str, tuple[str, ...]] = {
 }
 
 
-def config_of(hub_id: str) -> dict[str, Any]:
-    """A config.json with what the site's fixture records of the checkpoint; an id the fixture
-    and `UNCARDED_TEXT_MODELS` both lack is an error, not a text model."""
-    if hub_id in UNCARDED_TEXT_MODELS:
-        return {"model_type": "lfm2"}
-    seen = CONFIGS[hub_id]
-    config: dict[str, Any] = {"model_type": "from-the-fixture"}
-    if seen.get("vision_config"):
-        config["vision_config"] = {}
-    if seen.get("audio_config"):
-        config["audio_config"] = {}
+def config_of(hub_id: str, **changed: Any) -> dict[str, Any]:
+    """The checkpoint's config.json from its snapshot, with `changed` keys set over it; an id
+    with no snapshot is an error."""
+    path = SNAPSHOTS / (hub_id.replace("/", "--") + ".json")
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.update(changed)
     return config
 
 
@@ -111,6 +98,15 @@ def readme_matrix() -> dict[str, dict[str, str]]:
     return rows
 
 
+def status(cell: str) -> str:
+    """A README cell as a grid status: "refused (why)" is refused, "no" or "no (why)" not built,
+    anything else accepted."""
+    assert cell, "an empty README cell says neither yes nor no"
+    if cell.startswith("refused"):
+        return "refused"
+    return "not_built" if re.match(r"no\b", cell) else "accepted"
+
+
 def yes(cell: str) -> bool:
     assert cell, "an empty README cell says neither yes nor no"
     return re.match(r"(no|refused)\b", cell) is None
@@ -127,9 +123,12 @@ def test_the_grid_says_what_the_readme_row_says(row):
         cap = c.of(hub_id, config_of(hub_id))
         assert cap.kind == "llm"
         text = cap.grid[c.TEXT]
-        assert text[c.LITERTLM].accepted == yes(said["`convert litertlm`"]), hub_id
-        assert text[c.ONNX].accepted == yes(said["`convert onnx`"]), hub_id
-        assert text[c.NPU_QUALCOMM].accepted == yes(said["NPU (Qualcomm)"]), hub_id
+        for column, stage in (
+            ("`convert litertlm`", c.LITERTLM),
+            ("`convert onnx`", c.ONNX),
+            ("NPU (Qualcomm)", c.NPU_QUALCOMM),
+        ):
+            assert text[stage].status == status(said[column]), (hub_id, column)
         lora = {"attention, MLP": "attention+mlp", "attention only": "attention"}
         expected = lora.get(said["LoRA files"], "refused" if not yes(said["LoRA files"]) else None)
         assert cap.lora_file == expected, hub_id
@@ -141,8 +140,8 @@ def test_the_grid_says_what_the_readme_row_says(row):
 def test_a_refused_readme_npu_cell_is_a_refused_cell():
     # FunctionGemma's README cell is "refused": `llm_npu.BLOCKED` turns it away, which is a
     # different fact from a family nobody has built (Gemma 3 1B's "no").
-    blocked = c.of("google/functiongemma-270m-it", {"model_type": "gemma3_text"})
-    unbuilt = c.of("google/gemma-3-1b-it", {"model_type": "gemma3_text"})
+    blocked = c.of("google/functiongemma-270m-it", config_of("google/functiongemma-270m-it"))
+    unbuilt = c.of("google/gemma-3-1b-it", config_of("google/gemma-3-1b-it"))
     assert blocked.grid[c.TEXT][c.NPU_QUALCOMM].status == "refused"
     assert "functiongemma" in llm_npu.BLOCKED
     assert unbuilt.grid[c.TEXT][c.NPU_QUALCOMM].status == "not_built"
@@ -221,7 +220,7 @@ def test_a_picture_model_whose_onnx_folder_carries_text_only_has_a_hole():
 
 
 def test_a_size_convert_onnx_has_not_built_is_a_hole_in_a_required_stage():
-    cap = c.of("Qwen/Qwen3-8B", {"model_type": "qwen3"})
+    cap = c.of("Qwen/Qwen3-8B", config_of("Qwen/Qwen3-8B"))
     onnx = cap.grid[c.TEXT][c.ONNX]
     assert onnx.status == "not_built"
     assert onnx.reason == onnx_convert.family_refusal("qwen-3", "Qwen/Qwen3-8B")
@@ -229,7 +228,7 @@ def test_a_size_convert_onnx_has_not_built_is_a_hole_in_a_required_stage():
 
 
 def test_an_npu_that_is_not_built_is_no_hole():
-    cap = c.of("Qwen/Qwen3-1.7B", {"model_type": "qwen3"})
+    cap = c.of("Qwen/Qwen3-1.7B", config_of("Qwen/Qwen3-1.7B"))
     assert cap.grid[c.TEXT][c.NPU_QUALCOMM].status == "not_built"
     assert cap.holes() == []
 
@@ -323,7 +322,7 @@ def test_as_dict_is_json():
     cap = c.of("google/gemma-4-E2B-it", config_of("google/gemma-4-E2B-it"))
     said = json.loads(json.dumps(cap.as_dict()))
     assert said["grid"]["audio"]["convert.onnx"]["status"] == "accepted"
-    npu = c.of("Qwen/Qwen3-0.6B", {"model_type": "qwen3"}).as_dict()["grid"]["text"]
+    npu = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()["grid"]["text"]
     assert npu["convert.npu.qualcomm"]["socs"] == list(llm_npu.NPU_SOCS)
     assert npu["convert.npu.qualcomm"]["conditions"]
 
@@ -339,16 +338,6 @@ def test_a_family_convert_onnx_turns_away_is_refused_not_unbuilt():
     assert cap.grid[c.IMAGES][c.ONNX].status == "refused"
 
 
-def test_an_onnx_folder_without_an_audio_encoder_does_not_take_audio():
-    # Gemma 4 31B's mobius path carries no audio encoder (`MobiusPath.takes_audio`); a config
-    # that claimed an audio tower would leave a hole there, not an accepted cell.
-    cap = c.of(
-        "google/gemma-4-31B-it", {"model_type": "gemma4", "vision_config": {}, "audio_config": {}}
-    )
-    assert not cap.grid[c.AUDIO][c.ONNX].accepted
-    assert (c.AUDIO, c.ONNX) in {(h.input, h.stage) for h in cap.holes()}
-
-
 @pytest.mark.parametrize(
     ("hub_id", "wire"),
     [
@@ -361,10 +350,10 @@ def test_an_onnx_folder_without_an_audio_encoder_does_not_take_audio():
 def test_tool_calls_are_the_checkpoints_not_the_familys(hub_id, wire):
     # The README's tool-call sentence names LFM2.5 350M and not 230M or 1.2B JP, all one family
     # (`ModelRules.tool_path_patterns`).
-    assert c.of(hub_id, {"model_type": "lfm2"}).tool_calls == wire
+    assert c.of(hub_id, config_of(hub_id)).tool_calls == wire
 
 
-# -- what the README gets wrong, which the generated matrix will not (PR 4) -----------------
+# -- refusals in the deciding module's words -------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -375,8 +364,8 @@ def test_tool_calls_are_the_checkpoints_not_the_familys(hub_id, wire):
         ("Qwen/Qwen3.5-0.8B", "qwen-3.5"),
     ],
 )
-def test_a_blocked_npu_family_is_refused_where_the_readme_says_no(hub_id, family):
-    # README says "no"; `llm_npu.BLOCKED` names a known failure, which is a refusal.
+def test_a_blocked_npu_family_is_refused_in_the_npu_paths_words(hub_id, family):
+    # `llm_npu.BLOCKED` names a known failure, which is a refusal.
     npu = c.of(hub_id, config_of(hub_id)).grid[c.TEXT][c.NPU_QUALCOMM]
     assert npu.status == "refused"
     assert npu.reason == llm_npu.family_problem(family, hub_id)
@@ -386,9 +375,9 @@ def test_a_blocked_npu_family_is_refused_where_the_readme_says_no(hub_id, family
 
 
 def test_each_convert_stage_lists_the_precisions_its_command_takes():
-    llm = c.of("Qwen/Qwen3-0.6B", {"model_type": "qwen3"}).grid[c.TEXT]
+    llm = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).grid[c.TEXT]
     assert llm[c.LITERTLM].precisions == tuple(ALIASES)
-    assert llm[c.ONNX].precisions == (*onnx_convert.RECIPES, onnx_convert.TUNED_RECIPE)
+    assert llm[c.ONNX].precisions == ("fp32", "fp16", "int8", "int4", "int4-tuned")
     robot = c.of("lerobot/smolvla_libero", SMOLVLA).grid[c.TEXT]
     # `convert litertlm --recipe int4-tuned` is refused for a policy (`cli._tuned_int4_problem`).
     assert robot[c.LITERTLM].precisions == ("fp32", "fp16", "int8", "int4")
@@ -424,7 +413,7 @@ def test_bge_small_is_supported_on_the_one_input_it_takes():
 
 
 def test_a_built_llm_npu_compiles_no_picture_encoder():
-    cap = c.of("Qwen/Qwen3-0.6B", {"model_type": "qwen3", "vision_config": {}})
+    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", vision_config={}))
     assert cap.grid[c.TEXT][c.NPU_QUALCOMM].accepted
     assert not cap.grid[c.IMAGES][c.NPU_QUALCOMM].accepted
     assert (c.IMAGES, c.NPU_QUALCOMM) in {(h.input, h.stage) for h in cap.holes()}
@@ -448,23 +437,10 @@ def test_a_required_stage_is_a_hole_on_every_input_even_where_text_is_one_too():
 
 
 def test_audio_is_tuned_only_where_a_spec_names_the_checkpoint():
-    cap = c.of("Qwen/Qwen3-0.6B", {"model_type": "qwen3", "audio_config": {}})
+    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", audio_config={}))
     tune = cap.grid[c.AUDIO][c.TUNE]
     assert tune.status == "not_built"
     assert "llm_audio.AUDIO_SPECS" in tune.reason
-
-
-def test_a_repack_of_a_family_with_an_audio_onnx_path_is_held_back_by_its_own_spec():
-    # `MobiusPath.takes_audio` is true for gemma-4-e2b, but the specs match exact ids.
-    cap = c.of("unsloth/gemma-4-E2B-it", {"model_type": "gemma4", "audio_config": {}})
-    assert cap.family == "gemma-4-e2b"
-    assert "llm_audio.AUDIO_SPECS" in cap.grid[c.AUDIO][c.ONNX].reason
-    assert (
-        "takes_audio"
-        in c.of("google/gemma-4-31B-it", {"model_type": "gemma4", "audio_config": {}})
-        .grid[c.AUDIO][c.ONNX]
-        .reason
-    )
 
 
 def test_an_onnx_picture_folder_needs_both_the_family_and_the_checkpoints_spec():
@@ -485,12 +461,12 @@ def test_a_whisper_litetune_has_not_pinned_is_speech_and_not_built():
 
 
 def test_lora_files_say_why_in_the_rules_words():
-    lfm = c.of("LiquidAI/LFM2.5-350M", {"model_type": "lfm2"})
+    lfm = c.of("LiquidAI/LFM2.5-350M", config_of("LiquidAI/LFM2.5-350M"))
     rules = models.identify("LiquidAI/LFM2.5-350M")
     assert rules is not None
     assert lfm.lora_file == "attention"
     assert lfm.lora_file_reason == rules.lora_mlp_refused
-    granite = c.of("ibm-granite/granite-4.1-3b", {"model_type": "granitemoehybrid"})
+    granite = c.of("ibm-granite/granite-4.1-3b", config_of("ibm-granite/granite-4.1-3b"))
     assert granite.lora_file == "refused"
     assert "lora_slots_exporter" in granite.lora_file_reason
 
@@ -540,17 +516,145 @@ def test_the_holes_that_remain_are_these():
     assert found == HOLES_ON_MAIN
 
 
-@pytest.mark.parametrize("hub_id", ["unsloth/LFM2.5-VL-450M", "unsloth/gemma-4-E2B-it"])
-def test_a_repack_gets_no_onnx_picture_folder_without_a_spec_of_its_own(hub_id):
-    # The family has a picture ONNX path (a builder's `PICTURE_SIZES` or a mobius folder), but
-    # `picture_spec_for` matches exact ids.
-    cap = c.of(hub_id, {"model_type": "x", "vision_config": {}})
-    onnx = cap.grid[c.IMAGES][c.ONNX]
-    assert onnx.status == "not_built"
-    assert "llm_images.PICTURE_SPECS" in onnx.reason
+@pytest.mark.parametrize(
+    ("hub_id", "base"),
+    [
+        ("unsloth/LFM2.5-VL-450M", "LiquidAI/LFM2.5-VL-450M"),
+        ("unsloth/gemma-4-E2B-it", "google/gemma-4-E2B-it"),
+    ],
+)
+def test_a_repack_gets_no_onnx_media_without_a_spec_of_its_own(hub_id, base):
+    # The family has a picture ONNX path (a builder's `PICTURE_SIZES` or a mobius folder, which
+    # for gemma-4-e2b takes audio too), but the specs match exact ids.
+    cap = c.of(hub_id, config_of(base))
+    assert cap.grid[c.TEXT][c.ONNX].accepted
+    for input in cap.takes[1:]:
+        onnx = cap.grid[input][c.ONNX]
+        assert onnx.status == "not_built"
+        assert "llm_images.PICTURE_SPECS" in onnx.reason or "llm_audio.AUDIO_SPECS" in onnx.reason
+
+
+@pytest.mark.parametrize(
+    ("hub_id", "changed"),
+    [
+        # A 31B config that claims an audio tower: its mobius folder takes none.
+        ("google/gemma-4-31B-it", {"audio_config": {}}),
+        # An E2B config without its vision tower.
+        ("google/gemma-4-E2B-it", {"vision_config": None}),
+    ],
+)
+def test_convert_onnx_refuses_a_config_whose_towers_are_not_the_mobius_specs(hub_id, changed):
+    config = config_of(hub_id, **changed)
+    cap = c.of(hub_id, config)
+    exporter = onnx_convert.exporter_for(cap.family)
+    assert isinstance(exporter, onnx_mobius.MobiusPath)
+    said = onnx_mobius.config_refusal(config, exporter)
+    assert said is not None
+    for input in cap.takes:
+        assert cap.grid[input][c.ONNX] == c.Cell("refused", said)
+
+
+def test_convert_onnx_refuses_a_config_that_is_not_the_sizes():
+    # Named Qwen3-0.6B, shaped like something else (`onnx_convert.config_refusal`).
+    config = config_of("Qwen/Qwen3-0.6B", model_type="llama")
+    cap = c.of("Qwen/Qwen3-0.6B", config)
+    size = onnx_convert.size_of("Qwen/Qwen3-0.6B")
+    assert size is not None
+    assert cap.grid[c.TEXT][c.ONNX] == c.Cell(
+        "refused", onnx_convert.config_shape_refusal(config, size) or ""
+    )
+
+
+def test_a_hub_id_is_never_read_as_a_local_folder(tmp_path, monkeypatch):
+    # A folder named like the id, holding another model's record, changes nothing.
+    folder = tmp_path / "Qwen" / "Qwen3-0.6B"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps({"model_type": "gemma4"}), encoding="utf-8")
+    (folder / "litetune.json").write_text(
+        json.dumps({"base_model": "google/gemma-4-E2B-it"}), encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    # The record would make `picture_spec_for` answer with Gemma 4's spec.
+    assert llm_images.picture_spec_for("Qwen/Qwen3-0.6B") is not None
+    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", vision_config={}, audio_config={}))
+    assert cap.family == "qwen-3"
+    for input in (c.IMAGES, c.AUDIO):
+        for stage in (c.TUNE, c.LITERTLM):
+            assert cap.grid[input][stage].status == "not_built", (input, stage)
 
 
 def test_a_text_family_given_an_audio_tower_converts_no_audio():
-    cap = c.of("Qwen/Qwen3-0.6B", {"model_type": "qwen3", "audio_config": {}})
+    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", audio_config={}))
     assert not cap.grid[c.AUDIO][c.LITERTLM].accepted
     assert "MobiusPath" in cap.grid[c.AUDIO][c.ONNX].reason
+
+
+@pytest.mark.parametrize("spec", llm_images.PICTURE_SPECS, ids=lambda s: s.model)
+def test_a_litertlm_tower_is_the_one_the_specs_export_flags_add(spec):
+    # Independent of `tune`: what `convert litertlm` exports is `PictureSpec.export_flags`.
+    cap = c.of(spec.model, config_of(spec.model))
+    flags = set(spec.export_flags)
+    assert cap.grid[c.IMAGES][c.LITERTLM].accepted == ("--export_vision_encoder=True" in flags)
+    if c.AUDIO in cap.takes:
+        assert cap.grid[c.AUDIO][c.LITERTLM].accepted == ("--export_audio_encoder=True" in flags)
+    assert "--export_vision_encoder=True" in llm_images.EXPORT_FLAGS
+    assert "--export_audio_encoder=True" in llm_audio.EXPORT_FLAGS
+
+
+def test_a_family_s_unloadable_recipes_are_not_listed(monkeypatch):
+    from dataclasses import replace
+
+    rules = models.identify_name("Qwen/Qwen3-0.6B")
+    assert rules is not None
+    monkeypatch.setattr(
+        models,
+        "identify_name",
+        # What `int4` and `int4-tuned` stand for (`recipes.resolve`).
+        lambda name: replace(rules, unloadable_recipes=("dynamic_wi4b32_afp32",)),
+    )
+    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B"))
+    precisions = cap.grid[c.TEXT][c.LITERTLM].precisions
+    assert precisions == ("fp32", "fp16", "int8")
+
+
+def test_a_built_npu_must_be_built_for_the_same_socs_on_every_input():
+    yes_ = c.Cell("accepted")
+    grid = {
+        c.TEXT: {c.TUNE: yes_, c.LITERTLM: yes_, c.ONNX: yes_, c.NPU_QUALCOMM: c._npu(("A", "B"))},
+        c.IMAGES: {c.TUNE: yes_, c.LITERTLM: yes_, c.ONNX: yes_, c.NPU_QUALCOMM: c._npu(("A",))},
+    }
+    cap = c.Capabilities("x/y", "llm", "f", (c.TEXT, c.IMAGES), grid)
+    [hole] = cap.holes()
+    assert (hole.input, hole.stage) == (c.IMAGES, c.NPU_QUALCOMM)
+    assert "B" in hole.cell.reason
+
+
+def test_an_npu_cell_with_no_soc_is_not_built():
+    assert c._npu(()).status == "not_built"
+    assert c._npu(("SM8750",), ("int8",)) == c.Cell(
+        "accepted", precisions=("int8",), socs=("SM8750",)
+    )
+
+
+@pytest.mark.parametrize(
+    ("flags", "images", "audio"),
+    [
+        (llm_images.MULTIMODAL_EXPORT_FLAGS, True, True),
+        (llm_images.EXPORT_FLAGS, True, False),
+        (("--task=multimodal_lm", "--export_audio_encoder=True"), False, True),
+    ],
+    ids=["both-towers", "vision-only", "audio-only"],
+)
+def test_the_litertlm_media_cells_follow_the_export_flags_not_tune(
+    monkeypatch, flags, images, audio
+):
+    from dataclasses import replace
+
+    spec = llm_images.spec_named("google/gemma-4-E2B-it")
+    assert spec is not None and spec.takes_audio
+    changed = replace(spec, export_flags=flags)
+    monkeypatch.setattr(llm_images, "spec_named", lambda name: changed)
+    cap = c.of("google/gemma-4-E2B-it", config_of("google/gemma-4-E2B-it"))
+    assert cap.grid[c.IMAGES][c.TUNE].accepted and cap.grid[c.AUDIO][c.TUNE].accepted
+    assert cap.grid[c.IMAGES][c.LITERTLM].accepted is images
+    assert cap.grid[c.AUDIO][c.LITERTLM].accepted is audio

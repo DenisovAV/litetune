@@ -156,6 +156,12 @@ def audio_spec_for(model: str | None) -> llm_images.PictureSpec | None:
     return spec if spec is not None and spec.takes_audio else None
 
 
+def audio_spec_named(name: str) -> llm_images.PictureSpec | None:
+    """`audio_spec_for` of the id `name`, read as a name alone (`llm_images.spec_named`)."""
+    spec = llm_images.spec_named(name)
+    return spec if spec is not None and spec.takes_audio else None
+
+
 def is_audio_model(model: str | None) -> bool:
     """Whether `model` is one litetune trains on audio clips (`audio_spec_for`)."""
     return audio_spec_for(model) is not None

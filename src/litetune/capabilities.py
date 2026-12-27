@@ -37,6 +37,7 @@ from litetune import (
     onnx_convert,
     onnx_mobius,
     prepare,
+    recipes,
     stt_dataset,
     stt_litert,
     stt_onnx,
@@ -121,6 +122,13 @@ def _accepted(
     return Cell("accepted", precisions=precisions, socs=socs, conditions=conditions)
 
 
+def _npu(socs: tuple[str, ...], precisions: tuple[str, ...] = (), **kw: Any) -> Cell:
+    """An NPU cell: accepted on `socs`, and not built where no SoC is left."""
+    if not socs:
+        return _not_built("no SoC takes it")
+    return _accepted(precisions, socs, **kw)
+
+
 def _refused(reason: str) -> Cell:
     return Cell("refused", reason=reason)
 
@@ -174,19 +182,24 @@ class Capabilities:
 
         Every required stage of the kind must accept every input the checkpoint takes. A stage
         that is not required (an NPU) is held to every input only where it accepts the first
-        one (text, or a Whisper's audio): where it is built at all.
+        one (text, or a Whisper's audio): where it is built at all, and on every SoC it is
+        built for. An NPU cell accepted on no SoC is not built.
         """
         found: list[Hole] = []
         required = REQUIRED[self.kind]
         optional = [stage for stage in self.stages if stage not in required]
         built = [s for s in optional if (c := self.cell(self.takes[0], s)) and c.accepted]
         for stage in (*required, *built):
+            first = self.cell(self.takes[0], stage)
             for input in self.takes:
                 got = self.cell(input, stage)
                 if got is None:
                     got = _not_built(f"{stage} has no path for {input}")
                 if not got.accepted:
                     found.append(Hole(input, stage, got))
+                elif first is not None and (missing := set(first.socs) - set(got.socs)):
+                    shown = ", ".join(sorted(missing))
+                    found.append(Hole(input, stage, _not_built(f"not built for {shown}")))
         return found
 
     def as_dict(self) -> dict[str, Any]:
@@ -262,20 +275,34 @@ def of(hub_id: str, config: Mapping[str, Any]) -> Capabilities:
     family = embedding_models.family_of(hub_id)
     if family is not None:
         return _embedding(hub_id, family, inputs)
-    return _llm(hub_id, inputs)
+    return _llm(hub_id, inputs, config)
 
 
-_LITERTLM_PRECISIONS: Final = tuple(ALIASES)
-_ONNX_PRECISIONS: Final = (*onnx_convert.RECIPES, onnx_convert.TUNED_RECIPE)
+# A tower `convert litertlm` exports for a spec, by the flag it adds (`PictureSpec.export_flags`).
+_TOWER_FLAGS: Final = {IMAGES: "--export_vision_encoder=True", AUDIO: "--export_audio_encoder=True"}
 
 
-def _llm(hub_id: str, inputs: tuple[str, ...]) -> Capabilities:
-    rules = models.identify(hub_id)
+def _llm(hub_id: str, inputs: tuple[str, ...], config: Mapping[str, Any]) -> Capabilities:
+    # By name alone: a Hub id is not read as a local folder of the same name.
+    rules = models.identify_name(hub_id)
     if rules is None:
         raise UnknownArchitecture(f"{hub_id}: {models.UNKNOWN_FAMILY}")
     family = rules.family
-    picture = llm_images.picture_spec_for(hub_id)
-    audio = llm_audio.audio_spec_for(hub_id)
+    picture = llm_images.spec_named(hub_id)
+    audio = llm_audio.audio_spec_named(hub_id)
+    # `models.plan_export` refuses a family's `unloadable_recipes`, by the recipe a name
+    # stands for.
+    litertlm_precisions = tuple(
+        r for r in ALIASES if recipes.resolve(r) not in rules.unloadable_recipes
+    )
+
+    def exported(input: str) -> Cell:
+        if picture is not None and _TOWER_FLAGS[input] in picture.export_flags:
+            return _accepted(litertlm_precisions)
+        if not tune[input].accepted:
+            return tune[input]
+        assert picture is not None  # a tuned picture or audio input has a spec
+        return _not_built(f"{picture.model}'s export_flags carry no {input} tower")
 
     def media(spec: Any, what: str) -> Cell:
         if spec is not None:
@@ -288,11 +315,11 @@ def _llm(hub_id: str, inputs: tuple[str, ...]) -> Capabilities:
         AUDIO: media(audio, "audio clips"),
     }
     litertlm: dict[str, Cell] = {
-        TEXT: _accepted(_LITERTLM_PRECISIONS),
-        IMAGES: _accepted(_LITERTLM_PRECISIONS) if picture is not None else tune[IMAGES],
-        AUDIO: _accepted(_LITERTLM_PRECISIONS) if audio is not None else tune[AUDIO],
+        TEXT: _accepted(litertlm_precisions),
+        IMAGES: exported(IMAGES),
+        AUDIO: exported(AUDIO),
     }
-    onnx = _llm_onnx(hub_id, family, picture, audio)
+    onnx = _llm_onnx(hub_id, family, picture, audio, config)
     npu = _llm_npu(hub_id, family)
     grid = {
         input: {TUNE: tune[input], LITERTLM: litertlm[input], ONNX: onnx[input], **npu[input]}
@@ -321,23 +348,34 @@ def _spec_table(what: str) -> str:
     return "llm_audio.AUDIO_SPECS" if what == "audio clips" else "llm_images.PICTURE_SPECS"
 
 
-def _llm_onnx(hub_id: str, family: str, picture: Any, audio: Any) -> dict[str, Cell]:
+def _llm_onnx(
+    hub_id: str, family: str, picture: Any, audio: Any, config: Mapping[str, Any]
+) -> dict[str, Cell]:
     refusal = onnx_convert.family_refusal(family, hub_id)
     if refusal is not None:
         refused = family in onnx_convert.REFUSED_FAMILIES
         cell = _refused(refusal) if refused else _not_built(refusal)
         return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+    # What `convert onnx` holds the checkpoint's own config.json to before it builds: its
+    # shape (`config_refusal`), and for a mobius folder its towers (`_mobius_refusal`).
+    size = onnx_convert.size_of(hub_id)
+    assert size is not None  # `family_refusal` returned None for a size `SIZES` holds
     exporter = onnx_convert.exporter_for(family)
-    text = _accepted(_ONNX_PRECISIONS)
+    wrong = onnx_convert.config_shape_refusal(config, size)
+    if wrong is None and isinstance(exporter, onnx_mobius.MobiusPath):
+        wrong = onnx_mobius.config_refusal(config, exporter)
+    if wrong is not None:
+        cell = _refused(wrong)
+        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+    text = _accepted(tuple(onnx_convert.RECIPES))
     if isinstance(exporter, onnx_mobius.MobiusPath):
         images = (
             text
             if picture is not None
             else _not_built(f"{_spec_table('pictures')} has no entry for {hub_id}")
         )
-        if not exporter.takes_audio:
-            sound = _not_built(f"the {family} MobiusPath does not take audio (takes_audio)")
-        elif audio is None:
+        # `config_refusal` has held an audio_config to `takes_audio` already.
+        if audio is None:
             sound = _not_built(f"{_spec_table('audio clips')} has no entry for {hub_id}")
         else:
             sound = text
@@ -357,15 +395,15 @@ def _llm_npu(hub_id: str, family: str) -> dict[str, dict[str, Cell]]:
     if problem is None:
         # Judged by name here (`MEASURED_SIZES`); a run holds the checkpoint's own parameter
         # count to `MEASURED_PARAMETERS` (`family_problem`'s `parameters`).
-        text = _accepted(
-            socs=tuple(llm_npu.NPU_SOCS),
+        text = _npu(
+            tuple(llm_npu.NPU_SOCS),
             conditions=(
                 f"parameter count {llm_npu.MEASURED_PARAMETERS[family]:,} "
                 f"(llm_npu.MEASURED_PARAMETERS, band {llm_npu.PARAMETER_BAND:.0%})",
             ),
         )
-        # `llm_npu` compiles the language model; no picture or audio encoder is compiled.
-        media = _not_built("llm_npu compiles no picture or audio encoder")
+        # Every family this path is open to is a text model (`llm_npu.FAMILIES`).
+        media = _not_built("llm_npu.FAMILIES holds text models only; no tower has been compiled")
         return {
             TEXT: {NPU_QUALCOMM: text},
             IMAGES: {NPU_QUALCOMM: media},
@@ -393,16 +431,7 @@ def _embedding(
             return _accepted()
         return _not_built(f"{family.model}'s modalities are {', '.join(family.modalities)}")
 
-    onnx_text = (
-        _accepted()
-        if family.exported
-        # `onnx_convert.record_refusal`'s words for an embedding record; PR 1b moves them
-        # into a predicate this calls.
-        else _refused(
-            "the checkpoint is an embedding one of a family convert onnx does not export; "
-            "this path builds generation models"
-        )
-    )
+    onnx_text = _accepted() if family.exported else _refused(onnx_convert.EMBEDDING_RECORD_REFUSAL)
     grafted = family.convert == embedding_models.GRAFT
     npu_weights = (embedding_npu.NPU_WEIGHTS,)
     # A picture checkpoint's Qualcomm file is Google's text-vision file for the SoC, pinned in
@@ -422,8 +451,8 @@ def _embedding(
             npu = {NPU_QUALCOMM: tune, NPU_INTEL: tune}
         else:
             npu = {
-                NPU_QUALCOMM: _accepted(npu_weights, qualcomm[input]),
-                NPU_INTEL: _accepted(npu_weights, tuple(INTEL_SOCS)),
+                NPU_QUALCOMM: _npu(qualcomm[input], npu_weights),
+                NPU_INTEL: _npu(tuple(INTEL_SOCS), npu_weights),
             }
         if input == TEXT or not family.exported:
             onnx = onnx_text
@@ -446,7 +475,7 @@ def _robot(hub_id: str, policy: str, inputs: tuple[str, ...]) -> Capabilities:
     onnx_recipes = vla_groot_onnx.RECIPES if groot else vla_convert.RECIPES
     problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot)
     npu = (
-        _accepted(precisions=(vla_npu.PRECISION,), socs=tuple(vla_npu.NPU_SOCS))
+        _npu(tuple(vla_npu.NPU_SOCS), (vla_npu.PRECISION,))
         if problem is None
         else _refused(problem)
     )
