@@ -548,11 +548,14 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             )
         )
         return finish("failed_harness")
-    tuned = Path(request.reference) if request.reference else Path(str(record.get("model")))
-    reference_dir = stt_dataset.checkpoint_dir(tuned) if tuned.is_dir() else tuned
+    # A Hub id stays the string it was given: through Path it would read
+    # "openai\\whisper-tiny" on Windows, which the Hub does not know.
+    reference_text = request.reference or str(record.get("model"))
+    tuned = Path(reference_text)
+    reference = str(stt_dataset.checkpoint_dir(tuned)) if tuned.is_dir() else reference_text
     language = record.get("language") or stt_dataset.DEFAULT_LANGUAGE
-    trecord = tune_record(str(tuned))
-    manifest.update(format=fmt, language=language, reference=str(tuned))
+    trecord = tune_record(reference_text)
+    manifest.update(format=fmt, language=language, reference=reference_text)
 
     # -- the rows --------------------------------------------------------------------------------
     data = request.data
@@ -733,7 +736,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             )
         )
 
-        sides: list[dict[str, Any]] = [{"name": "reference", "model": str(reference_dir)}]
+        sides: list[dict[str, Any]] = [{"name": "reference", "model": reference}]
         if not tuned.is_dir() and isinstance(record.get("revision"), str):
             # A Hub id: decoded at the commit the file was converted from, not today's main.
             sides[0]["revision"] = record["revision"]
@@ -754,7 +757,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         if env_check.outcome != Outcome.PASSED:
             return finish("failed_harness")
         rspec = {
-            "tokenizer": str(reference_dir),
+            "tokenizer": reference,
             "rows": clip_rows,
             "ids": ids,
             "threads": request.threads,
@@ -768,11 +771,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             why = failed or _tail((proc.stderr if proc else "") or "") or _exit_detail(proc)
             add(Check.unchecked(REFERENCE_CHECK, f"the reference did not decode the rows: {why}"))
             return finish("failed_harness")
-        add(
-            Check.passed(
-                REFERENCE_CHECK, f"{len(rows)} clips decoded by {reference_dir} in float32"
-            )
-        )
+        add(Check.passed(REFERENCE_CHECK, f"{len(rows)} clips decoded by {reference} in float32"))
     finally:
         for path in sorted(work.iterdir()):
             path.unlink()
