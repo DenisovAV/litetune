@@ -148,7 +148,7 @@ share one.
 - `LITETUNE_ENV_DIR`: the stage environments. Default `~/.cache/litetune/envs` (under
   `XDG_CACHE_HOME` when set).
 - `LITETUNE_CACHE_DIR`: what litetune measured and may reuse. Default `~/.cache/litetune` (under
-  `XDG_CACHE_HOME` when set). It holds two things, and while a `verify` runs a third:
+  `XDG_CACHE_HOME` when set). Inside it:
   `engine-cache/` holds one folder per running `verify`, the cache of every LiteRT-LM engine
   it opens on the CPU, removed when that `verify` ends (a run killed outright can leave its
   folder; delete it). `llm-reference/` holds the float reference's
@@ -175,6 +175,16 @@ share one.
   ran or was reused, from which file, made when and where. litetune never deletes an entry,
   and a link or any other file at an entry's name is left as it is, that run not cached and
   saying so; remove the folder to measure the reference again.
+  `onnx-generations/` holds the ids an ONNX `verify` generated, one folder per key, from the end
+  of generation until they are decoded into text; decoding them removes the folder. Each folder
+  carries `kept.json`: when and on which host the ids were made, by which litetune, and the
+  generation's exit status and stderr, which a reuse reports as its own. When the decode does not
+  finish, the folder stays and `verify` says where; the next `verify` with the same key (the
+  prompts and everything else the generation script is given, every file of the ONNX folder
+  except dotfiles -- by content up to 16 MiB, by size and modification time above that -- the
+  script itself, the stage environment's pins, and the host) decodes those ids instead of
+  generating again, notes it, and records it as `generations_reused` in the backend's manifest.
+  Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the

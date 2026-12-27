@@ -37,9 +37,14 @@ the scorer, liveness, the paired interval, the gates and the rows file -- is ver
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import logging
 import os
+import platform
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -49,6 +54,7 @@ from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, get_args
 
 from litetune import envs, onnx_mobius
+from litetune._version import __version__
 from litetune.evaluate import (
     BACKEND_OBSERVED,
     DARWIN_EVIDENCE,
@@ -103,6 +109,87 @@ RUNTIME_VERSION: Final = "0.20.0"
 # The generator's KV capacity floor: what the generation loop above ran with when gemma-3-270m-it
 # and Qwen2.5-0.5B-Instruct fp32 exports first matched the float reference (2026-12-06).
 MIN_MAX_LENGTH: Final = 1024
+# The decode step (`OnnxTextBackend._decode`) runs once for the whole split, in the reference's
+# environment, so it gets a budget of its own rather than one prompt's (`timeout_s`): a floor for
+# starting that environment cold on a loaded machine, and a little more per row. Measured
+# 2026-12-26 on an Apple M5 Pro whose environments sit on an external disk: 1,000 rows of 1,024
+# ids decoded in 36 s of wall time (3 s of CPU) on a quiet machine, while the same step of a
+# WebGPU split of LFM2.5-2.6B, under another job's load, did not finish in 300 s.
+DECODE_FLOOR_S: Final = 1800
+DECODE_PER_ROW_S: Final = 2
+# Under `envs.litetune_cache_root()`: a split's generated ids, kept from the end of generation
+# until they are decoded, so a decode that fails is redone without generating again. Each entry
+# holds the rows, the run report, `kept.json` (when, where and by which litetune they were made,
+# the script's exit status and the end of its stderr) and, written last, the `complete` marker.
+KEPT_GENERATIONS: Final = "onnx-generations"
+KEPT_MARKER: Final = "complete"
+KEPT_ABOUT: Final = "kept.json"
+# A folder file up to this size enters the key by its content, a larger one (the weights) by its
+# size and modification time, which a re-export changes.
+KEY_HASHED_BYTES: Final = 16 * 1024 * 1024
+
+
+def decode_budget(rows: int) -> int:
+    """Seconds the decode step gets for a split of `rows` rows."""
+    return DECODE_FLOOR_S + DECODE_PER_ROW_S * rows
+
+
+def _host() -> str:
+    return socket.gethostname() or platform.node()
+
+
+def _is_kept(kept: Path | None) -> bool:
+    return kept is not None and (kept / KEPT_MARKER).is_file()
+
+
+def _keep(
+    kept: Path | None, results: Path, report: Path, proc: subprocess.CompletedProcess[str]
+) -> str | None:
+    """Keep a finished generation's rows, report and provenance at `kept`: built in a folder of
+    this process's own and moved into place whole, so no reader sees a copy cut short. Returns
+    why they were not kept, or None. Not raised: keeping serves a later run, not this one."""
+    if kept is None:
+        return "this run's key could not be computed"
+    if not results.is_file():
+        return "the generation wrote no rows"
+    if _is_kept(kept):
+        return None  # another run with this key kept the same split
+    building = kept.with_name(f"{kept.name}.building-{os.getpid()}")
+    try:
+        building.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(results, building / results.name)
+        if report.is_file():
+            shutil.copyfile(report, building / report.name)
+        about = {
+            "made_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+            "host": _host(),
+            "pid": os.getpid(),
+            "litetune": __version__,
+            "returncode": proc.returncode,
+            "stderr": (proc.stderr or "")[-2000:],
+        }
+        (building / KEPT_ABOUT).write_text(json.dumps(about), encoding="utf-8")
+        (building / KEPT_MARKER).write_text("", encoding="utf-8")
+        os.replace(building, kept)
+    except OSError as exc:
+        shutil.rmtree(building, ignore_errors=True)
+        logger.warning("could not keep the generated ids in %s: %s", kept, exc)
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _discard(kept: Path | None) -> None:
+    """Remove a decoded split's kept ids, the marker first, so a removal cut short leaves
+    nothing a later run would take for a whole entry."""
+    if kept is None or not kept.exists():
+        return
+    try:
+        (kept / KEPT_MARKER).unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("could not remove the kept ids' marker in %s: %s", kept, exc)
+        return
+    shutil.rmtree(kept, ignore_errors=True)
+
 
 Stop = Literal["eos", "max_tokens", "runtime_done"]
 SCORED_STOPS: Final = frozenset({"eos", "max_tokens"})
@@ -564,6 +651,9 @@ class OnnxTextBackend:
     trained_ids: TrainedIds | None = None
     report: OnnxRunReport | None = field(default=None, init=False)
     rows: dict[int, GeneratedRow] | None = field(default=None, init=False)
+    # Set when this run decoded ids a run before it generated and kept (`_take_kept`): where they
+    # were kept, when, on which host and by which litetune. The run report is that run's.
+    reused: dict[str, Any] | None = field(default=None, init=False)
 
     name = ENGINE
     # Every search setting, the token cap and greedy decoding reach the runtime on every row.
@@ -649,6 +739,7 @@ class OnnxTextBackend:
             "run_report": self.report.as_dict() if self.report else None,
             "requirements": envs.shown_requirements(self.env.requirements),
             "transport": "onnxruntime_genai python api, one process per split",
+            "generations_reused": self.reused,
             "rendering": "og.Tokenizer.apply_chat_template, then og.Tokenizer.encode",
             "decoder": (
                 f"transformers AutoTokenizer from the folder's tokenizer files, "
@@ -712,7 +803,7 @@ class OnnxTextBackend:
     def generate(
         self, prompts: Sequence[str], events: EventStream | None = None
     ) -> list[Generation]:
-        self.report, self.rows = None, None
+        self.report, self.rows, self.reused = None, None, None
         blocked = self._ensure(self.env, events) or self._ensure(self.decode_env, events)
         if blocked is None and self.trained_ids is not None:
             blocked = self._ensure(self.trained_ids.env, events)
@@ -758,31 +849,40 @@ class OnnxTextBackend:
                     return [Generation(i, p, harness_error=unread) for i, p in enumerate(prompts)]
                 spec["expected"] = expected
             spec_path.write_text(json.dumps(spec), encoding="utf-8")
-            if events:
-                events.note(
-                    f"{ENGINE}: generating {len(prompts)} completions on {self.provider}",
-                    backend=ENGINE,
-                    total=len(prompts),
-                )
+            kept = self._kept_dir(spec)
             budget = self.timeout_s * len(prompts)
             killed: str | None = None
-            library_path = cuda_library_path(self.env) if self.provider == "cuda" else None
-            try:
-                proc = self.env.run(
-                    ["python", str(script), str(spec_path)],
-                    timeout=budget,
-                    env={"LD_LIBRARY_PATH": library_path} if library_path else None,
-                )
-            except subprocess.TimeoutExpired as expired:
-                said = expired.stderr or ""
-                killed = (
-                    said.decode("utf-8", "surrogateescape") if isinstance(said, bytes) else said
-                )
-                proc = subprocess.CompletedProcess([], -1, "", killed)
-            except OSError as exc:
-                logger.exception("could not start the onnxruntime-genai generation script")
-                reason = f"{type(exc).__name__}: {exc}"
-                return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
+            kept_failure: str | None = None
+            proc = self._take_kept(kept, results, report, len(prompts), events)
+            if proc is None:
+                self._note_unmatched(kept, events)
+                if events:
+                    events.note(
+                        f"{ENGINE}: generating {len(prompts)} completions on {self.provider}",
+                        backend=ENGINE,
+                        total=len(prompts),
+                    )
+                library_path = cuda_library_path(self.env) if self.provider == "cuda" else None
+                try:
+                    proc = self.env.run(
+                        ["python", str(script), str(spec_path)],
+                        timeout=budget,
+                        env={"LD_LIBRARY_PATH": library_path} if library_path else None,
+                    )
+                except subprocess.TimeoutExpired as expired:
+                    said = expired.stderr or ""
+                    killed = (
+                        said.decode("utf-8", "surrogateescape") if isinstance(said, bytes) else said
+                    )
+                    proc = subprocess.CompletedProcess([], -1, "", killed)
+                except OSError as exc:
+                    logger.exception("could not start the onnxruntime-genai generation script")
+                    reason = f"{type(exc).__name__}: {exc}"
+                    return [Generation(i, p, harness_error=reason) for i, p in enumerate(prompts)]
+                if killed is None:
+                    # Kept whatever the exit status: `assemble_generations` scores a split that
+                    # wrote every row and then exited non-zero, and a reuse replays the status.
+                    kept_failure = _keep(kept, results, report, proc)
             self.report = OnnxRunReport.parse(report)
             if self.report is not None and self.report.gpu_unavailable is not None:
                 reason = self.report.gpu_unavailable
@@ -794,9 +894,18 @@ class OnnxTextBackend:
             self.rows, faults = parse_rows(results)
             texts, decode_failure = self._decode(work, events)
             if decode_failure is not None:
+                if _is_kept(kept):
+                    decode_failure += (
+                        f"; the generated ids are kept in {kept}: running verify again decodes "
+                        "them without generating, and deleting that folder generates them again"
+                    )
+                elif kept_failure is not None:
+                    decode_failure += f"; the generated ids could not be kept ({kept_failure})"
                 for index in self.rows:
                     faults[index] = decode_failure
                 texts = {}
+            else:
+                _discard(kept)
         if killed is not None:
             reason = f"no result after {budget}s on onnxruntime-genai's {self.provider} (timeout)"
             return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
@@ -840,6 +949,101 @@ class OnnxTextBackend:
             return None, "the reference's ids script did not give every prompt's ids"
         return [[int(i) for i in r] for r in found if isinstance(r, list)], ""
 
+    def _kept_dir(self, spec: GenerateSpec) -> Path | None:
+        """Where this split's generated ids are kept until decoded, named by everything that
+        decides them: the spec without its paths of output and of the folder; every file of the
+        folder but dotfiles, by its content when small and by size and modification time when
+        large; the generation script; the environment's identity; and the host, since the run
+        report's device readings are this machine's. None when the folder cannot be read, and
+        then nothing is kept."""
+        try:
+            files = []
+            for p in sorted(self.folder.rglob("*")):
+                rel = p.relative_to(self.folder)
+                if not p.is_file() or any(part.startswith(".") for part in rel.parts):
+                    continue
+                st = p.stat()
+                if st.st_size <= KEY_HASHED_BYTES:
+                    files.append((rel.as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()))
+                else:
+                    files.append((rel.as_posix(), f"{st.st_size}:{st.st_mtime_ns}"))
+        except OSError as exc:
+            logger.warning("the kept-ids key of %s could not be computed: %s", self.folder, exc)
+            return None
+        what = {
+            "spec": {k: v for k, v in spec.items() if k not in ("out", "report", "folder")},
+            "folder": files,
+            "script": hashlib.sha256(RUNTIME_SCRIPT.encode("utf-8")).hexdigest(),
+            "env": self.env.identity,
+            "host": [_host(), sys.platform, platform.machine()],
+        }
+        key = hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+        return envs.litetune_cache_root() / KEPT_GENERATIONS / key
+
+    def _take_kept(
+        self,
+        kept: Path | None,
+        results: Path,
+        report: Path,
+        n: int,
+        events: EventStream | None,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """The kept generation of this split copied into place, its exit status and stderr
+        replayed, and `self.reused` saying where it came from; None to generate."""
+        self.reused = None
+        if not _is_kept(kept):
+            return None
+        assert kept is not None
+        try:
+            about = json.loads((kept / KEPT_ABOUT).read_text(encoding="utf-8"))
+            shutil.copyfile(kept / results.name, results)
+            if (kept / report.name).is_file():
+                shutil.copyfile(kept / report.name, report)
+            proc = subprocess.CompletedProcess(
+                [], int(about["returncode"]), "", str(about.get("stderr", ""))
+            )
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning("the ids kept in %s could not be read; generating again: %s", kept, exc)
+            if events:
+                events.note(
+                    f"{ENGINE}: the ids kept in {kept} could not be read ({exc}); "
+                    "generating again",
+                    backend=ENGINE,
+                )
+            results.unlink(missing_ok=True)
+            report.unlink(missing_ok=True)
+            return None
+        self.reused = {
+            "from": str(kept),
+            "made_at": about.get("made_at"),
+            "host": about.get("host"),
+            "litetune": about.get("litetune"),
+        }
+        logger.info("decoding the ids generated at %s, kept in %s", about.get("made_at"), kept)
+        if events:
+            events.note(
+                f"{ENGINE}: decoding the {n} completions generated earlier "
+                f"({about.get('made_at')}) on {self.provider}, kept in {kept}",
+                backend=ENGINE,
+                total=n,
+            )
+        return proc
+
+    def _note_unmatched(self, kept: Path | None, events: EventStream | None) -> None:
+        """Say so when ids are kept for this folder's machine but none for this split: a run
+        that expected to decode them is about to generate."""
+        root = envs.litetune_cache_root() / KEPT_GENERATIONS
+        try:
+            others = [p for p in root.iterdir() if p != kept and _is_kept(p)]
+        except OSError:
+            return
+        if others and events:
+            events.note(
+                f"{ENGINE}: {len(others)} kept generation(s) under {root}, none of them this "
+                "split's (its prompts, settings, folder files, environment or host differ)",
+                backend=ENGINE,
+            )
+
     def _decode(self, work: Path, events: EventStream | None) -> tuple[dict[int, str], str | None]:
         """Each row's ids through the reference's decode call, or why that did not run."""
         if not self.rows:
@@ -854,11 +1058,20 @@ class OnnxTextBackend:
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
         try:
             proc = self.decode_env.run(
-                ["python", str(script), str(spec_path)], timeout=self.timeout_s
+                ["python", str(script), str(spec_path)], timeout=decode_budget(len(self.rows))
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except subprocess.TimeoutExpired as exc:
             logger.exception("the decode script did not finish")
-            return {}, f"the generated ids were not decoded: {type(exc).__name__}"
+            said = exc.stderr or ""
+            said = said.decode("utf-8", "replace") if isinstance(said, bytes) else said
+            tail = said.strip()[-300:] or "no stderr"
+            return {}, (
+                f"the generated ids were not decoded within {decode_budget(len(self.rows))}s "
+                f"(TimeoutExpired): {tail}"
+            )
+        except OSError as exc:
+            logger.exception("the decode script did not start")
+            return {}, f"the generated ids were not decoded: {type(exc).__name__}: {exc}"
         try:
             texts = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1268,6 +1481,12 @@ def limitations(backend: OnnxTextBackend) -> list[str]:
             f"a picture gets at most {backend.vision_tokens} soft tokens from Gemma 4's "
             "processor, fewer by its aspect and size; how many the folder's processor gave each "
             "one (per_row image_tokens) was not compared with the reference processor's count"
+        )
+    if backend.reused is not None:
+        out.append(
+            f"the generations were made by an earlier run ({backend.reused.get('made_at')}, on "
+            f"{backend.reused.get('host')}) whose decode did not finish, and decoded by this one; "
+            "the run report and its device readings are that run's"
         )
     ran = backend.runtime_version
     if ran is None:
