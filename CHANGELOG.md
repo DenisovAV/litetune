@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- `verify`'s float reference gets 30 s a prompt on top of its hour on a Mac's GPU and on CUDA too, as on the CPU, and no longer ends a split of a few hundred prompts or more unfinished there (#PR).
+- `verify`'s float reference gets 30 s a prompt on top of its hour on a Mac's GPU and on CUDA too, as on the CPU, and no longer ends a split of a few hundred prompts or more unfinished there (#248).
 - An ONNX `verify` whose decode of the generated ids runs out of time keeps the ids, and the next `verify` decodes them without generating again; the decode gets 1800 s plus 2 s a row, where it had one prompt's 300 s (#242).
 - `verify --backend npu` no longer fails the rendering check on every row of a thinking model such as Qwen3: the turn the runtime prefills after a reply's thought channel is not counted as the prompt's (#243).
 - Verify again a model that passed with `--max-conversion-cost` above 0: when the two sides rarely disagreed, the gate's interval was too narrow and could pass a model whose cost sat at the threshold; it now reads Tango's score interval, and an embedding model passes the default gate on 381 held-out rows, not 300 (#244).
