@@ -3900,7 +3900,9 @@ if __name__ == "__main__":
 # choice. The fixed hour alone ended measured references unfinished -- tuned Gemma 4 E2B in
 # float32 on a 64-vCPU x86 CPU, 368 of 640 tool-call prompts done in 3600 s (2026-12-14), and
 # LFM2.5-2.6B on a Mac's GPU (mps), 114 of 1000 prompts in 3600 s (2026-12-27). A device that
-# stalls is given up on that much later; the rows it wrote before are kept (`salvage_after_kill`).
+# stalls is given up on that much later -- after 33600 s rather than 3600 s for 1000 prompts --
+# and no check of the rows' progress ends it sooner; the rows it wrote are kept
+# (`salvage_after_kill`), not cached, and the next run starts from the first prompt.
 REFERENCE_PROMPT_TIMEOUT_S = 30
 
 
@@ -4515,13 +4517,13 @@ class HuggingFaceBackend:
                 ),
                 encoding="utf-8",
             )
+            budget = self.timeout_s + REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
             if events:
                 events.note(
-                    f"{self.name}: generating {len(prompts)} completions",
+                    f"{self.name}: generating {len(prompts)} completions, up to {budget}s",
                     backend=self.name,
                     total=len(prompts),
                 )
-            budget = self.timeout_s + REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
             try:
                 proc = self.env.run(
                     ["python", str(script), str(spec)], timeout=budget, env=child_env
