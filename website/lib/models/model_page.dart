@@ -17,9 +17,11 @@ import 'model_intros.dart';
 import 'model_logos.dart';
 import 'models_page.dart';
 import 'robot_models.dart';
+import 'speech_models.dart';
 
 /// One card of `/models` as a page of its own, under its tab:
-/// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`.
+/// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`,
+/// `/models/speech/<slug>`.
 class ModelPageEntry {
   const ModelPageEntry(this.tab, this.run);
 
@@ -102,6 +104,8 @@ final List<ModelPageEntry> kModelPages = [
   for (final run in EmbeddingModels.measured)
     ModelPageEntry(ModelsTab.embeddings, run),
   for (final run in RobotModels.measured) ModelPageEntry(ModelsTab.robots, run),
+  for (final run in SpeechModels.measured)
+    ModelPageEntry(ModelsTab.speech, run),
 ];
 
 /// `/models/<slug>`: what the card's panel says about a model, and under it

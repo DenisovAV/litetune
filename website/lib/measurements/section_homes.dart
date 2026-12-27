@@ -350,6 +350,11 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-12-26',
   ),
+  'speech-to-text-whisper-on-fleurs-swahili': (
+    models: ['whisper-tiny', 'whisper-base', 'whisper-small'],
+    docs: null,
+    date: '2026-12-27',
+  ),
   'a-robot-policy-smolvla-in-libero': (
     models: ['smolvla'],
     docs: null,

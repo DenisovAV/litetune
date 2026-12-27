@@ -153,8 +153,8 @@ void main() {
     expect(
       Hero.compatibility,
       contains(
-        'Windows except convert litertlm of an LLM or bge-small-en-v1.5, and '
-        'robot policies',
+        'Windows except convert litertlm of an LLM, bge-small-en-v1.5 or a '
+        'Whisper, and robot policies',
       ),
     );
     expect(kOperatingSystems, contains('Windows'));
@@ -165,7 +165,8 @@ void main() {
     'the landing page counts the cards on /models rather than listing them',
     () {
       expect(WhyItExists.teaser, contains('25 language models'));
-      expect(WhyItExists.teaser, contains('2 embedding models and'));
+      expect(WhyItExists.teaser, contains('2 embedding models,'));
+      expect(WhyItExists.teaser, contains('3 speech-to-text models and'));
       expect(WhyItExists.teaser, contains('2 robot policies,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));
@@ -235,7 +236,11 @@ void main() {
         if (uri.host == 'pub.dev') {
           expect(
             uri.pathSegments.last,
-            anyOf('litertlm_dart', 'flutter_edge_ai_onnx'),
+            anyOf(
+              'litertlm_dart',
+              'flutter_edge_ai_onnx',
+              'flutter_edge_ai_speech',
+            ),
             reason: href,
           );
         }

@@ -36,6 +36,7 @@ void main() {
     // The tasks the row names, each a section of the file.
     expect(tasks, contains('Text in, text out'));
     expect(tasks, contains('Robot actions: a VLA policy'));
+    expect(tasks, contains('Speech to text: a Whisper'));
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
@@ -55,6 +56,7 @@ void main() {
         'Audio clips',
         'Robot policies: SmolVLA',
         'Robot policies: GR00T N1.7',
+        'Speech to text: Whisper',
       ]),
     );
   });

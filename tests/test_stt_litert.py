@@ -1,0 +1,486 @@
+"""`convert litertlm` for a Whisper: the request's refusals, how each way an export ends is
+judged, what `convert.json` and the summary say, and which files land where.
+
+The export script is answered by `test_stt.FakeSttToolchain`; `ScriptRig` below adds what that
+fake does not carry: the script's stdout, and a script that runs out of time.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import random
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_stt import FakeSttToolchain, exported, toolchain, trained, tune, write_wav
+
+from litetune import envs, recipes, stt_dataset, stt_litert
+from litetune.checks import Check, CheckSet, Outcome
+
+__all__ = ["toolchain"]  # the fixture, imported so that pytest finds it here
+
+BASE = "openai/whisper-tiny"
+
+
+@dataclass
+class ScriptRig(FakeSttToolchain):
+    """`FakeSttToolchain`, with a stdout for the stage script and an optional timeout."""
+
+    stdout: str = ""
+    times_out: bool = False
+
+    def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
+        probe = len(args) >= 2 and args[1] == "-c"
+        if self.times_out and not probe:
+            raise subprocess.TimeoutExpired(args, timeout)
+        proc = super().__call__(args, timeout=timeout, **kwargs)
+        if not probe:
+            proc.stdout = self.stdout
+        return proc
+
+
+@pytest.fixture
+def rig(toolchain, monkeypatch) -> ScriptRig:
+    fake = ScriptRig()
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    return fake
+
+
+def _base_convert(tmp_path: Path, **kw: Any) -> stt_litert.SttConvertResult:
+    kw.setdefault("recipes", ("fp32",))
+    return stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path / "lit", **kw)
+    )
+
+
+def _ending(
+    rig: ScriptRig, tmp_path: Path, returncode: int, script: dict[str, Any], stderr: str = ""
+) -> Check:
+    """The one check an export that ends this way adds after the environment's."""
+    rig.returncode = returncode
+    rig.stderr = stderr
+    rig.answer = lambda name, spec: script
+    result = _base_convert(tmp_path)
+    assert result.checks.checks[0].name == stt_litert.ENV_CHECK
+    assert len(result.checks.checks) == 2, result.as_dict()
+    assert not (tmp_path / "lit" / "fp32").exists()
+    return result.checks.checks[1]
+
+
+def _tuned(tmp_path: Path, toolchain: FakeSttToolchain) -> Path:
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    return tmp_path / "tune"
+
+
+# --- the request ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kw", "said"),
+    [
+        ({"recipes": ("int8", "int8")}, "names a precision twice: int8, int8"),
+        ({"timeout_s": 0}, "--timeout-s must be at least 1, got 0"),
+        ({"model": "google/gemma-3-270m-it"}, "is not a Whisper checkpoint"),
+    ],
+)
+def test_a_request_litert_cannot_run_is_refused_with_its_reason(tmp_path, kw, said):
+    kw.setdefault("model", BASE)
+    with pytest.raises(stt_litert.SttConvertError, match=said):
+        stt_litert.SttConvertRequest(output_dir=tmp_path / "lit", **kw)
+
+
+def test_a_one_second_timeout_is_taken(tmp_path):
+    request = stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path, timeout_s=1)
+    assert request.timeout_s == 1
+
+
+def test_a_checked_request_cannot_be_changed_afterwards(tmp_path):
+    request = stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        request.timeout_s = 0
+
+
+# --- what each precision is quantized with ------------------------------------------------------
+
+
+def test_fp16_is_refused_when_the_recipes_no_longer_hold_its_embedding_rule(monkeypatch):
+    real = recipes.definition_of
+
+    def without_embedding(name: str) -> Any:
+        rules = real(name)
+        if name == stt_litert.INT4_RECIPE:
+            return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
+        return rules
+
+    monkeypatch.setattr(recipes, "definition_of", without_embedding)
+    with pytest.raises(stt_litert.SttConvertError, match="no longer hold the rules"):
+        stt_litert.fp16_rules()
+
+
+def test_int4_without_clips_is_the_int4_recipe_rounded_to_nearest():
+    rules = stt_litert.precision_rules("int4", gptq=False)
+    assert rules == recipes.definition_of(stt_litert.INT4_RECIPE)
+    assert not any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in rules)
+    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
+    assert fc and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 4 for r in fc)
+
+
+def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(model), output_dir=tmp_path / "lit")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
+    assert files["fp32"]["recipe"] is None
+    assert files["fp16"]["recipe"] == stt_litert.FP16_RECIPE
+    assert files["int4"]["recipe"] == f"readback_{stt_litert.INT4_RECIPE} (GPTQ)"
+
+
+def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_path):
+    toolchain.answer = exported()
+    result = _base_convert(tmp_path, recipes=("int4",))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
+    assert files["int4"]["recipe"] == stt_litert.INT4_RECIPE
+    int4 = toolchain.specs[-1][1]["precisions"][0]
+    assert int4["rules"] == recipes.definition_of(stt_litert.INT4_RECIPE)
+
+
+# --- the script's encode and decode -------------------------------------------------------------
+
+
+def test_the_export_traces_the_shapes_the_apps_whisper_profile_feeds():
+    traced: list[tuple[str, list[Any]]] = []
+
+    class Edge:
+        def signature(self, name: str, module: Any, args: tuple[Any, ...]) -> Edge:
+            traced.append((name, [a.shape for a in args]))
+            return self
+
+        def convert(self) -> Edge:
+            return self
+
+        def export(self, path: str) -> None:
+            traced.append(("export", [path]))
+
+    def zeros(*shape: int, dtype: Any = None) -> SimpleNamespace:
+        return SimpleNamespace(shape=shape)
+
+    scope: dict[str, Any] = {"__file__": "stt_export_script.py"}
+    exec(stt_litert._EXPORT_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+    fake_torch = SimpleNamespace(zeros=zeros, int32="int32")
+    scope["export"](Edge(), fake_torch, "enc", "dec", 384, "out.tflite")
+    assert traced == [
+        ("encode", [(1, 80, 3000)]),
+        ("decode", [(1, 1500, 384), (1, 128), (1, 1, 128, 128)]),
+        ("export", ["out.tflite"]),
+    ]
+
+
+# --- the record and the summary ------------------------------------------------------------------
+
+
+def _result(tmp_path: Path, **kw: Any) -> stt_litert.SttConvertResult:
+    request = stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path)
+    return stt_litert.SttConvertResult(request=request, checks=CheckSet(name="c"), **kw)
+
+
+def test_the_record_gives_the_run_time_to_a_tenth_of_a_second(tmp_path):
+    assert _result(tmp_path, seconds=12.345).as_dict()["seconds"] == 12.3
+    assert _result(tmp_path).as_dict()["seconds"] is None
+
+
+def test_the_summary_gives_each_file_in_mb_and_every_check_that_did_not_pass(tmp_path):
+    result = _result(tmp_path, limitations=["a note"])
+    result.files["int8"] = {"path": "lit/int8/model.tflite", "bytes": 150_050_100}
+    result.checks.add(Check.passed("fine", "all good"))
+    result.checks.add(Check.failed("broken", "off by 0.5"))
+    lines = stt_litert.summarise(result)
+    assert lines[0] == "outcome: failed"
+    assert lines[1] == (f"  int8: lit/int8/model.tflite (150.1 MB; {stt_litert.STORAGE['int8']})")
+    assert "  failed: broken: off by 0.5" in lines
+    assert not any("fine" in line for line in lines)
+    assert lines[-1] == "  note: a note"
+
+
+def test_a_library_run_prints_no_events(toolchain, tmp_path, capsys):
+    toolchain.answer = exported()
+    assert _base_convert(tmp_path).outcome is Outcome.PASSED
+    captured = capsys.readouterr()
+    assert captured.out == "" and "stage_started" not in captured.err
+
+
+# --- what the checkpoint is ---------------------------------------------------------------------
+
+
+def _record_folder(tmp_path: Path, record: Any, name: str = "t") -> Path:
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / stt_dataset.RECORD_NAME).write_text(json.dumps(record))
+    return folder
+
+
+def test_a_tune_record_is_found_beside_the_checkpoint_folder(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    from_inner = stt_litert.tune_record(str(model / "model"))
+    assert from_inner is not None and from_inner["language"] == "sw"
+    assert from_inner == stt_litert.tune_record(str(model))
+
+
+def test_a_record_that_is_not_tunes_is_not_a_tune_record(tmp_path):
+    good = {"direction": stt_dataset.DIRECTION, "schema": stt_dataset.RECORD_SCHEMA}
+    assert stt_litert.tune_record(str(_record_folder(tmp_path, good, "ok"))) == good
+    listed = _record_folder(tmp_path, [good], "list")
+    other = _record_folder(tmp_path, {**good, "direction": "vla"}, "vla")
+    schema = _record_folder(tmp_path, {**good, "schema": "other/1"}, "schema")
+    for folder in (listed, other, schema):
+        assert stt_litert.tune_record(str(folder)) is None
+
+
+def test_gptq_reads_a_fixed_draw_of_the_training_clips_in_split_order(tmp_path):
+    count = stt_litert.CALIBRATION_CLIPS + 5
+    rows = [
+        {"id": f"r{i}", "audio": f"audio/{i}.wav", "sha256": "0", "samples": 1, "completion": "x"}
+        for i in range(count)
+    ]
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": rows, "heldout": []}))
+    clips = stt_litert.calibration_clips(path)
+    drawn = random.Random(stt_litert.CALIBRATION_SEED).sample(
+        range(count), stt_litert.CALIBRATION_CLIPS
+    )
+    assert [c.id for c in clips] == [f"r{i}" for i in sorted(drawn)]
+
+
+def test_a_hub_checkpoint_is_noted_as_decoding_in_the_default_language(toolchain, tmp_path):
+    toolchain.answer = exported()
+    result = _base_convert(tmp_path)
+    assert result.language == stt_dataset.DEFAULT_LANGUAGE
+    assert any("has no litetune.json from tune" in t for t in result.limitations)
+
+
+def test_a_tuned_checkpoint_carries_no_note_about_its_language(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("fp32",)
+        )
+    )
+    assert result.language == "sw"
+    assert not any("litetune.json" in t for t in result.limitations)
+
+
+def test_calibration_data_that_is_not_a_split_is_refused(toolchain, tmp_path):
+    broken = tmp_path / "rows.json"
+    broken.write_text("{}")
+    with pytest.raises(stt_litert.SttConvertError, match="calibration clips from"):
+        _base_convert(tmp_path, recipes=("int4",), calibration_data=broken)
+
+
+def test_calibration_data_given_is_what_gptq_reads(toolchain, tmp_path):
+    clip = write_wav(tmp_path / "audio" / "a.wav", 2000)
+    row = {
+        "id": "a",
+        "audio": "audio/a.wav",
+        "sha256": stt_dataset.sha256_file(clip),
+        "samples": 2000,
+        "completion": "habari",
+        "language": "sw",
+    }
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": [row], "heldout": []}))
+    toolchain.answer = exported()
+    result = _base_convert(tmp_path, recipes=("int4",), calibration_data=split)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert result.calibration == {"split": str(split), "clips": 1}
+    assert [c["completion"] for c in toolchain.specs[-1][1]["calibration"]] == ["habari"]
+
+
+# --- the environment ----------------------------------------------------------------------------
+
+
+def test_an_environment_that_cannot_be_built_is_could_not_check(toolchain, tmp_path, monkeypatch):
+    def broken(self, events=None, force: bool = False) -> Path:
+        raise RuntimeError("pip said no")
+
+    monkeypatch.setattr(envs.StageEnv, "provision", broken)
+    result = _base_convert(tmp_path)
+    [check] = result.checks.checks
+    assert check.name == stt_litert.ENV_CHECK and check.outcome is Outcome.UNCHECKED
+    assert "could not be built: pip said no" in check.detail
+    assert toolchain.specs == []
+
+
+def test_an_environment_not_provisioned_is_could_not_check(toolchain, tmp_path):
+    result = _base_convert(tmp_path, auto_provision=False)
+    [check] = result.checks.checks
+    assert check.name == stt_litert.ENV_CHECK and check.outcome is Outcome.UNCHECKED
+    assert check.detail.startswith(f"environment {envs.EXPORT.name!r} ")
+    assert toolchain.specs == []
+
+
+# --- the output folder --------------------------------------------------------------------------
+
+
+def test_an_output_folder_litetune_did_not_write_is_refused(toolchain, tmp_path):
+    (tmp_path / "lit").mkdir()
+    (tmp_path / "lit" / "notes.txt").write_text("mine")
+    with pytest.raises(stt_litert.SttConvertError, match="--output-dir"):
+        _base_convert(tmp_path)
+    assert (tmp_path / "lit" / "notes.txt").read_text() == "mine"
+
+
+def test_a_converted_hub_checkpoint_carries_the_tokenizer_the_script_saved(toolchain, tmp_path):
+    files = exported()
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        saved = Path(spec["save_checkpoint"])
+        saved.mkdir(parents=True)
+        (saved / "tokenizer.json").write_text('{"saved": true}')
+        return files(script, spec)
+
+    toolchain.answer = answer
+    result = _base_convert(tmp_path)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert (tmp_path / "lit" / "fp32" / "tokenizer.json").read_text() == '{"saved": true}'
+
+
+def test_a_local_checkpoint_is_not_saved_again(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("fp32",)
+        )
+    )
+    assert toolchain.specs[-1][1]["save_checkpoint"] is None
+
+
+def test_converting_again_at_fewer_precisions_removes_the_others(toolchain, tmp_path):
+    toolchain.answer = exported()
+    assert _base_convert(tmp_path, recipes=("fp32", "int8")).outcome is Outcome.PASSED
+    assert (tmp_path / "lit" / "fp32" / "model.tflite").is_file()
+    result = _base_convert(tmp_path, recipes=("int8",))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert not (tmp_path / "lit" / "fp32" / "model.tflite").exists()
+    assert (tmp_path / "lit" / "int8" / "model.tflite").read_bytes() == b"tflite int8"
+    record = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert list(record["files"]) == ["int8"]
+
+
+# --- how an export ends --------------------------------------------------------------------------
+
+
+def test_the_export_log_keeps_the_scripts_stdout_and_stderr(rig, tmp_path):
+    rig.stdout = "exporting the encoder\n"
+    _ending(rig, tmp_path, 1, {"stage": "export"}, stderr="Traceback: boom")
+    log = (tmp_path / "lit" / stt_litert.LOG_NAME).read_text()
+    assert log == "exporting the encoder\nTraceback: boom"
+
+
+def test_an_export_that_ran_out_of_time_keeps_nothing(rig, tmp_path):
+    rig.times_out = True
+    result = _base_convert(tmp_path, timeout_s=7)
+    check = result.checks.checks[-1]
+    assert check.name == stt_litert.EXPORT_CHECK and check.outcome is Outcome.UNCHECKED
+    assert "no result after 7s" in check.detail
+    assert not (tmp_path / "lit" / "fp32").exists()
+
+
+def test_a_killed_export_is_could_not_check_and_names_its_stderr(rig, tmp_path):
+    check = _ending(rig, tmp_path, -9, {"stage": "export"}, stderr="Killed")
+    assert check.name == stt_litert.EXPORT_CHECK and check.outcome is Outcome.UNCHECKED
+    assert check.detail.endswith("stderr: Killed")
+
+
+def test_a_killed_export_without_stderr_says_so(rig, tmp_path):
+    check = _ending(rig, tmp_path, -9, {"stage": "export"})
+    assert check.detail.endswith("stderr: none")
+
+
+def test_a_checkpoint_the_script_refuses_fails_with_the_scripts_reason(rig, tmp_path):
+    script = {"stage": "model", "refused": "x is a 'gemma3' checkpoint with None mel bins"}
+    check = _ending(rig, tmp_path, stt_litert.REFUSED_EXIT, script)
+    assert check.name == stt_litert.MODEL_CHECK and check.outcome is Outcome.FAILED
+    assert check.detail == script["refused"]
+
+
+def test_a_refusal_exit_without_a_reason_is_could_not_check(rig, tmp_path):
+    check = _ending(rig, tmp_path, stt_litert.REFUSED_EXIT, {"stage": "model"}, stderr="gone")
+    assert check.name == stt_litert.MODEL_CHECK and check.outcome is Outcome.UNCHECKED
+    assert check.detail == "the checkpoint could not be loaded: gone"
+
+
+def test_a_checkpoint_that_does_not_load_is_could_not_check(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "model"}, stderr="OSError: no such repo")
+    assert check.name == stt_litert.MODEL_CHECK and check.outcome is Outcome.UNCHECKED
+    assert check.detail == "the checkpoint could not be loaded: OSError: no such repo"
+
+
+def test_a_checkpoint_that_does_not_load_without_stderr_says_so(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "model"})
+    assert check.detail == "the checkpoint could not be loaded: no stderr"
+
+
+def test_a_wrapper_off_transformers_fails_with_the_scripts_measurement(rig, tmp_path):
+    wrapper = {"encoder_max_abs": 0.2, "decoder_max_abs": 1e-5}
+    script = {"stage": "wrapper", "wrapper": wrapper, "failed": "differs by 0.2 (encoder)"}
+    check = _ending(rig, tmp_path, 1, script, stderr="exit 1")
+    assert check.name == stt_litert.WRAPPER_CHECK and check.outcome is Outcome.FAILED
+    assert check.detail == "differs by 0.2 (encoder)" and check.observed == wrapper
+
+
+def test_a_wrapper_stage_crash_fails_with_its_stderr(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "wrapper"}, stderr="RuntimeError: shape")
+    assert check.name == stt_litert.WRAPPER_CHECK and check.outcome is Outcome.FAILED
+    assert check.detail == "RuntimeError: shape"
+
+
+def test_a_wrapper_stage_crash_without_stderr_says_so(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "wrapper"})
+    assert check.detail == "no stderr"
+
+
+def test_an_export_that_fails_later_names_its_stage_and_stderr(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "convert"}, stderr="ValueError: op")
+    assert check.name == stt_litert.EXPORT_CHECK and check.outcome is Outcome.FAILED
+    assert check.detail == "the export script exited 1 at its 'convert' stage: ValueError: op"
+
+
+def test_an_export_that_fails_later_without_stderr_says_so(rig, tmp_path):
+    check = _ending(rig, tmp_path, 1, {"stage": "convert"})
+    assert check.detail.endswith("at its 'convert' stage: no stderr")
+
+
+def test_an_export_that_exits_0_before_done_is_could_not_check(rig, tmp_path):
+    check = _ending(rig, tmp_path, 0, {"stage": "model"})
+    assert check.name == stt_litert.EXPORT_CHECK and check.outcome is Outcome.UNCHECKED
+    assert check.detail == "the export script exited 0 at its 'model' stage"
+
+
+# --- what a finished export is checked for ------------------------------------------------------
+
+
+def test_the_wrapper_check_states_the_differences_the_script_measured(toolchain, tmp_path):
+    toolchain.answer = exported()
+    result = _base_convert(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_litert.WRAPPER_CHECK)
+    assert check.outcome is Outcome.PASSED
+    assert check.detail.startswith("encoder within 5e-05, decoder within 4e-05")
+    assert check.observed == {"encoder_max_abs": 5e-5, "decoder_max_abs": 4e-5}
+
+
+def test_fp32_logits_exactly_at_the_tolerance_pass_parity(toolchain, tmp_path):
+    toolchain.answer = exported(fp32_diff=stt_litert.FLOAT_TOLERANCE)
+    result = _base_convert(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_litert.PARITY_CHECK)
+    assert check.outcome is Outcome.PASSED, check.detail

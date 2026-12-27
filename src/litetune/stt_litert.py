@@ -1,0 +1,1152 @@
+"""`convert litertlm` for a Whisper checkpoint: the `.tflite` flutter_edge_ai_speech runs.
+
+`litetune convert litertlm --model T --output-dir C` lands here when `--model` is a Whisper
+(`stt_dataset.is_stt_model`: a `tune` output, a folder of one, or one of `stt_dataset.MODELS`).
+
+**The file.** One stateless `.tflite` with two signatures, the layout of Google's
+`litert-community/whisper-*` files (`whisper_tiny_30s_i8.tflite` at d0662bb, the file
+flutter_edge_ai's catalog names), which the app's Whisper profile runs:
+
+- `encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]`
+- `decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128])
+  -> output_0 f32[1, 128, vocab]`
+
+The decoder takes the caller's additive mask and derives none itself; it is written over the
+checkpoint's own modules (`ENCODER`, `DECODER` in the script), and checked against transformers
+before export (`WRAPPER_CHECK`). `C/<precision>/model.tflite` sits beside the checkpoint's
+tokenizer and processor files, so each precision's folder is what the app is given.
+
+**Precisions** (`PRECISIONS`), each a set of litert-quantizer 0.12.0 rules:
+
+- `fp32`: the export as it is.
+- `fp16`: `FP16_RECIPE`, fully connected weights stored as float16 and the embedding table int8
+  channelwise (`fp16_rules`; the Metal GPU delegate refuses a float16 table).
+- `int8`: `INT8_RECIPE`, the quantizer's dynamic int8 (its weight-only int8 file is refused by
+  the Metal GPU delegate: "Failed to modify graph with delegate", 2026-12-26).
+- `int4`: GPTQ on the int4 grid (block 32, `gptq_core`), the fully connected weights read back
+  from a checkpoint already on that grid (`recipes.readback_recipe`), the embedding table int8
+  channelwise; then every int4 fully connected weight in the file is required to equal one GPTQ
+  wrote, value for value (`INT4_CHECK`). GPTQ's input statistics come from the training clips the
+  checkpoint's `litetune.json` records, or `--calibration-data`; the Hessians are taken from the
+  float model in one pass (not layer by layer). Each LayerNorm's scale and shift is moved into
+  the weights it feeds before GPTQ (`fold` in the script): the converter folds the scale into
+  them itself, column by column, which would take GPTQ's weights off the grid. Without
+  calibration clips the quantizer rounds the weights to nearest on the same grid, with a caveat
+  on the check.
+
+`C/convert.json` records the run: the checkpoint and its digests, the language it was tuned
+for, each file's sha256 and the rules it was quantized with.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import logging
+import math
+import random
+import shutil
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+from litetune import envs, int4_gptq, jsonfile, recipes, stt_dataset
+from litetune._version import __version__
+from litetune.checks import Check, CheckSet, Outcome
+from litetune.events import EventStream
+from litetune.exits import read_returncode
+from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
+from litetune.stt_dataset import SttError
+from litetune.tune import _tail
+
+logger = logging.getLogger(__name__)
+
+SCHEMA: Final = "litetune.convert-stt/1"
+FORMAT: Final = "litertlm"
+FILE_NAME: Final = "model.tflite"
+OWNER_MARKER: Final = ".litetune-convert-stt-run"
+SCRIPT_NAME: Final = "stt_export_script.py"
+SPEC_NAME: Final = "stt_export_spec.json"
+RESULT_NAME: Final = "stt_export_result.json"
+LOG_NAME: Final = "export.log"
+DEFAULT_TIMEOUT_S: Final = 6 * 3600
+
+# The signatures, inputs and outputs the app's Whisper profile calls (module docstring).
+ENCODE: Final = "encode"
+DECODE: Final = "decode"
+FRAMES: Final = 3000
+ENCODER_POSITIONS: Final = 1500
+
+PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
+INT8_RECIPE: Final = "dynamic_wi8_afp32"
+INT4_RECIPE: Final = "dynamic_wi4b32_emb8_afp32"
+# litetune's weight_only_wf16_afp32 with its embedding rule taken from INT4_RECIPE (int8
+# channelwise): LiteRT 2.4.1's Metal delegate refuses a float16 embedding table ("EMBEDDING_LOOKUP:
+# Empty quantization params"), and a float32 one makes the file larger than the fp32 export.
+FP16_RECIPE: Final = "weight_only_wf16_emb8_afp32"
+_FP16_BASE: Final = "weight_only_wf16_afp32"
+# What each precision's file stores, as `convert.json` and the summary name it.
+STORAGE: Final[Mapping[str, str]] = {
+    "fp32": "float32 weights",
+    "fp16": (
+        "fp16 weights, int8 embedding table (the Metal GPU delegate does not accept a float16 "
+        "embedding table)"
+    ),
+    "int8": "int8 weights, activations quantized at run time",
+    "int4": "int4 weights in blocks of 32, int8 embedding table",
+}
+# Clips GPTQ reads its input statistics from, drawn from the training clips by `CALIBRATION_SEED`.
+CALIBRATION_CLIPS: Final = 128
+CALIBRATION_SEED: Final = 0
+# The largest difference allowed between the wrapper's outputs and transformers' on one input.
+WRAPPER_TOLERANCE: Final = 1e-3
+# The largest difference allowed between the fp32 file's logits and the wrapper's.
+FLOAT_TOLERANCE: Final = 1e-2
+
+REQUEST_CHECK: Final = "stt convert request"
+ENV_CHECK: Final = "export environment"
+MODEL_CHECK: Final = "Whisper checkpoint"
+WRAPPER_CHECK: Final = "export graph matches transformers"
+EXPORT_CHECK: Final = "stt litert export"
+SIGNATURE_CHECK: Final = "stt litert signatures {precision}"
+PARITY_CHECK: Final = "stt litert fp32 parity"
+INT4_CHECK: Final = "stt litert int4 weights"
+FOLDER_CHECK: Final = "stt litert folders"
+
+REFUSED_EXIT: Final = 3
+
+# Files of the checkpoint each precision's folder carries beside the model: the tokenizer the
+# app decodes with, and what verify reads the decode policy's ids from.
+CARRIED: Final = (
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "normalizer.json",
+)
+
+
+class SttConvertError(SttError):
+    """A speech convert request that cannot run, with the reason. Not a statement about a model."""
+
+
+def _export_env() -> envs.StageEnv:
+    return envs.EXPORT
+
+
+def precision_rules(precision: str, gptq: bool) -> Any:
+    """What the script hands litert-quantizer for `precision`: None for fp32, a rules list read
+    from litetune's recipes, or a named recipe of the quantizer."""
+    if precision == "fp32":
+        return None
+    if precision == "fp16":
+        return fp16_rules()
+    if precision == "int8":
+        return INT8_RECIPE
+    if gptq:
+        return recipes.readback_definition(INT4_RECIPE)
+    return recipes.definition_of(INT4_RECIPE)
+
+
+def fp16_rules() -> list[dict[str, Any]]:
+    """`FP16_RECIPE`: the fully connected rules of litetune's float16 recipe, and the embedding
+    rule of its int4 recipe."""
+    fc = [
+        r
+        for r in recipes.definition_of(_FP16_BASE) or []
+        if r.get("operation") != "EMBEDDING_LOOKUP"
+    ]
+    emb = [
+        r
+        for r in recipes.definition_of(INT4_RECIPE) or []
+        if r.get("operation") == "EMBEDDING_LOOKUP"
+    ]
+    if not fc or len(emb) != 1:
+        raise SttConvertError(
+            f"litetune's recipes no longer hold the rules {FP16_RECIPE} is built from"
+        )
+    return [*fc, *emb]
+
+
+def recipe_name(precision: str, gptq: bool) -> str | None:
+    """The name `precision_rules` stands for, as `convert.json` records it."""
+    if precision == "fp32":
+        return None
+    if precision == "fp16":
+        return FP16_RECIPE
+    if precision == "int8":
+        return INT8_RECIPE
+    return f"readback_{INT4_RECIPE} (GPTQ)" if gptq else INT4_RECIPE
+
+
+@dataclass(frozen=True)
+class SttConvertRequest:
+    model: str
+    output_dir: Path
+    recipes: tuple[str, ...] = ()
+    calibration_data: Path | None = None
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    auto_provision: bool = True
+    env: envs.StageEnv = field(default_factory=_export_env)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        if self.calibration_data is not None:
+            object.__setattr__(self, "calibration_data", Path(self.calibration_data))
+        unknown = [r for r in self.recipes if r not in PRECISIONS]
+        if unknown:
+            raise SttConvertError(
+                f"--recipe {', '.join(unknown)}: a Whisper is converted at {', '.join(PRECISIONS)}"
+            )
+        if len(set(self.recipes)) != len(self.recipes):
+            raise SttConvertError(f"--recipe names a precision twice: {', '.join(self.recipes)}")
+        if self.timeout_s < 1:
+            raise SttConvertError(f"--timeout-s must be at least 1, got {self.timeout_s}")
+        if not stt_dataset.is_stt_model(self.model):
+            raise SttConvertError(
+                f"--model {self.model} is not a Whisper checkpoint litetune takes"
+            )
+
+    @property
+    def precisions(self) -> tuple[str, ...]:
+        return self.recipes or PRECISIONS
+
+
+@dataclass
+class SttConvertResult:
+    request: SttConvertRequest
+    checks: CheckSet
+    checkpoint: str | None = None
+    checkpoint_sha256: dict[str, str] | None = None
+    revision: str | None = None
+    language: str | None = None
+    calibration: dict[str, Any] | None = None
+    files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    script: dict[str, Any] = field(default_factory=dict)
+    seconds: float | None = None
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def outcome(self) -> Outcome:
+        return self.checks.outcome
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "litetune_version": __version__,
+            "direction": stt_dataset.DIRECTION,
+            "format": FORMAT,
+            "outcome": self.outcome.value,
+            "model": self.request.model,
+            "checkpoint": self.checkpoint,
+            "checkpoint_sha256": self.checkpoint_sha256,
+            "revision": self.revision,
+            "language": self.language,
+            "precisions": list(self.request.precisions),
+            "files": self.files,
+            "calibration": self.calibration,
+            "wrapper": self.script.get("wrapper"),
+            "int4": self.script.get("int4"),
+            "versions": self.script.get("versions"),
+            "seconds": round(self.seconds, 1) if self.seconds is not None else None,
+            "checks": self.checks.as_dict()["checks"],
+            "limitations": self.limitations,
+        }
+
+
+def summarise(result: SttConvertResult) -> list[str]:
+    lines = [f"outcome: {result.outcome.value}"]
+    for precision, entry in result.files.items():
+        lines.append(
+            f"  {precision}: {entry['path']} ({entry['bytes'] / 1e6:.1f} MB; {STORAGE[precision]})"
+        )
+    for check in result.checks.checks:
+        if check.outcome != Outcome.PASSED:
+            lines.append(f"  {check.outcome.value}: {check.name}: {check.detail}")
+    for text in result.limitations:
+        lines.append(f"  note: {text}")
+    return lines
+
+
+# --- what the checkpoint is ---------------------------------------------------------------------
+
+
+def _record(path: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(record, dict) and record.get("direction") == stt_dataset.DIRECTION:
+        return record
+    return None
+
+
+def tune_record(model: str) -> dict[str, Any] | None:
+    """The `litetune.json` `tune` wrote for this checkpoint (beside `model/`, or in it), or None."""
+    path = Path(model)
+    if not path.is_dir():
+        return None
+    for place in (path, path.parent):
+        record = _record(place / stt_dataset.RECORD_NAME)
+        if record is not None and record.get("schema") == stt_dataset.RECORD_SCHEMA:
+            return record
+    return None
+
+
+def calibration_clips(
+    split_path: Path, count: int = CALIBRATION_CLIPS, seed: int = CALIBRATION_SEED
+) -> list[stt_dataset.Clip]:
+    """`count` training clips of a split, drawn by `seed`, in the split's order."""
+    split = stt_dataset.read_split(split_path)
+    clips = list(split.train)
+    if len(clips) > count:
+        keep = set(random.Random(seed).sample(range(len(clips)), count))
+        clips = [c for i, c in enumerate(clips) if i in keep]
+    return clips
+
+
+# --- the script that runs in envs.EXPORT -------------------------------------------------------
+
+_EXPORT_SOURCE: Final = (
+    r"""
+import json, os, shutil, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+REFUSED_EXIT = @REFUSED_EXIT@
+WINDOW = @WINDOW@
+SAMPLE_RATE = @SAMPLE_RATE@
+MAX_TOKENS = @MAX_TOKENS@
+MEL_BINS = @MEL_BINS@
+FRAMES = @FRAMES@
+POSITIONS = @POSITIONS@
+PROMPT_TOKENS = @PROMPT_TOKENS@
+END_TOKEN = @END_TOKEN@
+ENCODE = @ENCODE@
+DECODE = @DECODE@
+WRAPPER_TOLERANCE = @WRAPPER_TOLERANCE@
+NEG = -1e9
+"""
+    + stt_dataset.CLIP_SOURCE
+    + r'''
+
+def write(path, record):
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def attention(m, x, kv, mask, heads):
+    import torch
+    b, t, d = x.shape
+    hd = d // heads
+    q = m.q_proj(x).view(b, t, heads, hd).transpose(1, 2)
+    k = m.k_proj(kv).view(b, kv.shape[1], heads, hd).transpose(1, 2)
+    v = m.v_proj(kv).view(b, kv.shape[1], heads, hd).transpose(1, 2)
+    s = (q @ k.transpose(-1, -2)) * (hd ** -0.5)
+    if mask is not None:
+        s = s + mask
+    o = torch.softmax(s, dim=-1) @ v
+    return m.out_proj(o.transpose(1, 2).reshape(b, t, d))
+
+
+def wrappers(model):
+    import torch
+    from torch import nn
+
+    class Encoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.e = model.model.encoder
+            self.heads = model.config.encoder_attention_heads
+
+        def forward(self, mel):
+            e = self.e
+            x = nn.functional.gelu(e.conv1(mel))
+            x = nn.functional.gelu(e.conv2(x)).permute(0, 2, 1)
+            x = x + e.embed_positions.weight[: x.shape[1]]
+            for layer in e.layers:
+                h = layer.self_attn_layer_norm(x)
+                x = x + attention(layer.self_attn, h, h, None, self.heads)
+                x = x + layer.fc2(nn.functional.gelu(layer.fc1(layer.final_layer_norm(x))))
+            return e.layer_norm(x)
+
+    class Decoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.d = model.model.decoder
+            self.proj = model.proj_out
+            self.heads = model.config.decoder_attention_heads
+
+        def forward(self, hidden, ids, mask):
+            d = self.d
+            x = d.embed_tokens(ids) + d.embed_positions.weight[: ids.shape[1]]
+            for layer in d.layers:
+                h = layer.self_attn_layer_norm(x)
+                x = x + attention(layer.self_attn, h, h, mask, self.heads)
+                h = layer.encoder_attn_layer_norm(x)
+                x = x + attention(layer.encoder_attn, h, hidden, None, self.heads)
+                x = x + layer.fc2(nn.functional.gelu(layer.fc1(layer.final_layer_norm(x))))
+            return self.proj(d.layer_norm(x))
+
+    return Encoder().eval(), Decoder().eval()
+
+
+def app_mask(torch, length):
+    """The app's additive mask for `length` fed tokens: causal, and padding columns masked."""
+    m = torch.full((MAX_TOKENS, MAX_TOKENS), NEG)
+    for i in range(MAX_TOKENS):
+        m[i, : min(i, length - 1) + 1] = 0.0
+    return m[None, None]
+
+
+def export(litert_torch, torch, enc, dec, d_model, path):
+    mel = torch.zeros(1, MEL_BINS, FRAMES)
+    hidden = torch.zeros(1, POSITIONS, d_model)
+    ids = torch.zeros(1, MAX_TOKENS, dtype=torch.int32)
+    mask = torch.zeros(1, 1, MAX_TOKENS, MAX_TOKENS)
+    edge = litert_torch.signature(ENCODE, enc, (mel,)).signature(
+        DECODE, dec, (hidden, ids, mask)).convert()
+    edge.export(path)
+
+
+def quantize(source, dest, rules):
+    from litert_quantizer import quantizer, recipe as named
+
+    qt = quantizer.Quantizer(source)
+    qt.load_quantization_recipe(rules if isinstance(rules, list) else getattr(named, rules)())
+    qt.quantize().export_model(dest, overwrite=True)
+
+
+def run_file(path, mel, ids, mask):
+    from ai_edge_litert.interpreter import Interpreter
+
+    it = Interpreter(model_path=path)
+    sigs = it.get_signature_list()
+    enc = it.get_signature_runner(ENCODE)
+    dec = it.get_signature_runner(DECODE)
+    hidden = enc(args_0=mel)["output_0"]
+    logits = dec(args_0=hidden, args_1=ids, args_2=mask)["output_0"]
+    return sigs, hidden, logits
+
+
+def tensor_data(model, raw, tensor):
+    import numpy as np
+
+    buffer = model.buffers[tensor.buffer]
+    if buffer.data is not None and len(buffer.data):
+        return np.asarray(buffer.data, dtype=np.uint8)
+    if getattr(buffer, "offset", 0) and buffer.offset > 1:
+        return np.frombuffer(raw, dtype=np.uint8, offset=buffer.offset, count=buffer.size)
+    raise ValueError("no data for tensor %r" % tensor.name)
+
+
+def int4_weights(path, core):
+    """Every int4 block-32 fully connected weight in the file, dequantised, and every other
+    fully connected weight's name and type."""
+    import numpy as np
+    from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
+
+    model = tfl.read_model(path)
+    raw = Path(path).read_bytes()
+    shipped, other, seen = [], [], set()
+    for graph in model.subgraphs:
+        for op in graph.operators:
+            if tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode) != (
+                    "FULLY_CONNECTED"):
+                continue
+            tensor = graph.tensors[op.inputs[1]]
+            name = tensor.name.decode("utf-8", "replace")
+            q = tensor.quantization
+            if tensor.buffer in seen:
+                continue
+            seen.add(tensor.buffer)
+            if tensor.type != 17 or q is None or q.detailsType != 2 or q.details.blockSize != 32:
+                other.append({"tensor": name, "type": int(tensor.type)})
+                continue
+            rows, cols = (int(x) for x in tensor.shape)
+            ints = core.unpack_int4(tensor_data(model, raw, tensor), rows * cols)
+            st = graph.tensors[q.details.scales]
+            dtype = {1: np.float16, 0: np.float32}[int(st.type)]
+            scales = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
+            shipped.append((name, core.dequantize(ints.reshape(rows, cols),
+                                                  scales.astype(np.float32).reshape(rows, -1))))
+    return shipped, other
+
+
+def fold(torch, norm, linears):
+    """A LayerNorm's scale and shift moved into the fully connected weights it feeds: the
+    converter folds the scale into those weights itself, column by column, which takes them off
+    the int4 grid; folded here first, the file holds the weights GPTQ writes."""
+    g, b = norm.weight.detach().clone(), norm.bias.detach().clone()
+    for lin in linears:
+        w = lin.weight.detach()
+        bias = lin.bias.detach() if lin.bias is not None else torch.zeros(w.shape[0])
+        lin.bias = torch.nn.Parameter(bias + w @ b, requires_grad=False)
+        lin.weight = torch.nn.Parameter(w * g[None, :], requires_grad=False)
+    norm.weight = torch.nn.Parameter(torch.ones_like(g), requires_grad=False)
+    norm.bias = torch.nn.Parameter(torch.zeros_like(b), requires_grad=False)
+
+
+def fold_norms(torch, enc, dec):
+    with torch.no_grad():
+        for layer in enc.e.layers:
+            a = layer.self_attn
+            fold(torch, layer.self_attn_layer_norm, [a.q_proj, a.k_proj, a.v_proj])
+            fold(torch, layer.final_layer_norm, [layer.fc1])
+        for layer in dec.d.layers:
+            a = layer.self_attn
+            fold(torch, layer.self_attn_layer_norm, [a.q_proj, a.k_proj, a.v_proj])
+            fold(torch, layer.encoder_attn_layer_norm, [layer.encoder_attn.q_proj])
+            fold(torch, layer.final_layer_norm, [layer.fc1])
+        fold(torch, dec.d.layer_norm, [dec.proj])
+
+
+def hessians(torch, enc, dec, processor, tok, clips, language):
+    """X^T X of every fully connected input over the calibration clips: the encoder's at every
+    position, the decoder's at the positions the transcript fills, the cross-attention keys and
+    values at every encoder position."""
+    import numpy as np
+
+    linears = {}
+    for prefix, root in (("encoder", enc.e.layers), ("decoder", dec.d.layers)):
+        for name, module in root.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                linears["%s.layers.%s" % (prefix, name)] = module
+    linears["proj_out"] = dec.proj
+    h = {name: torch.zeros(m.in_features, m.in_features, dtype=torch.float64)
+         for name, m in linears.items()}
+    counts = {name: 0 for name in linears}
+    valid = {"rows": None}
+
+    def hook(name):
+        every = name.startswith("encoder") or ".encoder_attn.k_proj" in name or (
+            ".encoder_attn.v_proj" in name)
+
+        def collect(module, inputs, output):
+            x = inputs[0].detach()
+            x = x.reshape(-1, x.shape[-1]) if every else x[valid["rows"]]
+            x = x.to(torch.float64)
+            h[name] += x.T @ x
+            counts[name] += int(x.shape[0])
+        return collect
+
+    handles = [m.register_forward_hook(hook(n)) for n, m in linears.items()]
+    with torch.no_grad():
+        for clip in clips:
+            samples = clip_samples(clip["audio"], clip["sha256"])
+            window = np.zeros(WINDOW, np.float32)
+            window[: len(samples)] = samples
+            mel = torch.from_numpy(processor.feature_extractor(
+                window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features)
+            hidden = enc(mel)
+            lang = clip.get("language") or language
+            y = [tok.convert_tokens_to_ids(t.replace("{language}", lang)) for t in PROMPT_TOKENS]
+            y += tok.encode(" " + clip["completion"].strip(), add_special_tokens=False)
+            y = y[: MAX_TOKENS - 1]
+            ids = torch.zeros(1, MAX_TOKENS, dtype=torch.long)
+            ids[0, : len(y)] = torch.tensor(y)
+            rows = torch.zeros(1, MAX_TOKENS, dtype=torch.bool)
+            rows[0, : len(y)] = True
+            valid["rows"] = rows
+            dec(hidden, ids, app_mask(torch, len(y)))
+    for handle in handles:
+        handle.remove()
+    return linears, h, counts
+
+
+def gptq_weights(torch, core, linears, h):
+    """GPTQ each weight on the grid, written back into the modules; returns the values."""
+    import numpy as np
+
+    on_grid, changed = {}, 0
+    for name, module in linears.items():
+        w = module.weight.detach().to(torch.float32).numpy()
+        hm = h[name].numpy()
+        q, s = core.gptq(w, hm)
+        q, n = core.make_recoverable(q, s, w)
+        changed += n
+        values = core.dequantize(q, s)
+        on_grid[name] = values
+        module.weight = torch.nn.Parameter(torch.from_numpy(values.astype(np.float32)),
+                                           requires_grad=False)
+    return on_grid, changed
+
+
+def main():
+    spec = json.load(open(sys.argv[1], encoding="utf-8"))
+    result_path = spec["result_out"]
+    out = {"stage": "model"}
+
+    def refuse(text):
+        out.update(refused=text)
+        write(result_path, out)
+        sys.exit(REFUSED_EXIT)
+
+    import numpy as np
+    import torch
+    import transformers
+    import litert_torch
+    out["versions"] = {"torch": torch.__version__, "transformers": transformers.__version__,
+                       "litert_torch": getattr(litert_torch, "__version__", None)}
+    try:
+        import litert_quantizer
+        out["versions"]["litert_quantizer"] = getattr(litert_quantizer, "__version__", None)
+    except ImportError:
+        pass
+    write(result_path, out)
+    kw = {"revision": spec["revision"]} if spec.get("revision") else {}
+    config = transformers.AutoConfig.from_pretrained(spec["model"], **kw)
+    if config.model_type != "whisper" or config.num_mel_bins != MEL_BINS:
+        refuse("%s is a %r checkpoint with %s mel bins; the app's Whisper profile takes a "
+               "Whisper with %d" % (spec["model"], config.model_type,
+                                    getattr(config, "num_mel_bins", None), MEL_BINS))
+    if config.max_source_positions != POSITIONS or config.max_target_positions < MAX_TOKENS:
+        refuse("%s has %d encoder and %d decoder positions; the app's profile takes %d and %d"
+               % (spec["model"], config.max_source_positions, config.max_target_positions,
+                  POSITIONS, MAX_TOKENS))
+    processor = transformers.WhisperProcessor.from_pretrained(spec["model"], **kw)
+    tok = processor.tokenizer
+    model = transformers.WhisperForConditionalGeneration.from_pretrained(
+        spec["model"], dtype=torch.float32, **kw).eval()
+    if spec.get("save_checkpoint"):
+        model.save_pretrained(spec["save_checkpoint"])
+        processor.save_pretrained(spec["save_checkpoint"])
+    # The projection gets its own copy of the table, so that GPTQ may change it alone.
+    model.proj_out.weight = torch.nn.Parameter(model.proj_out.weight.detach().clone(),
+                                               requires_grad=False)
+    enc, dec = wrappers(model)
+
+    out["stage"] = "wrapper"
+    write(result_path, out)
+    torch.manual_seed(0)
+    prompt = [tok.convert_tokens_to_ids(t.replace("{language}", spec["language"]))
+              for t in PROMPT_TOKENS]
+    mel = torch.randn(1, MEL_BINS, FRAMES)
+    ids = torch.zeros(1, MAX_TOKENS, dtype=torch.long)
+    ids[0, : len(prompt)] = torch.tensor(prompt)
+    mask = app_mask(torch, len(prompt))
+    with torch.no_grad():
+        ref_hidden = model.model.encoder(mel).last_hidden_state
+        ref_logits = model(encoder_outputs=(ref_hidden,),
+                           decoder_input_ids=ids[:, : len(prompt)]).logits[0]
+        hidden = enc(mel)
+        logits = dec(ref_hidden, ids, mask)[0, : len(prompt)]
+    out["wrapper"] = {
+        "encoder_max_abs": float((hidden - ref_hidden).abs().max()),
+        "decoder_max_abs": float((logits - ref_logits).abs().max()),
+    }
+    if max(out["wrapper"].values()) > WRAPPER_TOLERANCE:
+        out.update(failed="the export graph differs from transformers by %.3g (encoder) and %.3g "
+                   "(decoder), over %g" % (out["wrapper"]["encoder_max_abs"],
+                                           out["wrapper"]["decoder_max_abs"], WRAPPER_TOLERANCE))
+        write(result_path, out)
+        sys.exit(1)
+    probe = {
+        "mel": mel.numpy(),
+        "ids": ids.to(torch.int32).numpy(),
+        "mask": mask.numpy(),
+        "logits": dec(enc(mel), ids, mask).detach().numpy()[0, : len(prompt)],
+    }
+
+    out["stage"] = "export"
+    write(result_path, out)
+    work = Path(spec["work_dir"])
+    work.mkdir(parents=True, exist_ok=True)
+    float_file = str(work / "float32.tflite")
+    started = time.time()
+    export(litert_torch, torch, enc, dec, config.d_model, float_file)
+    out["export_seconds"] = time.time() - started
+    files = {}
+    for entry in spec["precisions"]:
+        name, rules, dest = entry["precision"], entry["rules"], entry["path"]
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        out["stage"] = "quantize %s" % name
+        write(result_path, out)
+        started = time.time()
+        if name == "fp32":
+            shutil.copyfile(float_file, dest)
+        elif name == "int4":
+            import gptq_core as core
+            linears = {}
+            for prefix, root in (("encoder", enc.e.layers), ("decoder", dec.d.layers)):
+                for mname, module in root.named_modules():
+                    if isinstance(module, torch.nn.Linear):
+                        linears["%s.layers.%s" % (prefix, mname)] = module
+            linears["proj_out"] = dec.proj
+            info = {"method": "round_to_nearest" if not spec.get("calibration") else "gptq"}
+            if spec.get("calibration"):
+                fold_norms(torch, enc, dec)
+                linears, h, counts = hessians(torch, enc, dec, processor, tok,
+                                              spec["calibration"], spec["language"])
+                on_grid, changed = gptq_weights(torch, core, linears, h)
+                info.update(clips=len(spec["calibration"]), weights=len(on_grid),
+                            blocks_made_recoverable=changed,
+                            unreached=sorted(n for n, c in counts.items() if c == 0))
+                grid_file = str(work / "int4_grid.tflite")
+                export(litert_torch, torch, enc, dec, config.d_model, grid_file)
+                quantize(grid_file, dest, rules)
+                shipped, other = int4_weights(dest, core)
+                report = core.match_exact(shipped, on_grid)
+                info["match"] = {
+                    "pairs": len(report.get("pairs", [])),
+                    "unmatched": [u.get("tensor") for u in report.get("unmatched", [])],
+                    "absent": report.get("absent", []),
+                    "duplicates": len(report.get("duplicates", [])),
+                    "fused": len(report.get("fused", [])),
+                    "not_int4_block32": other,
+                }
+            else:
+                quantize(float_file, dest, rules)
+            out["int4"] = info
+        else:
+            quantize(float_file, dest, rules)
+        sigs, _, file_logits = run_file(dest, probe["mel"], probe["ids"], probe["mask"])
+        files[name] = {
+            "seconds": time.time() - started,
+            "signatures": {k: {"inputs": sorted(v["inputs"]), "outputs": sorted(v["outputs"])}
+                           for k, v in sigs.items()},
+            "logits_max_abs": float(np.abs(file_logits[0, : len(prompt)] - probe["logits"]).max()),
+            "prompt_argmax_same": bool((file_logits[0, : len(prompt)].argmax(-1)
+                                        == probe["logits"].argmax(-1)).all()),
+        }
+        out["files"] = files
+        write(result_path, out)
+    out["stage"] = "done"
+    write(result_path, out)
+
+
+main()
+'''
+)
+_FILLED: Final[Mapping[str, Any]] = {
+    "@REFUSED_EXIT@": REFUSED_EXIT,
+    "@WINDOW@": stt_dataset.WINDOW_SAMPLES,
+    "@SAMPLE_RATE@": stt_dataset.SAMPLE_RATE,
+    "@MAX_TOKENS@": stt_dataset.MAX_TOKENS,
+    "@MEL_BINS@": stt_dataset.MEL_BINS,
+    "@FRAMES@": FRAMES,
+    "@POSITIONS@": ENCODER_POSITIONS,
+    "@PROMPT_TOKENS@": stt_dataset.PROMPT_TOKENS,
+    "@END_TOKEN@": stt_dataset.END_TOKEN,
+    "@ENCODE@": ENCODE,
+    "@DECODE@": DECODE,
+    "@WRAPPER_TOLERANCE@": WRAPPER_TOLERANCE,
+}
+
+
+def _filled(source: str, values: Mapping[str, Any]) -> str:
+    for key, value in values.items():
+        source = source.replace(key, repr(value))
+    return source
+
+
+_EXPORT_SCRIPT: Final = _filled(_EXPORT_SOURCE, _FILLED)
+
+
+# --- the run ------------------------------------------------------------------------------------
+
+
+def _add(result: SttConvertResult, events: EventStream, check: Check) -> Check:
+    result.checks.add(check)
+    events.check(check)
+    return check
+
+
+def environment_check(
+    env: envs.StageEnv, auto_provision: bool, events: EventStream, name: str = ENV_CHECK
+) -> Check:
+    """Whether `env` is ready to run a stage script, provisioning it first when allowed."""
+    try:
+        if auto_provision:
+            env.provision(events=events)
+    except Exception as exc:  # noqa: BLE001 - a provisioning fault is the machine's
+        logger.exception("could not provision %s", env.name)
+        return Check.unchecked(name, f"environment {env.name!r} could not be built: {exc}")
+    if not env.ready:
+        return Check.unchecked(name, f"environment {env.name!r} {env.unready_detail}")
+    return Check.passed(name, f"{env.name} ({env.identity}) ready at {env.path}")
+
+
+def claim_output_dir(output_dir: Path, precisions: Sequence[str]) -> OwnedFolder:
+    folder = OwnedFolder.claim(
+        output_dir,
+        OWNER_MARKER,
+        files=(stt_dataset.CONVERT_RECORD_NAME, LOG_NAME),
+        folders=tuple(PRECISIONS),
+    )
+    folder.refuse_foreign([stt_dataset.CONVERT_RECORD_NAME, LOG_NAME, *folder.previous])
+    return folder
+
+
+def run_stt_convert(
+    request: SttConvertRequest, events: EventStream | None = None
+) -> SttConvertResult:
+    events = events or EventStream(echo_json=False)
+    result = SttConvertResult(request=request, checks=CheckSet(name=f"convert:{request.model}:stt"))
+    try:
+        folder = claim_output_dir(request.output_dir, request.precisions)
+    except (RecordRefused, NotOurs, OSError) as exc:
+        raise SttConvertError(f"--output-dir: {exc}") from exc
+    events.stage_started("convert", model=request.model, direction=stt_dataset.DIRECTION)
+    try:
+        _run(request, events, result, folder)
+    finally:
+        _write_record(result, events, folder)
+        try:
+            folder.discard_staging()
+        except OSError:
+            logger.exception("could not remove the staging folder in %s", folder.root)
+    events.stage_finished(result.outcome.value, direction=stt_dataset.DIRECTION)
+    return result
+
+
+def _write_record(result: SttConvertResult, events: EventStream, folder: OwnedFolder) -> None:
+    try:
+        staging = folder.stage()
+        payload = jsonfile.finite(result.as_dict())
+        (staging / stt_dataset.CONVERT_RECORD_NAME).write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
+        folder.install([stt_dataset.CONVERT_RECORD_NAME])
+        folder.record_files(folder.actual())
+    except (OSError, RecordRefused, NotOurs, InstallError):
+        logger.exception("could not write %s", folder.root / stt_dataset.CONVERT_RECORD_NAME)
+        return
+    events.artifact(
+        str(folder.root / stt_dataset.CONVERT_RECORD_NAME), name=stt_dataset.CONVERT_RECORD_NAME
+    )
+
+
+def _checkpoint(request: SttConvertRequest) -> tuple[str, str | None, dict[str, Any] | None]:
+    """(what the script loads, its Hub revision or None, the tune record or None)."""
+    record = tune_record(request.model)
+    path = Path(request.model)
+    if path.is_dir():
+        return str(stt_dataset.checkpoint_dir(path)), None, record
+    return request.model, stt_dataset.MODELS.get(request.model), None
+
+
+def _run(
+    request: SttConvertRequest,
+    events: EventStream,
+    result: SttConvertResult,
+    folder: OwnedFolder,
+) -> None:
+    checkpoint, revision, record = _checkpoint(request)
+    result.checkpoint, result.revision = checkpoint, revision
+    result.checkpoint_sha256 = stt_dataset.checkpoint_digests(Path(checkpoint))
+    result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
+    if record is None:
+        result.limitations.append(
+            f"{request.model} has no litetune.json from tune: the probe decodes in "
+            f"{stt_dataset.DEFAULT_LANGUAGE!r}"
+        )
+
+    calibration: list[stt_dataset.Clip] = []
+    if "int4" in request.precisions:
+        source = request.calibration_data
+        if source is None and record is not None:
+            recorded = (record.get("split") or {}).get("path")
+            source = Path(recorded) if isinstance(recorded, str) else None
+        if source is not None:
+            try:
+                calibration = calibration_clips(source)
+            except (OSError, SttError) as exc:
+                raise SttConvertError(f"calibration clips from {source}: {exc}") from exc
+            result.calibration = {"split": str(source), "clips": len(calibration)}
+        else:
+            result.limitations.append(
+                "int4: no calibration clips (no split recorded by tune, no --calibration-data); "
+                "the weights are rounded to nearest on the int4 grid, not GPTQ'd"
+            )
+
+    env_check = _add(result, events, environment_check(request.env, request.auto_provision, events))
+    if not env_check.conclusive or env_check.outcome != Outcome.PASSED:
+        return
+
+    staging = folder.stage()
+    work = staging / "_work"
+    shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
+    entries = [
+        {
+            "precision": p,
+            "rules": precision_rules(p, gptq=bool(calibration)),
+            "path": str(staging / p / FILE_NAME),
+        }
+        for p in request.precisions
+    ]
+    spec = {
+        "model": checkpoint,
+        "revision": revision,
+        "language": result.language,
+        "precisions": entries,
+        "calibration": [
+            {
+                "audio": str(c.audio),
+                "sha256": c.sha256,
+                "completion": c.text,
+                "language": c.language,
+            }
+            for c in calibration
+        ],
+        "work_dir": str(work),
+        "save_checkpoint": str(work / "checkpoint") if not Path(checkpoint).is_dir() else None,
+        "result_out": str(staging / RESULT_NAME),
+    }
+    (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
+    (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
+    events.note(f"exporting {checkpoint} at {', '.join(request.precisions)}")
+    started = time.perf_counter()
+    try:
+        proc = request.env.run(
+            ["python", str(staging / SCRIPT_NAME), str(staging / SPEC_NAME)],
+            timeout=request.timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")
+        _add(
+            result,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK,
+                f"no result after {request.timeout_s}s (timeout); no file was kept, the "
+                f"script's output is in {LOG_NAME}",
+            ),
+        )
+        _keep_log(folder)
+        return
+    except OSError as exc:
+        _add(result, events, Check.unchecked(EXPORT_CHECK, f"the export could not start: {exc}"))
+        return
+    result.seconds = time.perf_counter() - started
+    (staging / LOG_NAME).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
+    try:
+        loaded = json.loads((staging / RESULT_NAME).read_text(encoding="utf-8"))
+        result.script = loaded if isinstance(loaded, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        result.script = {}
+    stage = result.script.get("stage")
+    stderr = proc.stderr or ""
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        _add(
+            result,
+            events,
+            Check.unchecked(
+                EXPORT_CHECK,
+                f"the export was {reading.describe('the model')}. "
+                f"stderr: {_tail(stderr) or 'none'}",
+            ),
+        )
+    elif proc.returncode == REFUSED_EXIT and "refused" in result.script:
+        _add(result, events, Check.failed(MODEL_CHECK, str(result.script["refused"])))
+    elif proc.returncode != 0 and stage == "model":
+        _add(
+            result,
+            events,
+            Check.unchecked(
+                MODEL_CHECK, f"the checkpoint could not be loaded: {_tail(stderr) or 'no stderr'}"
+            ),
+        )
+    elif proc.returncode != 0 and stage == "wrapper":
+        why = result.script.get("failed") or _tail(stderr) or "no stderr"
+        _add(
+            result, events, Check.failed(WRAPPER_CHECK, why, observed=result.script.get("wrapper"))
+        )
+    elif proc.returncode != 0:
+        _add(
+            result,
+            events,
+            Check.failed(
+                EXPORT_CHECK,
+                f"the export script exited {proc.returncode} at its {stage!r} stage: "
+                f"{_tail(stderr) or 'no stderr'}",
+            ),
+        )
+    elif stage != "done":
+        _add(
+            result,
+            events,
+            Check.unchecked(EXPORT_CHECK, f"the export script exited 0 at its {stage!r} stage"),
+        )
+    if result.checks.outcome != Outcome.PASSED:
+        _keep_log(folder)
+        return
+
+    wrapper = result.script.get("wrapper") or {}
+    _add(
+        result,
+        events,
+        Check.passed(
+            WRAPPER_CHECK,
+            f"encoder within {wrapper.get('encoder_max_abs', float('nan')):.2g}, decoder within "
+            f"{wrapper.get('decoder_max_abs', float('nan')):.2g} of transformers on one input",
+            observed=wrapper,
+        ),
+    )
+    written = result.script.get("files") or {}
+    for precision in request.precisions:
+        entry = written.get(precision) or {}
+        _add(result, events, _signature_check(precision, entry))
+    fp32 = written.get("fp32")
+    if fp32 is not None:
+        diff = float(fp32.get("logits_max_abs", float("inf")))
+        make = Check.passed if diff <= FLOAT_TOLERANCE else Check.failed
+        _add(
+            result,
+            events,
+            make(
+                PARITY_CHECK,
+                f"the fp32 file's logits are within {diff:.2g} of the export graph's on one input "
+                f"(tolerance {FLOAT_TOLERANCE:g})",
+                observed={"logits_max_abs": diff},
+            ),
+        )
+    if "int4" in request.precisions:
+        _add(result, events, _int4_check(result.script.get("int4") or {}))
+    if result.checks.outcome != Outcome.PASSED:
+        _keep_log(folder)
+        return
+    _install(request, result, events, folder, staging, checkpoint)
+
+
+def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
+    name = SIGNATURE_CHECK.format(precision=precision)
+    want = {
+        ENCODE: {"inputs": ["args_0"], "outputs": ["output_0"]},
+        DECODE: {"inputs": ["args_0", "args_1", "args_2"], "outputs": ["output_0"]},
+    }
+    found = entry.get("signatures")
+    if found is None:
+        return Check.unchecked(name, f"the {precision} file was not written")
+    if found != want:
+        return Check.failed(name, f"signatures {found}, where the app calls {want}")
+    observed = {k: entry.get(k) for k in ("logits_max_abs", "prompt_argmax_same", "seconds")}
+    diff = entry.get("logits_max_abs")
+    if not isinstance(diff, int | float) or not math.isfinite(diff):
+        return Check.failed(
+            name,
+            f"the {precision} file's prompt logits are not finite numbers ({diff!r})",
+            observed,
+        )
+    check = Check.passed(
+        name,
+        f"{ENCODE} and {DECODE} take and give what the app's Whisper profile calls; the prompt's "
+        f"logits are within {diff:.3g} of the float graph's",
+        observed=observed,
+    )
+    if entry.get("prompt_argmax_same") is False:
+        check = dataclasses.replace(
+            check,
+            caveat="the file's first token after the prompt is not the float graph's; verify "
+            "measures what that costs",
+        )
+    return check
+
+
+def _int4_check(info: Mapping[str, Any]) -> Check:
+    if info.get("method") != "gptq":
+        return dataclasses.replace(
+            Check.passed(INT4_CHECK, "int4 weights rounded to nearest on the block-32 grid"),
+            caveat="no calibration clips: the int4 weights are not GPTQ'd",
+        )
+    match = info.get("match") or {}
+    if not match.get("pairs"):
+        return Check.unchecked(
+            INT4_CHECK, "no int4 weight of the file was paired with one GPTQ wrote", dict(info)
+        )
+    problems = [
+        f"{key} {match[key]}"
+        for key in ("unmatched", "absent", "not_int4_block32")
+        if match.get(key)
+    ]
+    if info.get("unreached"):
+        problems.append(
+            f"no calibration clip reached {info['unreached']}, so GPTQ had no Hessian for them"
+        )
+    if problems:
+        return Check.failed(
+            INT4_CHECK,
+            "the file's int4 weights are not the ones GPTQ wrote: " + "; ".join(problems),
+            observed=dict(info),
+        )
+    return Check.passed(
+        INT4_CHECK,
+        f"every one of the {match.get('pairs')} int4 fully connected weights in the file equals "
+        f"the one GPTQ wrote from {info.get('clips')} calibration clips",
+        observed=dict(info),
+    )
+
+
+def _drained(exc: subprocess.TimeoutExpired) -> str:
+    """What a timed-out script wrote before it was stopped (`envs` drains it into `exc`)."""
+    parts = []
+    for out in (exc.output, exc.stderr):
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        parts.append(out or "")
+    return "".join(parts)
+
+
+def _keep_log(folder: OwnedFolder) -> None:
+    try:
+        folder.install([LOG_NAME])
+    except (OSError, RecordRefused, NotOurs, InstallError):
+        logger.exception("could not keep %s", LOG_NAME)
+
+
+def _install(
+    request: SttConvertRequest,
+    result: SttConvertResult,
+    events: EventStream,
+    folder: OwnedFolder,
+    staging: Path,
+    checkpoint: str,
+) -> None:
+    source = Path(checkpoint) if Path(checkpoint).is_dir() else staging / "_work" / "checkpoint"
+    names: list[str] = []
+    for precision in request.precisions:
+        for carried in CARRIED:
+            if (source / carried).is_file():
+                shutil.copyfile(source / carried, staging / precision / carried)
+                names.append(f"{precision}/{carried}")
+        names.append(f"{precision}/{FILE_NAME}")
+    stale = [k for k in folder.previous if k.split("/")[0] in PRECISIONS and k not in names]
+    try:
+        folder.remove_owned(stale)
+        folder.install([*names, LOG_NAME])
+        folder.record_files(folder.actual())
+    except (OSError, RecordRefused, NotOurs, InstallError) as exc:
+        _add(
+            result, events, Check.unchecked(FOLDER_CHECK, f"the files could not be moved in: {exc}")
+        )
+        return
+    for precision in request.precisions:
+        path = request.output_dir / precision / FILE_NAME
+        result.files[precision] = {
+            "path": str(path),
+            "bytes": path.stat().st_size,
+            "sha256": stt_dataset.sha256_file(path),
+            "recipe": recipe_name(precision, gptq=bool((result.calibration or {}).get("clips"))),
+            "storage": STORAGE[precision],
+        }
+        events.artifact(str(path), name=f"{precision}/{FILE_NAME}")
+    _add(
+        result,
+        events,
+        Check.passed(
+            FOLDER_CHECK,
+            f"{len(request.precisions)} folders in {request.output_dir}, each a model.tflite with "
+            "the checkpoint's tokenizer",
+        ),
+    )

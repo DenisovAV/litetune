@@ -246,7 +246,8 @@ void main() {
             contains('litetune tune --model'),
             reason: entry.run.name,
           );
-          if (entry.run.output.name == 'text') {
+          if (entry.run.output == ModelOutput.text &&
+              entry.run.formats.contains(ModelFormat.litertLm)) {
             expect(html, contains(entry.run.hubId), reason: entry.run.name);
             expect(html, contains('QLoRA'), reason: entry.run.name);
           }

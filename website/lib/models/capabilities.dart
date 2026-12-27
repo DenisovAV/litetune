@@ -113,6 +113,7 @@ bool _yes(String cell) => !RegExp(r'^(no|refused)\b').hasMatch(cell);
 
 /// [run]'s block. [readme] is README.md as written.
 Capabilities capabilitiesOf(MeasuredRun run, String readme) {
+  if (run.inputs case [ModelInput.audio]) return _speech(run);
   if (run.formats.contains(ModelFormat.litert)) return _policy(run);
   if (run.output == ModelOutput.vector) return _embedding(run);
   final name = kReadmeRowOf[run.slug] ?? run.name;
@@ -331,6 +332,67 @@ Capabilities _bgeSmall(MeasuredRun run) => (
       'On your own rows and the options they choose among, as '
       '`docs/models.md` writes it; each `convert` writes all four '
       'precisions.',
+);
+
+const _speechTask = '/docs/tasks#speech-to-text-a-whisper';
+const _speechFiles =
+    '/docs/formats#a-whisper-convert-litertlm-and-convert-onnx';
+
+/// A Whisper's block, from `docs/tasks.md`'s *Speech to text: a Whisper*
+/// and `docs/formats.md`'s *A Whisper*. `tune` refuses `--quantized-base`
+/// and `--delivery` on a Whisper (`stt_tune.OTHER_FLAGS`), so there is no
+/// QLoRA and no LoRA file here; `docs/verify.md` says an NPU does not apply.
+Capabilities _speech(MeasuredRun run) => (
+  rows: [
+    (
+      label: 'How it tunes',
+      value:
+          'LoRA on the encoder and the decoder, merged (the default), or a '
+          'full fine-tune (`--method full`)',
+      link: _speechTask,
+    ),
+    (
+      label: 'LoRA file on a shared base',
+      value: 'not for this model',
+      link: _speechTask,
+    ),
+    (
+      label: 'Converts to',
+      value:
+          "a two-signature LiteRT file (`encode`, `decode`), the layout "
+          "flutter_edge_ai_speech's Whisper profile runs, and "
+          'onnxruntime-genai folders for the CPU, CUDA and WebGPU',
+      link: _speechFiles,
+    ),
+    (
+      label: 'Precisions',
+      value: 'fp32 · fp16 (fp16 weights, int8 embedding table) · int8 · int4',
+      link: _speechFiles,
+    ),
+    (label: 'Qualcomm NPU', value: 'not for this model', link: _speechTask),
+    (label: 'Tunes on', value: 'Audio', link: _speechTask),
+    (
+      label: 'Checked',
+      value:
+          'word error rate against the tuned checkpoint on held-out clips; '
+          'a LiteRT file on the CPU or the GPU, an ONNX folder on the '
+          'provider it was built for',
+      link: _speechTask,
+    ),
+  ],
+  commands:
+      'litetune prepare --data rows.jsonl --base-model ${run.hubId} \\\n'
+      '    --output-dir split\n'
+      'litetune tune --model ${run.hubId} --data split/split.json \\\n'
+      '    --output-dir tuned\n'
+      'litetune convert litertlm --model tuned --output-dir conv\n'
+      'litetune convert onnx --model tuned --output-dir onnx\n'
+      'litetune verify --model conv/int8 --reference tuned \\\n'
+      '    --data split/split.json',
+  commandsNote:
+      'On your own clips (16 kHz mono WAV, at most 30 s) and their '
+      'transcripts, as `docs/tasks.md` writes it; each `convert` writes all '
+      'four precisions.',
 );
 
 /// A robot policy's block, from `docs/models.md`'s section on it and

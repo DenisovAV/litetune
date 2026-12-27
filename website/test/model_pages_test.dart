@@ -15,6 +15,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
@@ -83,7 +84,8 @@ void main() {
         hasLength(
           LlmModels.measured.length +
               EmbeddingModels.measured.length +
-              RobotModels.measured.length,
+              RobotModels.measured.length +
+              SpeechModels.measured.length,
         ),
       );
       for (final entry in kModelPages) {
@@ -117,6 +119,20 @@ void main() {
             MeasuredCards.pagePath(ModelsTab.robots.path, run),
         ],
         ['/models/robots/smolvla', '/models/robots/gr00t-n1-7'],
+      );
+    });
+
+    test('the Whisper cards are on the speech tab', () {
+      expect(
+        [
+          for (final run in SpeechModels.measured)
+            MeasuredCards.pagePath(ModelsTab.speech.path, run),
+        ],
+        [
+          '/models/speech/whisper-tiny',
+          '/models/speech/whisper-base',
+          '/models/speech/whisper-small',
+        ],
       );
     });
   });
@@ -196,8 +212,8 @@ void main() {
       }
     });
 
-    test('EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 and a robot '
-        'policy also ONNX', () {
+    test('EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5, a robot '
+        'policy and a Whisper also ONNX', () {
       // `embedding_models.py`: a GRAFT family converts to a .litertlm only, an
       // EXPORT family (`embedding_encoder.FORMATS`) to a .litertlm and ONNX.
       final source = File(
@@ -217,8 +233,21 @@ void main() {
           final kind => throw StateError('${run.hubId}: convert=$kind'),
         }, reason: run.hubId);
       }
-      for (final run in RobotModels.measured) {
+      for (final run in [...RobotModels.measured, ...SpeechModels.measured]) {
         expect(run.formats, [ModelFormat.litert, ModelFormat.onnx]);
+      }
+    });
+
+    test('a Whisper page names its held-out clips and its formats', () {
+      for (final entry in kModelPages.where((e) => e.tab == ModelsTab.speech)) {
+        final description = modelPageDescription(entry);
+        expect(description, contains('485 held-out clips'));
+        expect(description, contains('word error rate'));
+        expect(description, contains('LiteRT and ONNX'));
+        expect(
+          modelPageHeading(entry),
+          '${entry.run.name} fine-tuned for LiteRT and ONNX: conversion cost',
+        );
       }
     });
 
@@ -350,8 +379,17 @@ void main() {
               : isNot(contains('id="${entry.run.anchor}"')),
           reason: entry.run.name,
         );
-        // An interval is what the page is for.
-        expect(_text(section.body), contains('±'), reason: entry.run.name);
+        // An interval is what the page is for: `±0.0123`, or a percentile
+        // interval's two ends, `[−0.0046, +0.0140]`, as the speech-to-text
+        // section prints them.
+        expect(
+          _text(section.body),
+          anyOf(
+            contains('±'),
+            matches(RegExp(r'\[[+−]\d+\.\d+, [+−]\d+\.\d+\]')),
+          ),
+          reason: entry.run.name,
+        );
       }
     });
 

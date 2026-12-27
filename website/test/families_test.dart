@@ -9,6 +9,7 @@ import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/theme/brand.dart';
 import 'package:test/test.dart';
 
@@ -33,13 +34,15 @@ const _all = [
   ...LlmModels.measured,
   ...EmbeddingModels.measured,
   ...RobotModels.measured,
+  ...SpeechModels.measured,
 ];
 
 void main() {
   setUpAll(Jaspr.initializeApp);
 
   test(
-    'every card has a family, the owner\'s eight, SmolVLM, InternVL and BGE, and no other',
+    'every card has a family, the owner\'s eight, SmolVLM, InternVL, BGE and '
+    'Whisper, and no other',
     () {
       final families = {for (final run in _all) ModelFamily.of(run)};
       expect(families, ModelFamily.values.toSet());
@@ -62,6 +65,7 @@ void main() {
           'SmolVLA',
           'GR00T',
           'BGE',
+          'Whisper',
         ],
       );
     },

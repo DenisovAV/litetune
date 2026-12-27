@@ -22,6 +22,7 @@ Newest first. Full notes for each release are on
 - A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` run again with the same command and `--output-dir` reuses GPTQ's finished result and continues the tuning from its last check (#239).
 - `verify --dump-rows` writes the rows it ran when the run ends at the liveness check (#239).
 - `prepare`, `tune` and `verify` refuse a row with an audio clip for a model that takes none, and a row with a picture for one litetune reads none for; 0.13.2 used them as their text (#245).
+- Whisper tiny, base and small tune on speech rows and convert to LiteRT files in the two-signature layout flutter_edge_ai_speech's Whisper profile runs and to onnxruntime-genai folders, and `verify` scores their word error rate (#247).
 
 ## 0.13.2 — 2026-12-26
 - Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).

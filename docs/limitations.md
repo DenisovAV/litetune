@@ -125,7 +125,9 @@
   ([MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
   Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
-  the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)). `json-schema`, structured output, is measured on
+  the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)), and three
+  Whispers, `openai/whisper-tiny`, `-base` and `-small`, tuned on FLEURS Swahili and measured by
+  word error rate ([Whisper](#whisper)). `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). On banking77 only FunctionGemma has a training gain:
   no other banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
@@ -579,6 +581,28 @@ on the GPU; LFM2.5-1.2B-Instruct was not run on a GPU.
 `--use_short_conv_composite`: LiteRT-LM 0.20.0's and 0.21.0's GPU do not open a bundle exported
 with it alone. `--apply_gpu_composites=True` turns it on with the exporter's other GPU
 flags, and that bundle runs.
+
+## Whisper
+
+- **One language measured.** The numbers are FLEURS Swahili's, a language the small Whisper
+  checkpoints write poorly before tuning: untuned, their word error rate on the 485 held-out
+  clips was 1.0973 (tiny), 1.1454 (base) and 0.8066 (small), tuned 0.3720, 0.3099 and 0.2298
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Another language, or speech unlike
+  FLEURS' read sentences, is yours to measure: `verify --with-base` reports what tuning gained
+  on your held-out clips.
+- **int4.** It lost more than noise in every file measured, LiteRT and ONNX, all three sizes:
+  +0.0073 to +0.0757 word error rate on the CPU, the most on tiny. `verify` prints a resolved cost under the status and, without
+  `--max-conversion-cost`, still says `passed`.
+- **The LiteRT file decodes without a key-value cache.** It is the app's layout: each step runs
+  the decoder over all 128 positions with the app's mask, where the ONNX folders keep a
+  key-value cache.
+- **128 tokens.** The app decodes at most 128 tokens, prompt included; `tune` refuses a
+  training transcript that does not fit, and `verify --dump-rows` marks each held-out clip
+  whose decode ran to the cap.
+- **ONNX in a Flutter app.** `flutter_edge_ai_onnx` does not take audio today; the ONNX folders
+  run in onnxruntime-genai itself, which is what `verify` measures.
+- **Not taken.** A Whisper that takes 128 mel bins (large-v3, large-v3-turbo), and speech models
+  other than Whisper.
 
 ## SmolVLA
 

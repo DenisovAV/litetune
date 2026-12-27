@@ -110,6 +110,17 @@ enum ModelLogo {
     source:
         'the avatar of the BAAI organization on Hugging Face, '
         'https://huggingface.co/BAAI',
+  ),
+  openAi(
+    name: 'OpenAI',
+    file: 'openai.png',
+    width: 64,
+    height: 64,
+    source:
+        'the avatar of the openai organization on Hugging Face, '
+        'https://huggingface.co/openai, scaled from 200 px',
+    // A black knot on nothing: shown on a light tile.
+    lightTile: true,
   );
 
   const ModelLogo({
@@ -160,6 +171,7 @@ enum ModelLogo {
       'ibm-granite' => granite,
       'openbmb' => miniCpm,
       'baai' => baai,
+      'openai' => openAi,
       _ => throw StateError('no logo for ${run.hubId}'),
     };
   }

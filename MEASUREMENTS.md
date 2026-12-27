@@ -21,7 +21,8 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 than to write an answer; the sections after those cover EmbeddingGemma 2 and bge-small-en-v1.5,
 NPUs, GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
 ONNX folders, `.litertlm` files with float32 and float16
-weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
+weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then three Whispers, tiny, base and small, tuned to
+transcribe Swahili speech. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator.
 
 This file exists so the README and docs/ can be a usage guide. It is the longer story:
@@ -6902,6 +6903,215 @@ NVIDIA A100 under Linux.
 | fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.9267 | 0.9300 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | int8 ONNX folder, CPU | 11,344,244,766 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
 | int4 ONNX folder, CPU | 9,454,292,716 | 0.9267 | 0.9233 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+## Speech to text: Whisper on FLEURS Swahili
+
+Measured 2026-12-26 with litetune's own stages at commit `b5bd5e75` of the change that adds
+them (the CUDA rows at `c6641a9a`, which differs in `verify` passing the CUDA libraries to the
+runtime and recording which checkpoint a file came from). Three multilingual Whispers, each at
+its pinned revision: `openai/whisper-tiny` at `169d4a43`, `openai/whisper-base` at `e37978b9`
+and `openai/whisper-small` at `973afd24`. The rows are FLEURS Swahili (`google/fleurs`, `sw_ke`,
+downloaded 2026-12-24), each clip resampled to 16 kHz mono WAV with its transcription and
+grouped by its FLEURS sentence id. Of the 2,998 training clips, one whose transcription is 139
+tokens was left out, since `tune` refuses a row past the 128-token budget; `prepare` held 66 of
+the other 2,997 out, and `tune` trained on 2,931 (44,759 s of audio). `verify` reads 485 clips of
+FLEURS's own test split, which `prepare` split 485 held out and 2 aside, none of them trained on.
+
+`tune` ran litetune's defaults on one NVIDIA L4 (24 GB): LoRA r32/α64 on q/k/v/out_proj, fc1 and
+fc2, 5 epochs, lr 1e-3, batch 16 (8 for small), torch
+2.15.0, transformers 5.27.1, peft 0.22.0. `convert litertlm` and `convert onnx` ran on a 64-vCPU
+x86-64 Linux machine (`Intel(R) Xeon(R) CPU @ 2.80GHz`), and the CPU verifies there; LiteRT on
+ai-edge-litert 2.4.1 through `CompiledModel`, ONNX on onnxruntime-genai 0.20.0. Each reference is
+the tuned checkpoint in transformers at float32, decoded with the app's policy: the prompt
+`<|startoftranscript|><|sw|><|transcribe|><|notimestamps|>`, a 30 s window, 128 tokens in all,
+greedy. The score is word error rate after `verify`'s normalization (NFKC, casefold, punctuation
+and symbols to spaces); the conversion cost is the candidate's WER minus the reference's, with a
+95 % interval from a paired bootstrap over the clips (10,000 resamples, seed 0). A cost whose
+interval leaves out zero is resolved: above zero it is a loss larger than this sample's noise.
+
+| tune | steps | seconds | loss, first → last | base WER | tuned WER | tuning gain [95 %] |
+|---|---|---|---|---|---|---|
+| whisper-tiny | 916 | 423 | 2.621 → 0.066 | 1.0973 | 0.3720 | −0.7253 [−0.7769, −0.6772] |
+| whisper-base | 916 | 867 | 2.216 → 0.038 | 1.1454 | 0.3099 | −0.8355 [−0.8988, −0.7758] |
+| whisper-small | 1,832 | 2,737 | 1.692 → 0.020 | 0.8066 | 0.2298 | −0.5768 [−0.6152, −0.5415] |
+
+A word error rate counts inserted words too, so it can pass 1, as tiny's and base's untuned
+ones did. The base column is `verify --with-base` in each CUDA fp32 folder's run; the tuning gain
+is the tuned WER minus the base's, with the same paired interval.
+
+### The Whisper files
+
+`convert litertlm` writes one two-signature `model.tflite` per precision, `encode` and `decode`
+as flutter_edge_ai_speech's Whisper profile calls them; `convert onnx` writes onnxruntime-genai
+folders for the CPU, CUDA and WebGPU in each precision.
+
+| model | LiteRT fp32 | fp16 | int8 | int4 | convert seconds |
+|---|---|---|---|---|---|
+| whisper-tiny | 150,666,848 | 98,353,360 | 40,803,728 | 46,161,376 | 131 |
+| whisper-base | 289,868,128 | 175,871,072 | 76,796,480 | 74,548,304 | 354 |
+| whisper-small | 966,164,816 | 530,625,072 | 249,329,744 | 188,566,432 | 722 |
+
+fp16 is fp16 weights with an int8 embedding table (`weight_only_wf16_emb8_afp32`): the Metal GPU
+delegate refused a float16 embedding table. int8 is `dynamic_wi8_afp32`, int8 weights with activations quantized at
+run time. int4 is GPTQ on 128 training clips, int4 weights in blocks of 32 with an int8 embedding
+table; the convert check found every int4 weight in each file (65 in tiny, 97 in base, 193 in
+small) to be the one GPTQ wrote. In tiny the int4 file is larger than the int8 one.
+
+| model | ONNX cpu fp32 | cpu fp16 | cpu int8 | cpu int4 | cuda / webgpu int8 | cuda / webgpu int4 |
+|---|---|---|---|---|---|---|
+| whisper-tiny | 234,751,656 | 119,398,904 | 135,118,080 | 128,610,680 | 86,917,269 | 80,409,828 |
+| whisper-base | 400,683,686 | 202,384,286 | 211,317,216 | 193,119,640 | 140,647,180 | 122,449,542 |
+| whisper-small | 1,130,496,105 | 567,346,206 | 507,311,574 | 422,885,513 | 364,165,175 | 279,738,903 |
+
+### Whisper conversion cost on the CPU
+
+485 held-out clips on the 64-vCPU Linux machine above, each file against the checkpoint it was
+converted from: LiteRT on ai-edge-litert 2.4.1 through `CompiledModel` on the CPU, ONNX on
+onnxruntime-genai 0.20.0's CPU provider. The LiteRT files are fp32, fp16 weights with an int8
+embedding table, int8 (`dynamic_wi8_afp32`) and int4 by GPTQ; the ONNX folders are the builder's
+`cpu-fp32`, `cpu-fp16`, `cpu-int8` and `cpu-int4`.
+
+| model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |
+|---|---|---|---|---|---|---|---|---|
+| whisper-tiny | LiteRT fp32 | 485 clips | 0.3720 | 0.3720 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 485/485 clips |
+| whisper-tiny | LiteRT fp16 (int8 embedding table) | 485 clips | 0.3720 | 0.3701 | −0.0019 [−0.0088, +0.0026] | 74 | −0.0013 [−0.0043, +0.0006] | within noise |
+| whisper-tiny | LiteRT int8 | 485 clips | 0.3720 | 0.3771 | +0.0051 [−0.0046, +0.0140] | 343 | +0.0042 [−0.0017, +0.0111] | within noise |
+| whisper-tiny | LiteRT int4 | 485 clips | 0.3720 | 0.4477 | +0.0757 [+0.0607, +0.0908] | 479 | +0.0413 [+0.0329, +0.0510] | resolved: a loss above noise |
+| whisper-tiny | ONNX fp32 | 485 clips | 0.3720 | 0.3728 | +0.0008 [−0.0016, +0.0034] | 65 | +0.0007 [−0.0007, +0.0025] | within noise |
+| whisper-tiny | ONNX fp16 | 485 clips | 0.3720 | 0.3728 | +0.0008 [−0.0018, +0.0035] | 69 | +0.0007 [−0.0007, +0.0025] | within noise |
+| whisper-tiny | ONNX int8 | 485 clips | 0.3720 | 0.3689 | −0.0031 [−0.0115, +0.0056] | 196 | +0.0021 [−0.0043, +0.0120] | within noise |
+| whisper-tiny | ONNX int4 | 485 clips | 0.3720 | 0.4142 | +0.0422 [+0.0300, +0.0548] | 469 | +0.0212 [+0.0145, +0.0290] | resolved: a loss above noise |
+| whisper-base | LiteRT fp32 | 485 clips | 0.3099 | 0.3099 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 485/485 clips |
+| whisper-base | LiteRT fp16 (int8 embedding table) | 485 clips | 0.3099 | 0.3120 | +0.0021 [+0.0001, +0.0042] | 47 | +0.0004 [−0.0002, +0.0011] | resolved: a loss above noise |
+| whisper-base | LiteRT int8 | 485 clips | 0.3099 | 0.3140 | +0.0041 [−0.0049, +0.0130] | 276 | −0.0006 [−0.0080, +0.0057] | within noise |
+| whisper-base | LiteRT int4 | 485 clips | 0.3099 | 0.3475 | +0.0376 [+0.0215, +0.0562] | 437 | +0.0209 [+0.0103, +0.0325] | resolved: a loss above noise |
+| whisper-base | ONNX fp32 | 485 clips | 0.3099 | 0.3084 | −0.0015 [−0.0081, +0.0025] | 54 | −0.0015 [−0.0066, +0.0016] | within noise |
+| whisper-base | ONNX fp16 | 485 clips | 0.3099 | 0.3092 | −0.0007 [−0.0073, +0.0036] | 63 | −0.0012 [−0.0063, +0.0018] | within noise |
+| whisper-base | ONNX int8 | 485 clips | 0.3099 | 0.3110 | +0.0011 [−0.0017, +0.0038] | 148 | +0.0004 [−0.0010, +0.0017] | within noise |
+| whisper-base | ONNX int4 | 485 clips | 0.3099 | 0.3342 | +0.0244 [+0.0077, +0.0461] | 418 | +0.0079 [−0.0014, +0.0177] | resolved: a loss above noise |
+| whisper-small | LiteRT fp32 | 485 clips | 0.2298 | 0.2298 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 485/485 clips |
+| whisper-small | LiteRT fp16 (int8 embedding table) | 485 clips | 0.2298 | 0.2301 | +0.0003 [+0.0000, +0.0007] | 15 | +0.0004 [−0.0000, +0.0008] | within noise |
+| whisper-small | LiteRT int8 | 485 clips | 0.2298 | 0.2329 | +0.0031 [+0.0000, +0.0067] | 166 | +0.0019 [+0.0001, +0.0045] | within noise |
+| whisper-small | LiteRT int4 | 485 clips | 0.2298 | 0.2371 | +0.0073 [+0.0022, +0.0125] | 351 | +0.0036 [+0.0015, +0.0057] | resolved: a loss above noise |
+| whisper-small | ONNX fp32 | 485 clips | 0.2298 | 0.2283 | −0.0015 [−0.0031, +0.0000] | 34 | −0.0004 [−0.0009, −0.0000] | within noise |
+| whisper-small | ONNX fp16 | 485 clips | 0.2298 | 0.2282 | −0.0016 [−0.0032, −0.0002] | 34 | −0.0004 [−0.0008, +0.0000] | resolved: below the reference |
+| whisper-small | ONNX int8 | 485 clips | 0.2298 | 0.2288 | −0.0010 [−0.0030, +0.0010] | 91 | −0.0003 [−0.0012, +0.0005] | within noise |
+| whisper-small | ONNX int4 | 485 clips | 0.2298 | 0.2385 | +0.0087 [+0.0041, +0.0136] | 329 | +0.0053 [+0.0024, +0.0086] | resolved: a loss above noise |
+
+The fp32 LiteRT files wrote the reference's tokens on every clip, all three sizes. int4
+lost more than this sample's noise in every file, in both formats: tiny lost the most (+0.0757
+WER as LiteRT, +0.0422 as ONNX), small the least (+0.0073 and +0.0087). base's LiteRT fp16 file,
+fp16 weights with an int8 embedding table, lost +0.0021 [+0.0001, +0.0042]: a loss above noise,
+transcribing 47 clips of 485 differently. small's ONNX fp16 folder scored below its reference, −0.0016 [−0.0032,
+−0.0002]. Every other file's cost is within noise. The character error rate agrees with the word
+error rate on which int4 files lose, except base's ONNX folder, whose CER interval holds zero,
+and it resolves a loss in small's LiteRT int8 file, +0.0019 [+0.0001, +0.0045], that WER does
+not.
+
+### Whisper ONNX folders on CUDA
+
+The `cuda-*` folders, verified on the NVIDIA L4 under Linux at `c6641a9a`: onnxruntime-genai-cuda
+0.20.0 with onnxruntime-gpu 1.32.0 and the CUDA 13 libraries from PyPI that `envs` pins, `verify
+--backend gpu`. The folders were built again on that machine by `convert onnx` at the same commit,
+so each run checked that its folder came from the reference it was scored against ("reference
+is the file's source", passed in all twelve). The reference is decoded on the CPU at float32 here
+as on the CPU machine, and its word error rate is the CPU table's to every digit printed. The
+`cuda-int8` and `cuda-int4` folders are the builder's GPU quantizations, smaller than the `cpu-`
+ones (the file table above), so their costs are their own.
+
+| model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |
+|---|---|---|---|---|---|---|---|---|
+| whisper-tiny | ONNX fp32 | 485 clips | 0.3720 | 0.3730 | +0.0010 [−0.0015, +0.0037] | 70 | +0.0007 [−0.0007, +0.0025] | within noise |
+| whisper-tiny | ONNX fp16 | 485 clips | 0.3720 | 0.3719 | −0.0001 [−0.0027, +0.0026] | 73 | +0.0003 [−0.0012, +0.0021] | within noise |
+| whisper-tiny | ONNX int8 | 485 clips | 0.3720 | 0.3700 | −0.0020 [−0.0106, +0.0067] | 172 | +0.0021 [−0.0045, +0.0120] | within noise |
+| whisper-tiny | ONNX int4 | 485 clips | 0.3720 | 0.4282 | +0.0561 [+0.0374, +0.0786] | 468 | +0.0292 [+0.0188, +0.0417] | resolved: a loss above noise |
+| whisper-base | ONNX fp32 | 485 clips | 0.3099 | 0.3087 | −0.0012 [−0.0078, +0.0028] | 56 | −0.0013 [−0.0064, +0.0018] | within noise |
+| whisper-base | ONNX fp16 | 485 clips | 0.3099 | 0.3083 | −0.0016 [−0.0082, +0.0026] | 65 | −0.0014 [−0.0065, +0.0017] | within noise |
+| whisper-base | ONNX int8 | 485 clips | 0.3099 | 0.3117 | +0.0018 [−0.0063, +0.0097] | 111 | +0.0004 [−0.0057, +0.0058] | within noise |
+| whisper-base | ONNX int4 | 485 clips | 0.3099 | 0.3373 | +0.0275 [+0.0084, +0.0512] | 424 | +0.0101 [+0.0003, +0.0210] | resolved: a loss above noise |
+| whisper-small | ONNX fp32 | 485 clips | 0.2298 | 0.2285 | −0.0013 [−0.0029, +0.0002] | 33 | −0.0004 [−0.0009, −0.0000] | within noise |
+| whisper-small | ONNX fp16 | 485 clips | 0.2298 | 0.2282 | −0.0016 [−0.0032, −0.0002] | 37 | −0.0003 [−0.0008, +0.0002] | resolved: below the reference |
+| whisper-small | ONNX int8 | 485 clips | 0.2298 | 0.2285 | −0.0013 [−0.0030, +0.0003] | 57 | −0.0000 [−0.0006, +0.0005] | within noise |
+| whisper-small | ONNX int4 | 485 clips | 0.2298 | 0.2381 | +0.0083 [+0.0036, +0.0132] | 333 | +0.0053 [+0.0025, +0.0085] | resolved: a loss above noise |
+
+What the CPU table found, the CUDA folders found again: int4 lost more than noise at every size,
+the most on tiny (+0.0561), the least on small (+0.0083), and every fp32, fp16 and int8 folder's
+cost is within noise except small's fp16 folder, again below its reference, −0.0016 [−0.0032,
+−0.0002]. tiny's `cuda-int4` folder lost more than its `cpu-int4` one, +0.0561 against +0.0422,
+with overlapping intervals.
+
+### The same Whisper files on a Mac Metal GPU
+
+The files the CPU machine converted, verified with `--backend gpu` on a Mac mini (Apple M5 Pro),
+the WebGPU runs at `b60d8181`, which registers the WebGPU provider, and base's and small's
+runs with the review fixes after it, whose decoding scripts and scoring are `b60d8181`'s byte
+for byte: the LiteRT files on ai-edge-litert 2.4.1's GPU accelerator (Metal, `CompiledModel`,
+float32 GPU precision, fully accelerated), the `webgpu-*` ONNX folders on onnxruntime-genai 0.20.0
+with `onnxruntime-ep-webgpu` 0.6.0. The reference is decoded on the Mac's CPU at float32, as on
+the other machines; on tiny's 485 clips its word error rate is theirs, 0.3720. tiny ran all 485 clips; base and small
+ran the first 100 of them (`--limit 100`), since each run decodes its reference again on the
+CPU and a LiteRT file without a key-value cache took about 44 to 76 minutes per tiny run here. The
+LiteRT files are the CPU table's: fp32, fp16 weights with an int8 embedding table, int8
+(`dynamic_wi8_afp32`) and int4 by GPTQ. Each file without a float embedding table runs with the
+GPU delegate's constant tensor sharing on.
+
+| model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |
+|---|---|---|---|---|---|---|---|---|
+| whisper-tiny | LiteRT fp32 | 485 clips | 0.3720 | 0.3720 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 485/485 clips |
+| whisper-tiny | LiteRT fp16 (int8 embedding table) | 485 clips | 0.3720 | 0.3701 | −0.0019 [−0.0088, +0.0026] | 74 | −0.0013 [−0.0043, +0.0006] | within noise |
+| whisper-tiny | LiteRT int8 | 485 clips | 0.3720 | 0.3748 | +0.0028 [−0.0061, +0.0108] | 304 | +0.0027 [−0.0030, +0.0100] | within noise |
+| whisper-tiny | LiteRT int4 | 485 clips | 0.3720 | 0.4465 | +0.0745 [+0.0612, +0.0877] | 477 | +0.0402 [+0.0325, +0.0492] | resolved: a loss above noise |
+| whisper-tiny | ONNX fp32 | 485 clips | 0.3720 | 0.3732 | +0.0012 [−0.0013, +0.0039] | 66 | +0.0007 [−0.0007, +0.0025] | within noise |
+| whisper-tiny | ONNX fp16 | 485 clips | 0.3720 | 0.3680 | −0.0040 [−0.0114, +0.0018] | 242 | −0.0015 [−0.0050, +0.0013] | within noise |
+| whisper-tiny | ONNX int8 | 485 clips | 0.3720 | 0.3738 | +0.0018 [−0.0082, +0.0123] | 252 | +0.0039 [−0.0029, +0.0141] | within noise |
+| whisper-tiny | ONNX int4 | 485 clips | 0.3720 | 0.4144 | +0.0424 [+0.0305, +0.0540] | 466 | +0.0226 [+0.0159, +0.0302] | resolved: a loss above noise |
+| whisper-base | LiteRT fp32 | 100 clips | 0.3226 | 0.3226 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 100/100 clips |
+| whisper-base | LiteRT fp16 (int8 embedding table) | 100 clips | 0.3226 | 0.3256 | +0.0030 [+0.0005, +0.0060] | 8 | +0.0011 [+0.0001, +0.0025] | resolved: a loss above noise |
+| whisper-base | LiteRT int8 | 100 clips | 0.3226 | 0.3266 | +0.0040 [−0.0062, +0.0149] | 43 | +0.0023 [−0.0018, +0.0070] | within noise |
+| whisper-base | LiteRT int4 | 100 clips | 0.3226 | 0.3402 | +0.0176 [−0.0260, +0.0476] | 90 | +0.0066 [−0.0294, +0.0285] | within noise |
+| whisper-base | ONNX fp32 | 100 clips | 0.3226 | 0.3116 | −0.0110 [−0.0417, +0.0063] | 16 | −0.0097 [−0.0333, +0.0024] | within noise |
+| whisper-base | ONNX fp16 | 100 clips | 0.3226 | 0.3086 | −0.0140 [−0.0541, +0.0083] | 36 | −0.0118 [−0.0435, +0.0054] | within noise |
+| whisper-base | ONNX int8 | 100 clips | 0.3226 | 0.3066 | −0.0161 [−0.0551, +0.0060] | 34 | −0.0124 [−0.0436, +0.0040] | within noise |
+| whisper-base | ONNX int4 | 100 clips | 0.3226 | 0.3241 | +0.0015 [−0.0393, +0.0294] | 86 | −0.0057 [−0.0403, +0.0142] | within noise |
+| whisper-small | LiteRT fp32 | 100 clips | 0.2323 | 0.2323 | +0.0000 [+0.0000, +0.0000] | 0 | +0.0000 [+0.0000, +0.0000] | the reference's transcription on 100/100 clips |
+| whisper-small | LiteRT fp16 (int8 embedding table) | 100 clips | 0.2323 | 0.2323 | +0.0000 [+0.0000, +0.0000] | 3 | +0.0002 [−0.0006, +0.0009] | within noise |
+| whisper-small | LiteRT int8 | 100 clips | 0.2323 | 0.2303 | −0.0020 [−0.0068, +0.0027] | 23 | −0.0027 [−0.0060, −0.0002] | within noise |
+| whisper-small | LiteRT int4 | 100 clips | 0.2323 | 0.2418 | +0.0095 [−0.0025, +0.0217] | 68 | +0.0033 [−0.0028, +0.0095] | within noise |
+| whisper-small | ONNX fp32 | 100 clips | 0.2323 | 0.2288 | −0.0035 [−0.0088, +0.0010] | 10 | −0.0008 [−0.0026, +0.0007] | within noise |
+| whisper-small | ONNX fp16 | 100 clips | 0.2323 | 0.2308 | −0.0015 [−0.0083, +0.0046] | 26 | −0.0006 [−0.0039, +0.0021] | within noise |
+| whisper-small | ONNX int8 | 100 clips | 0.2323 | 0.2283 | −0.0040 [−0.0108, +0.0023] | 22 | −0.0003 [−0.0039, +0.0030] | within noise |
+| whisper-small | ONNX int4 | 100 clips | 0.2323 | 0.2418 | +0.0095 [+0.0010, +0.0184] | 59 | +0.0037 [−0.0011, +0.0083] | resolved: a loss above noise |
+
+The fp32 LiteRT files wrote the reference's tokens on every clip on the Metal GPU too, all
+three sizes. tiny's int4 files lost more than noise on both GPU runtimes, its LiteRT file
++0.0745 [+0.0612, +0.0877] on Metal (+0.0757 on the CPU) and its WebGPU folder +0.0424
+[+0.0305, +0.0540]; its fp16 and int8 files are within noise. base's LiteRT fp16 file, fp16
+weights with an int8 embedding table, lost +0.0030 [+0.0005, +0.0060] on 100 clips, a loss above
+noise, as on the CPU over 485 clips (+0.0021). small's WebGPU int4 folder lost +0.0095 [+0.0010,
++0.0184]. base's and small's LiteRT int4 files and base's WebGPU int4 folder are within noise
+here, with intervals of 100 clips that hold the losses the CPU and CUDA tables resolve on 485
+(base's LiteRT int4 file +0.0176 [−0.0260, +0.0476] here, +0.0376 on the CPU). Every other file
+is within noise.
+
+### Limitations carried by these numbers
+
+- One language and one kind of speech: FLEURS's read Swahili sentences. The untuned checkpoints
+  are not a baseline for other languages.
+- Each reference is the tuned checkpoint decoded on the CPU at float32 with the app's policy; a
+  cost says how far a file is from that decode, not from the transcriptions.
+- No file here was run inside flutter_edge_ai_speech. `convert litertlm` checks each file's
+  `encode` and `decode` signatures against what the app's Whisper profile calls, and the LiteRT runs
+  decode through those signatures with the profile's prompt, window, mask and token budget.
+- The seconds in the tables are not speed measurements: the CPU verifies ran side by side on one
+  machine, and the Mac was running other work.
+- The files the CPU machine and the Mac verified were converted at `b5bd5e75`, before `convert`
+  recorded the checkpoint's digests, so those runs did not check that a file came from its
+  reference; the Mac runs say so in a note. The CUDA runs, on folders built at `c6641a9a`, did.
+- On the Mac, base and small were verified on 100 clips, not 485; their intervals are wider
+  for it. The 485-clip numbers for those two are the CPU and CUDA tables'.
+- The tunes ran at `b5bd5e75`, whose step plan counted five passes as one run of rows rather
+  than five passes each ending on its own partial batch: 916 steps for tiny and base and 1,832
+  for small, where five full passes over 2,931 clips take 920 at batch 16 and 1,835 at batch 8.
+  The last pass stopped that many batches short of its end. `tune` now plans the full passes.
 
 ## A robot policy: SmolVLA in LIBERO
 

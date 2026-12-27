@@ -37,6 +37,7 @@ abstract final class Brand {
     'smolvla': '#F2D366',
     'groot': '#F0A3D6',
     'bge': '#D0D0C8',
+    'whisper': '#B9C3FF',
   };
 
   // Colours, as references to the custom properties declared in [rootStyles].

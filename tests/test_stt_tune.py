@@ -1,0 +1,435 @@
+"""`tune` for a Whisper checkpoint: the request's refusals, how each way a training run ends is
+judged, what the run records, and what a caller reads back (`summarise`, `model_language`).
+
+The training script is answered by `test_stt.FakeSttToolchain`; `RecordingToolchain` below adds
+what that fake does not carry: the device probe's own fields, the script's stdout, and the
+timeout each run was given.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import subprocess
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from conftest import probe_answer
+from test_stt import MODEL_FILES, FakeSttToolchain, prepare, toolchain, trained, tune
+
+from litetune import envs, owned, stt_dataset, stt_tune
+from litetune.checks import Check, CheckSet, Outcome
+
+__all__ = ["toolchain"]  # the fixture, imported so that pytest finds it here
+
+
+@dataclass
+class RecordingToolchain(FakeSttToolchain):
+    """`FakeSttToolchain`, with the probe's extra fields, a stdout, and the timeouts recorded."""
+
+    probe_fields: dict[str, Any] = field(default_factory=dict)
+    stdout: str = ""
+    timeouts: list[int] = field(default_factory=list)
+
+    def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
+        if len(args) >= 2 and args[1] == "-c" and self.probe_fields:
+            answer = probe_answer(self.probe_device, **self.probe_fields)
+            return subprocess.CompletedProcess(args, 0, answer + "\n", "")
+        proc = super().__call__(args, timeout=timeout, **kwargs)
+        if not (len(args) >= 2 and args[1] == "-c"):
+            self.timeouts.append(timeout)
+            proc.stdout = self.stdout
+        return proc
+
+
+@pytest.fixture
+def rig(toolchain, monkeypatch) -> RecordingToolchain:
+    fake = RecordingToolchain()
+    monkeypatch.setattr(envs.StageEnv, "run", fake)
+    return fake
+
+
+def _ending(
+    rig: RecordingToolchain, returncode: int, script: dict[str, Any], stderr: str = ""
+) -> None:
+    rig.returncode = returncode
+    rig.stderr = stderr
+    rig.answer = lambda name, spec: dict(script)
+
+
+def _only_not_passed(result: stt_tune.SttTuneResult) -> Check:
+    others = [c for c in result.checks.checks if c.outcome is not Outcome.PASSED]
+    assert len(others) == 1, [(c.name, c.outcome, c.detail) for c in others]
+    return others[0]
+
+
+def _whisper_folder(path: Path) -> Path:
+    path.mkdir(parents=True)
+    for name, text in MODEL_FILES.items():
+        (path / name).write_text(text)
+    return path
+
+
+def _edit_split(tmp_path: Path, edit: Any) -> None:
+    path = tmp_path / "prep" / "split.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    edit(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _request(tmp_path: Path, **kw: Any) -> stt_tune.SttTuneRequest:
+    return stt_tune.SttTuneRequest(data=tmp_path / "s.json", output_dir=tmp_path / "t", **kw)
+
+
+# --- the request ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kw", "said"),
+    [
+        ({"learning_rate": float("inf")}, "--learning-rate"),
+        ({"learning_rate": -1.0}, "--learning-rate"),
+        ({"epochs": 0.0}, "--epochs"),
+        ({"seed": -1}, "--seed"),
+        ({"seed": True}, "--seed"),
+        ({"timeout_s": 0}, "--timeout-s"),
+    ],
+)
+def test_a_request_out_of_range_is_refused_by_its_flag(tmp_path, kw, said):
+    with pytest.raises(stt_tune.SttTuneError, match=said):
+        _request(tmp_path, **kw)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"batch_size": 1},
+        {"lora_rank": 1, "lora_alpha": 1},
+        {"seed": 0},
+        {"timeout_s": 1},
+        {"epochs": 0.5, "learning_rate": 1e-6},
+    ],
+)
+def test_the_smallest_valid_values_are_accepted(tmp_path, kw):
+    request = _request(tmp_path, **kw)
+    settings = request.settings()
+    for key, value in kw.items():
+        if key in settings:
+            assert settings[key] == value
+
+
+def test_a_hub_model_takes_a_revision(tmp_path):
+    request = _request(tmp_path, revision="abc123")
+    assert request.resolved_revision == "abc123"
+
+
+def test_a_local_folder_takes_no_revision(tmp_path):
+    local = _whisper_folder(tmp_path / "base")
+    with pytest.raises(stt_tune.SttTuneError, match="local folder, which has no revision"):
+        _request(tmp_path, model=str(local), revision="abc123")
+    request = _request(tmp_path, model=str(local))
+    assert request.model_is_local and request.resolved_revision is None
+
+
+def test_a_request_cannot_be_changed_after_its_checks(tmp_path):
+    request = _request(tmp_path)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        request.method = "qlora"
+
+
+def test_a_single_small_batch_is_one_step():
+    assert stt_tune.plan_steps(1.0, 1, 16) == 1
+    assert stt_tune.plan_steps(1.0, 33, 16) == 3
+    # each pass ends on its own partial batch: 20 rows at 16 is two steps a pass
+    assert stt_tune.plan_steps(5.0, 20, 16) == 10
+    assert stt_tune.plan_steps(5.0, 2931, 16) == 920
+
+
+# --- what the script is handed -------------------------------------------------------------------
+
+
+def test_the_script_gets_the_documented_defaults_and_the_run_its_timeout(rig, tmp_path):
+    rig.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    spec = rig.specs[-1][1]
+    assert spec["seed"] == 0
+    assert spec["warmup_steps"] == 50
+    assert spec["lora_dropout"] == 0.05
+    assert spec["lora_targets"] == ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
+    assert spec["detect_clips"] == 64
+    assert rig.timeouts == [12 * 3600]
+
+
+def test_a_given_seed_and_timeout_reach_the_script(rig, tmp_path):
+    rig.answer = trained
+    tune(tmp_path, seed=7, timeout_s=600)
+    assert rig.specs[-1][1]["seed"] == 7
+    assert rig.timeouts == [600]
+
+
+# --- refusals before training --------------------------------------------------------------------
+
+
+def test_a_missing_split_is_refused_by_data(tmp_path):
+    with pytest.raises(stt_tune.SttTuneError, match="--data"):
+        stt_tune.run_stt_tune(
+            stt_tune.SttTuneRequest(data=tmp_path / "none.json", output_dir=tmp_path / "t")
+        )
+
+
+def test_a_split_without_training_clips_is_refused(tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    _edit_split(tmp_path, lambda r: r.update(train=[]))
+    with pytest.raises(stt_tune.SttTuneError, match="has no training clips"):
+        tune(tmp_path)
+
+
+def test_an_output_folder_that_is_someone_elses_is_refused(tmp_path):
+    (tmp_path / "tune").mkdir()
+    (tmp_path / "tune" / "mine.txt").write_text("not litetune's")
+    with pytest.raises(stt_tune.SttTuneError, match="--output-dir"):
+        tune(tmp_path)
+
+
+# --- a run that passes ---------------------------------------------------------------------------
+
+
+def test_a_passing_run_reports_its_numbers(rig, tmp_path, monkeypatch, capsys):
+    clock: Iterator[float] = iter([10.0, 12.3456789])
+    monkeypatch.setattr(stt_tune, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    rig.stdout = "out-line\n"
+    rig.stderr = "err-line"
+    rig.answer = lambda name, spec: {**(trained(name, spec) or {}), "train_seconds": 3.04}
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.PASSED
+    report = json.loads((tmp_path / "tune" / "tune.json").read_text())
+    assert report["outcome"] == "passed"
+    assert report["seconds"] == 2.346
+    assert report["train_rows"] == 32
+    assert (tmp_path / "tune" / "train.log").read_text() == "out-line\nerr-line"
+    training = next(c for c in result.checks.checks if c.name == stt_tune.TRAINING_CHECK)
+    assert " on cuda, " in training.detail
+    assert training.observed["seconds"] == 3.0
+    record = json.loads((tmp_path / "tune" / "litetune.json").read_text())
+    assert record["loss"] == {"first": 2.5, "last": 0.5, "last_20_mean": 0.7}
+    assert result.limitations == []
+    # No `events` given: nothing is echoed for a library caller.
+    assert '"stage_started"' not in capsys.readouterr().err
+
+
+def test_a_script_that_gives_no_training_time_reports_zero(rig, tmp_path):
+    def answer(name: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = trained(name, spec) or {}
+        out.pop("train_seconds")
+        return out
+
+    rig.answer = answer
+    result = tune(tmp_path)
+    training = next(c for c in result.checks.checks if c.name == stt_tune.TRAINING_CHECK)
+    assert training.observed["seconds"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"os": "Darwin", "machine": "arm64"},  # the CPU on a Mac: MPS not there
+        {"cuda_build": "12.8"},  # a CUDA build that reaches no device
+    ],
+)
+def test_a_cpu_the_probe_had_to_choose_is_a_limitation(rig, tmp_path, fields):
+    rig.probe_device = "cpu"
+    rig.probe_fields = fields
+    rig.answer = trained
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.PASSED
+    assert len(result.limitations) == 1 and "cpu" in result.limitations[0].lower()
+
+
+def test_rows_without_a_language_are_counted_in_the_detected_note(rig, tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+
+    def drop(record: dict[str, Any]) -> None:
+        for row in record["train"][:3]:
+            row.pop("language", None)
+
+    _edit_split(tmp_path, drop)
+    detected = {"language": "sw", "clips": 3}
+    rig.answer = lambda name, spec: {**(trained(name, spec) or {}), "detected": detected}
+    result = tune(tmp_path)
+    assert result.outcome is Outcome.PASSED
+    notes = [t for t in result.limitations if "give no language" in t]
+    assert len(notes) == 1 and notes[0].startswith("3 training row(s) give no language")
+
+
+def test_a_second_run_removes_the_files_the_first_left_and_it_did_not(rig, tmp_path):
+    def with_extra(name: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = trained(name, spec)
+        (Path(spec["model_out"]) / "old.bin").write_text("first run only")
+        return out
+
+    rig.answer = with_extra
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    assert (tmp_path / "tune" / "model" / "old.bin").is_file()
+    rig.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    assert not (tmp_path / "tune" / "model" / "old.bin").exists()
+    assert (tmp_path / "tune" / "model" / "config.json").is_file()
+
+
+def test_a_checkpoint_that_cannot_be_moved_leaves_the_previous_one(rig, tmp_path, monkeypatch):
+    rig.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    first = (tmp_path / "tune" / "litetune.json").read_text()
+    real_install = owned.OwnedFolder.install
+
+    def refuse_the_checkpoint(self, relatives):
+        relatives = list(relatives)
+        if stt_tune.LOG_NAME in relatives and len(relatives) > 1:
+            raise OSError("disk went away")
+        return real_install(self, relatives)
+
+    monkeypatch.setattr(owned.OwnedFolder, "install", refuse_the_checkpoint)
+    result = tune(tmp_path)
+    failed = _only_not_passed(result)
+    assert failed.name == stt_tune.CHECKPOINT_CHECK and "disk went away" in failed.detail
+    assert (tmp_path / "tune" / "model" / "config.json").is_file()
+    assert (tmp_path / "tune" / "litetune.json").read_text() == first
+
+
+# --- each way a run ends -------------------------------------------------------------------------
+
+
+def test_a_killed_run_names_its_stderr(rig, tmp_path):
+    _ending(rig, -9, {"stage": "train"}, stderr="oom-killer was here")
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.UNCHECKED and check.name == stt_tune.TRAINING_CHECK
+    assert "oom-killer was here" in check.detail
+
+
+def test_a_killed_run_without_stderr_says_none(rig, tmp_path):
+    _ending(rig, -9, {"stage": "train"})
+    check = _only_not_passed(tune(tmp_path))
+    assert check.detail.endswith("stderr: none")
+
+
+def test_a_refusal_of_the_base_model_fails_the_model_check(rig, tmp_path):
+    _ending(rig, stt_tune.REFUSED_EXIT, {"stage": "model", "refused": "not a Whisper"})
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.FAILED and check.name == stt_tune.MODEL_CHECK
+    assert check.detail == "not a Whisper"
+
+
+def test_the_refused_exit_without_a_refusal_is_a_plain_failure(rig, tmp_path):
+    _ending(rig, stt_tune.REFUSED_EXIT, {"stage": "train"}, stderr="Traceback: boom")
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.FAILED and check.name == stt_tune.TRAINING_CHECK
+    assert f"exited {stt_tune.REFUSED_EXIT}" in check.detail and "boom" in check.detail
+
+
+def test_a_gpu_failure_is_could_not_check_and_names_the_machine(rig, tmp_path):
+    stderr = "Traceback\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB"
+    _ending(rig, 1, {"stage": "train"}, stderr=stderr)
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.UNCHECKED and check.name == stt_tune.TRAINING_CHECK
+    assert "machine failure (OutOfMemoryError)" in check.detail
+    assert "Tried to allocate 2 GiB" in check.detail
+
+
+def test_a_base_that_cannot_load_is_could_not_check(rig, tmp_path):
+    _ending(rig, 1, {"stage": "model"}, stderr="RepositoryNotFoundError: nope")
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.UNCHECKED and check.name == stt_tune.MODEL_CHECK
+    assert "RepositoryNotFoundError: nope" in check.detail
+
+
+def test_a_script_failure_while_training_fails_the_training_check(rig, tmp_path):
+    _ending(rig, 1, {"stage": "train"}, stderr="ValueError: bad batch")
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.FAILED and check.name == stt_tune.TRAINING_CHECK
+    assert "at its 'train' stage: ValueError: bad batch" in check.detail
+
+
+def test_a_script_failure_while_saving_fails_the_checkpoint_check(rig, tmp_path):
+    _ending(rig, 1, {"stage": "save", "failed": "tensors differ on read-back"})
+    result = tune(tmp_path)
+    check = _only_not_passed(result)
+    assert check.outcome is Outcome.FAILED and check.name == stt_tune.CHECKPOINT_CHECK
+    assert check.detail.endswith("at its 'save' stage: tensors differ on read-back")
+    assert any("the training script's output is in" in t for t in result.limitations)
+
+
+def test_an_exit_0_that_wrote_no_checkpoint_is_could_not_check(rig, tmp_path):
+    _ending(rig, 0, {"stage": "done", "loss": {"first": 1.0, "last": 0.5}})
+    check = _only_not_passed(tune(tmp_path))
+    assert check.outcome is Outcome.UNCHECKED and check.name == stt_tune.CHECKPOINT_CHECK
+    assert not (tmp_path / "tune" / "model").exists()
+
+
+# --- what a caller reads back --------------------------------------------------------------------
+
+
+def test_the_summary_of_a_passing_run(rig, tmp_path):
+    rig.answer = trained
+    lines = stt_tune.summarise(tune(tmp_path))
+    assert lines[0] == "outcome: passed"
+    assert "  loss 2.5000 → 0.5000" in lines
+    assert f"  {tmp_path / 'tune' / 'model'}" in lines
+    assert not any(line.startswith("  passed:") for line in lines)
+
+
+def test_the_summary_of_a_failed_run_names_the_check(rig, tmp_path):
+    _ending(
+        rig,
+        stt_tune.REFUSED_EXIT,
+        {"stage": "data", "refused": "row-000003 (140 tokens)", "refused_check": "rows"},
+    )
+    lines = stt_tune.summarise(tune(tmp_path))
+    assert f"  failed: {stt_tune.ROWS_CHECK}: row-000003 (140 tokens)" in lines
+    assert any(line.startswith("  note: the training script's output is in") for line in lines)
+
+
+def test_the_summary_leaves_out_a_loss_it_has_half_of(tmp_path):
+    result = stt_tune.SttTuneResult(
+        request=_request(tmp_path),
+        checks=CheckSet(name="t"),
+        script={"loss": {"first": 2.5, "last": None}},
+    )
+    assert not any("loss" in line for line in stt_tune.summarise(result))
+
+
+def test_a_tuned_checkpoint_gives_its_recorded_language(rig, tmp_path):
+    rig.answer = trained
+    tune(tmp_path)
+    assert stt_tune.model_language(tmp_path / "tune" / "model") == "sw"
+    assert stt_tune.model_language(tmp_path / "tune") == "sw"
+
+
+def test_model_language_skips_another_stages_record(tmp_path):
+    model = tmp_path / "t" / "model"
+    model.mkdir(parents=True)
+    (model / stt_dataset.RECORD_NAME).write_text(json.dumps({"direction": "llm", "language": "x"}))
+    record = {"direction": stt_dataset.DIRECTION, "language": "sw"}
+    (model.parent / stt_dataset.RECORD_NAME).write_text(json.dumps(record))
+    assert stt_tune.model_language(model) == "sw"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [[1, 2], {"direction": stt_dataset.DIRECTION, "language": 5}],
+)
+def test_model_language_is_none_for_a_record_without_one(tmp_path, record):
+    (tmp_path / stt_dataset.RECORD_NAME).write_text(json.dumps(record))
+    assert stt_tune.model_language(tmp_path / "model") is None
+
+
+def test_the_tuned_language_is_the_rows_majority_not_the_detected_one():
+    # 1000 rows tagged sw and 5 untagged ones Whisper hears as en must tune and verify as sw: the
+    # detected language fills in only the rows that gave none.
+    script = stt_tune._TRAIN_SCRIPT
+    assert 'out["language"] = max(sorted(languages), key=lambda k: languages[k])' in script
+    assert 'out["language"] = detected["language"] if detected' not in script
+    assert 'lang = r.get("language") or detected["language"]' in script

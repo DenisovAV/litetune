@@ -5,14 +5,15 @@ starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M,
 InternVL3-1B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
-Bolt E2B and E4B. Four of the models are
-not language models: two embedding models,
+Bolt E2B and E4B. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
+models are not language models: two embedding models,
 [EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
 [bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
 robot policies, [SmolVLA](#robot-policies-smolvla) and
 [GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
-and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), the robot policies' under
+and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), Whisper's under
+[Whisper](limitations.md#whisper), the robot policies' under
 [SmolVLA](limitations.md#smolvla) and [GR00T N1.7](limitations.md#gr00t-n17);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 [litetune.dev/models](https://litetune.dev/models).
@@ -241,6 +242,28 @@ litetune verify --model onnx/int8/model.onnx --reference tuned/model \
 
 Measured on banking77 on a Mac: every precision passed in both formats on the CPU and on the
 GPU ([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
+### Speech to text: Whisper
+
+OpenAI's Whisper tiny, base and small (`openai/whisper-tiny`, `openai/whisper-base`,
+`openai/whisper-small`, each at a pinned commit), or a folder holding a Whisper checkpoint,
+recognised by the `whisper` type in its `config.json`. It reads a clip of up to 30 seconds
+and writes what it says. Its data is speech rows, a WAV clip and its transcript
+([Speech to text](tasks.md#speech-to-text-a-whisper)).
+
+- **prepare** checks every clip and splits the rows, a `group` kept on one side.
+- **tune** trains LoRA on the encoder and the decoder, merged into a plain Whisper checkpoint in
+  `<output-dir>/model/`, beside `litetune.json` and `tune.json`; `convert` and `verify` take
+  `<output-dir>` itself.
+- **convert litertlm** writes the app's two-signature LiteRT file per precision, fp32, fp16
+  (fp16 weights, int8 embedding table), int8 and int4; **convert onnx** an onnxruntime-genai folder per provider (CPU, CUDA, WebGPU)
+  and precision, the same four ([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)).
+- **verify** scores word error rate on the held-out clips against the tuned checkpoint.
+- **bundle** does not apply, and neither do LoRA files on a shared base.
+
+A checkpoint that takes other than 80 mel bins, the app's Whisper profile, such as large-v3 or
+large-v3-turbo with 128, is refused by `tune` and `convert litertlm`. Measured: tiny, base and small tuned on FLEURS Swahili and
+converted to both formats in all four precisions
+([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili), [Whisper](limitations.md#whisper)).
 
 ### Robot policies: SmolVLA
 

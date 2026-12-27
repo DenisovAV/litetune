@@ -20,6 +20,7 @@ import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/measurements/measurements_page.dart';
 import 'package:test/test.dart';
 
@@ -28,6 +29,7 @@ const allCards = [
   ...LlmModels.measured,
   ...EmbeddingModels.measured,
   ...RobotModels.measured,
+  ...SpeechModels.measured,
 ];
 
 /// The page's own spelling, not a second copy of it. There used to be one
