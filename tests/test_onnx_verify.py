@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -3351,3 +3352,320 @@ def test_an_onnx_folder_is_not_held_to_litert_lms_cpu_audio_backend(tmp_path, mo
     assert "pass --backend cpu" not in json.dumps(result.manifest["checks"])
     # Its audio model runs on the folder's provider, not on LiteRT-LM's CPU audio backend.
     assert audio["observed"]["audio_backend"] == "webgpu", audio
+
+
+# The ids decode step: its own budget, and ids kept on disk until it succeeds (2026-12-26: a
+# WebGPU split generated 1,000 rows for three hours, then lost them to a 300 s decode limit).
+
+
+class _Notes:
+    def __init__(self) -> None:
+        self.notes: list[str] = []
+
+    def note(self, message: str, **_: Any) -> None:
+        self.notes.append(message)
+
+
+def _timed_runs(runs, monkeypatch, fail_decode: list[bool], generate=None):
+    """`runs`, recording each call's timeout; the decode script raises TimeoutExpired while
+    `fail_decode[0]` is true; `generate`, when given, replaces the generation script's run."""
+    real = envs.StageEnv.run
+    timeouts: list[tuple[str, int]] = []
+
+    def run(self, args, timeout: int = 3600, env=None):
+        script = Path(args[1]).name
+        timeouts.append((script, timeout))
+        if script == onnx_verify.DECODE_SCRIPT_NAME and fail_decode[0]:
+            runs.append([self.name, *args])
+            raise subprocess.TimeoutExpired(args, timeout, stderr="slow import")
+        if script == onnx_verify.SCRIPT_NAME and generate is not None:
+            runs.append([self.name, *args])
+            return generate(self, args, timeout)
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    return timeouts
+
+
+def _kept_root() -> Path:
+    return envs.litetune_cache_root() / onnx_verify.KEPT_GENERATIONS
+
+
+def _kept() -> list[Path]:
+    root = _kept_root()
+    return (
+        sorted(p for p in root.iterdir() if (p / onnx_verify.KEPT_MARKER).is_file())
+        if root.exists()
+        else []
+    )
+
+
+def _which(runs) -> list[str]:
+    return [c[0] for c in runs]
+
+
+def test_the_decode_step_gets_a_budget_for_the_whole_split(runs, monkeypatch, tmp_path):
+    timeouts = _timed_runs(runs, monkeypatch, [False])
+    prompts = [f"p{i}" for i in range(5)]
+    _generate(_folder(tmp_path), prompts)
+    decode = [t for s, t in timeouts if s == onnx_verify.DECODE_SCRIPT_NAME]
+    assert decode == [onnx_verify.decode_budget(len(prompts))]
+    assert decode[0] > onnx_verify.OnnxTextBackend(folder=tmp_path).timeout_s
+    assert onnx_verify.decode_budget(1000) == 3800
+
+
+def test_a_failed_decode_keeps_the_ids_and_the_next_run_decodes_them_without_generating(
+    runs, monkeypatch, tmp_path
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    gens, _ = _generate(folder, ["hi there", "Card lost"])
+    assert all(g.harness_error is not None for g in gens)
+    [kept] = _kept()
+    assert f"kept in {kept}" in (gens[0].harness_error or "")
+    assert f"within {onnx_verify.decode_budget(2)}s" in (
+        gens[0].harness_error or ""
+    )  # the budget and the stderr are said
+    assert "slow import" in (gens[0].harness_error or "")
+
+    # A second failed decode keeps them still, and does not generate.
+    runs.clear()
+    gens, _ = _generate(folder, ["hi there", "Card lost"])
+    assert _which(runs) == ["train"] and f"kept in {kept}" in (gens[0].harness_error or "")
+
+    fail[0] = False
+    runs.clear()
+    notes = _Notes()
+    backend = onnx_verify.OnnxTextBackend(folder=folder)
+    gens = backend.generate(["hi there", "Card lost"], notes)
+    assert [g.text for g in gens] == ["t10.<end_of_turn>"] * 2 and all(g.ok for g in gens)
+    assert _which(runs) == ["train"]  # only the decode ran
+    described = backend.describe()
+    assert described["per_row"][0]["ids"] == [10, 11, EOS]
+    assert described["run_report"]["eos_token_id"] == [1, EOS]  # the kept report came along
+    reused = described["generations_reused"]
+    assert reused is not None and reused["from"] == str(kept) and reused["made_at"]
+    assert any(
+        "generations were made by an earlier run" in t for t in onnx_verify.limitations(backend)
+    )
+    assert any("generated earlier" in n and str(kept) in n for n in notes.notes)
+    assert not any(": generating" in n for n in notes.notes)
+    assert _kept() == [] and not kept.exists()  # decoded, so nothing is kept any more
+
+
+def test_a_run_that_generated_says_it_reused_nothing(runs, tmp_path):
+    gens, backend = _generate(_folder(tmp_path), ["hi"])
+    assert gens[0].ok and backend.describe()["generations_reused"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "prompts",
+        "max_tokens",
+        "declarations",
+        "a file's content",
+        "a large file's mtime",
+        "a new file",
+        "the script",
+        "the environment",
+        "the host",
+    ],
+)
+def test_kept_ids_are_not_reused_when_what_decides_them_changes(
+    runs, monkeypatch, tmp_path, change
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    monkeypatch.setattr(onnx_verify, "KEY_HASHED_BYTES", 64)
+    big = folder / "model.onnx.data"
+    big.write_bytes(b"w" * 100)
+    _generate(folder, ["hi there"])
+    assert len(_kept()) == 1
+    fail[0] = False
+    runs.clear()
+    prompts, kwargs = ["hi there"], {}
+    if change == "prompts":
+        prompts = ["something else"]
+    elif change == "max_tokens":
+        kwargs = {"decode": DecodeConfig(max_tokens=8)}
+    elif change == "declarations":
+        kwargs = {"declarations": ('{"name": "f"}',)}
+    elif change == "a file's content":
+        config = folder / "genai_config.json"
+        config.write_text(config.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    elif change == "a large file's mtime":
+        os.utime(big, ns=(1, 1))
+    elif change == "a new file":
+        (folder / "extra.json").write_text("{}", encoding="utf-8")
+    elif change == "the script":
+        monkeypatch.setattr(
+            onnx_verify, "RUNTIME_SCRIPT", onnx_verify.RUNTIME_SCRIPT + "\n# changed\n"
+        )
+    elif change == "the environment":
+        monkeypatch.setattr(envs.StageEnv, "identity", property(lambda self: "another"))
+    elif change == "the host":
+        monkeypatch.setattr(onnx_verify, "_host", lambda: "another-host")
+    backend = onnx_verify.OnnxTextBackend(folder=folder, **kwargs)
+    backend.generate(prompts)
+    assert _which(runs)[0] == "onnx-runtime"
+
+
+def test_kept_ids_are_reused_under_another_spelling_of_the_folder_and_past_a_dotfile(
+    runs, monkeypatch, tmp_path
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    (folder / ".DS_Store").write_bytes(b"finder")
+    fail[0] = False
+    runs.clear()
+    monkeypatch.chdir(folder.parent)
+    gens, _ = _generate(Path(".") / folder.name, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["train"]
+
+
+def test_a_kept_folder_without_its_marker_is_generated_again(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    (kept / onnx_verify.KEPT_MARKER).unlink()
+    fail[0] = False
+    runs.clear()
+    gens, _ = _generate(folder, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["onnx-runtime", "train"]
+
+
+@pytest.mark.parametrize("broken", ["rows", "about"])
+def test_kept_ids_that_cannot_be_read_are_generated_again_not_raised(
+    runs, monkeypatch, tmp_path, broken
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    if broken == "rows":
+        (kept / "generations.jsonl").unlink()
+    else:
+        (kept / onnx_verify.KEPT_ABOUT).write_text("not json", encoding="utf-8")
+    fail[0] = False
+    runs.clear()
+    gens, backend = _generate(folder, ["hi there"])
+    assert gens[0].ok and _which(runs) == ["onnx-runtime", "train"]
+    assert backend.describe()["generations_reused"] is None
+
+
+def test_a_generation_that_ran_out_of_time_is_not_kept(runs, monkeypatch, tmp_path):
+    def generate(self, args, timeout):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        Path(spec["out"]).write_text(
+            json.dumps({"index": 0, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 3}) + "\n",
+            encoding="utf-8",
+        )
+        raise subprocess.TimeoutExpired(args, timeout, stderr="slow")
+
+    _timed_runs(runs, monkeypatch, [True], generate=generate)
+    gens, _ = _generate(_folder(tmp_path), ["a", "b"])
+    assert _kept() == []
+    assert all("kept in" not in (g.harness_error or "") for g in gens)
+
+
+def test_a_generation_that_wrote_every_row_then_exited_non_zero_is_kept_with_its_status(
+    runs, monkeypatch, tmp_path
+):
+    real = envs.StageEnv.run
+
+    def generate(self, args, timeout):
+        done = real(self, args, timeout=timeout)
+        return subprocess.CompletedProcess(args, -11, done.stdout, "crashed at teardown")
+
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail, generate=generate)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    [kept] = _kept()
+    about = json.loads((kept / onnx_verify.KEPT_ABOUT).read_text(encoding="utf-8"))
+    assert about["returncode"] == -11 and "crashed at teardown" in about["stderr"]
+    fail[0] = False
+    runs.clear()
+    first, _ = _generate(folder, ["hi there"])
+    assert _which(runs) == ["train"]
+    # The reuse scores the rows as the first run would have: the status is replayed, not hidden.
+    _timed_runs(runs, monkeypatch, [False], generate=generate)
+    again, _ = _generate(_folder(tmp_path / "other"), ["hi there"])
+    assert [g.text for g in first] == [g.text for g in again]
+    assert [g.ok for g in first] == [g.ok for g in again]
+    assert [g.batch_returncode for g in first] == [g.batch_returncode for g in again] == [-11]
+    assert "crashed at teardown" in first[0].stderr
+
+
+def test_a_run_that_found_no_gpu_keeps_nothing(runs, monkeypatch, tmp_path, caplog):
+    def generate(self, args, timeout):
+        spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        Path(spec["report"]).write_text(
+            json.dumps({"versions": {}, "eos_token_id": [EOS], "gpu_unavailable": "no GPU"}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    _timed_runs(runs, monkeypatch, [False], generate=generate)
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_folder(tmp_path, provider="webgpu"), provider="webgpu", env=envs.ONNX_RUNTIME_WEBGPU
+    )
+    with caplog.at_level(logging.WARNING, logger="litetune.onnx_verify"):
+        backend.generate(["a"])
+    assert not _kept_root().exists() or list(_kept_root().iterdir()) == []
+    # Nothing was attempted, so there is no failed copy to warn about.
+    assert "could not keep" not in caplog.text
+
+
+def test_a_cache_that_cannot_be_written_neither_fails_the_run_nor_promises_kept_ids(
+    runs, monkeypatch, tmp_path
+):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(blocker))
+    fail = [False]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    gens, _ = _generate(folder, ["hi"])
+    assert gens[0].ok
+    fail[0] = True
+    gens, _ = _generate(folder, ["hi"])
+    said = gens[0].harness_error or ""
+    assert "kept in" not in said and "could not be kept" in said
+
+
+def test_a_successful_split_keeps_its_ids_until_decoded_and_nothing_after(
+    runs, monkeypatch, tmp_path
+):
+    seen: list[list[Path]] = []
+    real = envs.StageEnv.run
+
+    def run(self, args, timeout: int = 3600, env=None):
+        if Path(args[1]).name == onnx_verify.DECODE_SCRIPT_NAME:
+            seen.append(_kept())
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    gens, _ = _generate(_folder(tmp_path), ["hi"])
+    assert gens[0].ok
+    assert len(seen) == 1 and len(seen[0]) == 1  # kept while the decode ran
+    assert _kept() == [] and (not _kept_root().exists() or list(_kept_root().iterdir()) == [])
+
+
+def test_a_miss_says_kept_generations_exist_that_are_not_this_splits(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    fail[0] = False
+    notes = _Notes()
+    onnx_verify.OnnxTextBackend(folder=folder).generate(["other"], notes)
+    assert any("none of them this split's" in n for n in notes.notes)
