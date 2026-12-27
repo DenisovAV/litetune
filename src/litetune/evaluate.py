@@ -3896,10 +3896,11 @@ if __name__ == "__main__":
 )
 
 
-# Added to a reference's budget per prompt on the CPU, so it grows with the split: a choice.
-# The fixed hour alone ended a measured reference unfinished -- tuned Gemma 4 E2B in float32
-# on a 64-vCPU x86 CPU, 368 of 640 tool-call prompts done in 3600 s (2026-12-14). On cuda
-# and MPS the fixed hour stands, and with it how soon a stalled device is given up on.
+# Added to a reference's budget per prompt on every device, so it grows with the split: a
+# choice. The fixed hour alone ended measured references unfinished -- tuned Gemma 4 E2B in
+# float32 on a 64-vCPU x86 CPU, 368 of 640 tool-call prompts done in 3600 s (2026-12-14), and
+# LFM2.5-2.6B on a Mac's GPU (mps), 114 of 1000 prompts in 3600 s (2026-12-27). A device that
+# stalls is given up on that much later; the rows it wrote before are kept (`salvage_after_kill`).
 REFERENCE_PROMPT_TIMEOUT_S = 30
 
 
@@ -4520,12 +4521,7 @@ class HuggingFaceBackend:
                     backend=self.name,
                     total=len(prompts),
                 )
-            budget = self.timeout_s + (
-                # The CPU, or no answer from the probe, where the script falls back to it.
-                REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
-                if device_for_run not in ("cuda", "mps")
-                else 0
-            )
+            budget = self.timeout_s + REFERENCE_PROMPT_TIMEOUT_S * len(prompts)
             try:
                 proc = self.env.run(
                     ["python", str(script), str(spec)], timeout=budget, env=child_env

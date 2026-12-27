@@ -5571,9 +5571,10 @@ def test_the_shadowable_list_names_every_package_the_source_imports():
     assert not missing, f"add these to embedding_verify.SHADOWABLE_MODULES: {sorted(missing)}"
 
 
-def test_the_references_budget_grows_with_its_prompts(monkeypatch):
+def test_the_references_budget_grows_with_its_prompts_on_every_device(monkeypatch):
     """A fixed hour ended a measured reference unfinished: tuned Gemma 4 E2B on a
-    CPU, 368 of 640 prompts in 3600 s. On cuda the fixed budget stands."""
+    CPU, 368 of 640 prompts in 3600 s, and LFM2.5-2.6B on a Mac's GPU (mps), 114 of
+    1000 prompts in 3600 s."""
     from conftest import probe_answer
 
     from litetune.evaluate import REFERENCE_PROMPT_TIMEOUT_S
@@ -5581,7 +5582,7 @@ def test_the_references_budget_grows_with_its_prompts(monkeypatch):
     _ready_env()
     grown = 5 + 3 * REFERENCE_PROMPT_TIMEOUT_S
     # `None`: the probe gave no answer, and the script falls back to the CPU.
-    for device, expected in (("cpu", grown), ("cuda", 5), (None, grown)):
+    for device, expected in (("cpu", grown), ("cuda", grown), ("mps", grown), (None, grown)):
         budgets = []
 
         def times_out(self, args, timeout=3600, device=device, budgets=budgets, **kwargs):
