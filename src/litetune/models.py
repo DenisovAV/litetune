@@ -3715,6 +3715,12 @@ def identify(model: str) -> ModelRules | None:
     return rules_for_hint(hint)
 
 
+def identify_name(name: str) -> ModelRules | None:
+    """`identify` of `name` as a name alone, never read as a local folder: what the rules say
+    of a Hub id whatever the working directory holds."""
+    return rules_for_hint(ModelHint(model=name, text=_normalise(name)))
+
+
 def identify_trained_from(base: str) -> ModelRules | None:
     """What `identify` makes of a checkpoint `tune` trains from `base`.
 

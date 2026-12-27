@@ -1448,6 +1448,14 @@ def _refuse(result: OnnxExportResult, events: EventStream, detail: str) -> OnnxE
 # -- what the checkpoint is -----------------------------------------------------------------------
 
 
+# An embedding record `convert onnx` reaches: one of a family it does not export (the CLI
+# routes an exported family's record to `embedding_encoder` first).
+EMBEDDING_RECORD_REFUSAL: Final = (
+    "the checkpoint is an embedding one of a family convert onnx does not export; "
+    "this path builds generation models"
+)
+
+
 def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     """Why the checkpoint at `model` is not one this path serves as it was trained, or None."""
     from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
@@ -1460,10 +1468,7 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     if record is None:
         return None
     if record.get("direction") == EMBEDDING_DIRECTION:
-        return (
-            "the checkpoint is an embedding one of a family convert onnx does not export; "
-            "this path builds generation models"
-        )
+        return EMBEDDING_RECORD_REFUSAL
     if record.get("decision") is not None:
         return (
             "the checkpoint records a decision; a decision is measured by option scoring, which "
@@ -1613,6 +1618,12 @@ def config_refusal(model: Path, size: Size) -> str | None:
         return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
     if not isinstance(config, dict):
         return "the checkpoint's config.json is not an object"
+    return config_shape_refusal(config, size)
+
+
+def config_shape_refusal(config: Mapping[str, Any], size: Size) -> str | None:
+    """Why `config`, a checkpoint's config.json, is not `size`'s, or None: its model_type,
+    hidden_size and layer count."""
     if size.family == "qwen-3.5":
         # Qwen 3.5's published checkpoints are multimodal and keep the text shapes under
         # `text_config` (Qwen/Qwen3.5-0.8B's do); one `tune` wrote has them at the top. No other

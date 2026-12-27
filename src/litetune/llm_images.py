@@ -767,7 +767,12 @@ def picture_spec_for(model: str | None) -> PictureSpec | None:
     named = named_model(model)
     if named is None:
         return None
-    return next((s for s in PICTURE_SPECS if named.casefold() == s.model.casefold()), None)
+    return spec_named(named)
+
+
+def spec_named(name: str) -> PictureSpec | None:
+    """The `PICTURE_SPECS` entry for the id `name`, read as a name alone (no record, no folder)."""
+    return next((s for s in PICTURE_SPECS if name.casefold() == s.model.casefold()), None)
 
 
 def is_image_model(model: str | None) -> bool:

@@ -84,6 +84,10 @@
   refuses Gemma 4 E2B and E4B for that reason. The regular
   CPU/GPU export of Gemma 4 completes, and a CPU one has a
   conversion-cost figure — see [MEASUREMENTS.md](../MEASUREMENTS.md).
+- **Qwen 3.5 cannot be built for an NPU with the public exporter.** litert-torch
+  0.11.1's split-cache export raises `AttributeError: 'LiteRTLMSplitCacheLayer'
+  object has no attribute 'conv_states'`, so `convert litertlm --npu` refuses
+  Qwen 3.5.
 
 ## Limits on the numbers
 
