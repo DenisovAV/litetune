@@ -84,6 +84,11 @@ def _json(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def is_stt_config(config: Mapping[str, Any]) -> bool:
+    """A Whisper's config.json (`MODEL_TYPE`)."""
+    return config.get("model_type") == MODEL_TYPE
+
+
 def is_stt_model(model: str | Path | None) -> bool:
     """A Whisper checkpoint: one of `MODELS` by id, a folder whose `config.json` is a Whisper's,
     or a folder `stt tune` wrote."""
@@ -99,7 +104,7 @@ def is_stt_model(model: str | Path | None) -> bool:
     if record is not None and record.get("direction") == DIRECTION:
         return True
     config = _json(path / "config.json")
-    return config is not None and config.get("model_type") == MODEL_TYPE
+    return config is not None and is_stt_config(config)
 
 
 def is_stt_split(path: str | Path | None) -> bool:

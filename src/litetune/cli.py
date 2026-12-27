@@ -70,7 +70,7 @@ from litetune.embedding_export import (
 )
 from litetune.embedding_export import REPORT_NAME as EMBEDDING_REPORT_NAME
 from litetune.embedding_export import summarise as summarise_embedding_convert
-from litetune.embedding_models import BGE_SMALL_EN_V15, family_of
+from litetune.embedding_models import BGE_SMALL_EN_V15, ENCODER_EXPORT_UNREAD_FLAGS, family_of
 from litetune.embedding_npu import NPU_SOCS, NPU_TIMEOUT_S
 from litetune.embedding_tune import (
     APP_VISION_TOKENS,
@@ -160,7 +160,7 @@ from litetune.prepare import (
 from litetune.prompt_mode import PromptMode, parse_prompt_mode
 from litetune.quantized_base import CHOICES as QUANTIZED_BASE_CHOICES
 from litetune.recipes import ALIASES as RECIPE_ALIASES
-from litetune.recipes import DEFINED_RECIPES, readback_recipe
+from litetune.recipes import DEFINED_RECIPES, readback_recipe, tuned_int4_problem
 from litetune.recipes import tuned as recipe_tuned
 from litetune.spec import DTYPES, SpecError, mutable_ref_refusal, weak_revision_limitations
 from litetune.storage import hash_file
@@ -3217,21 +3217,14 @@ def _tuned_int4_problem(args: argparse.Namespace) -> str | None:
     language model path's (`int4_tune`), for a checkpoint of one task."""
     if not any(recipe_tuned(r) for r in args.recipe or ()):
         return None
+    # In this order: each later question reads the checkpoint further.
     if is_vla_policy(Path(args.model)):
-        return (
-            "--recipe int4-tuned is for language models; a VLA policy's int4 is tuned already "
-            "where the export environment sees a GPU: --recipe int4"
-        )
+        return tuned_int4_problem(policy=True)
     if args.lora_slots is not None or args.for_base is not None:
-        return (
-            "--recipe int4-tuned tunes a checkpoint to its own float answers on its task's rows; "
-            "a LoRA base is shared by adapters of other tasks, and is not tuned"
-        )
+        return tuned_int4_problem(lora_base=True)
     if args.npu:
-        return "--recipe int4-tuned is block-32 int4, which --npu does not build"
-    if _embedding_record(args.model) is not None:
-        return "--recipe int4-tuned is for language models, not an embedding checkpoint"
-    return None
+        return tuned_int4_problem(npu=True)
+    return tuned_int4_problem(embedding=_embedding_record(args.model) is not None)
 
 
 def _convert(args: argparse.Namespace) -> int:
@@ -3379,18 +3372,7 @@ def _exported_family(record: EmbeddingRecord) -> bool:
 # `convert`'s flags that an exported embedding family's export does not read: it writes the
 # checkpoint's own graphs, so there is no published file to name or quantize by --weights, no
 # NPU build, and no LLM option. `--recipe` picks its precisions.
-_NOT_FOR_ENCODER_EXPORT = (
-    ("calibration_data", "--calibration-data"),
-    ("cache_length", "--cache-length"),
-    ("flag", "--flag"),
-    ("externalize_embedder", "--externalize-embedder"),
-    ("train_metrics", "--train-metrics"),
-    ("base_model", "--base-model"),
-    ("weights", "--weights"),
-    ("npu", "--npu"),
-    ("base_litertlm", "--base-litertlm"),
-    ("base_litertlm_440m", "--base-litertlm-440m"),
-)
+_NOT_FOR_ENCODER_EXPORT = ENCODER_EXPORT_UNREAD_FLAGS
 
 
 def _convert_encoder(args: argparse.Namespace, record: EmbeddingRecord, fmt: str) -> int:

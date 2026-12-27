@@ -104,6 +104,7 @@ from litetune.onnx_own_layout import (
 )
 from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
+from litetune.verdict import Refusal
 
 if TYPE_CHECKING:
     from litetune.export import Toolchain
@@ -1594,16 +1595,25 @@ def exporter_for(family: str | None) -> Exporter:
 
 def family_refusal(family: str | None, identity: str) -> str | None:
     """Why a checkpoint of `family`, named `identity`, is not converted to ONNX, or None."""
+    verdict = family_verdict(family, identity)
+    return verdict.reason if verdict is not None else None
+
+
+def family_verdict(family: str | None, identity: str) -> Refusal | None:
+    """`family_refusal`, saying which kind it is: a family `REFUSED_FAMILIES` names is refused;
+    a size, a family or a name nothing has been built for is not built."""
     shown = shareable_name(identity)
     if family in FAMILIES:
-        return None if size_of(identity) is not None else _size_refusal(shown)
+        if size_of(identity) is not None:
+            return None
+        return Refusal("not_built", _size_refusal(shown))
     if family is None:
         if any(re.search(p, _normalised(identity)) for p in FAMILY_NAMES.values()):
-            return _size_refusal(shown)
-        return f"{shown}: {UNKNOWN_FAMILY_REFUSAL}"
+            return Refusal("not_built", _size_refusal(shown))
+        return Refusal("not_built", f"{shown}: {UNKNOWN_FAMILY_REFUSAL}")
     if family in REFUSED_FAMILIES:
-        return f"{family}: {REFUSED_FAMILIES[family]}"
-    return f"{family}: {NO_ONNX_RULE_REFUSAL}"
+        return Refusal("refused", f"{family}: {REFUSED_FAMILIES[family]}")
+    return Refusal("not_built", f"{family}: {NO_ONNX_RULE_REFUSAL}")
 
 
 def _size_refusal(shown: str) -> str:

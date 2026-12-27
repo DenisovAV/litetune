@@ -27,9 +27,9 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 from litetune import (
+    embedding_export,
     embedding_models,
     embedding_npu,
-    embedding_vision,
     llm_audio,
     llm_images,
     llm_npu,
@@ -48,39 +48,91 @@ from litetune import (
     vla_litert,
     vla_npu,
 )
+from litetune.inputs import (
+    AUDIO,
+    IMAGES,
+    INPUTS,
+    ROBOT_STATE,
+    TEXT,
+    Input,
+    UnknownArchitecture,
+    takes,
+)
 from litetune.npu_intel import INTEL_SOCS
-from litetune.recipes import ALIASES
-from litetune.recipes import tuned as recipe_tuned
+from litetune.verdict import Refusal
 
-TEXT: Final = "text"
-IMAGES: Final = "images"
-AUDIO: Final = "audio"
-ROBOT_STATE: Final = "robot_state"
-INPUTS: Final = (TEXT, IMAGES, AUDIO, ROBOT_STATE)
+__all__ = [
+    "AUDIO",
+    "IMAGES",
+    "INPUTS",
+    "ROBOT_STATE",
+    "TEXT",
+    "Input",
+    "UnknownArchitecture",
+    "takes",
+]
 
+# The schema `as_dict` writes; the site reads the generated JSON by it.
+SCHEMA: Final = "litetune.capabilities/1"
+
+Stage = Literal[
+    "tune",
+    "convert.litertlm",
+    "convert.onnx",
+    "convert.npu.qualcomm",
+    "convert.npu.intel",
+    "verify.cpu",
+    "verify.gpu",
+    "verify.npu",
+]
 TUNE: Final = "tune"
 LITERTLM: Final = "convert.litertlm"
 ONNX: Final = "convert.onnx"
 NPU_QUALCOMM: Final = "convert.npu.qualcomm"
 NPU_INTEL: Final = "convert.npu.intel"
-NPU_STAGES: Final = (NPU_QUALCOMM, NPU_INTEL)
+NPU_STAGES: Final[tuple[Stage, ...]] = (NPU_QUALCOMM, NPU_INTEL)
+# `verify --backend` (`evaluate.CANDIDATE_BACKENDS` and npu).
+VERIFY_CPU: Final = "verify.cpu"
+VERIFY_GPU: Final = "verify.gpu"
+VERIFY_NPU: Final = "verify.npu"
+VERIFY_STAGES: Final[tuple[Stage, ...]] = (VERIFY_CPU, VERIFY_GPU, VERIFY_NPU)
 
 Kind = Literal["llm", "embedding", "robot", "stt"]
 Status = Literal["accepted", "refused", "not_built"]
 
-# The stages a model of each kind must accept on every input it takes. An NPU is not one of
-# them (owner, 2026-12-26: a model without one may be published), and `holes` holds a built
-# NPU to every input on its own.
-REQUIRED: Final[Mapping[Kind, tuple[str, ...]]] = {
-    "llm": (TUNE, LITERTLM, ONNX),
-    "embedding": (TUNE, LITERTLM, ONNX),
-    "robot": (TUNE, LITERTLM, ONNX),
-    "stt": (TUNE, LITERTLM, ONNX),
-}
+# The stages every model must accept on every input it takes, whatever its kind: it is tuned,
+# converted to both formats and verified (AGENTS.md). An NPU is not one of them (owner,
+# 2026-12-26: a model without one may be published), and `holes` holds a built NPU to every
+# input on its own.
+REQUIRED: Final[tuple[Stage, ...]] = (TUNE, LITERTLM, ONNX, VERIFY_CPU)
+
+# Which backends `verify` runs a model's files on is decided across the verify paths and has
+# no predicate a Hub id can ask yet; until one exists every verify cell says so, and
+# `verify.cpu`, which is required, shows as a hole on every model.
+VERIFY_NOT_DERIVED: Final = (
+    "not derived: no predicate says yet which backends verify runs this model's files on"
+)
+
+ConditionKind = Literal["checkpoint", "machine", "request"]
 
 
-class UnknownArchitecture(ValueError):
-    """A `config.json` whose inputs `takes` has no rule for."""
+@dataclass(frozen=True)
+class Condition:
+    """What a run checks that a Hub id cannot answer: of the checkpoint itself, of the machine,
+    or of the rest of the request."""
+
+    kind: ConditionKind
+    says: str
+    # The module and name that decide it.
+    source: str
+    # The one precision it holds for, where it is not the whole cell's.
+    precision: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        said: dict[str, Any] = {"kind": self.kind, "says": self.says, "source": self.source}
+        if self.precision is not None:
+            said["precision"] = self.precision
+        return said
 
 
 @dataclass(frozen=True)
@@ -94,8 +146,9 @@ class Cell:
     precisions: tuple[str, ...] = ()
     # The SoCs an NPU stage compiles for.
     socs: tuple[str, ...] = ()
-    # What the command checks on a real run that a Hub id cannot answer, where it is accepted.
-    conditions: tuple[str, ...] = ()
+    conditions: tuple[Condition, ...] = ()
+    # What a LoRA file carries ("attention", "mlp"), for `Capabilities.lora_file`.
+    targets: tuple[str, ...] = ()
 
     @property
     def accepted(self) -> bool:
@@ -107,7 +160,8 @@ class Cell:
             ("reason", self.reason),
             ("precisions", list(self.precisions)),
             ("socs", list(self.socs)),
-            ("conditions", list(self.conditions)),
+            ("conditions", [c.as_dict() for c in self.conditions]),
+            ("targets", list(self.targets)),
         ):
             if value:
                 said[key] = value
@@ -117,16 +171,20 @@ class Cell:
 def _accepted(
     precisions: tuple[str, ...] = (),
     socs: tuple[str, ...] = (),
-    conditions: tuple[str, ...] = (),
+    conditions: tuple[Condition, ...] = (),
 ) -> Cell:
     return Cell("accepted", precisions=precisions, socs=socs, conditions=conditions)
 
 
-def _npu(socs: tuple[str, ...], precisions: tuple[str, ...] = (), **kw: Any) -> Cell:
+def _npu(
+    socs: tuple[str, ...],
+    precisions: tuple[str, ...] = (),
+    conditions: tuple[Condition, ...] = (),
+) -> Cell:
     """An NPU cell: accepted on `socs`, and not built where no SoC is left."""
     if not socs:
         return _not_built("no SoC takes it")
-    return _accepted(precisions, socs, **kw)
+    return _accepted(precisions, socs, conditions)
 
 
 def _refused(reason: str) -> Cell:
@@ -137,12 +195,21 @@ def _not_built(reason: str) -> Cell:
     return Cell("not_built", reason=reason)
 
 
+def _from(refusal: Refusal) -> Cell:
+    """The cell a predicate's typed refusal says."""
+    return Cell(refusal.kind, reason=refusal.reason)
+
+
+def _verify_cells() -> dict[Stage, Cell]:
+    return {stage: _not_built(VERIFY_NOT_DERIVED) for stage in VERIFY_STAGES}
+
+
 @dataclass(frozen=True)
 class Hole:
     """A cell the owner's rule needs accepted and the grid does not accept."""
 
-    input: str
-    stage: str
+    input: Input
+    stage: Stage
     cell: Cell
 
 
@@ -153,26 +220,25 @@ class Capabilities:
     hub_id: str
     kind: Kind
     # `ModelRules.family` for a language model; the embedding family's id, the policy type
-    # (`vla_dataset.POLICY_TYPES`) or "whisper" otherwise; None for a model no rule names.
+    # (`vla_dataset.POLICY_TYPES`) or "whisper" otherwise.
     family: str | None
-    takes: tuple[str, ...]
-    grid: Mapping[str, Mapping[str, Cell]]
-    # A LoRA file on a shared base (`--delivery adapter`): "attention+mlp", "attention" or
-    # "refused"; None where the kind has no such path.
-    lora_file: str | None = None
-    lora_file_reason: str = ""
+    takes: tuple[Input, ...]
+    grid: Mapping[Input, Mapping[Stage, Cell]]
+    # A LoRA file on a shared base (`--delivery adapter`), its `targets` what it carries; None
+    # where the kind has no such path.
+    lora_file: Cell | None = None
     # The call format the runtime's tool path reads (`ModelRules.wire_format`) where the rule
     # claims this checkpoint's tool path; None otherwise.
     tool_calls: str | None = None
     # The checkpoints of this family whose decisions were measured (`DECISION_MEASURED_ONCE`).
     decisions_measured: tuple[str, ...] = field(default_factory=tuple)
 
-    def cell(self, input: str, stage: str) -> Cell | None:
+    def cell(self, input: Input, stage: Stage) -> Cell | None:
         return self.grid.get(input, {}).get(stage)
 
     @property
-    def stages(self) -> tuple[str, ...]:
-        seen: list[str] = []
+    def stages(self) -> tuple[Stage, ...]:
+        seen: list[Stage] = []
         for row in self.grid.values():
             seen.extend(s for s in row if s not in seen)
         return tuple(seen)
@@ -180,16 +246,15 @@ class Capabilities:
     def holes(self) -> list[Hole]:
         """The cells the owner's rule requires that are not accepted.
 
-        Every required stage of the kind must accept every input the checkpoint takes. A stage
-        that is not required (an NPU) is held to every input only where it accepts the first
+        Every required stage must accept every input the checkpoint takes. A stage that is not
+        required (an NPU, a GPU verify) is held to every input only where it accepts the first
         one (text, or a Whisper's audio): where it is built at all, and on every SoC it is
         built for. An NPU cell accepted on no SoC is not built.
         """
         found: list[Hole] = []
-        required = REQUIRED[self.kind]
-        optional = [stage for stage in self.stages if stage not in required]
+        optional = [stage for stage in self.stages if stage not in REQUIRED]
         built = [s for s in optional if (c := self.cell(self.takes[0], s)) and c.accepted]
-        for stage in (*required, *built):
+        for stage in (*REQUIRED, *built):
             first = self.cell(self.takes[0], stage)
             for input in self.takes:
                 got = self.cell(input, stage)
@@ -204,6 +269,7 @@ class Capabilities:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "schema": SCHEMA,
             "hub_id": self.hub_id,
             "kind": self.kind,
             "family": self.family,
@@ -212,77 +278,75 @@ class Capabilities:
                 input: {stage: cell.as_dict() for stage, cell in row.items()}
                 for input, row in self.grid.items()
             },
-            "lora_file": self.lora_file,
-            "lora_file_reason": self.lora_file_reason,
+            "lora_file": self.lora_file.as_dict() if self.lora_file is not None else None,
             "tool_calls": self.tool_calls,
             "decisions_measured": list(self.decisions_measured),
         }
 
 
-# -- what the checkpoint takes --------------------------------------------------------------
-
-
-def takes(config: Mapping[str, Any]) -> tuple[str, ...]:
-    """The inputs a checkpoint takes, from its own `config.json`.
-
-    A Whisper takes audio by its architecture and has no `audio_config`; a robot policy
-    declares its cameras and state as `input_features` and takes its instruction as text; any
-    other model takes text, and pictures and audio where its config carries a `vision_config`
-    or an `audio_config`. A config with neither a `model_type` nor a policy `type` is refused
-    rather than read as text, and `of` refuses a language model no rule of `models` names: an
-    architecture litetune does not know is an error, never "text".
-    """
-    policy = config.get("type")
-    if policy in vla_dataset.POLICY_TYPES:
-        features = config.get("input_features")
-        if not isinstance(features, Mapping) or not features:
-            raise UnknownArchitecture(f"a {policy} policy's config.json declares no input_features")
-        kinds = {
-            feature.get("type") for feature in features.values() if isinstance(feature, Mapping)
-        }
-        said = [TEXT]
-        if "VISUAL" in kinds:
-            said.append(IMAGES)
-        if "STATE" in kinds:
-            said.append(ROBOT_STATE)
-        return tuple(said)
-    model_type = config.get("model_type")
-    if not isinstance(model_type, str) or not model_type:
-        raise UnknownArchitecture(
-            "the config.json names no model_type and no policy type; litetune will not guess "
-            "what it takes"
-        )
-    if model_type == stt_dataset.MODEL_TYPE:
-        return (AUDIO,)
-    said = [TEXT]
-    if config.get("vision_config") is not None:
-        said.append(IMAGES)
-    if config.get("audio_config") is not None:
-        said.append(AUDIO)
-    return tuple(said)
-
-
 # -- the grid, by kind ----------------------------------------------------------------------
+
+
+def kind_of(hub_id: str, config: Mapping[str, Any]) -> Kind:
+    """Which path a checkpoint takes, by the predicates the commands route on and in their
+    order (`cli`'s `convert onnx` and `convert litertlm`): a policy config
+    (`vla_dataset.is_policy_config`, under `is_vla_policy`), a Whisper config
+    (`stt_dataset.is_stt_config`, under `is_stt_model`), an embedding family by id
+    (`embedding_models.family_of`), otherwise a language model."""
+    if vla_dataset.is_policy_config(config):
+        return "robot"
+    if stt_dataset.is_stt_config(config):
+        return "stt"
+    if embedding_models.family_of(hub_id) is not None:
+        return "embedding"
+    return "llm"
 
 
 def of(hub_id: str, config: Mapping[str, Any]) -> Capabilities:
     """The grid for the checkpoint `hub_id`, whose `config.json` is `config`."""
     inputs = takes(config)
-    if config.get("type") in vla_dataset.POLICY_TYPES:
+    kind = kind_of(hub_id, config)
+    if kind == "robot":
         return _robot(hub_id, str(config["type"]), inputs)
-    if config.get("model_type") == stt_dataset.MODEL_TYPE:
+    if kind == "stt":
         return _stt(hub_id, inputs)
-    family = embedding_models.family_of(hub_id)
-    if family is not None:
+    if kind == "embedding":
+        family = embedding_models.family_of(hub_id)
+        assert family is not None
         return _embedding(hub_id, family, inputs)
     return _llm(hub_id, inputs, config)
 
 
 # A tower `convert litertlm` exports for a spec, by the flag it adds (`PictureSpec.export_flags`).
-_TOWER_FLAGS: Final = {IMAGES: "--export_vision_encoder=True", AUDIO: "--export_audio_encoder=True"}
+_TOWER_FLAGS: Final[Mapping[Input, str]] = {
+    IMAGES: "--export_vision_encoder=True",
+    AUDIO: "--export_audio_encoder=True",
+}
+
+# What a tuned int4 recipe (`recipes.TUNED_RECIPES`) needs that a Hub id cannot answer
+# (`export.int4_tuned_problem`, `recipes.tuned_int4_problem`).
+_TUNED_CONDITIONS: Final = tuple(
+    condition
+    for tuned in recipes.TUNED_RECIPES
+    for condition in (
+        Condition("machine", "a GPU to tune on", "int4_tune.probe", tuned),
+        Condition(
+            "request",
+            "the embedder a section of its own (no --no-externalize-embedder)",
+            "export.ExportRequest.int4_tuned_problem",
+            tuned,
+        ),
+        Condition(
+            "request",
+            "a checkpoint of one task, not a LoRA base, and not with --npu",
+            "recipes.tuned_int4_problem",
+            tuned,
+        ),
+    )
+)
 
 
-def _llm(hub_id: str, inputs: tuple[str, ...], config: Mapping[str, Any]) -> Capabilities:
+def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> Capabilities:
     # By name alone: a Hub id is not read as a local folder of the same name.
     rules = models.identify_name(hub_id)
     if rules is None:
@@ -293,40 +357,46 @@ def _llm(hub_id: str, inputs: tuple[str, ...], config: Mapping[str, Any]) -> Cap
     # `models.plan_export` refuses a family's `unloadable_recipes`, by the recipe a name
     # stands for.
     litertlm_precisions = tuple(
-        r for r in ALIASES if recipes.resolve(r) not in rules.unloadable_recipes
+        r for r in recipes.ALIASES if recipes.resolve(r) not in rules.unloadable_recipes
     )
-
-    def exported(input: str) -> Cell:
-        if picture is not None and _TOWER_FLAGS[input] in picture.export_flags:
-            return _accepted(litertlm_precisions)
-        if not tune[input].accepted:
-            return tune[input]
-        assert picture is not None  # a tuned picture or audio input has a spec
-        return _not_built(f"{picture.model}'s export_flags carry no {input} tower")
+    litertlm_conditions = tuple(c for c in _TUNED_CONDITIONS if c.precision in litertlm_precisions)
 
     def media(spec: Any, what: str) -> Cell:
         if spec is not None:
             return _accepted()
         return _not_built(f"{_spec_table(what)} has no entry for {hub_id}")
 
-    tune: dict[str, Cell] = {
+    tune: dict[Input, Cell] = {
         TEXT: _accepted(),
         IMAGES: media(picture, "pictures"),
         AUDIO: media(audio, "audio clips"),
     }
-    litertlm: dict[str, Cell] = {
-        TEXT: _accepted(litertlm_precisions),
+
+    def exported(input: Input) -> Cell:
+        if picture is not None and _TOWER_FLAGS[input] in picture.export_flags:
+            return _accepted(litertlm_precisions, conditions=litertlm_conditions)
+        if not tune[input].accepted:
+            return tune[input]
+        assert picture is not None  # a tuned picture or audio input has a spec
+        return _not_built(f"{picture.model}'s export_flags carry no {input} tower")
+
+    litertlm: dict[Input, Cell] = {
+        TEXT: _accepted(litertlm_precisions, conditions=litertlm_conditions),
         IMAGES: exported(IMAGES),
         AUDIO: exported(AUDIO),
     }
     onnx = _llm_onnx(hub_id, family, picture, audio, config)
-    npu = _llm_npu(hub_id, family)
-    grid = {
-        input: {TUNE: tune[input], LITERTLM: litertlm[input], ONNX: onnx[input], **npu[input]}
-        for input in (TEXT, IMAGES, AUDIO)
-        if input in inputs
+    npu = _llm_npu(hub_id, family, inputs)
+    grid: dict[Input, dict[Stage, Cell]] = {
+        input: {
+            TUNE: tune[input],
+            LITERTLM: litertlm[input],
+            ONNX: onnx[input],
+            NPU_QUALCOMM: npu[input],
+            **_verify_cells(),
+        }
+        for input in inputs
     }
-    lora_file, lora_reason = _lora_file(rules)
     tool_calls = rules.wire_format if rules.claims_tool_path(hub_id) else None
     measured = prepare.DECISION_MEASURED_ONCE.get(family, ())
     return Capabilities(
@@ -335,8 +405,7 @@ def _llm(hub_id: str, inputs: tuple[str, ...], config: Mapping[str, Any]) -> Cap
         family=family,
         takes=inputs,
         grid=grid,
-        lora_file=lora_file,
-        lora_file_reason=lora_reason,
+        lora_file=_lora_file(rules),
         tool_calls=tool_calls,
         decisions_measured=tuple(measured),
     )
@@ -350,16 +419,15 @@ def _spec_table(what: str) -> str:
 
 def _llm_onnx(
     hub_id: str, family: str, picture: Any, audio: Any, config: Mapping[str, Any]
-) -> dict[str, Cell]:
-    refusal = onnx_convert.family_refusal(family, hub_id)
-    if refusal is not None:
-        refused = family in onnx_convert.REFUSED_FAMILIES
-        cell = _refused(refusal) if refused else _not_built(refusal)
+) -> dict[Input, Cell]:
+    verdict = onnx_convert.family_verdict(family, hub_id)
+    if verdict is not None:
+        cell = _from(verdict)
         return {TEXT: cell, IMAGES: cell, AUDIO: cell}
     # What `convert onnx` holds the checkpoint's own config.json to before it builds: its
     # shape (`config_refusal`), and for a mobius folder its towers (`_mobius_refusal`).
     size = onnx_convert.size_of(hub_id)
-    assert size is not None  # `family_refusal` returned None for a size `SIZES` holds
+    assert size is not None  # `family_verdict` returned None for a size `SIZES` holds
     exporter = onnx_convert.exporter_for(family)
     wrong = onnx_convert.config_shape_refusal(config, size)
     if wrong is None and isinstance(exporter, onnx_mobius.MobiusPath):
@@ -390,69 +458,88 @@ def _llm_onnx(
     return {TEXT: text, IMAGES: images, AUDIO: sound}
 
 
-def _llm_npu(hub_id: str, family: str) -> dict[str, dict[str, Cell]]:
-    problem = llm_npu.family_problem(family, hub_id)
-    if problem is None:
-        # Judged by name here (`MEASURED_SIZES`); a run holds the checkpoint's own parameter
-        # count to `MEASURED_PARAMETERS` (`family_problem`'s `parameters`).
-        text = _npu(
-            tuple(llm_npu.NPU_SOCS),
+def _llm_npu(hub_id: str, family: str, inputs: tuple[Input, ...]) -> dict[Input, Cell]:
+    verdict = llm_npu.family_verdict(family, hub_id)
+    if verdict is not None:
+        cell = _from(verdict)
+        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+    # The whole checkpoint, as `convert --npu` asks it: a model that takes more than text is
+    # turned away on every input (`llm_npu.media_problem`).
+    media = llm_npu.media_problem(hub_id, inputs)
+    if media is not None:
+        cell = _not_built(media)
+        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+    # Judged by name here (`MEASURED_SIZES`); a run holds the checkpoint's own parameter
+    # count to `MEASURED_PARAMETERS` (`family_problem`'s `parameters`).
+    counted = Condition(
+        "checkpoint",
+        f"{llm_npu.MEASURED_PARAMETERS[family]:,} parameters, within "
+        f"{llm_npu.PARAMETER_BAND:.0%}",
+        "llm_npu.MEASURED_PARAMETERS",
+    )
+    text = _npu(tuple(llm_npu.NPU_SOCS), conditions=(counted,))
+    return {TEXT: text, IMAGES: text, AUDIO: text}
+
+
+def _lora_file(rules: models.ModelRules) -> Cell:
+    if rules.lora_slots_exporter is None:
+        return _not_built(f"{rules.family} has no lora_slots_exporter")
+    if rules.lora_mlp_refused:
+        return Cell(
+            "accepted",
+            targets=("attention",),
             conditions=(
-                f"parameter count {llm_npu.MEASURED_PARAMETERS[family]:,} "
-                f"(llm_npu.MEASURED_PARAMETERS, band {llm_npu.PARAMETER_BAND:.0%})",
+                Condition(
+                    "checkpoint", rules.lora_mlp_refused, "models.ModelRules.lora_mlp_refused"
+                ),
             ),
         )
-        # Every family this path is open to is a text model (`llm_npu.FAMILIES`).
-        media = _not_built("llm_npu.FAMILIES holds text models only; no tower has been compiled")
-        return {
-            TEXT: {NPU_QUALCOMM: text},
-            IMAGES: {NPU_QUALCOMM: media},
-            AUDIO: {NPU_QUALCOMM: media},
-        }
-    cell = _refused(problem) if family in llm_npu.BLOCKED else _not_built(problem)
-    return {input: {NPU_QUALCOMM: cell} for input in (TEXT, IMAGES, AUDIO)}
+    return Cell("accepted", targets=("attention", "mlp"))
 
 
-def _lora_file(rules: models.ModelRules) -> tuple[str | None, str]:
-    if rules.lora_slots_exporter is None:
-        return "refused", f"{rules.family} has no lora_slots_exporter"
-    if rules.lora_mlp_refused:
-        return "attention", rules.lora_mlp_refused
-    return "attention+mlp", ""
+# `EmbeddingFamily.modalities` names what litetune tunes the family on, in its own words.
+_MODALITY: Final[Mapping[str, Input]] = {"text": TEXT, "image": IMAGES}
 
 
 def _embedding(
-    hub_id: str, family: embedding_models.EmbeddingFamily, inputs: tuple[str, ...]
+    hub_id: str, family: embedding_models.EmbeddingFamily, inputs: tuple[Input, ...]
 ) -> Capabilities:
-    trained = {TEXT: "text", IMAGES: "image"}
+    trained = {_MODALITY[m] for m in family.modalities}
 
-    def tune_cell(input: str) -> Cell:
-        if trained.get(input) in family.modalities:
+    def tune_cell(input: Input) -> Cell:
+        if input in trained:
             return _accepted()
         return _not_built(f"{family.model}'s modalities are {', '.join(family.modalities)}")
 
     onnx_text = _accepted() if family.exported else _refused(onnx_convert.EMBEDDING_RECORD_REFUSAL)
-    grafted = family.convert == embedding_models.GRAFT
-    npu_weights = (embedding_npu.NPU_WEIGHTS,)
-    # A picture checkpoint's Qualcomm file is Google's text-vision file for the SoC, pinned in
-    # `VISION_NPU_FILES`; an Intel one splices into Google's PTL file or compiles both encoders
-    # (`embedding_export`, the `unpinned` check).
-    qualcomm = {
-        TEXT: tuple(embedding_npu.NPU_SOCS),
-        IMAGES: tuple(s for s in embedding_npu.NPU_SOCS if s in embedding_vision.VISION_NPU_FILES),
-    }
-    grid: dict[str, dict[str, Cell]] = {}
+    weights = embedding_npu.NPU_WEIGHTS
+    grid: dict[Input, dict[Stage, Cell]] = {}
     for input in inputs:
         tune = tune_cell(input)
-        if not grafted:
-            no_npu = _not_built(f"{family.model} is not a graft; embedding_npu compiles a graft")
-            npu = {NPU_QUALCOMM: no_npu, NPU_INTEL: no_npu}
+        npu: dict[Stage, Cell]
+        if family.exported:
+            # `--npu` is one of the flags an exported family's convert does not read.
+            unread = _not_built(
+                f"--npu is not read by {family.model}'s convert "
+                "(embedding_models.ENCODER_EXPORT_UNREAD_FLAGS)"
+            )
+            npu = {NPU_QUALCOMM: unread, NPU_INTEL: unread}
         elif not tune.accepted:
             npu = {NPU_QUALCOMM: tune, NPU_INTEL: tune}
         else:
+
+            def takes_soc(soc: str, input: Input = input) -> bool:
+                if embedding_export.npu_request_problem((soc,), weights) is not None:
+                    return False
+                if input != IMAGES:
+                    return True
+                return embedding_export.npu_image_soc_problem((soc,), family.model) is None
+
             npu = {
-                NPU_QUALCOMM: _npu(qualcomm[input], npu_weights),
-                NPU_INTEL: _npu(tuple(INTEL_SOCS), npu_weights),
+                NPU_QUALCOMM: _npu(
+                    tuple(s for s in embedding_npu.NPU_SOCS if takes_soc(s)), (weights,)
+                ),
+                NPU_INTEL: _npu(tuple(s for s in INTEL_SOCS if takes_soc(s)), (weights,)),
             }
         if input == TEXT or not family.exported:
             onnx = onnx_text
@@ -464,13 +551,14 @@ def _embedding(
             LITERTLM: tune if not tune.accepted else _accepted(),
             ONNX: onnx,
             **npu,
+            **_verify_cells(),
         }
     return Capabilities(
         hub_id=hub_id, kind="embedding", family=family.model, takes=inputs, grid=grid
     )
 
 
-def _robot(hub_id: str, policy: str, inputs: tuple[str, ...]) -> Capabilities:
+def _robot(hub_id: str, policy: str, inputs: tuple[Input, ...]) -> Capabilities:
     groot = policy == vla_groot.POLICY_TYPE
     onnx_recipes = vla_groot_onnx.RECIPES if groot else vla_convert.RECIPES
     problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot)
@@ -479,23 +567,28 @@ def _robot(hub_id: str, policy: str, inputs: tuple[str, ...]) -> Capabilities:
         if problem is None
         else _refused(problem)
     )
-    grid = {
+    # `--recipe int4-tuned` is refused for a policy (`recipes.tuned_int4_problem`).
+    tuned_refused = recipes.tuned_int4_problem(policy=True) is not None
+    litertlm = tuple(r for r in vla_litert.ALIASES if not (tuned_refused and recipes.tuned(r)))
+    grid: dict[Input, dict[Stage, Cell]] = {
         input: {
             TUNE: _accepted(),
-            # `--recipe int4-tuned` is refused for a policy (`cli._tuned_int4_problem`).
-            LITERTLM: _accepted(tuple(r for r in vla_litert.ALIASES if not recipe_tuned(r))),
+            LITERTLM: _accepted(litertlm),
             ONNX: _accepted(tuple(onnx_recipes)),
             NPU_QUALCOMM: npu,
+            **_verify_cells(),
         }
         for input in inputs
     }
     return Capabilities(hub_id=hub_id, kind="robot", family=policy, takes=inputs, grid=grid)
 
 
-def _stt(hub_id: str, inputs: tuple[str, ...]) -> Capabilities:
+def _stt(hub_id: str, inputs: tuple[Input, ...]) -> Capabilities:
     if hub_id not in stt_dataset.MODELS:
         cell = _not_built(f"stt_dataset.MODELS has no entry for {hub_id}")
-        grid = {input: {TUNE: cell, LITERTLM: cell, ONNX: cell} for input in inputs}
+        grid: dict[Input, dict[Stage, Cell]] = {
+            input: {TUNE: cell, LITERTLM: cell, ONNX: cell, **_verify_cells()} for input in inputs
+        }
         return Capabilities(
             hub_id=hub_id, kind="stt", family=stt_dataset.MODEL_TYPE, takes=inputs, grid=grid
         )
@@ -504,6 +597,7 @@ def _stt(hub_id: str, inputs: tuple[str, ...]) -> Capabilities:
             TUNE: _accepted(),
             LITERTLM: _accepted(tuple(stt_litert.PRECISIONS)),
             ONNX: _accepted(tuple(stt_onnx.PRECISIONS)),
+            **_verify_cells(),
         }
         for input in inputs
     }

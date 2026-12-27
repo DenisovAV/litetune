@@ -16,8 +16,10 @@ import pytest
 
 from litetune import capabilities as c
 from litetune import (
+    embedding_export,
     embedding_npu,
     embedding_vision,
+    inputs,
     llm_audio,
     llm_images,
     llm_npu,
@@ -83,6 +85,12 @@ def config_of(hub_id: str, **changed: Any) -> dict[str, Any]:
     return config
 
 
+def built_holes(cap: c.Capabilities) -> list[c.Hole]:
+    """The holes besides the verify cells no predicate derives yet (`VERIFY_NOT_DERIVED`), which
+    `test_verify_is_required_and_not_derived_yet` holds on their own."""
+    return [h for h in cap.holes() if h.cell.reason != c.VERIFY_NOT_DERIVED]
+
+
 def readme_matrix() -> dict[str, dict[str, str]]:
     lines = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
     start = next(
@@ -129,9 +137,10 @@ def test_the_grid_says_what_the_readme_row_says(row):
             ("NPU (Qualcomm)", c.NPU_QUALCOMM),
         ):
             assert text[stage].status == status(said[column]), (hub_id, column)
-        lora = {"attention, MLP": "attention+mlp", "attention only": "attention"}
-        expected = lora.get(said["LoRA files"], "refused" if not yes(said["LoRA files"]) else None)
-        assert cap.lora_file == expected, hub_id
+        lora = {"attention, MLP": ("attention", "mlp"), "attention only": ("attention",)}
+        assert cap.lora_file is not None
+        assert cap.lora_file.accepted == yes(said["LoRA files"]), hub_id
+        assert cap.lora_file.targets == lora.get(said["LoRA files"], ()), hub_id
         for column, input in (("images", c.IMAGES), ("audio", c.AUDIO)):
             tuned = cap.cell(input, c.TUNE)
             assert (tuned is not None and tuned.accepted) == yes(said[column]), (hub_id, column)
@@ -203,7 +212,7 @@ def test_gemma_4_e2b_takes_and_is_converted_on_everything():
     for input in cap.takes:
         for stage in (c.TUNE, c.LITERTLM, c.ONNX):
             assert cap.grid[input][stage].accepted, (input, stage)
-    assert cap.holes() == []
+    assert built_holes(cap) == []
     assert cap.tool_calls == "gemma4"
     assert "google/gemma-4-E2B-it" in cap.decisions_measured
 
@@ -212,7 +221,7 @@ def test_a_picture_model_whose_onnx_folder_carries_text_only_has_a_hole():
     # Qwen 3.5's configs carry a vision_config; litetune trains it on text only.
     cap = c.of("Qwen/Qwen3.5-0.8B", config_of("Qwen/Qwen3.5-0.8B"))
     assert cap.takes == (c.TEXT, c.IMAGES)
-    assert {(h.input, h.stage) for h in cap.holes()} == {
+    assert {(h.input, h.stage) for h in built_holes(cap)} == {
         (c.IMAGES, c.TUNE),
         (c.IMAGES, c.LITERTLM),
         (c.IMAGES, c.ONNX),
@@ -224,28 +233,35 @@ def test_a_size_convert_onnx_has_not_built_is_a_hole_in_a_required_stage():
     onnx = cap.grid[c.TEXT][c.ONNX]
     assert onnx.status == "not_built"
     assert onnx.reason == onnx_convert.family_refusal("qwen-3", "Qwen/Qwen3-8B")
-    assert [(h.input, h.stage) for h in cap.holes()] == [(c.TEXT, c.ONNX)]
+    assert [(h.input, h.stage) for h in built_holes(cap)] == [(c.TEXT, c.ONNX)]
 
 
 def test_an_npu_that_is_not_built_is_no_hole():
     cap = c.of("Qwen/Qwen3-1.7B", config_of("Qwen/Qwen3-1.7B"))
     assert cap.grid[c.TEXT][c.NPU_QUALCOMM].status == "not_built"
-    assert cap.holes() == []
+    assert built_holes(cap) == []
 
 
 def test_a_built_npu_must_take_every_input_the_model_takes():
     text = c.Cell("accepted", socs=("SM8750",))
     grid = {
-        c.TEXT: {c.TUNE: c.Cell("accepted"), c.LITERTLM: text, c.ONNX: text, c.NPU_QUALCOMM: text},
+        c.TEXT: {
+            c.TUNE: c.Cell("accepted"),
+            c.LITERTLM: text,
+            c.ONNX: text,
+            c.VERIFY_CPU: text,
+            c.NPU_QUALCOMM: text,
+        },
         c.IMAGES: {
             c.TUNE: c.Cell("accepted"),
             c.LITERTLM: text,
             c.ONNX: text,
+            c.VERIFY_CPU: text,
             c.NPU_QUALCOMM: c.Cell("not_built", "text only"),
         },
     }
     cap = c.Capabilities("x/y", "llm", "f", (c.TEXT, c.IMAGES), grid)
-    assert [(h.input, h.stage) for h in cap.holes()] == [(c.IMAGES, c.NPU_QUALCOMM)]
+    assert [(h.input, h.stage) for h in built_holes(cap)] == [(c.IMAGES, c.NPU_QUALCOMM)]
 
 
 def test_an_input_with_no_cell_at_an_accepting_stage_is_a_hole():
@@ -254,11 +270,16 @@ def test_an_input_with_no_cell_at_an_accepting_stage_is_a_hole():
             c.TUNE: c.Cell("accepted"),
             c.LITERTLM: c.Cell("accepted"),
             c.ONNX: c.Cell("accepted"),
+            c.VERIFY_CPU: c.Cell("accepted"),
         },
-        c.AUDIO: {c.TUNE: c.Cell("accepted"), c.LITERTLM: c.Cell("accepted")},
+        c.AUDIO: {
+            c.TUNE: c.Cell("accepted"),
+            c.LITERTLM: c.Cell("accepted"),
+            c.VERIFY_CPU: c.Cell("accepted"),
+        },
     }
     cap = c.Capabilities("x/y", "llm", "f", (c.TEXT, c.AUDIO), grid)
-    assert [(h.input, h.stage) for h in cap.holes()] == [(c.AUDIO, c.ONNX)]
+    assert [(h.input, h.stage) for h in built_holes(cap)] == [(c.AUDIO, c.ONNX)]
 
 
 def test_embeddinggemma_2_is_refused_by_convert_onnx_and_bge_is_not(tmp_path):
@@ -291,7 +312,7 @@ def test_smolvla_is_converted_and_compiled_for_its_npu_on_every_input():
     assert cap.kind == "robot"
     for input in cap.takes:
         assert cap.grid[input][c.NPU_QUALCOMM].socs == vla_npu.NPU_SOCS
-    assert cap.holes() == []
+    assert built_holes(cap) == []
 
 
 def test_a_groot_policy_is_refused_on_the_npu_in_vla_npus_words():
@@ -299,7 +320,7 @@ def test_a_groot_policy_is_refused_on_the_npu_in_vla_npus_words():
     npu = cap.grid[c.TEXT][c.NPU_QUALCOMM]
     assert npu.status == "refused"
     assert npu.reason == vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), True)
-    assert cap.holes() == []
+    assert built_holes(cap) == []
 
 
 @pytest.mark.parametrize(
@@ -309,8 +330,8 @@ def test_a_whisper_is_tuned_and_converted_on_audio(hub_id):
     cap = c.of(hub_id, {"model_type": "whisper"})
     assert cap.kind == "stt"
     assert cap.takes == (c.AUDIO,)
-    assert set(cap.grid[c.AUDIO]) == {c.TUNE, c.LITERTLM, c.ONNX}
-    assert cap.holes() == []
+    assert set(cap.grid[c.AUDIO]) == {c.TUNE, c.LITERTLM, c.ONNX, *c.VERIFY_STAGES}
+    assert built_holes(cap) == []
 
 
 def test_a_language_model_no_rule_names_is_an_error_not_text():
@@ -404,19 +425,40 @@ def test_embeddinggemma_2_compiles_pictures_for_the_socs_googles_vision_file_is_
     assert not eg2.grid[c.IMAGES][c.ONNX].accepted
 
 
+@pytest.mark.parametrize("check", ["npu_request_problem", "npu_image_soc_problem"])
+def test_an_embedding_npu_soc_its_export_refuses_is_not_listed(monkeypatch, check):
+    """Every SoC passes both checks today; this pins that the grid asks them, per SoC."""
+    refused = embedding_npu.NPU_SOCS[0]
+    real = getattr(embedding_export, check)
+
+    def refuse(socs, *args, **kwargs):
+        return "no" if refused in socs else real(socs, *args, **kwargs)
+
+    monkeypatch.setattr(embedding_export, check, refuse)
+    eg2 = c.of("google/embeddinggemma-2", config_of("google/embeddinggemma-2"))
+    images = eg2.grid[c.IMAGES][c.NPU_QUALCOMM]
+    assert refused not in images.socs
+    text = eg2.grid[c.TEXT][c.NPU_QUALCOMM]
+    assert (refused in text.socs) is (check == "npu_image_soc_problem")
+
+
 def test_bge_small_is_supported_on_the_one_input_it_takes():
     bge = c.of("BAAI/bge-small-en-v1.5", {"model_type": "bert"})
     assert bge.takes == (c.TEXT,)
     for stage in (c.TUNE, c.LITERTLM, c.ONNX):
         assert bge.grid[c.TEXT][stage].accepted, stage
-    assert bge.holes() == []
+    assert built_holes(bge) == []
 
 
-def test_a_built_llm_npu_compiles_no_picture_encoder():
+def test_an_npu_family_given_a_picture_tower_is_turned_away_whole():
+    # `convert --npu` refuses a checkpoint that takes more than text (`llm_npu.media_problem`),
+    # so no input of it is built and no NPU hole follows.
     cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", vision_config={}))
-    assert cap.grid[c.TEXT][c.NPU_QUALCOMM].accepted
-    assert not cap.grid[c.IMAGES][c.NPU_QUALCOMM].accepted
-    assert (c.IMAGES, c.NPU_QUALCOMM) in {(h.input, h.stage) for h in cap.holes()}
+    said = llm_npu.media_problem("Qwen/Qwen3-0.6B", (c.TEXT, c.IMAGES))
+    assert said is not None
+    for input in cap.takes:
+        assert cap.grid[input][c.NPU_QUALCOMM] == c.Cell("not_built", said)
+    assert c.NPU_QUALCOMM not in {h.stage for h in built_holes(cap)}
 
 
 # -- holes ---------------------------------------------------------------------------------
@@ -425,14 +467,21 @@ def test_a_built_llm_npu_compiles_no_picture_encoder():
 @pytest.mark.parametrize("kind", ["embedding", "robot", "stt"])
 def test_onnx_is_required_of_every_kind(kind):
     yes_ = c.Cell("accepted")
-    grid = {c.TEXT: {c.TUNE: yes_, c.LITERTLM: yes_, c.ONNX: c.Cell("not_built", "x")}}
+    grid = {
+        c.TEXT: {
+            c.TUNE: yes_,
+            c.LITERTLM: yes_,
+            c.ONNX: c.Cell("not_built", "x"),
+            c.VERIFY_CPU: yes_,
+        }
+    }
     cap = c.Capabilities("x/y", kind, "f", (c.TEXT,), grid)
-    assert [(h.input, h.stage) for h in cap.holes()] == [(c.TEXT, c.ONNX)]
+    assert [(h.input, h.stage) for h in built_holes(cap)] == [(c.TEXT, c.ONNX)]
 
 
 def test_a_required_stage_is_a_hole_on_every_input_even_where_text_is_one_too():
     cap = c.of("Qwen/Qwen3.5-9B", {"model_type": "qwen3_5", "vision_config": {}})
-    holes = {(h.input, h.stage) for h in cap.holes()}
+    holes = {(h.input, h.stage) for h in built_holes(cap)}
     assert {(c.TEXT, c.ONNX), (c.IMAGES, c.ONNX)} <= holes
 
 
@@ -454,7 +503,7 @@ def test_a_whisper_litetune_has_not_pinned_is_speech_and_not_built():
     cap = c.of("openai/whisper-large-v3", {"model_type": "whisper"})
     assert cap.kind == "stt"
     assert cap.takes == (c.AUDIO,)
-    assert {h.stage for h in cap.holes()} == {c.TUNE, c.LITERTLM, c.ONNX}
+    assert {h.stage for h in built_holes(cap)} == {c.TUNE, c.LITERTLM, c.ONNX}
 
 
 # -- the rest of a language model's facts ----------------------------------------------------
@@ -464,11 +513,11 @@ def test_lora_files_say_why_in_the_rules_words():
     lfm = c.of("LiquidAI/LFM2.5-350M", config_of("LiquidAI/LFM2.5-350M"))
     rules = models.identify("LiquidAI/LFM2.5-350M")
     assert rules is not None
-    assert lfm.lora_file == "attention"
-    assert lfm.lora_file_reason == rules.lora_mlp_refused
+    assert lfm.lora_file is not None and lfm.lora_file.targets == ("attention",)
+    assert [x.says for x in lfm.lora_file.conditions] == [rules.lora_mlp_refused]
     granite = c.of("ibm-granite/granite-4.1-3b", config_of("ibm-granite/granite-4.1-3b"))
-    assert granite.lora_file == "refused"
-    assert "lora_slots_exporter" in granite.lora_file_reason
+    assert granite.lora_file is not None and granite.lora_file.status == "not_built"
+    assert "lora_slots_exporter" in granite.lora_file.reason
 
 
 @pytest.mark.parametrize("family", sorted(prepare.DECISION_MEASURED_ONCE))
@@ -479,14 +528,6 @@ def test_decisions_measured_are_the_familys(family):
 
 
 # -- the holes that remain on main, which PR 4 must close or waive (DESIGN §5.1) ---------------
-
-EMBEDDING_AND_SPEECH = {
-    "google/embeddinggemma-2": config_of("google/embeddinggemma-2"),
-    "BAAI/bge-small-en-v1.5": {"model_type": "bert"},
-    "openai/whisper-tiny": {"model_type": "whisper"},
-    "openai/whisper-base": {"model_type": "whisper"},
-    "openai/whisper-small": {"model_type": "whisper"},
-}
 
 HOLES_ON_MAIN = {
     "Qwen/Qwen3-8B": {(c.TEXT, c.ONNX)},
@@ -507,10 +548,10 @@ HOLES_ON_MAIN = {
 
 
 def test_the_holes_that_remain_are_these():
-    configs = {h: config_of(h) for ids in ROWS.values() for h in ids} | EMBEDDING_AND_SPEECH
+    configs = {h: config_of(h) for h in REVISIONS}
     found = {}
     for hub_id, config in configs.items():
-        holes = {(h.input, h.stage) for h in c.of(hub_id, config).holes()}
+        holes = {(h.input, h.stage) for h in built_holes(c.of(hub_id, config))}
         if holes:
             found[hub_id] = holes
     assert found == HOLES_ON_MAIN
@@ -613,15 +654,17 @@ def test_a_family_s_unloadable_recipes_are_not_listed(monkeypatch):
         lambda name: replace(rules, unloadable_recipes=("dynamic_wi4b32_afp32",)),
     )
     cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B"))
-    precisions = cap.grid[c.TEXT][c.LITERTLM].precisions
-    assert precisions == ("fp32", "fp16", "int8")
+    cell = cap.grid[c.TEXT][c.LITERTLM]
+    assert cell.precisions == ("fp32", "fp16", "int8")
+    # A condition belongs to a precision the cell lists, or to none.
+    assert cell.conditions == ()
 
 
 def test_a_built_npu_must_be_built_for_the_same_socs_on_every_input():
     yes_ = c.Cell("accepted")
     grid = {
-        c.TEXT: {c.TUNE: yes_, c.LITERTLM: yes_, c.ONNX: yes_, c.NPU_QUALCOMM: c._npu(("A", "B"))},
-        c.IMAGES: {c.TUNE: yes_, c.LITERTLM: yes_, c.ONNX: yes_, c.NPU_QUALCOMM: c._npu(("A",))},
+        c.TEXT: {**dict.fromkeys(c.REQUIRED, yes_), c.NPU_QUALCOMM: c._npu(("A", "B"))},
+        c.IMAGES: {**dict.fromkeys(c.REQUIRED, yes_), c.NPU_QUALCOMM: c._npu(("A",))},
     }
     cap = c.Capabilities("x/y", "llm", "f", (c.TEXT, c.IMAGES), grid)
     [hole] = cap.holes()
@@ -658,3 +701,178 @@ def test_the_litertlm_media_cells_follow_the_export_flags_not_tune(
     assert cap.grid[c.IMAGES][c.TUNE].accepted and cap.grid[c.AUDIO][c.TUNE].accepted
     assert cap.grid[c.IMAGES][c.LITERTLM].accepted is images
     assert cap.grid[c.AUDIO][c.LITERTLM].accepted is audio
+
+
+# -- 1b: verify cells, the schema, routing and the predicates' own kinds ----------------------
+
+
+def test_verify_is_required_and_not_derived_yet():
+    configs = {h: config_of(h) for h in REVISIONS}
+    for hub_id, config in configs.items():
+        cap = c.of(hub_id, config)
+        for input in cap.takes:
+            for stage in c.VERIFY_STAGES:
+                assert cap.grid[input][stage] == c.Cell("not_built", c.VERIFY_NOT_DERIVED)
+        verify_holes = {(h.input, h.stage) for h in cap.holes()} - {
+            (h.input, h.stage) for h in built_holes(cap)
+        }
+        assert verify_holes == {(input, c.VERIFY_CPU) for input in cap.takes}, hub_id
+    assert c.VERIFY_CPU in c.REQUIRED
+    assert not {c.VERIFY_GPU, c.VERIFY_NPU} & set(c.REQUIRED)
+
+
+def test_as_dict_carries_the_schema_and_typed_conditions():
+    said = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()
+    assert said["schema"] == c.SCHEMA
+    npu = said["grid"]["text"]["convert.npu.qualcomm"]
+    assert npu["conditions"] == [
+        {
+            "kind": "checkpoint",
+            "says": f"{llm_npu.MEASURED_PARAMETERS['qwen-3']:,} parameters, within 1%",
+            "source": "llm_npu.MEASURED_PARAMETERS",
+        }
+    ]
+    assert said["lora_file"] == {"status": "accepted", "targets": ["attention", "mlp"]}
+
+
+def test_int4_tuned_carries_what_it_needs_beyond_the_checkpoint():
+    cell = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).grid[c.TEXT][c.LITERTLM]
+    assert "int4-tuned" in cell.precisions
+    tuned = [x for x in cell.conditions if x.precision == "int4-tuned"]
+    assert {x.kind for x in tuned} == {"machine", "request"}
+    assert {x.source for x in tuned} == {
+        "int4_tune.probe",
+        "export.ExportRequest.int4_tuned_problem",
+        "recipes.tuned_int4_problem",
+    }
+    said = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()
+    shown = said["grid"]["text"][c.LITERTLM]["conditions"]
+    assert {x.get("precision") for x in shown} == {"int4-tuned"}
+
+
+@pytest.mark.parametrize(
+    ("hub_id", "config", "kind"),
+    [
+        ("someone/my-policy", config_of("lerobot/smolvla_libero"), "robot"),
+        ("someone/whisper-ft", {"model_type": "whisper"}, "stt"),
+        ("BAAI/bge-small-en-v1.5", config_of("BAAI/bge-small-en-v1.5"), "embedding"),
+        ("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B"), "llm"),
+    ],
+)
+def test_the_kind_is_the_commands_routing(hub_id, config, kind):
+    assert c.kind_of(hub_id, config) == kind
+
+
+@pytest.mark.parametrize(
+    ("hub_id", "config", "kind"),
+    [
+        # A config both a policy and Whisper takes the policy path, as `cli` asks it first.
+        ("someone/x", {**config_of("lerobot/smolvla_libero"), "model_type": "whisper"}, "robot"),
+        # An embedding id with a Whisper config is Whisper: the config is asked before the id.
+        ("BAAI/bge-small-en-v1.5", {"model_type": "whisper"}, "stt"),
+        ("BAAI/bge-small-en-v1.5", config_of("lerobot/smolvla_libero"), "robot"),
+    ],
+)
+def test_the_routing_predicates_are_asked_in_the_commands_order(hub_id, config, kind):
+    assert c.kind_of(hub_id, config) == kind
+
+
+def _resolves(source: str) -> bool:
+    import importlib
+
+    module, _, rest = source.partition(".")
+    found: Any = importlib.import_module(f"litetune.{module}")
+    for name in rest.split("."):
+        if not hasattr(found, name):
+            return False
+        found = getattr(found, name)
+    return True
+
+
+def test_every_condition_names_the_code_that_decides_it():
+    sources = {
+        condition.source
+        for hub_id in REVISIONS
+        for cap in [c.of(hub_id, config_of(hub_id))]
+        for row in cap.grid.values()
+        for cell in row.values()
+        for condition in cell.conditions
+    } | {
+        condition.source
+        for hub_id in REVISIONS
+        for cap in [c.of(hub_id, config_of(hub_id))]
+        if cap.lora_file is not None
+        for condition in cap.lora_file.conditions
+    }
+    assert "models.ModelRules.lora_mlp_refused" in sources
+    assert [s for s in sources if not _resolves(s)] == []
+
+
+@pytest.mark.parametrize("hub_id", ["google/gemma-4-E2B-it", "Qwen/Qwen3.5-0.8B"])
+def test_a_blocked_family_with_towers_gets_the_same_reason_from_grid_and_command(hub_id):
+    config = config_of(hub_id)
+    cell = c.of(hub_id, config).grid[c.TEXT][c.NPU_QUALCOMM]
+    family = models.identify_name(hub_id).family
+    said = llm_npu.request_problem(
+        ("SM8750",),
+        1024,
+        family=family,
+        identity=hub_id,
+        decision=False,
+        takes=inputs.takes(config),
+    )
+    assert inputs.takes(config) != (c.TEXT,)
+    assert (cell.status, cell.reason) == ("refused", said)
+
+
+def test_an_onnx_refusal_says_its_kind_itself():
+    assert onnx_convert.family_verdict("gemma-4", "google/gemma-4-26B-A4B-it").kind == "refused"
+    assert onnx_convert.family_verdict("qwen-3", "Qwen/Qwen3-8B").kind == "not_built"
+    assert onnx_convert.family_verdict("qwen-3", "Qwen/Qwen3-0.6B") is None
+    assert llm_npu.family_verdict("functiongemma", "google/functiongemma-270m-it").kind == (
+        "refused"
+    )
+    assert llm_npu.family_verdict("gemma-3-text", "google/gemma-3-1b-it").kind == "not_built"
+
+
+def test_an_exported_embedding_family_s_npu_is_a_flag_its_convert_does_not_read():
+    bge = c.of("BAAI/bge-small-en-v1.5", config_of("BAAI/bge-small-en-v1.5"))
+    from litetune import embedding_models
+
+    assert ("npu", "--npu") in embedding_models.ENCODER_EXPORT_UNREAD_FLAGS
+    for stage in c.NPU_STAGES:
+        assert "ENCODER_EXPORT_UNREAD_FLAGS" in bge.grid[c.TEXT][stage].reason
+
+
+def test_a_tower_section_that_is_not_an_object_is_no_tower():
+    assert c.takes({"model_type": "qwen3", "vision_config": True, "audio_config": "x"}) == (c.TEXT,)
+
+
+# Families of `models.RULES` that name no checkpoint of their own, and why.
+RULE_FAMILIES_WITHOUT_A_CHECKPOINT = {
+    # The rule for a Gemma 4 size litetune has no own rule for (26B-A4B and the like).
+    "gemma-4",
+    # Matches a config alone, where the name cannot tell Gemma 3 from FunctionGemma.
+    "gemma3-text-unidentified",
+}
+
+
+def test_every_family_the_code_holds_has_a_snapshot():
+    snapshot_families = set()
+    for hub_id in REVISIONS:
+        rules = models.identify_name(hub_id)
+        if rules is not None:
+            snapshot_families.add(rules.family)
+    missing = {r.family for r in models.RULES} - snapshot_families
+    assert missing == RULE_FAMILIES_WITHOUT_A_CHECKPOINT
+    from litetune import embedding_models, stt_dataset, vla_dataset
+
+    assert {f.model for f in embedding_models.FAMILIES} <= set(REVISIONS)
+    assert set(stt_dataset.MODELS) <= set(REVISIONS)
+    for policy in vla_dataset.POLICY_TYPES:
+        assert any(config_of(h).get("type") == policy for h in REVISIONS), policy
+    # The pinned revisions are the code's where the code pins one.
+    for family in embedding_models.FAMILIES:
+        assert REVISIONS[family.model] == family.revision
+    for model, revision in stt_dataset.MODELS.items():
+        assert REVISIONS[model] == revision

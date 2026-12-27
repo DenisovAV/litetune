@@ -44,6 +44,7 @@ from pathlib import Path, PurePath
 from types import MappingProxyType
 from typing import Any, Final
 
+from litetune import inputs
 from litetune.llm_images import PictureSpec
 
 # mobius v0.2.0's tag (git only: PyPI's mobius-onnx stops at 0.1.0, read 2026-12-24).
@@ -160,13 +161,13 @@ def config_refusal(config: Mapping[str, Any], exporter: MobiusPath) -> str | Non
     it, or None: it takes pictures (`vision_config`), it takes audio exactly where its spec says
     (`audio_config`), and its audio tower has the shape mobius builds (`AUDIO_FIXED`)."""
     name = exporter.spec.model
-    if not isinstance(config.get("vision_config"), Mapping):
+    if not inputs.has_vision(config):
         return (
             f"the checkpoint is taken for {name}, which takes pictures, and its config.json has "
             "no vision_config"
         )
     audio = config.get("audio_config")
-    if exporter.takes_audio != isinstance(audio, Mapping):
+    if exporter.takes_audio != inputs.has_audio(config):
         return (
             f"the checkpoint is taken for {name}, which "
             + ("takes audio clips" if exporter.takes_audio else "takes no audio clips")
