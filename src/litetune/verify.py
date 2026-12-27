@@ -2966,6 +2966,9 @@ def _verify_artifact(
         media = llm_video.split_media_for(request.reference)
         split = load_split(request.data, limit=request.limit, media=media)
         unheard = 0 if "audio" in media else llm_audio.audio_rows_in(request.data)
+        # As for a clip: a reference without a video spec reads no row's video, so a split
+        # with one is refused, not scored as the rows' text (`tune` refuses it alike).
+        unseen = 0 if "video" in media else llm_video.video_rows_in(request.data)
         sink.append(
             Check.failed(
                 "held-out data",
@@ -2976,6 +2979,12 @@ def _verify_artifact(
                 observed={"data": str(request.data), "rows": unheard},
             )
             if unheard
+            else Check.failed(
+                "held-out data",
+                llm_video.unseen_videos(request.reference, unseen, "measure"),
+                observed={"data": str(request.data), "rows": unseen},
+            )
+            if unseen
             else Check.passed(
                 "held-out data",
                 f"{split.n} examples ({len(split.labelled)} labelled), content {split.id}",

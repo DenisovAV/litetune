@@ -107,7 +107,8 @@ def test_a_video_split_is_read_into_each_rows_video(tmp_path):
 
 def test_a_video_split_for_a_model_without_a_video_spec_is_not_read_as_video(tmp_path):
     # Pictures alone are read for it: a row's video is not a medium there, and its rows read
-    # as text, which `verify` refuses for a reference that cannot take them.
+    # as text, which `verify` refuses for such a reference
+    # (`test_verify_refuses_video_rows_for_a_reference_without_a_video_spec`).
     split = load_split(_split(tmp_path))
     assert split.videos is None and split.images is None
 
@@ -180,8 +181,16 @@ def test_a_frame_changed_after_prepare_is_not_sent(tmp_path):
 
 
 class _Conversation:
+    # The tokens in the conversation's KV cache once its turn is done (`token_count`,
+    # litert_lm/interfaces.py:908-911 at 0.21.0): a turn well inside the bundle's cache.
+    used = 4500
+
     def __init__(self, sent: list[Any]) -> None:
         self.sent = sent
+
+    @property
+    def token_count(self) -> int:
+        return self.used
 
     def __enter__(self):
         return self
@@ -267,6 +276,31 @@ def test_the_driver_sends_each_video_row_its_frames_and_the_bundles_max_num_toke
     assert json.loads(report.read_text())["max_num_tokens"] == 8192
     rows = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     assert rows == [{"index": 0, "text": "the cube"}, {"index": 1, "text": "the cube"}]
+
+
+@pytest.mark.parametrize("used", [8192, 8300])
+def test_a_video_row_whose_turn_filled_the_bundles_cache_is_that_rows_error(
+    tmp_path, monkeypatch, used
+):
+    # LiteRT-LM ends a decode at a full cache as at a stop token and says nothing: the cut
+    # answer is not scored, the row is refused naming its tokens and the limit.
+    entries = [_entry(tmp_path, 3, seed=1), _entry(tmp_path, 2, seed=2)]
+    namespace, spec, _, _, _ = _driver(monkeypatch, tmp_path, entries)
+    monkeypatch.setattr(_Conversation, "used", used)
+    namespace["main"](str(spec))
+    rows = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
+    assert [r["index"] for r in rows] == [0, 1]
+    assert all("text" not in r for r in rows)
+    assert f"holds {used} tokens of the max_num_tokens 8192" in rows[0]["error"]
+    assert "its answer was cut and is not scored" in rows[0]["error"]
+
+
+def test_a_video_row_one_token_inside_the_cache_is_scored(tmp_path, monkeypatch):
+    namespace, spec, _, _, _ = _driver(monkeypatch, tmp_path, [_entry(tmp_path)])
+    monkeypatch.setattr(_Conversation, "used", 8191)
+    namespace["main"](str(spec))
+    rows = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
+    assert rows == [{"index": 0, "text": "the cube"}]
 
 
 def test_a_picture_split_gives_the_engine_no_max_num_tokens(tmp_path, monkeypatch):
@@ -706,3 +740,33 @@ def test_an_onnx_folder_is_sent_a_video_only_where_its_record_takes_the_frames()
     assert "the models litetune trains on video" in str(
         _onnx_frames_refusal(_onnx_folder({"vision_batch": 64, "max_frames": 64}), other)
     )
+
+
+@pytest.mark.parametrize(
+    ("reference", "reason"),
+    [
+        ("google/gemma-4-E2B-it", None),
+        ("Qwen/Qwen3-0.6B", None),
+        ("HuggingFaceTB/SmolLM2-135M-Instruct", None),
+        ("Qwen/Qwen3.5-0.8B", "takes a video as pairs of frames"),
+    ],
+    ids=["gemma-4", "qwen3", "text", "qwen-3.5"],
+)
+def test_verify_refuses_video_rows_for_a_reference_without_a_video_spec(
+    tmp_path, reference, reason
+):
+    # Its split is read without the rows' videos (`llm_video.split_media_for`), so they would
+    # be scored as their text: refused before anything runs, as `tune` refuses them.
+    result = run_verify(_request(tmp_path, reference=reference), backends=_pair())
+    assert result.status is Status.ERROR
+    held = _check(result, "held-out data")
+    assert held["outcome"] == Outcome.FAILED.value
+    assert held["observed"]["rows"] == 12
+    said = held["detail"]
+    assert said.startswith(f"12 of the rows carry a video, and {reference} is not {SMOL}")
+    assert "the rows would measure answers to videos the model never sees" in said
+    if reason is None:
+        assert "does not train it on video" not in said
+    else:
+        assert f"litetune does not train it on video, since Qwen 3.5 {reason}" in said
+    assert VIDEOS_CHECK not in {c["name"] for c in result.manifest["checks"]}

@@ -3077,6 +3077,33 @@ if __name__ == "__main__":
 )
 
 
+# The driver's reading of a bundle's LlmMetadata `max_num_tokens`, kept apart so that `bundle`
+# runs the same source on the file it bundles (`bundle.bundle_max_num_tokens`).
+BUNDLE_MAX_NUM_TOKENS_SOURCE = r'''
+def bundle_max_num_tokens(path):
+    """The `max_num_tokens` a bundle's LlmMetadata declares, as `export` reads it back; None
+    where the bundle has no LlmMetadata or declares none."""
+    import io
+
+    from litert_lm_builder import litertlm_peek
+    from litert_lm_builder.runtime.proto import llm_metadata_pb2
+
+    header = litertlm_peek.read_litertlm_header(path, io.StringIO())
+    listed = header.SectionMetadata()
+    for index in range(listed.ObjectsLength() if listed else 0):
+        section = listed.Objects(index)
+        if section.DataType() != litertlm_peek.schema.AnySectionDataType.LlmMetadataProto:
+            continue
+        with open(path, "rb") as handle:
+            handle.seek(section.BeginOffset())
+            data = handle.read(section.EndOffset() - section.BeginOffset())
+        meta = llm_metadata_pb2.LlmMetadata()
+        meta.ParseFromString(data)
+        return int(meta.max_num_tokens) or None
+    return None
+'''
+
+
 _LITERTLM_GENERATE_SCRIPT = (
     r'''
 """Generation for one split through litert-lm's Python API.
@@ -3250,29 +3277,9 @@ def bundle_sampler(path):
                 "temperature": float(params.temperature)}
     return None
 
-
-def bundle_max_num_tokens(path):
-    """The `max_num_tokens` a bundle's LlmMetadata declares, as `export` reads it back; None
-    where the bundle has no LlmMetadata or declares none."""
-    import io
-
-    from litert_lm_builder import litertlm_peek
-    from litert_lm_builder.runtime.proto import llm_metadata_pb2
-
-    header = litertlm_peek.read_litertlm_header(path, io.StringIO())
-    listed = header.SectionMetadata()
-    for index in range(listed.ObjectsLength() if listed else 0):
-        section = listed.Objects(index)
-        if section.DataType() != litertlm_peek.schema.AnySectionDataType.LlmMetadataProto:
-            continue
-        with open(path, "rb") as handle:
-            handle.seek(section.BeginOffset())
-            data = handle.read(section.EndOffset() - section.BeginOffset())
-        meta = llm_metadata_pb2.LlmMetadata()
-        meta.ParseFromString(data)
-        return int(meta.max_num_tokens) or None
-    return None
-
+'''
+    + BUNDLE_MAX_NUM_TOKENS_SOURCE
+    + r'''
 
 def video_tokens(spec):
     """The spec with `max_num_tokens` set to the bundle's own where any row carries a video.
@@ -3353,14 +3360,36 @@ def constrained_conversation(schema):
     return opened, checked, litert_lm.ResponseFormat.json(schema)
 
 
+def cache_filled(runner, index, cache):
+    """Refuse a row's turn that ended with the conversation's cache full: `cache` is the
+    `max_num_tokens` the engine was given (`video_tokens`), and LiteRT-LM 0.21.0 ends a decode
+    there as it ends one at a stop token (`ShouldStop`, runtime/core/tasks.cc:155-157), the
+    stream saying nothing of it. Its answer was cut where the cache ran out, and the reference,
+    which has no such cache, was not; scored, the cut would read as conversion cost. A
+    conversation's `token_count` is the tokens in its KV cache, prefill and decode
+    (python/litert_lm/interfaces.py:908-911)."""
+    if not cache:
+        return
+    used = int(runner.token_count)
+    if used >= int(cache):
+        raise ValueError(
+            "prompt %d with its video filled the bundle's cache: the conversation holds %d "
+            "tokens of the max_num_tokens %d the engine was given, and LiteRT-LM ends a turn "
+            "there without saying so (runtime/core/tasks.cc:155-157), so its answer was cut "
+            "and is not scored. Ask about a shorter clip, or verify with a smaller --max-tokens"
+            % (index, used, int(cache))
+        )
+
+
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None, max_tokens=None, thinking=None,
+    schema=None, max_tokens=None, thinking=None, cache=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
     it has one, with `lora` (`lora_kwargs`) on its conversation or session, `thinking`
     (`thinking_kwargs`) on its conversation, and constrained to `schema`
-    (`constrained_conversation`) when one is given."""
+    (`constrained_conversation`) when one is given. A row with a video whose turn filled the
+    engine's `cache` is that row's error (`cache_filled`)."""
     lora = lora or {}
     thinking = thinking or {}
     # A runner per prompt, not one per split. A conversation keeps
@@ -3405,11 +3434,15 @@ def score_one(
                 ) as runner:
                     runner.constrained_decoding_config = checked
                     text = text_from_conversation(runner, message, response_format)
+                    if is_video(picture):
+                        cache_filled(runner, index, cache)
             else:
                 with engine.create_conversation(
                     sampler_config=sampler_for(sampler), **lora, **thinking
                 ) as runner:
                     text = text_from_conversation(runner, message)
+                    if is_video(picture):
+                        cache_filled(runner, index, cache)
         elif schema is not None:
             # The parent never asks this (`LiteRtLmBackend.generate`): a
             # session has no response format to constrain.
@@ -3554,7 +3587,7 @@ def main(spec_path):
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
                         clips[index], lora, schema, spec.get("max_output_tokens"),
-                        thinking=thinking,
+                        thinking=thinking, cache=spec.get("max_num_tokens"),
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3575,7 +3608,7 @@ def main(spec_path):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
                     clips[index], lora, schema, spec.get("max_output_tokens"),
-                    thinking=thinking,
+                    thinking=thinking, cache=spec.get("max_num_tokens"),
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing

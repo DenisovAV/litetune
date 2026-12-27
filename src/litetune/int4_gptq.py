@@ -478,6 +478,29 @@ def audio_rows_problem(model: str, source: CalibrationSource) -> str | None:
     return None
 
 
+def unseen_video_problem(
+    model: str, source: CalibrationSource, base_model: str | None = None
+) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model` where it was not
+    trained on pictures (`checkpoint_pictures` is None, so `picture_rows_problem` does not read
+    them): any of them carries a video, which a text or audio checkpoint's rows are rendered
+    without, so its int4 would be fitted to their text alone. None for rows the model writes
+    itself and for rows without one. `base_model` is `--base-model`."""
+    from litetune import llm_video
+
+    if source.path is None:
+        return None
+    try:
+        unseen = llm_video.video_rows_in(source.path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the calibration rows ({source.detail}) could not be read for videos: {exc}"
+    if not unseen:
+        return None
+    return f"the calibration rows ({source.detail}): " + llm_video.unseen_videos(
+        base_model or model, unseen, "fit its int4 to"
+    )
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
     """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
 
@@ -1035,6 +1058,13 @@ def run_gptq(
         if problem is not None:
             return unfinished(problem, source)
         may_generate = False
+    if pictures is None:
+        # A checkpoint trained on pictures has its rows' videos read by `picture_rows_problem`;
+        # any other renders a row's text alone, so a row with a video is refused, not
+        # calibrated on as its text.
+        problem = unseen_video_problem(trained, source, base_model)
+        if problem is not None:
+            return unfinished(problem, source)
     fields: dict[str, Any] = {
         "source": source,
         "rendering": rendering,

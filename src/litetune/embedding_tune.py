@@ -1728,6 +1728,7 @@ def read_image_split(path: Path, decision: Decision, what: str) -> list[Labelled
     if not path.is_file():
         raise EmbeddingTuneError(f"the {what} split {path} does not exist")
     refuse_audio_rows(path, what)
+    refuse_video_rows(path, what)
     try:
         objects = read_objects(path, images=True)
     except PrepareError as exc:
@@ -2650,6 +2651,22 @@ def refuse_audio_rows(path: Path, what: str) -> None:
         )
 
 
+def refuse_video_rows(path: Path, what: str) -> None:
+    """An embedding model sees no video: a split with a row that gives one is refused, for `tune`
+    and for `verify`, as `refuse_audio_rows` refuses a clip, not embedded as its text."""
+    from litetune.llm_video import video_rows_in
+
+    try:
+        unseen = video_rows_in(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EmbeddingTuneError(f"the {what} split {path} could not be read: {exc}") from exc
+    if unseen:
+        raise EmbeddingTuneError(
+            f"{unseen} row(s) of the {what} split {path} carry a 'video', and no embedding "
+            "model litetune tunes sees a video; drop the 'video' from those rows"
+        )
+
+
 def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]:
     if not path.is_file():
         raise EmbeddingTuneError(f"the {what} split {path} does not exist")
@@ -2658,6 +2675,7 @@ def _read_split(path: Path, decision: Decision, what: str) -> list[LabelledText]
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
     refuse_audio_rows(path, what)
+    refuse_video_rows(path, what)
     states = states_of(rows, decision, path)
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")
