@@ -45,7 +45,6 @@ import math
 import os
 import re
 import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1100,6 +1099,19 @@ MPS_DTYPE_SOURCE = (
     "default for mps: float32, the dtype the float reference loads at; only that default has "
     "had a guarded MPS training run, and neither dtype has an MPS quality result"
 )
+# A base held in 4 bits on mps trains in what it does on CUDA, where the 4-bit path
+# was measured: bfloat16, the dtype its layers compute in (`quantized_base.QUANTIZATION`)
+# and the merged checkpoint is written in.
+QUANTIZED_MPS_DTYPE_SOURCE = (
+    "default for a base held in 4 bits on mps: bfloat16, the dtype its 4-bit layers compute "
+    "in, as on CUDA"
+)
+# A base `auto` found too large for mps in float32 and not in bfloat16
+# (`quantized_base._lighter_plain`): bfloat16, the dtype a LoRA on mps was measured in.
+LIGHTER_MPS_DTYPE_SOURCE = (
+    "default on mps for a base whose float32 weights do not fit Metal's recommended working "
+    "set and whose bfloat16 ones do: bfloat16, rather than 4 bits"
+)
 
 # Keep `batch_size` as the optimiser batch -- and therefore keep the recipe's
 # update count and learning-rate meaning -- but feed that batch through MPS
@@ -1134,16 +1146,24 @@ class DtypeDecision:
         return {"dtype": self.dtype, "source": self.source}
 
 
-def decide_dtype(declared: str | None, device: str | None) -> DtypeDecision:
+def decide_dtype(
+    declared: str | None, device: str | None, quantized: bool = False, lighter: bool = False
+) -> DtypeDecision:
     """The declared dtype, or the default for `device`. Pure.
 
     `device` is what the parent established before the run: the probe's
     answer, or `LITETUNE_DEVICE`'s. `None` -- no device established -- takes
     the general default, because the script's own fallback then picks cuda or
-    the CPU and never mps.
+    the CPU and never mps. `quantized`: the base is held in 4 bits, which on mps
+    takes bfloat16 as on CUDA rather than mps's float32. `lighter`: the base does
+    not fit mps in float32 and does in bfloat16 (`quantized_base._lighter_plain`).
     """
     if declared is not None:
         return DtypeDecision(declared, "declared")
+    if device == "mps" and quantized:
+        return DtypeDecision(COMPUTE_DTYPE, QUANTIZED_MPS_DTYPE_SOURCE)
+    if device == "mps" and lighter:
+        return DtypeDecision(COMPUTE_DTYPE, LIGHTER_MPS_DTYPE_SOURCE)
     if device == "mps":
         return DtypeDecision(MPS_DEFAULT_DTYPE, MPS_DTYPE_SOURCE)
     return DtypeDecision(DEFAULT_DTYPE, "default")
@@ -4804,10 +4824,20 @@ def _cuda_oom_advice(
     )
 
 
-def _mps_advice(stderr: str, memory: devices.MpsMemory | None) -> str:
-    """ " (what to do)" for an MPS ending in `stderr`, or "" for any other ending."""
+def _mps_advice(
+    stderr: str,
+    memory: devices.MpsMemory | None,
+    cpu_helps: bool = True,
+    quantized_base: QuantizedBaseDecision | None = None,
+) -> str:
+    """ " (what to do)" for an MPS ending in `stderr`, or "" for any other ending.
+
+    `cpu_helps` False: the base was held in 4 bits, and the CPU is not offered. A run
+    whose base could have gone into 4 bits and did not is offered them, as on CUDA
+    (`out_of_memory_advice`)."""
     if _MPS_OOM_RE.search(stderr or ""):
-        return f" ({devices.mps_oom_advice(memory)})"
+        four_bits = out_of_memory_advice(quantized_base)
+        return f" ({devices.mps_oom_advice(memory, cpu_helps=cpu_helps)}{four_bits})"
     if _MPS_DEVICE_FACT_RE.search(stderr or ""):
         return f" ({MPS_DEVICE_ADVICE})"
     return ""
@@ -5398,12 +5428,37 @@ def _provisioned(request: TuneRequest, result: TuneResult, events: EventStream) 
     return True
 
 
-def _needs_cuda(device: str | None) -> Check:
+def _needs_a_gpu(device: str | None) -> Check:
     return Check.unchecked(
         QUANTIZED_BASE_CHECK,
-        f"training was not attempted: {QUANTIZED_BASE_FLAG} nf4 needs CUDA, and this run's device "
-        f"is {device or 'not established'}",
+        f"training was not attempted: {QUANTIZED_BASE_FLAG} nf4 needs CUDA or Apple's GPU (mps), "
+        f"and this run's device is {device or 'not established'}",
         observed={"asked": NF4, "device": device},
+    )
+
+
+def _four_bits_past_the_budget(decision: QuantizedBaseDecision | None, budget: int) -> str | None:
+    """Said before anything is downloaded: a 4-bit base larger than the budget litetune gave
+    this run on mps, from the memory the Mac had available, not Metal's whole working set."""
+    if decision is None or not decision.quantized or decision.size is None:
+        return None
+    needed = decision.size.needed_in_nf4
+    if needed <= budget:
+        return None
+    return (
+        f"the base in 4 bits needs about {needed / 2**30:.1f} GiB on the GPU, and this run was "
+        f"given {budget / 2**30:.1f} GiB, from the memory this Mac had available when it "
+        "started: it may run out of memory. Quit what is holding memory and run again"
+    )
+
+
+def _no_pictures_in_4_bits_here() -> Check:
+    return Check.unchecked(
+        QUANTIZED_BASE_CHECK,
+        f"training was not attempted: {QUANTIZED_BASE_FLAG} nf4 on rows with a picture needs "
+        "CUDA. On a Mac's GPU a picture checkpoint's base is not held in 4 bits: leave "
+        f"{QUANTIZED_BASE_FLAG} out to train it as it loads",
+        observed={"asked": NF4, "pictures": True},
     )
 
 
@@ -5428,19 +5483,29 @@ def _decide_quantized_base(
 ) -> Check | None:
     """Settle `result.quantized_base` before anything is downloaded, or say why the run stops.
 
-    Asked only of a LoRA run on text that will be merged, on CUDA, in the dtype the
-    4-bit path computes in: everywhere else the run is what it was before this.
+    Asked only of a LoRA run on text or pictures that will be merged, on CUDA or mps, in
+    the dtype the 4-bit path computes in or mps's own default: everywhere else the run is
+    what it was before this. Against the dtype the run would otherwise train in, which on mps
+    is float32 unless declared (`decide_dtype`).
     """
     asked = request.quantized_base
-    if asked == NF4 and device != "cuda":
-        return _needs_cuda(device)
-    if device != "cuda" or not _may_go_into_4_bits(request, audio=audio):
+    if asked == NF4 and device not in ACCELERATORS:
+        return _needs_a_gpu(device)
+    if device not in ACCELERATORS or not _may_go_into_4_bits(request, audio=audio):
         return None
+    if device == "mps" and request.trains_pictures:
+        # Pictures on a 4-bit base are CUDA's: on mps neither a picture run's 4-bit
+        # load nor its tower handling has run. `auto` loads such a base as before.
+        return _no_pictures_in_4_bits_here() if asked == NF4 else None
     size, unknown = (
         (None, "") if asked == NONE else read_size(request.env, request.model, request.revision)
     )
     resumed = _resumed_in_4_bits(request)
-    decision = decide(asked, size, unknown, resumed)
+    plain = decide_dtype(request.dtype, device).dtype
+    if resumed is False and request.dtype is None:
+        # The base the checkpoint trained on, read from it, never decided afresh.
+        plain = _resumed_dtype(request) or plain
+    decision = decide(asked, size, unknown, resumed, plain)
     result.quantized_base = decision
     if decision.refusal is not None:
         return Check.unchecked(
@@ -5488,6 +5553,20 @@ def _resumed_in_4_bits(request: TuneRequest) -> bool | None:
     except CheckpointError:
         return None
     return None if saved is None else bool((saved.manifest.get("spec") or {}).get("quantization"))
+
+
+def _resumed_dtype(request: TuneRequest) -> str | None:
+    """The dtype the checkpoint a `--resume` run continues trained in, from its manifest;
+    `None` without one. What `tune` would choose afresh is not what it trained in: on mps
+    `auto` may have held a float32-sized base in bfloat16 (`quantized_base._lighter_plain`)."""
+    if not request.resume:
+        return None
+    try:
+        saved = read_checkpoint(request.checkpoint_dir)
+    except CheckpointError:
+        return None
+    dtype = None if saved is None else (saved.manifest.get("spec") or {}).get("dtype")
+    return dtype if isinstance(dtype, str) else None
 
 
 def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
@@ -5877,18 +5956,14 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                     observed={"asked": NF4},
                 ),
             )
-        if setting == "cpu" or sys.platform == "darwin":
-            # Before the environment is built: no environment makes this device CUDA, and
-            # on macOS there is no bitsandbytes to install in one.
-            return _refused(
-                result, events, _needs_cuda("cpu" if setting == "cpu" else "mps or the CPU")
-            )
+        if setting == "cpu":
+            # Before the environment is built: no environment makes this device a GPU.
+            return _refused(result, events, _needs_a_gpu("cpu"))
         request = replace(request, env=qlora_env)
         result.request = request
     elif (
         request.quantized_base == AUTO
         and setting != "cpu"
-        and sys.platform != "darwin"
         and _may_go_into_4_bits(request, audio=clips is not None)
         and _resumed_in_4_bits(request)
     ):
@@ -6048,6 +6123,10 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
             events.stage_finished(result.outcome.value, attempted=False)
             return result
         child_env = result.mps_memory.child_env
+        tight = _four_bits_past_the_budget(result.quantized_base, result.mps_memory.budget)
+        if tight is not None:
+            result.limitation(tight)
+            events.note(tight)
         # What the memory policy says a report must carry: the operator's
         # settings that change what `device: mps` can be read as, the pressure
         # level at warn, and a margin narrower than the full headroom.
@@ -6075,7 +6154,10 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     # CPU cannot continue it (`load_checkpoint` refuses another device), nor
     # may a retry's cleanup touch a checkpoint the attempt did not write.
     # `_train` says so if it runs out of memory.
-    if device == "mps" and not request.resume:
+    # Nor a run whose base is held in 4 bits: litetune has not run bitsandbytes' 4-bit
+    # layers on the CPU, and the retry would be that run.
+    quantized = result.quantized_base is not None and result.quantized_base.quantized
+    if device == "mps" and not request.resume and not quantized:
         linked = [d for d in _attempt_dirs(request) if d.is_symlink()]
         if not linked:
             try:
@@ -6328,10 +6410,16 @@ def _train(
     # Decided here, once the device is known and nothing is left to refuse
     # the run before it starts: the dtype's limitations describe a run that
     # trains, and a run refused on mps above does not.
-    dtype = dtype_decision or decide_dtype(request.dtype, device)
+    quantized = result.quantized_base is not None and result.quantized_base.quantized
+    lighter = (
+        result.quantized_base is not None
+        and not quantized
+        and result.quantized_base.plain_dtype == COMPUTE_DTYPE
+    )
+    dtype = dtype_decision or decide_dtype(request.dtype, device, quantized, lighter)
     result.dtype = dtype
     _dtype_limitations(result, dtype)
-    if dtype.source == MPS_DTYPE_SOURCE:
+    if dtype.source in (MPS_DTYPE_SOURCE, LIGHTER_MPS_DTYPE_SOURCE):
         events.note(f"training in {dtype.dtype} on mps: {dtype.source}", dtype=dtype.dtype)
 
     micro_batch = micro_batch_decision or decide_micro_batch_size(
@@ -6402,7 +6490,7 @@ def _train(
                 if request.trains_pictures
                 else QUANTIZATION
             )
-            if result.quantized_base is not None and result.quantized_base.quantized
+            if quantized
             else None
         ),
     )
@@ -6733,6 +6821,13 @@ def _train(
                 "and a run on the CPU cannot continue it. Nothing was removed: the checkpoint is "
                 "kept for another --resume on mps"
             )
+        four_bits = result.quantized_base is not None and result.quantized_base.quantized
+        if four_bits and device == "mps" and _MPS_OOM_RE.search(result.stderr):
+            result.limitation(
+                "training on mps ran out of memory and was not run again on the CPU: the base "
+                "was held in 4 bits, which litetune does not run on the CPU, and on the CPU "
+                "`auto` would load the whole base unquantized, without asking whether it fits"
+            )
         if retry_from is not None and device == "mps" and _MPS_OOM_RE.search(result.stderr):
             # Out of memory on mps, and the caller runs it again on the CPU:
             # first what this attempt wrote goes, so the CPU run's checkpoint
@@ -6766,9 +6861,9 @@ def _train(
                     dtype=dtype,
                     micro_batch=micro_batch,
                 )
-        advice = _mps_advice(result.stderr, result.mps_memory) or _cuda_oom_advice(
-            result.stderr, request, micro_batch.size, result.quantized_base
-        )
+        advice = _mps_advice(
+            result.stderr, result.mps_memory, not four_bits, result.quantized_base
+        ) or _cuda_oom_advice(result.stderr, request, micro_batch.size, result.quantized_base)
         accelerator = Check.unchecked(
             TRAINING_CHECK,
             f"training exited {proc.returncode} on a machine failure "

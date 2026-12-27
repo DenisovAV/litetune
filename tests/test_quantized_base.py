@@ -42,12 +42,24 @@ from litetune.quantized_base import (
     decide,
     read_size,
 )
-from litetune.tune import TuneError, run_tune
+from litetune.tune import (
+    LIGHTER_MPS_DTYPE_SOURCE,
+    QUANTIZED_MPS_DTYPE_SOURCE,
+    TuneError,
+    run_tune,
+)
 
 # An A100 40GB's memory, as torch reported it to the 31B run of 2026-12-19.
 A100_40GB = 42_404_806_656
 A100_80GB = 2 * A100_40GB
 GIB = 2**30
+# `torch.mps.recommended_max_memory()` on a 64 GiB Mac mini, torch 2.15.0 (2026-12-26).
+MAC_64GB = 55_662_788_608
+
+
+def mac(linear: float, other: float, largest: float, gpu: int = MAC_64GB, **kwargs) -> BaseSize:
+    """A base as the probe reads it on Apple's GPU: `gpu` is Metal's recommended set."""
+    return BaseSize(int(linear), int(other), int(largest), gpu, gpu="mps", **kwargs)
 
 
 def size(linear: float, other: float, largest: float, gpu: int = A100_40GB, **kwargs) -> BaseSize:
@@ -94,6 +106,108 @@ def test_what_4_bits_need_is_what_torch_had_allocated_when_training_began():
     """9.15 GiB on Qwen3-8B and 22.34 on Gemma 4 31B (2026-12-18)."""
     assert size(*QWEN3_8B).needed_in_nf4 / GIB == pytest.approx(9.15, abs=0.03)
     assert size(*GEMMA4_31B).needed_in_nf4 / GIB == pytest.approx(22.34, abs=0.04)
+
+
+def test_on_mps_nf4_that_does_not_fit_is_told_what_does():
+    """Mostly embeddings: fits in bfloat16 and in neither float32 nor 4 bits, whose
+    embeddings are held in float32. The refusal is about the run's own dtype."""
+    decision = decide("nf4", mac(*GEMMA4_E2B, 14 * GIB), plain_dtype="float32")
+    assert decision.refusal is not None
+    assert decision.refusal.endswith("Train on a GPU with more memory, or a smaller base")
+    # CUDA, where the run trains in bfloat16, which fits: leave nf4 out.
+    on_cuda = decide("nf4", size(*GEMMA4_E2B, 14 * GIB))
+    assert on_cuda.refusal.endswith("It fits in bfloat16: leave --quantized-base nf4 out")
+
+
+def test_training_in_4_bits_holds_the_largest_layer_dequantized_besides():
+    """Each 4-bit layer is dequantized to a whole bfloat16 weight for its matmul, one at a
+    time, on CUDA and mps alike: the largest one is counted once, not the sum."""
+    # A base whose step, not its float32 conversion, is the larger need.
+    linear, other, largest = 3e9, 200e6, 100e6
+    widest = 5376 * 21504
+    without = size(linear, other, largest)
+    with_layer = size(linear, other, largest, largest_linear=widest)
+    held = linear * (4 + 0.127) / 8 + other * 4
+    assert without.needed_in_nf4 == int(held + GIB)
+    assert with_layer.needed_in_nf4 == int(held + GIB + widest * 2)
+    assert with_layer.as_dict()["needed_in_nf4"] == with_layer.needed_in_nf4
+    # On mps the layer is dequantized in PyTorch: a float32 lookup, a float32 product and the
+    # bfloat16 result, 10 bytes a parameter at once.
+    on_mac = mac(linear, other, largest, largest_linear=widest)
+    assert on_mac.needed_in_nf4 == int(held + GIB + widest * 10)
+    # Where the conversion of the largest unquantized tensor is the larger, it still decides.
+    big_other = size(linear, other, 1e9, largest_linear=widest)
+    assert big_other.needed_in_nf4 == int(held + 1e9 * 2)
+
+
+def test_on_mps_the_base_is_measured_in_the_dtype_the_run_would_train_in():
+    """mps trains in float32 unless declared: float32 if it fits Metal's working set, else
+    bfloat16 if that does, and 4 bits only when neither does."""
+    large = mac(*QWEN3_8B, 40 * GIB, ram_bytes=64 * GIB)
+    whole = decide("auto", large, plain_dtype="float32")
+    assert not whole.quantized and whole.plain_dtype == "float32"
+    assert whole.reason.startswith("float32 fits: its weights take 30.5 GiB in float32")
+    smaller = mac(*QWEN3_8B, 24 * GIB, ram_bytes=32 * GIB)
+    lighter = decide("auto", smaller, plain_dtype="float32")
+    assert not lighter.quantized and lighter.refusal is None
+    assert lighter.plain_dtype == "bfloat16" and lighter.as_dict()["base"] == "bfloat16"
+    assert lighter.reason == (
+        "float32 does not fit and bfloat16 does, so it is loaded in bfloat16, not in 4 bits: "
+        "its weights take 30.5 GiB in float32 and 15.3 GiB in bfloat16, and Metal recommends "
+        "at most 24.0 GiB for this Mac's GPU"
+    )
+    assert lighter.size.plain_dtype == "bfloat16"
+    # The float32 figure that decided it is on record beside the reason.
+    assert lighter.size.as_dict()["needed_in_float32"] == whole.size.plain_bytes + GIB
+    assert lighter.size.as_dict()["needed_in_float32"] > smaller.gpu_total_bytes
+    assert lighter.size.as_dict()["needed_plain"] == lighter.size.plain_bytes + GIB
+    # Asked for, 4 bits are still what was asked; and a 4-bit checkpoint resumes in them.
+    assert decide("nf4", smaller, plain_dtype="float32").quantized
+    assert decide("auto", smaller, resumed=True, plain_dtype="float32").quantized
+    smallest = mac(*QWEN3_8B, 16 * GIB, ram_bytes=32 * GIB)
+    in_float32 = decide("auto", smallest, plain_dtype="float32")
+    assert in_float32.quantized
+    assert in_float32.reason == (
+        "float32 does not fit: its weights take 30.5 GiB in float32 and Metal recommends at "
+        "most 16.0 GiB for this Mac's GPU"
+    )
+    assert in_float32.size.plain_dtype == "float32"
+    # CUDA's rule is unchanged: bfloat16 or 4 bits.
+    assert decide("auto", size(*QWEN3_8B, 16 * GIB)).quantized
+    # Declared bfloat16 fits the same Mac whole, and stays whole.
+    in_bfloat16 = decide("auto", smaller, plain_dtype="bfloat16")
+    assert not in_bfloat16.quantized
+    assert in_bfloat16.reason.startswith("bfloat16 fits: its weights take 15.3 GiB in bfloat16")
+
+
+def test_on_mps_a_base_kept_whole_is_recorded_in_its_own_dtype():
+    small = mac(*GEMMA3_270M, MAC_64GB)
+    decision = decide("auto", small, plain_dtype="float32")
+    assert decision.as_dict()["base"] == "float32"
+    assert decision.as_dict()["size"]["gpu"] == "mps"
+    assert decide("auto", None, "offline", plain_dtype="float32").reason.endswith(
+        "so it is loaded in float32"
+    )
+    resumed = decide("auto", None, resumed=False, plain_dtype="float32")
+    assert resumed.reason.endswith("a base held in float32")
+    # And nothing about CUDA's records changes.
+    assert decide("auto", size(*QWEN3_8B)).as_dict()["base"] == "bfloat16"
+
+
+def test_gemma_4_31b_goes_into_4_bits_on_a_64_gb_mac():
+    decision = decide("auto", mac(*GEMMA4_31B, MAC_64GB), "", None, "float32")
+    assert decision.quantized and decision.refusal is None
+    assert "116.5 GiB in float32" in decision.reason and "51.8 GiB" in decision.reason
+
+
+def test_out_of_memory_advice_on_mps_compares_with_the_runs_own_dtype():
+    """A base that 4 bits make larger than bfloat16 but smaller than float32."""
+    mostly_embeddings = mac(*GEMMA4_E2B, MAC_64GB)
+    in_bfloat16 = decide("auto", mostly_embeddings, plain_dtype="bfloat16")
+    assert quantized_base.out_of_memory_advice(in_bfloat16) == ""
+    in_float32 = decide("auto", mostly_embeddings, plain_dtype="float32")
+    assert not in_float32.quantized
+    assert "--quantized-base nf4" in quantized_base.out_of_memory_advice(in_float32)
 
 
 @pytest.mark.parametrize("asked", ["auto", "nf4"])
@@ -231,6 +345,13 @@ class cuda:
     def is_available(): return GPU is not None
     @staticmethod
     def get_device_properties(i): return type("P", (), {"total_memory": GPU})
+class backends:
+    class mps:
+        @staticmethod
+        def is_available(): return MPS is not None
+class mps:
+    @staticmethod
+    def recommended_max_memory(): return MPS
 """
 _STUB_TRANSFORMERS = r"""
 import sys, torch
@@ -289,10 +410,12 @@ class AutoHfQuantizer:
 class ProbeEnv:
     """Runs the probe with this interpreter over stand-ins for torch and transformers."""
 
-    def __init__(self, root: Path, gpu: int | None = A100_40GB):
+    def __init__(self, root: Path, gpu: int | None = A100_40GB, mps: int | None = None):
         self.stub = root / "stub"
         self.stub.mkdir(parents=True)
-        (self.stub / "torch.py").write_text(f"GPU = {gpu}\n{_STUB_TORCH}", encoding="utf-8")
+        (self.stub / "torch.py").write_text(
+            f"GPU = {gpu}\nMPS = {mps}\n{_STUB_TORCH}", encoding="utf-8"
+        )
         package = self.stub / "transformers"
         (package / "quantizers").mkdir(parents=True)
         (package / "__init__.py").write_text(_STUB_TRANSFORMERS, encoding="utf-8")
@@ -319,7 +442,10 @@ def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
     assert read.other_parameters == 800 + 8 + 5000 + 30 + 801
     assert read.expert_parameters == 5000
     assert read.largest_other == 5000
+    # The largest of those linear weights, which training dequantizes whole.
+    assert read.largest_linear == 128
     assert read.gpu_total_bytes == A100_40GB
+    assert read.gpu == "cuda"
     assert not read.quantized_already
     assert read.ram_bytes and read.ram_bytes > 2**30
 
@@ -346,7 +472,16 @@ def test_a_base_that_cannot_be_read_is_reported_by_the_errors_own_line(tmp_path)
 
 def test_a_gpu_the_environment_cannot_see_is_said_so(tmp_path):
     read, why = read_size(ProbeEnv(tmp_path, gpu=None), "org/model", None)
-    assert read is None and "no CUDA device" in why
+    assert read is None and "no CUDA device and no MPS" in why
+
+
+def test_on_a_mac_the_probe_reads_metals_recommended_working_set(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path, gpu=None, mps=MAC_64GB), "org/model", None)
+    assert why == ""
+    assert (read.gpu_total_bytes, read.gpu) == (MAC_64GB, "mps")
+    # CUDA first, where torch answers both.
+    read, _ = read_size(ProbeEnv(tmp_path / "both", mps=MAC_64GB), "org/model", None)
+    assert (read.gpu_total_bytes, read.gpu) == (A100_40GB, "cuda")
 
 
 @pytest.mark.parametrize(
@@ -479,8 +614,16 @@ def sized(trainer, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr("litetune.tune.read_size", answer)
     monkeypatch.setattr(envs.StageEnv, "run", run)
-    monkeypatch.setattr("litetune.tune.sys.platform", "linux")
     return state
+
+
+@pytest.fixture
+def on_mps(sized):
+    """`sized` on Apple's GPU: the probe answers mps, the size is read against Metal's set."""
+    sized.trainer.probe_device = "mps"
+    sized.trainer.device = "mps"
+    sized.size = mac(*GEMMA4_31B, MAC_64GB, ram_bytes=64 * GIB)
+    return sized
 
 
 @pytest.fixture
@@ -606,18 +749,109 @@ def test_nf4_off_cuda_stops_before_training(sized, lora, device):
 
 def test_nf4_with_the_device_set_to_cpu_is_refused_before_an_environment(sized, lora, monkeypatch):
     monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
-    for platform in ("linux", "darwin"):
-        monkeypatch.setattr("litetune.tune.sys.platform", platform)
-        result = run_tune(lora(quantized_base="nf4"))
-        assert sized.ran_in == []
-        assert "this run's device is cpu" in the_check(result).detail
-
-
-def test_nf4_on_a_mac_is_refused_for_the_gpu_not_for_a_missing_package(sized, lora, monkeypatch):
-    monkeypatch.setattr("litetune.tune.sys.platform", "darwin")
     result = run_tune(lora(quantized_base="nf4"))
     assert sized.ran_in == []
-    assert "needs CUDA" in the_check(result).detail
+    assert "needs CUDA or Apple's GPU (mps)" in the_check(result).detail
+    assert "this run's device is cpu" in the_check(result).detail
+
+
+def test_on_mps_a_base_that_does_not_fit_trains_in_4_bits_in_bfloat16(on_mps, lora):
+    result = run_tune(lora())
+
+    assert result.outcome is Outcome.PASSED
+    (config,) = on_mps.trainer.configs
+    assert config["quantization"] == QUANTIZATION
+    assert config["device"] == "mps"
+    # bfloat16 as on CUDA, not mps's float32 default.
+    assert (config["dtype"], config["dtype_source"]) == ("bfloat16", QUANTIZED_MPS_DTYPE_SOURCE)
+    assert on_mps.ran_in[-1] == "train-qlora"
+    assert on_mps.asked == [("train", "Qwen/Qwen3-1.7B", None)]
+    record = result.as_dict()["quantized_base_decision"]
+    assert record["base"] == "nf4"
+    assert "in float32" in record["reason"] and "Metal recommends" in record["reason"]
+    assert said(result)
+
+
+def test_on_mps_a_base_that_fits_trains_exactly_as_before(on_mps, lora):
+    on_mps.size = mac(*GEMMA3_270M, MAC_64GB)
+    result = run_tune(lora())
+
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config
+    assert config["dtype"] == "float32"
+    assert set(on_mps.ran_in) == {"train"}
+    assert the_check(result) is None and not said(result)
+    assert result.as_dict()["quantized_base_decision"]["base"] == "float32"
+
+
+def test_on_mps_a_4_bit_base_past_this_runs_budget_is_said_before_the_run(
+    on_mps, lora, monkeypatch
+):
+    """The fake Mac has 16 GiB available, so the budget is under 13 GiB: Gemma 4 31B in
+    4 bits needs about 22 GiB. Said before the training script starts, not decided on."""
+    events = EventStream(echo_json=False)
+    heard: list[tuple[str, int]] = []
+    note = events.note
+    monkeypatch.setattr(
+        events,
+        "note",
+        lambda text, **k: (heard.append((text, len(on_mps.trainer.configs))), note(text, **k)),
+    )
+    result = run_tune(lora(), events=events)
+    assert on_mps.trainer.configs[0]["quantization"] == QUANTIZATION
+    assert [n for text, n in heard if "may run out of memory" in text] == [0]
+    (said_it,) = [t for t in result.limitations if "may run out of memory" in t]
+    assert "needs about 22." in said_it and "was given" in said_it
+    # A base that fits the budget in 4 bits is not warned about.
+    on_mps.size = mac(*GEMMA3_270M, MAC_64GB)
+    again = run_tune(lora(quantized_base="nf4"))
+    assert not any("may run out of memory" in t for t in again.limitations)
+
+
+def test_nf4_on_mps_is_taken_where_a_package_once_refused_it(on_mps, lora):
+    on_mps.size = mac(*GEMMA3_270M, MAC_64GB)
+    result = run_tune(lora(quantized_base="nf4"))
+    assert set(on_mps.ran_in) == {"train-qlora"}
+    assert on_mps.trainer.configs[0]["quantization"] == QUANTIZATION
+    assert the_check(result).outcome is Outcome.PASSED
+
+
+def test_a_declared_dtype_on_mps_is_what_the_base_is_measured_in(on_mps, lora):
+    # 30.5 GiB in float32 does not fit 24 GiB; 15.3 in bfloat16 does.
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    run_tune(lora(dtype="bfloat16"))
+    assert "quantization" not in on_mps.trainer.configs[-1]
+    result = run_tune(lora())
+    # Undeclared, the run would train in float32, which does not fit: bfloat16 does, so
+    # the base loads whole in bfloat16 rather than in 4 bits.
+    config = on_mps.trainer.configs[-1]
+    assert "quantization" not in config
+    assert (config["dtype"], config["dtype_source"]) == ("bfloat16", LIGHTER_MPS_DTYPE_SOURCE)
+    assert on_mps.ran_in[-1] == "train"
+    record = result.as_dict()["quantized_base_decision"]
+    assert record["base"] == "bfloat16"
+    assert record["reason"].startswith("float32 does not fit and bfloat16 does")
+    # Neither fits: 4 bits.
+    on_mps.size = mac(*QWEN3_8B, 16 * GIB)
+    run_tune(lora())
+    assert on_mps.trainer.configs[-1]["quantization"] == QUANTIZATION
+
+
+def test_a_4_bit_run_out_of_memory_on_mps_is_not_run_again_on_the_cpu(on_mps, lora):
+    on_mps.trainer.returncode = 1
+    on_mps.trainer.write_model = on_mps.trainer.write_adapter = False
+    on_mps.trainer.write_metrics = False
+    on_mps.trainer.stderr = "RuntimeError: MPS backend out of memory (MPS allocated: 40 GiB)"
+    result = run_tune(lora())
+    assert len(on_mps.trainer.configs) == 1
+    assert result.mps_out_of_memory is None and result.device == "mps"
+    # Nor told to: the CPU would load the whole base unquantized, or refuse nf4.
+    failed = next(c for c in result.checks.checks if "out of memory" in c.detail)
+    assert "LITETUNE_DEVICE=cpu" not in failed.detail
+    assert any(
+        "was not run again on the CPU: the base was held in 4 bits" in text
+        for text in result.limitations
+    )
 
 
 def test_nf4_is_refused_for_rows_it_was_not_run_on(sized, lora, monkeypatch):
@@ -660,6 +894,20 @@ def test_a_picture_base_that_does_not_fit_trains_in_4_bits_in_the_picture_enviro
     assert said(result)
     # No 4-bit run on pictures is measured: the report says so.
     assert any("Not measured on rows with a picture" in x for x in result.limitations)
+
+
+def test_on_mps_a_picture_base_is_not_held_in_4_bits(on_mps, lora, tmp_path):
+    """Pictures on a 4-bit base are CUDA's: asked for on a Mac, refused naming CUDA; under
+    `auto`, the base loads as a picture run's always did, however large."""
+    result = run_tune(_picture_run(lora, tmp_path, "google/gemma-4-31B-it", quantized_base="nf4"))
+    assert on_mps.trainer.configs == []
+    assert the_check(result).outcome is Outcome.UNCHECKED
+    assert "needs CUDA" in the_check(result).detail
+    before = len(on_mps.ran_in)
+    run_tune(_picture_run(lora, tmp_path / "auto", "google/gemma-4-31B-it"))
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config
+    assert on_mps.asked == [] and "train-vision-qlora" not in on_mps.ran_in[before:]
 
 
 def test_nf4_on_pictures_trains_in_the_picture_environment(sized, lora, tmp_path):
@@ -794,6 +1042,58 @@ def test_a_bfloat16_run_resumes_in_bfloat16_on_a_smaller_gpu(sized, lora):
     sized.size = size(*GEMMA4_31B)
     assert run_tune(lora(resume=True)).outcome is Outcome.PASSED
     assert "quantization" not in sized.trainer.configs[0]
+
+
+def test_on_mps_a_bfloat16_run_auto_chose_resumes_in_bfloat16_where_the_size_is_not_read(
+    on_mps, lora
+):
+    """The checkpoint says what the base was held in; the dtype `tune` would pick afresh on
+    mps, float32, is not what it trained in."""
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    assert on_mps.trainer.configs[-1]["dtype"] == "bfloat16"
+    on_mps.trainer.returncode = 0
+    on_mps.trainer.configs.clear()
+    on_mps.size = None
+    result = run_tune(lora(resume=True))
+    assert result.outcome is Outcome.PASSED, [c.detail for c in result.checks.checks]
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config and config["dtype"] == "bfloat16"
+    record = result.as_dict()["quantized_base_decision"]
+    assert record["base"] == "bfloat16"
+    assert record["reason"] == "the checkpoint this run resumes trained on a base held in bfloat16"
+
+
+def test_on_mps_a_float32_run_resumes_in_float32_on_a_smaller_mac(on_mps, lora):
+    """`auto`'s float32-or-bfloat16 choice is the first run's: a resume continues the
+    checkpoint's dtype, even where float32 would not have been chosen afresh."""
+    on_mps.size = mac(*QWEN3_8B, 40 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    assert on_mps.trainer.configs[-1]["dtype"] == "float32"
+    on_mps.trainer.returncode = 0
+    on_mps.trainer.configs.clear()
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    result = run_tune(lora(resume=True))
+    assert result.outcome is Outcome.PASSED, [c.detail for c in result.checks.checks]
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config and config["dtype"] == "float32"
+
+
+def test_on_mps_a_run_out_of_memory_in_bfloat16_is_offered_4_bits(on_mps, lora):
+    """Not retried on the CPU (a resumed checkpoint taken on mps), so the advice is the
+    way forward: 4 bits, as on CUDA, beside quitting what holds memory."""
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    on_mps.trainer.returncode = 1
+    on_mps.trainer.write_model = on_mps.trainer.write_adapter = False
+    on_mps.trainer.write_metrics = False
+    on_mps.trainer.stderr = "RuntimeError: MPS backend out of memory (MPS allocated: 20 GiB)"
+    result = run_tune(lora(resume=True))
+    failed = next(c for c in result.checks.checks if "out of memory" in c.detail)
+    assert "--quantized-base nf4 holds the base in 4 bits" in failed.detail
 
 
 def test_running_out_of_memory_offers_4_bits_and_does_not_take_them(sized, lora):
@@ -943,6 +1243,78 @@ def test_the_real_script_loads_trains_and_merges_a_4_bit_base(request_for, stub_
     assert record["base_model_revision"] == "c0ffee"
     assert metrics["quantized_base"] == record["quantized_base"]
     assert metrics["base_parameters"] == 1010 and metrics["gradient_checkpointing"] is True
+
+
+def _bitsandbytes_package(stubs, ops_source):
+    """`_SCRIPT_BITSANDBYTES` as a package with an mps backend whose `ops` is `ops_source`."""
+    package = stubs / "bitsandbytes"
+    (package / "backends" / "mps").mkdir(parents=True)
+    (package / "__init__.py").write_text(_SCRIPT_BITSANDBYTES, encoding="utf-8")
+    (package / "backends" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "backends" / "mps" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "backends" / "mps" / "ops.py").write_text(ops_source, encoding="utf-8")
+
+
+# The two module globals `backends/mps/ops.py` decides with, as bitsandbytes 0.51.0 sets
+# them on macOS 26 or later: no kernel yet, and a fetch not yet refused.
+_MPS_OPS = """
+_kernel = None
+_kernel_load_failed = False
+"""
+
+
+def test_on_mps_the_real_script_loads_the_4_bit_base_onto_apples_gpu(
+    request_for,  # noqa: F811
+    stub_env,  # noqa: F811
+):
+    """And keeps bitsandbytes off its Hub kernels before anything loads, which the record
+    says: every Mac runs the 4-bit layers in the same PyTorch code."""
+    stubs, _ = stub_env
+    (stubs / "transformers.py").write_text(_SCRIPT_TRANSFORMERS, encoding="utf-8")
+    (stubs / "peft.py").write_text(_SCRIPT_PEFT, encoding="utf-8")
+    _bitsandbytes_package(stubs, _MPS_OPS)
+    request = request_for(method="lora")
+
+    ran = run_real_script(request, stub_env, device="mps", quantization=QUANTIZATION)
+
+    assert ran.returncode == 0, ran.stderr
+    trained = next(e for e in stub_log(stub_env) if e["event"] == "load")
+    assert trained["device_map"] == {"": "mps"} and trained["q"] == [True, "nf4", True]
+    kernels = json.loads((request.output_dir / "metrics.json").read_text())["quantized_base"][
+        "mps_kernels"
+    ]
+    assert kernels["hub_kernel"] is False and kernels["revision"] is None
+    assert kernels["why"].startswith("litetune keeps bitsandbytes on its PyTorch path")
+
+
+def test_on_mps_a_hub_kernel_that_ran_anyway_is_recorded_with_its_snapshot(
+    request_for,  # noqa: F811
+    stub_env,  # noqa: F811
+):
+    """The record reads the module, not litetune's intent."""
+    stubs, _ = stub_env
+    (stubs / "transformers.py").write_text(_SCRIPT_TRANSFORMERS, encoding="utf-8")
+    (stubs / "peft.py").write_text(_SCRIPT_PEFT, encoding="utf-8")
+    snapshot = "df29c19e0a8d673e32006fbdb0528a85ebec35db"
+    _bitsandbytes_package(
+        stubs,
+        "import types\n_kernel_load_failed = False\n_kernel = types.ModuleType('k')\n"
+        f"_kernel.__file__ = '/hub/kernels--x/snapshots/{snapshot}/build/x.py'\n",
+    )
+    request = request_for(method="lora")
+
+    ran = run_real_script(request, stub_env, device="mps", quantization=QUANTIZATION)
+
+    assert ran.returncode == 0, ran.stderr
+    kernels = json.loads((request.output_dir / "metrics.json").read_text())["quantized_base"][
+        "mps_kernels"
+    ]
+    assert kernels == {
+        "hub_kernel": True,
+        "repo": "kernels-community/bitsandbytes-mps",
+        "revision": snapshot,
+        "macos": kernels["macos"],
+    }
 
 
 def test_the_environment_is_train_plus_the_4_bit_loader():
