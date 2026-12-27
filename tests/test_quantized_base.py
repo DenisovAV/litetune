@@ -1065,6 +1065,22 @@ def test_on_mps_a_bfloat16_run_auto_chose_resumes_in_bfloat16_where_the_size_is_
     assert record["reason"] == "the checkpoint this run resumes trained on a base held in bfloat16"
 
 
+def test_on_mps_a_float32_run_resumes_in_float32_on_a_smaller_mac(on_mps, lora):
+    """`auto`'s float32-or-bfloat16 choice is the first run's: a resume continues the
+    checkpoint's dtype, even where float32 would not have been chosen afresh."""
+    on_mps.size = mac(*QWEN3_8B, 40 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    assert on_mps.trainer.configs[-1]["dtype"] == "float32"
+    on_mps.trainer.returncode = 0
+    on_mps.trainer.configs.clear()
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    result = run_tune(lora(resume=True))
+    assert result.outcome is Outcome.PASSED, [c.detail for c in result.checks.checks]
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config and config["dtype"] == "float32"
+
+
 def test_on_mps_a_run_out_of_memory_in_bfloat16_is_offered_4_bits(on_mps, lora):
     """Not retried on the CPU (a resumed checkpoint taken on mps), so the advice is the
     way forward: 4 bits, as on CUDA, beside quitting what holds memory."""
