@@ -197,6 +197,27 @@ def test_a_frame_changed_after_prepare_is_refused_naming_the_row(tmp_path):
         _build(tmp_path, rows, script=script)
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "said"),
+    [
+        ("model", "HuggingFaceTB/SmolVLM2-2.2B-Instruct", "spec's is .*SmolVLM2-2.2B"),
+        ("revision", "0" * 40, "spec's is .*0000"),
+        ("sampling", {"fps": 2, "num_frames": 64}, "the spec samples with \\{'fps': 2"),
+    ],
+)
+def test_the_training_script_holds_a_manifest_to_the_specs_checkpoint_and_sampling(
+    tmp_path, field, value, said
+):
+    # The spec the script is given (`llm_video.script_spec`) names another checkpoint, revision
+    # or sampling than the manifest `prepare` wrote: its frames are not the spec model's.
+    rows = _video_rows(tmp_path, 2)
+    images = _images()
+    images["video"] = {**images["video"], field: value}
+    script = _script()
+    with pytest.raises(script["RunRefused"], match=f"source line 1: the video manifest .*{said}"):
+        _build(tmp_path, rows, images=images, script=script)
+
+
 def test_a_row_longer_than_max_seq_length_with_its_frames_is_refused(tmp_path):
     rows = _video_rows(tmp_path, 3)
     _, _, (examples, _, _, _, _) = _build(tmp_path, rows)

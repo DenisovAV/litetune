@@ -301,9 +301,12 @@ class _Array:
 
 
 class _Decoder:
+    # The length torchcodec reports; None for a clip whose container gives none.
+    duration: float | None = 2.0
+
     def __init__(self, source: bytes, **kwargs: Any) -> None:
         self.metadata = types.SimpleNamespace(
-            num_frames=4, average_fps=2.0, duration_seconds=2.0, height=2, width=2
+            num_frames=4, average_fps=2.0, duration_seconds=self.duration, height=2, width=2
         )
 
     def get_frames_at(self, indices: list[int]) -> Any:
@@ -437,3 +440,81 @@ def test_the_no_ffmpeg_message_is_redacted(monkeypatch, tmp_path):
     with pytest.raises(VideoCheckUnavailable) as failed:
         TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)
     assert "hunter2" not in str(failed.value)
+
+
+def test_a_clip_torchcodec_gives_no_length_is_that_clips_error(tmp_path, monkeypatch):
+    # SmolVLM2's own sampler multiplies the fps by the length, so its video path cannot sample
+    # such a clip: the clip's error, which prepare refuses naming its row, not the whole run's.
+    monkeypatch.setattr(_Decoder, "duration", None)
+    facts, processor, _ = _run_clip(tmp_path, MP4)
+    assert facts["error"].startswith("ValueError: torchcodec reports no length for it")
+    assert "video_processing_smolvlm.py:264" in facts["error"]
+    assert processor.video_paths == []
+    assert facts_from(facts, 0).error == facts["error"]
+
+
+# -- the clips decoded batch by batch ------------------------------------------------------
+
+
+def _clips(tmp_path: Path, count: int) -> list[ClipRequest]:
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"not decoded here")
+    return [
+        ClipRequest(source, f"{n:064x}", (("q", "a"),), where=f"train.jsonl:{n + 1}")
+        for n in range(count)
+    ]
+
+
+def _batches(versions: Any = None, slow: int | None = None):
+    """A run that answers each call for the clips it was given; the `slow`th call times out."""
+    seen: list[dict[str, Any]] = []
+
+    def run(self, args, timeout: int | None = 3600, **kwargs):
+        config = json.loads(Path(args[2]).read_text(encoding="utf-8"))
+        seen.append({"config": config, "timeout": timeout})
+        if len(seen) == slow:
+            raise subprocess.TimeoutExpired(args, float(timeout or 0))
+        given = versions(len(seen)) if callable(versions) else {"torchcodec": "0.17.0"}
+        answers = [_answer(sha256=c["sha256"]) for c in config["clips"]]
+        Path(config["answer"]).write_text(
+            json.dumps({"versions": given, "clips": answers}), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return run, seen
+
+
+def test_the_clips_are_decoded_in_batches_each_with_its_own_time(monkeypatch, tmp_path):
+    run, seen = _batches()
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    clips = _clips(tmp_path, 2 * llm_video.VIDEO_CHECK_BATCH + 6)
+    decoder = TorchcodecVideoDecoder(auto_provision=False)
+    found = decoder.decode(clips, SPEC, tmp_path / "video")
+    assert [len(s["config"]["clips"]) for s in seen] == [32, 32, 6]
+    assert all(s["timeout"] == llm_video.VIDEO_CHECK_TIMEOUT_S for s in seen)
+    # In the split's order, one answer per clip, all into the one folder.
+    assert [f.sha256 for f in found] == [c.sha256 for c in clips]
+    assert {s["config"]["out"] for s in seen} == {str(tmp_path / "video")}
+    assert decoder.describe()["versions"] == {"torchcodec": "0.17.0"}
+
+
+def test_a_batch_that_does_not_answer_in_its_time_names_its_rows(monkeypatch, tmp_path):
+    run, seen = _batches(slow=2)
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    decoder = TorchcodecVideoDecoder(auto_provision=False, timeout_s=7, batch=10)
+    with pytest.raises(VideoCheckUnavailable) as failed:
+        decoder.decode(_clips(tmp_path, 25), SPEC, tmp_path / "video")
+    said = str(failed.value)
+    assert said.startswith("the video check did not answer within 7s for batch 2 of 3, 10 clip")
+    assert "rows train.jsonl:11, train.jsonl:12, train.jsonl:13, train.jsonl:14, " in said
+    assert said.endswith("train.jsonl:15 and 5 more")
+    assert [s["timeout"] for s in seen] == [7, 7]
+
+
+def test_batches_decoded_by_two_versions_are_not_one_decoding(monkeypatch, tmp_path):
+    run, _ = _batches(versions=lambda call: {"torchcodec": f"0.17.{call}"})
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    with pytest.raises(VideoCheckUnavailable, match="batch 2 answered versions"):
+        TorchcodecVideoDecoder(auto_provision=False, batch=1).decode(
+            _clips(tmp_path, 2), SPEC, tmp_path / "video"
+        )

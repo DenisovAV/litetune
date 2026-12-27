@@ -150,6 +150,9 @@ def test_one_clip_under_two_paths_is_decoded_once_and_written_once(tmp_path):
     assert len(decoder.calls[0]) == CLIPS
     [first] = [c for c in decoder.calls[0] if c.sha256 == hashlib.sha256(same).hexdigest()]
     assert ("Again?", "yes") in first.turns
+    # Named by the first row that gives it, for a batch of clips that does not answer.
+    assert first.where.endswith(".jsonl:1")
+    assert all(c.where for c in decoder.calls[0])
     assert len(list((tmp_path / "split" / "video").glob("*.json"))) == CLIPS
 
 

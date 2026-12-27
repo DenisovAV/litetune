@@ -1921,8 +1921,10 @@ def build_image_examples(
                     "rendered with trains no video" % line
                 )
             try:
+                # Held to the spec's checkpoint, revision, recipe, sampling and most frames
+                # (`llm_video.script_spec`, which carries `manifest_terms`' keys).
                 manifest = video_manifest(
-                    str(Path(data_dir) / row["video"]), row["video_sha256"], video["max_frames"]
+                    str(Path(data_dir) / row["video"]), row["video_sha256"], video
                 )
                 content, files = video_turn(row["prompt"], manifest, video["order"])
             except ValueError as exc:

@@ -152,6 +152,11 @@ def write_video(
     manifest: dict[str, Any] = {
         "schema": llm_video.MANIFEST_SCHEMA,
         "recipe": llm_video.SMOLVLM2_500M_VIDEO.recipe,
+        "checkpoint": {
+            "model": llm_video.SMOLVLM2_500M_VIDEO.model,
+            "revision": llm_video.SMOLVLM2_500M_VIDEO.revision,
+        },
+        "sampling": dict(llm_video.SMOLVLM2_500M_VIDEO.sampling),
         "frames": listed,
         "parts": parts,
         "order": llm_video.VIDEO_FIRST,
@@ -265,6 +270,9 @@ class FakeVideoDecoder:
             manifest = {
                 "schema": llm_video.MANIFEST_SCHEMA,
                 "recipe": spec.recipe,
+                # As the script writes it (`FRAMES_SCRIPT`): the spec's checkpoint and sampling.
+                "checkpoint": {"model": spec.model, "revision": spec.revision},
+                "sampling": dict(spec.sampling),
                 "source": {"sha256": clip.sha256},
                 "frames": listed,
                 "parts": smolvlm2_parts(

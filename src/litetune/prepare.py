@@ -2737,6 +2737,7 @@ def _clip_requests(
     sizes: dict[str, int] = {}
     turns: dict[str, list[tuple[str, str]]] = {}
     sources: dict[str, Path] = {}
+    first: dict[str, str] = {}
     per_row: list[str] = []
     for row, file in zip(rows, located, strict=True):
         if file not in digests:
@@ -2752,11 +2753,15 @@ def _clip_requests(
                 raise PrepareError(f"{path}:{row.lineno}: the video {file} {problem}")
         sha = digests[file]
         sources.setdefault(sha, file)
+        first.setdefault(sha, f"{path}:{row.lineno}")
         asked = turns.setdefault(sha, [])
         if (row.prompt, row.completion) not in asked:
             asked.append((row.prompt, row.completion))
         per_row.append(sha)
-    requests = [ClipRequest(sources[sha], sha, tuple(asked)) for sha, asked in turns.items()]
+    requests = [
+        ClipRequest(sources[sha], sha, tuple(asked), where=first[sha])
+        for sha, asked in turns.items()
+    ]
     return requests, per_row, sizes
 
 

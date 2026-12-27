@@ -96,9 +96,12 @@ class VideoSpec:
 #   soft tokens and 3 markers each are 4,288 tokens before any text.
 # - The proof: the processor's image path splits a picture into crops unless told not to
 #   (`preprocessor_config.json` `do_image_splitting` true), and its video path never splits a
-#   frame (`processing_smolvlm.py:305-307`). Pixel values are held equal: a run of the real
-#   processor on a 10.5 s clip (2026-12-27, transformers 5.27.1, outside litetune) gave a
-#   largest difference of 0.0 between the two paths.
+#   frame (`processing_smolvlm.py:305-307`). What the proof holds is the decoding and the
+#   sampling, with the processor's own resize on both sides: a run of the real processor on a
+#   10.5 s clip (2026-12-27, transformers 5.27.1, outside litetune) gave a largest pixel
+#   difference of 0.0 between its video path and the frames as pictures. It says nothing of
+#   `tune` and the runtimes, which resize a frame straight to 512 x 512 as a picture is
+#   (docs/models.md, "Video": "Each frame is resized as a picture is").
 SMOLVLM2_500M_VIDEO = VideoSpec(
     picture=llm_images.SMOLVLM2_500M,
     recipe="smolvlm2-video/1",
@@ -195,6 +198,29 @@ def split_media_for(model: str | None) -> tuple[str, ...]:
     return llm_audio.split_media_for(model)
 
 
+def not_built_reason(model: str | None) -> str | None:
+    """Why litetune does not train `model` on video (`VIDEO_NOT_BUILT`), by its family, `model`
+    read by id or through its record (`llm_images.named_model`); `None` where no reason is
+    recorded for its family."""
+    named = llm_images.named_model(model) or model
+    rules = models.identify(named) if named else None
+    return VIDEO_NOT_BUILT.get(rules.family) if rules is not None else None
+
+
+def unseen_videos(model: str | None, count: int, would: str) -> str:
+    """Why `count` rows with a video are refused for `model`, which has no `VideoSpec`, where a
+    stage would read them as their text alone and so `would` (\"measure\", ...) answers to videos
+    the model never sees: the reason `VIDEO_NOT_BUILT` gives its family where there is one."""
+    reason = not_built_reason(model)
+    why = f": litetune does not train it on video, since {reason}" if reason is not None else ""
+    return (
+        f"{count} of the rows carry a video, and {model} is not {video_models()}, the models "
+        f"litetune trains on video{why}. Read as their text alone, the rows would {would} "
+        "answers to videos the model never sees; drop the 'video' from those rows, or name one "
+        "of those models"
+    )
+
+
 def video_models() -> str:
     """The models litetune trains on video, as a refusal names them."""
     names = [s.model for s in VIDEO_SPECS]
@@ -235,6 +261,7 @@ def script_spec(spec: VideoSpec) -> dict[str, Any]:
     record `tune` writes (`record_problem`). `frame_tokens` is the soft tokens of one frame, the
     picture's `vision_tokens`; `cache_length` the bundle cache a video of `max_frames` needs."""
     return {
+        "model": spec.model,
         "recipe": spec.recipe,
         "revision": spec.revision,
         "sampling": dict(spec.sampling),
@@ -242,6 +269,19 @@ def script_spec(spec: VideoSpec) -> dict[str, Any]:
         "order": spec.order,
         "frame_tokens": spec.picture.vision_tokens,
         "cache_length": spec.cache_length,
+    }
+
+
+def manifest_terms(spec: VideoSpec) -> dict[str, Any]:
+    """What `video_manifest` holds a manifest to of `spec`: the checkpoint and revision whose
+    processor sampled the frames, the recipe, the sampling and the most frames. Every reader of
+    a manifest is given these, from `script_spec`'s or `video_entry`'s keys of the same names."""
+    return {
+        "model": spec.model,
+        "revision": spec.revision,
+        "recipe": spec.recipe,
+        "sampling": dict(spec.sampling),
+        "max_frames": spec.max_frames,
     }
 
 
@@ -319,7 +359,8 @@ def video_record(reference: str | Path, base_model: str | None = None) -> dict[s
 # manifest one of them accepts, the others read.
 #
 # `video_manifest` refuses, naming the file: bytes that are not the ones the split's row names,
-# a manifest of another schema, recipe or order, one whose `prepare` proof is missing or
+# a manifest of another schema, recipe or order, one written for another checkpoint, revision,
+# recipe or sampling than the spec's (`manifest_terms`), one whose `prepare` proof is missing or
 # unequal, more frames than the spec takes, a frame outside the manifest's folder or whose bytes
 # are not the ones the manifest names, and parts that do not give every frame once and in
 # order. `video_turn` builds the user turn's content: the parts, each frame an image part, then
@@ -358,12 +399,20 @@ def _video_parts(path, parts, frames):
         )
 
 
-def video_manifest(path, sha256, max_frames):
+def _video_json(value):
+    import json
+
+    return json.dumps(value, sort_keys=True)
+
+
+def video_manifest(path, sha256, terms):
     '''The manifest `prepare` wrote for a row's video, checked, with `frame_paths` added.
 
     Refused unless its bytes hash to `sha256`, the digest the split's row names, and every
     frame's bytes hash to the digest the manifest names: a frame changed after prepare
-    wrote the split is not trained on as if it had not.
+    wrote the split is not trained on as if it had not. `terms` is what the spec holds it to
+    (`llm_video.manifest_terms`): the checkpoint, revision, recipe and sampling the frames were
+    made by, and `max_frames`.
     '''
     import hashlib
     import json
@@ -396,6 +445,25 @@ def video_manifest(path, sha256, max_frames):
         raise _video_refused(
             path, "names the order %r, none of %r" % (manifest.get("order"), VIDEO_ORDERS)
         )
+    # The frames are the ones the spec's checkpoint samples only where the manifest was made by
+    # that checkpoint's processor, at that revision, by that recipe and sampling.
+    checkpoint = {"model": terms["model"], "revision": terms["revision"]}
+    if _video_json(manifest.get("checkpoint")) != _video_json(checkpoint):
+        raise _video_refused(
+            path, "was written by the checkpoint %r, and the spec's is %r"
+            % (manifest.get("checkpoint"), checkpoint)
+        )
+    if manifest.get("recipe") != terms["recipe"]:
+        raise _video_refused(
+            path, "was written by the recipe %r, and the spec's is %r"
+            % (manifest.get("recipe"), terms["recipe"])
+        )
+    if _video_json(manifest.get("sampling")) != _video_json(terms["sampling"]):
+        raise _video_refused(
+            path, "was sampled with %r, and the spec samples with %r"
+            % (manifest.get("sampling"), terms["sampling"])
+        )
+    max_frames = int(terms["max_frames"])
     proof = manifest.get("proof")
     if not isinstance(proof, dict) or proof.get("input_ids_equal") is not True:
         raise _video_refused(
@@ -502,7 +570,7 @@ def read_manifest(path: Path, sha256: str, spec: VideoSpec) -> dict[str, Any]:
     Raises `ValueError` for what `video_manifest` refuses and lets `OSError` through for a
     manifest that cannot be read.
     """
-    read: dict[str, Any] = _TURN["video_manifest"](str(path), sha256, spec.max_frames)
+    read: dict[str, Any] = _TURN["video_manifest"](str(path), sha256, manifest_terms(spec))
     return read
 
 
@@ -521,14 +589,19 @@ def turn(
 VIDEO_KIND: Final = "video"
 
 
+# The keys of a video entry beside its file and digest: `manifest_terms` and the order.
+ENTRY_TERMS: Final[tuple[str, ...]] = ("model", "revision", "recipe", "sampling", "max_frames")
+
+
 def video_entry(file: Path | str, sha256: str, spec: VideoSpec) -> dict[str, Any]:
     """A row's video as verify's scripts are given it, in the row's place among the pictures: the
-    manifest's file and digest, and what `video_manifest` and `video_turn` take of `spec`."""
+    manifest's file and digest, and what `video_manifest` (`manifest_terms`) and `video_turn`
+    take of `spec`."""
     return {
         "path": str(file),
         "sha256": str(sha256),
         "kind": VIDEO_KIND,
-        "max_frames": int(spec.max_frames),
+        **manifest_terms(spec),
         "order": spec.order,
     }
 
@@ -545,7 +618,7 @@ def script_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     if is_video_entry(entry):
         shown |= {
             "kind": VIDEO_KIND,
-            "max_frames": int(entry["max_frames"]),
+            **{key: entry[key] for key in ENTRY_TERMS},
             "order": str(entry["order"]),
         }
     return shown
@@ -568,7 +641,7 @@ def is_video(entry):
 def video_entry_turn(prompt, entry):
     '''The user turn's content for a row's video as verify hands it (`llm_video.video_entry`),
     and its frames as {"path", "sha256"} in the order of their image parts.'''
-    manifest = video_manifest(entry["path"], entry["sha256"], int(entry["max_frames"]))
+    manifest = video_manifest(entry["path"], entry["sha256"], entry)
     content, files = video_turn(prompt, manifest, entry["order"])
     digests = dict(zip(manifest["frame_paths"], [f["sha256"] for f in manifest["frames"]]))
     return content, [{"path": file, "sha256": digests[file]} for file in files]
@@ -636,8 +709,16 @@ FRAMES_DIR: Final = "frames"
 # about it, and a row's own question is counted apart (`ClipFacts.tokens`).
 PROOF_QUESTION: Final = "Q"
 
-# One call decodes every clip of a split. The default limit `envs.StageEnv.run` gives a stage.
+# The clips one call of the script decodes, and the time that call is given: a split of
+# thousands of clips is decoded in batches, each a subprocess of its own with its own limit, so
+# one slow batch is named by its rows and the time of the whole split is not one number. Both
+# are choices: a batch loads the processor once (`AutoProcessor.from_pretrained`), and 32 clips
+# in the default limit `envs.StageEnv.run` gives a stage is 112 s a clip; no clip of 64 frames
+# has been timed through the script yet.
+VIDEO_CHECK_BATCH: Final = 32
 VIDEO_CHECK_TIMEOUT_S: Final = 3600
+# The rows a timeout names of its batch before it says how many more there are.
+VIDEO_CHECK_ROWS_SHOWN: Final = 5
 
 # The script's exit status when torchcodec cannot load an FFmpeg: the environment, not a clip.
 NO_FFMPEG_EXIT: Final = 3
@@ -652,11 +733,13 @@ class VideoCheckUnavailable(RuntimeError):
 @dataclass(frozen=True)
 class ClipRequest:
     """One distinct clip of a split: its file, its digest, and what its rows ask of it, each
-    `(prompt, completion)` once, in the order the rows first give it."""
+    `(prompt, completion)` once, in the order the rows first give it; `where` names the first
+    row that gives it (`path:line`), for a batch that does not answer."""
 
     source: Path
     sha256: str
     turns: tuple[tuple[str, str], ...]
+    where: str = ""
 
 
 @dataclass(frozen=True)
@@ -1082,6 +1165,18 @@ def clip(spec, job, out, tools):
         torch, Image, processor = tools["torch"], tools["Image"], tools["processor"]
         decoder = tools["VideoDecoder"](data, seek_mode="exact", num_ffmpeg_threads=0)
         stream = decoder.metadata
+        if stream.duration_seconds is None:
+            # The checkpoint's own video path cannot sample such a clip either: SmolVLM2's
+            # `sample_frames` multiplies the fps by `metadata["duration"]` before anything else
+            # (transformers 5.27.1 `video_processing_smolvlm.py:264`), from the length
+            # `read_video_torchcodec` reads off the same metadata (`video_utils.py:652`). So it
+            # is this clip's error, as that path's would be; `replace_video_token`'s fallback
+            # to the last frame's time (`processing_smolvlm.py:178`) is never reached.
+            raise ValueError(
+                "torchcodec reports no length for it, and the checkpoint's own sampler needs "
+                "one (video_processing_smolvlm.py:264 multiplies the fps by the duration), so "
+                "its own video path cannot sample it either"
+            )
         metadata = tools["VideoMetadata"](
             total_num_frames=stream.num_frames,
             fps=stream.average_fps,
@@ -1293,7 +1388,8 @@ def _script_spec(spec: VideoSpec) -> dict[str, Any]:
 
 @dataclass
 class TorchcodecVideoDecoder:
-    """The real decoder: `FRAMES_SCRIPT` inside `envs.VIDEO_FRAMES`, one subprocess a call.
+    """The real decoder: `FRAMES_SCRIPT` inside `envs.VIDEO_FRAMES`, one subprocess for each
+    batch of `batch` clips, each given `timeout_s`.
 
     No other decoder stands in when it cannot run: transformers 5.27.1 decodes the checkpoint's
     own video path with torchcodec, so frames another decoder gave would be proved against a
@@ -1301,7 +1397,9 @@ class TorchcodecVideoDecoder:
     """
 
     env: envs.StageEnv = envs.VIDEO_FRAMES
+    # Per batch of `batch` clips (`VIDEO_CHECK_BATCH`).
     timeout_s: int = VIDEO_CHECK_TIMEOUT_S
+    batch: int = VIDEO_CHECK_BATCH
     auto_provision: bool = True
     # Filled in by `decode` from the script's answer.
     versions: dict[str, Any] | None = None
@@ -1326,6 +1424,31 @@ class TorchcodecVideoDecoder:
                     f"environment {self.env.name!r} unavailable: {exc}"
                 ) from exc
         out_dir.mkdir(parents=True, exist_ok=True)
+        # In the split's order, batch by batch: the same clips give the same frames and
+        # manifests wherever the batches fall, and a frame two clips share is written once
+        # (`write_new`).
+        batches = [list(clips[at : at + self.batch]) for at in range(0, len(clips), self.batch)]
+        found: list[ClipFacts] = []
+        for number, batch in enumerate(batches, start=1):
+            found += self._decode_batch(batch, spec, out_dir, number, len(batches))
+            logger.info(
+                "video check: batch %d of %d answered, %d of %d clips decoded",
+                number,
+                len(batches),
+                len(found),
+                len(clips),
+            )
+        return found
+
+    def _decode_batch(
+        self,
+        clips: Sequence[ClipRequest],
+        spec: VideoSpec,
+        out_dir: Path,
+        number: int,
+        batches: int,
+    ) -> list[ClipFacts]:
+        """One call of the script on `clips`, the `number`th of `batches`."""
         with tempfile.TemporaryDirectory(prefix="litetune-video-") as tmp:
             work = Path(tmp)
             script = work / "frames.py"
@@ -1349,9 +1472,19 @@ class TorchcodecVideoDecoder:
             try:
                 proc = self.env.run(["python", str(script), str(config)], timeout=self.timeout_s)
             except subprocess.TimeoutExpired as exc:
-                logger.warning("the video check did not answer within %ss", self.timeout_s)
+                rows = [c.where or str(c.source) for c in clips]
+                shown = ", ".join(rows[:VIDEO_CHECK_ROWS_SHOWN])
+                more = len(rows) - VIDEO_CHECK_ROWS_SHOWN
+                named = f"{shown} and {more} more" if more > 0 else shown
+                logger.warning(
+                    "video check batch %d of %d did not answer within %ss",
+                    number,
+                    batches,
+                    self.timeout_s,
+                )
                 raise VideoCheckUnavailable(
-                    f"the video check did not answer within {self.timeout_s}s"
+                    f"the video check did not answer within {self.timeout_s}s for batch {number} "
+                    f"of {batches}, {len(clips)} clip(s) first given by rows {named}"
                 ) from exc
             except OSError as exc:
                 logger.exception("could not start the video check script")
@@ -1385,7 +1518,15 @@ class TorchcodecVideoDecoder:
         if not all(isinstance(a, dict) for a in answers):
             raise VideoCheckUnavailable("the video check answered something other than an object")
         versions = payload.get("versions")
-        self.versions = versions if isinstance(versions, dict) else None
+        versions = versions if isinstance(versions, dict) else None
+        if number > 1 and versions != self.versions:
+            # One environment decodes every batch; a split whose clips were decoded by two
+            # versions of it would not be one decoding.
+            raise VideoCheckUnavailable(
+                f"the video check's batch {number} answered versions {versions!r}, and the "
+                f"first {self.versions!r}"
+            )
+        self.versions = versions
         found = [facts_from(a, len(c.turns)) for a, c in zip(answers, clips, strict=True)]
         for facts, asked in zip(found, clips, strict=True):
             if facts.sha256 != asked.sha256:
