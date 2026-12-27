@@ -85,8 +85,8 @@ def built_holes(cap: c.Capabilities) -> list[c.Hole]:
     return [h for h in cap.holes() if h.cell.reason != c.VERIFY_NOT_DERIVED]
 
 
-# A video row on a language model: nothing tunes one yet (`capabilities._video_tune`), so no
-# convert is held to one either.
+# A video row on a language model no video spec names (`capabilities._video_tune`): not tuned,
+# so no convert is held to one either.
 VIDEO_HOLES = {(c.VIDEO, c.TUNE), (c.VIDEO, c.LITERTLM), (c.VIDEO, c.ONNX)}
 
 
@@ -140,7 +140,7 @@ def test_the_grid_says_what_the_readme_row_says(row):
         assert cap.lora_file is not None
         assert cap.lora_file.accepted == yes(said["LoRA files"]), hub_id
         assert cap.lora_file.targets == lora.get(said["LoRA files"], ()), hub_id
-        for column, input in (("images", c.IMAGES), ("audio", c.AUDIO)):
+        for column, input in (("images", c.IMAGES), ("audio", c.AUDIO), ("video", c.VIDEO)):
             tuned = cap.cell(input, c.TUNE)
             assert (tuned is not None and tuned.accepted) == yes(said[column]), (hub_id, column)
 
@@ -538,11 +538,11 @@ HOLES_ON_MAIN = {
         q: {(c.IMAGES, c.TUNE), (c.IMAGES, c.LITERTLM), (c.IMAGES, c.ONNX), *VIDEO_HOLES}
         for q in ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-4B")
     },
-    # Every other checkpoint whose files say it takes video (`inputs.video_evidence`).
+    # Every other checkpoint whose files say it takes video (`inputs.video_evidence`) but
+    # SmolVLM2, which a video spec names.
     **{
         hub_id: VIDEO_HOLES
         for hub_id in (
-            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
             "google/gemma-4-E2B-it",
             "google/gemma-4-E4B-it",
             "google/gemma-4-31B-it",
@@ -910,17 +910,101 @@ def test_the_schema_is_the_second_since_takes_reads_processor_files():
     assert c.SCHEMA == "litetune.capabilities/2"
 
 
-def test_smolvlm2s_video_row_is_not_built_because_tune_reads_no_video_rows():
-    # It has a spec; what is not built is a stage that reads its rows.
+def test_smolvlm2s_video_is_tuned_and_converted_as_its_pictures_are():
     assert llm_video.video_spec_named(HUB_SMOLVLM2) is llm_video.SMOLVLM2_500M_VIDEO
     cap = c.of(HUB_SMOLVLM2, files_of(HUB_SMOLVLM2))
     assert cap.takes == (c.TEXT, c.IMAGES, c.VIDEO)
-    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
-        assert cap.grid[c.VIDEO][stage] == c.Cell("not_built", c.VIDEO_NOT_READ), stage
-    assert "video" not in llm_audio.FAMILY_MEDIA
-    # Its pictures are untouched by it.
-    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
-        assert cap.grid[c.IMAGES][stage].accepted, stage
+    assert cap.grid[c.VIDEO][c.TUNE] == c.Cell("accepted")
+    # Each convert cell is the picture's, precisions and conditions too.
+    for stage in (c.LITERTLM, c.ONNX):
+        assert cap.grid[c.VIDEO][stage].accepted, stage
+        assert cap.grid[c.VIDEO][stage] == cap.grid[c.IMAGES][stage], stage
+    assert cap.grid[c.VIDEO][c.LITERTLM] == cap.grid[c.TEXT][c.LITERTLM]
+    # The NPU turns the whole checkpoint away, video with the rest.
+    assert cap.grid[c.VIDEO][c.NPU_QUALCOMM] == cap.grid[c.TEXT][c.NPU_QUALCOMM]
+    assert built_holes(cap) == []
+
+
+def test_tune_reads_a_video_split_for_the_spec_the_cell_names():
+    # The cell is accepted by the table `tune` and `prepare` read a split by.
+    assert llm_video.split_media_for(HUB_SMOLVLM2) == ("image", "video")
+    assert "video" not in llm_audio.split_media_for("google/gemma-4-E2B-it")
+
+
+def _smolvlm2_with(monkeypatch, **changed: Any) -> c.Capabilities:
+    spec = dataclasses.replace(llm_video.SMOLVLM2_500M_VIDEO, **changed)
+    monkeypatch.setattr(llm_video, "video_spec_named", lambda name: spec)
+    return c.of(HUB_SMOLVLM2, files_of(HUB_SMOLVLM2))
+
+
+def test_a_video_bundle_needs_the_cache_its_spec_does(monkeypatch):
+    rules = models.identify_name(HUB_SMOLVLM2)
+    assert rules is not None
+    [flag] = [f for f in rules.required_flags if f.name == "--cache_length"]
+    cache = int(flag.value or 0)
+    assert cache == llm_video.SMOLVLM2_500M_VIDEO.cache_length
+    # At the rule's own cache, accepted; one token more than it gives, not built.
+    assert _smolvlm2_with(monkeypatch, cache_length=cache).grid[c.VIDEO][c.LITERTLM].accepted
+    cell = _smolvlm2_with(monkeypatch, cache_length=cache + 1).grid[c.VIDEO][c.LITERTLM]
+    assert cell.status == "not_built"
+    assert f"a cache of {cache} tokens" in cell.reason and str(cache + 1) in cell.reason
+    # The pictures do not need it.
+    assert _smolvlm2_with(monkeypatch, cache_length=cache + 1).grid[c.IMAGES][c.LITERTLM].accepted
+
+
+def test_a_video_bundle_of_a_family_with_no_cache_flag_is_not_built(monkeypatch):
+    rules = models.identify_name(HUB_SMOLVLM2)
+    assert rules is not None
+    # Another flag with a number for its value is not a cache length.
+    kept = (
+        *(f for f in rules.required_flags if f.name != "--cache_length"),
+        models.RequiredFlag(name="--prefill_lengths", value="16384"),
+    )
+    monkeypatch.setattr(
+        models, "identify_name", lambda name: dataclasses.replace(rules, required_flags=kept)
+    )
+    cap = c.of(HUB_SMOLVLM2, files_of(HUB_SMOLVLM2))
+    cell = cap.grid[c.VIDEO][c.LITERTLM]
+    assert cell.status == "not_built" and "the default cache" in cell.reason
+    assert cap.grid[c.IMAGES][c.LITERTLM].accepted
+
+
+def test_a_video_bundle_needs_its_pictures_vision_tower(monkeypatch):
+    picture = dataclasses.replace(
+        llm_video.SMOLVLM2_500M_VIDEO.picture, export_flags=("--task=multimodal_lm",)
+    )
+    cell = _smolvlm2_with(monkeypatch, picture=picture).grid[c.VIDEO][c.LITERTLM]
+    assert cell.status == "not_built" and "images tower" in cell.reason
+
+
+def test_a_video_onnx_folder_needs_a_vision_graph_that_takes_every_frame(monkeypatch):
+    from litetune import onnx_own_layout
+
+    spec = llm_video.SMOLVLM2_500M_VIDEO
+    assert onnx_own_layout.frames_problem(spec) is None
+    bound = onnx_own_layout.VISION_BATCH[spec.picture.family]
+    assert bound >= spec.max_frames
+    # One frame more than the graph takes in a run.
+    cap = _smolvlm2_with(monkeypatch, max_frames=bound + 1)
+    cell = cap.grid[c.VIDEO][c.ONNX]
+    assert cell.status == "not_built"
+    assert cell.reason == onnx_own_layout.frames_problem(
+        dataclasses.replace(spec, max_frames=bound + 1)
+    )
+    assert cap.grid[c.IMAGES][c.ONNX].accepted
+
+
+@pytest.mark.parametrize("over_the_bound", [False, True])
+def test_a_video_onnx_cell_is_the_pictures_where_those_are_not_built(monkeypatch, over_the_bound):
+    from litetune import onnx_own_layout
+
+    monkeypatch.setattr(llm_images, "spec_named", lambda name: None)
+    bound = onnx_own_layout.VISION_BATCH[llm_video.SMOLVLM2_500M_VIDEO.picture.family]
+    frames = bound + 1 if over_the_bound else llm_video.SMOLVLM2_500M_VIDEO.max_frames
+    # The pictures' reason comes first, whatever the frames are.
+    cap = _smolvlm2_with(monkeypatch, max_frames=frames)
+    assert not cap.grid[c.IMAGES][c.ONNX].accepted
+    assert cap.grid[c.VIDEO][c.ONNX] == cap.grid[c.IMAGES][c.ONNX]
 
 
 @pytest.mark.parametrize("hub_id", ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-4B"])
@@ -974,3 +1058,17 @@ def test_a_video_row_on_an_npu_family_is_turned_away_with_the_rest():
     said = llm_npu.media_problem("Qwen/Qwen3-0.6B", (c.TEXT, c.IMAGES, c.VIDEO))
     assert said is not None and "video" in said
     assert cap.grid[c.VIDEO][c.NPU_QUALCOMM] == c.Cell("not_built", said)
+
+
+def test_a_mobius_folders_video_is_held_to_the_frames_a_run_takes(monkeypatch):
+    # No mobius family has a video spec today; given one, its folder lays out no vision graph
+    # of litetune's own, so the frames of a video in one run are not declared.
+    from litetune import onnx_own_layout
+
+    picture = llm_images.spec_named("google/gemma-4-E2B-it")
+    assert picture is not None
+    spec = dataclasses.replace(llm_video.SMOLVLM2_500M_VIDEO, picture=picture)
+    monkeypatch.setattr(llm_video, "video_spec_named", lambda name: spec)
+    cap = c.of("google/gemma-4-E2B-it", files_of("google/gemma-4-E2B-it"))
+    assert cap.grid[c.IMAGES][c.ONNX].accepted
+    assert cap.grid[c.VIDEO][c.ONNX] == c.Cell("not_built", onnx_own_layout.frames_problem(spec))

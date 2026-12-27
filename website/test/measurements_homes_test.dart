@@ -296,6 +296,24 @@ void main() {
     expect(tunes('gemma-4-e2b'), startsWith('on text rows a full fine-tune'));
     expect(tunes('gemma-3-270m'), isNot(contains('LoRA only')));
   });
+  test('a model litetune tunes on video says so, from the README column', () {
+    Map<String, String> rows(String slug) => {
+      for (final row in capabilitiesOf(
+        kModelPages.firstWhere((e) => e.run.slug == slug).run,
+        readmeMarkdown,
+      ).rows)
+        row.label: row.value,
+    };
+    // SmolVLM2's README row tunes video; Gemma 4 E2B's takes video and is
+    // not tuned on it, so its page does not say it is.
+    final smolvlm2 = rows('smolvlm2-500m');
+    expect(smolvlm2['Tunes on'], 'Text, Images, Video');
+    expect(
+      smolvlm2['How it tunes'],
+      contains('rows with images or video train with LoRA only'),
+    );
+    expect(rows('gemma-4-e2b')['Tunes on'], 'Text, Images, Audio');
+  });
   test('each embedding model has a block of its own', () {
     Map<String, String> rows(MeasuredRun run) => {
       for (final row in capabilitiesOf(run, readmeMarkdown).rows)

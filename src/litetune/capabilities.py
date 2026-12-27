@@ -3,9 +3,10 @@
 Every answer here comes from a module that a command consults for the same decision:
 `models.identify` and a family's `ModelRules`, the picture, audio and video specs
 (`llm_images.picture_spec_for`, `llm_audio.audio_spec_for`, `llm_video.video_spec_for` and
-`llm_video.VIDEO_NOT_BUILT`), `onnx_convert.family_refusal` and
-its exporters, `llm_npu.family_problem`, `embedding_models.family_of`, `stt_dataset.MODELS`,
-`vla_dataset.POLICY_TYPES` and `vla_npu.request_problem`, and `prepare.DECISION_MEASURED_ONCE`.
+`llm_video.VIDEO_NOT_BUILT`), `onnx_convert.family_refusal` and its exporters,
+`onnx_own_layout.frames_problem`, `llm_npu.family_problem`, `embedding_models.family_of`,
+`stt_dataset.MODELS`, `vla_dataset.POLICY_TYPES` and `vla_npu.request_problem`, and
+`prepare.DECISION_MEASURED_ONCE`.
 This module holds no table of its own: a fact it reported that no command decides would be one
 more copy to drift.
 
@@ -39,6 +40,7 @@ from litetune import (
     models,
     onnx_convert,
     onnx_mobius,
+    onnx_own_layout,
     prepare,
     recipes,
     stt_dataset,
@@ -356,14 +358,6 @@ _TUNED_CONDITIONS: Final = tuple(
 )
 
 
-# A split's media `tune` reads (`llm_audio.split_media_for`, at most `FAMILY_MEDIA`): a row's
-# `video` is not one of them, so no checkpoint is tuned on video.
-VIDEO_NOT_READ: Final = (
-    f"tune reads a split's {' and '.join(llm_audio.FAMILY_MEDIA)} rows "
-    "(llm_audio.split_media_for), not its video rows"
-)
-
-
 def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> Capabilities:
     # By name alone: a Hub id is not read as a local folder of the same name.
     rules = models.identify_name(hub_id)
@@ -399,14 +393,32 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
         assert picture is not None  # a tuned picture or audio input has a spec
         return _not_built(f"{picture.model}'s export_flags carry no {input} tower")
 
+    video = llm_video.video_spec_named(hub_id)
+
+    def exported_video() -> Cell:
+        # A video is its frames as pictures of the spec's picture, so its bundle needs that
+        # picture's vision tower and a cache that holds the spec's longest video: the family's
+        # `--cache_length` (`export._cache_carried` refuses a bundle that carries less).
+        if video is None:
+            return tune[VIDEO]
+        if _TOWER_FLAGS[IMAGES] not in video.picture.export_flags:
+            return _not_built(f"{video.picture.model}'s export_flags carry no {IMAGES} tower")
+        cache = _cache_length(rules)
+        if cache is None or cache < video.cache_length:
+            given = "the default cache" if cache is None else f"a cache of {cache} tokens"
+            return _not_built(
+                f"the {family} rule exports {given} (its --cache_length RequiredFlag), and a "
+                f"{video.model} video needs {video.cache_length} (llm_video.VideoSpec)"
+            )
+        return _accepted(litertlm_precisions, conditions=litertlm_conditions)
+
     litertlm: dict[Input, Cell] = {
         TEXT: _accepted(litertlm_precisions, conditions=litertlm_conditions),
         IMAGES: exported(IMAGES),
         AUDIO: exported(AUDIO),
-        # Nothing tunes a video row, so no bundle is held to one.
-        VIDEO: tune[VIDEO],
+        VIDEO: exported_video(),
     }
-    onnx = _llm_onnx(hub_id, family, picture, audio, config, tune[VIDEO])
+    onnx = _llm_onnx(hub_id, family, picture, audio, config, video, tune[VIDEO])
     npu = _llm_npu(hub_id, family, inputs)
     grid: dict[Input, dict[Stage, Cell]] = {
         input: {
@@ -433,12 +445,22 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
 
 
 def _video_tune(hub_id: str, family: str) -> Cell:
-    """The video cell of `tune`: why a checkpoint's video rows are not tuned."""
-    if llm_video.video_spec_named(hub_id) is None:
-        if family in llm_video.VIDEO_NOT_BUILT:
-            return _not_built(llm_video.VIDEO_NOT_BUILT[family])
-        return _not_built(f"llm_video.VIDEO_SPECS has no entry for {hub_id}")
-    return _not_built(VIDEO_NOT_READ)
+    """The video cell of `tune`: accepted where a video spec names the checkpoint (`tune` reads
+    its split's video rows by `llm_video.split_media_for`), and why not otherwise."""
+    if llm_video.video_spec_named(hub_id) is not None:
+        return _accepted()
+    if family in llm_video.VIDEO_NOT_BUILT:
+        return _not_built(llm_video.VIDEO_NOT_BUILT[family])
+    return _not_built(f"llm_video.VIDEO_SPECS has no entry for {hub_id}")
+
+
+def _cache_length(rules: models.ModelRules) -> int | None:
+    """The cache length the family's rule requires of its export (a `--cache_length`
+    `RequiredFlag`), or None where it requires none."""
+    for required in rules.required_flags:
+        if required.name == "--cache_length" and required.value is not None:
+            return int(required.value)
+    return None
 
 
 def _spec_table(what: str) -> str:
@@ -458,8 +480,19 @@ def _llm_onnx(
     picture: Any,
     audio: Any,
     config: Mapping[str, Any],
-    video: Cell,
+    video_spec: llm_video.VideoSpec | None,
+    video_tune: Cell,
 ) -> dict[Input, Cell]:
+    def onnx_video(images: Cell) -> Cell:
+        # A video's frames go through the folder's vision graph as pictures, all in one run
+        # (`onnx_own_layout.frames_problem`).
+        if video_spec is None:
+            return video_tune
+        if not images.accepted:
+            return images
+        problem = onnx_own_layout.frames_problem(video_spec)
+        return images if problem is None else _not_built(problem)
+
     verdict = onnx_convert.family_verdict(family, hub_id)
     if verdict is not None:
         return _every(_from(verdict))
@@ -485,7 +518,7 @@ def _llm_onnx(
             sound = _not_built(f"{_spec_table('audio clips')} has no entry for {hub_id}")
         else:
             sound = text
-        return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: video}
+        return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: onnx_video(images)}
     if family not in onnx_convert.PICTURE_SIZES:
         images = _not_built(f"onnx_convert.PICTURE_SIZES has no entry for {family}")
     elif picture is None:
@@ -493,7 +526,7 @@ def _llm_onnx(
     else:
         images = text
     sound = _not_built(f"the {family} builder path is not a MobiusPath; only one takes audio")
-    return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: video}
+    return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: onnx_video(images)}
 
 
 def _llm_npu(hub_id: str, family: str, inputs: tuple[Input, ...]) -> dict[Input, Cell]:
