@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
 import pytest
-from llm_video_fixtures import FakeVideoDecoder
+from llm_video_fixtures import FakeVideoDecoder, avi, box, ebml, mkv, mp4
 from test_embedding_prepare_images import _fake_image, _records, _rows_file
 
 from litetune import envs, llm_video
@@ -39,14 +40,10 @@ QUESTIONS = ("What colour is the cube?", "How many spheres are there?", "Is the 
 CLIPS = 8
 
 
-# What an MP4 file begins with: its first box, 24 bytes long, of type `ftyp`.
-MP4_HEAD = b"\x00\x00\x00\x18ftypisom"
-
-
 def _clip(tmp_path: Path, name: str, data: bytes | None = None) -> str:
     path = tmp_path / "clips" / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data if data is not None else MP4_HEAD + f"clip {name}".encode())
+    path.write_bytes(data if data is not None else mp4(f"clip {name}".encode()))
     return f"clips/{name}"
 
 
@@ -372,6 +369,82 @@ def test_a_decoder_that_cannot_run_stops_prepare(tmp_path):
 
 # -- what a clip may be --------------------------------------------------------------------------
 
+HEAD = llm_video.CONTAINER_HEAD
+SYNTH = Path(__file__).resolve().parent / "fixtures" / "video" / "synth-10.5s.mp4"
+# A DASH manifest's text as dash_probe matches it (libavformat/dashdec.c:2759): `<MPD` and a
+# DASH profile.
+MPD = (
+    b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
+    b'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">'
+    b"<BaseURL>https://example.com/</BaseURL></MPD>"
+)
+
+
+def _problem(data: bytes) -> str | None:
+    return llm_video.container_problem(data[:HEAD], len(data))
+
+
+def _ftyp(size: int, brand: bytes = b"isom") -> bytes:
+    """An `ftyp` box that says it is `size` bytes long, padded to it with compatible brands."""
+    return (
+        struct.pack(">I", size)
+        + b"ftyp"
+        + brand
+        + b"\x00\x00\x02\x00"
+        + b"isom" * ((size - 16) // 4)
+    )
+
+
+def test_the_check_reads_the_window_ffmpeg_probes():
+    # FFmpeg probes up to `format_probesize`, by default PROBE_BUF_MAX = 1 << 20
+    # (libavformat/options_table.h:40, internal.h:36).
+    assert HEAD == 1 << 20
+
+
+@pytest.mark.parametrize(
+    ("data", "name"),
+    [
+        (mp4(b"frames"), ".mp4"),
+        (mp4(b"frames", brand=b"qt  "), ".mp4"),
+        (mp4(b"frames", brand=b"mp42"), ".mp4"),
+        (mkv(b"webm"), ".mkv"),
+        (mkv(b"matroska"), ".mkv"),
+        # A DocType padded with null octets is the same string (RFC 8794, 13).
+        (mkv(b"webm\x00\x00"), ".mkv"),
+        (avi(), ".avi"),
+        # The largest `ftyp` taken, and one given by its 64-bit size.
+        (_ftyp(4096) + box(b"mdat", b"x"), ".mp4"),
+        (
+            struct.pack(">I", 1)
+            + b"ftyp"
+            + struct.pack(">Q", 24)
+            + b"isom\x00\x00\x00\x00"
+            + box(b"mdat", b"x"),
+            ".mp4",
+        ),
+        # A box of size 0 runs to the end of the file (ISO/IEC 14496-12, 4.2).
+        (mp4()[:24] + b"\x00\x00\x00\x00mdat" + b"frames", ".mp4"),
+        # A DASH manifest's text past the window FFmpeg probes is not probed.
+        (mp4(b"\x00" * HEAD + MPD), ".mp4"),
+    ],
+)
+def test_a_well_formed_container_is_taken(data, name):
+    assert _problem(data) is None
+    assert llm_video._CONTAINER["video_container"](data[:HEAD], len(data))[1] == name
+
+
+def test_the_synthetic_clip_is_taken():
+    data = SYNTH.read_bytes()
+    assert _problem(data) is None
+    assert llm_video._CONTAINER["video_container"](data[:HEAD], len(data))[1] == ".mp4"
+
+
+def test_a_clip_larger_than_the_window_is_read_by_its_whole_size():
+    # Its `mdat` ends past the window: the check is told the file's size, not the window's.
+    data = mp4(b"\x01" * (2 * HEAD))
+    assert _problem(data) is None
+    assert _problem(data[: HEAD + 100]) is not None
+
 
 @pytest.mark.parametrize(
     "data",
@@ -379,35 +452,151 @@ def test_a_decoder_that_cannot_run_stops_prepare(tmp_path):
         b"#EXTM3U\n#EXT-X-VERSION:3\nhttps://example.com/segment0.ts\n",
         b"ffconcat version 1.0\nfile /etc/hosts\n",
         b"v=0\no=- 0 0 IN IP4 127.0.0.1\n",
-        b'<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011">',
+        b'<?xml version="1.0"?>' + MPD,
+        # `ftyp` at offset 4 of a DASH manifest: mov_probe scores a `jp2 ` brand 5 and
+        # dash_probe the `<MPD` 100 (mov.c:11566-11571, dashdec.c:2759).
+        b"<!--ftypjp2 -->" + MPD,
         # `ftyp` where a box's size belongs, not after it.
         b"ftyp\x00\x00\x00\x18isom",
-        # A RIFF file of another form: a WAV.
-        b"RIFF\x24\x00\x00\x00WAVEfmt ",
         b"",
+        # The first box: smaller than an `ftyp` can be, larger than FTYP_MAX, longer than the
+        # file, of size 0 (to the end of the file), of a 64-bit size cut short, of a length
+        # not a whole number of brands.
+        struct.pack(">I", 12) + b"ftypisom" + box(b"mdat", b"x"),
+        _ftyp(4100) + box(b"mdat", b"x"),
+        struct.pack(">I", 64) + mp4()[4:],
+        b"\x00\x00\x00\x00ftypisom\x00\x00\x02\x00isomiso2",
+        struct.pack(">I", 1) + b"ftyp" + b"\x00\x00\x00",
+        struct.pack(">I", 1) + b"ftyp" + struct.pack(">Q", 8) + b"isom" + box(b"mdat", b"x"),
+        struct.pack(">I", 26) + b"ftypisom\x00\x00\x02\x00isomiso2is" + box(b"mdat", b"x"),
+        # Brands of no video file: JPEG 2000 and JPEG XL images, HEIF and AVIF, a DASH segment.
+        mp4(b"frames", brand=b"jp2 "),
+        mp4(b"frames", brand=b"jxl "),
+        mp4(b"frames", brand=b"heic"),
+        mp4(b"frames", brand=b"avif"),
+        mp4(b"frames", brand=b"dash"),
+        # The box after the `ftyp`: missing, cut short, longer than the file, of an unprintable
+        # type, of a size smaller than its header.
+        mp4()[:24],
+        mp4()[:28],
+        mp4()[:24] + struct.pack(">I", 99) + b"mdat",
+        mp4()[:24] + struct.pack(">I", 8) + b"md\x00t",
+        mp4()[:24] + struct.pack(">I", 4) + b"mdat",
+        # EBML: another DocType, none, two, an unknown header size, a header longer than the
+        # file, an Element ID not whole, no body after the header.
+        mkv(b"matroskb"),
+        b"\x1a\x45\xdf\xa3\x84" + b"\x42\x86\x81\x01" + b"\x18\x53\x80\x67\x80",
+        mkv(b"webm", body=b""),
+        b"\x1a\x45\xdf\xa3\xff" + b"\x42\x82\x84webm" + b"\x18\x53\x80\x67\x80",
+        b"\x1a\x45\xdf\xa3\x9f" + b"\x42\x82\x84webm",
+        b"\x1a\x45\xdf\xa3\x81\x00" + b"\x18\x53\x80\x67\x80",
+        # RIFF: a WAV, an AVI that says it is longer than the file, one too short for its form.
+        avi(b"fmt ", form=b"WAVE"),
+        avi(form=b"AVIX"),
+        b"RIFF" + struct.pack("<I", 99) + b"AVI LIST",
+        b"RIFF" + struct.pack("<I", 0) + b"AVI LIST",
     ],
 )
-def test_a_video_that_is_not_a_self_contained_container_is_refused_by_its_line(tmp_path, data):
+def test_a_clip_that_is_not_a_well_formed_container_is_refused(data):
+    assert str(_problem(data)).startswith("is not an MP4, MOV, Matroska, WebM or AVI file")
+
+
+def test_an_ebml_header_of_unknown_size_is_refused():
+    # All size bits set means "unknown" (RFC 8794, 6.2); here it would read as 127, the
+    # header's length, a Void element (0xEC, 11.3.2) filling it after the DocType.
+    def header(void: int) -> bytes:
+        return ebml(0x4286, b"\x01") + ebml(0x4282, b"webm") + ebml(0xEC, b"\x00" * void)
+
+    assert len(header(114)) == 127
+    body = b"\x18\x53\x80\x67\x80"
+    assert _problem(b"\x1a\x45\xdf\xa3\xfe" + header(113) + body) is None
+    assert _problem(b"\x1a\x45\xdf\xa3\xff" + header(114) + body) is not None
+
+
+def test_an_ebml_header_must_end_inside_the_window():
+    # A DocType, then a Void element to the header's end 2 MiB in: whole in the file, but not
+    # in the bytes FFmpeg probes.
+    size = 2 * HEAD
+    void = b"\xec" + (0x10000000 | (size - 7 - 5)).to_bytes(4, "big")
+    header = b"\x42\x82\x84webm" + void
+    data = b"\x1a\x45\xdf\xa3" + (0x10000000 | size).to_bytes(4, "big") + header
+    data += b"\x00" * (8 + size - len(data)) + b"\x18\x53\x80\x67\x80"
+    assert str(_problem(data)).startswith("is not an MP4")
+
+
+def test_an_ebml_child_must_end_inside_the_header():
+    # The DocType says 8 bytes in a 7-byte header; read on, null octets would end it at `webm`.
+    data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x88webm\x00\x00\x00\x00\x18\x53\x80\x67\x80"
+    assert str(_problem(data)).startswith("is not an MP4")
+    assert _problem(data.replace(b"\x88webm", b"\x84webm")) is None
+
+
+def test_two_doctypes_are_refused():
+    header = ebml(0x4286, b"\x01") + ebml(0x4282, b"webm") + ebml(0x4282, b"webm")
+    data = ebml(0x1A45DFA3, header) + b"\x18\x53\x80\x67\x80"
+    assert _problem(data) is not None
+    single = ebml(0x1A45DFA3, ebml(0x4286, b"\x01") + ebml(0x4282, b"webm"))
+    assert _problem(single + b"\x18\x53\x80\x67\x80") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "demuxer"),
+    [
+        (MPD, "DASH"),
+        (MPD.lower(), "DASH"),
+        (b"<MPD profiles='urn:3GPP:PSS:profile:DASH1'>", "DASH"),
+        (b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n", "HLS"),
+        (b"ffconcat version 1.0\nfile a.mp4\n", "concat"),
+        (b"<CompositionPlaylist><ContentTitle>a</ContentTitle>", "IMF"),
+        (b"\nc=IN IP4 127.0.0.1\n", "SDP"),
+        (b"# VobSub index file, v7\n", "VobSub"),
+    ],
+)
+def test_a_container_carrying_a_text_demuxers_probe_is_refused(text, demuxer):
+    # In the `mdat` of a well-formed MP4, at its start and at the window's last bytes (after
+    # the 24-byte `ftyp` and the `mdat`'s 8-byte header).
+    at_end = mp4(b"\x00" * (HEAD - 32 - len(text)) + text)
+    assert at_end[:HEAD].endswith(text)
+    for data in (mp4(text), at_end):
+        problem = str(_problem(data))
+        assert problem.startswith("carries "), problem
+        assert f"FFmpeg's {demuxer} demuxer" in problem
+    for data in (mkv(body=b"\x18\x53\x80\x67\x80" + text), avi(b"LIST" + text)):
+        assert f"FFmpeg's {demuxer} demuxer" in str(_problem(data))
+
+
+def test_mpd_without_a_profile_is_not_what_dash_probes():
+    # dash_probe takes `<MPD` only with a DASH profile (dashdec.c:2759); `<mpd` alone is a few
+    # bytes any clip's frames may hold.
+    assert _problem(mp4(b"<mpd" + b"\x00" * 64)) is None
+
+
+def test_a_video_that_is_not_a_self_contained_container_is_refused_by_its_line(tmp_path):
     rows = _rows(tmp_path)
-    (tmp_path / "clips" / "scene-1.mp4").write_bytes(data)
+    (tmp_path / "clips" / "scene-1.mp4").write_bytes(b"<!--ftypjp2 -->" + MPD)
     decoder = FakeVideoDecoder()
     with pytest.raises(PrepareError, match=r":4: the video .*scene-1.mp4 is not an MP4, MOV"):
         prepare(_request(tmp_path, rows, videos=decoder))
     assert decoder.calls == []
 
 
-@pytest.mark.parametrize(
-    "head",
-    [
-        MP4_HEAD,
-        b"\x00\x00\x00\x14ftypqt  ",
-        b"\x1a\x45\xdf\xa3\x01\x00\x00\x00",
-        b"RIFF\x24\x00\x00\x00AVI LIST",
-    ],
-)
-def test_mp4_mov_matroska_and_avi_are_decoded(tmp_path, head):
+def test_a_video_carrying_a_manifest_in_the_window_is_refused_by_its_line(tmp_path):
     rows = _rows(tmp_path)
-    (tmp_path / "clips" / "scene-1.mp4").write_bytes(head + b"rest")
-    assert llm_video.container_problem(head) is None
+    (tmp_path / "clips" / "scene-1.mp4").write_bytes(mp4(b"\x00" * (HEAD - 200) + MPD))
+    decoder = FakeVideoDecoder()
+    with pytest.raises(
+        PrepareError, match=r":4: the video .*scene-1.mp4 carries b'<mpd' .* FFmpeg's DASH"
+    ):
+        prepare(_request(tmp_path, rows, videos=decoder))
+    assert decoder.calls == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [mp4(b"rest"), mp4(b"rest", brand=b"qt  "), mkv(), avi(), mp4(b"\x01" * (2 * HEAD))],
+)
+def test_mp4_mov_matroska_and_avi_are_decoded(tmp_path, data):
+    rows = _rows(tmp_path)
+    (tmp_path / "clips" / "scene-1.mp4").write_bytes(data)
     result = prepare(_request(tmp_path, rows))
     assert result.outcome is not Outcome.FAILED

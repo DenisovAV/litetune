@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from llm_video_fixtures import smolvlm2_parts
+from llm_video_fixtures import mp4, smolvlm2_parts
 
 from litetune import envs, llm_video
 from litetune.llm_video import (
@@ -365,7 +365,7 @@ def _run_clip(tmp_path: Path, data: bytes) -> tuple[dict[str, Any], _Processor, 
     return namespace["clip"](spec, job, out, tools), processor, source
 
 
-MP4 = b"\x00\x00\x00\x18ftypisom" + b"frames"
+MP4 = mp4(b"frames")
 
 
 def test_the_checkpoints_video_path_is_given_a_copy_of_the_hashed_bytes(tmp_path):
@@ -385,6 +385,33 @@ def test_the_script_refuses_a_playlist_before_anything_opens_it(tmp_path):
     assert facts["error"].startswith("ValueError: is not an MP4, MOV, Matroska, WebM or AVI")
     assert processor.video_paths == []
     assert list((tmp_path / "video").iterdir()) == [tmp_path / "video" / "frames"]
+
+
+MPD = b'<MPD profiles="urn:mpeg:dash:profile:isoff-live:2011"><BaseURL>/etc/</BaseURL></MPD>'
+
+
+@pytest.mark.parametrize(
+    ("data", "refusal"),
+    [
+        (b"<!--ftypjp2 -->" + MPD, "ValueError: is not an MP4, MOV, Matroska, WebM or AVI"),
+        (
+            mp4(b"\x00" * (llm_video.CONTAINER_HEAD - 32 - len(MPD)) + MPD),
+            "ValueError: carries b'<mpd' in its first 1048576 bytes, which FFmpeg's DASH",
+        ),
+    ],
+)
+def test_the_script_refuses_what_ffmpeg_could_probe_as_a_manifest(tmp_path, data, refusal):
+    facts, processor, _ = _run_clip(tmp_path, data)
+    assert facts["error"].startswith(refusal), facts["error"]
+    assert processor.video_paths == []
+
+
+def test_the_script_checks_a_clip_larger_than_the_window_by_its_whole_size(tmp_path):
+    data = mp4(b"\x01" * (2 * llm_video.CONTAINER_HEAD))
+    facts, processor, _ = _run_clip(tmp_path, data)
+    assert facts["error"] is None
+    [(path, held)] = processor.video_paths
+    assert path.endswith(".mp4") and held == data
 
 
 SECRET = "https://user:hunter2@example.com/clip.m3u8?token=abc"

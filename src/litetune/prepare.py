@@ -2743,11 +2743,12 @@ def _clip_requests(
             try:
                 with file.open("rb") as handle:
                     head = handle.read(CONTAINER_HEAD)
+                    size = file.stat().st_size
                 digests[file] = sha256_hex(file)
-                sizes[digests[file]] = file.stat().st_size
+                sizes[digests[file]] = size
             except OSError as exc:
                 raise PrepareError(f"{path}:{row.lineno}: {file} could not be read: {exc}") from exc
-            if (problem := container_problem(head)) is not None:
+            if (problem := container_problem(head, size)) is not None:
                 raise PrepareError(f"{path}:{row.lineno}: the video {file} {problem}")
         sha = digests[file]
         sources.setdefault(sha, file)

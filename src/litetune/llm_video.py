@@ -441,41 +441,211 @@ class VideoDecoder(Protocol):
 # `FRAMES_SCRIPT` checks the bytes it hashed with it, and `prepare` runs the same source here
 # (`container_problem`) to refuse the row before anything is decoded.
 #
-# Only self-contained containers: FFmpeg opens a playlist (HLS, DASH), an ffconcat list, an SDP
-# description and other text formats by reading the URLs and paths written in them, so a
-# "video" of that kind would make the decoder read whatever it names into frames. Neither
-# torchcodec 0.17.0 (`VideoDecoder.__init__` takes no FFmpeg options,
+# Only self-contained containers: FFmpeg opens a playlist (HLS, DASH), an ffconcat list, an IMF
+# composition playlist, an SDP description and other text formats by reading the URLs and paths
+# written in them, so a "video" of that kind would make the decoder read whatever it names into
+# frames. Neither torchcodec 0.17.0 (`VideoDecoder.__init__` takes no FFmpeg options,
 # `decoders/_video_decoder.py:180-194`) nor transformers 5.27.1's video path
-# (`read_video_torchcodec`, `video_utils.py:639-646`) lets a caller restrict FFmpeg's demuxers
-# or protocols, so the bytes are checked before either sees them. The magic numbers:
-# - ISO base media (MP4, MOV, M4V): the file begins with a box, a 4-byte size and its 4-byte
-#   type, and the first is `ftyp` (ISO/IEC 14496-12, 4.2 and 4.3);
-# - Matroska and WebM: the EBML header's element ID 0x1A45DFA3 (RFC 8794, 11.2.1);
-# - AVI: a RIFF file, `RIFF`, a 4-byte size, then the form type `AVI ` (RFC 2361).
+# (`read_video_torchcodec`, `video_utils.py:639-646`) lets a caller restrict FFmpeg's demuxers.
+# torchcodec empties the protocol whitelist when it reads bytes (`forbid_nested_protocols`,
+# `_core/FFMPEGCommon.cpp:743-752`, `_core/SingleStreamDecoder.cpp:65`), but the checkpoint's
+# video path opens a file by its path, where FFmpeg's file protocol allows "file,crypto,data"
+# (libavformat/file.c:452, avio.c:237-239), so a list of local files would still be read.
+#
+# FFmpeg does not pick a demuxer by what this check says: it gives the first bytes of the file to
+# every demuxer's read_probe and opens it as the one scoring highest (libavformat/format.c,
+# `probe_input_format_internal`), reading 2048 bytes first and doubling up to the context's
+# `format_probesize` (format.c:303), by default PROBE_BUF_MAX, 1 MiB (options_table.h:40,
+# internal.h:36; demux.c:170 and 187 pass it, and torchcodec sets no option). A check of a few
+# magic bytes is therefore a parser differential: `<!--ftypjp2 --><MPD ...` has `ftyp` at
+# offset 4, mov_probe scores a `jp2 ` brand 5 (mov.c:11566-11571), and dash_probe scores the
+# `<MPD` 100. So the file must be a well-formed container whose own probe scores 100, and the
+# whole window FFmpeg probes must carry nothing the text demuxers' probes match. FFmpeg line
+# numbers are at FFmpeg master eb8147ea (2026-12-27).
+#
+# The containers, each by its structure:
+# - ISO base media (MP4, MOV, M4V, 3GP): a box is a 32-bit big-endian size and a 4-byte type,
+#   the size 1 meaning a 64-bit size follows the type and 0 meaning "to the end of the file"
+#   (ISO/IEC 14496-12, 4.2); the first box is `ftyp`, its major brand, a 4-byte minor version
+#   and 4-byte compatible brands to its end (4.3). The major brand must be one of a video file
+#   in the MP4 registration authority's list (mp4ra.org, data/brands.csv): the ISO file format
+#   versions isom and iso2-iso9, avc1, mp41 and mp42, QuickTime's `qt  `, iTunes' `M4V `, and
+#   3GPP's 3gp4-3gp9 and 3g2a; not a DASH segment (`dash`), not an image (`jp2 `, `jpx `,
+#   `heic`, `mif1`, `avif`, ...). The `ftyp` is at most FTYP_MAX bytes, and the box after it has
+#   a whole header inside the file.
+# - Matroska and WebM: an EBML header, the element 0x1A45DFA3 with a known size (RFC 8794, 6.2,
+#   8.1, 11.2.1), whose children are whole Element IDs and sizes (5, 6) and hold one DocType
+#   (0x4282, 11.2.6), `matroska` or `webm` up to its first null octet (13), the two FFmpeg's
+#   matroska_probe scores 100 (matroskadec.c:896, 1683); a body follows the header.
+# - AVI: `RIFF`, a 32-bit little-endian size of what follows it, then the form type `AVI `
+#   (Microsoft, "AVI RIFF File Reference"; avidec.c:158); the size is at least the form type's 4
+#   bytes and inside the file (an OpenDML file has more RIFF chunks after the first).
+#
+# The text the probes match, from each read_probe at FFmpeg master: HLS `#EXTM3U` (hls.c:3557),
+# DASH `<MPD` with a `dash:profile` or `3GPP:PSS:profile:DASH1` (dashdec.c:2759, matched
+# case-insensitively there), ffconcat `ffconcat version 1.0` (concatdec.c:79), IMF
+# `<CompositionPlaylist` with `ContentTitle>` (imfdec.c:932), SDP a line `c=IN IP`
+# (rtsp.c:2636) and VobSub `# VobSub index file,` (mpeg.c:762). Some of those probes look only at
+# the start of the buffer or stop at the first null byte; this check looks for each anywhere in
+# the window and in any case, which only refuses more.
 CONTAINER_SOURCE = r"""
-VIDEO_CONTAINER_HEAD = 12
+VIDEO_CONTAINER_HEAD = 1 << 20
+VIDEO_CONTAINER_SHOWN = 12
+FTYP_MAX = 4096
+ISO_VIDEO_BRANDS = frozenset([
+    b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"iso7", b"iso8", b"iso9",
+    b"avc1", b"mp41", b"mp42", b"qt  ", b"M4V ",
+    b"3gp4", b"3gp5", b"3gp6", b"3gp7", b"3gp8", b"3gp9", b"3g2a",
+])
+EBML_HEADER_ID = 0x1A45DFA3
+EBML_DOCTYPE_ID = 0x4282
+EBML_DOCTYPES = (b"matroska", b"webm")
+# (demuxer, every one of these, and one of these if any), lowercased.
+PROBED_TEXT = (
+    ("HLS", (b"#extm3u",), ()),
+    ("DASH", (b"<mpd",), (b"dash:profile", b"3gpp:pss:profile:dash1")),
+    ("concat", (b"ffconcat version 1.0",), ()),
+    ("IMF", (b"<compositionplaylist", b"contenttitle>"), ()),
+    ("SDP", (b"c=in ip",), ()),
+    ("VobSub", (b"# vobsub index file,",), ()),
+)
 
 
-def video_container(head):
-    '''The container the bytes `head` begin, as (name, extension); `None` for any other.'''
-    if len(head) >= 8 and head[4:8] == b"ftyp":
-        return "ISO base media (MP4, MOV)", ".mp4"
-    if head[:4] == b"\x1a\x45\xdf\xa3":
-        return "Matroska or WebM", ".mkv"
-    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
-        return "AVI", ".avi"
+def box_header(head, at, size):
+    '''(length, header length) of the ISO box at `at` of a `size`-byte file starting `head`,
+    or `None` unless its header is whole, its type four printable characters and it ends
+    inside the file.'''
+    known = min(len(head), size)
+    if at + 8 > known:
+        return None
+    length, header = int.from_bytes(head[at:at + 4], "big"), 8
+    if length == 1:
+        # Cut short, the 64-bit size reads smaller than the box would have to be.
+        length, header = int.from_bytes(head[at + 8:at + 16], "big"), 16
+    elif length == 0:
+        length = size - at
+    if length < header or at + length > size:
+        return None
+    if not all(0x20 <= c <= 0x7E for c in head[at + 4:at + 8]):
+        return None
+    return length, header
+
+
+def iso_container(head, size):
+    first = box_header(head, 0, size)
+    if first is None or head[4:8] != b"ftyp":
+        return None
+    length, header = first
+    if not header + 8 <= length <= FTYP_MAX or (length - header) % 4:
+        return None
+    if bytes(head[header:header + 4]) not in ISO_VIDEO_BRANDS:
+        return None
+    if box_header(head, length, size) is None:
+        return None
+    return "ISO base media (MP4, MOV)", ".mp4"
+
+
+def ebml_vint(data, at, end, marker):
+    '''(value, width) of the EBML variable-size integer at `at`, ending by `end`, its marker
+    bit kept for an Element ID; `None` if it is not whole.'''
+    if at >= end:
+        return None
+    width = 1
+    while width <= 8 and not data[at] & (0x100 >> width):
+        width += 1
+    if width > 8 or at + width > end:
+        return None
+    value = data[at] if marker else data[at] & ((0x100 >> width) - 1)
+    for byte in data[at + 1:at + width]:
+        value = (value << 8) | byte
+    return value, width
+
+
+def ebml_size(data, at, end):
+    '''An element's data size and its width; `None` if it is not whole or is unknown.'''
+    got = ebml_vint(data, at, end, False)
+    if got is None or got[0] == (1 << (7 * got[1])) - 1:
+        return None
+    return got
+
+
+def ebml_container(head, size):
+    known = min(len(head), size)
+    if known < 5 or int.from_bytes(head[:4], "big") != EBML_HEADER_ID:
+        return None
+    got = ebml_size(head, 4, known)
+    if got is None:
+        return None
+    at = 4 + got[1]
+    end = at + got[0]
+    if end > known or end >= size:
+        return None
+    doctypes = []
+    while at < end:
+        ident = ebml_vint(head, at, end, True)
+        if ident is None:
+            return None
+        at += ident[1]
+        got = ebml_size(head, at, end)
+        if got is None or at + got[1] + got[0] > end:
+            return None
+        at += got[1]
+        if ident[0] == EBML_DOCTYPE_ID:
+            doctypes.append(bytes(head[at:at + got[0]]).split(b"\x00", 1)[0])
+        at += got[0]
+    if len(doctypes) != 1 or doctypes[0] not in EBML_DOCTYPES:
+        return None
+    return "Matroska or WebM", ".mkv"
+
+
+def avi_container(head, size):
+    if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"AVI ":
+        return None
+    riff = int.from_bytes(head[4:8], "little")
+    if riff < 4 or 8 + riff > size:
+        return None
+    return "AVI", ".avi"
+
+
+def video_container(head, size):
+    '''The container a `size`-byte file starting with the bytes `head` is, as (name,
+    extension); `None` for any other.'''
+    for container in (iso_container, ebml_container, avi_container):
+        found = container(head, size)
+        if found is not None:
+            return found
     return None
 
 
-def video_container_problem(head):
-    '''Why a clip starting with `head` is not one litetune decodes, or `None`.'''
-    if video_container(head) is not None:
-        return None
-    return (
-        "is not an MP4, MOV, Matroska, WebM or AVI file: it begins %r. A playlist, a list "
-        "of files or a stream description makes FFmpeg read what it names, so only a "
-        "self-contained container is decoded" % bytes(head[:VIDEO_CONTAINER_HEAD])
-    )
+def probed_text(head):
+    '''(demuxer, text) of the first text demuxer whose probe the bytes FFmpeg probes match.'''
+    window = bytes(head[:VIDEO_CONTAINER_HEAD]).lower()
+    for demuxer, every, some in PROBED_TEXT:
+        if all(text in window for text in every) and (
+            not some or any(text in window for text in some)
+        ):
+            return demuxer, every[0]
+    return None
+
+
+def video_container_problem(head, size):
+    '''Why a `size`-byte clip whose first VIDEO_CONTAINER_HEAD bytes (or all, if fewer) are
+    `head` is not one litetune decodes, or `None`.'''
+    if video_container(head, size) is None:
+        return (
+            "is not an MP4, MOV, Matroska, WebM or AVI file: it begins %r. A playlist, a list "
+            "of files or a stream description makes FFmpeg read what it names, so only a "
+            "well-formed self-contained container is decoded"
+            % bytes(head[:VIDEO_CONTAINER_SHOWN])
+        )
+    found = probed_text(head)
+    if found is not None:
+        return (
+            "carries %r in its first %d bytes, which FFmpeg's %s demuxer probes for: FFmpeg "
+            "could open it as a list of what it names, so it is not decoded"
+            % (found[1], VIDEO_CONTAINER_HEAD, found[0])
+        )
+    return None
 """
 
 _CONTAINER: dict[str, Any] = {}
@@ -484,9 +654,10 @@ exec(compile(CONTAINER_SOURCE, "litetune video container source", "exec"), _CONT
 CONTAINER_HEAD: Final[int] = _CONTAINER["VIDEO_CONTAINER_HEAD"]
 
 
-def container_problem(head: bytes) -> str | None:
-    """Why a clip starting with `head` is not one litetune decodes (`CONTAINER_SOURCE`)."""
-    problem: str | None = _CONTAINER["video_container_problem"](head)
+def container_problem(head: bytes, size: int) -> str | None:
+    """Why a `size`-byte clip whose first `CONTAINER_HEAD` bytes (or all, if fewer) are `head`
+    is not one litetune decodes (`CONTAINER_SOURCE`)."""
+    problem: str | None = _CONTAINER["video_container_problem"](head, size)
     return problem
 
 
@@ -639,12 +810,13 @@ def clip(spec, job, out, tools):
                 "its bytes hash to %s, not the %s prepare read; it changed since"
                 % (sha256_hex(data), job["sha256"])
             )
-        problem = video_container_problem(data[:VIDEO_CONTAINER_HEAD])
+        head = data[:VIDEO_CONTAINER_HEAD]
+        problem = video_container_problem(head, len(data))
         if problem is not None:
             raise ValueError(problem)
         # The checkpoint's own video path opens a file by its path: it is given a copy of the
         # bytes hashed and checked here, never the row's path, which could change in between.
-        copy = out / (".source-%s%s" % (job["sha256"], video_container(data)[1]))
+        copy = out / (".source-%s%s" % (job["sha256"], video_container(head, len(data))[1]))
         copy.write_bytes(data)
         torch, Image, processor = tools["torch"], tools["Image"], tools["processor"]
         decoder = tools["VideoDecoder"](data, seek_mode="exact", num_ffmpeg_threads=0)

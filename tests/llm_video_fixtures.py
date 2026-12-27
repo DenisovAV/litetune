@@ -165,6 +165,41 @@ def write_video(
     return path, digest
 
 
+# -- a clip's container, as `llm_video.CONTAINER_SOURCE` reads it ------------------------------
+
+
+def box(kind: bytes, payload: bytes) -> bytes:
+    """An ISO base media box: its 32-bit big-endian size, its type, its payload
+    (ISO/IEC 14496-12, 4.2)."""
+    return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+
+def mp4(payload: bytes = b"", brand: bytes = b"isom") -> bytes:
+    """An MP4 file's bytes: an `ftyp` of major brand `brand` and two compatible brands, then an
+    `mdat` box holding `payload`."""
+    return box(b"ftyp", brand + b"\x00\x00\x02\x00" + b"isomiso2") + box(b"mdat", payload)
+
+
+def ebml(element: int, payload: bytes) -> bytes:
+    """An EBML element of a one-octet data size (RFC 8794, 6): its ID's bytes, the size, the
+    payload."""
+    assert len(payload) < 0x7F
+    width = (element.bit_length() + 7) // 8
+    return element.to_bytes(width, "big") + bytes([0x80 | len(payload)]) + payload
+
+
+def mkv(doctype: bytes = b"webm", body: bytes = b"\x18\x53\x80\x67\x80") -> bytes:
+    """A Matroska or WebM file's bytes: an EBML header of EBMLVersion 1 and `doctype`, then
+    `body` (by default an empty Segment)."""
+    header = ebml(0x4286, b"\x01") + ebml(0x4282, doctype)
+    return ebml(0x1A45DFA3, header) + body
+
+
+def avi(rest: bytes = b"LIST\x04\x00\x00\x00hdrl", form: bytes = b"AVI ") -> bytes:
+    """An AVI file's bytes: `RIFF`, the little-endian size of what follows it, `form`, `rest`."""
+    return b"RIFF" + struct.pack("<I", 4 + len(rest)) + form + rest
+
+
 # -- a decoder that needs no torch -------------------------------------------------------------
 
 
