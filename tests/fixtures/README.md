@@ -125,3 +125,26 @@ log reader is tested on them.
 | `text-cpu.logcat.txt` | `2026-10-31-eg2-npu-aot/device/pa3q-35/cpu_ft4.logcat.txt` |
 | `image-npu-ours.logcat.txt` | `2026-11-04-eg2-image-npu/device/ours_npu.logcat.txt` |
 | `image-npu-google.logcat.txt` | `2026-11-04-eg2-image-npu/device/google_npu.logcat.txt` |
+
+`hf_processor/<org>--<name>/` holds, for every checkpoint of `hf_configs/` whose config carries
+a `vision_config`, the files beside `config.json` that `inputs.takes` reads to tell whether it
+takes video: `preprocessor_config.json`, `processor_config.json` and
+`video_preprocessor_config.json`, where the checkpoint has them, each byte for byte at the
+revision `hf_configs/_revisions.json` names, read from the Hub on 2026-12-27. A file the
+checkpoint does not have is not here, and no other file of it is. Its chat template is a fixture
+these tests already pin where one holds the same bytes (`tests/llm_video_fixtures.py`,
+`TEMPLATES`), checked against the Hub's file on the same day:
+
+- `smolvlm2-500m-4cde9d2.chat_template.jinja` is SmolVLM2's `chat_template.json` string;
+- `Qwen/Qwen3.5-2B` at `15852e8c16360a2fea060d615a32b45270f8a8fc` ships the bytes of
+  `qwen3.5-0.8b-2fc0636.chat_template.jinja`;
+- `google/gemma-4-E2B-it` at `4adf15748de9e1a0097b6274cee9c15836c41c37` and `-E4B-it` at
+  `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` ship the bytes of
+  `gemma-4-e2b-it-3e22461.chat_template.jinja`;
+- `google/embeddinggemma-2`'s, at `914f7f89142e33e77833254d9c9b90c3cef7303b`, which no other
+  fixture holds, is `hf_processor/google--embeddinggemma-2/chat_template.jinja` (sha256
+  `4b852efc0b9960283e735363331e6f325b33bc74bdbaa076f595bc4e9b94d85e`);
+- Nemotron 3.5 Bolt's is not committed (`models.BOLT_TEMPLATE_SHA256`, above), and its files are
+  read without it.
+
+`test_inputs_video.py` checks what each checkpoint's files say.

@@ -7,12 +7,14 @@ change to either one that the other does not follow fails.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
+from llm_video_fixtures import REVISIONS, config_of, files_of, nothing_beside
 
 from litetune import capabilities as c
 from litetune import (
@@ -36,9 +38,6 @@ from litetune import (
 from litetune.recipes import ALIASES
 
 ROOT = Path(__file__).resolve().parents[1]
-# Each checkpoint's config.json, read from the Hub at the revision `_revisions.json` names.
-SNAPSHOTS = ROOT / "tests" / "fixtures" / "hf_configs"
-REVISIONS = json.loads((SNAPSHOTS / "_revisions.json").read_text(encoding="utf-8"))
 
 
 # The README row of each checkpoint, by its Hub id. The Qwen 3.5 row stands for three
@@ -76,19 +75,18 @@ ROWS: dict[str, tuple[str, ...]] = {
 }
 
 
-def config_of(hub_id: str, **changed: Any) -> dict[str, Any]:
-    """The checkpoint's config.json from its snapshot, with `changed` keys set over it; an id
-    with no snapshot is an error."""
-    path = SNAPSHOTS / (hub_id.replace("/", "--") + ".json")
-    config = json.loads(path.read_text(encoding="utf-8"))
-    config.update(changed)
-    return config
+only = c.CheckpointFiles.config_only
 
 
 def built_holes(cap: c.Capabilities) -> list[c.Hole]:
     """The holes besides the verify cells no predicate derives yet (`VERIFY_NOT_DERIVED`), which
     `test_verify_is_required_and_not_derived_yet` holds on their own."""
     return [h for h in cap.holes() if h.cell.reason != c.VERIFY_NOT_DERIVED]
+
+
+# A video row on a language model: nothing tunes one yet (`capabilities.VIDEO_NOT_READ`), so no
+# convert is held to one either.
+VIDEO_HOLES = {(c.VIDEO, c.TUNE), (c.VIDEO, c.LITERTLM), (c.VIDEO, c.ONNX)}
 
 
 def readme_matrix() -> dict[str, dict[str, str]]:
@@ -128,7 +126,7 @@ def test_every_readme_row_is_named_here():
 def test_the_grid_says_what_the_readme_row_says(row):
     said = readme_matrix()[row]
     for hub_id in ROWS[row]:
-        cap = c.of(hub_id, config_of(hub_id))
+        cap = c.of(hub_id, files_of(hub_id))
         assert cap.kind == "llm"
         text = cap.grid[c.TEXT]
         for column, stage in (
@@ -149,8 +147,8 @@ def test_the_grid_says_what_the_readme_row_says(row):
 def test_a_refused_readme_npu_cell_is_a_refused_cell():
     # FunctionGemma's README cell is "refused": `llm_npu.BLOCKED` turns it away, which is a
     # different fact from a family nobody has built (Gemma 3 1B's "no").
-    blocked = c.of("google/functiongemma-270m-it", config_of("google/functiongemma-270m-it"))
-    unbuilt = c.of("google/gemma-3-1b-it", config_of("google/gemma-3-1b-it"))
+    blocked = c.of("google/functiongemma-270m-it", files_of("google/functiongemma-270m-it"))
+    unbuilt = c.of("google/gemma-3-1b-it", files_of("google/gemma-3-1b-it"))
     assert blocked.grid[c.TEXT][c.NPU_QUALCOMM].status == "refused"
     assert "functiongemma" in llm_npu.BLOCKED
     assert unbuilt.grid[c.TEXT][c.NPU_QUALCOMM].status == "not_built"
@@ -163,19 +161,17 @@ def test_a_refused_readme_npu_cell_is_a_refused_cell():
 
 
 def test_takes_reads_vision_and_audio_from_the_config():
-    assert c.takes({"model_type": "qwen3"}) == (c.TEXT,)
-    assert c.takes({"model_type": "qwen3_5", "vision_config": {}}) == (c.TEXT, c.IMAGES)
-    assert c.takes({"model_type": "gemma4", "vision_config": {}, "audio_config": {}}) == (
-        c.TEXT,
-        c.IMAGES,
-        c.AUDIO,
-    )
+    assert c.takes(only({"model_type": "qwen3"})) == (c.TEXT,)
+    vision = {"model_type": "qwen3_5", "vision_config": {}}
+    assert c.takes(nothing_beside(vision)) == (c.TEXT, c.IMAGES)
+    both = {"model_type": "gemma4", "vision_config": {}, "audio_config": {}}
+    assert c.takes(nothing_beside(both)) == (c.TEXT, c.IMAGES, c.AUDIO)
     # A null section is no tower.
-    assert c.takes({"model_type": "gemma4", "audio_config": None}) == (c.TEXT,)
+    assert c.takes(only({"model_type": "gemma4", "audio_config": None})) == (c.TEXT,)
 
 
 def test_a_whisper_takes_audio_with_no_audio_config():
-    assert c.takes({"model_type": "whisper"}) == (c.AUDIO,)
+    assert c.takes(only({"model_type": "whisper"})) == (c.AUDIO,)
 
 
 def test_a_policy_takes_what_its_input_features_declare():
@@ -186,8 +182,9 @@ def test_a_policy_takes_what_its_input_features_declare():
             "observation.state": {"type": "STATE"},
         },
     }
-    assert c.takes(config) == (c.TEXT, c.IMAGES, c.ROBOT_STATE)
-    assert c.takes({"type": "smolvla", "input_features": {"s": {"type": "STATE"}}}) == (
+    assert c.takes(only(config)) == (c.TEXT, c.IMAGES, c.ROBOT_STATE)
+    state = {"type": "smolvla", "input_features": {"s": {"type": "STATE"}}}
+    assert c.takes(only(state)) == (
         c.TEXT,
         c.ROBOT_STATE,
     )
@@ -200,36 +197,37 @@ def test_a_policy_takes_what_its_input_features_declare():
 )
 def test_a_config_takes_cannot_read_is_refused_not_taken_for_text(config):
     with pytest.raises(c.UnknownArchitecture):
-        c.takes(config)
+        c.takes(only(config))
 
 
 # -- the grid by kind ------------------------------------------------------------------------
 
 
-def test_gemma_4_e2b_takes_and_is_converted_on_everything():
-    cap = c.of("google/gemma-4-E2B-it", config_of("google/gemma-4-E2B-it"))
-    assert cap.takes == (c.TEXT, c.IMAGES, c.AUDIO)
-    for input in cap.takes:
+def test_gemma_4_e2b_is_converted_on_everything_but_video():
+    cap = c.of("google/gemma-4-E2B-it", files_of("google/gemma-4-E2B-it"))
+    assert cap.takes == (c.TEXT, c.IMAGES, c.AUDIO, c.VIDEO)
+    for input in (c.TEXT, c.IMAGES, c.AUDIO):
         for stage in (c.TUNE, c.LITERTLM, c.ONNX):
             assert cap.grid[input][stage].accepted, (input, stage)
-    assert built_holes(cap) == []
+    assert {(h.input, h.stage) for h in built_holes(cap)} == VIDEO_HOLES
     assert cap.tool_calls == "gemma4"
     assert "google/gemma-4-E2B-it" in cap.decisions_measured
 
 
 def test_a_picture_model_whose_onnx_folder_carries_text_only_has_a_hole():
     # Qwen 3.5's configs carry a vision_config; litetune trains it on text only.
-    cap = c.of("Qwen/Qwen3.5-0.8B", config_of("Qwen/Qwen3.5-0.8B"))
-    assert cap.takes == (c.TEXT, c.IMAGES)
+    cap = c.of("Qwen/Qwen3.5-0.8B", files_of("Qwen/Qwen3.5-0.8B"))
+    assert cap.takes == (c.TEXT, c.IMAGES, c.VIDEO)
     assert {(h.input, h.stage) for h in built_holes(cap)} == {
         (c.IMAGES, c.TUNE),
         (c.IMAGES, c.LITERTLM),
         (c.IMAGES, c.ONNX),
+        *VIDEO_HOLES,
     }
 
 
 def test_a_size_convert_onnx_has_not_built_is_a_hole_in_a_required_stage():
-    cap = c.of("Qwen/Qwen3-8B", config_of("Qwen/Qwen3-8B"))
+    cap = c.of("Qwen/Qwen3-8B", files_of("Qwen/Qwen3-8B"))
     onnx = cap.grid[c.TEXT][c.ONNX]
     assert onnx.status == "not_built"
     assert onnx.reason == onnx_convert.family_refusal("qwen-3", "Qwen/Qwen3-8B")
@@ -237,7 +235,7 @@ def test_a_size_convert_onnx_has_not_built_is_a_hole_in_a_required_stage():
 
 
 def test_an_npu_that_is_not_built_is_no_hole():
-    cap = c.of("Qwen/Qwen3-1.7B", config_of("Qwen/Qwen3-1.7B"))
+    cap = c.of("Qwen/Qwen3-1.7B", files_of("Qwen/Qwen3-1.7B"))
     assert cap.grid[c.TEXT][c.NPU_QUALCOMM].status == "not_built"
     assert built_holes(cap) == []
 
@@ -283,8 +281,8 @@ def test_an_input_with_no_cell_at_an_accepting_stage_is_a_hole():
 
 
 def test_embeddinggemma_2_is_refused_by_convert_onnx_and_bge_is_not(tmp_path):
-    eg2 = c.of("google/embeddinggemma-2", config_of("google/embeddinggemma-2"))
-    bge = c.of("BAAI/bge-small-en-v1.5", {"model_type": "bert"})
+    eg2 = c.of("google/embeddinggemma-2", files_of("google/embeddinggemma-2"))
+    bge = c.of("BAAI/bge-small-en-v1.5", only({"model_type": "bert"}))
     assert eg2.kind == bge.kind == "embedding"
     assert eg2.grid[c.TEXT][c.ONNX].status == "refused"
     # In the words `convert onnx` refuses an embedding checkpoint with.
@@ -295,10 +293,11 @@ def test_embeddinggemma_2_is_refused_by_convert_onnx_and_bge_is_not(tmp_path):
     assert bge.grid[c.TEXT][c.ONNX].accepted
     assert eg2.grid[c.TEXT][c.NPU_QUALCOMM].accepted
     assert not bge.grid[c.TEXT][c.NPU_QUALCOMM].accepted
-    # EmbeddingGemma 2 takes audio; litetune tunes it on text and pictures.
-    assert eg2.takes == (c.TEXT, c.IMAGES, c.AUDIO)
+    # EmbeddingGemma 2 takes audio and video; litetune tunes it on text and pictures.
+    assert eg2.takes == (c.TEXT, c.IMAGES, c.AUDIO, c.VIDEO)
     assert eg2.grid[c.IMAGES][c.TUNE].accepted
     assert not eg2.grid[c.AUDIO][c.TUNE].accepted
+    assert not eg2.grid[c.VIDEO][c.TUNE].accepted
 
 
 SMOLVLA = {
@@ -308,7 +307,7 @@ SMOLVLA = {
 
 
 def test_smolvla_is_converted_and_compiled_for_its_npu_on_every_input():
-    cap = c.of("lerobot/smolvla_libero", SMOLVLA)
+    cap = c.of("lerobot/smolvla_libero", only(SMOLVLA))
     assert cap.kind == "robot"
     for input in cap.takes:
         assert cap.grid[input][c.NPU_QUALCOMM].socs == vla_npu.NPU_SOCS
@@ -316,7 +315,7 @@ def test_smolvla_is_converted_and_compiled_for_its_npu_on_every_input():
 
 
 def test_a_groot_policy_is_refused_on_the_npu_in_vla_npus_words():
-    cap = c.of("nvidia/gr00t", dict(SMOLVLA, type="groot"))
+    cap = c.of("nvidia/gr00t", only(dict(SMOLVLA, type="groot")))
     npu = cap.grid[c.TEXT][c.NPU_QUALCOMM]
     assert npu.status == "refused"
     assert npu.reason == vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), True)
@@ -327,7 +326,7 @@ def test_a_groot_policy_is_refused_on_the_npu_in_vla_npus_words():
     "hub_id", ["openai/whisper-tiny", "openai/whisper-base", "openai/whisper-small"]
 )
 def test_a_whisper_is_tuned_and_converted_on_audio(hub_id):
-    cap = c.of(hub_id, {"model_type": "whisper"})
+    cap = c.of(hub_id, only({"model_type": "whisper"}))
     assert cap.kind == "stt"
     assert cap.takes == (c.AUDIO,)
     assert set(cap.grid[c.AUDIO]) == {c.TUNE, c.LITERTLM, c.ONNX, *c.VERIFY_STAGES}
@@ -336,14 +335,14 @@ def test_a_whisper_is_tuned_and_converted_on_audio(hub_id):
 
 def test_a_language_model_no_rule_names_is_an_error_not_text():
     with pytest.raises(c.UnknownArchitecture):
-        c.of("someone/unknown-7b", {"model_type": "llama"})
+        c.of("someone/unknown-7b", only({"model_type": "llama"}))
 
 
 def test_as_dict_is_json():
-    cap = c.of("google/gemma-4-E2B-it", config_of("google/gemma-4-E2B-it"))
+    cap = c.of("google/gemma-4-E2B-it", files_of("google/gemma-4-E2B-it"))
     said = json.loads(json.dumps(cap.as_dict()))
     assert said["grid"]["audio"]["convert.onnx"]["status"] == "accepted"
-    npu = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()["grid"]["text"]
+    npu = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B")).as_dict()["grid"]["text"]
     assert npu["convert.npu.qualcomm"]["socs"] == list(llm_npu.NPU_SOCS)
     assert npu["convert.npu.qualcomm"]["conditions"]
 
@@ -351,7 +350,9 @@ def test_as_dict_is_json():
 def test_a_family_convert_onnx_turns_away_is_refused_not_unbuilt():
     # Gemma 4 26B-A4B falls to the generic `gemma-4` rule, which `onnx_convert.REFUSED_FAMILIES`
     # names: a refusal, not a size nobody has built yet.
-    cap = c.of("google/gemma-4-26B-A4B-it", {"model_type": "gemma4", "vision_config": {}})
+    cap = c.of(
+        "google/gemma-4-26B-A4B-it", nothing_beside({"model_type": "gemma4", "vision_config": {}})
+    )
     assert cap.family == "gemma-4"
     onnx = cap.grid[c.TEXT][c.ONNX]
     assert onnx.status == "refused"
@@ -371,7 +372,7 @@ def test_a_family_convert_onnx_turns_away_is_refused_not_unbuilt():
 def test_tool_calls_are_the_checkpoints_not_the_familys(hub_id, wire):
     # The README's tool-call sentence names LFM2.5 350M and not 230M or 1.2B JP, all one family
     # (`ModelRules.tool_path_patterns`).
-    assert c.of(hub_id, config_of(hub_id)).tool_calls == wire
+    assert c.of(hub_id, files_of(hub_id)).tool_calls == wire
 
 
 # -- refusals in the deciding module's words -------------------------------------------------
@@ -387,7 +388,7 @@ def test_tool_calls_are_the_checkpoints_not_the_familys(hub_id, wire):
 )
 def test_a_blocked_npu_family_is_refused_in_the_npu_paths_words(hub_id, family):
     # `llm_npu.BLOCKED` names a known failure, which is a refusal.
-    npu = c.of(hub_id, config_of(hub_id)).grid[c.TEXT][c.NPU_QUALCOMM]
+    npu = c.of(hub_id, files_of(hub_id)).grid[c.TEXT][c.NPU_QUALCOMM]
     assert npu.status == "refused"
     assert npu.reason == llm_npu.family_problem(family, hub_id)
 
@@ -396,20 +397,20 @@ def test_a_blocked_npu_family_is_refused_in_the_npu_paths_words(hub_id, family):
 
 
 def test_each_convert_stage_lists_the_precisions_its_command_takes():
-    llm = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).grid[c.TEXT]
+    llm = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B")).grid[c.TEXT]
     assert llm[c.LITERTLM].precisions == tuple(ALIASES)
     assert llm[c.ONNX].precisions == ("fp32", "fp16", "int8", "int4", "int4-tuned")
-    robot = c.of("lerobot/smolvla_libero", SMOLVLA).grid[c.TEXT]
+    robot = c.of("lerobot/smolvla_libero", only(SMOLVLA)).grid[c.TEXT]
     # `convert litertlm --recipe int4-tuned` is refused for a policy (`cli._tuned_int4_problem`).
     assert robot[c.LITERTLM].precisions == ("fp32", "fp16", "int8", "int4")
     assert robot[c.ONNX].precisions == tuple(vla_convert.RECIPES)
-    stt = c.of("openai/whisper-tiny", {"model_type": "whisper"}).grid[c.AUDIO]
+    stt = c.of("openai/whisper-tiny", only({"model_type": "whisper"})).grid[c.AUDIO]
     assert stt[c.LITERTLM].precisions == stt_litert.PRECISIONS
     assert stt[c.ONNX].precisions == stt_onnx.PRECISIONS
 
 
 def test_embeddinggemma_2_compiles_pictures_for_the_socs_googles_vision_file_is_pinned_for():
-    eg2 = c.of("google/embeddinggemma-2", config_of("google/embeddinggemma-2"))
+    eg2 = c.of("google/embeddinggemma-2", files_of("google/embeddinggemma-2"))
     text, images = eg2.grid[c.TEXT], eg2.grid[c.IMAGES]
     assert text[c.NPU_QUALCOMM].socs == embedding_npu.NPU_SOCS
     assert text[c.NPU_INTEL].socs == npu_intel.INTEL_SOCS
@@ -435,7 +436,7 @@ def test_an_embedding_npu_soc_its_export_refuses_is_not_listed(monkeypatch, chec
         return "no" if refused in socs else real(socs, *args, **kwargs)
 
     monkeypatch.setattr(embedding_export, check, refuse)
-    eg2 = c.of("google/embeddinggemma-2", config_of("google/embeddinggemma-2"))
+    eg2 = c.of("google/embeddinggemma-2", files_of("google/embeddinggemma-2"))
     images = eg2.grid[c.IMAGES][c.NPU_QUALCOMM]
     assert refused not in images.socs
     text = eg2.grid[c.TEXT][c.NPU_QUALCOMM]
@@ -443,7 +444,7 @@ def test_an_embedding_npu_soc_its_export_refuses_is_not_listed(monkeypatch, chec
 
 
 def test_bge_small_is_supported_on_the_one_input_it_takes():
-    bge = c.of("BAAI/bge-small-en-v1.5", {"model_type": "bert"})
+    bge = c.of("BAAI/bge-small-en-v1.5", only({"model_type": "bert"}))
     assert bge.takes == (c.TEXT,)
     for stage in (c.TUNE, c.LITERTLM, c.ONNX):
         assert bge.grid[c.TEXT][stage].accepted, stage
@@ -453,7 +454,7 @@ def test_bge_small_is_supported_on_the_one_input_it_takes():
 def test_an_npu_family_given_a_picture_tower_is_turned_away_whole():
     # `convert --npu` refuses a checkpoint that takes more than text (`llm_npu.media_problem`),
     # so no input of it is built and no NPU hole follows.
-    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", vision_config={}))
+    cap = c.of("Qwen/Qwen3-0.6B", nothing_beside(config_of("Qwen/Qwen3-0.6B", vision_config={})))
     said = llm_npu.media_problem("Qwen/Qwen3-0.6B", (c.TEXT, c.IMAGES))
     assert said is not None
     for input in cap.takes:
@@ -480,27 +481,27 @@ def test_onnx_is_required_of_every_kind(kind):
 
 
 def test_a_required_stage_is_a_hole_on_every_input_even_where_text_is_one_too():
-    cap = c.of("Qwen/Qwen3.5-9B", {"model_type": "qwen3_5", "vision_config": {}})
+    cap = c.of("Qwen/Qwen3.5-9B", nothing_beside({"model_type": "qwen3_5", "vision_config": {}}))
     holes = {(h.input, h.stage) for h in built_holes(cap)}
     assert {(c.TEXT, c.ONNX), (c.IMAGES, c.ONNX)} <= holes
 
 
 def test_audio_is_tuned_only_where_a_spec_names_the_checkpoint():
-    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", audio_config={}))
+    cap = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B", audio_config={}))
     tune = cap.grid[c.AUDIO][c.TUNE]
     assert tune.status == "not_built"
     assert "llm_audio.AUDIO_SPECS" in tune.reason
 
 
 def test_an_onnx_picture_folder_needs_both_the_family_and_the_checkpoints_spec():
-    qwen = c.of("Qwen/Qwen3.5-0.8B", config_of("Qwen/Qwen3.5-0.8B")).grid[c.IMAGES][c.ONNX]
+    qwen = c.of("Qwen/Qwen3.5-0.8B", files_of("Qwen/Qwen3.5-0.8B")).grid[c.IMAGES][c.ONNX]
     assert "PICTURE_SIZES" in qwen.reason
-    vl = c.of("LiquidAI/LFM2.5-VL-450M", config_of("LiquidAI/LFM2.5-VL-450M")).grid[c.IMAGES]
+    vl = c.of("LiquidAI/LFM2.5-VL-450M", files_of("LiquidAI/LFM2.5-VL-450M")).grid[c.IMAGES]
     assert vl[c.ONNX].accepted
 
 
 def test_a_whisper_litetune_has_not_pinned_is_speech_and_not_built():
-    cap = c.of("openai/whisper-large-v3", {"model_type": "whisper"})
+    cap = c.of("openai/whisper-large-v3", only({"model_type": "whisper"}))
     assert cap.kind == "stt"
     assert cap.takes == (c.AUDIO,)
     assert {h.stage for h in built_holes(cap)} == {c.TUNE, c.LITERTLM, c.ONNX}
@@ -510,12 +511,12 @@ def test_a_whisper_litetune_has_not_pinned_is_speech_and_not_built():
 
 
 def test_lora_files_say_why_in_the_rules_words():
-    lfm = c.of("LiquidAI/LFM2.5-350M", config_of("LiquidAI/LFM2.5-350M"))
+    lfm = c.of("LiquidAI/LFM2.5-350M", files_of("LiquidAI/LFM2.5-350M"))
     rules = models.identify("LiquidAI/LFM2.5-350M")
     assert rules is not None
     assert lfm.lora_file is not None and lfm.lora_file.targets == ("attention",)
     assert [x.says for x in lfm.lora_file.conditions] == [rules.lora_mlp_refused]
-    granite = c.of("ibm-granite/granite-4.1-3b", config_of("ibm-granite/granite-4.1-3b"))
+    granite = c.of("ibm-granite/granite-4.1-3b", files_of("ibm-granite/granite-4.1-3b"))
     assert granite.lora_file is not None and granite.lora_file.status == "not_built"
     assert "lora_slots_exporter" in granite.lora_file.reason
 
@@ -523,8 +524,9 @@ def test_lora_files_say_why_in_the_rules_words():
 @pytest.mark.parametrize("family", sorted(prepare.DECISION_MEASURED_ONCE))
 def test_decisions_measured_are_the_familys(family):
     hub_id = prepare.DECISION_MEASURED_ONCE[family][0]
-    config = config_of(hub_id)
-    assert c.of(hub_id, config).decisions_measured == prepare.DECISION_MEASURED_ONCE[family]
+    assert (
+        c.of(hub_id, files_of(hub_id)).decisions_measured == prepare.DECISION_MEASURED_ONCE[family]
+    )
 
 
 # -- the holes that remain on main, which PR 4 must close or waive (DESIGN §5.1) ---------------
@@ -532,26 +534,38 @@ def test_decisions_measured_are_the_familys(family):
 HOLES_ON_MAIN = {
     "Qwen/Qwen3-8B": {(c.TEXT, c.ONNX)},
     **{
-        q: {(c.IMAGES, c.TUNE), (c.IMAGES, c.LITERTLM), (c.IMAGES, c.ONNX)}
+        q: {(c.IMAGES, c.TUNE), (c.IMAGES, c.LITERTLM), (c.IMAGES, c.ONNX), *VIDEO_HOLES}
         for q in ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-4B")
+    },
+    # Every other checkpoint whose files say it takes video (`inputs.video_evidence`).
+    **{
+        hub_id: VIDEO_HOLES
+        for hub_id in (
+            "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+            "google/gemma-4-E2B-it",
+            "google/gemma-4-E4B-it",
+            "google/gemma-4-31B-it",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+            "OpenGVLab/InternVL3-1B-hf",
+        )
     },
     "google/embeddinggemma-2": {
         (c.TEXT, c.ONNX),
         (c.IMAGES, c.ONNX),
-        (c.AUDIO, c.TUNE),
-        (c.AUDIO, c.LITERTLM),
-        (c.AUDIO, c.ONNX),
-        (c.AUDIO, c.NPU_QUALCOMM),
-        (c.AUDIO, c.NPU_INTEL),
+        *(
+            (input, stage)
+            for input in (c.AUDIO, c.VIDEO)
+            for stage in (c.TUNE, c.LITERTLM, c.ONNX, c.NPU_QUALCOMM, c.NPU_INTEL)
+        ),
     },
 }
 
 
 def test_the_holes_that_remain_are_these():
-    configs = {h: config_of(h) for h in REVISIONS}
     found = {}
-    for hub_id, config in configs.items():
-        holes = {(h.input, h.stage) for h in built_holes(c.of(hub_id, config))}
+    for hub_id in REVISIONS:
+        holes = {(h.input, h.stage) for h in built_holes(c.of(hub_id, files_of(hub_id)))}
         if holes:
             found[hub_id] = holes
     assert found == HOLES_ON_MAIN
@@ -567,12 +581,16 @@ def test_the_holes_that_remain_are_these():
 def test_a_repack_gets_no_onnx_media_without_a_spec_of_its_own(hub_id, base):
     # The family has a picture ONNX path (a builder's `PICTURE_SIZES` or a mobius folder, which
     # for gemma-4-e2b takes audio too), but the specs match exact ids.
-    cap = c.of(hub_id, config_of(base))
+    cap = c.of(hub_id, files_of(base))
     assert cap.grid[c.TEXT][c.ONNX].accepted
     for input in cap.takes[1:]:
         onnx = cap.grid[input][c.ONNX]
         assert onnx.status == "not_built"
-        assert "llm_images.PICTURE_SPECS" in onnx.reason or "llm_audio.AUDIO_SPECS" in onnx.reason
+        assert (
+            "llm_images.PICTURE_SPECS" in onnx.reason
+            or "llm_audio.AUDIO_SPECS" in onnx.reason
+            or onnx.reason == c.VIDEO_NOT_READ
+        )
 
 
 @pytest.mark.parametrize(
@@ -585,8 +603,9 @@ def test_a_repack_gets_no_onnx_media_without_a_spec_of_its_own(hub_id, base):
     ],
 )
 def test_convert_onnx_refuses_a_config_whose_towers_are_not_the_mobius_specs(hub_id, changed):
-    config = config_of(hub_id, **changed)
-    cap = c.of(hub_id, config)
+    files = files_of(hub_id, **changed)
+    config = files.config
+    cap = c.of(hub_id, files)
     exporter = onnx_convert.exporter_for(cap.family)
     assert isinstance(exporter, onnx_mobius.MobiusPath)
     said = onnx_mobius.config_refusal(config, exporter)
@@ -597,8 +616,9 @@ def test_convert_onnx_refuses_a_config_whose_towers_are_not_the_mobius_specs(hub
 
 def test_convert_onnx_refuses_a_config_that_is_not_the_sizes():
     # Named Qwen3-0.6B, shaped like something else (`onnx_convert.config_refusal`).
-    config = config_of("Qwen/Qwen3-0.6B", model_type="llama")
-    cap = c.of("Qwen/Qwen3-0.6B", config)
+    files = files_of("Qwen/Qwen3-0.6B", model_type="llama")
+    config = files.config
+    cap = c.of("Qwen/Qwen3-0.6B", files)
     size = onnx_convert.size_of("Qwen/Qwen3-0.6B")
     assert size is not None
     assert cap.grid[c.TEXT][c.ONNX] == c.Cell(
@@ -617,7 +637,8 @@ def test_a_hub_id_is_never_read_as_a_local_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # The record would make `picture_spec_for` answer with Gemma 4's spec.
     assert llm_images.picture_spec_for("Qwen/Qwen3-0.6B") is not None
-    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", vision_config={}, audio_config={}))
+    config = config_of("Qwen/Qwen3-0.6B", vision_config={}, audio_config={})
+    cap = c.of("Qwen/Qwen3-0.6B", nothing_beside(config))
     assert cap.family == "qwen-3"
     for input in (c.IMAGES, c.AUDIO):
         for stage in (c.TUNE, c.LITERTLM):
@@ -625,7 +646,7 @@ def test_a_hub_id_is_never_read_as_a_local_folder(tmp_path, monkeypatch):
 
 
 def test_a_text_family_given_an_audio_tower_converts_no_audio():
-    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B", audio_config={}))
+    cap = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B", audio_config={}))
     assert not cap.grid[c.AUDIO][c.LITERTLM].accepted
     assert "MobiusPath" in cap.grid[c.AUDIO][c.ONNX].reason
 
@@ -633,7 +654,7 @@ def test_a_text_family_given_an_audio_tower_converts_no_audio():
 @pytest.mark.parametrize("spec", llm_images.PICTURE_SPECS, ids=lambda s: s.model)
 def test_a_litertlm_tower_is_the_one_the_specs_export_flags_add(spec):
     # Independent of `tune`: what `convert litertlm` exports is `PictureSpec.export_flags`.
-    cap = c.of(spec.model, config_of(spec.model))
+    cap = c.of(spec.model, files_of(spec.model))
     flags = set(spec.export_flags)
     assert cap.grid[c.IMAGES][c.LITERTLM].accepted == ("--export_vision_encoder=True" in flags)
     if c.AUDIO in cap.takes:
@@ -653,7 +674,7 @@ def test_a_family_s_unloadable_recipes_are_not_listed(monkeypatch):
         # What `int4` and `int4-tuned` stand for (`recipes.resolve`).
         lambda name: replace(rules, unloadable_recipes=("dynamic_wi4b32_afp32",)),
     )
-    cap = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B"))
+    cap = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B"))
     cell = cap.grid[c.TEXT][c.LITERTLM]
     assert cell.precisions == ("fp32", "fp16", "int8")
     # A condition belongs to a precision the cell lists, or to none.
@@ -697,7 +718,7 @@ def test_the_litertlm_media_cells_follow_the_export_flags_not_tune(
     assert spec is not None and spec.takes_audio
     changed = replace(spec, export_flags=flags)
     monkeypatch.setattr(llm_images, "spec_named", lambda name: changed)
-    cap = c.of("google/gemma-4-E2B-it", config_of("google/gemma-4-E2B-it"))
+    cap = c.of("google/gemma-4-E2B-it", files_of("google/gemma-4-E2B-it"))
     assert cap.grid[c.IMAGES][c.TUNE].accepted and cap.grid[c.AUDIO][c.TUNE].accepted
     assert cap.grid[c.IMAGES][c.LITERTLM].accepted is images
     assert cap.grid[c.AUDIO][c.LITERTLM].accepted is audio
@@ -707,9 +728,8 @@ def test_the_litertlm_media_cells_follow_the_export_flags_not_tune(
 
 
 def test_verify_is_required_and_not_derived_yet():
-    configs = {h: config_of(h) for h in REVISIONS}
-    for hub_id, config in configs.items():
-        cap = c.of(hub_id, config)
+    for hub_id in REVISIONS:
+        cap = c.of(hub_id, files_of(hub_id))
         for input in cap.takes:
             for stage in c.VERIFY_STAGES:
                 assert cap.grid[input][stage] == c.Cell("not_built", c.VERIFY_NOT_DERIVED)
@@ -722,7 +742,7 @@ def test_verify_is_required_and_not_derived_yet():
 
 
 def test_as_dict_carries_the_schema_and_typed_conditions():
-    said = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()
+    said = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B")).as_dict()
     assert said["schema"] == c.SCHEMA
     npu = said["grid"]["text"]["convert.npu.qualcomm"]
     assert npu["conditions"] == [
@@ -736,7 +756,7 @@ def test_as_dict_carries_the_schema_and_typed_conditions():
 
 
 def test_int4_tuned_carries_what_it_needs_beyond_the_checkpoint():
-    cell = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).grid[c.TEXT][c.LITERTLM]
+    cell = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B")).grid[c.TEXT][c.LITERTLM]
     assert "int4-tuned" in cell.precisions
     tuned = [x for x in cell.conditions if x.precision == "int4-tuned"]
     assert {x.kind for x in tuned} == {"machine", "request"}
@@ -745,7 +765,7 @@ def test_int4_tuned_carries_what_it_needs_beyond_the_checkpoint():
         "export.ExportRequest.int4_tuned_problem",
         "recipes.tuned_int4_problem",
     }
-    said = c.of("Qwen/Qwen3-0.6B", config_of("Qwen/Qwen3-0.6B")).as_dict()
+    said = c.of("Qwen/Qwen3-0.6B", files_of("Qwen/Qwen3-0.6B")).as_dict()
     shown = said["grid"]["text"][c.LITERTLM]["conditions"]
     assert {x.get("precision") for x in shown} == {"int4-tuned"}
 
@@ -793,14 +813,14 @@ def test_every_condition_names_the_code_that_decides_it():
     sources = {
         condition.source
         for hub_id in REVISIONS
-        for cap in [c.of(hub_id, config_of(hub_id))]
+        for cap in [c.of(hub_id, files_of(hub_id))]
         for row in cap.grid.values()
         for cell in row.values()
         for condition in cell.conditions
     } | {
         condition.source
         for hub_id in REVISIONS
-        for cap in [c.of(hub_id, config_of(hub_id))]
+        for cap in [c.of(hub_id, files_of(hub_id))]
         if cap.lora_file is not None
         for condition in cap.lora_file.conditions
     }
@@ -810,8 +830,8 @@ def test_every_condition_names_the_code_that_decides_it():
 
 @pytest.mark.parametrize("hub_id", ["google/gemma-4-E2B-it", "Qwen/Qwen3.5-0.8B"])
 def test_a_blocked_family_with_towers_gets_the_same_reason_from_grid_and_command(hub_id):
-    config = config_of(hub_id)
-    cell = c.of(hub_id, config).grid[c.TEXT][c.NPU_QUALCOMM]
+    files = files_of(hub_id)
+    cell = c.of(hub_id, files).grid[c.TEXT][c.NPU_QUALCOMM]
     family = models.identify_name(hub_id).family
     said = llm_npu.request_problem(
         ("SM8750",),
@@ -819,9 +839,9 @@ def test_a_blocked_family_with_towers_gets_the_same_reason_from_grid_and_command
         family=family,
         identity=hub_id,
         decision=False,
-        takes=inputs.takes(config),
+        takes=inputs.takes(files),
     )
-    assert inputs.takes(config) != (c.TEXT,)
+    assert inputs.takes(files) != (c.TEXT,)
     assert (cell.status, cell.reason) == ("refused", said)
 
 
@@ -836,7 +856,7 @@ def test_an_onnx_refusal_says_its_kind_itself():
 
 
 def test_an_exported_embedding_family_s_npu_is_a_flag_its_convert_does_not_read():
-    bge = c.of("BAAI/bge-small-en-v1.5", config_of("BAAI/bge-small-en-v1.5"))
+    bge = c.of("BAAI/bge-small-en-v1.5", files_of("BAAI/bge-small-en-v1.5"))
     from litetune import embedding_models
 
     assert ("npu", "--npu") in embedding_models.ENCODER_EXPORT_UNREAD_FLAGS
@@ -845,7 +865,8 @@ def test_an_exported_embedding_family_s_npu_is_a_flag_its_convert_does_not_read(
 
 
 def test_a_tower_section_that_is_not_an_object_is_no_tower():
-    assert c.takes({"model_type": "qwen3", "vision_config": True, "audio_config": "x"}) == (c.TEXT,)
+    config = {"model_type": "qwen3", "vision_config": True, "audio_config": "x"}
+    assert c.takes(only(config)) == (c.TEXT,)
 
 
 # Families of `models.RULES` that name no checkpoint of their own, and why.
@@ -876,3 +897,49 @@ def test_every_family_the_code_holds_has_a_snapshot():
         assert REVISIONS[family.model] == family.revision
     for model, revision in stt_dataset.MODELS.items():
         assert REVISIONS[model] == revision
+
+
+# -- video --------------------------------------------------------------------------------------
+
+
+HUB_SMOLVLM2 = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+
+
+def test_the_schema_is_the_second_since_takes_reads_processor_files():
+    assert c.SCHEMA == "litetune.capabilities/2"
+
+
+def test_smolvlm2s_video_row_is_not_built_because_tune_reads_no_video_rows():
+    cap = c.of(HUB_SMOLVLM2, files_of(HUB_SMOLVLM2))
+    assert cap.takes == (c.TEXT, c.IMAGES, c.VIDEO)
+    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
+        assert cap.grid[c.VIDEO][stage] == c.Cell("not_built", c.VIDEO_NOT_READ), stage
+    assert "video" not in llm_audio.FAMILY_MEDIA
+    # Its pictures are untouched by it.
+    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
+        assert cap.grid[c.IMAGES][stage].accepted, stage
+
+
+def test_lfm2_5_vl_has_no_video_row():
+    cap = c.of("LiquidAI/LFM2.5-VL-450M", files_of("LiquidAI/LFM2.5-VL-450M"))
+    assert cap.takes == (c.TEXT, c.IMAGES)
+    assert c.VIDEO not in cap.grid
+    assert built_holes(cap) == []
+
+
+def test_a_vision_checkpoint_known_by_its_config_alone_gets_no_grid():
+    with pytest.raises(c.UnknownArchitecture, match="config.json alone"):
+        c.of(HUB_SMOLVLM2, c.CheckpointFiles.config_only(config_of(HUB_SMOLVLM2)))
+
+
+def test_a_video_row_on_an_npu_family_is_turned_away_with_the_rest():
+    cap = c.of("Qwen/Qwen3-0.6B", nothing_beside(config_of("Qwen/Qwen3-0.6B", vision_config={})))
+    assert c.VIDEO not in cap.takes
+    files = dataclasses.replace(
+        nothing_beside(config_of("Qwen/Qwen3-0.6B", vision_config={})),
+        video_preprocessor_config={},
+    )
+    cap = c.of("Qwen/Qwen3-0.6B", files)
+    said = llm_npu.media_problem("Qwen/Qwen3-0.6B", (c.TEXT, c.IMAGES, c.VIDEO))
+    assert said is not None and "video" in said
+    assert cap.grid[c.VIDEO][c.NPU_QUALCOMM] == c.Cell("not_built", said)

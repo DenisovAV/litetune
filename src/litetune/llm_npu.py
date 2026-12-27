@@ -509,15 +509,12 @@ def request_problem(
 
 
 def _checkpoint_takes(model: Path) -> tuple[inputs.Input, ...]:
-    """What the checkpoint's config.json says it takes (`inputs.takes`); text where there is no
-    config.json object to read."""
-    try:
-        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    """What the checkpoint's files say it takes (`inputs.takes` of `CheckpointFiles.from_dir`);
+    text where the folder has no config.json, as for a Hub id. A config.json or processor file
+    that is there and cannot be read raises `inputs.CheckpointFileError`."""
+    if not (model / inputs.CONFIG).is_file():
         return (inputs.TEXT,)
-    if not isinstance(config, dict):
-        return (inputs.TEXT,)
-    return inputs.takes(config)
+    return inputs.takes(inputs.CheckpointFiles.from_dir(model))
 
 
 def read_calibration_rows(path: Path) -> list[dict[str, str]]:
@@ -812,7 +809,7 @@ def run_llm_npu_export(
     result.parameters = parameters
     try:
         checkpoint_takes = _checkpoint_takes(Path(request.model))
-    except inputs.UnknownArchitecture as exc:
+    except (inputs.UnknownArchitecture, inputs.CheckpointFileError) as exc:
         return _cannot(result, events, NPU_REQUEST_CHECK, f"{request.model}: {exc}")
     problem = request_problem(
         request.socs,
