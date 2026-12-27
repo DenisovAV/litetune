@@ -6597,8 +6597,7 @@ do not differ (+0.0050 ±0.0271).
 
 `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760` on banking77 (2,400 rows to train on, 600 held out),
 2026-12-26, a Mac mini (Apple M5 Pro, 64 GiB) on `mps`, torch 2.15.0, transformers 5.27.1,
-bitsandbytes 0.51.0, whose Hub kernels (`kernels-community/bitsandbytes-mps` @ `df29c19e`, macOS
-27.0.1) serve one-row matmuls only, so training dequantized; `verify` on litert-lm 0.21.0's CPU
+bitsandbytes 0.51.0 on its PyTorch path (macOS 27.0.1); `verify` on litert-lm 0.21.0's CPU
 backend. MPS peak: the largest `torch.mps.current_allocated_memory()` sampled while training.
 
 | | `--quantized-base nf4` | LoRA, `--dtype bfloat16` |
@@ -6607,7 +6606,7 @@ backend. MPS peak: the largest `torch.mps.current_allocated_memory()` sampled wh
 | float reference, exact match | 0.7700 ±0.0337 | 0.7667 ±0.0338 |
 | int8 `.litertlm`, exact match | 0.7700 ±0.0337 | 0.7600 ±0.0342 |
 | cost of conversion | 0.0000 ±0.0080 | +0.0067 ±0.0131 |
-| MPS peak allocated | 1.31 GiB | 1.63 GiB |
+| MPS peak allocated | 1.34 GiB | 1.63 GiB |
 
 nf4 − bfloat16 on the float references: +0.0033 ±0.0236, unresolved.
 
