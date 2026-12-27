@@ -437,7 +437,30 @@ def load_quantized_base(auto_class, spec, torch, **kwargs):
         device_map={"": 0},
         **kwargs
     )
+    if skip:
+        import bitsandbytes as bnb
+
+        caught = four_bit_under(
+            model, skip, lambda module: isinstance(module, bnb.nn.Linear4bit)
+        )
+        if caught:
+            raise RunRefused(
+                "%d layers under modules this run keeps out of the 4 bits were loaded in 4 bits,"
+                " %s among them: the adapter would be trained against towers the merged"
+                " checkpoint does not carry" % (len(caught), caught[0])
+            )
     return prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+
+
+def four_bit_under(model, skip, is_quantized):
+    """The names of `model`'s 4-bit modules that sit under a module `skip` names in full
+    (`model.vision_tower` holds `model.vision_tower.encoder.layers.0.mlp.down_proj.linear`)."""
+    return [
+        name
+        for name, module in model.named_modules()
+        if is_quantized(module)
+        and any(name == key or name.startswith(key + ".") for key in skip)
+    ]
 
 
 def dequantize_into(base, quantized, container, dequantize, is_quantized):
@@ -478,8 +501,9 @@ def merge_into_dequantized_base(
 
     On the CPU, in the training dtype: the whole base is held in memory there. What
     was not quantized comes from this load, so `kwargs` names the revision trained on.
-    `before`, when given, is called with the base the adapter is merged into, before the
-    merge: the frozen tensors are read there (`frozen_digests`).
+    `before`, when given, is called with the base as loaded, before the 4-bit weights are
+    copied into it and before the merge: the frozen tensors are read there
+    (`frozen_digests`), so a copy that reached one of them shows as a change.
     """
     import bitsandbytes as bnb
     from peft import PeftModel
@@ -490,6 +514,8 @@ def merge_into_dequantized_base(
         attn_implementation=spec["attn_implementation"],
         **kwargs
     )
+    if before is not None:
+        before(base)
     with torch.no_grad():
         copied = dequantize_into(
             base,
@@ -500,8 +526,6 @@ def merge_into_dequantized_base(
             ),
             lambda module: isinstance(module, bnb.nn.Linear4bit),
         )
-    if before is not None:
-        before(base)
     merged = PeftModel.from_pretrained(base, str(adapter_dir)).merge_and_unload()
     return merged, {
         **spec["quantization"],

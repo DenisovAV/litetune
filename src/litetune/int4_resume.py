@@ -32,13 +32,14 @@ GPTQ is not resumed in the middle of its layer loop: each layer is solved on the
 the layers before it give every calibration row, so a resume there would need all of them saved
 after each layer.
 
-What a convert used is cleared when it ends (`settle`), unless it was interrupted, a step was
-killed by a signal or ran out of time (on Windows, exited other than 0), which a rerun resumes
-from: the checkpoints, the tuning state and the
-completion records go. `convert litertlm` leaves the reports and specs, which are small, where
-its record names them, until a run with the same key clears the entry; `convert onnx`, which
-keeps no work folder, removes the entries whole. A convert that is not kept also clears the
-entries an earlier run left that it did not use (an input changed since).
+What a convert used is cleared when it ends (`settle`) only when it succeeded at what GPTQ
+serves (`keeps`): every recipe GPTQ serves passed, or the tuning ran and gained too little. Any
+other ending, a convert that ran no such recipe included, leaves the store for a rerun to resume
+from. Cleared, the checkpoints, the tuning state and the completion records go; `convert
+litertlm` leaves the reports and specs, which are small, where its record names them, until a
+run with the same key clears the entry, and `convert onnx`, which keeps no work folder, removes
+the entries whole. A convert that clears the store also clears the entries an earlier run left
+that it did not use (an input changed since).
 
 One output folder serves one convert at a time: two converts run at once into the same
 `--output-dir` share the store, and one that ends clears what the other is using.
@@ -54,7 +55,7 @@ import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 from litetune import owned
 
@@ -126,7 +127,7 @@ def gptq_key(
     """The key of a GPTQ step whose spec, without its folder's paths and its model's path, is
     `spec`: what decides its result. `trained` is the checkpoint whose records were read;
     `media` the sha256 of each picture and clip the rows name, by the path they name it by;
-    `environment` the stage environment's name and requirements."""
+    `environment` the stage environment's name, requirements and system requirements."""
     from litetune import __version__
 
     return hashlib.sha256(
@@ -312,33 +313,38 @@ def completed(store: Store, key: str) -> str | None:
     return hashlib.sha256(data).hexdigest()
 
 
-# Whether a killed step's exit code can be told from a failure's (`keeps`): not on Windows.
-WINDOWS: Final = os.name == "nt"
-
-
-def keeps(results: Iterable[Any], *, interrupted: bool) -> bool:
-    """Whether a convert that ends with these step results (`int4_gptq.Int4Weights`, or None)
-    leaves the store as it is for a rerun: it was interrupted, a step was killed by a signal (the
-    machine's out-of-memory killer, a shutdown), or a step did not finish within its time limit
-    (`timed_out`), which a rerun resumes from. Not a step that failed otherwise -- except on
-    Windows, where a process that was killed exits with a positive code that a failure has too, so
-    any step that exited other than 0 keeps the store: what is in it is reused only when its inputs
-    and its files' sha256 still match (`completed`), and the next convert that ends otherwise
+def keeps(*, succeeded: bool) -> bool:
+    """Whether a convert leaves the store as it is for a rerun: whenever it did not succeed, every
+    recipe GPTQ serves passed or, for `int4-tuned`, ran and gained too little (`declined`). A
+    recipe that failed, was killed (the machine's out-of-memory killer or a shutdown, which on
+    Windows exits with a positive code as a failure does), ran out of `--timeout-s` or raised, a
+    GPTQ or tuning step that gave no answer, and an interrupted convert all leave GPTQ's finished
+    result and the tuning's state for the rerun: what is in the store is reused only when its
+    inputs and its files' sha256 still match (`completed`), and the next convert that succeeds
     clears it."""
-    return interrupted or any(
-        r is not None
-        and (
-            getattr(r, "timed_out", False) is True
-            or (r.returncode is not None and r.returncode < 0)
-            or (WINDOWS and r.returncode is not None and r.returncode != 0)
-        )
-        for r in results
+    return not succeeded
+
+
+def declined(step: Any) -> bool:
+    """Whether a tuning step (`int4_gptq.Int4Weights`, or None) ran and gained too little, so that
+    its recipe is not exported by design: its report records a tuning that went as far as the KL
+    it chose its step by (`kl_after`) and was not kept. A tuning that never started (no GPU, or
+    too little free memory on it) records no KL, and one that stopped on a fault (`stopped`, a
+    gradient that was not finite) did not run its course: neither is such an answer."""
+    if step is None or not step.unfinished:
+        return False
+    tuning = (step.report or {}).get("tuning")
+    return (
+        isinstance(tuning, dict)
+        and tuning.get("tuned") is False
+        and "kl_after" in tuning
+        and not tuning.get("stopped")
     )
 
 
 def settle(store: Store, entries: Iterable[Path], *, keep: bool, whole: bool = False) -> None:
-    """What a convert does with the store when it ends: with `keep` (it was interrupted, a step
-    was killed or ran out of time), nothing, so a rerun resumes from what is there. Else every
+    """What a convert does with the store when it ends: with `keep` (it did not succeed,
+    `keeps`), nothing, so a rerun resumes from what is there. Else every
     entry of the store is cleared -- the ones this run used (`entries`) and the ones an earlier
     run left that this one did not use, an input having changed since: their completion records
     go first, then their checkpoints and tuning state; with `whole`, the entries themselves, and

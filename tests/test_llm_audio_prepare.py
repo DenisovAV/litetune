@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +17,14 @@ from llm_audio_fixtures import write_float_wav, write_wav
 from test_embedding_prepare_images import _fake_image, _records, _rows_file
 
 from litetune.checks import Outcome
-from litetune.llm_audio import AUDIO_MODEL, CLIP_TOKENS, FAMILY_MEDIA
+from litetune.llm_audio import AUDIO_MODEL, CLIP_TOKENS, FAMILY_MEDIA, audio_rows_in
 from litetune.llm_images import split_media
 from litetune.prepare import (
-    AUDIO_IGNORED,
+    AUDIO_NOT_READ,
     LENGTH_CHECK,
     LLM_AUDIO_LENGTHS,
     LLM_AUDIO_READ,
+    LLM_AUDIO_ROWS_FOR,
     SEQUENCE_OVERHEAD_TOKENS,
     PrepareError,
     PrepareRequest,
@@ -359,20 +361,43 @@ def test_prerendered_prompts_with_clips_are_refused(tmp_path):
         prepare(_request(tmp_path, rows))
 
 
-def test_the_ignored_audio_note_claims_no_refusal_tune_does_not_make():
-    """A split for another model with an `audio` column is trained as text by `tune` and
-    measured as text by `verify` (`llm_audio.split_media_for`); nothing refuses it."""
-    assert "refused" not in AUDIO_IGNORED
+# One id of each family litetune tunes that does not take audio clips: text models, the picture
+# models without an audio tower, and the embedding models.
+NO_AUDIO = (
+    "google/functiongemma-270m-it",
+    "google/gemma-3-270m-it",
+    "google/gemma-4-31B-it",
+    "google/gemma-4-26B-A4B-it",
+    "Qwen/Qwen3-0.6B",
+    "Qwen/Qwen3.5-4B",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "ibm-granite/granite-4.1-3b",
+    "openbmb/MiniCPM5-1B",
+    "LiquidAI/LFM2-700M",
+    "LiquidAI/LFM2.5-350M",
+    "LiquidAI/LFM2.5-2.6B",
+    "LiquidAI/LFM2.5-VL-450M",
+    "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    "OpenGVLab/InternVL3-1B-hf",
+)
 
 
-def test_another_family_ignores_an_audio_and_says_so(tmp_path):
+@pytest.mark.parametrize("model", NO_AUDIO)
+def test_a_model_that_takes_no_audio_refuses_rows_with_a_clip(tmp_path, model):
+    # Trained as their text alone, the rows would teach answers to clips the model never hears.
     rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
-    result = prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B"))
-    assert result.audio is None
-    assert result.outcome is not Outcome.FAILED
-    assert AUDIO_IGNORED.format(count=40, model="Qwen/Qwen3-0.6B") in result.limitations
-    assert LLM_AUDIO_READ not in result.limitations
-    assert all("audio" not in r for r in _records(tmp_path / "split" / "train.jsonl"))
+    with pytest.raises(PrepareError, match=r"40 row\(s\) carry an 'audio'") as refused:
+        prepare(_request(tmp_path, rows, base_model=model))
+    assert model in str(refused.value)
+    assert not (tmp_path / "split" / "train.jsonl").exists()
+
+
+def test_the_refusal_names_the_models_that_take_clips(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
+    with pytest.raises(PrepareError) as refused:
+        prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B"))
+    assert str(refused.value) == AUDIO_NOT_READ.format(count=40, model="Qwen/Qwen3-0.6B")
+    assert LLM_AUDIO_ROWS_FOR in str(refused.value)
 
 
 def test_no_model_with_clips_is_refused(tmp_path):
@@ -432,14 +457,6 @@ def test_the_other_audio_models_read_their_clips(tmp_path, model):
 
 def test_gemma_4_e2b_keeps_its_audio_limitation():
     assert llm_audio_read(AUDIO_MODEL) == LLM_AUDIO_READ
-
-
-def test_gemma_4_31b_takes_no_audio_and_trains_the_rows_as_their_text(tmp_path):
-    rows = [{"prompt": f"q{i}", "completion": "a", "audio": "clips/x.wav"} for i in range(40)]
-    result = prepare(_request(tmp_path, rows, base_model="google/gemma-4-31B-it"))
-    assert result.outcome is not Outcome.FAILED
-    assert AUDIO_IGNORED.format(count=40, model="google/gemma-4-31B-it") in result.limitations
-    assert LLM_AUDIO_READ not in result.limitations
 
 
 def test_the_lengths_count_each_clip_at_its_most(tmp_path):
@@ -519,24 +536,21 @@ def test_an_audio_split_reports_its_clips(tmp_path):
     assert report["audio"]["files"] == 36
 
 
-def test_embeddinggemma_2_says_it_leaves_an_audio_out_without_naming_tune(tmp_path):
+@pytest.mark.parametrize("model", ["google/embeddinggemma-2", "BAAI/bge-small-en-v1.5"])
+def test_an_embedding_model_refuses_rows_with_a_clip(tmp_path, model):
     from test_embedding_prepare import OPTIONS, _data
     from test_embedding_prepare import _request as embedding_request
-
-    from litetune.prepare import AUDIO_IGNORED_EMBEDDING
 
     rows = [
         {"prompt": f"message {i} about {option}", "label": option, "audio": "clips/x.wav"}
         for option in OPTIONS
         for i in range(12)
     ]
-    result = prepare(embedding_request(tmp_path, data=_data(tmp_path, rows, "audio.jsonl")))
-    said = AUDIO_IGNORED_EMBEDDING.format(count=len(rows))
-    assert said in result.limitations
-    assert "tune" not in said
-    assert [t for t in result.limitations if "carry an 'audio'" in t] == [said]
-    written = list((tmp_path / "out").glob("*.jsonl"))
-    assert written and all("audio" not in r for path in written for r in _records(path))
+    request = replace(
+        embedding_request(tmp_path, data=_data(tmp_path, rows, "audio.jsonl")), base_model=model
+    )
+    with pytest.raises(PrepareError, match=r"carry an 'audio'"):
+        prepare(request)
 
 
 def test_a_tokenizer_that_cannot_run_on_audio_rows_is_could_not_check(tmp_path):
@@ -570,3 +584,45 @@ def test_bolt_e2b_audio_rows_were_refused_before_not_trained_as_text():
     bolt = llm_audio_read("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
     assert bolt.endswith("0.13.2 and earlier refused them")
     assert "trained each row as its text" in llm_audio_read("google/gemma-4-E4B-it")
+
+
+def test_audio_rows_in_counts_only_rows_that_give_a_clip(tmp_path):
+    split = tmp_path / "mixed.jsonl"
+    lines = [
+        json.dumps({"prompt": "a", "response": "b", "audio": "clip.wav"}),
+        json.dumps({"prompt": "a", "response": "b"}),
+        json.dumps({"prompt": "a", "response": "b", "audio": None}),
+        "not json",
+        json.dumps(["audio", "clip.wav"]),
+        json.dumps({"prompt": "c", "response": "d", "audio": "other.wav"}),
+    ]
+    split.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert audio_rows_in(split) == 2
+
+
+def test_audio_rows_in_ends_a_row_at_a_line_feed_alone(tmp_path):
+    # A carriage return is whitespace inside a JSON row, as the split's readers take it.
+    split = tmp_path / "cr.jsonl"
+    split.write_bytes(b'{"prompt": "what is said?",\r"audio": "a.wav", "completion": "x"}\n')
+    assert audio_rows_in(split) == 1
+
+
+def test_the_lists_of_models_refused_media_cover_every_family_litetune_knows():
+    # A family added later is a row of one list or the other, or this fails.
+    from test_llm_images_prepare import NO_PICTURES
+
+    from litetune import llm_images, models
+    from litetune.llm_audio import AUDIO_SPECS
+
+    # Matched from a config.json alone, it has no Hub id to name.
+    every = {rule.family for rule in models.RULES} - {"gemma3-text-unidentified"}
+
+    def families(ids):
+        found = {models.identify(model) for model in ids}
+        assert None not in found
+        return {rules.family for rules in found}
+
+    audio = {spec.family for spec in AUDIO_SPECS}
+    assert families(NO_AUDIO) | audio == every and not families(NO_AUDIO) & audio
+    pictures = {spec.family for spec in llm_images.PICTURE_SPECS}
+    assert families(NO_PICTURES) | pictures == every and not families(NO_PICTURES) & pictures

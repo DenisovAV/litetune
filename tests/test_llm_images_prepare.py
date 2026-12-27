@@ -19,7 +19,7 @@ from litetune.checks import Outcome
 from litetune.images import PillowImageInspector
 from litetune.llm_images import IMAGE_MODEL, split_images
 from litetune.prepare import (
-    IMAGES_IGNORED,
+    IMAGES_NOT_READ,
     LENGTH_CHECK,
     LLM_IMAGE_LENGTHS,
     LLM_IMAGES_READ,
@@ -171,15 +171,37 @@ def test_prerendered_prompts_with_pictures_are_refused(tmp_path):
         prepare(_request(tmp_path, rows))
 
 
-def test_another_family_ignores_an_image_and_says_so(tmp_path):
+# One id of each LLM family litetune tunes that does not read pictures.
+NO_PICTURES = (
+    "google/functiongemma-270m-it",
+    "google/gemma-3-270m-it",
+    "google/gemma-4-26B-A4B-it",
+    "Qwen/Qwen3-0.6B",
+    "Qwen/Qwen3.5-4B",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "ibm-granite/granite-4.1-3b",
+    "openbmb/MiniCPM5-1B",
+    "LiquidAI/LFM2-700M",
+    "LiquidAI/LFM2.5-350M",
+    "LiquidAI/LFM2.5-2.6B",
+)
+
+
+@pytest.mark.parametrize("model", NO_PICTURES)
+def test_a_model_litetune_reads_no_pictures_for_refuses_rows_with_one(tmp_path, model):
+    # Trained as their text alone, the rows would teach answers to pictures the model never sees.
     rows = [{"prompt": f"q{i}", "completion": "a", "image": "pics/x.png"} for i in range(40)]
-    result = prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B", images=None))
-    assert result.images is None
-    assert result.outcome is not Outcome.FAILED
-    said = IMAGES_IGNORED.format(count=40, model="Qwen/Qwen3-0.6B")
-    assert said in result.limitations
-    # The split is the text it always was: no picture, no digest.
-    assert all("image_sha256" not in r for r in _records(tmp_path / "split" / "train.jsonl"))
+    with pytest.raises(PrepareError, match=r"carry an 'image'") as refused:
+        prepare(_request(tmp_path, rows, base_model=model, images=None))
+    assert model in str(refused.value)
+    assert not (tmp_path / "split" / "train.jsonl").exists()
+
+
+def test_the_picture_refusal_names_the_models_that_take_pictures(tmp_path):
+    rows = [{"prompt": f"q{i}", "completion": "a", "image": "pics/x.png"} for i in range(40)]
+    with pytest.raises(PrepareError) as refused:
+        prepare(_request(tmp_path, rows, base_model="Qwen/Qwen3-0.6B", images=None))
+    assert str(refused.value) == IMAGES_NOT_READ.format(count=40, model="Qwen/Qwen3-0.6B")
 
 
 def test_no_model_with_pictures_is_refused(tmp_path):

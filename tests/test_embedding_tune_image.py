@@ -971,6 +971,16 @@ def test_the_reader_refuses_a_text_row_itself(split):
         read_image_split(split.heldout, _decision(), "held-out")
 
 
+def test_the_reader_refuses_an_image_row_that_also_gives_a_clip(split):
+    from litetune.embedding_tune import read_image_split
+
+    rows = _records(split.heldout)
+    rows[1]["audio"] = "clips/x.wav"
+    _write(split.heldout, rows)
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the held-out split .* 'audio'"):
+        read_image_split(split.heldout, _decision(), "held-out")
+
+
 def test_a_text_split_whose_rows_also_name_an_image_is_refused(tmp_path):
     """`prepare` refuses such a row for EmbeddingGemma 2, and so does the split reader:
     read as text, its picture would be dropped without a word."""

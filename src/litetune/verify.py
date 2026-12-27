@@ -2865,24 +2865,29 @@ def _verify_artifact(
 
     # -- the split ---------------------------------------------------------
     with guard("held-out data") as sink:
-        # A row's audio clip is read only when the reference is of Gemma 4
-        # E2B's family, the one family litetune trains on audio: for any other,
-        # an `audio` column is not a clip, as before audio rows.
-        split = load_split(
-            request.data,
-            limit=request.limit,
-            media=llm_audio.split_media_for(request.reference),
-        )
+        # A row's audio clip is read only when the reference takes clips; for any other
+        # reference a split with one is refused, not scored as the row's text.
+        media = llm_audio.split_media_for(request.reference)
+        split = load_split(request.data, limit=request.limit, media=media)
+        unheard = 0 if "audio" in media else llm_audio.audio_rows_in(request.data)
         sink.append(
-            Check.passed(
+            Check.failed(
+                "held-out data",
+                f"{unheard} of the split's rows carry an audio clip, and {request.reference} "
+                f"is not {llm_audio.audio_models()}, the models litetune trains on audio "
+                "clips; scored as their text alone, the rows would measure answers to clips "
+                "the model never hears",
+                observed={"data": str(request.data), "rows": unheard},
+            )
+            if unheard
+            else Check.passed(
                 "held-out data",
                 f"{split.n} examples ({len(split.labelled)} labelled), content {split.id}",
                 observed=split.as_dict(),
             )
         )
-    if not run.record(sink[0]).conclusive:
+    if run.record(sink[0]).outcome is not Outcome.PASSED:
         return run.finish(Status.ERROR)
-
     run.manifest["data"] = split.as_dict()
     if npu_bundle is not None and split.images:
         run.record(Check.failed("candidate", NPU_PICTURES))

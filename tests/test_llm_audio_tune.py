@@ -21,6 +21,7 @@ import pytest
 from conftest import mark_provisioned
 from llm_audio_fixtures import attention_ok, write_wav
 from llm_image_fixtures import frozen_ok, pin_template
+from test_llm_audio_prepare import NO_AUDIO
 from test_llm_images_tune import _STUB_HUB, _STUB_TORCH_IMAGES
 from test_llm_images_tune import _split as picture_split
 from test_tune import _STUB_PEFT, FakeTrainer, check_named, run_real_script, stub_log
@@ -210,19 +211,6 @@ def test_a_picture_refusal_outside_the_family_is_named_for_pictures(trainer, tmp
     assert trainer.calls == []
 
 
-@pytest.mark.parametrize("model", ["google/gemma-3-270m-it", "google/gemma-4-31B-it"])
-def test_an_audio_column_is_text_to_a_model_outside_the_family(trainer, tmp_path, model):
-    """Only the families of the models that take audio clips read a row's `audio`; for every
-    other model, Gemma 4 31B among them (its `audio_config` is null), the split is trained as
-    text, as before audio rows."""
-    result = run_tune(_request(tmp_path, model=model))
-    assert not result.request.trains_audio
-    assert result.request.env is not envs.TRAIN_AUDIO
-    assert not any(c.name == AUDIO_CHECK for c in result.checks.checks)
-    (config,) = trainer.configs
-    assert "audio" not in config
-
-
 @pytest.mark.parametrize(
     ("model", "spec"),
     [
@@ -256,6 +244,28 @@ def test_a_model_that_takes_no_clips_is_refused_naming_the_audio_models(tmp_path
     )
     for spec in AUDIO_SPECS:
         assert spec.model in refused.detail
+
+
+@pytest.mark.parametrize("model", NO_AUDIO)
+def test_tune_refuses_a_split_with_clips_for_a_model_that_takes_none(trainer, tmp_path, model):
+    # Not trained as the rows' text: the answers would be to clips the model never hears.
+    result = run_tune(_request(tmp_path, model=model))
+    refused = check_named(result, AUDIO_CHECK)
+    assert refused.outcome is Outcome.FAILED
+    assert model in refused.detail and "carry an audio clip" in refused.detail
+    assert trainer.configs == []
+
+
+def test_a_split_that_cannot_be_read_again_for_its_clips_is_refused(trainer, tmp_path, monkeypatch):
+    # The count of rows with a clip fails closed: a read fault is a refusal, never "no clips".
+    def unreadable(path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(tune_module, "audio_rows_in", unreadable)
+    result = run_tune(_request(tmp_path, model="Qwen/Qwen3-0.6B"))
+    refused = check_named(result, AUDIO_CHECK)
+    assert refused.outcome is Outcome.FAILED and "Input/output error" in refused.detail
+    assert trainer.configs == []
 
 
 def test_a_checkpoint_of_another_audio_model_is_refused_naming_its_base(tmp_path):
