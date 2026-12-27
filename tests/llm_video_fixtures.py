@@ -1,13 +1,16 @@
 """What the video tests share: each checkpoint's files as `inputs.takes` reads them, from the
-snapshots in `fixtures/` (tests/fixtures/README.md)."""
+snapshots in `fixtures/` (tests/fixtures/README.md), and a split's video as `prepare` writes it."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
+import zlib
 from pathlib import Path
 from typing import Any
 
-from litetune import inputs
+from litetune import inputs, llm_video
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 # Each checkpoint's config.json, read from the Hub at the revision `_revisions.json` names.
@@ -81,3 +84,76 @@ def nothing_beside(config: dict[str, Any]) -> inputs.CheckpointFiles:
     """A checkpoint whose folder holds config.json alone: every processor file was looked for
     and none is there."""
     return inputs.CheckpointFiles(config=config, looked_for=EVERY_FILE)
+
+
+# -- a split's video, as `prepare` writes it -----------------------------------------------------
+
+
+def png(seed: int) -> bytes:
+    """A 2 x 2 RGB PNG; `seed` changes its pixels, so two seeds are two frames."""
+    rows = b"".join(b"\x00" + bytes((seed + i) % 256 for i in range(6)) for _ in range(2))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def smolvlm2_parts(stamps: list[str], duration: str, count: str) -> list[dict[str, Any]]:
+    """The text SmolVLM2's processor writes for a video, as parts with each frame in its place
+    (`replace_video_token`, transformers 5.27.1 `processing_smolvlm.py:167-190`): the intro,
+    then each frame's timestamp and the frame, then the outro; texts left apart, as a writer
+    may leave them."""
+    parts: list[dict[str, Any]] = [
+        {
+            "text": f"You are provided the following series of {count} frames from a "
+            f"{duration} [H:MM:SS] video.\n"
+        }
+    ]
+    for index, stamp in enumerate(stamps):
+        parts += [{"text": f"\nFrame from {stamp}:"}, {"frame": index}]
+    parts.append({"text": "\n\n"})
+    return parts
+
+
+def write_video(
+    split: Path,
+    count: int = 2,
+    parts: list[dict[str, Any]] | None = None,
+    seed: int = 0,
+    **changed: Any,
+) -> tuple[Path, str]:
+    """A video manifest and `count` frames under `split/video/`, as `prepare` lays them out,
+    with `changed` keys set over the manifest; its path and sha256."""
+    folder = split / "video"
+    (folder / "frames").mkdir(parents=True, exist_ok=True)
+    listed = []
+    for index in range(count):
+        data = png(seed * 101 + index)
+        digest = hashlib.sha256(data).hexdigest()
+        (folder / "frames" / f"{digest}.png").write_bytes(data)
+        listed.append({"image": f"frames/{digest}.png", "sha256": digest, "width": 2, "height": 2})
+    if parts is None:
+        stamps = [f"00:{i:02d}" for i in range(count)]
+        parts = smolvlm2_parts(stamps, f"0:00:{count:02d}", "N")
+    manifest: dict[str, Any] = {
+        "schema": llm_video.MANIFEST_SCHEMA,
+        "recipe": llm_video.SMOLVLM2_500M_VIDEO.recipe,
+        "frames": listed,
+        "parts": parts,
+        "order": llm_video.VIDEO_FIRST,
+        "proof": {"input_ids_equal": True, "pixel_max_abs_diff": 0.0},
+    }
+    manifest.update(changed)
+    data = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    path = folder / f"{digest}.json"
+    path.write_bytes(data)
+    return path, digest

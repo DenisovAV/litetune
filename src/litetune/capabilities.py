@@ -1,8 +1,9 @@
 """What litetune does with one checkpoint, asked of the tables that decide it.
 
 Every answer here comes from a module that a command consults for the same decision:
-`models.identify` and a family's `ModelRules`, the picture and audio specs
-(`llm_images.picture_spec_for`, `llm_audio.audio_spec_for`), `onnx_convert.family_refusal` and
+`models.identify` and a family's `ModelRules`, the picture, audio and video specs
+(`llm_images.picture_spec_for`, `llm_audio.audio_spec_for`, `llm_video.video_spec_for` and
+`llm_video.VIDEO_NOT_BUILT`), `onnx_convert.family_refusal` and
 its exporters, `llm_npu.family_problem`, `embedding_models.family_of`, `stt_dataset.MODELS`,
 `vla_dataset.POLICY_TYPES` and `vla_npu.request_problem`, and `prepare.DECISION_MEASURED_ONCE`.
 This module holds no table of its own: a fact it reported that no command decides would be one
@@ -34,6 +35,7 @@ from litetune import (
     llm_audio,
     llm_images,
     llm_npu,
+    llm_video,
     models,
     onnx_convert,
     onnx_mobius,
@@ -386,7 +388,7 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
         TEXT: _accepted(),
         IMAGES: media(picture, "pictures"),
         AUDIO: media(audio, "audio clips"),
-        VIDEO: _not_built(VIDEO_NOT_READ),
+        VIDEO: _video_tune(hub_id, family),
     }
 
     def exported(input: Input) -> Cell:
@@ -428,6 +430,15 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
         tool_calls=tool_calls,
         decisions_measured=tuple(measured),
     )
+
+
+def _video_tune(hub_id: str, family: str) -> Cell:
+    """The video cell of `tune`: why a checkpoint's video rows are not tuned."""
+    if llm_video.video_spec_named(hub_id) is None:
+        if family in llm_video.VIDEO_NOT_BUILT:
+            return _not_built(llm_video.VIDEO_NOT_BUILT[family])
+        return _not_built(f"llm_video.VIDEO_SPECS has no entry for {hub_id}")
+    return _not_built(VIDEO_NOT_READ)
 
 
 def _spec_table(what: str) -> str:

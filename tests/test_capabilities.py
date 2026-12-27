@@ -25,6 +25,7 @@ from litetune import (
     llm_audio,
     llm_images,
     llm_npu,
+    llm_video,
     models,
     npu_intel,
     onnx_convert,
@@ -84,7 +85,7 @@ def built_holes(cap: c.Capabilities) -> list[c.Hole]:
     return [h for h in cap.holes() if h.cell.reason != c.VERIFY_NOT_DERIVED]
 
 
-# A video row on a language model: nothing tunes one yet (`capabilities.VIDEO_NOT_READ`), so no
+# A video row on a language model: nothing tunes one yet (`capabilities._video_tune`), so no
 # convert is held to one either.
 VIDEO_HOLES = {(c.VIDEO, c.TUNE), (c.VIDEO, c.LITERTLM), (c.VIDEO, c.ONNX)}
 
@@ -589,7 +590,7 @@ def test_a_repack_gets_no_onnx_media_without_a_spec_of_its_own(hub_id, base):
         assert (
             "llm_images.PICTURE_SPECS" in onnx.reason
             or "llm_audio.AUDIO_SPECS" in onnx.reason
-            or onnx.reason == c.VIDEO_NOT_READ
+            or "llm_video.VIDEO_SPECS" in onnx.reason
         )
 
 
@@ -910,6 +911,8 @@ def test_the_schema_is_the_second_since_takes_reads_processor_files():
 
 
 def test_smolvlm2s_video_row_is_not_built_because_tune_reads_no_video_rows():
+    # It has a spec; what is not built is a stage that reads its rows.
+    assert llm_video.video_spec_named(HUB_SMOLVLM2) is llm_video.SMOLVLM2_500M_VIDEO
     cap = c.of(HUB_SMOLVLM2, files_of(HUB_SMOLVLM2))
     assert cap.takes == (c.TEXT, c.IMAGES, c.VIDEO)
     for stage in (c.TUNE, c.LITERTLM, c.ONNX):
@@ -918,6 +921,34 @@ def test_smolvlm2s_video_row_is_not_built_because_tune_reads_no_video_rows():
     # Its pictures are untouched by it.
     for stage in (c.TUNE, c.LITERTLM, c.ONNX):
         assert cap.grid[c.IMAGES][stage].accepted, stage
+
+
+@pytest.mark.parametrize("hub_id", ["Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B", "Qwen/Qwen3.5-4B"])
+def test_qwen_3_5s_video_is_not_built_for_the_reason_the_table_gives(hub_id):
+    cap = c.of(hub_id, files_of(hub_id))
+    assert cap.family == "qwen-3.5"
+    said = llm_video.VIDEO_NOT_BUILT["qwen-3.5"]
+    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
+        assert cap.grid[c.VIDEO][stage] == c.Cell("not_built", said), stage
+
+
+@pytest.mark.parametrize(
+    "hub_id",
+    [
+        "google/gemma-4-E2B-it",
+        "google/gemma-4-E4B-it",
+        "google/gemma-4-31B-it",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+        "OpenGVLab/InternVL3-1B-hf",
+    ],
+)
+def test_a_video_checkpoint_without_a_spec_says_so(hub_id):
+    assert llm_video.video_spec_named(hub_id) is None
+    cap = c.of(hub_id, files_of(hub_id))
+    said = f"llm_video.VIDEO_SPECS has no entry for {hub_id}"
+    for stage in (c.TUNE, c.LITERTLM, c.ONNX):
+        assert cap.grid[c.VIDEO][stage] == c.Cell("not_built", said), stage
 
 
 def test_lfm2_5_vl_has_no_video_row():
