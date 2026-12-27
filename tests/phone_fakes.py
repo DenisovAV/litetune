@@ -222,6 +222,9 @@ class FakeAdb:
     instrument_timeouts: list[Any] = field(default_factory=list)
     # Per side: tokens the runtime prefilled beyond the rendering's own (a BOS it added).
     extra_prefill: dict[str, int] = field(default_factory=dict)
+    # Per side: prefill turns the runtime runs after the prompt's own, as on the NPU after a
+    # thinking model's thought channel closes.
+    later_prefills: dict[str, list[int]] = field(default_factory=dict)
     _log: str = ""
 
     def path(self, remote: str) -> Path:
@@ -546,7 +549,15 @@ def emulate_generate(phone: FakeAdb, spec: dict[str, Any]) -> str:
                 "ms": 100.0 + i,
                 "benchmark": None
                 if refused
-                else phone.benchmark_for.get(name, {"prefill": [{"tokens": prefill, "tps": 1.0}]}),
+                else phone.benchmark_for.get(
+                    name,
+                    {
+                        "prefill": [
+                            {"tokens": tokens, "tps": 1.0}
+                            for tokens in [prefill, *phone.later_prefills.get(name, [])]
+                        ]
+                    },
+                ),
                 "benchmark_error": None,
             }
         )
