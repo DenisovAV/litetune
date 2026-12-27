@@ -127,7 +127,10 @@ LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-
 loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers,
 ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and the offline half of
 `verify`) and `vla-groot-sim`
-(`vla-groot`'s pins with LIBERO and MuJoCo).
+(`vla-groot`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
+reference use `tune`'s environment, `convert litertlm` and `verify` of its LiteRT file the
+export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
+nothing.
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
 next stage that needs one rebuilds it. Worth knowing because a provision that
@@ -442,8 +445,9 @@ file or directory the list does not hold, a file changed since, or a symlink. A
 `--resume` needs the mark and a checkpoint of the same run id. It writes
 and removes nothing through a symlink under the output directory: a link under a
 name it writes is refused, and every file it writes is a new one renamed into
-place. This holds on every `tune` path: the LLM one, EmbeddingGemma 2 and the
-robot policies. It guards against mistakes and unrelated files -- the wrong
+place. This holds on every `tune` path: the LLM one, EmbeddingGemma 2, the
+robot policies and a Whisper, whose run keeps its record under a mark of its own,
+`.litetune-tune-stt-run`, and takes no `--resume`. It guards against mistakes and unrelated files -- the wrong
 `--output-dir`, a reused directory, a file or link put beside a run's outputs.
 It does not guard against another process writing into the directory while a
 run goes, nor against a record edited by hand: each write and removal is
@@ -471,7 +475,7 @@ EmbeddingGemma 2 runs keep no checkpoint and refuse `--resume`.
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
 | `--quantized-base` | Whether a LoRA run on CUDA holds its base in 4 bits. `auto`, the default, does so only when the base's bfloat16 weights do not fit the GPU; `nf4` always; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
-| `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, and a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
+| `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)), and a Whisper's file or folder `wer` ([Speech to text](tasks.md#speech-to-text-a-whisper)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |
 | `--wire-convention` | Which property order your tool declarations were rendered in. Optional; unset is recorded as unknown rather than guessed. It applies to prompts your application renders. When the runtime renders the declarations, litetune settles the order itself — see [Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime). See [MEASUREMENTS.md](../MEASUREMENTS.md). |
 
 ## Exit codes

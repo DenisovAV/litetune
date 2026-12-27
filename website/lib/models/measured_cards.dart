@@ -50,8 +50,8 @@ typedef MeasuredRun = ({
 /// What the code takes, not what a run measured: a language model is
 /// [litertLm] by `convert litertlm` and [onnx] by `convert onnx` where
 /// `onnx_convert.SIZES` names it (`measured_cards_test.dart` reads that
-/// table); EmbeddingGemma 2 is a .litertlm; a robot policy is [litert] by
-/// `convert litertlm` and [onnx] by `convert onnx`.
+/// table); EmbeddingGemma 2 is a .litertlm; a robot policy and a Whisper are
+/// [litert] by `convert litertlm` and [onnx] by `convert onnx`.
 enum ModelFormat {
   litertLm('LiteRT-LM'),
   litert('LiteRT'),
@@ -74,7 +74,9 @@ enum ModelFormat {
 /// `model_inputs_test.dart` checks every card against. For a robot policy,
 /// read from the converted graph's inputs (`vla_convert.interface_block`,
 /// `vla_groot._ROLES`): [text] for the instruction's token ids, [images] for
-/// camera images, [robotState] for the robot's state.
+/// camera images, [robotState] for the robot's state. For a Whisper, [audio]
+/// alone: its converted file's `encode` signature takes the clip's mel
+/// spectrogram (`stt_litert`).
 enum ModelInput {
   text('Text'),
   images('Images'),
@@ -88,10 +90,10 @@ enum ModelInput {
 }
 
 /// What the converted model gives back, as its page's "Takes → gives" line
-/// names it: [text] for a language model, [vector] for an embedding model,
-/// [actions] for a robot policy, whose graph gives a chunk of actions
-/// (`model_inputs_test.dart` reads each from the code). [speech] is for a
-/// text-to-speech model; no card has one yet.
+/// names it: [text] for a language model and a speech-to-text model,
+/// [vector] for an embedding model, [actions] for a robot policy, whose graph
+/// gives a chunk of actions (`model_inputs_test.dart` reads each from the
+/// code). [speech] is for a text-to-speech model; no card has one yet.
 enum ModelOutput {
   text('Text'),
   vector('Vector'),
@@ -108,8 +110,9 @@ enum ModelOutput {
 /// off what it takes and gives ([of]), never written on a card, so a card
 /// cannot carry a kind its inputs and output contradict.
 ///
-/// [stt], [tts] and [embedding] are kinds no card is yet: a speech-to-text
-/// model, a text-to-speech model, an embedding model of text alone.
+/// [tts] and [embedding] are kinds no card is yet: a text-to-speech model,
+/// an embedding model of text alone. [stt] is a Whisper's
+/// (`SpeechModels`).
 enum ModelType {
   llm('LLM', 'Large language model'),
   multimodal('Multimodal', 'Multimodal model'),
@@ -329,7 +332,8 @@ enum ModelFamily {
   smolvlm('SmolVLM'),
   internvl('InternVL'),
   smolvla('SmolVLA'),
-  groot('GR00T');
+  groot('GR00T'),
+  whisper('Whisper');
 
   const ModelFamily(this.label);
 
@@ -353,6 +357,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('Whisper', whisper),
     ]) {
       if (first.startsWith(prefix)) return family;
     }
@@ -545,7 +550,8 @@ class MeasuredCards extends StatelessComponent {
   ]);
 
   /// Where [run]'s own page is, for a card on the page at [page]:
-  /// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`.
+  /// `/models/<slug>`, `/models/embeddings/<slug>`, `/models/robots/<slug>`,
+  /// `/models/speech/<slug>`.
   static String pagePath(String page, MeasuredRun run) => '$page/${run.slug}';
 
   /// [runs] in [RunTarget] order, so every panel lists CPUs, then GPUs, then

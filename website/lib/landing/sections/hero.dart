@@ -46,11 +46,12 @@ class Hero extends StatelessComponent {
   /// 3.12 or newer (lerobot 0.7.1's floor); its `convert litertlm` does not run
   /// on Windows, since litert-converter 0.6.0 has no Windows wheel, nor does
   /// its `verify` in LIBERO, and its other stages have not been run there
-  /// (README, *Install*).
+  /// (README, *Install*). A Whisper's `convert litertlm` does not run on
+  /// Windows either (README, *Install*: "a Whisper: `convert litertlm`").
   static const compatibility =
       'Apache-2.0 · Python 3.12–3.13 · Linux '
-      "x86_64 and Apple Silicon macOS · Windows except an LLM's convert "
-      'litertlm and robot policies';
+      'x86_64 and Apple Silicon macOS · Windows except convert litertlm of '
+      'an LLM or a Whisper, and robot policies';
 
   /// A recorded run of litetune 0.9.1, the same file the README shows. The
   /// name carries the version because `firebase.json` caches images as

@@ -2,6 +2,7 @@ import 'intros/gemma.dart';
 import 'intros/liquid_and_others.dart';
 import 'intros/pictures_embeddings_robots.dart';
 import 'intros/qwen.dart';
+import 'intros/speech.dart';
 import 'measured_cards.dart';
 
 /// What a model page says before the verbatim section of `MEASUREMENTS.md`:
@@ -81,6 +82,7 @@ final Map<String, ModelIntro> kModelIntros = {
   ...kQwenIntros,
   ...kLiquidAndOtherIntros,
   ...kPictureEmbeddingRobotIntros,
+  ...kSpeechIntros,
 };
 
 /// The intro of [run]'s page. Refused when it has none, so a new card cannot

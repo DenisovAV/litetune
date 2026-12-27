@@ -1284,7 +1284,8 @@ runs: one stateless graph with two signatures,
 `encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
 `decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128]) -> output_0 f32[1, 128, vocab]`,
 the decoder taking the caller's additive mask. Before export the encoder and decoder are checked
-against transformers, and after it each file's prompt logits against the float graph's. What
+against transformers; after it each file's prompt logits are compared with the float graph's,
+and only the fp32 file fails `convert` when they differ (the other files record the difference). What
 each precision stores (`convert.json` names it under `storage`):
 
 | Precision | Weights | Why |
@@ -1307,7 +1308,8 @@ and `--no-provision`; every other `convert litertlm` flag is refused by name.
 `genai_config.json`, the audio front end's `audio_processor_config.json` and the tokenizer. An
 app hands the folder to `og.Model`, gives the runtime's processor the clip and the prompt, and
 decodes with the app's policy. int4 is the builder's block-32 int4 (`k_quant_last`). Every CPU
-folder decodes one training clip in onnxruntime-genai during `convert`, and the fp32 one must
+folder decodes one training clip in onnxruntime-genai during `convert` (one second of silence
+when `tune` recorded no split), and the fp32 one must
 give the checkpoint's own tokens; a CUDA or WebGPU folder is run by `verify` where that provider
 is.
 

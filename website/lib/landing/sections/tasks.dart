@@ -9,11 +9,11 @@ import '../../docs/docs_index.dart';
 ///
 /// Each row names only what litetune does and links the docs page that says
 /// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
-/// EmbeddingGemma 2's decider, robot actions from a SmolVLA or GR00T policy),
-/// and
+/// EmbeddingGemma 2's decider, speech to text on a Whisper, robot actions
+/// from a SmolVLA or GR00T policy), and
 /// `/docs/models`, *What you start from: models and inputs* (pictures for
 /// Gemma 4 E2B, the three picture models and EmbeddingGemma 2, 16 kHz WAV
-/// clips for Gemma 4 E2B, a
+/// clips for Gemma 4 E2B and for a Whisper, a
 /// LeRobot dataset for the robot policies). No scores, as on every card: those
 /// are on
 /// /measurements. `test/tasks_test.dart` checks both pages are docs pages
@@ -29,13 +29,15 @@ class Tasks extends StatelessComponent {
       'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron Bolt, and the LFM '
       'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
-      'included) or on EmbeddingGemma 2; robot actions from camera images, '
+      'included) or on EmbeddingGemma 2; speech to text, a clip of up to 30 '
+      'seconds written down, on Whisper tiny, base and small; robot actions '
+      'from camera images, '
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
       'text; pictures, for Gemma 4 E2B, LFM2.5 VL 450M, SmolVLM2 500M, '
       'InternVL3 1B and EmbeddingGemma 2; 16 kHz WAV audio '
-      'clips, for Gemma 4 E2B; a LeRobot dataset of robot episodes, for '
+      'clips, for Gemma 4 E2B and Whisper; a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
 
   static final String tasksPath = docsEntryNamed('tasks')!.path;

@@ -1,0 +1,65 @@
+{
+  "_comment": "Quotes from each card's model card (README.md) and config.json on the Hugging Face Hub, read 2026-12-26 at the card's revision, verbatim; `tool/check_model_cards.py` re-reads them. A model page's 'About the model' paragraph may use a number, or a name with a digit in it, only where these quotes, the licence or the card itself print it (model_intros_test.dart). `license` is the card's own `license:` field; `licence` is how the page names it. One file per file of lib/models/intros/.",
+  "models": {
+    "openai/whisper-tiny": {
+      "revision": "169d4a43",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "Whisper is a pre-trained model for automatic speech recognition (ASR) and speech translation.",
+        "by Alec Radford et al from OpenAI",
+        "Whisper is a Transformer based encoder-decoder model",
+        "It was trained on 680k hours of labelled speech data annotated using large-scale weak supervision.",
+        "For speech recognition, the model predicts transcriptions in the *same* language as the audio.",
+        "| tiny | 39 M |"
+      ],
+      "config": [
+        "\"model_type\": \"whisper\"",
+        "\"encoder_layers\": 4",
+        "\"decoder_layers\": 4",
+        "\"num_mel_bins\": 80"
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
+    },
+    "openai/whisper-base": {
+      "revision": "e37978b9",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "Whisper is a pre-trained model for automatic speech recognition (ASR) and speech translation.",
+        "by Alec Radford et al from OpenAI",
+        "Whisper is a Transformer based encoder-decoder model",
+        "It was trained on 680k hours of labelled speech data annotated using large-scale weak supervision.",
+        "For speech recognition, the model predicts transcriptions in the *same* language as the audio.",
+        "| base | 74 M |"
+      ],
+      "config": [
+        "\"model_type\": \"whisper\"",
+        "\"encoder_layers\": 6",
+        "\"decoder_layers\": 6",
+        "\"num_mel_bins\": 80"
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
+    },
+    "openai/whisper-small": {
+      "revision": "973afd24",
+      "license": "apache-2.0",
+      "licence": "Apache License 2.0",
+      "card": [
+        "Whisper is a pre-trained model for automatic speech recognition (ASR) and speech translation.",
+        "by Alec Radford et al from OpenAI",
+        "Whisper is a Transformer based encoder-decoder model",
+        "It was trained on 680k hours of labelled speech data annotated using large-scale weak supervision.",
+        "For speech recognition, the model predicts transcriptions in the *same* language as the audio.",
+        "| small | 244 M |"
+      ],
+      "config": [
+        "\"model_type\": \"whisper\"",
+        "\"encoder_layers\": 12",
+        "\"decoder_layers\": 12",
+        "\"num_mel_bins\": 80"
+      ],
+      "licence_link": "https://www.apache.org/licenses/LICENSE-2.0"
+    }
+  }
+}

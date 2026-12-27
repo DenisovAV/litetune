@@ -96,6 +96,16 @@ and a held-out prompt given different answers caps every model's score on it; th
 says how many held-out rows that is. EmbeddingGemma 2's image rows are the exception: one
 picture under two labels is refused, naming both lines.
 
+Speech rows for a Whisper are JSONL with a clip in place of a prompt:
+`{"audio": "clips/0001.wav", "completion": "what the clip says"}`, with an optional
+`"language"` (a Whisper language code such as `"sw"`) and an optional `"group"`. A clip is a
+16 kHz mono 16-bit PCM WAV of at most 30 seconds, its path absolute or relative to the JSONL
+file; `prepare --base-model openai/whisper-tiny` (or base, or small) checks each clip, copies it
+into the split as `audio/<sha256>.wav` and refuses, naming the line, a clip it cannot read, a
+row with a `"prompt"`, and keys it does not know. Rows of one `group` — one recording, one
+speaker — stay on one side; without one, each clip is its own group
+([Speech to text](tasks.md#speech-to-text-a-whisper)).
+
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
 holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
 split is by episode, per task, seeded: the same fifth by default, an episode on one side only,

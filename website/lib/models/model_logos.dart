@@ -101,6 +101,17 @@ enum ModelLogo {
     source:
         'assets/minicpm_logo.png of https://github.com/OpenBMB/MiniCPM, '
         'the logo its README opens with',
+  ),
+  openAi(
+    name: 'OpenAI',
+    file: 'openai.png',
+    width: 64,
+    height: 64,
+    source:
+        'the avatar of the openai organization on Hugging Face, '
+        'https://huggingface.co/openai, scaled from 200 px',
+    // A black knot on nothing: shown on a light tile.
+    lightTile: true,
   );
 
   const ModelLogo({
@@ -150,6 +161,7 @@ enum ModelLogo {
       'opengvlab' => internVl,
       'ibm-granite' => granite,
       'openbmb' => miniCpm,
+      'openai' => openAi,
       _ => throw StateError('no logo for ${run.hubId}'),
     };
   }

@@ -9,6 +9,7 @@ import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/theme/brand.dart';
 import 'package:test/test.dart';
 
@@ -33,38 +34,35 @@ const _all = [
   ...LlmModels.measured,
   ...EmbeddingModels.measured,
   ...RobotModels.measured,
+  ...SpeechModels.measured,
 ];
 
 void main() {
   setUpAll(Jaspr.initializeApp);
 
-  test(
-    'every card has a family, the owner\'s eight, SmolVLM and InternVL, and no other',
-    () {
-      final families = {for (final run in _all) ModelFamily.of(run)};
-      expect(families, ModelFamily.values.toSet());
-      expect(
-        ModelFamily.of(EmbeddingModels.embeddingGemma2),
-        ModelFamily.gemma,
-      );
-      expect(ModelFamily.of(LlmModels.measured.first), ModelFamily.gemma);
-      expect(
-        [for (final f in ModelFamily.values) f.label],
-        [
-          'Gemma',
-          'Qwen',
-          'LFM',
-          'Nemotron',
-          'Granite',
-          'MiniCPM',
-          'SmolVLM',
-          'InternVL',
-          'SmolVLA',
-          'GR00T',
-        ],
-      );
-    },
-  );
+  test('every card has a family, the owner\'s eight, SmolVLM, InternVL and '
+      'Whisper, and no other', () {
+    final families = {for (final run in _all) ModelFamily.of(run)};
+    expect(families, ModelFamily.values.toSet());
+    expect(ModelFamily.of(EmbeddingModels.embeddingGemma2), ModelFamily.gemma);
+    expect(ModelFamily.of(LlmModels.measured.first), ModelFamily.gemma);
+    expect(
+      [for (final f in ModelFamily.values) f.label],
+      [
+        'Gemma',
+        'Qwen',
+        'LFM',
+        'Nemotron',
+        'Granite',
+        'MiniCPM',
+        'SmolVLM',
+        'InternVL',
+        'SmolVLA',
+        'GR00T',
+        'Whisper',
+      ],
+    );
+  });
 
   test('each family has its own hue, AA against the page and the card', () {
     expect(Brand.familyColors.keys.toSet(), {

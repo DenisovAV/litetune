@@ -22,10 +22,16 @@
 // model (a vector) the output is not read from the code: it is fixed by the tab
 // the card sits on, which is the one thing a card's tab already says.
 //
-// A speech-to-text or text-to-speech card needs a tab and a `_fromCode` branch
-// of its own: the language-model branch adds Text to every card on that tab,
-// so a Whisper card there would come out Multimodal (Audio and Text) rather
-// than STT.
+// - A Whisper (the speech tab): read from the converted file's signatures as
+//   `stt_litert.py` declares them -- `encode` takes the clip's mel
+//   spectrogram, `stt_dataset.MEL_BINS` bins of it, so Audio and nothing
+//   else; `decode` gives logits over the vocabulary, so Text -- and the
+//   checkpoint has to be one `stt_dataset.MODELS` pins, at the card's
+//   revision. It has a tab of its own because the language-model branch adds
+//   Text to every card on its tab, which would make a Whisper Multimodal
+//   (Audio and Text) rather than STT.
+//
+// A text-to-speech card needs a tab and a branch of its own the same way.
 import 'dart:convert';
 import 'dart:io';
 
@@ -36,6 +42,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:test/test.dart';
 
 /// What the reading below needs, refused by name: it runs before any test,
@@ -179,6 +186,33 @@ List<String> _roleNames(String source, String table, String role) {
   ];
 }
 
+/// `stt_dataset.MEL_BINS`, and the `encode` and `decode` signatures of
+/// `stt_litert.py`'s docstring, the file the app's Whisper profile runs.
+({int melBins, String encode, String decode}) _whisperSignatures() {
+  final dataset = _source('stt_dataset.py');
+  final bins = RegExp(
+    r'^MEL_BINS: Final = (\d+)$',
+    multiLine: true,
+  ).firstMatch(dataset)?.group(1);
+  _require(bins != null, 'stt_dataset.py has no MEL_BINS');
+  final litert = _source('stt_litert.py');
+  final encode = RegExp(r'`encode\([^`]*`').firstMatch(litert)?.group(0);
+  final decode = RegExp(r'`decode\([^`]*`').firstMatch(litert)?.group(0);
+  _require(encode != null, 'stt_litert.py declares no encode signature');
+  _require(decode != null, 'stt_litert.py declares no decode signature');
+  return (melBins: int.parse(bins!), encode: encode!, decode: decode!);
+}
+
+/// `stt_dataset.MODELS`: the Whisper checkpoints litetune takes, by Hub id,
+/// each with the commit it pins.
+Map<String, String> _whisperModels() {
+  final block = _between(_source('stt_dataset.py'), 'MODELS: Final', '\n}');
+  return {
+    for (final m in RegExp(r'"([\w./-]+)": "([0-9a-f]{40})"').allMatches(block))
+      m.group(1)!: m.group(2)!,
+  };
+}
+
 /// The pinned `config.json` fields of every language and embedding card's
 /// checkpoint, by Hub id.
 Map<String, Map<String, Object?>> _configs() {
@@ -221,6 +255,23 @@ List<ModelInput> _fromModel(
         found.add(ModelInput.images);
       }
       if (tensors.contains('state')) found.add(ModelInput.robotState);
+    case ModelsTab.speech:
+      final pinned = _whisperModels()[run.hubId];
+      _require(
+        pinned != null,
+        '${run.hubId} is not a Whisper stt_dataset.MODELS pins',
+      );
+      _require(
+        pinned!.startsWith(run.revision ?? '-'),
+        '${run.name} names ${run.revision}, stt_dataset.MODELS pins $pinned',
+      );
+      final signatures = _whisperSignatures();
+      // One input, the mel spectrogram of the clip: sound, and nothing else.
+      if (RegExp(
+        '^`encode\\(args_0 f32\\[1, ${signatures.melBins}, \\d+\\]\\)',
+      ).hasMatch(signatures.encode)) {
+        found.add(ModelInput.audio);
+      }
   }
   return [
     for (final input in ModelInput.values)
@@ -236,6 +287,13 @@ ModelOutput? _outputFromCode(MeasuredRun run, ModelsTab tab) => switch (tab) {
   ModelsTab.robots =>
     _policyOutputs(run).any((t) => t.startsWith('action'))
         ? ModelOutput.actions
+        : null,
+  // Logits over the vocabulary: tokens, decoded to text.
+  ModelsTab.speech =>
+    RegExp(
+          r'-> output_0 f32\[1, \d+, vocab\]`$',
+        ).hasMatch(_whisperSignatures().decode)
+        ? ModelOutput.text
         : null,
 };
 
@@ -265,6 +323,7 @@ void main() {
     ModelsTab.llm: LlmModels.measured,
     ModelsTab.embeddings: EmbeddingModels.measured,
     ModelsTab.robots: RobotModels.measured,
+    ModelsTab.speech: SpeechModels.measured,
   };
 
   test('the code is read', () {
@@ -276,6 +335,16 @@ void main() {
       expect(_policyInputs(run), isNotEmpty, reason: run.name);
       expect(_policyOutputs(run), isNotEmpty, reason: run.name);
     }
+  });
+
+  test('a Whisper\'s badge is read from the signatures its file has', () {
+    final signatures = _whisperSignatures();
+    expect(signatures.melBins, 80);
+    expect(signatures.encode, startsWith('`encode(args_0 f32[1, 80, 3000])'));
+    expect(signatures.decode, endsWith('-> output_0 f32[1, 128, vocab]`'));
+    expect(_whisperModels().keys, [
+      for (final run in SpeechModels.measured) run.hubId,
+    ]);
   });
 
   test('GR00T\'s badges are read from the tensors its policy takes', () {
@@ -365,6 +434,9 @@ void main() {
       'EmbeddingGemma 2': ModelType.multimodalEmbedding,
       'SmolVLA LIBERO': ModelType.vla,
       'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
+      'Whisper tiny FLEURS Swahili': ModelType.stt,
+      'Whisper base FLEURS Swahili': ModelType.stt,
+      'Whisper small FLEURS Swahili': ModelType.stt,
     });
     // Every other card is a language model of text alone.
     for (final MapEntry(:key, :value) in kinds.entries) {

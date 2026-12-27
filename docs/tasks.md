@@ -673,9 +673,9 @@ What has and has not been measured
 A speech-to-text model writes down what a clip says. litetune takes OpenAI's Whisper tiny, base
 and small (`openai/whisper-tiny`, `openai/whisper-base`, `openai/whisper-small`, each at a
 pinned commit) through the same four commands, with no flag of its own: each stage recognises a
-Whisper, or a split of speech rows, by what it is given. The model it ships is the one
-[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) runs: a 30-second window, at most 128 tokens, greedy, the
-transcript's language named in the prompt.
+Whisper, or a split of speech rows, by what it is given. It tunes and measures with the decoding
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech)'s Whisper profile uses: a 30-second window, at most 128
+tokens, greedy, the transcript's language named in the prompt.
 
 ```bash
 # 1. Split speech rows: {"audio": "clip.wav", "completion": "what it says", "language": "sw"}.
@@ -687,7 +687,8 @@ litetune prepare --data rows.jsonl --base-model openai/whisper-tiny --output-dir
 #    Chooses CUDA, then MPS on a Mac, then the CPU.
 litetune tune --model openai/whisper-tiny --data split/split.json --output-dir tuned
 
-# 3. Convert: the app's two-signature LiteRT file (encode, decode) at fp32, fp16, int8 and int4,
+# 3. Convert: the app's two-signature LiteRT file (encode, decode) at fp32, fp16 (fp16 weights,
+#    int8 embedding table), int8 and int4,
 #    or with `convert onnx` onnxruntime-genai folders for the CPU, CUDA and WebGPU.
 litetune convert litertlm --model tuned --output-dir conv
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx
@@ -707,9 +708,10 @@ Before you start:
 - **The transcripts.** The app decodes at most 128 tokens, the four prompt tokens and the end
   token included. `tune` counts each training transcript with the checkpoint's tokenizer and
   refuses the run, naming every row that does not fit; shorten or split those clips.
-- **The language.** A row's `"language"` is a Whisper language code. Rows without one get the
-  language the base checkpoint detects on them (the most common answer), recorded in
-  `tuned/litetune.json`; `verify` decodes those rows with it.
+- **The language.** A row's `"language"` is a Whisper language code. Rows without one are
+  trained with the language the base checkpoint detects on them (the most common answer). The
+  tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
+  all training rows; `verify` decodes held-out rows without a language with it.
 - **What `tune` does by default.** LoRA rank 32, alpha 64, on every attention and MLP projection
   of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0; `--method full`
   trains every weight at 1e-5. The loss is taken on the transcript and the end token, the
@@ -726,13 +728,18 @@ beside the checkpoint's tokenizer and processor files, what the app is given
 
 `verify` decodes the held-out clips on both sides with the app's policy and scores corpus word
 error rate (WER) after one language-neutral normalisation (NFKC, case folded, punctuation and
-symbols removed), character error rate beside it. The conversion cost is the file's WER minus
+symbols replaced with spaces), character error rate beside it. The conversion cost is the file's WER minus
 the tuned checkpoint's, with a 95 % interval over clips, and a cost whose interval lies above
 zero is printed under the status. `--with-base` also decodes the checkpoint `tune` started from,
 so the report says what tuning gained. A LiteRT file runs on `--backend cpu` or `gpu` with no
 CPU fallback; an ONNX folder runs on the provider it was built for.
 
-What was measured, on FLEURS Swahili: ⟨MEAS⟩. Its conditions are under
+What was measured, on FLEURS Swahili: tuning took word error rate on 485 held-out clips from
+1.0973 to 0.3720 (tiny), 1.1454 to 0.3099 (base) and 0.8066 to 0.2298 (small). The fp32 LiteRT files
+wrote the tuned checkpoint's tokens on every clip; no fp16 or int8 file lost more word
+error rate than noise on the CPU except base's LiteRT fp16 file (fp16 weights, int8 embedding
+table), +0.0021; int4 lost more than noise
+in every file ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Its conditions are under
 [Whisper](limitations.md#whisper).
 
 ## Robot actions: a VLA policy

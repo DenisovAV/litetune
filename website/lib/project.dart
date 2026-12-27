@@ -155,6 +155,7 @@ final Map<String, List<String>> pageSources = {
   '/models': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/embeddings': ['website/lib/models', 'website/lib/seo.dart'],
   '/models/robots': ['website/lib/models', 'website/lib/seo.dart'],
+  '/models/speech': ['website/lib/models', 'website/lib/seo.dart'],
   // A model's page renders a section of MEASUREMENTS.md: the whole file dates
   // it, since which part of the file is that section is the file's to say.
   for (final entry in kModelPages)

@@ -5,6 +5,7 @@ import '../../models/embedding_models.dart';
 import '../../models/llm_models.dart';
 import '../../models/models_page.dart';
 import '../../models/robot_models.dart';
+import '../../models/speech_models.dart';
 import '../../theme/brand.dart';
 
 /// The one paragraph that explains the tool's reason to exist, and a pointer
@@ -28,9 +29,11 @@ class WhyItExists extends StatelessComponent {
     final llms = LlmModels.measured.length;
     final embeddings = EmbeddingModels.measured.length;
     final robots = RobotModels.measured.length;
+    final speech = SpeechModels.measured.length;
     return 'Measured end to end so far: $llms language '
         '${llms == 1 ? 'model' : 'models'}, $embeddings embedding '
-        '${embeddings == 1 ? 'model' : 'models'} and $robots robot '
+        '${embeddings == 1 ? 'model' : 'models'}, $speech speech-to-text '
+        '${speech == 1 ? 'model' : 'models'} and $robots robot '
         '${robots == 1 ? 'policy' : 'policies'}, each converted and compared '
         'with its float reference.';
   }
@@ -57,6 +60,9 @@ class WhyItExists extends StatelessComponent {
               Component.text('Embedding models'),
             ]),
             a(href: ModelsTab.robots.path, [Component.text('Robot policies')]),
+            a(href: ModelsTab.speech.path, [
+              Component.text('Speech-to-text models'),
+            ]),
             a(href: '/measurements', [Component.text('The numbers')]),
           ]),
         ]),

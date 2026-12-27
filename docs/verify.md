@@ -3,9 +3,11 @@
 `verify` compares a converted model with its **float twin** — the same weights
 before conversion, passed as `--reference` — on held-out rows. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
-(`--lora-file`) — or a robot policy's LiteRT or ONNX folder, compared on its actions and on the
-tasks it completes in a simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
-was compiled for (`--backend npu`). That is what makes
+(`--lora-file`) — or a Whisper's LiteRT file or ONNX folder, compared on word error rate
+([Speech to text](tasks.md#speech-to-text-a-whisper)), or a robot policy's LiteRT or ONNX folder,
+compared on its actions and on the tasks it completes in a simulator
+([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
+was compiled for (`--backend npu`; a Whisper's file runs on the CPU or the GPU). That is what makes
 the difference between the two the conversion cost rather than a mixture of that
 and whatever training did, and the verdict is the exit code
 ([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
@@ -27,6 +29,12 @@ file. A `.litertlm` with no `source.json` — from an earlier litetune, another 
 `reference.twin` in the manifest. With `--lora-file` the record is not read: it names what the
 base was converted from, and the adapter's twin is the tuned checkpoint.
 
+A Whisper's `convert.json` records the sha256 of the checkpoint's weights and `config.json`;
+`verify` compares them with the reference's and, when they differ, measures no cost: the run is
+`unmeasured`, or `failed_harness` under `--max-conversion-cost`. Without those digests on both
+sides (a Hub id, or a folder from before the record) the manifest says under `limitations` that
+the reference was not shown to be the file's source.
+
 A decision model's verify reads the record too, and an embedding file's when one is there
 (embedding converts write none: their convert.json ties the file to its checkpoint). On those
 paths a record that shows another checkpoint, or cannot be read, refuses the run with
@@ -45,7 +53,7 @@ marked `⚠ conversion cost resolved: …`, with the metric, the value, the inte
 the number of rows (for a VLA policy, episodes) the two sides disagreed on; the
 manifest carries the same text among its `limitations`. That holds on every path:
 every scorer of a language model's answers (`exact-text`, `tool-call` and `json-schema`, a LoRA
-file included), decisions, embeddings and VLA policies. It is a warning, not a verdict: it changes no status
+file included), decisions, embeddings, Whisper's word error rate and VLA policies. It is a warning, not a verdict: it changes no status
 and no exit code, and a resolved improvement is not warned about.
 
 If you already have a `.litertlm` or an ONNX folder and the checkpoint it came from,

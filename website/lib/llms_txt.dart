@@ -53,7 +53,11 @@ String llmsTxt({
         "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
         'an ONNX graph, one per recipe; for a GR00T N1.7 policy, `convert '
         'litertlm` writes four LiteRT graphs per recipe and `convert onnx` '
-        'five ONNX graphs per recipe.',
+        'five ONNX graphs per recipe. For a Whisper (tiny, base or small), '
+        '`convert litertlm` writes a LiteRT file in the two-signature layout '
+        "flutter_edge_ai_speech's Whisper profile runs, one per precision, and "
+        '`convert onnx` an onnxruntime-genai folder per execution provider and '
+        'precision.',
     '',
     '## Pipeline',
     '',
@@ -69,7 +73,8 @@ String llmsTxt({
     '- Fine-tuning: a language model takes `tune --method full` (the default) '
         'or `--method lora`; EmbeddingGemma 2 is a full fine-tune with a '
         'fixed recipe; a SmolVLA or GR00T N1.7 policy trains through LeRobot, '
-        '`--method full` (the default) or `--method lora`, merged.',
+        '`--method full` (the default) or `--method lora`, merged; a Whisper '
+        'trains LoRA on its encoder and decoder, merged.',
     '',
     'Converted and compared with their float references end to end, each '
         'with a page of its own and the section that measured it:',
@@ -115,6 +120,8 @@ String llmsTxt({
         '$kEmbeddingsDescription',
     '- [Robot policies]($kSiteOrigin${ModelsTab.robots.path}): '
         '$kRobotsDescription',
+    '- [Speech-to-text models]($kSiteOrigin${ModelsTab.speech.path}): '
+        '$kSpeechDescription',
     '- [Changelog]($kSiteOrigin/changelog): $kChangelogDescription',
     '',
     '## Optional',
