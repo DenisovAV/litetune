@@ -467,10 +467,12 @@ def test_the_gptq_script_counts_video_rows_as_rows_with_pictures(tmp_path):
 # -- verify, until it gives a row's frames ------------------------------------------------------
 
 
-def test_verify_refuses_a_video_split_rather_than_scoring_its_text(tmp_path):
-    from litetune.evaluate import DataError, load_split
+def test_verify_reads_a_video_split_as_tune_trained_it(tmp_path):
+    # The split `tune` trains on is the split `verify` measures: each row's video, read for a
+    # model with a video spec (`test_llm_video_verify`).
+    from litetune.evaluate import load_split
 
     data = _video_split(tmp_path)
     assert llm_video.split_media_for(SMOL) == llm_video.VIDEO_MEDIA
-    with pytest.raises(DataError, match="its rows carry a video, and verify does not yet"):
-        load_split(data, media=llm_video.split_media_for(SMOL))
+    split = load_split(data, media=llm_video.split_media_for(SMOL))
+    assert split.videos is not None and len(split.videos) == split.n

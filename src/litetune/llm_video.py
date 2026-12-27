@@ -488,6 +488,117 @@ def turn(
     return content, frames
 
 
+# -- a row's video as verify hands it to a script ------------------------------------------------
+
+# What marks a row's entry in a verify script's `images` as a video's manifest
+# (`video_entry`), beside the `{"path", "sha256"}` of a picture.
+VIDEO_KIND: Final = "video"
+
+
+def video_entry(file: Path | str, sha256: str, spec: VideoSpec) -> dict[str, Any]:
+    """A row's video as verify's scripts are given it, in the row's place among the pictures: the
+    manifest's file and digest, and what `video_manifest` and `video_turn` take of `spec`."""
+    return {
+        "path": str(file),
+        "sha256": str(sha256),
+        "kind": VIDEO_KIND,
+        "max_frames": int(spec.max_frames),
+        "order": spec.order,
+    }
+
+
+def is_video_entry(entry: Mapping[str, Any] | None) -> bool:
+    """Whether a row's entry among a script's pictures is a video's (`video_entry`)."""
+    return entry is not None and entry.get("kind") == VIDEO_KIND
+
+
+def script_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """A row's picture or video as a script's spec carries it: `{"path", "sha256"}` for a
+    picture, as it always was, and for a video `video_entry`'s keys too."""
+    shown: dict[str, Any] = {"path": str(entry["path"]), "sha256": str(entry["sha256"])}
+    if is_video_entry(entry):
+        shown |= {
+            "kind": VIDEO_KIND,
+            "max_frames": int(entry["max_frames"]),
+            "order": str(entry["order"]),
+        }
+    return shown
+
+
+# The scripts' reading of such an entry, after `VIDEO_TURN_SOURCE`: verify's float reference,
+# the LiteRT-LM driver, the rendering check's two sides and the ONNX runtime script. A frame is
+# sent as a picture of the turn, never as a video part: LiteRT-LM 0.21.0 expands one only for
+# Qwen4 (`qwen4_data_processor.cc:247,259`, the one `video_expander`), and onnxruntime-genai
+# 0.20.0 has no video input (`og.Images` and `og.Audios` alone, `python.cpp:783-851`).
+VIDEO_ENTRY_SOURCE = (
+    VIDEO_TURN_SOURCE
+    + r"""
+
+
+def is_video(entry):
+    return entry is not None and entry.get("kind") == @VIDEO_KIND@
+
+
+def video_entry_turn(prompt, entry):
+    '''The user turn's content for a row's video as verify hands it (`llm_video.video_entry`),
+    and its frames as {"path", "sha256"} in the order of their image parts.'''
+    manifest = video_manifest(entry["path"], entry["sha256"], int(entry["max_frames"]))
+    content, files = video_turn(prompt, manifest, entry["order"])
+    digests = dict(zip(manifest["frame_paths"], [f["sha256"] for f in manifest["frames"]]))
+    return content, [{"path": file, "sha256": digests[file]} for file in files]
+
+
+def video_frame_bytes(frame):
+    '''A frame's bytes, read once and held to the digest its manifest names.'''
+    import hashlib
+
+    with open(frame["path"], "rb") as handle:
+        data = handle.read()
+    if hashlib.sha256(data).hexdigest() != frame["sha256"]:
+        raise ValueError(
+            "the frame %s is not the one its manifest names (sha256 %s)"
+            % (frame["path"], frame["sha256"])
+        )
+    return data
+
+
+def video_message(prompt, entry):
+    '''The user turn a LiteRT-LM conversation is sent for a row's video: the turn's parts in
+    order, each frame its PNG's bytes as an image part, base64, and the text between them.'''
+    import base64
+
+    content, frames = video_entry_turn(prompt, entry)
+    given = iter(frames)
+    sent = []
+    for part in content:
+        if part["type"] == "image":
+            data = video_frame_bytes(next(given))
+            sent.append({"type": "image", "blob": base64.b64encode(data).decode("ascii")})
+        else:
+            sent.append({"type": "text", "text": part["text"]})
+    return {"role": "user", "content": sent}
+""".replace("@VIDEO_KIND@", repr(VIDEO_KIND))
+)
+
+# `entry_turn`'s and `message`'s copy of the scripts' reading.
+_ENTRY: dict[str, Any] = {}
+exec(compile(VIDEO_ENTRY_SOURCE, "litetune video entry source", "exec"), _ENTRY)  # noqa: S102
+
+
+def entry_turn(
+    prompt: str, entry: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """`VIDEO_ENTRY_SOURCE`'s `video_entry_turn`, in this process."""
+    content, frames = _ENTRY["video_entry_turn"](prompt, dict(entry))
+    return content, frames
+
+
+def message(prompt: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+    """`VIDEO_ENTRY_SOURCE`'s `video_message`, in this process."""
+    sent: dict[str, Any] = _ENTRY["video_message"](prompt, dict(entry))
+    return sent
+
+
 # -- the frames `prepare` writes -------------------------------------------------------------
 
 # The folder of a split that holds its videos' manifests, and below it their frames; the prefix
