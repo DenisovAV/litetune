@@ -747,6 +747,14 @@ flags, and that bundle runs.
   float bundle of `gemma-3-270m-it` loads on the HTP and is garbage on every
   row, single-chunk included. For a tool-calling model, "NPU" here means the
   four NPU bullets under *Known to be broken*, not a flag.
+- **Video on every checkpoint that takes it.** litetune tunes, converts and verifies
+  SmolVLM2-500M on video; Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B and
+  InternVL3-1B take video and are not built for it yet, Qwen 3.5 is not built for it for the
+  reason under [Video](models.md#video), and EmbeddingGemma 2 is tuned on text and pictures
+  only. For SmolVLM2, nothing on video has been measured; a row is one clip, never several; each
+  frame is resized as a picture is, not as the checkpoint's video path resizes it; and
+  flutter_edge_ai cannot send the turn `verify` measures, since it puts no text between a
+  message's pictures ([Rows with a video](verify.md#rows-with-a-video)).
 - **No library API**, and no single `run` command.
 - **Robot policies other than SmolVLA and GR00T N1.7**, and robot hardware. `prepare` splits any
   LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA and GR00T N1.7 only (a policy

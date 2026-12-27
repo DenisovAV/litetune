@@ -2,10 +2,10 @@
 
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
-litetune takes, then the two kinds of rows that carry more than text — a picture,
+litetune takes, then the three kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M,
-InternVL3-1B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
-Bolt E2B and E4B. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
+InternVL3-1B and EmbeddingGemma 2, an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
+Bolt E2B and E4B, and a video, for SmolVLM2-500M. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
 models are not language models: two embedding models,
 [EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
 [bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
@@ -105,6 +105,9 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   for the four of them whose `config.json` has an `audio_config` (Gemma 4 E2B and E4B,
   Nemotron 3.5 Bolt E2B and E4B); another id of those families is refused
   ([Pictures](#pictures), [Audio clips](#audio-clips)).
+- **Video**: rows with a video are trained for `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`.
+  Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt and InternVL3-1B take video too and are not built for
+  it yet; LFM2.5-VL-450M's checkpoint takes none ([Video](#video)).
 
 ### EmbeddingGemma 2: an embedding model
 
@@ -767,6 +770,65 @@ What has been measured is in
 a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
 float32 bundle 0.0183 below it. E4B and Bolt E2B and E4B, as `.litertlm` files and ONNX
 folders, are in
+
+## Video
+
+Which checkpoints take video is read from their own files at the revisions litetune pins
+(`inputs.video_evidence`: a `video_token_id` in `config.json`, a video section in the
+processor's files, or a chat template that renders a video item), and only where the checkpoint
+has a vision tower:
+
+- **SmolVLM2-500M** (`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`) takes video, and litetune
+  tunes, converts and verifies it on video ([below](#smolvlm2-500m-tuned-on-video)).
+- **Qwen 3.5** (0.8B, 2B and 4B) takes video and is not built for it: its video processor fuses
+  each two consecutive frames into one patch (`temporal_patch_size` 2; transformers 5.27.1
+  `models/qwen3_vl/video_processing_qwen3_vl.py:237-243`), so frames given as pictures are not
+  the checkpoint's video, and litetune has no picture path for it either.
+- **Gemma 4** E2B, E4B and 31B, **Nemotron 3.5 Bolt** E2B and E4B and **InternVL3-1B** take
+  video and are not built for it yet; `prepare` and `tune` refuse their rows with a video.
+- **EmbeddingGemma 2**'s files say it takes video; litetune tunes it on text and pictures, and
+  not on video.
+- **LFM2.5-VL-450M**'s checkpoint takes no video: neither its `config.json`, its processor's
+  files nor its chat template names one.
+
+### SmolVLM2-500M tuned on video
+
+A video is the frames the checkpoint's own video processor samples, each a picture of
+[SmolVLM2-500M tuned on pictures](#smolvlm2-500m-tuned-on-pictures), with the text its
+processor writes between them. The row and what `prepare` does with it are under
+[Your data](data.md); the commands are the picture ones, with `split/train.jsonl` holding rows
+with a video:
+
+```json
+{"prompt": "What color is the cube?", "completion": "red", "video": "clips/0001.mp4"}
+```
+
+- **prepare** decodes each clip once, with torchcodec and the machine's FFmpeg, at the frames
+  the checkpoint samples (one a second, at most 64), writes them as PNG files with the text
+  between them, and proves per clip that they give the input ids of the checkpoint's own video
+  path.
+- **tune** trains as for pictures, one turn of every frame of the row with its text between
+  them, LoRA on the text decoder only. A split of rows with a video trains up to 8192 tokens
+  where no `--max-seq-length` is given, the bundle's cache, which `prepare` holds every row to.
+  The run's record says which recipe its frames came from; `verify`, the GPTQ of
+  `--recipe int4` and `bundle` hold the checkpoint to it.
+- **convert litertlm** builds every SmolVLM2 bundle, text-only ones too, with a cache of 8192
+  tokens and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
+  An application on a GPU that is not Apple's must pass `max_num_tokens` 8192 itself.
+- **convert onnx** exports `vision.onnx` for up to 64 pictures in one run and checks it on 64
+  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+- **verify** gives both sides the frames as pictures of one turn with the text between them
+  ([Rows with a video](verify.md#rows-with-a-video)). flutter_edge_ai cannot send such a turn
+  today: it puts no text between a message's pictures.
+- **bundle** writes a `video` block into the contract of a checkpoint trained on video: the
+  recipe, the sampling, the text around the frames, and what the runtime needs.
+
+Each frame is resized as a picture is, straight to 512 x 512, in `tune` and in the runtime,
+where the checkpoint's own video path first resizes the longest edge to 512 and then stretches
+the frame to 512 x 512 (transformers 5.27.1 `models/smolvlm/video_processing_smolvlm.py:158-178`),
+as its picture path already differs from `tune`'s. The input ids are the checkpoint's: `prepare`
+proves them per clip. Nothing has been measured on video yet.
+
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx

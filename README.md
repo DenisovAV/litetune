@@ -226,7 +226,7 @@ model: what each path takes is under
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, Whisper, SmolVLA, GR00T N1.7, pictures, audio clips
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, Whisper, SmolVLA, GR00T N1.7, pictures, audio clips, video
 - [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, speech to text, robot actions
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a Whisper's and a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
