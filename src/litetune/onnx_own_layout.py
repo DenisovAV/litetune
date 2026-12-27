@@ -50,7 +50,15 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from litetune.llm_images import INTERNVL3_1B, INTERNVL3_TEMPLATE, SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+from litetune import llm_video
+from litetune.llm_images import (
+    INTERNVL3_1B,
+    INTERNVL3_TEMPLATE,
+    SMOLVLM2_500M,
+    SMOLVLM2_TEMPLATE,
+    PictureSpec,
+)
+from litetune.llm_video import VideoSpec
 
 PARTS_SCRIPT_NAME: Final = "onnx_own_layout.py"
 PARTS_DIR: Final = "parts"
@@ -67,6 +75,10 @@ CHAT_TEMPLATE_FILE: Final = "chat_template.jinja"
 # tuned InternVL3-1B, whose vision tower is 24 layers of 1,024 in fp32. A patch or channel in
 # the wrong place moves rows by their own size, far above this.
 PARITY_TOLERANCE: Final = 1e-4
+# The most pictures one run of `vision.onnx` was exported for before a video's frames went
+# through it: `torch.export.Dim("num_images", max=16)`. A layout whose picture spec a
+# `llm_video.VideoSpec` names takes that spec's `max_frames` in one run instead (`VISION_BATCH`).
+PICTURE_BATCH: Final = 16
 
 # The roles a template written out of `capitalize` names, the three this path renders.
 _ROLES: Final = (("user", "User"), ("assistant", "Assistant"), ("system", "System"))
@@ -89,6 +101,8 @@ class OwnLayout:
     """One family's folder in LFM2-VL's layout: what the folder renames, writes and checks."""
 
     family: str
+    # The picture spec whose pictures, and whose videos' frames, the folder is sent.
+    picture: PictureSpec
     # The checkpoint's token -> the name the runtime's LFM2-VL processor writes it by.
     renames: Mapping[str, str]
     # What the folder's template writes for an image part, in the folder's names.
@@ -127,6 +141,7 @@ class OwnLayout:
 
 SMOLVLM2_LAYOUT: Final = OwnLayout(
     family="smolvlm2",
+    picture=SMOLVLM2_500M,
     renames=MappingProxyType(
         {"<global-img>": "<|image_start|>", "<fake_token_around_image>": "<|image_end|>"}
     ),
@@ -150,6 +165,7 @@ SMOLVLM2_LAYOUT: Final = OwnLayout(
 # checkpoint's writes. Its template has no `capitalize`.
 INTERNVL3_LAYOUT: Final = OwnLayout(
     family="internvl3",
+    picture=INTERNVL3_1B,
     renames=MappingProxyType(
         {"<img>": "<|image_start|>", "</img>": "<|image_end|>", "<IMG_CONTEXT>": "<image>"}
     ),
@@ -171,6 +187,53 @@ OWN_LAYOUTS: Final[Mapping[str, OwnLayout]] = MappingProxyType(
 
 def layout_for(family: str | None) -> OwnLayout | None:
     return OWN_LAYOUTS.get(family or "")
+
+
+def max_frames_of(layout: OwnLayout) -> int | None:
+    """The most frames one video gives for the `llm_video.VIDEO_SPECS` whose picture is the
+    layout's, or None where no video spec names it."""
+    frames = [s.max_frames for s in llm_video.VIDEO_SPECS if s.picture is layout.picture]
+    return max(frames) if frames else None
+
+
+def vision_batch(layout: OwnLayout) -> int:
+    """The most pictures `vision.onnx` takes in one run, as its export declares it: a video's
+    frames go through it in one batch (onnxruntime-genai 0.20.0's `lfm2_vl` runs the generic
+    `VisionState` once over every image of the prompt, `multi_modal.cpp:177-188`), so the
+    larger of `PICTURE_BATCH` and the video specs' `max_frames` (`max_frames_of`)."""
+    frames = max_frames_of(layout)
+    return PICTURE_BATCH if frames is None else max(PICTURE_BATCH, frames)
+
+
+# Each layout's bound, by family: what the parts script exports `vision.onnx` for, and what
+# `convert onnx` reads back from it.
+VISION_BATCH: Final[Mapping[str, int]] = MappingProxyType(
+    {family: vision_batch(layout) for family, layout in OWN_LAYOUTS.items()}
+)
+
+
+def frames_problem(spec: VideoSpec) -> str | None:
+    """Why a folder `convert onnx` builds cannot take a video of `spec` in one run of its vision
+    graph, or None: its family is not laid out by litetune (`OWN_LAYOUTS`), the layout's picture
+    is not the spec's, or the graph's bound (`VISION_BATCH`) is below `spec.max_frames`."""
+    layout = layout_for(spec.picture.family)
+    if layout is None:
+        return (
+            f"convert onnx lays out no vision graph of its own for {spec.picture.family}, so no "
+            f"bound on the frames of a {spec.model} video in one run is declared"
+        )
+    if layout.picture is not spec.picture:
+        return (
+            f"the {layout.family} layout is built for {layout.picture.model}'s pictures, not "
+            f"{spec.model}'s"
+        )
+    bound = VISION_BATCH[layout.family]
+    if bound < spec.max_frames:
+        return (
+            f"{VISION_GRAPH} takes at most {bound} pictures in one run, and a {spec.model} video "
+            f"gives up to {spec.max_frames} frames (recipe {spec.recipe})"
+        )
+    return None
 
 
 # -- the host's part: the folder's files, once the graphs are written -----------------------------
@@ -286,11 +349,14 @@ def finish_folder(folder: Path, layout: OwnLayout) -> None:
 
 # -- the environment's part: the graphs and the text checkpoint, in envs.ONNX_EXPORT -------------
 
-# Spec: {"mode": "parts", "family", "model", "out", "answer"} writes into `out` the text
-# checkpoint the builder is given (`text/`), `vision.onnx`, the embedding table
-# (`embed_weight.npy`) and `parts.json`; {"mode": "embeddings", "decoder", "weight", "out",
-# "image_token_id", "answer"} writes `embeddings.onnx` at the dtype the decoder takes
-# `inputs_embeds` in. Each writes {"ok": true, ...} or {"ok": false, "reason"} to `answer`.
+# Spec: {"mode": "parts", "family", "model", "out", "vision_batch", "max_frames", "answer"}
+# writes into `out` the text checkpoint the builder is given (`text/`), `vision.onnx` exported
+# for up to `vision_batch` pictures in one run, the embedding table (`embed_weight.npy`) and
+# `parts.json`; with `max_frames` (None for a layout no video spec names) it also runs the graph
+# once on that many pictures in one batch and records the rows and the process's peak RSS;
+# {"mode": "embeddings", "decoder", "weight", "out", "image_token_id", "answer"} writes
+# `embeddings.onnx` at the dtype the decoder takes `inputs_embeds` in. Each writes
+# {"ok": true, ...} or {"ok": false, "reason"} to `answer`.
 PARTS_SOURCE: Final = (
     r'''
 """litetune's own ONNX layout: the parts the builder does not write. See onnx_own_layout."""
@@ -333,6 +399,87 @@ def stripped(model):
     return model
 
 
+def to_patches(picture, grid, patch):
+    "A [1, 3, h, w] picture as the runtime's processor gives it: its patches, row by row, each "
+    "patch's pixels (y, x, channel)."
+    return picture.reshape(1, 3, grid, patch, grid, patch).permute(
+        0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
+
+
+def graph_run(session, grid):
+    "vision.onnx on a batch of patches, with the mask and shapes the runtime's processor gives."
+    import numpy as np
+
+    def run(patches):
+        n = patches.shape[0]
+        return session.run(None, {
+            "pixel_values": patches,
+            "pixel_attention_mask": np.ones((n, grid * grid), dtype=np.int64),
+            "spatial_shapes": np.tile(np.array([[grid, grid]], dtype=np.int64), (n, 1)),
+        })[0]
+
+    return run
+
+
+def batch_parity(run, first, second):
+    "The graph's rows for two different pictures in one batch against each picture's alone, "
+    "concatenated in order: a picture's rows that land on the other's, or a batch axis the "
+    "patch rebuild mixes up, moves them by their own size."
+    import numpy as np
+
+    if first.shape[0] != 1 or second.shape[0] != 1 or np.array_equal(first, second):
+        raise ValueError("the batch parity takes two different pictures, one each")
+    together = run(np.concatenate([first, second]))
+    alone = np.concatenate([run(first), run(second)])
+    if together.shape != alone.shape:
+        raise ValueError("vision.onnx gives %s rows for two pictures in one batch and %s for each "
+                         "alone" % (list(together.shape), list(alone.shape)))
+    scale = float(np.abs(alone).max()) or 1.0
+    return held("vision.onnx's rows for two pictures in one batch and for each alone",
+                float(np.abs(together - alone).max()) / scale)
+
+
+def peak_rss_mb():
+    "This process's peak resident set so far, in MiB, or None where the platform has no "
+    "getrusage. ru_maxrss is in bytes on macOS (getrusage(2): 'the maximum resident set size "
+    "utilized (in bytes)') and in kilobytes on Linux (getrusage(2), Linux man-pages: 'in "
+    "kilobytes')."
+    try:
+        import resource
+    except ImportError:
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
+
+
+def max_frames_run(run, frames, patches_per_picture, patch_values, rows_per_picture):
+    "The graph on `frames` random pictures in one batch, as a video of that many frames is sent: "
+    "the rows it gives, which must be `rows_per_picture` each, and the peak RSS before and after. "
+    "A measurement, not a cap; a run that cannot allocate fails the parts, named."
+    import numpy as np
+
+    patches = np.random.default_rng(0).uniform(
+        -1.0, 1.0, size=(frames, patches_per_picture, patch_values)).astype(np.float32)
+    before = peak_rss_mb()
+    try:
+        rows = run(patches)
+    except Exception as exc:
+        raise RuntimeError("vision.onnx did not run %d pictures in one batch: %s: %s"
+                           % (frames, type(exc).__name__, exc)) from exc
+    after = peak_rss_mb()
+    if rows.shape[0] != frames * rows_per_picture:
+        raise ValueError("vision.onnx gives %d rows for %d pictures in one batch, not %d of %d"
+                         % (rows.shape[0], frames, frames, rows_per_picture))
+    if not np.isfinite(rows).all():
+        raise ValueError("vision.onnx gives rows that are not finite for %d pictures in one batch"
+                         % frames)
+    return {
+        "vision_rows_at_max_frames": int(rows.shape[0]),
+        "peak_rss_mb_before_max_frames": before,
+        "vision_peak_rss_mb_at_max_frames": after,
+    }
+
+
 def text_parity(model, text, ids):
     "The text decoder saved for the builder against the checkpoint's, on one prompt."
     import torch
@@ -366,8 +513,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
 
     out = spec["out"]
     cfg = model.config
-    patches = picture.reshape(1, 3, grid, patch, grid, patch).permute(
-        0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
+    patches = to_patches(picture, grid, patch)
     mask = torch.ones(1, grid * grid, dtype=torch.int64)
     shapes = torch.tensor([[grid, grid]])
     with torch.no_grad():
@@ -386,7 +532,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     wrapper_gap = held("the vision wrapper's rows and get_image_features'",
                        float((reference - wrapped).abs().max()) / scale)
     path = os.path.join(out, "vision.onnx")
-    pictures = torch.export.Dim("num_images", max=16)
+    pictures = torch.export.Dim("num_images", max=int(spec["vision_batch"]))
     torch.onnx.export(
         wrapper, (patches, mask, shapes), path,
         input_names=["pixel_values", "pixel_attention_mask", "spatial_shapes"],
@@ -409,6 +555,16 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     graph_rows = session.run(None, feeds)[0]
     graph_gap = held("vision.onnx's rows and the wrapper's",
                      float(np.abs(graph_rows - wrapped.numpy()).max()) / scale)
+    run = graph_run(session, grid)
+    # Another picture of the same kind: the first mirrored, which random pixels are not.
+    second = to_patches(picture.flip(-1), grid, patch).numpy()
+    batch_gap = batch_parity(run, patches.numpy(), second)
+    frames = spec.get("max_frames")
+    at_frames = {"vision_rows_at_max_frames": None, "peak_rss_mb_before_max_frames": None,
+                 "vision_peak_rss_mb_at_max_frames": None}
+    if frames:
+        at_frames = max_frames_run(run, int(frames), grid * grid, patch * patch * 3,
+                                   int(graph_rows.shape[0]))
     weight = embedding.weight.detach().numpy()
     np.save(os.path.join(out, "embed_weight.npy"), weight.astype(np.float32))
     meta = {
@@ -420,6 +576,10 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         "wrapper_vs_transformers": wrapper_gap,
         "graph_vs_wrapper": graph_gap,
         "text_decoder_vs_checkpoint": text_gap,
+        "batch_vs_alone": batch_gap,
+        "vision_batch": int(spec["vision_batch"]),
+        "max_frames": int(frames) if frames else None,
+        **at_frames,
     }
     with open(os.path.join(out, "parts.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f)
