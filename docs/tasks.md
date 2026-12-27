@@ -2,13 +2,45 @@
 
 Besides [text in, text out](#text-in-text-out), three tasks get more from litetune: [structured output](#structured-output-json-by-a-schema), a JSON value a schema describes; a tool-calling model whose tools the runtime renders; and a decision
 model that picks one of a fixed list of options — as its own `.litertlm`, abstention
-included, or on EmbeddingGemma 2, an embedding model, where abstaining is the app's
+included, or on an embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, where abstaining is the app's
 calibration and `verify` reports it ungated. Text, structured output and decisions, FunctionGemma's tool
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). The last two sections are not chat models:
 [speech to text](#speech-to-text-a-whisper), a Whisper that writes down what a clip says, and
 [robot actions](#robot-actions-a-vla-policy), a SmolVLA or GR00T N1.7 policy that turns camera
 images, the robot's state and an instruction into actions.
+
+## How to tune: full, LoRA, QLoRA or a LoRA file
+
+`tune` trains a language model in one of four ways. `--method` says which weights
+train, and `--delivery` says what ships.
+
+| | flags | what trains | what ships |
+|---|---|---|---|
+| Full fine-tune, the default | none, or `--method full` | every weight, at a learning rate of 1e-5 | the tuned checkpoint, which `convert` turns into a whole model |
+| LoRA | `--method lora` | an adapter on the frozen base (rank 16, α 32, dropout 0.05, learning rate 2e-4) | the adapter merged into the base: a checkpoint like a full fine-tune's |
+| LoRA on a 4-bit base (QLoRA) | `--method lora` on CUDA; `--quantized-base auto`, the default, or `nf4` | the same adapter, its frozen base held in 4 bits (NF4) | the merged checkpoint, in bfloat16 |
+| LoRA file | `--method lora --delivery adapter` | a LoRA adapter on the projections the base has slots for | the adapter alone, which `convert litertlm --for-base` writes as a LoRA file (`.lora.tflite`) for one shared base |
+
+- **Full** refuses the flags that shape an adapter: `--lora-rank`, `--lora-alpha`,
+  `--lora-dropout`, `--adapter-targets` and `--quantized-base`. It takes text rows
+  only: rows with images or audio train with `--method lora`, merged, and `tune`
+  refuses them under `--method full`.
+- **QLoRA** is chosen for you on CUDA: with `auto`, `tune` holds the base in 4 bits
+  only when its bfloat16 weights do not fit the GPU, because where both fit 4 bits
+  scored lower. `nf4` asks for 4 bits on a base that fits, and `none` rules them out.
+  It takes text rows and rows with a picture, not rows with an audio clip, and the merged
+  delivery only. The conditions are under
+  [A base too large for the GPU](reference.md#a-base-too-large-for-the-gpu-4-bits-qlora).
+- **A LoRA file** needs `--method lora` and a base exported with
+  `convert litertlm --lora-slots`. Which families take one, with which projections,
+  and which tasks: [LoRA files on one base](formats.md#lora-files-on-one-base).
+
+An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, trains with a fixed recipe of its
+own and refuses `--method`
+([Decisions on an embedding model](#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
+A robot policy trains through LeRobot: full, the default, or `--method lora`, merged
+([Robot actions](#robot-actions-a-vla-policy)).
 
 ## Text in, text out
 
@@ -580,13 +612,18 @@ What has and has not been measured:
   used, and another order than the trained one is not measured. Without
   `--questions` the prompt asks a generic question, which is not measured.
 
-### Decisions on EmbeddingGemma 2: an embedding model fine-tuned for your options
+### Decisions on an embedding model: EmbeddingGemma 2 and bge-small-en-v1.5
 
 The other decider flutter_edge_ai has, `EmbeddingModel.createDecider`, embeds
 the input and answers with the option whose examples' centroid is nearest; any
 embedding model can serve it. litetune fine-tunes
 EmbeddingGemma 2 for it, and the file it writes is what the app loads
 ([EmbeddingGemma 2: an embedding model](models.md#embeddinggemma-2-an-embedding-model)).
+It fine-tunes `BAAI/bge-small-en-v1.5` the same way and exports it as a `.litertlm` or an
+ONNX folder
+([bge-small-en-v1.5](models.md#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint));
+the measurements below are EmbeddingGemma 2's, and bge-small-en-v1.5's are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported).
 
 In the app:
 
@@ -615,7 +652,8 @@ gates on every request answered, which is
 `calibration: const EmbeddingDeciderCalibration.none()`, and reports the
 `crossFit` abstention beside it, ungated, for options without a description.
 
-Every int4 file is the same size and is named `model.litertlm`, so two
+Every EmbeddingGemma 2 int4 file is the same size, and every file is named `model.litertlm` (bge-small-en-v1.5's
+ONNX graph `model.onnx`), so two
 fine-tunes are told apart only by their bytes: give the decider an
 `embedderId` that changes with the file, the same one to `loadDecider` for a
 saved decider, and rename the file before shipping more than one.
@@ -779,8 +817,9 @@ litetune verify --model conv/int8 --reference tuned --data split/split.json
 
 Before you start:
 
-- **Python and system packages.** The robot-policy stages run on Python 3.12 or 3.13 (run on
-  3.12), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
+- **Python and system packages.** The robot-policy stages install on Python 3.12 to 3.14, but
+  LIBERO's simulator and `convert litertlm --npu QCS8275` stop at 3.13 (run on 3.12;
+  [Python versions](reference.md#python-versions)), and on Linux they need `ffmpeg`; LIBERO's simulator also needs `libegl1`, `libgl1`,
   `libosmesa6` and `libglib2.0-0` ([Install](../README.md#install)).
 - **The dataset.** `prepare` reads LeRobot dataset format v3.0, the one LeRobot 0.7.1 reads;
   convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. litetune reads each

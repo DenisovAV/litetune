@@ -222,7 +222,7 @@ const Map<String, ModelIntro> kQwenIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
-            precision: "int8, `convert --npu SM8750`",
+            precision: "int8, `convert litertlm --npu SM8750`",
             float: "0.7083",
             cost: "+0.0183 ±0.0163",
             verdict: CostVerdict.loss,
@@ -517,7 +517,7 @@ const Map<String, ModelIntro> kQwenIntros = {
           ),
           (
             runtime: "LiteRT-LM 0.18.0, Galaxy S25 Ultra NPU (Qualcomm SM8750)",
-            precision: "int8, `convert --npu SM8750`",
+            precision: "int8, `convert litertlm --npu SM8750`",
             float: "0.7800",
             cost: "+0.0233 ±0.0173",
             verdict: CostVerdict.loss,

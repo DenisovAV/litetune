@@ -14,8 +14,8 @@
 //
 // As a cross-check against litetune's own code, a model litetune trains on
 // pictures (`llm_images.PICTURE_SPECS`) or sound (`llm_audio.AUDIO_MODEL`),
-// and what EmbeddingGemma 2 is tuned on (`embedding_tune.MODALITIES`), must be
-// among what the card says the model takes.
+// and what each embedding family is tuned on (its `modalities` in
+// `embedding_models.py`), must be among what the card says the model takes.
 //
 // Gives: for a robot policy, actions, read from the outputs its converter
 // declares apart from its inputs. For a language model (text) and an embedding
@@ -43,6 +43,7 @@ import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/robot_models.dart';
 import 'package:litetune_website/models/speech_models.dart';
+import 'package:litetune_website/project.dart';
 import 'package:test/test.dart';
 
 /// What the reading below needs, refused by name: it runs before any test,
@@ -78,23 +79,55 @@ String? _constant(String source, String name) => RegExp(
   multiLine: true,
 ).firstMatch(source)?.group(1);
 
-/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
-Map<String, String> _pictureSpecs(String images) {
+/// The spec names of a tuple constant of [images] (`PICTURE_SPECS`), a
+/// `*NAME` in it read as the names of the tuple `NAME` holds (`GEMMA4_SPECS`).
+List<String> _specNames(String images, String tuple) {
   final listed = RegExp(
-    r'^PICTURE_SPECS = \(([^)]*)\)',
+    '^${RegExp.escape(tuple)} = \\(([^)]*)\\)',
     multiLine: true,
   ).firstMatch(images);
-  _require(listed != null, 'llm_images.py has no PICTURE_SPECS');
-  final names = [
+  _require(listed != null, 'llm_images.py has no $tuple');
+  return [
     for (final name in listed!.group(1)!.split(','))
-      if (name.trim().isNotEmpty) name.trim(),
+      if (name.trim().startsWith('*'))
+        ..._specNames(images, name.trim().substring(1))
+      else if (name.trim().isNotEmpty)
+        name.trim(),
   ];
-  return {for (final name in names) name: _specModel(images, name)};
+}
+
+/// `llm_images.PICTURE_SPECS` as {spec name: the model id it holds}.
+Map<String, String> _pictureSpecs(String images) => {
+  for (final name in _specNames(images, 'PICTURE_SPECS'))
+    name: _specModel(images, name),
+};
+
+/// The arguments of `_gemma4_spec(...)` that [name] is, one per line, or
+/// `null` where [name] is a `PictureSpec(...)` of its own.
+List<String>? _gemma4Arguments(String images, String name) {
+  if (!images.contains('\n$name = _gemma4_spec(')) return null;
+  final block = _between(images, '\n$name = _gemma4_spec(', '\n)');
+  return [
+    for (final line in block.split('\n').skip(2))
+      if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+        line.trim().replaceFirst(RegExp(r',$'), ''),
+  ];
 }
 
 /// The `model=` of the `PictureSpec` named [name]: a string, or a constant of
-/// the module that holds one.
+/// the module that holds one; for a `_gemma4_spec`, its second argument.
 String _specModel(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    // `_gemma4_spec(family, model, name, template_revision, takes_audio, ...)`,
+    // the first two on one line or on two.
+    final strings = [
+      for (final m in RegExp(r'"([^"]+)"').allMatches(arguments.join('\n')))
+        m.group(1)!,
+    ];
+    _require(strings.length >= 2, '$name names no model');
+    return strings[1];
+  }
   final block = _between(images, '\n$name = PictureSpec(', '\n)');
   final model = RegExp(
     r'^\s+model=([^,\n]+),',
@@ -107,17 +140,52 @@ String _specModel(String images, String name) {
   return value!;
 }
 
-/// `MODALITIES` of `embedding_tune.py`.
-List<String> _embeddingModalities() {
-  final match = RegExp(
-    r'^MODALITIES: tuple\[str, \.\.\.\] = \(([^)]*)\)',
-    multiLine: true,
-  ).firstMatch(_source('embedding_tune.py'));
-  _require(match != null, 'embedding_tune.py has no MODALITIES');
-  return [
-    for (final m in RegExp(r'"([^"]+)"').allMatches(match!.group(1)!))
-      m.group(1)!,
-  ];
+/// Whether the `PictureSpec` named [name] takes audio clips too
+/// (`takes_audio`): a `takes_audio=True` of its own, or a `_gemma4_spec`'s
+/// fifth argument.
+bool _specTakesAudio(String images, String name) {
+  final arguments = _gemma4Arguments(images, name);
+  if (arguments != null) {
+    final positional = arguments.join(', ').split(RegExp(r',\s*'));
+    // The first five: family, model, name, revision, takes_audio. A revision
+    // may be a constant, so the fifth is read as the first True or False.
+    final flag = positional
+        .take(5)
+        .lastWhere((a) => a == 'True' || a == 'False', orElse: () => '');
+    _require(flag.isNotEmpty, '$name gives no takes_audio');
+    return flag == 'True';
+  }
+  final block = _between(images, '\n$name = PictureSpec(', '\n)');
+  return RegExp(r'^\s+takes_audio=True,', multiLine: true).hasMatch(block);
+}
+
+/// Each embedding family's `modalities` in `embedding_models.py`, by its
+/// `model`: what litetune tunes that family on.
+Map<String, List<String>> _embeddingModalities() {
+  final families = RegExp(
+    r'= EmbeddingFamily\(([\s\S]*?)\n\)',
+  ).allMatches(_source('embedding_models.py'));
+  final out = <String, List<String>>{};
+  for (final family in families) {
+    final body = family.group(1)!;
+    final model = RegExp(
+      r'^\s*model="([^"]+)",',
+      multiLine: true,
+    ).firstMatch(body)?.group(1);
+    final modalities = RegExp(
+      r'^\s*modalities=\(([^)]*)\)',
+      multiLine: true,
+    ).firstMatch(body)?.group(1);
+    _require(
+      model != null && modalities != null,
+      'an EmbeddingFamily in embedding_models.py names no model or modalities',
+    );
+    out[model!] = [
+      for (final m in RegExp(r'"([^"]+)"').allMatches(modalities!)) m.group(1)!,
+    ];
+  }
+  _require(out.isNotEmpty, 'embedding_models.py has no EmbeddingFamily');
+  return out;
 }
 
 /// The input and output names of a robot policy's converted graph, read
@@ -306,6 +374,11 @@ void main() {
   final images = _source('llm_images.py');
   final specs = _pictureSpecs(images);
   final pictureModels = {for (final m in specs.values) m.toLowerCase()};
+  // `llm_audio.AUDIO_SPECS`: the picture specs that take audio clips too.
+  final audioModels = {
+    for (final MapEntry(key: name, value: model) in specs.entries)
+      if (_specTakesAudio(images, name)) model.toLowerCase(),
+  };
   // `llm_audio.AUDIO_MODEL` is `llm_images.IMAGE_MODEL`, or a string.
   final audioName = RegExp(
     r'^AUDIO_MODEL = (\S+)',
@@ -329,8 +402,11 @@ void main() {
   test('the code is read', () {
     expect(specs, isNotEmpty);
     expect(specs.values, contains('google/gemma-4-E2B-it'));
+    expect(audioModels, contains(audioModel!.toLowerCase()));
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
-    expect(modalities, contains('text'));
+    for (final run in EmbeddingModels.measured) {
+      expect(modalities[run.hubId], contains('text'), reason: run.hubId);
+    }
     for (final run in RobotModels.measured) {
       expect(_policyInputs(run), isNotEmpty, reason: run.name);
       expect(_policyOutputs(run), isNotEmpty, reason: run.name);
@@ -396,15 +472,16 @@ void main() {
       if (pictureModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.images), reason: run.name);
       }
-      if (id == audioModel!.toLowerCase()) {
+      if (audioModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
       }
     }
     for (final run in EmbeddingModels.measured) {
-      if (modalities.contains('image')) {
+      final tuned = modalities[run.hubId] ?? const <String>[];
+      if (tuned.contains('image')) {
         expect(run.inputs, contains(ModelInput.images), reason: run.name);
       }
-      if (modalities.contains('audio')) {
+      if (tuned.contains('audio')) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
       }
     }
@@ -432,6 +509,7 @@ void main() {
       'SmolVLM2 500M': ModelType.vlm,
       'InternVL3 1B': ModelType.vlm,
       'EmbeddingGemma 2': ModelType.multimodalEmbedding,
+      'bge-small-en-v1.5': ModelType.embedding,
       'SmolVLA LIBERO': ModelType.vla,
       'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
       'Whisper tiny FLEURS Swahili': ModelType.stt,
@@ -639,6 +717,7 @@ void main() {
             entry: entry,
             heading: entry.run.name,
             measurements: measurements,
+            readme: readmeMarkdown,
           ),
         );
         final flat = html.replaceAll(RegExp(r'\s*\n\s*'), '');

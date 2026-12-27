@@ -146,7 +146,7 @@ LIBERO has four standard suites of 10 tasks; the published protocol is 10 episod
 (`docs/source/libero.mdx`). `eval_policy(env, policy, n_episodes, start_seed=...)` takes any
 `PreTrainedPolicy` (`scripts/lerobot_eval.py:463-493`), so an ONNX-backed policy object can be
 driven by the same loop. Float and export run the same suites, initial states and seeds; per
-episode success is paired, so the difference is litetune's existing McNemar form
+episode success is paired, so the difference is litetune's paired form
 (`metrics.paired_difference`) with its resolved/unresolved verdict.
 
 Two limits to state in every report: the sim's initial states are not held-out episodes of the

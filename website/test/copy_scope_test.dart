@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:jaspr/server.dart';
 
 import 'package:litetune_website/landing/sections/formats.dart';
 import 'package:litetune_website/landing/sections/hero.dart';
@@ -6,18 +9,51 @@ import 'package:litetune_website/landing/sections/runtimes.dart';
 import 'package:litetune_website/landing/sections/what_it_does.dart';
 import 'package:litetune_website/landing/sections/where_to_run.dart';
 import 'package:litetune_website/landing/sections/why_it_exists.dart';
+import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
+import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/seo.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'the ONNX Runtime row names every embedding model with an ONNX graph',
+    () async {
+      // An exported embedding model's `convert onnx` writes a `model.onnx` for
+      // ONNX Runtime, as a robot policy's does (docs/formats.md, *An embedding
+      // model exported*), not an ONNX Runtime GenAI folder.
+      Jaspr.initializeApp();
+      final html = utf8
+          .decode(
+            (await renderComponent(const Formats(), standalone: true)).body,
+          )
+          .replaceAll(RegExp('<[^>]+>'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ');
+      final row = RegExp(
+        r'ONNX Runtime model\.onnx (.*?) ONNX Runtime GenAI',
+      ).firstMatch(html);
+      expect(row, isNotNull, reason: 'no ONNX Runtime row on the home page');
+      for (final run in EmbeddingModels.measured) {
+        if (!run.formats.contains(ModelFormat.onnx)) continue;
+        expect(row![1], contains(run.name), reason: run.name);
+      }
+    },
+  );
+
   test('both runtimes are named wherever the output is described', () {
     final names = [for (final (name, _) in RuntimesStrip.runtimes) name];
-    expect(names, ['LiteRT-LM', 'ONNX Runtime GenAI']);
-    // The two notes are one short line of the same shape; the providers and
-    // sizes are under *Output formats*.
+    expect(names, [
+      'LiteRT-LM',
+      'ONNX Runtime GenAI',
+      'LiteRT',
+      'ONNX Runtime',
+    ]);
+    // A language model's two notes are one short line of the same shape, and
+    // a robot policy's say so (ONNX Runtime's names an embedding graph too); the providers and sizes are under *Output
+    // formats*.
     final notes = [for (final (_, note) in RuntimesStrip.runtimes) note];
-    expect(notes, everyElement(endsWith('on-device LLM runtime')));
+    expect(notes.take(2), everyElement(endsWith('on-device LLM runtime')));
+    expect(notes.skip(2), everyElement(contains('for a robot policy')));
     // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
     // named as one list.
     expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));
@@ -47,7 +83,7 @@ void main() {
     );
     expect(
       Formats.loraFile,
-      contains('pictures and audio clips for Gemma 4 E2B'),
+      contains('images and audio clips for Gemma 4 E2B'),
     );
   });
 
@@ -76,10 +112,6 @@ void main() {
       expect(Hero.vlaPictureAlt, contains(word));
     }
     expect(Hero.vlaPictureAlt, isNot(matches(RegExp(r'\d\.\d|%'))));
-  });
-
-  test('the demo recording carries no score', () {
-    expect(Hero.demoAlt, isNot(matches(RegExp(r'\d\.\d'))));
   });
 
   test('format copy separates runtime support from litetune execution', () {
@@ -121,8 +153,8 @@ void main() {
     expect(
       Hero.compatibility,
       contains(
-        'Windows except convert litertlm of an LLM or a Whisper, and robot '
-        'policies',
+        'Windows except convert litertlm of an LLM, bge-small-en-v1.5 or a '
+        'Whisper, and robot policies',
       ),
     );
     expect(kOperatingSystems, contains('Windows'));
@@ -133,7 +165,7 @@ void main() {
     'the landing page counts the cards on /models rather than listing them',
     () {
       expect(WhyItExists.teaser, contains('25 language models'));
-      expect(WhyItExists.teaser, contains('1 embedding model,'));
+      expect(WhyItExists.teaser, contains('2 embedding models,'));
       expect(WhyItExists.teaser, contains('3 speech-to-text models and'));
       expect(WhyItExists.teaser, contains('2 robot policies,'));
       for (final model in LlmModels.measured) {

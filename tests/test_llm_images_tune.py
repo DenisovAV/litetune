@@ -26,7 +26,7 @@ from test_tune import (
     stub_log,
 )
 
-from litetune import envs
+from litetune import envs, llm_images
 from litetune import tune as tune_module
 from litetune.checks import Outcome
 from litetune.llm_images import (
@@ -141,6 +141,52 @@ def test_a_split_with_pictures_trains_in_train_vision_with_the_picture_spec(trai
     assert report["request"]["micro_batch_size"] == 1
 
 
+@pytest.mark.parametrize(
+    ("model", "spec", "repo"),
+    [
+        (
+            "google/gemma-4-E4B-it",
+            llm_images.GEMMA4_E4B,
+            "litert-community/gemma-4-E4B-it-litert-lm",
+        ),
+        ("google/gemma-4-31B-it", llm_images.GEMMA4_31B, "google-ai-edge/LiteRT-LM"),
+        (
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16",
+            llm_images.BOLT_E2B,
+            "litert-community/gemma-4-E2B-it-litert-lm",
+        ),
+        (
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+            llm_images.BOLT_E4B,
+            "litert-community/gemma-4-E4B-it-litert-lm",
+        ),
+    ],
+)
+def test_the_other_gemma_4_models_train_pictures_with_their_spec(
+    trainer, tmp_path, model, spec, repo
+):
+    result = run_tune(_request(tmp_path, model=model))
+    assert check_named(result, IMAGES_CHECK).outcome is Outcome.PASSED
+    assert result.request.env is envs.TRAIN_VISION
+    (config,) = trainer.configs
+    images = config["images"]
+    assert images["template_repo"] == repo
+    assert images["template_revision"] == spec.template_revision
+    assert images["template_sha256"] == spec.template_sha256
+    assert images["frozen_prefixes"] == list(spec.frozen_prefixes)
+    assert images["vision_tokens"] == VISION_TOKENS
+    assert images.get("template_text") == spec.template_text
+
+
+def test_a_model_outside_the_picture_models_is_refused_naming_them_all(trainer, tmp_path):
+    result = run_tune(_request(tmp_path, model="google/gemma-3-270m-it"))
+    refused = check_named(result, IMAGES_CHECK)
+    assert refused.outcome is Outcome.FAILED
+    for spec in llm_images.PICTURE_SPECS:
+        assert spec.model in refused.detail
+    assert trainer.calls == []
+
+
 def test_a_text_split_keeps_train(trainer, tmp_path):
     data = tmp_path / "text.jsonl"
     data.write_text(
@@ -163,7 +209,8 @@ def test_a_declared_micro_batch_is_kept_for_pictures():
     ("kwargs", "said"),
     [
         ({"model": "google/gemma-3-270m-it"}, "is not google/gemma-4-E2B-it"),
-        ({"model": "google/gemma-4-E4B-it"}, "is not google/gemma-4-E2B-it"),
+        ({"model": "google/gemma-4-E4B"}, "name it as --model google/gemma-4-E4B-it"),
+        ({"model": "google/gemma-4-31B"}, "name it as --model google/gemma-4-31B-it"),
         ({"method": "full"}, "--method full was asked"),
         (
             {"prompt_mode": PromptMode.PRERENDERED, "force_prompt_mode": True},
@@ -217,7 +264,8 @@ def test_pictures_with_an_adapter_are_refused_where_the_base_has_no_vision_encod
     refused = tune._refuse_adapter_delivery(request, rules, pictures=True)
 
     assert refused is not None
-    assert "a vision encoder only for gemma-4-e2b;" in refused.detail
+    # The families whose base keeps a vision encoder, of those litetune trains on pictures.
+    assert "a vision encoder only for nemotron-3.5-bolt-e2b, gemma-4-e2b;" in refused.detail
 
 
 def test_a_family_with_no_template_repository_is_refused(monkeypatch, tmp_path):

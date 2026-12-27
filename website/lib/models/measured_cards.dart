@@ -1,6 +1,7 @@
 import 'package:jaspr/dom.dart';
 import 'package:jaspr/jaspr.dart';
 
+import '../measurements/homes.dart';
 import '../theme/brand.dart';
 import 'model_logos.dart';
 
@@ -50,8 +51,9 @@ typedef MeasuredRun = ({
 /// What the code takes, not what a run measured: a language model is
 /// [litertLm] by `convert litertlm` and [onnx] by `convert onnx` where
 /// `onnx_convert.SIZES` names it (`measured_cards_test.dart` reads that
-/// table); EmbeddingGemma 2 is a .litertlm; a robot policy and a Whisper are
-/// [litert] by `convert litertlm` and [onnx] by `convert onnx`.
+/// table); EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 a .litertlm
+/// and [onnx] (`embedding_models.ConvertPath.EXPORT`); a robot policy and a
+/// Whisper are [litert] by `convert litertlm` and [onnx] by `convert onnx`.
 enum ModelFormat {
   litertLm('LiteRT-LM'),
   litert('LiteRT'),
@@ -333,6 +335,7 @@ enum ModelFamily {
   internvl('InternVL'),
   smolvla('SmolVLA'),
   groot('GR00T'),
+  bge('BGE'),
   whisper('Whisper');
 
   const ModelFamily(this.label);
@@ -357,6 +360,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('bge', bge),
       ('Whisper', whisper),
     ]) {
       if (first.startsWith(prefix)) return family;
@@ -401,22 +405,88 @@ enum ModelFamily {
 /// One runtime a checkpoint has run on, and the section that says so.
 typedef RanOn = ({RunTarget target, String anchor});
 
-/// The runtimes a panel can name, in the order it names them.
+/// The runtime a [RunTarget] names, as a page says it: LiteRT-LM runs a
+/// language model's and an embedding model's `.litertlm`, ONNX Runtime GenAI
+/// a language model's ONNX folder. A robot policy's files are a plain LiteRT
+/// model and an ONNX graph, so on its page the same two read as LiteRT and
+/// ONNX Runtime; an embedding model's ONNX file is one graph onnxruntime
+/// itself runs (bge-small-en-v1.5's `verify`), so its ONNX reads as ONNX
+/// Runtime too ([labelFor]).
+enum RunRuntime {
+  litert('LiteRT-LM', 'LiteRT'),
+  onnx('ONNX Runtime GenAI', 'ONNX Runtime');
+
+  const RunRuntime(this.label, this.policyLabel);
+
+  /// Its name beside a language model, and an embedding model's `.litertlm`.
+  final String label;
+
+  /// Its name beside a robot policy, and an embedding model's ONNX graph.
+  final String policyLabel;
+
+  /// Its name beside [run]: a robot policy is converted to [ModelFormat.litert],
+  /// an embedding model gives a [ModelOutput.vector].
+  String labelFor(MeasuredRun run) {
+    if (run.formats.contains(ModelFormat.litert)) return policyLabel;
+    if (this == onnx && run.output == ModelOutput.vector) return policyLabel;
+    return label;
+  }
+}
+
+/// Where a panel says a checkpoint has run: a runtime and a device, named
+/// apart, so "CPU" never stands for one runtime and "ONNX (CPU)" for
+/// another. Listed in this order, by runtime and then by device.
 enum RunTarget {
-  cpu('CPU'),
-  onnxCpu('ONNX (CPU)'),
-  windowsCpu('Windows CPU'),
-  macGpu('Mac GPU'),
-  windowsGpu('Windows GPU'),
-  linuxGpu('Linux GPU'),
-  qualcommNpu('Qualcomm NPU (SM8750)'),
-  intelNpu('Intel NPU');
+  cpu(RunRuntime.litert, 'CPU'),
+  windowsCpu(RunRuntime.litert, 'Windows CPU'),
+  macGpu(RunRuntime.litert, 'Mac GPU'),
+  windowsGpu(RunRuntime.litert, 'Windows GPU'),
+  linuxGpu(RunRuntime.litert, 'Linux GPU'),
+  qualcommNpu(RunRuntime.litert, 'Qualcomm NPU (SM8750)'),
+  intelNpu(RunRuntime.litert, 'Intel NPU'),
+  onnxCpu(RunRuntime.onnx, 'CPU'),
+  onnxWindowsCpu(RunRuntime.onnx, 'Windows CPU'),
+  onnxMacGpu(RunRuntime.onnx, 'Mac GPU (WebGPU)'),
+  onnxLinuxGpu(RunRuntime.onnx, 'Linux GPU (CUDA)');
 
-  const RunTarget(this.label);
+  const RunTarget(this.runtime, this.label);
 
-  /// The link's text in the panel.
+  /// The runtime it ran in.
+  final RunRuntime runtime;
+
+  /// The device, as the link's text says it.
   final String label;
 }
+
+/// [runs] grouped by runtime, each group in [RunTarget] order: what a panel
+/// and a page list under "Where it has run", one line per runtime.
+List<(RunRuntime, List<RanOn>)> runsByRuntime(List<RanOn> runs) => [
+  for (final runtime in RunRuntime.values)
+    if (MeasuredCards.inOrder([
+          for (final ran in runs)
+            if (ran.target.runtime == runtime) ran,
+        ])
+        case final mine when mine.isNotEmpty)
+      (runtime, mine),
+];
+
+/// "Where it has run" as components: a line per runtime, its name and then
+/// its devices, each device a link to [hrefOf] its section.
+List<Component> whereItHasRun(
+  MeasuredRun run,
+  String Function(String anchor) hrefOf,
+) => [
+  for (final (runtime, runs) in runsByRuntime(run.runtimes))
+    span(classes: 'ran-on', [
+      span(classes: 'ran-on-runtime', [
+        Component.text('${runtime.labelFor(run)}: '),
+      ]),
+      for (final (i, ran) in runs.indexed) ...[
+        if (i > 0) Component.text(' · '),
+        a(href: hrefOf(ran.anchor), [Component.text(ran.target.label)]),
+      ],
+    ]),
+];
 
 /// The cards of measured runs, each a link to its model's own page.
 ///
@@ -605,14 +675,13 @@ class MeasuredCards extends StatelessComponent {
             span(classes: 'measured-card-key', [
               Component.text('Where it has run'),
             ]),
-            span(classes: 'measured-card-runs', [
-              for (final (i, run) in inOrder(model.runtimes).indexed) ...[
-                if (i > 0) Component.text(' · '),
-                a(href: '/measurements#${run.anchor}', [
-                  Component.text(run.target.label),
-                ]),
-              ],
-            ]),
+            span(
+              classes: 'measured-card-runs',
+              whereItHasRun(
+                model,
+                (anchor) => siteHomes.hrefFrom(model.slug, anchor),
+              ),
+            ),
           ]),
         div(classes: 'measured-card-links', [
           a(href: pagePath(page, model), [Component.text('Its page')]),
@@ -621,7 +690,7 @@ class MeasuredCards extends StatelessComponent {
             attributes: _newTab,
             [Component.text('On Hugging Face')],
           ),
-          a(href: '/measurements#${model.anchor}', [
+          a(href: siteHomes.hrefFrom(model.slug, model.anchor), [
             Component.text('Scores and intervals for this run'),
           ]),
         ]),
@@ -829,7 +898,13 @@ class MeasuredCards extends StatelessComponent {
       fontSize: 0.85.rem,
       raw: const {'overflow-wrap': 'anywhere'},
     ),
-    css('.measured-card-runs').styles(color: Brand.muted, fontSize: 0.85.rem),
+    css('.measured-card-runs').styles(
+      display: Display.flex,
+      flexDirection: FlexDirection.column,
+      color: Brand.muted,
+      fontSize: 0.85.rem,
+    ),
+    css('.ran-on-runtime').styles(color: Brand.muted),
     css('.measured-card-runs a').styles(color: Brand.body),
     css('.measured-card-links').styles(
       display: Display.flex,

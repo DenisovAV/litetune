@@ -70,6 +70,7 @@ from litetune.embedding_export import (
 )
 from litetune.embedding_export import REPORT_NAME as EMBEDDING_REPORT_NAME
 from litetune.embedding_export import summarise as summarise_embedding_convert
+from litetune.embedding_models import BGE_SMALL_EN_V15, family_of
 from litetune.embedding_npu import NPU_SOCS, NPU_TIMEOUT_S
 from litetune.embedding_tune import (
     APP_VISION_TOKENS,
@@ -81,6 +82,7 @@ from litetune.embedding_tune import (
     EmbeddingRecord,
     EmbeddingTuneError,
     EmbeddingTuneRequest,
+    is_embedding_model,
     model_dir_hint,
     run_embedding_tune,
 )
@@ -127,7 +129,7 @@ from litetune.lora_export import (
     export_lora_base,
 )
 from litetune.manifest import RunStatus, worst_status
-from litetune.metrics import SCORERS, cost_warnings, warning_lines
+from litetune.metrics import SCORERS, cost_warnings, interval_text, warning_lines
 from litetune.npu_intel import INTEL_SOCS
 from litetune.onnx_convert import (
     ACCEPTED as ONNX_ACCEPTED,
@@ -404,9 +406,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="litetune",
         description=(
-            "Fine-tune a small model, convert it for LiteRT-LM on native devices -- a whole "
-            "model or a LoRA file on a shared base -- or for onnxruntime-genai, and compare it "
-            "with the model it came from, on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
+            "Fine-tune a small language or embedding model, convert it for LiteRT-LM on native "
+            "devices -- a whole model or a LoRA file on a shared base -- or for onnxruntime-genai "
+            "(onnxruntime for an embedding model), and compare it with the model it came from, "
+            "on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
             "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
             "simulator, and so does a Whisper (tiny, base or small), compared on word error rate."
         ),
@@ -612,6 +615,8 @@ def _add_verify(sub) -> None:
             "path has no such check. An EmbeddingGemma 2 file runs on gpu on macOS, Windows and "
             "Linux, without the fp32 option, which its engine does not take; image verification "
             "gives its vision encoder gpu too unless its encoder constraints exclude it. A "
+            "bge-small-en-v1.5 file runs on gpu too: its .litertlm on LiteRT-LM's GPU, its "
+            "model.onnx on onnxruntime's WebGPU provider with the CPU fallback off. A "
             "language model's picture verification also selects vision from encoder constraints "
             "only; adapter "
             "constraints are recorded and left to LiteRT-LM. A cpu request is refused when the "
@@ -876,9 +881,11 @@ def _add_tune(sub) -> None:
         description=(
             "Fine-tune inside the pinned training environment. Training completing is not "
             f"evidence: a run that scored nine times worse than its base finished cleanly with a "
-            f"lower loss. --model {EMBEDDING_MODEL} trains an embedding model for a choice "
+            f"lower loss. --model {EMBEDDING_MODEL} or {BGE_SMALL_EN_V15.model} trains an "
+            "embedding model for a choice "
             "--decision instead, with none of the LLM flags: on text rows with its measured "
-            "recipe, on image rows with a recipe litetune has measured on one dataset; "
+            f"recipe, on image rows ({EMBEDDING_MODEL}) with a recipe litetune has measured on "
+            "one dataset; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
             "or a local GR00T N1.7 policy directory given as --model, with LeRobot's "
@@ -908,7 +915,7 @@ def _add_tune(sub) -> None:
         "--heldout",
         type=Path,
         help=(
-            f"only with --model {EMBEDDING_MODEL}: the held-out split the discarded head is "
+            "only with an embedding --model: the held-out split the discarded head is "
             "scored on; default heldout.jsonl beside --data, where prepare writes it"
         ),
     )
@@ -931,7 +938,7 @@ def _add_tune(sub) -> None:
         "--method",
         choices=list(METHODS),
         help="default full, which refuses --lora-rank, --lora-alpha, --lora-dropout and "
-        "--adapter-targets",
+        "--adapter-targets; lora on CUDA holds the base in 4 bits (QLoRA) per --quantized-base",
     )
     tune.add_argument("--revision", help="pin the base checkpoint's revision")
     tune.add_argument(
@@ -1165,7 +1172,9 @@ def _add_convert_onnx(formats) -> None:
             "loads (genai_config.json, model.onnx -- for a picture model also vision.onnx and "
             "embeddings.onnx -- the tokenizer files and a convert.json), built by "
             "onnxruntime-genai 0.20.0's model builder (for SmolVLM2 and InternVL3 its decoder, "
-            "the rest in litetune's own layout) for each --recipe and each execution "
+            "the rest in litetune's own layout; for Gemma 4 and Nemotron 3.5 Bolt, Microsoft's "
+            "mobius exporter, whose folder holds decoder/, embedding/, vision_encoder/ and, for a "
+            "checkpoint that takes audio, audio_encoder/) for each --recipe and each execution "
             "provider it works on -- the CPU, CUDA and WebGPU -- into <output-dir>/<provider>-"
             "<recipe>/; its genai_config.json opens the session on that provider. "
             "`litetune verify --model <folder>` measures it, with --backend gpu for a cuda-* or "
@@ -1177,6 +1186,9 @@ def _add_convert_onnx(formats) -> None:
             "A Whisper's (tiny, base or small) is exported as an encoder and a decoder per "
             "provider and precision, fp32, fp16, int8 or int4, into <output-dir>/<provider>-"
             "<precision>/. "
+            "A bge-small-en-v1.5 fine-tune is exported as one graph per recipe, token ids and "
+            "attention mask to the normalised sentence_embedding, with its tokenizer files and a "
+            "convert.json, into <output-dir>/<recipe>/. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1186,7 +1198,8 @@ def _add_convert_onnx(formats) -> None:
         type=_onnx_recipe,
         metavar="{" + ",".join(ONNX_RECIPES) + "}",
         help=(
-            "a precision to build; repeat it. There is no default. int4 is k_quant with the "
+            "a precision to build; repeat it. There is no default, except for a "
+            "bge-small-en-v1.5 fine-tune, which builds all four. int4 is k_quant with the "
             "lm_head at int8. Built for every provider it works on: fp32 for the CPU and WebGPU "
             "(the builder's CUDA fp32 graph does not load), fp16 for CUDA and WebGPU (the CPU "
             "fails on it), int8 and int4 for all three. int4-tuned is int4's graph with its "
@@ -1292,7 +1305,9 @@ def _add_convert(sub) -> None:
             "measured to break a tuned gemma-3-270m-it, the report says how), one per run, and a "
             "SmolVLA policy only fp16, its default. "
             "With --lora-slots the precision names are not taken: a slotted base takes the "
-            "recipe names its own list gives"
+            "recipe names its own list gives. A bge-small-en-v1.5 fine-tune is exported from its "
+            "checkpoint in fp32, fp16, int8 and int4 when no --recipe is given, or in the "
+            "precisions given"
         ),
     )
     convert.add_argument(
@@ -2041,7 +2056,7 @@ def summarise(manifest: dict) -> list[str]:
             f"  constrained to the schema: exact match {_num(exact.get('value'))} "
             f"±{_num(exact.get('ci95'))} (n={exact.get('n', '?')}), schema-valid "
             f"{_num(valid.get('value'))}; against the reference {_num(cost.get('value'))} "
-            f"±{_num(cost.get('ci95'))}"
+            f"{interval_text(cost) or '±' + _num(cost.get('ci95'))}"
         )
         if constrained.get("held_all") is False:
             lines.append(f"  {'':<9}  did not hold — {constrained.get('held')}")
@@ -2090,7 +2105,10 @@ def summarise(manifest: dict) -> list[str]:
         else:
             moved = "did not change the score"
         lines.append(
-            f"  grammar_effect: the grammar {moved} ±{_num(grammar.get('ci95'))}{resolved}"
+            f"  grammar_effect: the grammar {moved} "
+            # Raised is stated as minus the value, so its interval is the negated one.
+            f"{interval_text(grammar, negated=value < 0) or '±' + _num(grammar.get('ci95'))}"
+            f"{resolved}"
         )
 
     for name, value in _mapping(manifest.get("attribution")).items():
@@ -2100,7 +2118,7 @@ def summarise(manifest: dict) -> list[str]:
             resolved = "" if value.get("resolved") else "  (unresolved at this sample size)"
             lines.append(
                 f"  {name}: {_num(value.get('value'), signed=True)} "
-                f"±{_num(value.get('ci95'))}{resolved}"
+                f"{interval_text(value) or '±' + _num(value.get('ci95'))}{resolved}"
             )
         else:
             lines.append(f"  {name}: unavailable — {value.get('reason')}")
@@ -2153,6 +2171,27 @@ def _token_counter(args: argparse.Namespace) -> HuggingFaceTokenCounter | None:
     base's. EmbeddingGemma 2 is the exception to the default: its image rows
     take no tokenizer (`prepare.IMAGE_FLAGS_FOR_TEXT`).
     """
+    family = family_of(args.base_model)
+    if family is not None and family.model != EMBEDDING_MODEL:
+        # Another embedding model: its own tokenizer at its pinned revision, counted in the
+        # environment that trains it, with its special tokens, whether --tokenizer names it
+        # or not.
+        if args.tokenizer not in (None, family.model):
+            raise PrepareError(
+                f"--tokenizer {args.tokenizer}: a split for {family.model} is measured with its "
+                "own tokenizer; pass that one, or none"
+            )
+        if args.tokenizer_revision not in (None, family.revision):
+            raise PrepareError(
+                f"--tokenizer-revision {args.tokenizer_revision}: {family.model} is trained at "
+                f"{family.revision}; leave it out or pass that one"
+            )
+        return HuggingFaceTokenCounter(
+            model=family.model,
+            revision=family.revision,
+            env=envs.EMBED_TRAIN,
+            special_tokens=True,
+        )
     if args.base_model == EMBEDDING_MODEL and args.tokenizer not in (None, EMBEDDING_MODEL):
         raise PrepareError(
             f"--tokenizer {args.tokenizer}: a split for {EMBEDDING_MODEL} is measured with its "
@@ -2397,7 +2436,7 @@ _TUNE_DEFAULTED = (
 
 
 def _tune(args: argparse.Namespace) -> int:
-    if args.model == EMBEDDING_MODEL:
+    if is_embedding_model(args.model):
         return _tune_embedding(args)
     if args.data is not None and is_vla_split(args.data):
         return _tune_vla(args)
@@ -2531,7 +2570,7 @@ def summarise_tune(result: TuneResult) -> list[str]:
 
 
 def _tune_embedding(args: argparse.Namespace) -> int:
-    """`tune --model google/embeddinggemma-2`: the measured embedding recipe, nothing else.
+    """`tune --model <an embedding model>`: the measured embedding recipe, nothing else.
 
     Every LLM flag that was given is refused by name rather than ignored: the
     recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
@@ -2541,7 +2580,7 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         # Refused by name rather than folded into the list below: it is not a
         # recipe override, and an embedding run keeps no checkpoint to resume.
         raise EmbeddingTuneError(
-            f"{RESUME_FLAG}: --model {EMBEDDING_MODEL} keeps no checkpoint while it trains, so "
+            f"{RESUME_FLAG}: --model {args.model} keeps no checkpoint while it trains, so "
             "there is nothing to resume; run it again without the flag to start from the beginning"
         )
     given = [
@@ -2549,7 +2588,7 @@ def _tune_embedding(args: argparse.Namespace) -> int:
     ]
     if given:
         raise EmbeddingTuneError(
-            f"{', '.join(given)}: --model {EMBEDDING_MODEL} trains with the measured embedding "
+            f"{', '.join(given)}: --model {args.model} trains with the measured embedding "
             "recipe (full fine-tune with a classifier head, lr 2e-5, batch 8, 2 epochs, at most "
             "128 tokens, seed 0, float32), which these flags do not apply to"
         )
@@ -2571,21 +2610,22 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         if mixed:
             raise EmbeddingTuneError(f"--tasks cannot be mixed with {', '.join(mixed)}")
     elif args.data is None:
-        raise EmbeddingTuneError(
-            f"--model {EMBEDDING_MODEL} needs --data, or --tasks for image rows"
-        )
+        raise EmbeddingTuneError(f"--model {args.model} needs --data, or --tasks for image rows")
     elif args.decision is None:
         raise EmbeddingTuneError(
-            f"--model {EMBEDDING_MODEL} needs --decision, the decision.json prepare wrote beside "
+            f"--model {args.model} needs --decision, the decision.json prepare wrote beside "
             "the split: its options are the labels the model is trained to separate"
         )
-    if args.revision is not None and args.revision != EMBEDDING_REVISION:
+    pinned = family_of(args.model)
+    assert pinned is not None
+    if args.revision is not None and args.revision != pinned.revision:
         raise EmbeddingTuneError(
-            f"--revision {args.revision}: the embedding recipe and convert's tensor mapping were "
-            f"established on {EMBEDDING_REVISION}; leave it out or pass that one"
+            f"--revision {args.revision}: the embedding recipe and convert were established on "
+            f"{pinned.model} at {pinned.revision}; leave it out or pass that one"
         )
     events = _stream()
     request = EmbeddingTuneRequest(
+        model=args.model,
         tasks=args.tasks,
         data=args.data,
         heldout=(args.heldout if args.heldout is not None else args.data.parent / "heldout.jsonl")
@@ -2958,6 +2998,9 @@ def _convert_onnx(args: argparse.Namespace) -> int:
         return _convert_vla_onnx(args)
     if stt_dataset.is_stt_model(args.model):
         return _convert_stt_onnx(args)
+    record = _embedding_record(args.model)
+    if record is not None and _exported_family(record):
+        return _convert_encoder(args, record, "onnx")
     request = OnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -3210,6 +3253,8 @@ def _convert(args: argparse.Namespace) -> int:
     if args.kv_cache_length is not None:
         raise LoraError("--kv-cache-length is read only with --lora-slots")
     record = _embedding_record(args.model)
+    if record is not None and _exported_family(record):
+        return _convert_encoder(args, record, "litertlm")
     if record is not None:
         return _convert_embedding(args, record)
     if args.npu:
@@ -3320,6 +3365,65 @@ def _convert_llm_npu(args: argparse.Namespace) -> int:
     )
     result = run_llm_npu_export(request, events=events)
     if not _report(result.as_dict(), lambda: summarise_llm_npu(result), args.json):
+        return EXIT_CODES[Status.ERROR]
+    return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _exported_family(record: EmbeddingRecord) -> bool:
+    """Whether `record` is a fine-tune of a family `convert` exports (`embedding_encoder`)
+    rather than writes into Google's file."""
+    family = family_of(record.base_model)
+    return family is not None and family.exported
+
+
+# `convert`'s flags that an exported embedding family's export does not read: it writes the
+# checkpoint's own graphs, so there is no published file to name or quantize by --weights, no
+# NPU build, and no LLM option. `--recipe` picks its precisions.
+_NOT_FOR_ENCODER_EXPORT = (
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("flag", "--flag"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+)
+
+
+def _convert_encoder(args: argparse.Namespace, record: EmbeddingRecord, fmt: str) -> int:
+    """`convert onnx|litertlm` of an exported embedding family's checkpoint (bge-small-en-v1.5):
+    the checkpoint's own graphs in each precision `--recipe` names, all four by default.
+
+    Every flag it does not read is refused by name rather than ignored.
+    """
+    from litetune import embedding_encoder
+
+    given = [
+        flag
+        for name, flag in _NOT_FOR_ENCODER_EXPORT
+        # `getattr` with a default: `convert onnx`'s parser has none of litertlm's flags.
+        if getattr(args, name, None) is not None and getattr(args, name, None) != []
+    ]
+    if given:
+        raise EmbeddingExportError(
+            f"{', '.join(given)}: {args.model} is a {record.base_model} fine-tune, which convert "
+            "exports from the checkpoint itself; pick its precisions with --recipe"
+        )
+    request = embedding_encoder.EncoderExportRequest(
+        model=Path(args.model),
+        output_dir=Path(args.output_dir),
+        format="onnx" if fmt == "onnx" else "litertlm",
+        recipes=tuple(args.recipe or ()),
+        timeout_s=(
+            args.timeout_s if args.timeout_s is not None else embedding_encoder.DEFAULT_TIMEOUT_S
+        ),
+        auto_provision=not args.no_provision,
+    )
+    result = embedding_encoder.run_encoder_export(request, record, events=_stream())
+    if not _report(result.as_dict(), lambda: embedding_encoder.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
 

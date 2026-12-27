@@ -12,6 +12,7 @@ library;
 import 'dart:math' as math;
 
 import 'package:jaspr/dom.dart';
+import 'package:jaspr/jaspr.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import 'changelog/changelog_page.dart';
@@ -136,7 +137,14 @@ bool _hasScheme(String href) =>
 /// One file, parsed once: its `# ` title, the rest as HTML, and the id of
 /// every heading it renders.
 class RepoMarkdown {
-  RepoMarkdown._(this.title, this.titleHtml, this.titleId, this.body, this.ids);
+  RepoMarkdown._(
+    this.title,
+    this.titleHtml,
+    this.titleId,
+    this.body,
+    this.ids,
+    this.headings,
+  );
 
   /// Renders [markdown], the file at [source] in the repository, as the page
   /// at [page].
@@ -156,13 +164,144 @@ class RepoMarkdown {
   /// markdown passes raw HTML in its input straight through, and these are
   /// files a pull request edits. That includes a second `# ` heading, which
   /// would be a second `<h1>` on a page that has one.
+  ///
+  /// [relink], when given, rewrites every link once [repoHref] has: how a
+  /// page sends a link into `MEASUREMENTS.md` to where that section is read
+  /// (`measurements/homes.dart`).
   factory RepoMarkdown.render(
     String markdown, {
     required String source,
     required String page,
+    String Function(String href)? relink,
   }) {
-    final (nodes, ids) = _parsed(markdown, source: source, page: page);
+    final (nodes, ids) = _parsed(
+      markdown,
+      source: source,
+      page: page,
+      relink: relink,
+    );
     return RepoMarkdown._fromNodes(nodes, ids, source);
+  }
+
+  /// Several sections of [markdown] on one page, in the order of [anchors]:
+  /// each as [RepoMarkdown.section] cuts it, its heading an `h[level]`.
+  /// [anchors] may name the file's `# ` title, which then stands for the
+  /// text between the title and the first heading after it, under the
+  /// title's heading. Links go through [repoHref] for [page] and then
+  /// [relink]. [idPrefix] goes before every heading id the sections carry,
+  /// for a page whose own headings could take the same ids.
+  factory RepoMarkdown.sections(
+    String markdown, {
+    required String source,
+    required String page,
+    required List<String> anchors,
+    required int level,
+    String Function(String href)? relink,
+    String idPrefix = '',
+    bool fold = false,
+  }) {
+    final (nodes, _) = _parsed(
+      markdown,
+      source: source,
+      page: page,
+      relink: relink,
+    );
+    final cut = <md.Node>[];
+    for (final anchor in anchors) {
+      cut.addAll(_cut(nodes, anchor, level, source, preambleOnly: true));
+    }
+    if (idPrefix.isNotEmpty) {
+      for (final node in cut) {
+        if (_level(node) != null && node is md.Element) {
+          node.attributes['id'] = '$idPrefix${node.attributes['id']}';
+        }
+      }
+    }
+    final folded0 = RepoMarkdown._fromNodes(cut, _idsIn(cut), source);
+    if (!fold) return folded0;
+    return RepoMarkdown._(
+      folded0.title,
+      folded0.titleHtml,
+      folded0.titleId,
+      _folded(folded0.body, level),
+      folded0.ids,
+      folded0.headings,
+    );
+  }
+
+  /// [body] with each `h[level]` section closed in a `<details>` whose
+  /// `<summary>` is the heading, so a page of many sections reads as their
+  /// headings until one is opened. The heading keeps its id inside the
+  /// summary, so a link to the section lands on it; a link to a heading
+  /// inside one is opened by `/open-target.js`, the browser's own reveal
+  /// where it has none.
+  static String _folded(String body, int level) {
+    final start = RegExp('<h$level id="');
+    final close = '</h$level>';
+    final at = [for (final m in start.allMatches(body)) m.start];
+    if (at.isEmpty) return body;
+    final out = StringBuffer(body.substring(0, at.first));
+    for (var i = 0; i < at.length; i++) {
+      final section = body.substring(
+        at[i],
+        i + 1 < at.length ? at[i + 1] : body.length,
+      );
+      final end = section.indexOf(close) + close.length;
+      out
+        ..write('<details class="measured-fold"><summary>')
+        ..write(section.substring(0, end))
+        ..write('</summary>')
+        ..write(section.substring(end))
+        ..write('</details>');
+    }
+    return out.toString();
+  }
+
+  /// The heading [anchor] of [nodes] and what follows it up to the next
+  /// heading of its level or higher, shifted so the heading is an
+  /// `h[level]`. With [preambleOnly], a `# ` title stops at the first heading
+  /// of any level, so it stands for the file's opening text.
+  static List<md.Node> _cut(
+    List<md.Node> nodes,
+    String anchor,
+    int level,
+    String source, {
+    bool preambleOnly = false,
+  }) {
+    final start = nodes.indexWhere(
+      (node) => _level(node) != null && _id(node) == anchor,
+    );
+    if (start < 0) {
+      throw StateError('$source has no heading with the id "$anchor"');
+    }
+    final own = _level(nodes[start])!;
+    var end = start + 1;
+    while (end < nodes.length &&
+        (_level(nodes[end]) ?? 7) > own &&
+        !(preambleOnly && own == 1 && _level(nodes[end]) != null)) {
+      end++;
+    }
+    final shift = level - own;
+    return [
+      for (final node in nodes.sublist(start, end))
+        if (_level(node) case final at? when node is md.Element)
+          md.Element('h${(at + shift).clamp(1, 6)}', node.children)
+            ..attributes.addAll(node.attributes)
+        else
+          node,
+    ];
+  }
+
+  static List<String> _idsIn(List<md.Node> nodes) {
+    final ids = <String>[];
+    void collect(md.Node node) {
+      if (node is! md.Element) return;
+      if (_level(node) != null) ids.add(_id(node)!);
+      (node.children ?? const <md.Node>[]).forEach(collect);
+    }
+
+    nodes.forEach(collect);
+    return ids;
   }
 
   /// One section of [markdown], the file at [source]: the heading whose id is
@@ -192,36 +331,16 @@ class RepoMarkdown {
     required String anchor,
     required int level,
     String? elsewhere,
+    String Function(String href)? relink,
   }) {
-    final (nodes, _) = _parsed(markdown, source: source, page: page);
-    final start = nodes.indexWhere(
-      (node) => _level(node) != null && _id(node) == anchor,
+    final (nodes, _) = _parsed(
+      markdown,
+      source: source,
+      page: page,
+      relink: relink,
     );
-    if (start < 0) {
-      throw StateError('$source has no heading with the id "$anchor"');
-    }
-    final own = _level(nodes[start])!;
-    var end = start + 1;
-    while (end < nodes.length && (_level(nodes[end]) ?? 7) > own) {
-      end++;
-    }
-    final shift = level - own;
-    final section = [
-      for (final node in nodes.sublist(start, end))
-        if (_level(node) case final at? when node is md.Element)
-          md.Element('h${(at + shift).clamp(1, 6)}', node.children)
-            ..attributes.addAll(node.attributes)
-        else
-          node,
-    ];
-    final ids = <String>[];
-    void collect(md.Node node) {
-      if (node is! md.Element) return;
-      if (_level(node) != null) ids.add(_id(node)!);
-      (node.children ?? const <md.Node>[]).forEach(collect);
-    }
-
-    section.forEach(collect);
+    final section = _cut(nodes, anchor, level, source);
+    final ids = _idsIn(section);
     if (elsewhere != null) {
       void redirect(md.Node node) {
         if (node is! md.Element) return;
@@ -255,6 +374,7 @@ class RepoMarkdown {
     String markdown, {
     required String source,
     required String page,
+    String Function(String href)? relink,
   }) {
     final nodes = md.Document(
       extensionSet: md.ExtensionSet.gitHubFlavored,
@@ -278,11 +398,12 @@ class RepoMarkdown {
         ids.add(id);
       }
       if (node.tag == 'a' && node.attributes['href'] != null) {
-        node.attributes['href'] = repoHref(
+        final href = repoHref(
           node.attributes['href']!,
           source: source,
           page: page,
         );
+        node.attributes['href'] = relink == null ? href : relink(href);
       }
       for (final child in node.children ?? const <md.Node>[]) {
         visit(child);
@@ -337,7 +458,18 @@ class RepoMarkdown {
         'spells every heading id itself, so write the heading in markdown',
       );
     }
-    return RepoMarkdown._(title, titleHtml, titleId, body, ids);
+    final headings = <PageHeading>[];
+    for (final node in nodes) {
+      final at = _level(node);
+      if (at == 2 || at == 3) {
+        headings.add((
+          level: at!,
+          id: _id(node)!,
+          text: _unescaped(node.textContent),
+        ));
+      }
+    }
+    return RepoMarkdown._(title, titleHtml, titleId, body, ids, headings);
   }
 
   /// The file's `# ` heading as text, or empty when it opens with none.
@@ -354,6 +486,10 @@ class RepoMarkdown {
 
   /// Every id the file's headings get, the title's first.
   final List<String> ids;
+
+  /// The body's `h2` and `h3` headings, in order: what a page's "On this
+  /// page" lists ([onThisPage]).
+  final List<PageHeading> headings;
 
   /// An `id` attribute inside a tag. Text cannot match: the allowlist has
   /// escaped every `<` that does not open a tag it keeps.
@@ -379,6 +515,92 @@ class RepoMarkdown {
     return math.min(a.length, b.length);
   }
 }
+
+/// A heading a page's table of contents lists: its level, id and text.
+typedef PageHeading = ({int level, String id, String text});
+
+/// "On this page": a page's `h2` headings, each with its `h3`s under it, as
+/// links, in a `<details>` that is open by default -- a long page's reader
+/// sees where things are, and one who knows can fold it away. No script.
+/// Empty for a page with fewer than three headings, which needs none.
+Component onThisPage(String page, List<PageHeading> headings) {
+  if (headings.length < 3) return const Component.empty();
+  final items = <Component>[];
+  for (var i = 0; i < headings.length; i++) {
+    final heading = headings[i];
+    if (heading.level != 2 && items.isNotEmpty) continue;
+    final children = <PageHeading>[];
+    for (var j = i + 1; j < headings.length && headings[j].level > 2; j++) {
+      children.add(headings[j]);
+    }
+    items.add(
+      li([
+        a(href: '$page#${heading.id}', [Component.text(heading.text)]),
+        if (heading.level == 2 && children.isNotEmpty)
+          ol([
+            for (final child in children)
+              li([
+                a(href: '$page#${child.id}', [Component.text(child.text)]),
+              ]),
+          ]),
+      ]),
+    );
+  }
+  return details(classes: 'toc', open: true, [
+    summary([Component.text('On this page')]),
+    nav(attributes: const {'aria-label': 'On this page'}, [ol(items)]),
+  ]);
+}
+
+/// The table of contents' rules ([onThisPage]), shared by every page that
+/// has one.
+List<StyleRule> get tocStyles => [
+  css('.toc').styles(
+    padding: Padding.symmetric(horizontal: 1.rem, vertical: 0.75.rem),
+    border: Border.all(color: Brand.line, width: 1.px),
+    radius: BorderRadius.circular(0.6.rem),
+    fontSize: 0.9.rem,
+    raw: const {'max-width': '80ch'},
+  ),
+  css('.toc summary').styles(
+    color: Brand.muted,
+    fontFamily: Brand.fontMono,
+    fontSize: 0.8.rem,
+    cursor: Cursor.pointer,
+    raw: const {'letter-spacing': '0.08em', 'text-transform': 'uppercase'},
+  ),
+  css('.toc ol').styles(
+    margin: Margin.only(top: 0.5.rem),
+    padding: Padding.only(left: 1.1.rem),
+    raw: const {'line-height': '1.55'},
+  ),
+  css('.toc ol ol').styles(
+    margin: Margin.zero,
+    fontSize: 0.85.rem,
+    raw: const {'list-style': 'circle'},
+  ),
+  css(
+    '.toc a',
+  ).styles(color: Brand.body, raw: const {'text-underline-offset': '3px'}),
+  // A folded measurement section (`RepoMarkdown._folded`): its heading is
+  // the line to tap, marked as one that opens.
+  css('.measured-fold').styles(
+    margin: Margin.only(top: 0.75.rem),
+    border: Border.only(
+      bottom: BorderSide(color: Brand.line, width: 1.px),
+    ),
+  ),
+  css('.measured-fold > summary').styles(
+    cursor: Cursor.pointer,
+    raw: const {'list-style-position': 'outside'},
+  ),
+  css(
+    '.measured-fold > summary > :is(h2, h3)',
+  ).styles(display: Display.inline, raw: const {'font-size': '1.05rem'}),
+  css(
+    '.measured-fold[open] > summary',
+  ).styles(margin: Margin.only(bottom: 0.75.rem)),
+];
 
 /// How a rendered file reads, under the element with class [body]: tables
 /// that scroll rather than wrap, code blocks that scroll rather than wrap, and

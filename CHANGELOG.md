@@ -4,11 +4,34 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Verify again a model that passed with `--max-conversion-cost` above 0: when the two sides rarely disagreed, the gate's interval was too narrow and could pass a model whose cost sat at the threshold; it now reads Tango's score interval, and an embedding model passes the default gate on 381 held-out rows, not 300 (#244).
+- Verify again a tool-call checkpoint on the tool path whose targets give a list or an object as an argument: a reply giving the list or object as a string, such as `"[1, 2]"`, was scored right; it is now scored wrong, and the text path, which reads no list, still compares it with the string `str()` writes (#241).
+- Verify again an embedding model whose text splits share a state between training and held-out, which neither `tune` nor `verify` caught: both now refuse such splits, and `tune` refuses `--data` naming the held-out split itself (#241).
+- A tool-call target whose `args` is `[]`, `0`, `false` or `""` is refused, where it read as a call with no arguments; a missing or null `args` still means none (#241).
+- `verify` of an embedding model refuses a label whose training vectors cancel out, where its centroid answered every held-out row, and takes a `--max-conversion-cost` below about 1e-308 without an OverflowError (#241).
+- Verify again an ONNX folder you measured with 0.13.2 or earlier against a `--reference` of its family at another size than it was built from: that cost compared two models, and `verify` now refuses the pair (#238).
+- `convert litertlm` keeps `int4.zero_scales` in the report of an int4 recipe whose GPTQ was skipped or fell back to rounding; the check's detail named the blocks all along (#238).
+- `convert litertlm --npu --timeout-s` bounds the chat template step too, which ran under its own 1800 s, and reads a calibration row holding U+2028, U+2029 or U+0085 whole, where it failed it as not JSON (#238).
+- `convert onnx` publishes a folder when `--output-dir`, the model or a local `--base-model` is a root folder named `cpu`, `cuda` or `webgpu`, which it refused as naming a local path (#238).
+- `verify` takes `--declarations` for a FunctionGemma ONNX folder converted with `--base-model` from a checkpoint whose config.json names only `gemma3_text`, which 0.13.2 refused (#238).
+- `prepare`, `tune`, `convert litertlm` and `verify` take pictures for Gemma 4 E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, and audio clips for Gemma 4 E4B and Bolt E2B and E4B, as they do for Gemma 4 E2B (#239).
+- `convert onnx` takes Gemma 4 E2B, E4B and 31B and Nemotron 3.5 Bolt E2B and E4B, with their vision towers and, but for 31B, which has none, their audio towers, and `verify` checks their folders (#240).
+- int4 by GPTQ calibrates a Gemma 4 or Bolt checkpoint trained on pictures or audio clips on its rows with them (#239).
+- A Gemma 4 E2B checkpoint trained on audio clips converts to a `.litertlm` that carries the vision encoder too and takes pictures as well; one made with 0.13.2 or earlier takes clips alone (#239).
+- A `convert litertlm` or `convert onnx` with `int4` or `int4-tuned` run again with the same command and `--output-dir` reuses GPTQ's finished result and continues the tuning from its last check (#239).
+- `verify --dump-rows` writes the rows it ran when the run ends at the liveness check (#239).
 - Whisper tiny, base and small tune on speech rows and convert to LiteRT files in the two-signature layout flutter_edge_ai_speech's Whisper profile runs and to onnxruntime-genai folders, and `verify` scores their word error rate (#⟨pr⟩).
+
+## 0.13.2 — 2026-12-26
+- Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).
+- Convert again an ONNX folder of LFM2 or LFM2.5 (not LFM2.5-2.6B) made with 0.13.1 or earlier if your app constrains replies through onnxruntime-genai's guidance: it refused the folder's tokenizer, and `convert onnx` now writes its decoder as llguidance reads it (#235).
 - Convert again an ONNX folder of Qwen3, Qwen3.5, LFM2.5-230M, LFM2.5-350M, LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP or LFM2.5-2.6B made with 0.13.1 if your app sends earlier replies with their think blocks: its template kept those blocks, where transformers drops them (#231).
+- `tune` fine-tunes BAAI/bge-small-en-v1.5 for a decision, `convert litertlm` and `convert onnx` export it in fp32, fp16, int8 and int4, and `verify` checks both formats on CPU and GPU (#234).
 - `convert onnx` takes MiniCPM5 1B, Granite 4.1 3B and FunctionGemma, and `verify` checks their folders (#231).
 - `convert onnx` takes a checkpoint trained with declarations of every FunctionGemma, Qwen and LFM model whose tool path litetune records, writing a template that renders them as transformers does, and `verify` scores its folders on their tool calls (#231).
 - `convert onnx` renders five more conversations through the folder's template and through transformers, sixteen more with declarations for a family with a tool path, and fails a folder whose two renders differ (#231).
+- Each model on the site has a page of its own: a type badge from what its checkpoint takes, its logo, one capability block that follows the README's matrix, and the MEASUREMENTS sections about it, newest first (#226, #227, #228, #229, #230, #232).
+- Docs, summaries, the PyPI description and the CLI's help name every embedding model and ONNX Runtime where they named EmbeddingGemma 2 alone, and each model's page lists where `verify` ran it (#237).
 
 ## 0.13.1 — 2026-12-24
 - Tune again a Qwen3.5-4B, -9B, -27B or -35B-A3B checkpoint made with 0.13.0: their template opens a think block when thinking is not set, and a 4B tuned on that prompt wrote its answer inside the block and never closed it; litetune now trains, converts and verifies these sizes with thinking off (#221).

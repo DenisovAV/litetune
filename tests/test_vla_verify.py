@@ -693,6 +693,41 @@ def test_gate_agrees_with_verify_gate_everywhere(threshold: float | None, tmp_pa
             assert gate(cost, threshold)[0] is expected, (value, ci95, threshold)
 
 
+# Four of 100 rows lost and none won: 0.04 within [+0.0015, +0.0984], and its mirror. The
+# interval is not symmetric, so value ± ci95 (ci95 the larger side, 0.0584) reads another
+# verdict on each: these are the cases where a gate reading it would be wrong.
+_LOST_FOUR = ([True] * 100, [False] * 4 + [True] * 96)
+
+
+@pytest.mark.parametrize(
+    ("mirror", "threshold", "status"),
+    [
+        (False, 0.0, Status.FAILED_GATE),  # lower +0.0015 is above 0; value - ci95 is not
+        (True, 0.01, Status.PASSED),  # upper -0.0015 is within 0.01; value + ci95 is not
+        (True, 0.0, Status.PASSED),
+    ],
+)
+def test_both_gates_read_an_asymmetric_interval_by_its_ends(
+    mirror: bool, threshold: float, status: Status, tmp_path: Path
+) -> None:
+    from litetune.metrics import paired_difference
+
+    a, b = _LOST_FOUR
+    cost = paired_difference(b, a) if mirror else paired_difference(a, b)
+    assert cost.value - cost.ci95 < cost.lower or cost.upper < cost.value + cost.ci95
+    got, check, _ = gate(cost, threshold)
+    assert got is status and check is not None
+    shown = f"{cost.lower:+.4f}..{cost.upper:+.4f}"
+    assert shown in check.detail and "±" not in check.detail
+    verify_request = VerifyRequest(
+        model=tmp_path / "m", reference="r", data=tmp_path / "d", max_conversion_cost=threshold
+    )
+    run = _Run(request=verify_request, events=EventStream(echo_json=False))
+    assert _gate(run, verify_request, cost) is status
+    (entry,) = run.manifest["gates"]
+    assert shown in entry["detail"] and "±" not in entry["detail"]
+
+
 @pytest.mark.parametrize(
     ("successes", "floored"), [(0, True), (20, True), (21, False), (400, False)]
 )
@@ -873,6 +908,11 @@ def test_the_closed_loop_decides_the_verdict(
     assert metric[0].data["value"] == pytest.approx(drop / 400)
     # d/400 > 1.96·√d/400 exactly when d > 3.84
     assert metric[0].data["resolved"] is (drop >= 4)
+    drop_entry = closed["success_drop"]
+    assert (metric[0].data["low"], metric[0].data["high"]) == (
+        pytest.approx(drop_entry["low"], abs=1e-6),
+        pytest.approx(drop_entry["high"], abs=1e-6),
+    )
 
 
 def test_manifest_shape(tmp_path: Path) -> None:
@@ -1121,19 +1161,20 @@ def test_a_threshold_on_a_floored_reference_is_a_harness_outcome(tmp_path: Path)
 
 @pytest.mark.parametrize(
     "threshold, status",
-    [(0.0, Status.INCONCLUSIVE), (0.005, Status.INCONCLUSIVE), (0.0075, Status.PASSED)],
+    [(0.0, Status.INCONCLUSIVE), (0.0094, Status.INCONCLUSIVE), (0.0096, Status.PASSED)],
 )
 def test_no_discordant_episode_does_not_prove_a_zero_cost(threshold, status) -> None:
     from litetune.metrics import paired_difference
 
     same = [True] * 330 + [False] * 70
     cost = paired_difference(same, same)
-    # The shared helper gives the rule of three itself now (`metrics.paired_difference`).
-    assert cost.discordant == 0 and cost.ci95 == pytest.approx(3 / 400)
+    # The shared helper's interval reaches z²/(n + z²) here (`metrics.paired_difference`).
+    reach = Z95**2 / (400 + Z95**2)
+    assert cost.discordant == 0 and cost.upper == pytest.approx(reach)
     got, check, entry = vla_verify.gate(cost, threshold)
     assert got is status
-    assert entry["ci95"] == pytest.approx(3 / 400)
-    assert entry["ci95_rule"].startswith("rule of three")
+    assert entry["ci95"] == pytest.approx(reach, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
 
 
 def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
@@ -1143,7 +1184,12 @@ def test_with_discordant_episodes_the_gate_reads_the_paired_interval() -> None:
     b = [False] * 4 + [True] * 326 + [False] * 70
     cost = paired_difference(a, b)
     _, _, entry = vla_verify.gate(cost, 0.5)
-    assert entry["ci95"] == cost.ci95 and entry["ci95_rule"].startswith("McNemar")
+    assert entry["ci95"] == pytest.approx(cost.ci95, abs=1e-6)
+    assert entry["ci95_rule"].startswith("Tango's score interval")
+    assert (entry["low"], entry["high"]) == (
+        pytest.approx(cost.lower, abs=1e-6),
+        pytest.approx(cost.upper, abs=1e-6),
+    )
 
 
 def test_both_sides_at_the_ceiling_are_gated_with_a_note(tmp_path: Path) -> None:
@@ -1363,7 +1409,7 @@ def test_summarise_reads_a_measured_manifest(tmp_path: Path) -> None:
     assert text.startswith(f"status: {result.status.value}")
     assert "offline normalized: mean |Δ|" in text
     assert "LIBERO success, reference: 1 ±0" in text
-    assert "success drop: 0.05 ±" in text
+    assert "success drop: 0.05 [+" in text
     assert "discordant; resolved)" in text
     assert "gate conversion_cost: could_not_check" in text
 
@@ -3550,7 +3596,9 @@ def test_a_resolved_success_drop_is_said_loudly_and_leaves_the_status_alone(
     assert drop["resolved"] and drop["value"] == pytest.approx(0.25)
     assert result.status is Status.PASSED
     (loud,) = [t for t in result.manifest["limitations"] if t.startswith(COST_RESOLVED)]
-    assert loud.startswith(f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (±")
+    assert loud.startswith(
+        f"{COST_RESOLVED}: ONNX fp32 loses 0.2500 of LIBERO task success (95 % interval [+"
+    )
     assert "100 discordant" in loud and "not a drop-in replacement" in loud
     lines = vla_verify.summarise(result.manifest)
     assert lines[1] == f"  ⚠ {loud}"

@@ -40,7 +40,7 @@ void main() {
     expect(tasks, contains('Tool calling through the runtime'));
     expect(tasks, contains('Structured output: JSON by a schema'));
     expect(
-      tasks.any((h) => h.startsWith('Decisions on EmbeddingGemma 2')),
+      tasks.any((h) => h.startsWith('Decisions on an embedding model')),
       isTrue,
     );
     expect(
@@ -81,8 +81,9 @@ void main() {
   });
 
   test('carries no score', () {
-    // A version inside a model's name (`LFM2.5`) is a name, not a score.
-    final name = RegExp(r'[A-Za-z]+\d+\.\d+');
+    // A version inside a model's name (`LFM2.5`, `Nemotron 3.5`) is a name,
+    // not a score.
+    final name = RegExp(r'[A-Za-z]+\d+\.\d+|Nemotron \d+\.\d+');
     for (final text in [Tasks.heading, Tasks.tasks, Tasks.inputs]) {
       expect(
         text.replaceAll(name, ''),

@@ -42,6 +42,8 @@ const List<String> kKeywords = [
   'Qwen',
   'LFM2',
   'Nemotron',
+  'bge-small-en-v1.5',
+  'embeddings',
   'quantization',
   'GPTQ',
   'on-device',
@@ -70,8 +72,9 @@ const List<String> kKeywords = [
 /// pyproject.toml, which PyPI shows, say the same in their own words.
 const String kSummary =
     'litetune is an open-source command-line tool that fine-tunes a small '
-    'model on your data, converts it for on-device runtimes — LiteRT-LM, as a '
-    'whole model or a small LoRA file on a shared base, or ONNX Runtime GenAI — '
+    'language or embedding model on your data, converts it for on-device '
+    'runtimes — LiteRT-LM, as a whole model or a small LoRA file on a shared '
+    'base, ONNX Runtime GenAI, or ONNX Runtime for an embedding model — '
     'and checks the converted file against the model it came from, on CPU, GPU '
     'and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT '
     'or ONNX, checked on its actions and on the tasks it completes in a '
@@ -86,7 +89,9 @@ const String kSummary =
 /// stay within ~155. `test/seo_test.dart` holds both limits. None carries a
 /// score: numbers live on `/measurements` alone.
 ///
-/// The landing description is the owner's sentence (2026-12-18). It names
+/// The landing description is the owner's sentence (2026-12-18), with the
+/// embedding models added and "convert them to" made "for" to keep it within
+/// 155. It names
 /// the three runtimes `convert` writes for: LiteRT-LM and ONNX Runtime GenAI
 /// for a language model (`convert litertlm`, `convert onnx`), LiteRT for a
 /// robot policy (`convert litertlm` of SmolVLA or GR00T N1.7). It is the
@@ -99,9 +104,9 @@ const String kLandingTitle =
     'Fine-tune small language models for on-device use — litetune';
 
 const String kLandingDescription =
-    'Fine-tune small language models and robot policies, convert them to '
-    'LiteRT-LM, ONNX Runtime GenAI or LiteRT, and check the result against '
-    'the original.';
+    'Fine-tune small language models, embedding models and robot policies '
+    'for LiteRT-LM, ONNX Runtime GenAI or LiteRT, and check them against the '
+    'original.';
 
 const String kChangelogTitle = 'litetune changelog — releases and fixes';
 
@@ -116,9 +121,9 @@ const String kMeasurementsTitle =
 /// ("What four bits cost") but the NPU files are int8, so a recipe beside a
 /// backend would claim a run that was not made. The robot policies are named
 /// by what was measured on them, task success in LIBERO. Granite 4.1, LFM2,
-/// LFM2.5 and the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) are
-/// measured too and left out: naming them as well takes the description past
-/// 155 characters.
+/// LFM2.5, the three picture models (LFM2.5-VL, SmolVLM2, InternVL3) and
+/// bge-small-en-v1.5 are measured too and left out: naming them as well takes
+/// the description past 155 characters.
 const String kMeasurementsDescription =
     'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
     'conversion for LiteRT-LM and ONNX, and VLA task success, with '
@@ -128,7 +133,7 @@ const String kModelsTitle =
     'Gemma, Qwen and other LLMs for LiteRT-LM and ONNX — litetune';
 
 const String kEmbeddingsTitle =
-    'Fine-tune EmbeddingGemma 2 for on-device use — litetune';
+    'EmbeddingGemma 2 and bge-small-en-v1.5 fine-tunes — litetune';
 
 const String kRobotsTitle =
     'Robot policies (VLA) for LiteRT and ONNX — litetune';
@@ -183,13 +188,15 @@ String _list(List<String> items) => items.length < 2
 final String kModelsDescription =
     '${_list(_families(LlmModels.measured))}, checked against float.';
 
-/// What the one card says: a decider fine-tuned on text or on pictures,
-/// written into Google's .litertlm, and run on a CPU, a GPU and a Qualcomm
-/// NPU (MEASUREMENTS.md, the EmbeddingGemma 2 sections).
+/// What the cards say: a decider fine-tuned, as a .litertlm (EmbeddingGemma
+/// 2 written into Google's, bge-small-en-v1.5 exported) or an ONNX graph
+/// (bge-small-en-v1.5), run on a CPU and a GPU, and EmbeddingGemma 2 on a
+/// Qualcomm NPU (MEASUREMENTS.md, the sections of the two models). The
+/// description names only what both have run on, CPU and GPU, to fit 155.
 final String kEmbeddingsDescription =
-    '${_list(_families(EmbeddingModels.measured))} fine-tuned as an on-device '
-    'decider on text or pictures, written into a .litertlm and checked '
-    'against float on CPU, GPU and NPU.';
+    '${_list(_families(EmbeddingModels.measured))} fine-tuned as on-device '
+    'deciders, as a .litertlm or an ONNX graph, and checked against float on '
+    'CPU and GPU.';
 
 /// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
 /// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
@@ -252,9 +259,16 @@ String modelPageDescription(ModelPageEntry entry) {
     ModelsTab.llm =>
       '${run.name} fine-tuned ${modelTask(run)}, converted to $formats: '
           'conversion cost$measured, with intervals.',
+    // An embedding model with an ONNX file is one litetune exports from the
+    // checkpoint itself; one without is grafted into Google's own .litertlm
+    // (`embedding_models.py`: `EXPORT` writes both, `GRAFT` refuses ONNX).
+    ModelsTab.embeddings when run.formats.contains(ModelFormat.onnx) =>
+      '${run.name} fine-tuned as an on-device decider and exported to '
+          '$formats: what conversion cost$measured, with intervals.',
     ModelsTab.embeddings =>
-      '${run.name} fine-tuned as an on-device decider, written into a '
-          '$formats file: what conversion cost$measured, with intervals.',
+      '${run.name} fine-tuned as an on-device decider, written into '
+          "Google's $formats file: what conversion cost$measured, with "
+          'intervals.',
     ModelsTab.robots =>
       '${run.name} converted by litetune to $formats: task success in LIBERO '
           'against the float policy, with intervals.',
@@ -268,7 +282,7 @@ String modelPageDescription(ModelPageEntry entry) {
 String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
     ? 'for tool calls'
     : run.how.startsWith('exact-text scoring of pictures')
-    ? 'to label pictures of bean leaves'
+    ? 'to label images of bean leaves'
     : run.how.startsWith('exact-text')
     ? 'as a banking77 intent classifier'
     : throw StateError('${run.name}: no task for the scorer "${run.how}"');
@@ -285,8 +299,10 @@ const String kDocsOverviewDescription =
 /// `/docs/quickstart`, README.md's *From your data to a shippable bundle*:
 /// the five commands it names, the classifier it walks through and the ONNX
 /// path beside it.
-const String kQuickstartTitle =
-    'litetune quickstart: from your data to a shippable model';
+const String kQuickstartName =
+    'Quickstart: from your data to a shippable bundle';
+
+const String kQuickstartTitle = '$kQuickstartName — litetune';
 
 const String kQuickstartDescription =
     'The five commands from JSONL rows to a model you ship: prepare, tune, '
@@ -300,8 +316,8 @@ const String kQuickstartDescription =
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
-  'models': 'Models litetune takes: LLMs, Whisper, VLAs, pictures, audio',
-  'tasks': 'Text, JSON, tool calls, decisions, speech, robot actions',
+  'models': 'Models: LLMs, embeddings, Whisper, VLAs, images, audio',
+  'tasks': 'Tuning, JSON, tool calls, decisions, speech, robot actions',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
   'verify': 'What litetune verify checks against the float model',
@@ -315,22 +331,22 @@ const Map<String, String> kDocsDescriptions = {
       'what prepare checks, the held-out split, and LeRobot datasets split by '
       'episode.',
   'models':
-      'Which language models each litetune path accepts, EmbeddingGemma 2, '
-      'Whisper, SmolVLA and GR00T N1.7 robot policies, and rows with a '
-      'picture or audio clip.',
+      'Which language models each litetune path accepts, the embedding '
+      'models, Whisper, the SmolVLA and GR00T N1.7 policies, and rows with an '
+      'image or a clip.',
   'tasks':
-      'What a model tuned with litetune does: prompt to completion, JSON by '
-      'a schema, tool calls, decisions, speech to text, and a robot '
-      "policy's actions.",
+      'How to tune (full, LoRA, QLoRA, a LoRA file) and what a model does: '
+      'completion, JSON by a schema, tool calls, decisions, speech to text, '
+      'robot actions.',
   'formats':
-      'The .litertlm bundle and its recipes, the bundle step, ONNX folders, '
+      'The .litertlm file and its precisions, the bundle step, ONNX folders, '
       'LoRA files, NPU targets, Gemma 4 towers, and LiteRT and ONNX for '
       'Whisper and VLAs.',
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up, holding a reply to a schema, and serving a tool-calling model.',
   'verify':
-      'How verify compares a converted model with its float twin, how to see '
+      'How verify compares a converted model with the float model, how to see '
       'which held-out rows were wrong, and what litetune checks for you.',
   'limitations':
       'What is broken, the limits on the numbers, the conditions on a 4-bit '
@@ -338,7 +354,7 @@ const Map<String, String> kDocsDescriptions = {
       'what is not built.',
   'reference':
       'Install in detail, the runtime each litetune version measures on, the '
-      'device each stage uses, a base held in 4 bits, --resume, flags and exit '
+      'device each stage uses, LoRA on a 4-bit base (QLoRA), --resume, flags and exit '
       'codes.',
 };
 

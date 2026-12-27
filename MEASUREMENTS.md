@@ -6,7 +6,7 @@ examples; exact match means the tool name **and** every argument value. Each
 section after them is another family: `gemma-3-270m-it` with the second scorer,
 `gemma-4-E2B-it`, converted from its base weights and then fine-tuned on text, pictures and sound clips,
 `Qwen3-0.6B`, the first that is not a Gemma, `gemma-3-1b-it`, the other size one export rule claims, and
-`Qwen2.5-0.5B-Instruct`, the one checkpoint here on which channelwise four bits
+`Qwen2.5-0.5B-Instruct`, the first checkpoint here on which channelwise four bits
 produced a score, then the larger Qwen sizes, Granite 4.1, MiniCPM5, Qwen 3.5,
 LiquidAI's LFM2 and LFM2.5 checkpoints, and NVIDIA's Nemotron 3.5 Bolt E2B and E4B beside
 Gemma 4 E2B and E4B. Then what four bits cost: rounded to nearest, by GPTQ, with the
@@ -18,8 +18,8 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 `gemma-3-270m-it` and
 `Qwen2.5-0.5B-Instruct` trained to answer with JSON a schema describes, and
 `gemma-3-270m-it` trained to choose one of an application's options rather
-than to write an answer; the sections after those cover EmbeddingGemma 2, NPUs,
-GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
+than to write an answer; the sections after those cover EmbeddingGemma 2 and bge-small-en-v1.5,
+NPUs, GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
 ONNX folders, `.litertlm` files with float32 and float16
 weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then three Whispers, tiny, base and small, tuned to
 transcribe Swahili speech. The last two are not language models: SmolVLA and GR00T N1.7, robot policies,
@@ -35,7 +35,9 @@ Every paired interval here follows litetune 0.12.3's rule, recomputed from its n
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
 two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
 averages over seeds in "Training on torch 2.15.0 and transformers 5.27.1" and "A LoRA on a 4-bit
-base (QLoRA)" have intervals of their own, named there.
+base (QLoRA)" have intervals of their own, named there. litetune after 0.13.2 reports Tango's
+score interval instead ([docs/verify.md](docs/verify.md)); the intervals here are not
+recomputed, and whether each one resolves is the same under both.
 
 ## Which runtime a number was taken on
 
@@ -144,7 +146,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.12.0 – 0.12.2 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1 | unchanged for a language model; a robot policy converts in environments of its own (`envs.VLA_LITERT_EXPORT`, `envs.VLA_GROOT`): `lerobot==0.7.0`, `torch==2.14.1`, `litert-torch==0.10.0`, `ai-edge-litert==2.3.0` | unchanged for a language model; a robot policy trains in `envs.VLA` (`lerobot[smolvla]==0.7.0`, `torch==2.15.0`) or `envs.VLA_GROOT`, and LIBERO runs in `envs.VLA_SIM` / `envs.VLA_GROOT_SIM` |
 | 0.12.3 – 0.12.4 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
 | 0.13.0 | `litert-lm==0.21.0`; ONNX folders on `onnxruntime-genai==0.20.0` (`-cuda` for a `cuda-*` folder), `onnxruntime==1.32.0` (`onnxruntime-gpu==1.32.0` for CUDA, plus `onnxruntime-ep-webgpu==0.6.0` for WebGPU) and `numpy==2.5.5`; a phone's NPU on LiteRT-LM 0.21.0 with QNN 2.53.0, an Intel NPU on `native-v0.21.0` | `litert-torch==0.11.1`, `litert-lm-builder==0.21.0`, `ai-edge-litert==2.4.1`, `litert-quantizer==0.12.0`, `litert-converter==0.6.0`, `transformers==5.27.1`, `numpy==2.5.5`; `convert onnx` on `torch==2.16.0`, `onnx==1.24.0`, `onnx-ir==1.2.0`; `--npu` on QAIRT 2.53.0.261127 for a phone (SDK 2.5.0 for an EmbeddingGemma 2 encoder, `litert-torch-nightly==0.12.0.dev20261221` with SDK nightly 2.6.0.dev20261221 for a language model), QAIRT 2.52 for QCS8275 (SDK 2.4.1), `ai-edge-litert==2.5.0` with `openvino==2026.5.0` for Intel; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for a SmolVLA policy's ONNX export and `torch==2.14.1` for its LiteRT export and a GR00T N1.7 policy's | `torch==2.15.0`, `transformers==5.27.1`, `peft==0.22.0`, plus `bitsandbytes==0.51.0` for a base held in 4 bits; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for SmolVLA and `torch==2.14.1` for GR00T N1.7, LIBERO on `hf-libero==0.1.6` and `mujoco==3.3.7`; Python 3.12 or newer |
-| 0.13.1 | unchanged | unchanged, except that `envs.EXPORT_VISION`, which exports a checkpoint tuned on pictures or sound clips, adds `num2words==0.5.14` | unchanged, except that `envs.TRAIN_VISION` and `envs.TRAIN_AUDIO` add `num2words==0.5.14` |
+| 0.13.1 – 0.13.2 | unchanged | unchanged, except that `envs.EXPORT_VISION`, which exports a checkpoint tuned on pictures or sound clips, adds `num2words==0.5.14` | unchanged, except that `envs.TRAIN_VISION` and `envs.TRAIN_AUDIO` add `num2words==0.5.14` |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -912,7 +914,7 @@ places; the discordant rows are 30 and 12, against 34 and 16.
 
 ## A third family, and the marker the vocabulary did not know
 
-The two sections above measure models this project fine-tuned. This one opens
+[The headline numbers](#the-headline-numbers) and [A second family](#a-second-family-and-the-second-scorer) measure models this project fine-tuned. This one opens
 with neither: it compares two *conversions of the same base weights* --
 `google/gemma-4-E2B-it`, untouched -- because `models.py` records that a Google
 engineer recommends two recipes "to remain the model quality" and, in the same
@@ -1385,12 +1387,12 @@ litetune (standalone scripts; transformers 5.16.1, `google/gemma-4-E2B-it` at
 `3e22461f`), the untuned checkpoint scored 0.1771 exact match on its 700 held-out
 Speech Commands clips with the audio attention mask transformers builds under eager
 attention, and 0.4171 with that mask made bool: −0.2400 ±0.0406, resolved. The bool
-mask is what `tune` and `verify`'s reference gave the audio tower in the runs below ([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+mask is what `tune` and `verify`'s reference gave the audio tower in the runs below ([docs/models.md](docs/models.md#gemma-4-and-nemotron-35-bolt-tuned-on-audio-clips)).
 
 **Tune.** LoRA r16/α32 on the seven projections of the text tower (205 modules,
 24,158,208 trainable parameters), lr 2e-4, 2 epochs, batch 8 as micro-batches of
 one clip, bfloat16, the audio tower's attention mask fixed for transformers 5.16.1
-([docs/models.md](docs/models.md#gemma-4-e2b-tuned-on-audio-clips)).
+([docs/models.md](docs/models.md#gemma-4-and-nemotron-35-bolt-tuned-on-audio-clips)).
 
 - Each clip became 8 to 25 soft tokens.
 - The padding check on the first clip moved the audio tower's output by 3.5e-6 in
@@ -2723,7 +2725,8 @@ builder's k_quant and only `int4-tuned` is GPTQ's, so there the pair measures GP
 tuning together.
 "Tuned against int4" pairs the two files on the same rows (`metrics.paired_difference` on the
 rows `verify --dump-rows` wrote). "Held-back KL" is the tuning's own record: the KL to the
-float model on the 96 rows it held back, at the start and at the step it kept.
+float model on the 96 rows it held back, at the start and at the step it kept; the same rows
+chose that step.
 
 ### As a `.litertlm`
 
@@ -2740,8 +2743,10 @@ verifies ran on LiteRT-LM 0.21.0's CPU backend.
 
 Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
 [Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
-GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrates on the
-text of its rows, and the tuning fits on the same text, without the pictures:
+GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrated on the
+text of its rows, and the tuning fit on the same text, without the pictures; from the release
+after 0.13.2 its GPTQ calibrates on the pictures
+([Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips](#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)):
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
 |---|---|---|---|---|---|---|---|
@@ -3806,7 +3811,7 @@ it as committed, with a third run whose MPS limit was set too low on purpose
   Between readings they were not read, so these are not peaks.
 - Not measured: other families, a Mac with less memory, a float twin on MPS.
 - The runtime's scores in these runs, and so the agreement and KL, are the M5
-  Pro's SME2 CPU at four threads; the last bullet of the previous section says
+  Pro's SME2 CPU at four threads; the last bullet of [The reference, sixteen rows at a time](#the-reference-sixteen-rows-at-a-time) says
   what that changed on 50 rows. The reference's MPS-against-CPU figures are
   torch's and are not affected.
 
@@ -4154,6 +4159,147 @@ This embedding run's numbers for the default `crossFit` differ from
   a threshold set for Google's file does not carry over.
 - Out-of-scope requests were measured on CLINC150 only, at k=10 only, without
   option descriptions.
+
+## bge-small-en-v1.5: a decider fine-tuned and exported
+
+`tune --model BAAI/bge-small-en-v1.5` (revision `5c38ec7c`, a 33M-parameter BERT encoder with
+384-wide vectors, CLS pooling and normalisation as its `modules.json` declares) with
+EmbeddingGemma 2's recipe and decider prefix, then `convert litertlm` and `convert onnx` in fp32,
+fp16, int8 and int4, and `verify` of every file on a Mac's CPU and GPU. Measured 2026-12-25 on
+an Apple M5 Pro (18 cores, 64 GB), on the same
+banking77 split as *litetune end to end* above: 9,158 training and 2,617 held-out rows, 77
+labels, the decider's prefix on every text. `tune` and `verify`'s reference ran in float32 on the
+Mac's GPU (MPS), `convert`'s reference in float32 on the CPU, with torch 2.15.0, transformers
+5.27.1 and sentence-transformers 6.3.0; the `.litertlm` files were built with litert-torch
+0.11.1, litert-lm-builder 0.21.0 and litert-quantizer 0.12.0 and run on LiteRT-LM 0.21.0's
+`EmbeddingEngine`; the ONNX files were exported with torch 2.16.0 (opset 18) and run on
+onnxruntime 1.32.0, with the `onnxruntime-ep-webgpu` 0.6.0 plugin for the GPU. Every `tune`,
+`convert` and `verify` below exited 0.
+
+- `tune` took 369.0 s, two epochs (354.7 s of training); the throwaway head scored 0.9075 on the
+  held-out rows. It trains at 128 tokens and writes the checkpoint's tokenizer with no
+  truncation and a `model_max_length` of 512, the model's own limit.
+- `convert litertlm` of the four precisions took 476.3 s, 398.2 s of it the int4 recipe, which
+  is GPTQ's arithmetic (302.5 s), the GPTQ encoder's export (71.3 s), quantizing, packing and
+  parity; `convert onnx` took 32.6 s. The Mac ran other jobs at the same time (a load average
+  of 29 at one reading after `convert litertlm`), so these and the times below are not a
+  benchmark; the previous run of the same converts took 276.5 s and 32.4 s.
+  Before writing, each file embedded 256 held-out texts against
+  sentence-transformers' vectors of the checkpoint (least / mean cosine):
+
+  | precision | `.litertlm` bytes | cosine | ONNX bytes | cosine |
+  |---|---:|---|---:|---|
+  | fp32 | 135,987,200 | 0.99999999999895 / 0.99999999999959 | 132,988,974 | 0.99999999999897 / 0.99999999999962 |
+  | fp16 | 70,200,461 | 0.99999988 / 0.99999994 | 66,657,801 | 0.99999988 / 0.99999994 |
+  | int8 | 40,419,328 | 0.997679 / 0.999343 | 71,953,175 | 0.999666 / 0.999869 |
+  | int4 | 21,807,104 | 0.976959 / 0.996052 | 36,145,202 | 0.969162 / 0.986531 |
+
+  The ONNX int8 file is larger than fp16 because its token table, which a Gather reads, stays
+  float32; LiteRT's int8 and int4 quantize the table too. Every file held all 72 encoder
+  weights in its precision's type (float32, float16, 8-bit, 4-bit; counted once per buffer in
+  the `.litertlm`, whose six signatures share them). Every vector each file gave, before
+  anything normalised it again, was within 6.0e-7 of unit length (the gate allows 0.001); the
+  `.litertlm` ran with the engine asked not to normalise. The ONNX graph run on a right-padded
+  batch of 8 texts of 8 token lengths, 17 to 24 (28 padding tokens), gave one vector per text,
+  at a cosine of at least 0.99986 to each text alone, at every precision.
+- The input limit: each file embedded a long input of 300 tokens, prefix and special tokens
+  included, decoded from the held-out texts' token ids, at a cosine to sentence-transformers'
+  vector of the whole text of 1.000000 (fp32 and fp16), 0.999377 (`.litertlm` int8), 0.999917
+  (ONNX int8), 0.994940 (`.litertlm` int4) and 0.984652 (ONNX int4). An input of 600 tokens,
+  past the 512 positions, every file refused with the error `convert` requires of its runtime:
+  LiteRT-LM's `LiteRtLmError` "Input sequence length (600) exceeds maximum supported signature
+  length (512)", onnxruntime's `InvalidArgument` "invalid expand shape" at an `Expand` of a
+  [1, 512] constant to the input's shape. The checkpoint the first run of this section trained
+  had kept the
+  training's 128-token truncation in its `tokenizer.json`, which a runtime reading that file
+  would have applied without a word; no held-out or training text of this split is longer than
+  105 tokens (`verify`'s reference counts them), so it cut no text measured in this section.
+- The `.litertlm` int4 encoder weights are GPTQ's: 72 weights, 256 training rows (5,937
+  tokens), a weighted error of 52.9 against rounding's 238.1, and all 72 read back from the file
+  equal to GPTQ's. Its LayerNorms' scale and shift are folded into the next weight first (the
+  converter folds them, and GPTQ's values would otherwise be re-rounded off its grid); the
+  folded float model was within a cosine of 0.99999999999908 of sentence-transformers.
+- The ONNX int4 is rounded to nearest. Two exports of the same checkpoint gave the same four
+  ONNX files byte for byte; the `.litertlm` files differ in bytes between two builds, as every
+  builder pack does.
+
+`verify` of each file against the float fine-tune, the 10-shot centroid decider over five
+seeded draws; the reference scored 0.8929 (k=10 mean), 0.8945 (every training row's centroid)
+and 0.9209 (a linear layer on every training row):
+
+| file | precision | backend | status | k=10 mean | cost per draw | largest upper bound | draws resolved | all rows | linear | cosine to float, mean / min | ms per text | wall s |
+|---|---|---|---|---:|---|---:|---|---:|---:|---|---:|---:|
+| `.litertlm` | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 11.1 | 187 |
+| `.litertlm` | fp32 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 7.46 | 162 |
+| `.litertlm` | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 13.01 | 228 |
+| `.litertlm` | fp16 | GPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 5.47 | 132 |
+| `.litertlm` | int8 | CPU | passed | 0.8917 | 0.0000 to +0.0031 | 0.0052 | 1 of 5 | 0.8938 | 0.9201 | 0.999366 / 0.996182 | 6.63 | 124 |
+| `.litertlm` | int8 | GPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0018 | 0 of 5 | 0.8945 | 0.9201 | 0.999851 / 0.999542 | 7.25 | 161 |
+| `.litertlm` | int4 | CPU | passed | 0.8893 | +0.0004 to +0.0057 | 0.0096 | 3 of 5 | 0.8934 | 0.9194 | 0.996145 / 0.976959 | 13.86 | 286 |
+| `.litertlm` | int4 | GPU | passed | 0.8896 | 0.0000 to +0.0061 | 0.0099 | 3 of 5 | 0.8945 | 0.9171 | 0.996464 / 0.978444 | 6.39 | 145 |
+| ONNX | fp32 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 19.95 | 364 |
+| ONNX | fp32 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 11.58 | 205 |
+| ONNX | fp16 | CPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 15.18 | 285 |
+| ONNX | fp16 | WebGPU | passed | 0.8929 | 0 | 0.0011 | 0 of 5 | 0.8945 | 0.9209 | 1.000000 / 1.000000 | 9.91 | 187 |
+| ONNX | int8 | CPU | passed | 0.8932 | -0.0008 to +0.0004 | 0.0021 | 0 of 5 | 0.8949 | 0.9198 | 0.999870 / 0.999566 | 6.49 | 155 |
+| ONNX | int8 | WebGPU | passed | 0.8927 | -0.0004 to +0.0008 | 0.0019 | 0 of 5 | 0.8945 | 0.9201 | 0.999945 / 0.999817 | 8.54 | 181 |
+| ONNX | int4 | CPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 11.72 | 246 |
+| ONNX | int4 | WebGPU | passed | 0.8906 | -0.0011 to +0.0046 | 0.0091 | 1 of 5 | 0.8953 | 0.9198 | 0.986191 / 0.960307 | 8.38 | 153 |
+
+The conversion cost is the reference's accuracy less the file's on the same rows; the gate
+passes when
+every draw's upper 95 % bound is within 0.01. "ms per text" is the candidate's median, one text
+at a time; "wall s" is the whole `verify`, the reference included. LiteRT-LM's CPU ran on one
+thread (this CPU has SME2, and `verify` takes one thread there; `convert`'s parity ran on the
+same), onnxruntime's CPU provider on four. On the GPU rows the kernel showed the candidate's
+process at work on the GPU.
+
+- fp32 and fp16 had no discordant row in any draw, in both formats and on both backends.
+- int8 passed everywhere. On LiteRT-LM's CPU one draw resolves a cost, +0.0031 ±0.0021, under
+  the gate; on its GPU none does: -0.0008 to +0.0004, intervals up to ±0.0018. The ONNX int8's
+  draws were -0.0008 to +0.0004 on the CPU and -0.0004 to +0.0008 on WebGPU, intervals up to
+  ±0.0018 and ±0.0013, none resolved.
+- int4 costs the most, and passed in both formats on both backends. The `.litertlm` int4's
+  draws were +0.0057 ±0.0039, +0.0019 ±0.0029, +0.0046 ±0.0038, +0.0057 ±0.0037 and +0.0004
+  ±0.0029 on the CPU, largest upper bound 0.0096, and +0.0061 ±0.0038, +0.0019 ±0.0025, +0.0034
+  ±0.0033, +0.0050 ±0.0037 and 0.0000 ±0.0028 on the GPU, largest 0.0099: both within the gate,
+  the GPU by 0.0001. On the first fine-tune of this section, the same recipe trained again
+  before the tokenizer fix, the GPTQ `.litertlm` int4 was inconclusive on the CPU (largest upper
+  bound 0.0102) and passed on the GPU (0.0099); rounded to nearest, before GPTQ was added, it
+  was 22,855,680 bytes and inconclusive on both backends (k=10 mean 0.8876 on the CPU and 0.8873
+  on the GPU, largest upper bound 0.0126 on both). The ONNX int4's draws were +0.0042 ±0.0043,
+  +0.0027 ±0.0042, +0.0011 ±0.0044, +0.0046 ±0.0045 and -0.0011 ±0.0034, with the same
+  accuracies and cosines to six places on the CPU and on WebGPU; int8's differ between the two.
+- `verify` ran each WebGPU session with onnxruntime's CPU fallback off, and the session still
+  listed the WebGPU provider after the last text; every ONNX vector, on both backends, was
+  within 0.001 of unit length before `verify` normalised it.
+- On WebGPU onnxruntime's profiler, on one text, saw each MatMul and MatMulNBits `convert.json`'s
+  audit counts in the graph run on the WebGPU provider, as the gate requires: 96 MatMuls in
+  fp32 and fp16, 72 MatMulNBits and 24 MatMuls in int8 and int4;
+  onnxruntime put 28 other nodes on the CPU (`Unsqueeze` 7, `Concat` 5, `Shape` 3, `Expand` 3
+  and eight more kinds).
+- `verify` made the ONNX graph's ids from the folder's `tokenizer.json`, the same ids as the
+  checkpoint's tokenizer for all 11,775 texts, and checked every file of the folder against the
+  sha256 `convert.json` records.
+
+The untuned checkpoint against the fine-tune, both embedded by `verify`'s own reference script
+at 512 tokens and scored by its own evaluation (a script outside this repository, since
+`--with-base` runs Google's EmbeddingGemma 2 file and is refused for this model), float32 on
+MPS:
+
+| embeddings | all rows | k=5 mean | k=10 mean | linear |
+|---|---:|---:|---:|---:|
+| `BAAI/bge-small-en-v1.5`, untuned | 0.8487 | 0.7720 | 0.8102 | 0.9133 |
+| fine-tuned, float32 | 0.8945 | 0.8877 | 0.8929 | 0.9209 |
+
+The fine-tune gained, per draw, +0.1013 ±0.0149, +0.1158 ±0.0148, +0.1257 ±0.0155, +0.1238
+±0.0155 and +0.1120 ±0.0146 at k=5; +0.0978 ±0.0139, +0.0929 ±0.0138, +0.0795 ±0.0132, +0.0726
+±0.0132 and +0.0707 ±0.0132 at k=10; and +0.0459 ±0.0117 on every training row's centroid,
+every one resolved. On the same split EmbeddingGemma 2's float32 fine-tune scored 0.9312 at k=10
+and Google's file 0.9137 (*litetune end to end* above), against 0.8929 here.
+
+Not measured here: the files in flutter_edge_ai or on a phone, the application's own tokenizer,
+an NPU, CoreML, a Linux or Windows host, and ONNX int4 by GPTQ.
 
 ## EmbeddingGemma 2 on a Qualcomm NPU
 
@@ -4669,7 +4815,7 @@ Qwen3.5-0.8B (revision 2fc0636), `convert litertlm --recipe dynamic_wi4b32_afp32
 
 ## Qwen 3.5 as ONNX folders
 
-`convert onnx` and `verify` at commit 57cc3efb of the branch that takes Qwen 3.5, on 2026-12-23,
+`convert onnx` and `verify` at commit 57cc3efb of the branch that takes Qwen 3.5 (merged as #222), on 2026-12-23,
 on an Apple M5 Pro: onnxruntime-genai 0.20.0, onnxruntime 1.32.0, and for WebGPU the
 `onnxruntime-ep-webgpu` 0.6.0 plugin. Every number is `litetune verify --scorer exact-text
 --dump-rows` on the same 300 held-out rows, the first 300 of the banking77 split
@@ -5039,7 +5185,7 @@ the phone, from creating the prompt's conversation to closing it; loading the bu
 
 ### The same fine-tunes, exported by litert-torch 0.11.1 (2026-12-21)
 
-The four checkpoints and the 600 held-out rows of the section above, converted again after
+The four checkpoints and the 600 held-out rows of [`verify --backend npu` on SM8750](#verify---backend-npu-on-sm8750-a-banking77-fine-tune-of-each-family-2026-12-05), converted again after
 stages 1–3 of `convert litertlm --npu` moved to the `export` environment: litert-torch 0.11.1,
 litert-quantizer 0.12.0, ai-edge-litert 2.4.1 and litert-lm-builder 0.21.0. Stage 4 is
 unchanged (litert-torch-nightly 0.10.0.dev20260926, QAIRT 2.50.0.260828). Same calibration
@@ -5987,7 +6133,7 @@ and how a folder's `convert.json` is read, not what is built or measured).
 Two checkpoints were trained for this, with that same code: `google/gemma-3-270m-it` @
 `ac82b4e8` and `Qwen/Qwen2.5-0.5B-Instruct` @ `7ae55760`, LoRA α32, rank 16, lr 2e-4, one
 epoch, batch 8 as microbatches of 1, float32, `max_seq_length` 256, on the 2,400 training
-rows of the banking77 split `0c7505b2b6f69ab1` the sections above use, on an Apple M5 Pro's
+rows of the banking77 split `0c7505b2b6f69ab1` [The two Qwen families, one size up](#the-two-qwen-families-one-size-up) uses, on an Apple M5 Pro's
 GPU (MPS). Trained parameters 3,796,992 and 8,798,208, final loss 0.5281 and 0.4533. Prompt
 mode `runtime_rendered`, which `tune` inferred and `verify` read back. These are new
 checkpoints, so their float scores are not the earlier sections' (0.6717 and 0.7700 there).
@@ -6060,7 +6206,11 @@ same sha256 on both):
 
 **Why the other families are refused (2026-12-06).** Observed with onnxruntime-genai
 0.20.0 in the research run before `convert onnx` existed, and carried into its refusals
-(`onnx_convert.py`):
+(`onnx_convert.py`). Superseded for three of the four: `convert onnx` now takes Qwen 3.5
+([Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders)), and MiniCPM5 and FunctionGemma,
+FunctionGemma on the tool path too
+([MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders](#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders));
+Gemma 4 is still refused. As observed then:
 
 - MiniCPM5 built and generated, but onnxruntime-genai's tokenizer refuses its tokenizer
   (`Invalid regex: \p{N}+`), and an app tokenizes with it.
@@ -6072,13 +6222,15 @@ same sha256 on both):
 - Gemma 4: the builder routes it to a class written for gemma-4-26B-A4B, text only (read
   in the builder's source); no Gemma 4 checkpoint was built.
 
-Not measured: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
+Not measured in this section: gemma-3-1b-it, Qwen 3 and Qwen2.5-1.5B through this path, either recipe on
 Windows over 600 rows, a folder in flutter_edge_ai itself, any execution provider but the
-CPU, and a second turn of a conversation.
+CPU, and a second turn of a conversation. Later sections measure CUDA and WebGPU
+([ONNX folders per execution provider](#onnx-folders-per-execution-provider)) and a Qwen3-0.6B
+fine-tune on the CPU ([The tool path: Qwen and LFM](#the-tool-path-qwen-and-lfm)).
 
 ## ONNX folders per execution provider
 
-`convert onnx` of the branch that builds a folder per execution provider, and `verify` of those
+`convert onnx` of the branch that builds a folder per execution provider (merged as #165), and `verify` of those
 folders, on 2026-12-08. On the Mac the run spans commits 7cf727a to 4b67c6f of that branch, an
 editable install (the commits between them change how a run is reported, not what is built or
 generated); on Linux, commit 4b67c6f. Every number here is `litetune verify` on the 600 held-out
@@ -6088,7 +6240,7 @@ Two checkpoints, trained for this with litetune 0.11.0 on an NVIDIA L4 (CUDA):
 `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct`, LoRA α32, rank 16, lr 2e-4, one epoch,
 batch 8, float32, `max_seq_length` 256, on the split's 2,400 training rows. Trained parameters
 3,796,992 and 8,798,208, final loss 0.5262 and 0.4557. These are new checkpoints, so their float
-scores are not the previous section's.
+scores are not those of [The same checkpoints as ONNX folders](#the-same-checkpoints-as-onnx-folders).
 
 `convert onnx --recipe fp32 --recipe fp16 --recipe int8 --recipe int4` wrote ten folders per
 checkpoint: `cpu-fp32`, `cpu-int8`, `cpu-int4`, `cuda-fp16`, `cuda-int8`, `cuda-int4`,
@@ -6170,7 +6322,7 @@ packages to install, and verify finished `failed_harness`.
 ## MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders
 
 `convert onnx` and `verify` of the branch that takes MiniCPM5, Granite 4.1 and FunctionGemma and
-measures an ONNX folder on the tool path, on 2026-12-25: onnxruntime-genai 0.20.0, onnxruntime
+measures an ONNX folder on the tool path (merged as #231), on 2026-12-25: onnxruntime-genai 0.20.0, onnxruntime
 1.32.0, for WebGPU the `onnxruntime-ep-webgpu` 0.6.0 plugin, for CUDA onnxruntime-genai-cuda
 0.20.0 and onnxruntime-gpu 1.32.0. The runs on the Mac (an Apple M5 Pro) used an editable install
 of the branch as it stood when they ran; the Linux runs used a wheel of it, built at the commit
@@ -6327,7 +6479,7 @@ other families keep their markers either way.
 
 ## `.litertlm` with float32 and float16 weights
 
-`convert litertlm` of litetune 0.11.0 on the gemma-3-270m-it fine-tune of the previous section, with
+`convert litertlm` of litetune 0.11.0 on the gemma-3-270m-it fine-tune of [ONNX folders per execution provider](#onnx-folders-per-execution-provider), with
 `--recipe none` (no quantization: fp32 weights) and with the recipe file
 `weight_only_wf16_afp32.json` (ai-edge-quantizer's `float_casting`, 16-bit float weights for the
 fully connected and embedding ops, passed through to the toolchain as a file; #165 ships it as
@@ -6579,6 +6731,178 @@ values.
 | `int4-tuned` | 675,630,912 | CPU | 0.8533 | +0.0067 ±0.0185, 8 discordant, unresolved |
 | `int4-tuned` | 675,630,912 | Mac GPU text, CPU vision | 0.8467 | +0.0133 ±0.0207, 10 discordant, unresolved |
 
+## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips
+
+Measured 2026-12-24 to 2026-12-26: Gemma 4 E2B and E4B and Nemotron 3.5 Bolt E2B and E4B, each
+tuned once on pictures and once on audio clips, each tuned checkpoint converted to every
+`.litertlm` and ONNX precision below and verified on its held-out rows. The commands were
+`prepare` → `tune` → `convert litertlm` at fp32, fp16, int8 and int4 → `convert onnx` at fp32,
+int8 and int4 for the CPU and fp16 for CUDA → `verify --scorer exact-text`, from wheels built on this branch (version
+string 0.13.0).
+
+- **Machines.** `tune`, int4 by GPTQ, the fp16 ONNX folders and their rows ran on one NVIDIA
+  A100-SXM4-40GB beside a 12-vCPU Intel Xeon @ 2.20GHz. The other converts and every CPU row
+  ran on a 32-vCPU Intel Xeon @ 2.80GHz with 251 GB of memory, and so did int4 by GPTQ for
+  E4B and Bolt E4B on pictures, with `convert --timeout-s 36000`. The `.litertlm` rows are
+  LiteRT-LM 0.21.0 on the CPU (text, vision and audio backends), the ONNX rows onnxruntime-genai
+  0.20.0 on the CPU or with CUDA on the A100 (`onnxruntime-genai-cuda` 0.20.0,
+  `onnxruntime-gpu` 1.32.0). The float reference is the tuned checkpoint in transformers
+  5.27.1 and torch 2.15.0, on the CPU for a CPU row and on the A100 for a CUDA row; where both
+  ran for one tuned checkpoint, they scored the same.
+- **Pictures.** The beans rows of [Gemma 4 E2B tuned on pictures](#gemma-4-e2b-tuned-on-pictures-beans):
+  865 to tune on and 300 held out (`heldout.jsonl` sha256 `2fdc1372…`), the question naming
+  the three labels, up to 280 soft tokens per picture.
+- **Audio clips.** The 4,200 Speech Commands rows of
+  [Gemma 4 E2B tuned on audio clips](#gemma-4-e2b-tuned-on-audio-clips-speech-commands)
+  (sha256 `217c1877…`), split by speaker with `prepare --heldout-size 700 --seed 0` into
+  3,544 training and 656 held-out rows; `verify --limit 300` scored the first 300 held-out
+  clips.
+- **Tune.** LoRA r16/α32 on the seven projections of the text tower, lr 2e-4, 2 epochs, batch 8
+  as micro-batches of one row, bfloat16, seed 0, the towers and token embeddings frozen.
+- **Converts.** `.litertlm` fp32 is `none`, fp16 `weight_only_wf16_afp32`, int8
+  `dynamic_wi8_afp32`; int4 is GPTQ on 256 training rows with their pictures or clips, exported
+  at `dynamic_wi4b32_afp32`. ONNX folders are built by mobius; fp16 is the CUDA folder.
+- **The cost.** Positive means the converted file scored below the float reference on the same
+  300 rows; the interval is McNemar's at 95%.
+
+On each of the five inputs where it was scored, the fp16 `.litertlm` cost more than the int8
+one and its cost resolved; no fp16 ONNX folder's cost resolved. This run does not say which part
+of the fp16 `.litertlm` path the loss comes from.
+
+### Gemma 4 E2B on beans and Speech Commands
+
+`google/gemma-4-E2B-it`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,370 s, final loss 0.0890, peak CUDA memory allocated 11.42 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9167 | 0.9100 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | 0.9167 | 0.5800 | +0.3367 ±0.0701, 115 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9167 | 0.9100 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9167 | 0.9033 | +0.0133 ±0.0185, 8 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,339,334 | 0.9167 | 0.9233 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,873,046 | 0.9167 | 0.9233 | −0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,385,767 | 0.9167 | 0.9200 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,602,455 | 0.9167 | 0.8933 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 5,464 s, final loss 0.0568, peak CUDA memory allocated 10.71 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 3 of 300 answers empty after decoding |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9333 | 0.9200 | +0.0133 ±0.0160, 6 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,339,334 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,873,046 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,385,767 | 0.9333 | 0.9367 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,602,455 | 0.9333 | 0.9333 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
+
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on audio clips and was not scored:
+3 of 300 answers were empty after decoding.
+
+### Gemma 4 E4B on beans and Speech Commands
+
+`google/gemma-4-E4B-it`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,711 s, final loss 0.0351, peak CUDA memory allocated 17.27 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.8767 | +0.0567 ±0.0269, 17 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9367 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9333 | 0.9467 | −0.0133 ±0.0131, 4 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,545,556,178 | 0.9333 | 0.9333 | 0.0000 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,655,604,188 | 0.9333 | 0.9400 | −0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 6,392 s, final loss 0.0646, peak CUDA memory allocated 16.60 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9333 | 0.9167 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9333 | 0.9100 | +0.0233 ±0.0196, 9 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9333 | 0.9133 | +0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 34,929,502,935 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,482,562,158 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,545,556,178 | 0.9333 | 0.9300 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,655,604,188 | 0.9333 | 0.9400 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+
+### Nemotron 3.5 Bolt E2B on beans and Speech Commands
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,358 s, final loss 0.0416, peak CUDA memory allocated 11.42 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9367 | 0.9333 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 1 of 300 answers carried `</s>` (index 226) |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9367 | 0.9200 | +0.0167 ±0.0146, 5 of 300 discordant, resolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9367 | 0.9567 | −0.0200 ±0.0185, 8 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 22,508,354,262 | 0.9367 | 0.9400 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,887,974 | 0.9367 | 0.9400 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 8,044,400,695 | 0.9367 | 0.9400 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 7,154,617,383 | 0.9367 | 0.9200 | +0.0167 ±0.0173, 7 of 300 discordant, unresolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 5,104 s, final loss 0.0547, peak CUDA memory allocated 10.71 GB; 24,158,208 trainable parameters in 205 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 20,606,668,752 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 10,545,008,352 | — | — | not scored: `failed_smoke`, 2 of 300 answers empty after decoding |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 5,538,139,776 | 0.9400 | 0.9433 | −0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 3,313,045,248 | 0.9400 | 0.9367 | +0.0033 ±0.0100, 1 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 22,508,354,262 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| fp16 ONNX folder, CUDA on an A100 | 11,271,887,974 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| int8 ONNX folder, CPU | 8,044,400,695 | 0.9400 | 0.9400 | 0.0000 ±0.0100, no discordant row |
+| int4 ONNX folder, CPU | 7,154,617,383 | 0.9400 | 0.9400 | 0.0000 ±0.0100, 2 of 300 discordant, unresolved |
+
+The fp16 `.litertlm` stopped at `verify`'s liveness checks on both inputs and was not scored:
+on pictures one answer of 300 carried `</s>` (at index 226), on audio clips 2 of 300 answers were
+empty after decoding.
+
+### Nemotron 3.5 Bolt E4B on beans and Speech Commands
+
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`, named without `--revision`. Its rows ran on LiteRT-LM 0.21.0 on
+the CPU and on onnxruntime-genai (ONNX Runtime GenAI) 0.20.0 on the CPU and with CUDA on an
+NVIDIA A100 under Linux.
+
+**Pictures (beans).** `tune` took 218 steps on 865 rows in 1,781 s, final loss 0.0457, peak CUDA memory allocated 17.27 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.8600 | 0.8567 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.8600 | 0.7700 | +0.0900 ±0.0364, 31 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.8600 | 0.8533 | +0.0067 ±0.0160, 6 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.8600 | 0.8833 | −0.0233 ±0.0173, 7 of 300 discordant, resolved |
+| fp32 ONNX folder, CPU | 34,728,191,550 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,344,244,766 | 0.8600 | 0.8533 | +0.0067 ±0.0131, 4 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,454,292,716 | 0.8600 | 0.8867 | −0.0267 ±0.0207, 10 of 300 discordant, resolved |
+
+**Audio clips (Speech Commands).** `tune` took 886 steps on 3,544 rows in 6,364 s, final loss 0.0601, peak CUDA memory allocated 16.60 GB; 34,881,536 trainable parameters in 258 modules.
+
+| file | bytes | float reference | file | cost of conversion (paired) |
+|---|---|---|---|---|
+| fp32 `.litertlm` (`none`) | 33,022,152,656 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
+| fp16 `.litertlm` (`weight_only_wf16_afp32`) | 16,755,379,936 | 0.9267 | 0.8233 | +0.1033 ±0.0375, 33 of 300 discordant, resolved |
+| int8 `.litertlm` (`dynamic_wi8_afp32`) | 8,655,851,136 | 0.9267 | 0.9100 | +0.0167 ±0.0196, 9 of 300 discordant, unresolved |
+| int4 `.litertlm` by GPTQ (`dynamic_wi4b32_afp32`) | 5,063,413,504 | 0.9267 | 0.9067 | +0.0200 ±0.0207, 10 of 300 discordant, unresolved |
+| fp32 ONNX folder, CPU | 34,728,191,550 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.9267 | 0.9300 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+| int8 ONNX folder, CPU | 11,344,244,766 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
+| int4 ONNX folder, CPU | 9,454,292,716 | 0.9267 | 0.9233 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 ## Speech to text: Whisper on FLEURS Swahili
 
 Measured 2026-12-26 with litetune's own stages at commit `b5bd5e75` of the change that adds

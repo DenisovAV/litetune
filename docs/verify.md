@@ -1,7 +1,9 @@
 # What verify checks, and what litetune checks for you
 
 `verify` compares a converted model with its **float twin** — the same weights
-before conversion, passed as `--reference` — on held-out rows. The converted model
+before conversion, passed as `--reference` — on held-out rows. The rest of the site
+calls it the float model; "twin" says that it is the converted model's own source
+and not another checkpoint. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
 (`--lora-file`) — or a Whisper's LiteRT file or ONNX folder, compared on word error rate
 ([Speech to text](tasks.md#speech-to-text-a-whisper)), or a robot policy's LiteRT or ONNX folder,
@@ -41,10 +43,13 @@ paths a record that shows another checkpoint, or cannot be read, refuses the run
 `failed_harness`, since they gate on agreement with the reference. Robot policies do not read
 it.
 
-The interval is McNemar's paired one, except that it is never narrower than 3/n: rows on which
-the two sides never disagreed bound the cost, they do not show it is zero (the rule of three),
-so 64 agreeing rows read as 0.0000 ±0.0469 and pass `--max-conversion-cost 0.05`, not
-`--max-conversion-cost 0`. It is never wider than 1. `--max-conversion-cost` takes a finite
+The interval is Tango's score interval for a paired difference, and a gate reads its two ends.
+Rows on which the two sides never disagreed bound the cost, they do not show it is zero: with
+no disagreement the ends are ±z²/(n + z²), about ±3.84/n, so 73 agreeing rows read as 0.0000
+within [−0.0500, +0.0500] and pass `--max-conversion-cost 0.05`, 72 do not, and none pass
+`--max-conversion-cost 0`. Whether the interval holds zero is McNemar's test, so a gate at 0
+and whether a difference is resolved read as they did under the earlier interval, except on one
+to three rows that all favour the candidate, which passed a gate at 0 then and do not now. `--max-conversion-cost` takes a finite
 number.
 
 When the converted model scores worse than its float twin and the 95 % interval of
@@ -87,6 +92,15 @@ scores were counted from. To see the converted model's misses:
 jq -c 'select(.candidate_wrong)' rows.jsonl
 ```
 
+A run that stops at the liveness checks (`failed_smoke`: empty answers, say) scores nothing,
+and the file then holds the converted model's answer on every row it ran, unscored:
+`candidate` has `text`, `empty` and `returncode`, and the reference's side is `null`. To see
+the empty ones:
+
+```bash
+jq -c 'select(.candidate.empty)' rows.jsonl
+```
+
 The file stays local: the manifest records its path, sha256 and counts, and the
 summary prints one line pointing at it. Before anything runs, `verify` refuses
 a path that already exists (a dangling link included) or whose directory does
@@ -104,8 +118,8 @@ same counter: on an in-scope row the answer is the target, so an abstention is
 not correct; on an out-of-scope row the answer is an abstention or the none
 option, the rows the manifest counts as `out_of_scope_rejected` (with a fitted
 abstain rule) or `out_of_scope_sent_to_none` (without one). `candidate` is null
-on rows the runtime did not score (`--engine-rows`). An EmbeddingGemma 2
-checkpoint refuses the flag: its deciders return whether each row was answered
+on rows the runtime did not score (`--engine-rows`). An embedding
+checkpoint (EmbeddingGemma 2, bge-small-en-v1.5) refuses the flag: its deciders return whether each row was answered
 correctly, not the option it was answered with.
 
 ## What it knows that a shell script does not

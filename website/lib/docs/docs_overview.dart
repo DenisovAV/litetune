@@ -5,11 +5,12 @@ import '../landing/sections/nav_bar.dart';
 import '../landing/sections/quick_start.dart';
 import '../landing/sections/site_footer.dart';
 import '../repo_markdown.dart';
+import '../seo.dart' show kQuickstartDescription, kQuickstartName;
 import '../theme/brand.dart';
 import 'docs_index.dart';
 
-/// `/docs`: every docs page in reading order, each with the line README.md's
-/// *Docs* list gives it.
+/// `/docs`: the quickstart, then every docs page in reading order, each with
+/// the line README.md's *Docs* list gives it.
 ///
 /// The lines are the README's, read at build time ([summariesIn]), not
 /// written here: the README is where a reader on GitHub or PyPI meets the
@@ -138,7 +139,15 @@ class DocsOverview extends StatelessComponent {
             a(href: first.path, [Component.text(titles[first.name]!)]),
             Component.text(' and on down this list.'),
           ]),
+          // The quickstart first: it is where the list starts, as it is in
+          // the docs nav and the pager.
           ol(classes: 'docs-overview-list', [
+            li([
+              a(href: Quickstart.path, [Component.text(kQuickstartName)]),
+              span(classes: 'docs-overview-summary', [
+                Component.text(kQuickstartDescription),
+              ]),
+            ]),
             for (final entry in kDocs)
               li([
                 a(href: entry.path, [Component.text(titles[entry.name]!)]),

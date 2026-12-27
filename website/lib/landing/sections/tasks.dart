@@ -9,14 +9,17 @@ import '../../docs/docs_index.dart';
 ///
 /// Each row names only what litetune does and links the docs page that says
 /// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
-/// EmbeddingGemma 2's decider, speech to text on a Whisper, robot actions
+/// EmbeddingGemma 2's and bge-small-en-v1.5's decider, speech to text on a Whisper, robot actions
 /// from a SmolVLA or GR00T policy), and
-/// `/docs/models`, *What you start from: models and inputs* (pictures for
-/// Gemma 4 E2B, the three picture models and EmbeddingGemma 2, 16 kHz WAV
-/// clips for Gemma 4 E2B and for a Whisper, a
+/// `/docs/models`, *What you start from: models and inputs* (images for
+/// Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, the three picture
+/// models and EmbeddingGemma 2, 16 kHz WAV clips for the Gemma 4 and Bolt
+/// checkpoints that take audio and for a Whisper, a
 /// LeRobot dataset for the robot policies). No scores, as on every card: those
 /// are on
-/// /measurements. `test/tasks_test.dart` checks both pages are docs pages
+/// each model's page. The decisions qualifier is docs/tasks.md's own
+/// (*Decisions*: flutter_edge_ai's `createDecider` for a `.litertlm` "is a
+/// proposal at the time of writing"). `test/tasks_test.dart` checks both pages are docs pages
 /// and what their files say.
 class Tasks extends StatelessComponent {
   const Tasks({super.key});
@@ -26,19 +29,36 @@ class Tasks extends StatelessComponent {
   static const tasks =
       'any prompt → completion; JSON a schema describes, such as fields '
       'extracted from text; tool calling through the runtime, on '
-      'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron Bolt, and the LFM '
+      'FunctionGemma, Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt, and the LFM '
       'and Qwen checkpoints the docs list; decisions, '
       'one of a fixed list of options, on a language model (abstention '
-      'included) or on EmbeddingGemma 2; speech to text, a clip of up to 30 '
-      'seconds written down, on Whisper tiny, base and small; robot actions '
-      'from camera images, '
+      "included; flutter_edge_ai's createDecider for a .litertlm is a "
+      'proposal) or on EmbeddingGemma 2 and bge-small-en-v1.5; speech to text, '
+      'a clip of up to 30 seconds written down, on Whisper tiny, base and small; '
+      'robot actions from camera images, '
       "the robot's state and an instruction, on a SmolVLA or GR00T policy";
 
   static const inputs =
-      'text; pictures, for Gemma 4 E2B, LFM2.5 VL 450M, SmolVLM2 500M, '
-      'InternVL3 1B and EmbeddingGemma 2; 16 kHz WAV audio '
-      'clips, for Gemma 4 E2B and Whisper; a LeRobot dataset of robot episodes, for '
+      'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, '
+      'LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B and EmbeddingGemma 2; 16 kHz '
+      'WAV audio clips, for Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B '
+      'and Whisper; a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
+
+  /// How `tune` trains a language model (`tune.METHODS`, `tune.DELIVERIES`,
+  /// `cli` `--quantized-base`), as docs/tasks.md, *How to tune*, sets out.
+  /// `/llms.txt` says the same. Rows with images or audio train with LoRA
+  /// only: `tune` refuses them under any other `--method` (`tune.py`).
+  static const tuning =
+      'a full fine-tune, the default, on text rows; LoRA (--method lora), '
+      'the one method for rows with images or audio; LoRA on a 4-bit '
+      'base (QLoRA, --quantized-base), which tune picks on CUDA for text rows '
+      "when the base's bfloat16 weights do not fit the GPU; or a LoRA file "
+      '(.lora.tflite) for one shared base (--delivery adapter)';
+
+  /// docs/tasks.md, *How to tune: full, LoRA, QLoRA or a LoRA file*.
+  static final String tuningPath =
+      '${docsEntryNamed('tasks')!.path}#how-to-tune-full-lora-qlora-or-a-lora-file';
 
   static final String tasksPath = docsEntryNamed('tasks')!.path;
   static final String inputsPath = docsEntryNamed('models')!.path;
@@ -48,6 +68,7 @@ class Tasks extends StatelessComponent {
     return section(classes: 'row', [
       h2(classes: 'label', [Component.text(heading)]),
       div(classes: 'defs', [
+        _row('How it tunes', tuning, tuningPath, 'choosing one'),
         _row('Task', tasks, tasksPath, 'tasks in the docs'),
         _row('Input', inputs, inputsPath, 'inputs in the docs'),
       ]),

@@ -669,6 +669,8 @@ class GptqFake:
         self.compares: list[dict] = []
         self.gptq_returncode = 0
         self.gptq_raises: BaseException | None = None
+        # What a GPTQ step that exits non-zero says on stderr.
+        self.gptq_stderr = "Traceback\nBoom"
         self.gptq_report: dict = {
             "method": "gptq",
             "rows": 256,
@@ -708,7 +710,7 @@ class GptqFake:
                 raise self.gptq_raises
             if self.gptq_returncode:
                 code = self.gptq_returncode
-                return subprocess.CompletedProcess(args, code, "", "Traceback\nBoom")
+                return subprocess.CompletedProcess(args, code, "", self.gptq_stderr)
             if self.write_checkpoint and self.gptq_report.get("method") == "gptq":
                 Path(spec["out"]).mkdir(parents=True)
                 (Path(spec["out"]) / "config.json").write_text("{}", encoding="utf-8")
@@ -802,6 +804,27 @@ def test_a_refused_readback_is_exported_again_rounded_and_said(gptq_fake, reques
     assert any("rounded to nearest" in line for line in result.limitations)
     assert export.check.caveat is not None
     assert export.check.caveat.startswith(int4_gptq.rounded_caveat("the export of GPTQ's"))
+
+
+ZERO_SCALES = {
+    "tensors": [{"tensor": "layer0/in_proj_qkv", "blocks": 448, "rows": 14, "set_to": 0.00116}],
+    "unmendable": [],
+    "unread": [],
+    "written": True,
+}
+
+
+def test_a_rounded_export_keeps_its_zero_scales_record(gptq_fake, request_for, split):  # noqa: F811
+    gptq_fake.toolchain.scales_report = ZERO_SCALES
+    gptq_fake.toolchain.runs = {
+        str(readback_recipe("int4")): RecipeRun(returncode=1, stderr="RuntimeError: recover")
+    }
+    (refused,) = run_export(gptq_request(request_for, split)).exports
+    (unrun,) = run_export(request_for(("int4",), gptq=True)).exports
+    for export in (refused, unrun):
+        assert export.ok and export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
+        assert export.int4["zero_scales"]["blocks"] == 448, export.int4
+        assert export.int4["zero_scales"]["passed"] is True
 
 
 def test_an_export_of_gptq_weights_out_of_memory_is_not_repeated_rounded(
@@ -1422,6 +1445,50 @@ def test_a_failed_gptq_step_exports_nothing_and_records_its_exit(gptq_fake, requ
     int4 = refused_for_want_of_gptq(result, gptq_fake)
     assert "exited 3: Boom" in int4["reason"] and int4["returncode"] == 3
     assert not gptq_fake.toolchain.exports
+
+
+GPTQ_TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    '  File "/work/gptq/litetune_gptq.py", line 1598, in <module>\n'
+    "    main(sys.argv[1], sys.argv[2])\n"
+    '  File "/work/gptq/litetune_gptq.py", line 1481, in main\n'
+    '    report["linears_outside_it"] = list(report["linears_outside_it"]) + [name]\n'
+    "                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    "TypeError: 'int' object is not iterable\n"
+)
+GPTQ_RAISED = "TypeError: 'int' object is not iterable (litetune_gptq.py line 1481, in main)"
+
+
+def test_a_gptq_step_that_raised_says_where_in_its_reason(gptq_fake, request_for, split):  # noqa: F811
+    """The exception alone does not find the line; the work directory the traceback was
+    written in may be gone by the time the reason is read. The file is named without its
+    directory, which is this machine's."""
+    gptq_fake.gptq_returncode = 1
+    gptq_fake.gptq_stderr = GPTQ_TRACEBACK
+    result = run_export(gptq_request(request_for, split))
+    int4 = refused_for_want_of_gptq(result, gptq_fake)
+    assert int4["reason"] == f"the GPTQ step exited 1: {GPTQ_RAISED}"
+
+
+@pytest.mark.parametrize(
+    "stderr, said",
+    [
+        (GPTQ_TRACEBACK, GPTQ_RAISED),
+        # No traceback: the last line, as it always was.
+        ("loading\nKilled\n", "Killed"),
+        ("", "no stderr"),
+        # A frame in a library: named by its file too.
+        (
+            'Traceback (most recent call last):\n  File "C:\\env\\Lib\\torch\\nn\\m.py", line 7, '
+            "in forward\nRuntimeError: shapes\n",
+            "RuntimeError: shapes (m.py line 7, in forward)",
+        ),
+        # Text after the traceback (a warning printed at exit): the traceback's own exception.
+        (GPTQ_TRACEBACK + "warning: leaked semaphore\n", GPTQ_RAISED),
+    ],
+)
+def test_a_failed_steps_stderr_is_said_with_the_line_that_raised(stderr, said):
+    assert int4_gptq.failure_line(stderr) == said
 
 
 def test_a_gptq_step_that_cannot_start_exports_nothing(gptq_fake, request_for, split):  # noqa: F811

@@ -65,7 +65,7 @@
       "licence_link": "https://ai.google.dev/gemma/terms"
     },
     "google/gemma-4-E2B-it": {
-      "revision": "4adf1574",
+      "revision": "3e22461f",
       "license": "apache-2.0",
       "licence": "Apache License 2.0",
       "card": [

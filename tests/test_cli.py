@@ -656,6 +656,25 @@ def test_summary_never_prints_a_bare_number():
     assert "conversion_cost: +0.0297 ±0.0170" in text
 
 
+def test_summary_shows_a_paired_difference_by_its_ends():
+    # A paired interval is not symmetric: the summary shows the ends the verdict read.
+    manifest = {
+        "status": "passed",
+        "attribution": {
+            "conversion_cost": {
+                "available": True,
+                "value": 0.0078,
+                "ci95": 0.0103,
+                "low": 0.0018,
+                "high": 0.0182,
+                "resolved": True,
+            }
+        },
+    }
+    text = "\n".join(summarise(manifest))
+    assert "conversion_cost: +0.0078 [+0.0018, +0.0182]" in text and "±0.0103" not in text
+
+
 def test_summary_says_when_a_difference_is_unresolved():
     manifest = {
         "status": "passed",
@@ -689,6 +708,9 @@ def test_summary_of_a_non_passing_run_says_the_model_is_not_verified():
 # The scripts of the ONNX paths, which no FakeToolchain answers.
 ONNX_SCRIPTS = (
     onnx_convert.PROBE_SCRIPT_NAME,
+    onnx_convert.GRAPH_NAMES_SCRIPT_NAME,
+    onnx_convert.QUANTIZE_SCRIPT_NAME,
+    onnx_convert.MEDIA_SCRIPT_NAME,
     onnx_verify.SCRIPT_NAME,
     onnx_verify.DECODE_SCRIPT_NAME,
 )
@@ -709,9 +731,10 @@ class FakeToolchain:
         # llm_npu's script is not one this fake knows, and answering it as an export would
         # read as a success; tests/test_llm_npu.py's FakeRun drives it.
         assert not (len(args) > 1 and str(args[1]).endswith("npu_llm.py")), args
-        # Nor are `convert onnx`'s builder and scripts, or verify's for an ONNX
+        # Nor are `convert onnx`'s builder, mobius and their scripts, or verify's for an ONNX
         # folder; tests/test_onnx_convert.py and tests/test_onnx_verify.py drive them.
         assert not (len(args) > 2 and args[2] == onnx_convert.BUILDER_MODULE), args
+        assert list(args[:2]) != ["mobius", "build"], args
         assert not (len(args) > 1 and Path(args[1]).name in ONNX_SCRIPTS), args
         if args[0] == "pip":
             return subprocess.CompletedProcess(args, 0, self.pip_stdout, "")
@@ -943,7 +966,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --recipe's naming int4-tuned among the precision names and saying what it is, its biases
     too, --timeout-s's that it bounds int4-tuned's tuning too, and --calibration-data's that an
     LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
-    pictures is never calibrated on rows it writes itself."""
+    pictures is never calibrated on rows it writes itself, and --recipe's that a
+    bge-small-en-v1.5 fine-tune builds all four precisions when none is given."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )
@@ -3297,6 +3321,33 @@ def test_the_summary_says_which_path_ran_and_prints_both_modes():
     assert "grammar_effect: the grammar lowered the score by 0.1700" in text
 
 
+def test_the_grammar_effect_states_its_interval_the_way_it_states_its_value():
+    from litetune.cli import summarise
+
+    def said(value, low, high):
+        effect = {"available": True, "value": value, "ci95": 0.07, "low": low, "high": high}
+        return "\n".join(summarise({"status": "passed", "tool_path": {"grammar_effect": effect}}))
+
+    # Grammar off minus grammar on: -0.1 is a grammar that raised the score by 0.1.
+    assert "raised the score by 0.1000 [+0.0552, +0.1744]" in said(-0.1, -0.1744, -0.0552)
+    assert "lowered the score by 0.1000 [+0.0552, +0.1744]" in said(0.1, 0.0552, 0.1744)
+
+
+def test_the_constrained_cost_is_shown_by_its_ends():
+    from litetune.cli import summarise
+
+    cost = {"value": 0.0078, "ci95": 0.0103, "low": 0.0018, "high": 0.0182}
+    constrained = {
+        "available": True,
+        "candidate": {"exact_match": {"value": 0.9, "ci95": 0.02, "n": 640}},
+        "conversion_cost": cost,
+    }
+    text = "\n".join(
+        summarise({"status": "passed", "structured_output": {"constrained": constrained}})
+    )
+    assert "against the reference 0.0078 [+0.0018, +0.0182]" in text
+
+
 @pytest.mark.parametrize(
     "value, said",
     [
@@ -3639,3 +3690,17 @@ def test_convert_litertlm_refuses_int4_tuned_for_a_vla_policy(tmp_path):
         ]
     )
     assert "is for language models" in _tuned_int4_problem(args)
+
+
+def test_tune_method_help_names_quantized_base() -> None:
+    """`tune --help`'s `--method` line points at the QLoRA choice, which the site names too."""
+    import argparse
+
+    from litetune.cli import build_parser
+
+    parser = build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    tune = sub.choices["tune"]
+    method = next(a for a in tune._actions if "--method" in a.option_strings)
+    assert method.help is not None
+    assert "--quantized-base" in method.help

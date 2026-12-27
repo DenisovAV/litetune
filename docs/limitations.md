@@ -112,13 +112,18 @@
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, and
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
-  conversion cost against its own float twin. The tool-call scorer through the runtime's tool path is
+  conversion cost against its own float model. The tool-call scorer through the runtime's tool path is
   measured on ten of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
   `LiquidAI/LFM2-700M` and `LiquidAI/LFM2.5-VL-450M` on text rows; the other checkpoints the tool path is recorded for were not run on it. All
   of them but Gemma 4 31B share a measured one's chat template byte for byte
-  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)). Beside them, two robot policies, `lerobot/smolvla_libero` and
+  ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
+  As ONNX folders on the CPU, the tool path is measured on FunctionGemma, `Qwen/Qwen3-0.6B`,
+  `Qwen/Qwen2.5-0.5B-Instruct`, `LiquidAI/LFM2.5-350M` and `LiquidAI/LFM2-700M`, FunctionGemma's
+  also on WebGPU and CUDA
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
+  Beside them, two robot policies, `lerobot/smolvla_libero` and
   `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
   the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)), and three
   Whispers, `openai/whisper-tiny`, `-base` and `-small`, tuned on FLEURS Swahili and measured by
@@ -139,8 +144,8 @@
   prompts the tuned runs use, so that figure is not comparable with the twenty-four
   above it. Every headline `.litertlm` candidate was evaluated on LiteRT-LM's CPU backend,
   and two Qwen3 artifacts also on a phone's CPU and GPU; every ONNX number is from
-  onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2, an
-  embedding model, is measured in sections of its own.
+  onnxruntime-genai's CPU provider unless the ONNX section says otherwise. EmbeddingGemma 2 and
+  bge-small-en-v1.5, embedding models, are measured in sections of their own.
   A Gemma 4 without its variant
   is still refused unless you supply the template override yourself.
 - **The turn-terminator vocabulary is a static list.** `exact-text` and
@@ -174,7 +179,8 @@
   closed it.
 - **The candidate runs on CPU unless you pass `--backend gpu`, or `--backend npu`
   for a file `convert litertlm --npu` compiled (an ONNX folder takes its provider's
-  backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`); the reference resolves its own device, and your users run on a
+  backend: a `cpu-*` folder the CPU, a `cuda-*` or `webgpu-*` one `--backend gpu`, and
+  bge-small-en-v1.5's `model.onnx` either); the reference resolves its own device, and your users run on a
   phone.** On one Snapdragon
   Galaxy S24 (`SC-51E`), the `dynamic_wi8_afp32` bundle on the device's CPU
   scored 0.8703 ±0.026 on the 640 held-out rows against 0.8906 for the host
@@ -205,7 +211,7 @@
 - **`verify --backend gpu` asks for this machine's GPU, with fp32 passed by
   litetune, and calls a run measured there only when the platform's reading
   shows it.** The activation type is passed on every GPU run of a text,
-  tool or decision bundle (an EmbeddingGemma 2 file's engine takes none), so a
+  tool or decision bundle (an embedding model's engine takes none), so a
   bundle
   without the key is measured rather than flooding — upstream calls the
   option experimental. On an M4 Pro's GPU with litert-lm 0.16.1, the
@@ -233,7 +239,7 @@
   name cannot tell apart), nothing is observed. A run
   either reading shows doing no GPU work is said not to have used the GPU — in
   the limitations on the text and tool paths, and as a harness failure for a
-  decision bundle and an EmbeddingGemma 2 file. On Linux the kernel is not
+  decision bundle and an embedding model's file. On Linux the kernel is not
   asked: the run is measured on the GPU when LiteRT-LM names a hardware
   adapter on its stderr as it builds its GPU environment ("Selected adapter:
   …"), that adapter is NVIDIA's, and `nvidia-smi`, on a host where it lists
@@ -263,7 +269,7 @@
   is recorded in [MEASUREMENTS.md](../MEASUREMENTS.md#a-gpu-cache-built-on-a-software-adapter).
   A run nothing
   established is recorded as asked for, not measured; on other platforms a
-  decision bundle and an EmbeddingGemma 2 file are refused on the GPU. On a host
+  decision bundle and an embedding model's file are refused on the GPU. On a host
   without a usable GPU, a GPU engine has been measured to produce nothing, so
   a GPU split on the text path first runs one prompt within one prompt's
   budget and stops there if it gets no answer or names a software adapter.
@@ -319,9 +325,9 @@
   machine, and no `--calibration-data` (or fewer than 16 usable rows in it): the model writes
   up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
   on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A Gemma 4 E2B checkpoint trained on pictures or audio calibrates its
-  language model on the text of its rows, without the pictures or clips (measured on one
-  tuned on pictures; a checkpoint tuned on audio has not been converted this way). An
+  been measured. A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
+  calibrates on its rows with their pictures or clips
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)), and an
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
   their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
   300 held-out pictures), and never on rows it writes itself: with no rows with their pictures
@@ -371,10 +377,9 @@
   on pictures `int4`'s cost resolved on the Mac's GPU, by 0.0333, and `int4-tuned`'s did not;
   each was compared with the float reference only, not with the other on the same rows. On
   an LFM2.5-VL-450M tuned on pictures neither resolved, as a `.litertlm` or as an ONNX folder
-  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). A Gemma 4 E2B trained
-  on pictures is tuned on the text of its rows, without the pictures, as GPTQ calibrates it;
-  LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B are tuned on their rows with the picture
-  ([the note](notes/vlm-pictures.md#int4-tuned)).
+  ([Three picture models](../MEASUREMENTS.md#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b)). An
+  LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on pictures is tuned on its
+  rows with the picture, as GPTQ calibrates it ([the note](notes/vlm-pictures.md#int4-tuned)).
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.
@@ -454,10 +459,9 @@ bundle carries the litert-community template, which writes the text after. `veri
 check compares the bundle's template with the checkpoint's own on your rows' prompts, a user turn
 and the declarations, not the turns after a call; on the banking77 rows
 and the tool-call rows measured they gave the same token ids for every prompt
-([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Of Gemma 4's
-family, pictures and audio clips are trained for `google/gemma-4-E2B-it` only: `prepare` refuses a
-Bolt E2B split with them and names that checkpoint, and leaves them out of a Bolt E4B split with a
-note, as for every model litetune does not train on them.
+([MEASUREMENTS.md](../MEASUREMENTS.md#nvidia-nemotron-35-bolt-e2b-and-e4b)). Bolt E2B and E4B
+are trained on pictures and audio clips as the Gemma 4 sizes they were post-trained from are
+([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
 
 ## LiquidAI LFM2 and LFM2.5
 
@@ -493,9 +497,13 @@ bundles cost nothing that resolves
 **ONNX.** `convert onnx` takes all ten checkpoints. Banking77 fine-tunes of LFM2.5-230M,
 -350M, LFM2-700M and LFM2.5-2.6B were verified on their `cpu-*` folders only: fp32 gave the
 reference's answer on every row; int4 cost LFM2.5-230M +0.0367 and LFM2.5-2.6B +0.0183, both
-resolved; every other int8 and int4 cost did not resolve. Their CUDA and WebGPU folders were
-built, not run, and the other six checkpoints were not measured on this path
-([ONNX folders](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+resolved; every other int8 and int4 cost did not resolve. Tool-call fine-tunes of LFM2.5-350M and
+LFM2-700M were verified on their `cpu-*` folders through the tool path, and no cost resolved.
+Their CUDA and WebGPU folders were built, not run, and the other six checkpoints were not run on
+this path; the folder template of all ten rendered the conversations `convert`'s probe renders as
+the checkpoint's own template does
+([ONNX folders](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx),
+[MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
 
 A decision scores its options on an Engine of its own each, because a rewound
 LiteRT-LM session keeps LFM2's short-convolution state: 9.3 s a decision on one
@@ -741,8 +749,9 @@ flags, and that bundle runs.
   runs a VLA file on the machine it is started on, not on a phone or a robot board, and an ONNX
   one on the CPU execution provider only; litetune writes no TensorRT file. A file `convert
   litertlm --npu QCS8275` wrote is not measured by any stage.
-- **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds
-  for onnxruntime's CPU, CUDA and WebGPU providers. DirectML, TensorRT-RTX, QNN
+- **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds a
+  language model's folders for onnxruntime's CPU, CUDA and WebGPU providers, and
+  bge-small-en-v1.5's graph runs on the CPU and WebGPU. DirectML, TensorRT-RTX, QNN
   and OpenVINO are not built: the builder has no QNN or OpenVINO target, and
   litetune has not run the other two. `cuda-fp32` and `cpu-fp16` are not built
   either, each with its reason in the report

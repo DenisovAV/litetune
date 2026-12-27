@@ -32,26 +32,96 @@ from litetune.structured import StructuredTarget
 # 95% two-sided normal quantile.
 Z95 = 1.959963985
 
-# The rule of three's numerator: with none of n events seen, 3/n is a 95 % upper bound on the
-# rate (Hanley and Lippman-Hand, JAMA 1983;249:1743-1745). `paired_difference` floors its
-# half-width at it.
-RULE_OF_THREE = 3.0
+
+def tango_interval(a_only: int, b_only: int, n: int, z: float = Z95) -> tuple[float, float]:
+    """Tango's score interval for `(a_only - b_only) / n`, the difference of two paired
+    proportions over `n` pairs of which `a_only` only the first side got right and `b_only`
+    only the second (Tango, "Equivalence test and confidence interval for the difference in
+    proportions for the paired-sample design", Stat Med 1998;17:891-908).
+
+    Every difference `d` whose score statistic is within `z` of zero: the statistic is
+    `(a_only - b_only - n*d) / sqrt(n * (2*q + d*(1 - d)))`, with `q` the maximum-likelihood
+    share of `b_only` pairs under `d`, and it falls as `d` rises, so each end is found by
+    bisection. At `d = 0` the statistic is McNemar's, `(a_only - b_only) / sqrt(discordant)`,
+    so the interval holds zero exactly when McNemar's test at `z` does. With no pair
+    discordant the ends are `±z²/(n + z²)`. Checked against R's PropCIs `scoreci.mp` and
+    ratesci's published example (`tests/test_metrics.py`).
+    """
+    if n <= 0 or a_only < 0 or b_only < 0 or a_only + b_only > n:
+        raise ValueError(f"no paired sample has {a_only} and {b_only} discordant of {n}")
+
+    def score(d: float) -> float:
+        big_a = 2 * n
+        big_b = -a_only - b_only + (2 * n - a_only + b_only) * d
+        big_c = -b_only * d * (1 - d)
+        q = (math.sqrt(max(big_b * big_b - 4 * big_a * big_c, 0.0)) - big_b) / (2 * big_a)
+        spread = n * (2 * q + d * (1 - d))
+        shift = a_only - b_only - n * d
+        if spread <= 0:
+            return 0.0 if shift == 0 else math.copysign(math.inf, shift)
+        return shift / math.sqrt(spread)
+
+    def end(bound: float) -> float:
+        # The largest d whose score is above `bound`; the score falls as d rises.
+        low, high = -1.0, 1.0
+        for _ in range(100):
+            mid = (low + high) / 2
+            if score(mid) > bound:
+                low = mid
+            else:
+                high = mid
+        return (low + high) / 2
+
+    return end(z), end(-z)
 
 
 def rows_to_resolve(threshold: float) -> int | None:
     """The fewest paired rows on which a cost gate at `threshold` can pass a candidate that
     costs nothing.
 
-    `paired_difference` never gives a half-width below `RULE_OF_THREE / n`, so
-    with a difference of zero, or above it, the interval's upper end is at least
-    `3/n`, and a gate that passes an upper end at or under `threshold` needs
-    `3/n <= threshold`: 300 rows for 0.01. A candidate measurably better than
-    its reference can pass on fewer. `None` for a threshold no interval can be at
-    or under.
+    With no pair discordant, `paired_difference`'s interval ends at `z²/(n + z²)`
+    (`tango_interval`), so a gate that passes an upper end at or under `threshold`
+    needs `n >= z²(1 - threshold)/threshold`: 381 rows for 0.01. A candidate
+    measurably better than its reference can pass on fewer. `None` for a threshold
+    no interval can be at or under.
     """
     if not threshold > 0:
         return None
-    return math.ceil(RULE_OF_THREE / threshold)
+    if threshold >= 1:
+        return 1
+    rows = Z95 * Z95 * (1 - threshold) / threshold
+    # A threshold below about 1e-308 makes this infinite, which ceil cannot take.
+    if not math.isfinite(rows):
+        return None
+    need = max(1, math.ceil(rows))
+    if need > 2**53:
+        # Past a float's integers a row no longer moves the end, and the interval cannot
+        # take a row count that large: the closed form is the answer.
+        return need
+    # On a threshold that is itself an end, the closed form and the bisected end the gate
+    # reads can round apart by a row: step to the row count the gate agrees with. A row or
+    # two at most, so the steps are bounded: past about 1e15 rows a row no longer moves the end.
+    for _ in range(3):
+        if tango_interval(0, 0, need)[1] <= threshold:
+            break
+        need += 1
+    for _ in range(3):
+        if need == 1 or tango_interval(0, 0, need - 1)[1] > threshold:
+            break
+        need -= 1
+    return need
+
+
+def rows_short_of(threshold: float, rows: int, unit: str = "rows") -> str:
+    """What a straddling gate's message adds when the sample is too small for any agreeing
+    file to pass (`rows_to_resolve`), or "". Its ends can round to the threshold itself."""
+    need = rows_to_resolve(threshold)
+    if need is None or rows >= need:
+        return ""
+    return (
+        f"; with no {unit[:-1]} on which the two sides disagree, a gate of {threshold:.4f} "
+        f"needs at least {need} {unit} to pass, and this split has {rows}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +421,7 @@ def _as_number(value: Any) -> int | float | None:
     return None
 
 
-def _same_value(x: Any, y: Any) -> bool:
+def _same_value(x: Any, y: Any, *, lists_as_text: bool = False) -> bool:
     """Whether two argument values are the same answer, for scoring.
 
     Untyped, as scoring has always been (`_stringify` compared everything as
@@ -365,7 +435,10 @@ def _same_value(x: Any, y: Any) -> bool:
     every `NUMBER` with `text.parse::<f64>()` up to v0.16.1; v0.17.1 and v0.18.0 keep an
     integer that fits an i64), and `hour:7` returning as `7.0` is the answer
     `7` either way. Two strings are compared as strings, so `"1.0"`
-    and `"1"` stay two answers; a list or an object item by item.
+    and `"1"` stay two answers; a list or an object item by item, and never equal to a string
+    or a number, whatever text `str()` or `json.dumps` would give it -- except with
+    `lists_as_text`, the text path's rule: `parse_call` reads no array or object, so there a
+    list or an object can only come back as the string `_stringify` gives it, and is compared so.
 
     Not an equivalence -- `"3"` and `"3.0"` both match `3` and not each other --
     so it is a question asked of two values, never `ToolCall`'s equality.
@@ -373,23 +446,32 @@ def _same_value(x: Any, y: Any) -> bool:
     if isinstance(x, str) and isinstance(y, str):
         return x.strip() == y.strip()
     if isinstance(x, list) and isinstance(y, list):
-        return len(x) == len(y) and all(_same_value(a, b) for a, b in zip(x, y, strict=True))
+        return len(x) == len(y) and all(
+            _same_value(a, b, lists_as_text=lists_as_text) for a, b in zip(x, y, strict=True)
+        )
     if isinstance(x, dict) and isinstance(y, dict):
-        return same_arguments(x, y)
+        return same_arguments(x, y, lists_as_text=lists_as_text)
+    if isinstance(x, list | dict) or isinstance(y, list | dict):
+        # A list or an object against a scalar: `_stringify` would make `[1, 2]` equal the
+        # string "[1, 2]", which is what json.dumps writes. The tool path reads arrays and
+        # objects, so there that string is another answer; the text path reads none.
+        return lists_as_text and _stringify(x) == _stringify(y)
     nx, ny = _as_number(x), _as_number(y)
     if nx is not None and ny is not None:
         return nx == ny
     return _stringify(x) == _stringify(y)
 
 
-def same_arguments(a: dict[str, Any], b: dict[str, Any]) -> bool:
+def same_arguments(a: dict[str, Any], b: dict[str, Any], *, lists_as_text: bool = False) -> bool:
     """Whether two calls' typed arguments are the same answer, key by key."""
-    return set(a) == set(b) and all(_same_value(a[key], b[key]) for key in a)
+    return set(a) == set(b) and all(
+        _same_value(a[key], b[key], lists_as_text=lists_as_text) for key in a
+    )
 
 
-def same_answer(a: ToolCall, b: ToolCall) -> bool:
+def same_answer(a: ToolCall, b: ToolCall, *, lists_as_text: bool = False) -> bool:
     """Whether two calls are the same answer: scoring's question, see `_same_value`."""
-    return a.name == b.name and same_arguments(a.raw, b.raw)
+    return a.name == b.name and same_arguments(a.raw, b.raw, lists_as_text=lists_as_text)
 
 
 def _same_json(x: Any, y: Any) -> bool:
@@ -468,7 +550,10 @@ class ToolCall:
                 "target must be an object with a 'name' field (a tool call) or a string "
                 f"(the answer itself), got {obj!r}"
             )
-        args = obj.get("args") or {}
+        args = obj.get("args")
+        if args is None:
+            # A missing or null `args` is a call with none; `[]`, `0` or `""` is refused below.
+            args = {}
         if not isinstance(args, dict):
             raise ValueError(f"target 'args' must be an object, got {args!r}")
         name = obj["name"]
@@ -1423,14 +1508,28 @@ class Difference:
     discordant: int | None = None
     # Which rule gave `ci95`, for the paired form (`paired_difference`); None for the unpaired.
     ci95_rule: str | None = None
+    # The interval's ends where it is not `value ± ci95` (the paired form's score interval,
+    # `tango_interval`); None for a symmetric one.
+    low_end: float | None = None
+    high_end: float | None = None
 
     @property
     def available(self) -> bool:
         return True
 
     @property
+    def lower(self) -> float:
+        """The interval's lower end, which a gate reads."""
+        return self.low_end if self.low_end is not None else self.value - self.ci95
+
+    @property
+    def upper(self) -> float:
+        """The interval's upper end, which a gate reads."""
+        return self.high_end if self.high_end is not None else self.value + self.ci95
+
+    @property
     def resolved(self) -> bool:
-        return abs(self.value) > self.ci95
+        return self.lower > 0 or self.upper < 0
 
     def as_dict(self) -> dict:
         shown = {
@@ -1445,6 +1544,9 @@ class Difference:
         }
         if self.ci95_rule is not None:
             shown["ci95_rule"] = self.ci95_rule
+        if self.low_end is not None or self.high_end is not None:
+            shown["low"] = round(self.lower, 6)
+            shown["high"] = round(self.upper, 6)
         return shown
 
 
@@ -1481,14 +1583,27 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     """`a - b` over per-example outcomes on the *same* prompts.
 
     Both sides answer the same held-out examples, so the samples are paired and
-    only the examples where they disagree carry information -- the McNemar
-    standard error, `sqrt(discordant)/n`. This is not a refinement for its own
-    sake: on the measured 0.9094-against-0.8906 comparison at n=640 the unpaired
-    interval is ±0.0329 and the paired one is ±0.0162, so the unpaired form
-    reports the effect this tool exists to measure as unresolved and the paired
-    one resolves it.
+    only the examples where they disagree carry information. This is not a
+    refinement for its own sake: on the measured 0.9094-against-0.8906 comparison
+    at n=640 the unpaired interval is ±0.0329 and the paired one is ±0.0162, so the
+    unpaired form reports the effect this tool exists to measure as unresolved and
+    the paired one resolves it.
 
-    The half-width is never below `RULE_OF_THREE / n`; see the comment in the body.
+    The interval is Tango's score interval (`tango_interval`), and it is not
+    symmetric: a gate reads its ends, `lower` and `upper`. It replaced McNemar's
+    `1.96*sqrt(discordant)/n` around the difference, with the rule of three, `3/n`,
+    as its floor. That width comes from the observed discordant count, which is
+    small exactly when a positive gate's verdict turns on it, and its floor was a
+    one-sided 95 % bound in a two-sided 95 % interval: with the true cost at the
+    threshold and the candidate winning no row, it passed up to 12.3 % of gates at
+    0.01 and 11.6 % at 0.02 on 300 to 1000 rows, where the score interval passed at
+    most 2.6 %, about its nominal 2.5 % (computed exactly in `tests/test_metrics.py`).
+    Whether the interval holds zero is McNemar's test either way, so a gate at 0, and
+    whether a difference is resolved, are as before -- except on one to three rows
+    that all favour the candidate, where the old width was capped at 1 and its upper
+    end sat exactly on 0, passing a gate at 0 that this interval does not. `ci95` is
+    the larger of the interval's two sides, so `value ± ci95` never reads narrower
+    than the interval.
     """
     if len(a) != len(b):
         raise ValueError(f"{len(a)} outcomes against {len(b)}: not the same examples")
@@ -1499,58 +1614,59 @@ def paired_difference(a: Sequence[bool], b: Sequence[bool]) -> Difference:
     b_only = sum(1 for x, y in zip(a, b, strict=True) if y and not x)
     discordant = a_only + b_only
     value = (a_only - b_only) / n
-    # The McNemar width is zero when no pair is discordant, and one agreeing row
-    # then read as a cost of 0.0000 ±0.0000 that passed `--max-conversion-cost 0`
-    # (audit 2026-12-17 #3). The difference can be no larger than the share of
-    # discordant pairs, |a_only - b_only| <= discordant, and with none of n
-    # discordant the 95 % upper bound on that share is the rule of three, 3/n
-    # (Hanley and Lippman-Hand, "If nothing goes wrong, is everything all
-    # right?", JAMA 1983;249:1743-1745). It sits above the exact one-sided
-    # bound, 1 - 0.05^(1/n) <= ln(20)/n = 2.996/n, at every n. So the half-width
-    # is never below 3/n. With one or two discordant pairs the McNemar width
-    # (1.96/n and 2.77/n) is below it as well, and a sample that saw a
-    # disagreement must not read surer than one that saw none, so 3/n stands
-    # there too: that is a consequence of the floor, not a separate coverage
-    # result. From three on, 1.96*sqrt(3)/n = 3.39/n > 3/n and the McNemar
-    # width is reported as before. Never above 1, the largest difference two
-    # proportions can have: wider says nothing more, and a 3.0 at n=1 read a
-    # threshold of 2 as unresolvable.
-    mcnemar = Z95 * math.sqrt(discordant) / n
-    floor = RULE_OF_THREE / n
-    half = min(max(mcnemar, floor), 1.0)
+    low, high = tango_interval(a_only, b_only, n)
+    # The ends are found by bisection; the value is exact, and the interval holds it.
+    low, high = min(low, value), max(high, value)
+    half = max(high - value, value - low)
     rule = (
-        "McNemar: 1.96*sqrt(discordant)/n"
-        if mcnemar >= floor
-        else "rule of three: 3/n, the 95 % upper bound on the share of discordant pairs when "
-        "none of n is discordant, which bounds the difference; the McNemar width at one or two "
-        "discordant pairs is narrower, and is not used"
+        "Tango's score interval for a paired difference (Stat Med 1998;17:891-908): its ends, "
+        "not value ± ci95, are what a gate reads; ci95 is the larger side"
     )
-    if half < max(mcnemar, floor):
-        rule += "; capped at 1, the largest difference two proportions can have"
+    shown = f"[{low:+.4f}, {high:+.4f}]"
     if discordant == 0:
         detail = (
             f"the two sides agreed on all {n} examples: the observed difference is zero, and "
-            f"at n={n} that bounds it only to ±{half:.4f} (rule of three, 3/n, at most 1)"
+            f"at n={n} that bounds it only to {shown}"
         )
     else:
-        detail = (
-            f"{_difference_detail(value, half, n)} " f"({discordant} of {n} examples discordant)"
+        verdict = (
+            f"difference {value:+.4f} lies outside zero"
+            if low > 0 or high < 0
+            else f"the sample does not resolve this difference: {value:+.4f}"
         )
+        detail = f"{verdict}, 95 % interval {shown} ({discordant} of {n} examples discordant)"
     return Difference(
         value=value,
         ci95=half,
         n_a=n,
         n_b=n,
         detail=detail,
-        method="paired (McNemar)",
+        method="paired (Tango score)",
         discordant=discordant,
         ci95_rule=rule,
+        low_end=low,
+        high_end=high,
     )
 
 
 # How a resolved conversion cost begins in a manifest's limitations; the summaries print these
 # first, marked, instead of among the notes.
 COST_RESOLVED = "conversion cost resolved"
+
+
+def interval_text(entry: Mapping[str, Any], *, negated: bool = False) -> str | None:
+    """`[low, high]` from an entry that carries an interval's ends (`Difference.as_dict` of a
+    paired difference), or None. A paired interval is not symmetric, so `value ± ci95` is not
+    the interval its verdict was read from. `negated` gives the interval of minus the value,
+    for a line that states the value's magnitude the other way round."""
+    low, high = entry.get("low"), entry.get("high")
+    if isinstance(low, int | float) and isinstance(high, int | float):
+        if isinstance(low, bool) or isinstance(high, bool):
+            return None
+        if negated:
+            low, high = -high, -low
+        return f"[{low:+.4f}, {high:+.4f}]"
+    return None
 
 
 def resolved_cost_limitation(
@@ -1568,7 +1684,8 @@ def resolved_cost_limitation(
     discordant = f", {cost.discordant} discordant" if cost.discordant is not None else ""
     return (
         f"{COST_RESOLVED}: {candidate} loses {cost.value:.4f} of {metric} "
-        f"(±{cost.ci95:.4f} at 95 %, n={cost.n_a}{discordant}){where} — not a drop-in "
+        f"(95 % interval [{cost.lower:+.4f}, {cost.upper:+.4f}], n={cost.n_a}{discordant}){where}"
+        " — not a drop-in "
         "replacement"
     )
 
@@ -1698,10 +1815,15 @@ def score(targets: Sequence[ToolCall], outputs: Sequence[str]) -> QualityMetrics
     `could not check` rather than a fabricated number.
     """
     _require_alignment(targets, outputs)
-    return score_parsed(targets, [parse_call(text) for text in outputs])
+    return score_parsed(targets, [parse_call(text) for text in outputs], lists_as_text=True)
 
 
-def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None]) -> QualityMetrics:
+def score_parsed(
+    targets: Sequence[ToolCall],
+    parsed: Sequence[ToolCall | None],
+    *,
+    lists_as_text: bool = False,
+) -> QualityMetrics:
     """The same scoring rule, over calls somebody else parsed.
 
     `score` reaches here after parsing text with `parse_call`; the tool path
@@ -1714,14 +1836,17 @@ def score_parsed(targets: Sequence[ToolCall], parsed: Sequence[ToolCall | None])
     litetune's parser found none; on the tool path the model answered without
     calling anything, called more than once, or the runtime gave no reply. It
     is a wrong answer rather than a missing one; the tool path counts the
-    reasons apart.
+    reasons apart. `lists_as_text` is the text path's: see `_same_value`.
     """
     n = _require_alignment(targets, parsed)
     parsed = list(parsed)
     n_parsed = sum(p is not None for p in parsed)
     name_hits = [p is not None and p.name == t.name for p, t in zip(parsed, targets, strict=True)]
     n_name = sum(name_hits)
-    correct = [p is not None and same_answer(p, t) for p, t in zip(parsed, targets, strict=True)]
+    correct = [
+        p is not None and same_answer(p, t, lists_as_text=lists_as_text)
+        for p, t in zip(parsed, targets, strict=True)
+    ]
     n_exact = sum(correct)
 
     if n_name:

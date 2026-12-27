@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from conftest import FakeBackend, buildable_here, mark_provisioned
 
-from litetune import cli, envs, onnx_convert, onnx_verify
+from litetune import cli, envs, llm_audio, onnx_convert, onnx_verify
 from litetune import verify as verify_module
 from litetune.evaluate import DARWIN_EVIDENCE, LINUX_VULKAN_PACKAGES, DecodeConfig, Generation
 from litetune.events import EventStream
@@ -39,9 +39,11 @@ GEMMA_SEARCH = {"do_sample": True, "top_k": 64, "top_p": 0.95, "repetition_penal
 # A user turn as both fakes render it, and the ids both encode it to.
 _RENDER = """
 def content_text(content):
-    # A turn with a picture: its placeholder, then the text.
+    # A turn with a picture: its placeholder, then the text; with a clip, the text and then its
+    # placeholder.
     if isinstance(content, list):
-        return " " + " ".join("<image>" if p["type"] == "image" else p["text"] for p in content)
+        names = {"image": "<image>", "audio": "<audio>"}
+        return " " + " ".join(names.get(p["type"]) or p["text"] for p in content)
     return content
 
 
@@ -50,8 +52,9 @@ def render_text(content):
 
 
 def encode_text(text):
-    # The placeholder alone is one id of its own, as a special token is.
-    return [396 if word == "<image>" else len(word) for word in text.split()]
+    # Each placeholder alone is one id of its own, as a special token is.
+    special = {"<image>": 396, "<audio>": 397}
+    return [special.get(word, len(word)) for word in text.split()]
 """
 
 _FAKE_OG = (
@@ -132,6 +135,16 @@ class Images:
         return list(paths)
 
 
+# A clip, likewise: `<audio>` (id 397) between `<|audio_start|>` and `<|audio_end|>` (ids 15
+# and 13); FAKE_OG_WRAP writes `<nl>` (id 4) on both sides of a clip or a picture, as
+# onnxruntime-genai's Gemma 4 processor writes "\n\n" (gemma4_multimodal_processor.cpp:219).
+class Audios:
+    @staticmethod
+    def open(*paths):
+        _log({"call": "Audios.open", "paths": list(paths)})
+        return list(paths)
+
+
 class _Tensor:
     def __init__(self, ids):
         self.ids = ids
@@ -143,10 +156,13 @@ class _Tensor:
 
 
 class _Processor:
-    def __call__(self, text, images=None):
+    def __call__(self, text, images=None, audios=None):
         n = int(os.environ.get("FAKE_OG_IMAGE_TOKENS", "4"))
-        picture = "<|image_start|> " + "<image> " * n + "<|image_end|>"
-        ids = encode_text(text.replace("<image>", picture))
+        wrap = "<nl> " if os.environ.get("FAKE_OG_WRAP") else ""
+        picture = wrap + "<|image_start|> " + "<image> " * n + "<|image_end|> " + wrap
+        clip = wrap + "<|audio_start|> " + "<audio> " * n + "<|audio_end|> " + wrap
+        _log({"call": "processor", "images": images is not None, "audios": audios is not None})
+        ids = encode_text(text.replace("<image>", picture).replace("<audio>", clip))
         if os.environ.get("FAKE_OG_PROCESSOR_BOS"):
             ids = [2] + ids
         return {"input_ids": _Tensor(ids)}
@@ -322,6 +338,18 @@ def _calls(tmp_path: Path) -> list[dict[str, Any]]:
     return [e for e in _og_log(tmp_path) if "call" in e]
 
 
+# The checkpoint each family's folder is taken to be built from: the size verify checks the
+# reference against (`verify._onnx_comparable`).
+FOLDER_IDENTITY = {
+    "gemma-3-text": "gemma-3-270m-it",
+    "qwen-3.5": "Qwen3.5-4B",
+    "functiongemma": "functiongemma-270m-it",
+    "lfm2.5-vl": "LFM2.5-VL-450M",
+}
+# gemma-3-270m's shapes, as its config.json gives them.
+GEMMA_270M_CONFIG = {"model_type": "gemma3_text", "hidden_size": 640, "num_hidden_layers": 18}
+
+
 def _folder(
     tmp_path: Path,
     report: bool = True,
@@ -331,6 +359,7 @@ def _folder(
     provider: str = "cpu",
     options: Any = None,
     processor: dict[str, Any] | None = None,
+    identity: str | None = None,
 ) -> Path:
     """A folder as `convert onnx` publishes one; genai_config.json names `provider` as the
     builder's `-e` does (none for the CPU), or `options` verbatim. With `processor`, an
@@ -371,7 +400,7 @@ def _folder(
         written = OnnxFolderReport(
             recipe="fp32",
             family=family,
-            identity="gemma-3-270m-it",
+            identity=identity or FOLDER_IDENTITY.get(family, "gemma-3-270m-it"),
             prompt_mode="runtime_rendered",
             outcome="passed",
             checks=(),
@@ -394,7 +423,7 @@ def _folder(
 def _reference(tmp_path: Path, eos: Any = (1, EOS), **record: Any) -> Path:
     ref = tmp_path / "ref"
     ref.mkdir(exist_ok=True)
-    (ref / "config.json").write_text(json.dumps({"model_type": "gemma3_text"}), encoding="utf-8")
+    (ref / "config.json").write_text(json.dumps(GEMMA_270M_CONFIG), encoding="utf-8")
     if eos is not None:
         (ref / "generation_config.json").write_text(
             json.dumps({"eos_token_id": list(eos)}), encoding="utf-8"
@@ -611,11 +640,21 @@ def test_a_candidate_that_is_not_greedy_cannot_be_built():
         onnx_verify.OnnxTextBackend(folder=Path("f"), decode=DecodeConfig(temperature=0.7))
 
 
-def test_the_rendering_check_takes_no_audio():
-    with pytest.raises(ValueError, match="no audio"):
+def test_the_rendering_check_takes_audio_only_with_the_trained_template_and_tools_beside_it():
+    clip = ({"path": "a", "sha256": "b"},)
+    with pytest.raises(ValueError, match="template"):
+        onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", audio=clip)
+    with pytest.raises(ValueError, match="pictures or audio clips, not both"):
         onnx_verify.OnnxRenderingProbe(
-            model=Path("f"), reference="r", audio=({"path": "a", "sha256": "b"},)
+            model=Path("f"),
+            reference="r",
+            audio=clip,
+            images=({"path": "p", "sha256": "s"},),
+            template="t",
         )
+    onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", audio=clip, template="t")
+    # Declarations are rendered beside the one message (the tool path), as on a text folder.
+    onnx_verify.OnnxRenderingProbe(model=Path("f"), reference="r", declarations=[{}])
 
 
 def test_the_rendering_check_renders_pictures_only_with_the_trained_template():
@@ -700,7 +739,15 @@ def _qwen35_reference(tmp_path: Path, added: list[dict[str, Any]]) -> Path:
     """A Qwen3.5-4B `tune` wrote: its config.json names <|endoftext|> alone as its end."""
     ref = _reference(tmp_path, eos=None, base_model="Qwen/Qwen3.5-4B", enable_thinking=False)
     (ref / "config.json").write_text(
-        json.dumps({"model_type": "qwen3_5_text", "eos_token_id": 248044}), encoding="utf-8"
+        json.dumps(
+            {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 2560,
+                "num_hidden_layers": 32,
+                "eos_token_id": 248044,
+            }
+        ),
+        encoding="utf-8",
     )
     (ref / "tokenizer.json").write_text(json.dumps({"added_tokens": added}), encoding="utf-8")
     return ref
@@ -987,6 +1034,63 @@ def test_a_folder_built_from_another_family_than_the_reference_is_not_compared(t
     assert "qwen-2.5" in _detail(result, "comparable measurement")
 
 
+def test_a_folder_built_from_another_size_of_the_family_is_not_compared(tmp_path):
+    # Built from gemma-3-270m-it; the reference is a gemma-3-1b-it fine-tune.
+    reference = _reference(tmp_path, base_model="google/gemma-3-1b-it")
+    config = {"model_type": "gemma3_text", "hidden_size": 1152, "num_hidden_layers": 26}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    request = _request(tmp_path, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(request.model))
+    assert said is not None and "built from gemma-3-270m-it" in said and "1152" in said, said
+
+
+def test_a_local_reference_no_family_rule_claims_is_checked_by_its_config(tmp_path):
+    # A Qwen3-4B fine-tune in a folder whose name and record say nothing of its family.
+    folder = _folder(tmp_path, family="qwen-3", identity="Qwen3-0.6B")
+    reference = tmp_path / "ckpt"
+    reference.mkdir()
+    config = {"model_type": "qwen3", "hidden_size": 2560, "num_hidden_layers": 36}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (reference / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
+    )
+    assert verify_module.models.identify(str(reference)) is None
+    request = _request(tmp_path, model=folder, reference=reference)
+    said = verify_module._onnx_comparable(request, onnx_convert.onnx_folder(folder))
+    assert said is not None and "built from Qwen3-0.6B" in said and "2560" in said, said
+
+
+@pytest.mark.parametrize(
+    "reference, refused",
+    [("google/gemma-3-1b-it", True), ("google/gemma-3-270m-it", False)],
+)
+def test_a_reference_named_by_its_hub_id_is_checked_by_the_size_it_names(
+    tmp_path, monkeypatch, reference, refused
+):
+    monkeypatch.setattr(onnx_verify, "eos_comparison", lambda *a, **k: (None, None))
+    folder = onnx_convert.onnx_folder(_folder(tmp_path))
+    request = _request(tmp_path, model=folder.path, reference=reference)
+    said = verify_module._onnx_comparable(request, folder)
+    assert (said is not None) is refused, said
+    if refused:
+        assert "it is gemma-3-1b, where the folder is gemma-3-270m" in said
+
+
+def test_a_functiongemma_folder_against_its_bare_checkpoint_reads_functiongemma_calls(tmp_path):
+    # `convert onnx --base-model google/functiongemma-270m-it` of a checkpoint whose config.json
+    # says only gemma3_text: its family is the one convert recorded, calls and all.
+    folder = _folder(tmp_path, family="functiongemma", identity="google/functiongemma-270m-it")
+    reference = str(_unrecorded_reference(tmp_path))
+    request = _request(
+        tmp_path, model=folder, reference=reference, declarations=tmp_path / "tools.json"
+    )
+    assert verify_module._tools_model(request) == "google/functiongemma-270m-it"
+    assert verify_module._onnx_refusal(request, onnx_convert.onnx_folder(folder)) is None
+    pair = verify_module._onnx_backends(request, None, DECLARATIONS)
+    assert isinstance(pair.candidate, onnx_verify.OnnxToolPathBackend)
+    assert pair.candidate.wire == "functiongemma"
+
+
 def _unrecorded_reference(tmp_path: Path, hidden_size: int = 640, layers: int = 18) -> Path:
     """A local Gemma 3 checkpoint with no litetune.json: its config.json says `gemma3_text`,
     which FunctionGemma shares, so `models.identify` calls it gemma3-text-unidentified."""
@@ -1110,15 +1214,16 @@ def test_a_split_with_audio_clips_is_refused(tmp_path):
         + "\n",
         encoding="utf-8",
     )
-    # No ONNX folder is built from Gemma 4 (`convert onnx` takes Gemma 3, Qwen 3 and Qwen 2.5);
-    # one that said so would still be refused for the clips.
+    # A Gemma 4 E2B folder without the speech model mobius writes is refused for the clips.
     reference = _reference(tmp_path, base_model="google/gemma-4-E2B-it")
     folder = _folder(tmp_path, family="gemma-4-e2b")
     result = run_verify(
         _request(tmp_path, model=folder, data=data, reference=reference), EventStream()
     )
     assert result.status is Status.FAILED_HARNESS
-    assert _detail(result, "candidate") == verify_module.ONNX_AUDIO
+    assert _detail(result, "candidate") == onnx_verify.AUDIO_REFUSAL.format(
+        why="has no speech model (its genai_config.json names none)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2281,6 +2386,10 @@ def _vl_reference(tmp_path: Path) -> Path:
     from litetune.llm_images import processor_digests
 
     reference = _vl_checkpoint(tmp_path)
+    # LFM2.5-VL-450M's shapes, which its folder is checked against.
+    shapes = {"hidden_size": 1024, "num_hidden_layers": 16}
+    config = {"model_type": "lfm2_vl", "text_config": shapes}
+    (reference / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (reference / "generation_config.json").write_text(
         json.dumps({"eos_token_id": [1, EOS]}), encoding="utf-8"
     )
@@ -2912,3 +3021,333 @@ def test_a_tool_path_run_records_no_unconsumed_stop_token_for_an_onnx_folder(tmp
     said = result.manifest["limitations"]
     assert any("did not report which onnxruntime-genai" in t for t in said)
     assert result.manifest["tool_path"]["default_established_on"] is None
+
+
+# ---------------------------------------------------------------------------
+# Folders mobius built (`onnx_mobius`): Gemma 4 and Nemotron 3.5 Bolt
+# ---------------------------------------------------------------------------
+
+BOLT_FAMILY = "nemotron-3.5-bolt-e2b"
+
+
+def _mobius_folder(tmp_path: Path, takes_audio: bool = True, soft_tokens: int = 280) -> Path:
+    from test_onnx_convert import FEATURE_EXTRACTOR, write_mobius_folder
+
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir(parents=True)
+    config: dict[str, Any] = {"vision_config": {}, "audio_config": {} if takes_audio else None}
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (checkpoint / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": FEATURE_EXTRACTOR}), encoding="utf-8"
+    )
+    folder = tmp_path / "mobius"
+    folder.mkdir()
+    write_mobius_folder(folder, checkpoint, "cpu", soft_tokens)
+    return folder
+
+
+def test_a_mobius_folder_is_taken_for_pictures_when_its_processor_gives_the_trained_budget(
+    tmp_path,
+):
+    assert onnx_verify.picture_refusal(_mobius_folder(tmp_path), BOLT_FAMILY) is None
+    other = _mobius_folder(tmp_path / "x", soft_tokens=70)
+    said = onnx_verify.picture_refusal(other, BOLT_FAMILY) or ""
+    assert "[16, 70, 3]" in said and "Convert the checkpoint again" in said
+    # The builder's check is not asked of it: Bolt has no PICTURE_SIZES entry.
+    assert BOLT_FAMILY not in onnx_convert.PICTURE_SIZES
+
+
+def test_a_mobius_folder_naming_another_picture_processor_is_refused(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
+    config["model"]["vision"]["config_filename"] = "processor_config.json"
+    (folder / GENAI_CONFIG).write_text(json.dumps(config), encoding="utf-8")
+    said = onnx_verify.picture_refusal(folder, BOLT_FAMILY) or ""
+    assert "no vision model reading image_processor.json" in said
+
+
+def test_a_mobius_folder_is_taken_for_audio_when_its_features_are_the_reference_s(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    reference = tmp_path / "ckpt"
+    assert onnx_verify.audio_refusal(folder, BOLT_FAMILY, str(reference)) is None
+    processor = json.loads((reference / "processor_config.json").read_text(encoding="utf-8"))
+    processor["feature_extractor"]["feature_size"] = 80
+    (reference / "processor_config.json").write_text(json.dumps(processor), encoding="utf-8")
+    said = onnx_verify.audio_refusal(folder, BOLT_FAMILY, str(reference)) or ""
+    assert "feature_size 128 (the checkpoint's: 80)" in said
+
+
+def test_audio_is_refused_on_a_folder_whose_family_has_no_onnx_audio_path(tmp_path):
+    folder = _mobius_folder(tmp_path)
+    said = onnx_verify.audio_refusal(folder, "gemma-3-text", str(tmp_path / "ckpt"))
+    assert said == onnx_verify.AUDIO_REFUSAL.format(
+        why="is of gemma-3-text, for which `convert onnx` builds no audio model"
+    )
+    said = onnx_verify.audio_refusal(folder, "gemma-4-31b", str(tmp_path / "ckpt")) or ""
+    assert "is of gemma-4-31b" in said
+
+
+def _clips(tmp_path: Path, n: int = 2) -> list[dict[str, str]]:
+    out = []
+    for i in range(n):
+        path = tmp_path / "clips" / f"{i}.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"clip {i}".encode())
+        out.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    return out
+
+
+def _trained(media: str, form: tuple[str, str] | None) -> onnx_verify.TrainedIds:
+    return onnx_verify.TrainedIds(
+        reference="ref",
+        env=envs.TRAIN_AUDIO,
+        template="the trained template",
+        media=media,  # type: ignore[arg-type]
+        form=form,
+    )
+
+
+def _audio_backend(folder: Path, clips, trained: onnx_verify.TrainedIds | None):
+    return onnx_verify.OnnxTextBackend(
+        folder=folder,
+        decode=DecodeConfig(max_tokens=8),
+        audios=tuple(clips),
+        audio_token="<audio>",
+        reference_audio_around=(15, 397, 13),
+        trained_ids=trained,
+    )
+
+
+def test_an_audio_row_goes_through_the_folders_processor_held_to_the_declared_wrap(
+    runs, tmp_path, monkeypatch
+):
+    # The fake tokenizers split on spaces, so the declared wrap carries one after it.
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    folder = _mobius_folder(tmp_path)
+    clips = _clips(tmp_path)
+    backend = _audio_backend(folder, clips, _trained("audio", ("<audio>", "<nl> <audio> <nl> ")))
+    out = backend.generate(["which word", "which digit"])
+    assert [g.text for g in out] == ["t10.<end_of_turn>"] * 2, out
+    calls = _calls(tmp_path)
+    assert [c["paths"] for c in calls if c["call"] == "Audios.open"] == [[c["path"]] for c in clips]
+    assert all(c["audios"] and not c["images"] for c in calls if c["call"] == "processor")
+    # The reference's ids were read in its own environment, before the runtime ran.
+    assert [r[0] for r in runs][:2] == ["train-audio", "onnx-runtime"]
+    rows = backend.describe()["per_row"]
+    assert [r["audio_tokens"] for r in rows] == [4, 4]
+    assert backend.describe()["audio_tokens"] == [4, 4]
+
+
+def test_an_audio_row_whose_wrap_is_not_declared_is_not_measured(runs, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    backend = _audio_backend(_mobius_folder(tmp_path), _clips(tmp_path), _trained("audio", None))
+    out = backend.generate(["which word", "which digit"])
+    assert all(g.harness_error and "around its clip" in g.harness_error for g in out), out
+
+
+def test_a_picture_row_the_runtime_wraps_otherwise_than_training_is_not_measured(
+    runs, tmp_path, monkeypatch
+):
+    # Pictures declare no wrap: the folder's template is to make the runtime's the trained ids.
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_mobius_folder(tmp_path),
+        decode=DecodeConfig(max_tokens=8),
+        images=tuple(_pictures(tmp_path)),
+        image_token="<image>",
+        vision_tokens=4,
+        reference_around=REFERENCE_AROUND,
+        trained_ids=_trained("picture", None),
+    )
+    out = backend.generate(["which bean", "which leaf"])
+    assert all(g.harness_error and "around its picture" in g.harness_error for g in out), out
+    monkeypatch.delenv("FAKE_OG_WRAP")
+    out = backend.generate(["which bean", "which leaf"])
+    assert all(g.ok for g in out), out
+
+
+def test_an_onnx_candidate_takes_pictures_or_clips_not_both(tmp_path):
+    with pytest.raises(ValueError, match="not both"):
+        onnx_verify.OnnxTextBackend(
+            folder=tmp_path,
+            images=tuple(_pictures(tmp_path)),
+            image_token="<image>",
+            vision_tokens=4,
+            reference_around=REFERENCE_AROUND,
+            audios=tuple(_clips(tmp_path)),
+            audio_token="<audio>",
+            reference_audio_around=(15, 397, 13),
+        )
+    with pytest.raises(ValueError, match="placeholder and the ids around it"):
+        onnx_verify.OnnxTextBackend(folder=tmp_path, audios=tuple(_clips(tmp_path)))
+
+
+def test_the_audio_limitation_names_the_runtime_s_wrap_for_a_mobius_family():
+    said = onnx_verify.audio_compared(BOLT_FAMILY)
+    assert "'\\n\\n' before and '\\n\\n' after" in said
+    assert "gemma4_multimodal_processor.cpp:219" in said
+
+
+def test_a_folder_without_its_convert_json_is_read_as_the_reference_s_family(tmp_path):
+    # The audio limitation, as the refusals before it, names the wrap of the family the folder
+    # is taken for, not none.
+    from litetune import onnx_convert
+
+    folder = _mobius_folder(tmp_path)
+    (folder / "convert.json").unlink(missing_ok=True)
+    onnx = onnx_convert.onnx_folder(folder)
+    assert onnx is not None and onnx.family is None
+    reference = _reference(tmp_path, base_model="nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    request = _request(tmp_path, model=folder, reference=reference)
+    family = verify_module._onnx_family(onnx, request)
+    assert family == BOLT_FAMILY
+    assert "'\\n\\n' before and '\\n\\n' after" in onnx_verify.audio_compared(family)
+
+
+def test_a_mobius_folder_s_ids_are_held_to_the_reference_s_with_only_the_audio_wrap_declared(
+    tmp_path,
+):
+    reference = _reference(tmp_path, base_model="nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16")
+    request = _request(tmp_path, reference=reference)
+    audio = verify_module.AudioInputs(
+        clips=tuple(_clips(tmp_path)),
+        template="audio template",
+        template_sha256="a",
+        tokens_differ=0,
+    )
+    pictures = verify_module.PictureInputs(
+        images=tuple(_pictures(tmp_path)),
+        template="picture template",
+        vision_tokens=280,
+        template_sha256="p",
+    )
+    heard = verify_module._trained_ids(request, None, audio, envs.TRAIN_AUDIO)
+    assert heard == onnx_verify.TrainedIds(
+        reference=str(reference),
+        env=envs.TRAIN_AUDIO,
+        template="audio template",
+        media="audio",
+        form=("<|audio|>", "\n\n<|audio|>\n\n"),
+    )
+    seen = verify_module._trained_ids(request, pictures, None, envs.TRAIN_VISION)
+    assert seen is not None and seen.media == "picture" and seen.form is None
+    assert seen.template == "picture template"
+    assert verify_module._trained_ids(request, None, None, envs.TRAIN) is None
+    # A family the builder builds keeps its processor held to the folder's own rendering.
+    (tmp_path / "lfm").mkdir()
+    lfm = _reference(tmp_path / "lfm", base_model="LiquidAI/LFM2.5-VL-450M")
+    other = _request(tmp_path / "lfm", reference=lfm)
+    assert verify_module._trained_ids(other, pictures, None, envs.TRAIN_VISION) is None
+    # And the rendering check's reference writes the folder's bare picture part.
+    assert verify_module._own_image_form(request, pictures) == ("\n\n<|image|>\n\n", "<|image|>")
+
+
+def test_a_clip_that_is_not_the_splits_is_not_sent(runs, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_OG_WRAP", "1")
+    clips = _clips(tmp_path)
+    clips[1] = {**clips[1], "sha256": "0" * 64}
+    backend = _audio_backend(
+        _mobius_folder(tmp_path), clips, _trained("audio", ("<audio>", "<nl> <audio> <nl> "))
+    )
+    out = backend.generate(["which word", "which digit"])
+    assert out[0].harness_error is None
+    assert "not the one the split names" in (out[1].harness_error or "")
+    assert [c["paths"] for c in _calls(tmp_path) if c["call"] == "Audios.open"] == [
+        [clips[0]["path"]]
+    ]
+
+
+def test_a_mobius_picture_given_fewer_soft_tokens_than_its_budget_is_not_unlike_training(
+    runs, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "3")
+    backend = onnx_verify.OnnxTextBackend(
+        folder=_mobius_folder(tmp_path),
+        decode=DecodeConfig(max_tokens=8),
+        images=tuple(_pictures(tmp_path)),
+        image_token="<image>",
+        vision_tokens=4,
+        reference_around=REFERENCE_AROUND,
+        trained_ids=_trained("picture", None),
+    )
+    backend.generate(["which bean", "which leaf"])
+    assert backend.describe()["image_tokens_unlike_training"] == []
+    said = onnx_verify.limitations(backend)
+    assert not any("pictures more soft tokens" in t for t in said)
+    assert any("at most 4 soft tokens" in t and "not compared" in t for t in said)
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "5")
+    backend.generate(["which bean", "which leaf"])
+    assert backend.describe()["image_tokens_unlike_training"] == [0, 1]
+    assert any("more soft tokens than the 4 at most" in t for t in onnx_verify.limitations(backend))
+
+
+def _audio_reference(tmp_path: Path, names: tuple[str, str, str]) -> Path:
+    """A Gemma 4 checkpoint `tune` trained on audio rows, whose processor_config.json computes
+    the features the mobius folder's does and whose tokenizer.json names `names`."""
+    from llm_audio_fixtures import write_audio_checkpoint
+    from test_onnx_convert import FEATURE_EXTRACTOR
+
+    from litetune.llm_images import processor_digests
+
+    reference = write_audio_checkpoint(tmp_path / "tuned" / "model")
+    (reference / "config.json").write_text(
+        json.dumps({"vision_config": {}, "audio_config": {}}), encoding="utf-8"
+    )
+    (reference / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": FEATURE_EXTRACTOR}), encoding="utf-8"
+    )
+    _reference_tokenizer(reference, names, (255999, 258881, 258882))
+    sidecar = json.loads((reference / "litetune.json").read_text(encoding="utf-8"))
+    sidecar["audio"]["processor_sha256"] = processor_digests(reference)
+    (reference / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    return reference
+
+
+def _audio_onnx_request(
+    tmp_path: Path, names: tuple[str, str, str], provider: str = "cpu", **kwargs: Any
+) -> VerifyRequest:
+    from test_llm_audio_verify import _split as audio_split
+    from test_onnx_convert import write_mobius_folder
+
+    reference = _audio_reference(tmp_path, names)
+    folder = tmp_path / "mobius"
+    folder.mkdir()
+    write_mobius_folder(folder, reference, provider)
+    return _request(
+        tmp_path, model=folder, reference=reference, data=audio_split(tmp_path, n=2), **kwargs
+    )
+
+
+GEMMA4_AUDIO_NAMES = (llm_audio.START_OF_AUDIO, llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+
+
+def test_verify_refuses_audio_where_the_references_audio_markers_cannot_be_read(tmp_path):
+    # The folder's processor is held to the reference's ids around each clip: a reference whose
+    # tokenizer.json does not name Gemma 4's audio markers gives none to hold it to.
+    names = ("<|image_start|>", llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+    request = _audio_onnx_request(tmp_path, names)
+    assert onnx_verify.audio_refusal(Path(request.model), "gemma-4-e2b", request.reference) is None
+    result = run_verify(request, EventStream())
+    assert result.status is Status.FAILED_HARNESS
+    assert f"does not name {llm_audio.START_OF_AUDIO}" in _detail(result, "candidate")
+
+
+def test_an_onnx_folder_is_not_held_to_litert_lms_cpu_audio_backend(tmp_path, monkeypatch):
+    from llm_image_fixtures import pin_template
+
+    pin_template(monkeypatch)
+    request = _audio_onnx_request(tmp_path, GEMMA4_AUDIO_NAMES, "webgpu", backend="gpu")
+    rendered = PromptMode.RUNTIME_RENDERED
+    pair = BackendPair(
+        candidate=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+        reference=FakeBackend(texts=["yes", "no"], prompt_mode=rendered),
+    )
+    result = run_verify(request, EventStream(echo_json=False), backends=pair)
+    # The folder runs its audio model on the provider it was built for; the LiteRT-LM rule
+    # that refuses a non-CPU backend for clips is not its.
+    audio = next(c for c in result.manifest["checks"] if c["name"] == verify_module.AUDIO_CHECK)
+    assert audio["outcome"] == "passed", audio
+    assert "pass --backend cpu" not in json.dumps(result.manifest["checks"])
+    # Its audio model runs on the folder's provider, not on LiteRT-LM's CPU audio backend.
+    assert audio["observed"]["audio_backend"] == "webgpu", audio

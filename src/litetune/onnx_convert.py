@@ -68,15 +68,27 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath, PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict
+from typing import TYPE_CHECKING, Any, Final, NoReturn, NotRequired, TypedDict
 
-from litetune import envs, int4_gptq, int4_onnx, int4_tune, models, onnx_templates, owned
+from litetune import (
+    envs,
+    int4_gptq,
+    int4_onnx,
+    int4_resume,
+    int4_tune,
+    llm_images,
+    models,
+    onnx_mobius,
+    onnx_templates,
+    owned,
+)
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
+from litetune.onnx_mobius import BuilderPath, Exporter, MobiusPath
 from litetune.onnx_own_layout import (
     EMBED_WEIGHT,
     EMBEDDINGS_GRAPH,
@@ -108,6 +120,9 @@ GENAI_CONFIG: Final = "genai_config.json"
 TOKENIZER_CONFIG: Final = "tokenizer_config.json"
 BUILDER_MODULE: Final = "onnxruntime_genai.models.builder"
 PROBE_SCRIPT_NAME: Final = "onnx_probe.py"
+QUANTIZE_SCRIPT_NAME: Final = "onnx_quantize.py"
+MEDIA_SCRIPT_NAME: Final = "onnx_media.py"
+GRAPH_NAMES_SCRIPT_NAME: Final = "onnx_graph_names.py"
 # The execution providers `convert onnx` builds for, in the order it builds them: onnxruntime's
 # CPU, CUDA, and WebGPU (`-e cpu`, `-e cuda`, `-e webgpu`). The builder also targets dml and
 # NvTensorRtRtx (builder.py:991-996 in onnxruntime-genai 0.20.0); neither has been run here.
@@ -193,6 +208,39 @@ MINICPM5_WORDS: Final = (
 )
 MINICPM5_WORDS_REWRITTEN: Final = MINICPM5_WORDS.replace(r"|\p{N}+|", r"|\p{N}{1,3}|", 1)
 TOKENIZER_REWRITE_FAMILIES: Final = frozenset({"minicpm5"})
+
+# LiquidAI's LFM2 and LFM2.5 tokenizer.json files (LFM2-700M, LFM2.5-230M, LFM2.5-350M,
+# LFM2.5-1.2B, LFM2.5-VL-450M and others; not LFM2.5-2.6B) write their decoder as a Sequence
+# holding one ByteLevel. onnxruntime-genai 0.20.0 hands tokenizer.json to llguidance when an
+# application constrains a reply (`set_guidance`, constrained_logits_processor.cpp:226-280), and
+# llguidance (94fa391, the commit 0.20.0 pins) recognises ByteLevel only as the top-level decoder
+# (parser/src/tokenizer_json.rs:43-72), so the Generator is refused with "can't determine
+# decoder type", naming the Sequence. A Sequence decodes by applying its decoders in order, so
+# one of one decodes as that one alone. Measured 2026-12-26 on LFM2.5-230M and LFM2-700M folders
+# (lora_project/measurements/2026-12-26-onnx-lfm-guidance/): every vocabulary id, 5,000 random id
+# sequences and 20,000 random texts decoded and encoded alike through onnxruntime-genai, and every
+# id and the 5,000 sequences through HF tokenizers. On the LFM2.5-230M folder with the decoder
+# unwrapped, the constrained Generator builds and accepts spaced JSON and a spaced enum value, as
+# Qwen2.5-0.5B's does.
+
+
+def unwrapped_decoder(data: Any) -> dict[str, Any] | None:
+    """`data`, a tokenizer.json, with a decoder that is a Sequence of exactly one ByteLevel
+    replaced by that ByteLevel, or None when its decoder is anything else: the one measured, and
+    the one llguidance reads only at the top level."""
+    if not isinstance(data, dict):
+        return None
+    decoder = data.get("decoder")
+    if not (isinstance(decoder, dict) and decoder.get("type") == "Sequence"):
+        return None
+    inner = decoder.get("decoders")
+    if not (isinstance(inner, list) and len(inner) == 1 and isinstance(inner[0], dict)):
+        return None
+    if inner[0].get("type") != "ByteLevel":
+        return None
+    out = json.loads(json.dumps(data))
+    out["decoder"] = out["decoder"]["decoders"][0]
+    return out
 
 
 def rewritten_pre_tokenizer(data: Any) -> dict[str, Any] | None:
@@ -354,6 +402,8 @@ class Size:
     # nests its decoder's under a key (a vision-language one's `text_config`); `None` for the
     # top level.
     text_config: str | None = None
+    # Which exporter writes the folder: onnxruntime-genai's builder, or mobius (`onnx_mobius`).
+    exporter: Exporter = BuilderPath()
 
 
 # Each claimed by `models.RULES`'s patterns for its family. The shapes are from config.json of:
@@ -366,6 +416,15 @@ class Size:
 # LFM2-2.6B-Exp (2251c86, read 2026-12-13); LFM2-700M's has no layer_types and no
 # intermediate_size, which transformers derives from full_attn_idxs and block_ff_dim. A longer
 # name comes before the shorter one it begins with: the first pattern found wins.
+# What mobius builds into Gemma 4's `embedding/` graph beside the token tables, from the float
+# checkpoint: the per-layer projection, which it quantizes at 8 bits as it does a table, and that
+# projection's norm (`models/gemma4.py:91-96` and `_compute_per_layer_inputs` at
+# `onnx_mobius.MOBIUS_COMMIT`). int4-tuned's GPTQ leaves the projection off its int4 grid and
+# the tuning leaves the norm untuned, since the tuned-weights writer reads the decoder graph only:
+# the student computes the projection from its float weights, where the file's `embedding/`
+# graph computes it from 8-bit ones.
+GEMMA4_EMBEDDING_GRAPH: Final = ("per_layer_model_projection", "per_layer_projection_norm")
+
 SIZES: Final[tuple[Size, ...]] = (
     Size("gemma-3-text", "gemma-3-270m", r"gemma-?3-270m", "gemma3_text", 640, 18),
     Size("gemma-3-text", "gemma-3-1b", r"gemma-?3-1b", "gemma3_text", 1152, 26),
@@ -410,14 +469,70 @@ SIZES: Final[tuple[Size, ...]] = (
     # which the builder routes to its GraniteModel (builder.py:790-791 in onnxruntime-genai
     # 0.20.0).
     Size("granite-4.1", "granite-4.1-3b", r"granite-?4-1-3b", "granite", 2560, 40),
+    # Gemma 4, built by mobius (`onnx_mobius`): `model_type` gemma4, the text tower's shape under
+    # `text_config`, read from config.json of google/gemma-4-E2B-it (4adf1574), -E4B-it and
+    # -31B-it (842da379), nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16 (a72c56a6) and -E4B-BF16
+    # (45cdd367, read 2026-12-24). What each takes is its spec's (`llm_images.GEMMA4_SPECS`),
+    # held to its config.json's `vision_config` and `audio_config` (`onnx_mobius.config_refusal`).
+    Size(
+        "gemma-4-e2b",
+        "gemma-4-E2B",
+        r"gemma-?4-e2b",
+        "gemma4",
+        1536,
+        35,
+        "text_config",
+        MobiusPath(llm_images.GEMMA4_E2B, dense=GEMMA4_EMBEDDING_GRAPH),
+    ),
+    Size(
+        "gemma-4-e4b",
+        "gemma-4-E4B",
+        r"gemma-?4-e4b",
+        "gemma4",
+        2560,
+        42,
+        "text_config",
+        MobiusPath(llm_images.GEMMA4_E4B, dense=GEMMA4_EMBEDDING_GRAPH),
+    ),
+    Size(
+        "gemma-4-31b",
+        "gemma-4-31B",
+        r"gemma-?4-31b",
+        "gemma4",
+        5376,
+        60,
+        "text_config",
+        MobiusPath(llm_images.GEMMA4_31B, dense=GEMMA4_EMBEDDING_GRAPH),
+    ),
+    Size(
+        "nemotron-3.5-bolt-e2b",
+        "NVIDIA-Nemotron-3.5-Bolt-E2B",
+        r"nemotron-?3-5-bolt-e2b",
+        "gemma4",
+        1536,
+        35,
+        "text_config",
+        MobiusPath(llm_images.BOLT_E2B, dense=GEMMA4_EMBEDDING_GRAPH),
+    ),
+    Size(
+        "nemotron-3.5-bolt-e4b",
+        "NVIDIA-Nemotron-3.5-Bolt-E4B",
+        r"nemotron-?3-5-bolt-e4b",
+        "gemma4",
+        2560,
+        42,
+        "text_config",
+        MobiusPath(llm_images.BOLT_E4B, dense=GEMMA4_EMBEDDING_GRAPH),
+    ),
 )
 ACCEPTED: Final = (
     "gemma-3-270m and gemma-3-1b (Gemma 3 text), functiongemma-270m-it, Qwen3-0.6B and Qwen3-1.7B, "
     "Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct, LFM2.5-230M, LFM2.5-350M, "
     "LFM2.5-1.2B-Instruct, LFM2.5-1.2B-Thinking, LFM2.5-1.2B-JP, LFM2.5-1.2B-JP-202606 and "
     "LFM2.5-2.6B, LFM2-700M, LFM2-2.6B and LFM2-2.6B-Exp, Qwen3.5-0.8B, Qwen3.5-2B and "
-    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf, MiniCPM5-1B "
-    "and granite-4.1-3b"
+    "Qwen3.5-4B, LFM2.5-VL-450M, SmolVLM2-500M-Video-Instruct and InternVL3-1B-hf, MiniCPM5-1B, "
+    "granite-4.1-3b, gemma-4-E2B, gemma-4-E4B and gemma-4-31B, and NVIDIA-Nemotron-3.5-Bolt-E2B "
+    "and NVIDIA-Nemotron-3.5-Bolt-E4B"
 )
 # A family named, at a size `SIZES` does not hold.
 FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -435,6 +550,38 @@ FAMILY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
         "granite-4.1": r"granite-?4-1",
     }
 )
+
+# Gemma 4 through mobius: what is measured of each model on this path (MEASUREMENTS.md, "Gemma 4
+# and Nemotron 3.5 Bolt tuned on pictures and audio clips"), by the spec's model.
+_GEMMA4_SECTION: Final = (
+    "MEASUREMENTS.md, Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips"
+)
+_GEMMA4_EVERY_PRECISION: Final = (
+    "tuned on beans pictures and, apart, on Speech Commands clips, 300 held-out rows each: fp32, "
+    "int8 and int4 folders on the CPU and fp16 with CUDA on an NVIDIA A100, on picture and on "
+    "audio rows"
+)
+GEMMA4_MEASURED: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        llm_images.GEMMA4_E2B.model: _GEMMA4_EVERY_PRECISION,
+        llm_images.GEMMA4_E4B.model: _GEMMA4_EVERY_PRECISION,
+        llm_images.BOLT_E2B.model: _GEMMA4_EVERY_PRECISION,
+        llm_images.BOLT_E4B.model: _GEMMA4_EVERY_PRECISION,
+    }
+)
+
+
+def gemma4_measured(model: str) -> str:
+    """What this path measured of a Gemma 4 spec's model (`GEMMA4_MEASURED`)."""
+    built = f"built through mobius {onnx_mobius.MOBIUS_COMMIT[:8]} (onnx_mobius); "
+    said = GEMMA4_MEASURED.get(model)
+    if said is None:
+        return built + f"{model} was not measured through verify on this path"
+    return (
+        built + f"measured through convert onnx and verify ({_GEMMA4_SECTION}): {model} {said}; "
+        "int4-tuned was not measured on this path"
+    )
+
 
 # What was measured for each family on this path.
 FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
@@ -548,20 +695,22 @@ FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
             "on the Mac and fp16 on CUDA gave the reference's text on every row; the one cost "
             "that resolved is int4's on the A100's 0.8B, +0.0267 ±0.0244"
         ),
+        **{spec.family: gemma4_measured(spec.model) for spec in llm_images.GEMMA4_SPECS},
     }
 )
 REFUSED_FAMILIES: Final[Mapping[str, str]] = MappingProxyType(
     {
+        # The Gemma 4 sizes no rule of litetune's claims by name (`models.RULES`' bare
+        # `gemma-4`): gemma-4-26B-A4B and -12B among them.
+        "gemma-4": (
+            "not built through mobius here: the 2026-12-24 spike built Gemma 4 E2B, E4B, 31B and "
+            "Nemotron 3.5 Bolt E2B configs, not 26B-A4B (a mixture of experts) or 12B"
+        ),
         "gemma3-text-unidentified": (
             "config.json says gemma3_text, which FunctionGemma and Gemma 3 share, and nothing "
             "names which this is: pass --base-model"
         ),
     }
-)
-GEMMA4_REFUSAL: Final = (
-    "onnxruntime-genai 0.20.0's builder routes Gemma 4 to a class written for "
-    "gemma-4-26B-A4B, text only (its builder.py, read 2026-12-06); no Gemma 4 checkpoint was "
-    "built here"
 )
 UNKNOWN_FAMILY_REFUSAL: Final = (
     f"no rule of litetune's names this checkpoint's family; convert onnx takes {ACCEPTED}"
@@ -574,7 +723,7 @@ TOOLS_RECORD_REFUSAL: Final = (
 # A family litetune has a rule for (Granite 4.1, say), but not on this path.
 NO_ONNX_RULE_REFUSAL: Final = (
     "litetune has a rule for this family but none on the ONNX path: it has not been built "
-    f"or measured through onnxruntime-genai's builder; convert onnx takes {ACCEPTED}"
+    f"or measured through convert onnx; convert onnx takes {ACCEPTED}"
 )
 
 # The one switch for a platform this path is refused on, by `sys.platform`. Empty: every pin of
@@ -589,9 +738,14 @@ BUILD_CHECK: Final = "onnx build {recipe}"
 PROBE_CHECK: Final = "onnx probe {recipe}"
 TEMPLATE_CHECK: Final = "onnx template {recipe}"
 TOKENIZER_CHECK: Final = "onnx tokenizer {recipe}"
+DECODER_CHECK: Final = "onnx tokenizer decoder {recipe}"
 ENGINE_TEMPLATE_CHECK: Final = "onnx template engine {recipe}"
 FOLDER_CHECK: Final = "onnx folder {recipe}"
 PICTURE_CHECK: Final = "onnx pictures {recipe}"
+MOBIUS_CHECK: Final = "onnx mobius folder {recipe}"
+QUANT_CHECK: Final = "onnx quantize {recipe}"
+MEDIA_CHECK: Final = "onnx media {recipe}"
+GRAPH_NAMES_CHECK: Final = "onnx graph names {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 
@@ -925,6 +1079,9 @@ class OnnxExportRequest:
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
     build_env: envs.StageEnv = envs.ONNX_EXPORT
+    # The environment a family mobius builds (`onnx_mobius.MobiusPath`) is built in; it takes
+    # `build_env`'s place once the checkpoint is identified (`run_onnx_export`).
+    mobius_env: envs.StageEnv = envs.ONNX_MOBIUS
     # `int4-tuned`'s GPTQ step and tuning: no time limit unless the caller gives one
     # (`convert onnx --timeout-s`), as for a `.litertlm` (`ExportRequest.gptq_timeout_s`).
     tune_timeout_s: int | None = None
@@ -961,12 +1118,18 @@ class OnnxExportRequest:
         environment does not hold; `convert litertlm`'s GPTQ step calibrates the same rows there.
         Asked only for a run with `int4-tuned`. A picture record that cannot be read, or that the
         records beside it contradict, is the GPTQ step's to refuse; its environment is then the
-        one a picture checkpoint's would be."""
+        one a picture checkpoint's would be. A checkpoint trained on audio clips
+        (`int4_gptq.checkpoint_audio`) calibrates there too: its rows are read through the same
+        `AutoProcessor`, which does not load without torchvision (`envs.TRAIN_VISION`'s note),
+        and `convert litertlm` exports it there (`export.ExportRequest.vision_env`)."""
         try:
             pictures = int4_gptq.checkpoint_pictures(self.model, self.base_model)
+            audio = int4_gptq.checkpoint_audio(self.model, self.base_model)
         except int4_gptq.PictureRecordError:
             return envs.EXPORT_VISION
-        return envs.EXPORT_VISION if pictures is not None else self.build_env
+        if pictures is not None or audio is not None:
+            return envs.EXPORT_VISION
+        return self.build_env
 
     @property
     def variants(self) -> tuple[tuple[str, str], ...]:
@@ -1048,12 +1211,7 @@ class OnnxFolderReport:
             "prompt_mode": self.prompt_mode,
             "recipe": self.recipe,
             "execution_provider": self.execution_provider,
-            "builder": {
-                "argv": recorded_argv(self.execution_provider, self.recipe, self.family),
-                "precision": RECIPES[self.recipe],
-                "execution_provider": self.execution_provider,
-                "options": list(builder_options(self.recipe, self.family)),
-            },
+            "builder": exporter_record(self.execution_provider, self.recipe, self.family),
             "files": self.files.as_dict(),
             "shipped_bytes": self.shipped_bytes,
             "sampling_defaults": (
@@ -1242,6 +1400,8 @@ class OnnxExportResult:
     tuning: Mapping[str, Any] | None = None
     tuned_reason: str | None = None
     calibration_paths: list[Path] = field(default_factory=list)
+    # GPTQ's result and the tuning's, for what the store kept for a rerun (`int4_resume`).
+    int4_steps: list[int4_gptq.Int4Weights] = field(default_factory=list)
 
     @property
     def outcome(self) -> Outcome:
@@ -1300,7 +1460,10 @@ def record_refusal(model: Path, record: Mapping[str, Any] | None) -> str | None:
     if record is None:
         return None
     if record.get("direction") == EMBEDDING_DIRECTION:
-        return "the checkpoint is an embedding one; convert onnx builds generation models"
+        return (
+            "the checkpoint is an embedding one of a family convert onnx does not export; "
+            "this path builds generation models"
+        )
     if record.get("decision") is not None:
         return (
             "the checkpoint records a decision; a decision is measured by option scoring, which "
@@ -1362,6 +1525,52 @@ def picture_record_refusal(model: str, base_model: str | None = None) -> str | N
     return said(mismatch) if mismatch is not None else None
 
 
+def audio_record_refusal(model: str) -> str | None:
+    """`picture_record_refusal` for a checkpoint `tune` trained on audio clips
+    (`llm_audio.audio_record`): the kept template's bytes and the processor files against the
+    ones recorded, as `convert litertlm` holds them (`export.py`, the audio record's checks)."""
+    from litetune import llm_audio
+
+    folder = str(Path(model))
+    shown = shareable_name(model)
+
+    def said(text: str) -> str:
+        return text.replace(folder, shown)
+
+    try:
+        record = llm_audio.audio_record(model)
+    except (OSError, ValueError) as exc:  # llm_audio.AudioRowError among them
+        return said(f"its audio record cannot be read: {exc}")
+    if record is None:
+        return None
+    try:
+        llm_images.checked_template(model, record, llm_audio.AUDIO_MEDIA)
+        mismatch = llm_images.processor_mismatch(model, record, llm_audio.AUDIO_MEDIA)
+    except llm_images.ImageRowError as exc:
+        return said(str(exc))
+    except (OSError, ValueError) as exc:
+        return said(
+            "its processor files could not be compared with the ones `tune` recorded "
+            f"({type(exc).__name__}: {exc})"
+        )
+    return said(mismatch) if mismatch is not None else None
+
+
+def trained_template(model: str, base_model: str | None = None) -> str | None:
+    """The bundle template `tune` trained a picture or audio checkpoint with, kept beside it
+    (`llm_images.TEMPLATE_FILE`) and held to the record's sha256; None for a checkpoint trained
+    on text. Asked after `picture_record_refusal` and `audio_record_refusal` passed."""
+    from litetune import llm_audio
+
+    record = llm_images.image_record(model, base_model)
+    if record is not None:
+        return llm_images.checked_template(model, record)
+    audio = llm_audio.audio_record(model)
+    if audio is not None:
+        return llm_images.checked_template(model, audio, llm_audio.AUDIO_MEDIA)
+    return None
+
+
 def _normalised(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower())
 
@@ -1370,6 +1579,12 @@ def size_of(text: str) -> Size | None:
     """The `SIZES` entry whose name `text` carries."""
     normalised = _normalised(text)
     return next((s for s in SIZES if re.search(s.pattern, normalised)), None)
+
+
+def exporter_for(family: str | None) -> Exporter:
+    """The exporter `family`'s sizes are built by; the builder for a family `SIZES` does not
+    hold. Every size of one family has the same."""
+    return next((s.exporter for s in SIZES if s.family == family), BuilderPath())
 
 
 def family_refusal(family: str | None, identity: str) -> str | None:
@@ -1383,10 +1598,6 @@ def family_refusal(family: str | None, identity: str) -> str | None:
         return f"{shown}: {UNKNOWN_FAMILY_REFUSAL}"
     if family in REFUSED_FAMILIES:
         return f"{family}: {REFUSED_FAMILIES[family]}"
-    # Nemotron 3.5 Bolt's config.json declares Gemma 4's model_type, gemma4, which is
-    # what the builder routes on.
-    if family.startswith(("gemma-4", "nemotron-3.5-bolt")):
-        return f"{family}: {GEMMA4_REFUSAL}"
     return f"{family}: {NO_ONNX_RULE_REFUSAL}"
 
 
@@ -1490,8 +1701,10 @@ def run_onnx_export(
     except (OSError, ValueError) as exc:
         return _refuse(result, events, f"its litetune.json cannot be read: {type(exc).__name__}")
     record = read[0] if read else None
-    refused = record_refusal(model, record) or picture_record_refusal(
-        request.model, request.base_model
+    refused = (
+        record_refusal(model, record)
+        or picture_record_refusal(request.model, request.base_model)
+        or audio_record_refusal(request.model)
     )
     if refused:
         return _refuse(result, events, refused)
@@ -1511,6 +1724,17 @@ def run_onnx_export(
     refused = config_refusal(model, size)
     if refused:
         return _refuse(result, events, refused)
+    if isinstance(size.exporter, MobiusPath):
+        refused = _mobius_refusal(model, size.exporter)
+        if refused:
+            return _refuse(result, events, refused)
+        # Built in mobius' environment from here on, every script with it.
+        request = replace(request, build_env=request.mobius_env)
+        result.request = request
+        env = request.build_env
+        problem = None if env.ready else env.refusal()
+        if problem:
+            return _refuse(result, events, problem)
     mode = (record or {}).get("prompt_mode")
     result.prompt_mode = PromptMode(mode) if mode is not None else None
     for provider, recipe in request.variants:
@@ -1583,6 +1807,7 @@ def run_onnx_export(
         events.stage_finished(result.outcome.value, attempted=0)
         return result
     work: Path | None = None
+    interrupted = False
     layout = layout_for(result.family)
     # Made below (`tempfile.mkdtemp`: a name no other run has) for `_own_parts` to write into,
     # and removed when the run ends only once it is there.
@@ -1640,9 +1865,21 @@ def run_onnx_export(
             )
             result.exports.append(export)
             _build_one(request, result, export, events, parts)
+    except BaseException as exc:
+        # Interrupted (Ctrl-C, an exit), not failed: what the store holds is left for a rerun.
+        interrupted = not isinstance(exc, Exception)
+        raise
     finally:
         if parts is not None:
             _remove_staging(result, _Staging(parts))
+        # What the store kept for a rerun is cleared once the run ends, unless it was
+        # interrupted or a step was killed (`int4_resume.settle`).
+        int4_resume.settle(
+            int4_resume.Store(request.output_dir),
+            [entry for step in result.int4_steps for entry in step.kept],
+            keep=int4_resume.keeps(result.int4_steps, interrupted=interrupted),
+            whole=True,
+        )
         # GPTQ's codes and the tuned file are inputs of the folders, not part of them.
         if work is not None and work.exists():
             shutil.rmtree(work, ignore_errors=True)
@@ -1650,6 +1887,18 @@ def run_onnx_export(
                 work.parent.rmdir()
     events.stage_finished(result.outcome.value, attempted=len(result.exports))
     return result
+
+
+def _mobius_refusal(model: Path, exporter: MobiusPath) -> str | None:
+    """Why mobius does not build the checkpoint at `model` as litetune serves it
+    (`onnx_mobius.config_refusal`), or None."""
+    try:
+        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"the checkpoint's config.json could not be read: {type(exc).__name__}"
+    if not isinstance(config, dict):
+        return "the checkpoint's config.json is not an object"
+    return onnx_mobius.config_refusal(config, exporter)
 
 
 def _run_parts_script(
@@ -1849,17 +2098,29 @@ def _build_one(
                     int4_tune.tuned_limitation(result.tuned_reason or "no tuned weights"),
                 ),
             )
-        _build(request, export, events, staging, result.family, parts)
-        if parts is not None:
-            _own_folder(request, export, events, staging, result.family, parts)
-        _picture_folder(export, events, staging, result.family)
+        exporter = exporter_for(result.family)
+        template: str | None = None
+        if isinstance(exporter, MobiusPath):
+            _build_mobius(request, export, events, staging)
+            _graph_names(request, export, events, staging)
+            template = _mobius_folder(request, result, export, events, staging, exporter)
+            if onnx_mobius.quantized_bits(export.recipe) is not None:
+                _quantize(request, export, events, staging)
+        else:
+            _build(request, export, events, staging, result.family, parts)
+            if parts is not None:
+                _own_folder(request, export, events, staging, result.family, parts)
+            _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
+        _unwrap_decoder(export, events, staging)
         _close_thinking(request, export, events, staging)
         _write_template(export, events, staging, result.family)
-        probe = _probe(request, export, events, staging, result.tool_path)
+        probe = _probe(request, export, events, staging, result.tool_path, template)
+        if isinstance(exporter, MobiusPath):
+            probe["media"] = _media(request, export, events, staging, exporter, template)
         needles = _needles(request, staging, result)
         files = _checked_files(export, events, staging, scrubbed, needles)
         report = _folder_report(request, result, export, staging, files, scrubbed, probe, needles)
@@ -1910,7 +2171,9 @@ def _tuned_int4(
         *([source.path] if source.path is not None else []),
         *int4_gptq.recorded_paths(request.model),
     ]
-    rendering = int4_gptq.rendering_of(request.model, (record or {}).get("prompt_mode"))
+    rendering = int4_gptq.rendering_of(
+        request.model, (record or {}).get("prompt_mode"), request.base_model
+    )
     gptq = int4_gptq.run_gptq(
         env,
         request.model,
@@ -1921,9 +2184,11 @@ def _tuned_int4(
         timeout=request.tune_timeout_s,
         events=events,
         grid=int4_gptq.ONNX_GRID,
-        dense=FAMILY_DENSE.get(result.family or "", ()),
+        dense=_dense(result.family),
         base_model=request.base_model,
+        store=int4_resume.Store(request.output_dir),
     )
+    result.int4_steps.append(gptq)
     if not gptq.gptq:
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
         result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
@@ -1939,7 +2204,9 @@ def _tuned_int4(
         events=events,
         target=int4_gptq.ONNX_GRID,
         base_model=request.base_model,
+        store=int4_resume.Store(request.output_dir),
     )
+    result.int4_steps.append(tuned)
     result.tuning = (tuned.report or {}).get("tuning")
     if not tuned.gptq or tuned.checkpoint is None:
         result.tuned_reason = tuned.reason or "the tuning made no file"
@@ -1947,6 +2214,14 @@ def _tuned_int4(
         return None
     result.tuned_file = tuned.checkpoint / int4_tune.TUNED_ONNX_NAME
     return None
+
+
+def _dense(family: str | None) -> tuple[str, ...]:
+    """The modules `family`'s exporter keeps in float, which GPTQ leaves off its grid."""
+    exporter = exporter_for(family)
+    if isinstance(exporter, MobiusPath):
+        return exporter.dense
+    return FAMILY_DENSE.get(family or "", ())
 
 
 def _write_tuned(
@@ -1959,8 +2234,25 @@ def _write_tuned(
     """The tuned weights written into the folder the builder made as `int4` (`int4_onnx`)."""
     assert result.tuned_file is not None
     name = int4_onnx.WRITE_CHECK.format(variant=export.variant)
+    # The decoder genai_config.json names: the folder itself for the builder's, a folder of its
+    # own for mobius' (`decoder/model.onnx`), which the writer takes as its folder.
+    try:
+        decoder = onnx_mobius.graph_file(staging.out, "decoder") or "model.onnx"
+    except (OSError, ValueError) as exc:
+        _stop(export.checks, events, Check.failed(name, f"{GENAI_CONFIG} could not be read: {exc}"))
+    graph = PurePosixPath(decoder)
+    if graph.name != "model.onnx" or ".." in graph.parts or graph.is_absolute():
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{GENAI_CONFIG} names the decoder {decoder}, not a model.onnx"),
+        )
     written = int4_onnx.write_tuned(
-        request.build_env, staging.out, result.tuned_file, staging.root / "write", request.timeout_s
+        request.build_env,
+        staging.out.joinpath(*graph.parent.parts),
+        result.tuned_file,
+        staging.root / "write",
+        request.timeout_s,
     )
     if not written.passed:
         _stop(
@@ -1976,6 +2268,7 @@ def _write_tuned(
         Check.passed(
             name,
             written.detail
+            + "".join(int4_gptq.reused_said(step) for step in result.int4_steps[:1])
             + int4_tune.tuning_said({"tuning": result.tuning})
             + (
                 ""
@@ -2023,7 +2316,15 @@ def builder_argv(
 
 
 def recorded_argv(provider: str, recipe: str, family: str | None = None) -> list[str]:
-    """`builder_argv` as the report records it: no local path, and the same text on every system."""
+    """`builder_argv` as the report records it: no local path, and the same text on every system.
+    For a family mobius builds, `onnx_mobius.mobius_argv` so recorded."""
+    if isinstance(exporter_for(family), MobiusPath):
+        return onnx_mobius.mobius_argv(
+            PurePosixPath("<checkpoint>"),
+            PurePosixPath("<output>", variant_name(provider, recipe)),
+            provider,
+            recipe,
+        )
     return builder_argv(
         PurePosixPath("<checkpoint>"),
         PurePosixPath("<output>", variant_name(provider, recipe)),
@@ -2032,6 +2333,27 @@ def recorded_argv(provider: str, recipe: str, family: str | None = None) -> list
         recipe,
         family,
     )
+
+
+def exporter_record(provider: str, recipe: str, family: str | None) -> dict[str, Any]:
+    """What a folder's report records of the export that wrote it, under `builder`."""
+    record: dict[str, Any] = {
+        "argv": recorded_argv(provider, recipe, family),
+        "precision": RECIPES[recipe],
+        "execution_provider": provider,
+        "options": list(builder_options(recipe, family)),
+    }
+    if isinstance(exporter_for(family), MobiusPath):
+        record.update(
+            {
+                "exporter": "mobius",
+                "commit": onnx_mobius.MOBIUS_COMMIT,
+                "options": [],
+                "dtype": onnx_mobius.mobius_dtype(provider, recipe),
+                "quantized_bits": onnx_mobius.quantized_bits(recipe),
+            }
+        )
+    return record
 
 
 def _stop(checks: CheckSet, events: EventStream, check: Check) -> NoReturn:
@@ -2117,6 +2439,337 @@ def _build(
             + (f" {options}" if options else ""),
         ),
     )
+
+
+def _build_mobius(
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+) -> None:
+    """mobius' export of one variant into `staging.out` (`onnx_mobius.mobius_argv`), as `_build`
+    runs the builder."""
+    name = BUILD_CHECK.format(recipe=export.variant)
+    argv = onnx_mobius.mobius_argv(
+        Path(request.model).absolute(), staging.out, export.execution_provider, export.recipe
+    )
+    dtype = onnx_mobius.mobius_dtype(export.execution_provider, export.recipe)
+    events.note(
+        f"building {export.variant} with mobius from {dtype}",
+        recipe=export.recipe,
+        execution_provider=export.execution_provider,
+    )
+    try:
+        proc = request.build_env.run(argv, timeout=request.timeout_s, env={"HF_HUB_OFFLINE": "1"})
+    except subprocess.TimeoutExpired:
+        _stop(
+            export.checks, events, Check.unchecked(name, f"no result within {request.timeout_s}s")
+        )
+    except OSError as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"mobius could not be started: {type(exc).__name__}: {exc}"),
+        )
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        _stop(export.checks, events, Check.unchecked(name, f"{reading.describe('mobius')}: {said}"))
+    if proc.returncode != 0:
+        _stop(export.checks, events, Check.failed(name, f"mobius exited {proc.returncode}: {said}"))
+    if not (staging.out / GENAI_CONFIG).is_file():
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"mobius exited 0 and wrote no {GENAI_CONFIG}"),
+        )
+    written = provider_of(staging.out)
+    if written != export.execution_provider:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(
+                name,
+                f"mobius was asked for --ep {export.execution_provider} and its {GENAI_CONFIG} "
+                f"opens the session on {written or _sessions_said(staging.out)}",
+            ),
+        )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"mobius {onnx_mobius.MOBIUS_COMMIT[:8]} --dtype {dtype} --ep "
+            f"{export.execution_provider}",
+        ),
+    )
+
+
+def _graph_names(
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+) -> None:
+    """mobius' graphs named without the checkpoint's path (`onnx_mobius.GRAPH_NAMES_SOURCE`)."""
+    name = GRAPH_NAMES_CHECK.format(recipe=export.variant)
+    script = staging.root / GRAPH_NAMES_SCRIPT_NAME
+    spec_path, answer = staging.root / "graph_names_spec.json", staging.root / "graph_names.json"
+    try:
+        spec = onnx_mobius.graph_names_spec(
+            staging.out,
+            str(Path(request.model).absolute()),
+            shareable_name(request.model),
+            answer,
+        )
+        script.write_text(onnx_mobius.GRAPH_NAMES_SOURCE, encoding="utf-8")
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        _stop(export.checks, events, Check.unchecked(name, f"the step could not be set up: {exc}"))
+    try:
+        proc = request.build_env.run(
+            ["python", str(script), str(spec_path)], timeout=PROBE_TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired:
+        _stop(export.checks, events, Check.unchecked(name, f"no result within {PROBE_TIMEOUT_S}s"))
+    except OSError as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the step could not be started: {type(exc).__name__}: {exc}"),
+        )
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive or proc.returncode != 0:
+        _stop(
+            export.checks, events, Check.unchecked(name, f"{reading.describe('the step')}: {said}")
+        )
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the step exited 0 with no readable answer ({exc}): {said}"),
+        )
+    problem = onnx_mobius.graph_names_problem(got, spec)
+    if problem is not None:
+        _stop(export.checks, events, Check.failed(name, problem))
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            "mobius names each graph after the checkpoint's path; renamed "
+            + ", ".join(f"{g} {n!r}" for g, n in got["names"].items()),
+        ),
+    )
+
+
+def _mobius_folder(
+    request: OnnxExportRequest,
+    result: OnnxExportResult,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    exporter: MobiusPath,
+) -> str | None:
+    """mobius' folder held to what the checkpoint takes and edited as `onnx_mobius` says: its
+    genai_config.json, its processors against the trained budget and the checkpoint's
+    feature extraction, and its chat template. Returns the template `tune` trained with, which
+    the probe renders with; None for a checkpoint trained on text, whose folder keeps the
+    checkpoint's own template as mobius copied it."""
+    name = MOBIUS_CHECK.format(recipe=export.variant)
+    out = staging.out
+    try:
+        problem = onnx_mobius.folder_problem(out, exporter.takes_audio)
+        if problem is None:
+            problem = onnx_mobius.image_processor_problem(out, exporter.spec)
+        if problem is None and exporter.takes_audio:
+            problem = onnx_mobius.audio_processor_problem(out, Path(request.model))
+        if problem is not None:
+            _stop(export.checks, events, Check.failed(name, problem))
+        edits = onnx_mobius.edit_genai_config(out, exporter.takes_audio)
+        trained = trained_template(request.model, request.base_model)
+        if trained is not None:
+            written = onnx_mobius.folder_template(trained, exporter)
+            (out / CHAT_TEMPLATE).write_text(written, encoding="utf-8", newline="")
+            if (out / CHAT_TEMPLATE).read_bytes().decode("utf-8") != written:
+                raise ValueError(f"{CHAT_TEMPLATE} did not read back as written")
+    except (OSError, ValueError, KeyError, TypeError) as exc:  # llm_images.ImageRowError too
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"mobius' folder could not be read or edited: {exc}"),
+        )
+    takes = "text, pictures and audio clips" if exporter.takes_audio else "text and pictures"
+    template_said = (
+        f"{CHAT_TEMPLATE} is the bundle template `tune` trained with, its image part written "
+        f"{exporter.folder_image_part[1]!r} so that the runtime's own wrap rebuilds the trained "
+        f"{exporter.folder_image_part[0]!r}"
+        if trained is not None
+        else f"{CHAT_TEMPLATE} is the checkpoint's own, as mobius copied it"
+    )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"typed {onnx_mobius.GENAI_TYPE}, taking {takes} as the checkpoint does; "
+            f"{onnx_mobius.IMAGE_PROCESSOR} gives a picture at most {exporter.spec.vision_tokens} "
+            "soft tokens"
+            + (
+                f", {onnx_mobius.AUDIO_PROCESSOR} computes the checkpoint's log-mel features"
+                if exporter.takes_audio
+                else ""
+            )
+            + f"; {GENAI_CONFIG}: "
+            + ", ".join(f"{k} {json.dumps(v)}" for k, v in edits.items())
+            + f"; {template_said}",
+            observed={"edits": edits},
+        ),
+    )
+    return trained
+
+
+def _quantize(
+    request: OnnxExportRequest, export: OnnxExport, events: EventStream, staging: _Staging
+) -> None:
+    """The decoder and embedding graphs of mobius' float folder quantized for the recipe
+    (`onnx_mobius.QUANTIZE_SOURCE`), and the files read back (`onnx_mobius.quant_problem`)."""
+    name = QUANT_CHECK.format(recipe=export.variant)
+    bits = onnx_mobius.quantized_bits(export.recipe)
+    assert bits is not None
+    script, spec_path = staging.root / QUANTIZE_SCRIPT_NAME, staging.root / "quantize_spec.json"
+    answer = staging.root / "quantize_answer.json"
+    try:
+        vocab = onnx_mobius.read_config(staging.out)["model"].get("vocab_size")
+        if not isinstance(vocab, int) or isinstance(vocab, bool):
+            raise ValueError(f"{GENAI_CONFIG} names no vocab_size")
+        script.write_text(onnx_mobius.QUANTIZE_SOURCE, encoding="utf-8")
+        spec = onnx_mobius.quantize_spec(
+            staging.out, export.execution_provider, export.recipe, vocab, answer
+        )
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        _stop(export.checks, events, Check.unchecked(name, f"the step could not be set up: {exc}"))
+    events.note(f"quantizing {export.variant} at {bits} bits", recipe=export.recipe)
+    try:
+        proc = request.build_env.run(
+            ["python", str(script), str(spec_path)], timeout=request.timeout_s
+        )
+    except subprocess.TimeoutExpired:
+        _stop(
+            export.checks, events, Check.unchecked(name, f"no result within {request.timeout_s}s")
+        )
+    except OSError as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the step could not be started: {type(exc).__name__}: {exc}"),
+        )
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive:
+        _stop(
+            export.checks, events, Check.unchecked(name, f"{reading.describe('the step')}: {said}")
+        )
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(
+                name, f"the step exited {proc.returncode} with no answer ({exc}): {said}"
+            ),
+        )
+    if not isinstance(got, dict) or got.get("ok") is not True:
+        reason = got.get("reason") if isinstance(got, dict) else got
+        _stop(export.checks, events, Check.failed(name, f"not quantized: {str(reason)[-600:]}"))
+    problem = onnx_mobius.quant_problem(got, bits)
+    if problem is not None:
+        _stop(export.checks, events, Check.failed(name, problem, observed=got.get("graphs")))
+    _add(
+        export.checks,
+        events,
+        Check.passed(name, onnx_mobius.quant_said(got, bits), observed=got.get("graphs")),
+    )
+
+
+def _media(
+    request: OnnxExportRequest,
+    export: OnnxExport,
+    events: EventStream,
+    staging: _Staging,
+    exporter: MobiusPath,
+    template: str | None,
+) -> dict[str, Any]:
+    """The folder's multimodal processor against transformers' on one picture and, for a
+    checkpoint that takes them, one audio clip (`onnx_mobius.MEDIA_SOURCE`): the picture's ids
+    must be the trained ones, the clip's the trained ones with the runtime's wrap."""
+    name = MEDIA_CHECK.format(recipe=export.variant)
+    script = staging.root / MEDIA_SCRIPT_NAME
+    spec_path, answer = staging.root / "media_spec.json", staging.root / "media_answer.json"
+    script.write_text(onnx_mobius.media_script(CPU_CONFIG_SOURCE), encoding="utf-8")
+    spec = onnx_mobius.media_spec(
+        staging.out,
+        Path(request.model).absolute(),
+        exporter,
+        template,
+        answer,
+        staging.root / "media",
+    )
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    try:
+        proc = request.build_env.run(
+            ["python", str(script), str(spec_path)],
+            timeout=PROBE_TIMEOUT_S,
+            env={"HF_HUB_OFFLINE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        _stop(export.checks, events, Check.unchecked(name, f"no result within {PROBE_TIMEOUT_S}s"))
+    except OSError as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the check could not be started: {type(exc).__name__}: {exc}"),
+        )
+    said = (proc.stderr or "").strip()[-600:] or "no stderr"
+    reading = read_returncode(proc.returncode)
+    if not reading.conclusive or proc.returncode != 0:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"{reading.describe('the check')}: {said}"),
+        )
+    try:
+        got = json.loads(answer.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.unchecked(name, f"the check exited 0 with no readable answer ({exc}): {said}"),
+        )
+    problem, about_folder = onnx_mobius.media_problem(got, exporter.takes_audio)
+    if problem is not None:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, problem) if about_folder else Check.unchecked(name, problem),
+        )
+    wrap = exporter.runtime_wrap.get("audio")
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            "onnxruntime-genai's processor gave one synthetic picture's prompt the ids "
+            "transformers' processor gives the trained rendering, each run of soft tokens taken "
+            "as one"
+            + (
+                f", and one synthetic audio clip's the trained ones with the runtime's "
+                f"{json.dumps(wrap[0])} on each side of the clip"
+                if exporter.takes_audio and wrap is not None
+                else ""
+            ),
+        ),
+    )
+    return {k: {"tokens": got[k]["og_tokens"]} for k in ("picture", "audio") if k in got}
 
 
 def _own_folder(
@@ -2217,6 +2870,40 @@ def _rewrite_tokenizer(
             f"{TOKENIZER_JSON}'s second Split pattern written with `{MINICPM5_DIGITS}` where it "
             "had `\\p{N}+`, which onnxruntime-extensions cannot compile; after the first step, "
             "which isolates runs of one to three digits, the two split every text alike",
+        ),
+    )
+
+
+def _unwrap_decoder(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
+    """The folder's tokenizer.json with a Sequence of one ByteLevel written as that ByteLevel
+    (`unwrapped_decoder`), for any family whose file has that shape; a folder with no
+    tokenizer.json, or another decoder, is left as it is."""
+    path = staging.out / TOKENIZER_JSON
+    if not path.is_file():
+        return
+    name = DECODER_CHECK.format(recipe=export.variant)
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"its {TOKENIZER_JSON} could not be read: {exc}"),
+        )
+    unwrapped = unwrapped_decoder(data)
+    if unwrapped is None:
+        return
+    path.write_text(
+        json.dumps(unwrapped, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline=""
+    )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{TOKENIZER_JSON}'s decoder, a Sequence of one ByteLevel, written as that "
+            "ByteLevel: it decodes alike, and llguidance, which constrains replies in "
+            "onnxruntime-genai, reads ByteLevel only at the top level",
         ),
     )
 
@@ -2498,6 +3185,9 @@ class ProbeSpec(TypedDict):
     # The conversations rendered both ways beside the one message, with their declarations for a
     # family with a tool path (`onnx_templates.probe_cases`).
     conversations: list[dict[str, Any]]
+    # The template `tune` trained a picture or audio checkpoint with, which the transformers
+    # side renders with in place of the tokenizer's own (`trained_template`).
+    template: NotRequired[str]
 
 
 # Where a probe stopped, and which of those are statements about the folder.
@@ -2511,6 +3201,7 @@ def _probe(
     events: EventStream,
     staging: _Staging,
     tools: bool = False,
+    template: str | None = None,
 ) -> dict[str, Any]:
     """Load the folder as an app does, render and encode one message through it, and compare
     that with transformers' rendering of the checkpoint's own tokenizer; then render
@@ -2526,6 +3217,8 @@ def _probe(
         "enable_thinking": models.trained_thinking(request.model, request.base_model),
         "conversations": onnx_templates.probe_cases(tools),
     }
+    if template is not None:
+        spec["template"] = template
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
     try:
         proc = request.build_env.run(
@@ -2698,6 +3391,9 @@ def _folder_report(
         limitations.append(GEMMA3_LATER_TURNS)
     if result.family == "qwen-3.5":
         limitations.append(QWEN35_LATER_TURNS)
+    exporter = exporter_for(result.family)
+    if isinstance(exporter, MobiusPath):
+        limitations.extend(_mobius_limitations(staging.out, export, exporter))
     checks = [*result.checks.checks, *export.checks.checks]
     so_far = CheckSet(name="so far", checks=list(checks))
     toolchain = result.toolchain
@@ -2729,6 +3425,44 @@ def _folder_report(
         probe=probe,
         limitations=tuple(limitations),
     )
+
+
+def _mobius_limitations(folder: Path, export: OnnxExport, exporter: MobiusPath) -> list[str]:
+    """What a mobius folder holds that its checks do not show, read from the folder."""
+    out: list[str] = []
+    audio = exporter.takes_audio
+    out.append(
+        onnx_mobius.TOWERS_FLOAT.format(
+            audio=" and audio" if audio else "",
+            s="s" if audio else "",
+            verb="" if audio else "s",
+            dtype=onnx_mobius.mobius_dtype(export.execution_provider, export.recipe),
+        )
+    )
+    bits = onnx_mobius.quantized_bits(export.recipe)
+    if bits is not None:
+        out.append(
+            onnx_mobius.QUANTIZED_MEANS.format(
+                recipe=export.recipe,
+                bits=bits,
+                zeros=", each with zero points" if bits == 4 else "",
+                algo="k_quant, the output projection at 8 bits" if bits == 4 else "8 bits",
+            )
+        )
+    if audio:
+        out.append(onnx_mobius.AUDIO_WRAP)
+    try:
+        shared = onnx_mobius.share_buffer(folder)
+    except (OSError, ValueError):
+        logger.warning(
+            "genai_config.json in %s was not read for its KV cache", folder, exc_info=True
+        )
+        shared = None
+    if shared is False:
+        out.append(onnx_mobius.REWIND_LIMITATION)
+    elif shared is None:
+        out.append(onnx_mobius.REWIND_UNREAD)
+    return out
 
 
 RENAME_EXCL_METHOD: Final = "renamex_np(RENAME_EXCL), one rename that does not replace"
@@ -2813,8 +3547,12 @@ def _publish(
     needles: Sequence[bytes],
 ) -> None:
     name = PUBLISH_CHECK.format(recipe=export.variant)
-    text = json.dumps(report.as_dict(), indent=2, ensure_ascii=False, default=str) + "\n"
-    if any(n in text.encode("utf-8") for n in needles):
+    recorded = report.as_dict()
+    text = json.dumps(recorded, indent=2, ensure_ascii=False, default=str) + "\n"
+    # The builder's command is recorded with placeholders (`recorded_argv`), never a local
+    # path; searched, `<output>/cpu-fp32` would hold a root folder `/cpu` given as a path.
+    searched = recorded | {"builder": {**recorded["builder"], "argv": []}}
+    if any(n in json.dumps(searched, ensure_ascii=False, default=str).encode() for n in needles):
         # A defect here, not in the model: the report is built from names, not paths.
         _stop(export.checks, events, Check.unchecked(name, "the report would name a local path"))
     target = request.dir_for(export.execution_provider, export.recipe)
@@ -2893,8 +3631,8 @@ def _section_options(section: Any) -> list[dict[str, Any]] | None:
 
 def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
     """Each session's `provider_options` in genai_config.json -- the decoder's and those of the
-    models beside it the folder has (`OTHER_SESSIONS`) -- [] for one that names none; None when
-    the file cannot be read or any of them is not what the builder writes."""
+    models beside it the folder has (`OTHER_SESSIONS`) that name a graph -- [] for one that names
+    none; None when the file cannot be read or any of them is not what the builder writes."""
     try:
         config = json.loads((folder / GENAI_CONFIG).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
@@ -2906,7 +3644,16 @@ def session_options(folder: Path) -> dict[str, list[dict[str, Any]]] | None:
     for name in ("decoder", *OTHER_SESSIONS):
         if name not in model and name != "decoder":
             continue
-        options = _section_options(model.get(name, {}))
+        section = model.get(name)
+        if name != "decoder" and isinstance(section, dict) and not section.get("filename"):
+            # A section naming no graph opens no session: the speech block `convert onnx`
+            # writes for a model that takes no audio (`onnx_mobius.edit_genai_config`).
+            continue
+        if name != "decoder" and isinstance(section, dict) and "session_options" not in section:
+            # The runtime opens a section without its own options on the decoder's
+            # (`models/multi_modal.cpp:82,88,93` in onnxruntime-genai 0.20.0).
+            section = model.get("decoder", {})
+        options = _section_options({} if section is None else section)
         if options is None:
             return None
         out[name] = options
@@ -3101,10 +3848,17 @@ def cpu_folder(folder):
     for name in os.listdir(source):
         if name == "genai_config.json":
             continue
+        src, dst = os.path.join(source, name), os.path.join(twin, name)
         try:
-            os.symlink(os.path.join(source, name), os.path.join(twin, name))
+            os.symlink(src, dst, target_is_directory=os.path.isdir(src))
         except OSError:
-            os.link(os.path.join(source, name), os.path.join(twin, name))
+            # Where links are not allowed (Windows without Developer Mode), hard links: a
+            # file's, and a subfolder's files one by one (a mobius folder's decoder/, embedding/
+            # and encoders), since a folder cannot be hard-linked.
+            if os.path.isdir(src):
+                _shutil.copytree(src, dst, copy_function=os.link)
+            else:
+                os.link(src, dst)
     for name in named:
         model[name]["session_options"]["provider_options"] = []
     with open(os.path.join(twin, "genai_config.json"), "w", encoding="utf-8") as f:
@@ -3170,6 +3924,8 @@ def main(spec):
     transformers = phase("import", lambda: __import__("transformers"))
     hf = phase("hf_tokenizer",
                lambda: transformers.AutoTokenizer.from_pretrained(spec["checkpoint"]))
+    if spec.get("template") is not None:
+        hf.chat_template = spec["template"]
     hf_text, add_special = phase("hf_tokenizer", lambda: render_prompt(
         hf, SENTINEL, True, None, spec.get("enable_thinking")))
     hf_ids = phase("hf_tokenizer", lambda: [

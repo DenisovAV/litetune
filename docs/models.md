@@ -3,10 +3,14 @@
 The README's classifier ([From your data to a shippable bundle](../README.md#from-your-data-to-a-shippable-bundle))
 starts from text and a language model. Below: which models
 litetune takes, then the two kinds of rows that carry more than text — a picture,
-for Gemma 4 E2B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B and EmbeddingGemma 2, and an
-audio clip, for Gemma 4 E2B. Whisper is a [speech-to-text model](#speech-to-text-whisper), and
-two of the models are not language models but robot policies,
-[SmolVLA](#robot-policies-smolvla) and [GR00T N1.7](#robot-policies-gr00t-n17). The
+for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M,
+InternVL3-1B and EmbeddingGemma 2, and an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
+Bolt E2B and E4B. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
+models are not language models: two embedding models,
+[EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
+[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
+robot policies, [SmolVLA](#robot-policies-smolvla) and
+[GR00T N1.7](#robot-policies-gr00t-n17). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
 and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), Whisper's under
 [Whisper](limitations.md#whisper), the robot policies' under
@@ -23,16 +27,16 @@ as the code stands. "Measured end to end" links the section of MEASUREMENTS.md
 with that checkpoint's conversion cost; the twenty-five are listed under
 [Limits on the numbers](limitations.md#limits-on-the-numbers).
 
-| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | pictures | audio |
+| model | measured end to end | `convert litertlm` | `convert onnx` | LoRA files | NPU (Qualcomm) | images | audio |
 |---|---|---|---|---|---|---|---|
 | FunctionGemma 270M | [yes][measurements/the-headline-numbers] | yes | yes | attention, MLP | refused ([why][limitations/not-built-yet]) | no | no |
 | Gemma 3 270M | [yes][measurements/a-second-family-and-the-second-scorer] | yes | yes | attention, MLP | yes | no | no |
 | Gemma 3 1B | [yes][measurements/the-same-family-four-times-the-size] | yes | yes | attention, MLP | no | no | no |
-| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
-| Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | no | no |
-| Gemma 4 31B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
-| Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention only | no | no | no |
-| Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | refused ([why][formats/lora-files-on-one-base]) | no | no | no |
+| Gemma 4 E2B | [yes][measurements/a-third-family-and-the-marker-the-vocabulary-did-not-know] | yes | yes | attention only | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E2B-it` only | `google/gemma-4-E2B-it` only |
+| Gemma 4 E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no ([why][limitations/known-to-be-broken]) | `google/gemma-4-E4B-it` only | `google/gemma-4-E4B-it` only |
+| Gemma 4 31B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `google/gemma-4-31B-it` only | no |
+| Nemotron 3.5 Bolt E2B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | attention only | no | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` only | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` only |
+| Nemotron 3.5 Bolt E4B | [yes][measurements/nvidia-nemotron-35-bolt-e2b-and-e4b] | yes | yes | refused ([why][formats/lora-files-on-one-base]) | no | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` only | `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` only |
 | Qwen3 0.6B | [yes][measurements/a-fourth-family-and-the-first-that-is-not-gemma] | yes | yes | attention, MLP | yes | no | no |
 | Qwen3 1.7B | [yes][measurements/the-two-qwen-families-one-size-up] | yes | yes | attention, MLP | no | no | no |
 | Qwen3 8B | [yes][measurements/a-lora-on-a-4-bit-base-qlora] | yes | refused ([why][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]) | attention, MLP | no | no | no |
@@ -93,17 +97,21 @@ with that checkpoint's conversion cost; the twenty-five are listed under
   and o only, and Gemma 4 E2B, Nemotron 3.5 Bolt E2B, LFM2 and LFM2.5 take those only ([the LoRA section](formats.md#lora-files-on-one-base)).
 - **NPU (Qualcomm)**: `convert litertlm --npu` takes the four checkpoints marked
   ([NPU targets](formats.md#npu-targets)).
-- **Pictures and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
+- **Images and audio**: rows with a picture are trained for `google/gemma-4-E2B-it`,
+  `google/gemma-4-E4B-it`, `google/gemma-4-31B-it`,
+  `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`,
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` and checkpoints tuned from them, rows with an audio clip
-  for `google/gemma-4-E2B-it` alone; another id of those families is refused
+  for the four of them whose `config.json` has an `audio_config` (Gemma 4 E2B and E4B,
+  Nemotron 3.5 Bolt E2B and E4B); another id of those families is refused
   ([Pictures](#pictures), [Audio clips](#audio-clips)).
 
 ### EmbeddingGemma 2: an embedding model
 
-EmbeddingGemma 2 is the one embedding model litetune fine-tunes, and what it
-fine-tunes it for is a decision
-([Decisions on EmbeddingGemma 2](tasks.md#decisions-on-embeddinggemma-2-an-embedding-model-fine-tuned-for-your-options)).
+EmbeddingGemma 2 is one of the two embedding models litetune fine-tunes (the other is
+[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint)),
+and what it fine-tunes either for is a decision
+([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 litetune's path is for Google's EmbeddingGemma 2
 text tower, a 270M-parameter `.litertlm` (for a checkpoint tuned on pictures,
 Google's 440m text-vision file): it fine-tunes that model on a
@@ -155,14 +163,85 @@ The rows and `questions.json` are the ones in
   on the paired accuracy difference between the fine-tune and the file: it
   passes when every draw's upper 95 % bound is within `--max-conversion-cost`
   (0.01), fails when any draw's lower bound is above it, and is inconclusive
-  otherwise. The bound is never closer than 3/n (the rule of three), so the
-  default gate passes a file that costs nothing only on at least 300 held-out
-  rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
+  otherwise. With no row in disagreement the bound is z²/(n + z²), about
+  3.84/n, so the default gate passes a file that costs nothing only on at least
+  381 held-out rows; `prepare` says so when its held-out split is smaller. With the `convert.json` that `convert litertlm` wrote beside the file, it
   refuses a file grafted from another checkpoint; without it, it says the
   file is not tied to the reference.
 - **bundle** does not apply: the path ends at `verify`, and the app loads
   `model.litertlm`.
 
+### bge-small-en-v1.5: an embedding model exported from the checkpoint
+
+`BAAI/bge-small-en-v1.5` (a 33M-parameter BERT encoder, 384-wide vectors, MIT) takes text, and
+litetune fine-tunes it for a decision with the same recipe, head and gate as EmbeddingGemma 2.
+There is no published file to graft into, so `convert` exports the fine-tuned checkpoint itself:
+a `.litertlm` that LiteRT-LM loads as a generic embedding model, or an ONNX graph, each in
+fp32, fp16, int8 and int4. litetune pins the family at revision `5c38ec7c` (BERT, CLS pooling,
+normalised 384-wide vectors) and `tune` refuses a checkpoint whose `config.json` or
+sentence-transformers `modules.json` says otherwise.
+
+```bash
+litetune prepare --data rows.jsonl --questions questions.json --output-dir data \
+                 --context-length 128 --base-model BAAI/bge-small-en-v1.5 \
+                 --tokenizer BAAI/bge-small-en-v1.5 \
+                 --tokenizer-revision 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+
+litetune tune --model BAAI/bge-small-en-v1.5 --data data/train.jsonl \
+              --decision data/decision.json --output-dir tuned
+
+litetune convert litertlm --model tuned/model --output-dir artifacts   # fp32, fp16, int8, int4
+litetune convert onnx --model tuned/model --output-dir onnx             # the same four
+
+litetune verify --model artifacts/int8/model.litertlm --reference tuned/model \
+                --data data/heldout.jsonl --json > manifest.json
+litetune verify --model onnx/int8/model.onnx --reference tuned/model \
+                --data data/heldout.jsonl --json > manifest-onnx.json
+```
+
+- **prepare** and **tune** behave as for EmbeddingGemma 2 above, with the checkpoint's own
+  tokenizer and no prompt of its own: every text is embedded behind the decider's prefix alone.
+  Training reads 128 tokens of a text; the checkpoint `tune` writes takes the model's 512, its
+  tokenizer saved with no truncation.
+- **The input limit is 512 tokens everywhere**, the prefix and the special tokens included: the
+  tokenizer shipped with each file cuts nothing, a text of up to 512 tokens is embedded whole,
+  and a longer one is refused rather than cut: LiteRT-LM's engine and the ONNX graph each
+  refuse it with their own error, which `convert` checks by type and message, and `verify`
+  refuses an ONNX text past the `max_input_tokens` its `convert.json` records before the
+  session runs.
+- **convert litertlm** writes `<output-dir>/<precision>/model.litertlm`: a token table and a
+  text encoder with one signature per input length, 16 to 512, and the checkpoint's tokenizer.
+  The recipes are the language models' fp16, int8 and int4 ([Recipes](formats.md#recipes)); int4's encoder weights are computed by
+  GPTQ on up to 256 training rows, and the file is refused unless every one of them reads back as GPTQ
+  wrote it.
+- **convert onnx** writes `<output-dir>/<precision>/model.onnx` with its tokenizer files: one
+  graph from token ids and attention mask to `sentence_embedding`, the pooling and the
+  normalisation inside it, the output name flutter_edge_ai's ONNX embedding backend reads. int8 and
+  int4 are `MatMulNBits` in blocks of 32.
+- Each precision is compared with sentence-transformers' vectors of the float checkpoint on up
+  to 256 held-out texts before it is written, and kept only when every vector is finite and
+  unit length as the file gives it (within 0.001 of 1) and the least cosine clears its floor (0.9999 for fp32, 0.999 for fp16, 0.99 for
+  int8, 0.9 for int4). Each file must also embed a long input of 284 to 300 tokens whole, to
+  the same floor, refuse one of 600 or more with its runtime's error for a text past its
+  positions (any other error fails the file), and hold every one of its 72 encoder weights in its
+  precision's type. Both inputs are decoded from the held-out texts' token ids, cut to length.
+  `convert.json` beside the file records the comparison, the versions and the sha256 of every
+  file in the folder.
+- **verify** takes the `.litertlm` on LiteRT-LM's CPU or, with `--backend gpu`, the GPU, and
+  the `.onnx` on onnxruntime's CPU or, with `--backend gpu`, its WebGPU provider; a GPU run
+  passes only when onnxruntime's profiler shows every MatMul and MatMulNBits `convert.json`'s
+  audit counts in the graph on WebGPU, none elsewhere, with onnxruntime's CPU fallback off and
+  the providers read again after the last text. The ONNX graph's own vectors must be unit
+  length (within 0.001 of 1) before verify normalises them; the `.litertlm` runs as
+  flutter_edge_ai runs it, with the engine asked to normalise, and `convert` checked the
+  graph's own norms. The gate is EmbeddingGemma 2's. With the
+  `convert.json` beside the file it refuses a folder whose tokenizer files are not the ones
+  convert wrote, and an ONNX folder whose tokenizer gives other ids than the checkpoint's.
+  `--with-base`, `--base-litertlm` and `--backend npu` are refused: there is no Google file of
+  this model to compare with, and no NPU file is written.
+
+Measured on banking77 on a Mac: every precision passed in both formats on the CPU and on the
+GPU ([MEASUREMENTS.md](../MEASUREMENTS.md#bge-small-en-v15-a-decider-fine-tuned-and-exported)).
 ### Speech to text: Whisper
 
 OpenAI's Whisper tiny, base and small (`openai/whisper-tiny`, `openai/whisper-base`,
@@ -245,10 +324,12 @@ and the four LiteRT recipes offline on a Mac's CPU and Metal GPU
 
 ## Pictures
 
-### Gemma 4 E2B tuned on pictures
+### Gemma 4 and Nemotron 3.5 Bolt tuned on pictures
 
-`google/gemma-4-E2B-it` can be tuned on rows that carry a picture and still take
-pictures after `convert litertlm`. Each row is a prompt, the answer, and a picture beside
+`google/gemma-4-E2B-it`, `google/gemma-4-E4B-it` and `google/gemma-4-31B-it`, and
+`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, which NVIDIA post-trained from
+the first two, can be tuned on rows that carry a picture and still take pictures after
+`convert litertlm` and `convert onnx`. Each row is a prompt, the answer, and a picture beside
 it, PNG or JPEG:
 
 ```json
@@ -267,7 +348,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   that share a picture in the same half of the split. It refuses a picture it cannot
   decode, a format other than PNG or JPEG, more than one picture in a row, rows with
   and without pictures in one file, and rows with pictures when `--base-model` is not
-  given: pictures are used for `google/gemma-4-E2B-it`, `LiquidAI/LFM2.5-VL-450M`
+  given: pictures are used for the five checkpoints above, `LiquidAI/LFM2.5-VL-450M`
   ([below](#lfm25-vl-450m-tuned-on-pictures)),
   `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
   ([below](#smolvlm2-500m-tuned-on-pictures)), `OpenGVLab/InternVL3-1B-hf`
@@ -276,15 +357,18 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
   The prompt is rendered with the template the converted bundle will carry --
-  `litert-community/gemma-4-E2B-it-litert-lm` at `b3ca0d2f`, sha256 `02b3091a...`,
-  refused if it differs -- with the picture before the text, as flutter_edge_ai sends
+  `litert-community/gemma-4-E2B-it-litert-lm` at `b3ca0d2f` for E2B and Bolt E2B,
+  `litert-community/gemma-4-E4B-it-litert-lm` at `f254b5ba` for E4B and Bolt E4B (both
+  sha256 `02b3091a...`), and the packaged LiteRT-LM template for 31B, refused if it
+  differs -- with the picture before the text, as flutter_edge_ai sends
   it, at up to 280 soft tokens per picture. That template puts blank lines around the
   picture where the checkpoint's own template does not, so a model tuned on the
   checkpoint's template would be trained on a prompt the app never sends. It runs in
   the `train-vision` environment (`train` plus `torchvision==0.29.2` and
   `pillow==13.0.0`; the Gemma 4 image processor does not load without torchvision).
 - **convert litertlm** exports the tuned checkpoint with its vision encoder (litert-torch's
-  `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520) in the
+  `image_text_to_text` task, 280 soft tokens, `max_num_patches` 2520; for a checkpoint whose
+  `config.json` has an `audio_config`, the `multimodal_lm` task with the audio encoder too) in the
   `export-vision` environment (`export` plus `torchvision==0.29.2`), reads the bundle
   back for its vision sections, image markers, budget, template and any backend
   constraints. It adds no constraint to the vision encoder or adapter. Google's
@@ -319,7 +403,9 @@ temperature 1.0, as litetune's text bundles get the Gemma 4 family default from
 flutter_edge_ai: an app that passes no sampler samples. `verify` sends top_k 1 in
 its place, so its number is for an app that passes top_k 1 itself; for a label like
 the one above, pass it. What has been measured is in
-[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans).
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-pictures-beans) for E2B, and for E2B,
+E4B and Bolt E2B and E4B as `.litertlm` files and ONNX folders in
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 
 ### LFM2.5-VL-450M tuned on pictures
 
@@ -597,7 +683,8 @@ What has and has not been measured
   0.9287, the int8 file 0.9347, the int4 file 0.9413 and Google's 440m file
   0.8233. Both files' gate was inconclusive: the conversion cost per draw was
   -0.0100 to -0.0033 (int8) and -0.0167 to -0.0067 (int4), with intervals of
-  ±0.016 to ±0.023 at 300 held-out rows, wider than the 0.01 threshold. Their
+  ±0.016 to ±0.023 at 300 held-out rows under the interval litetune used before
+  Tango's, wider than the 0.01 threshold. Their
   gain over Google's file, +0.1113 (int8) and +0.1180 (int4), was resolved in
   every draw. This was litetune's first int4 image file.
 - The same int8 file was measured first with its text tower given a Mac's GPU
@@ -613,10 +700,11 @@ What has and has not been measured
 
 ## Audio clips
 
-### Gemma 4 E2B tuned on audio clips
+### Gemma 4 and Nemotron 3.5 Bolt tuned on audio clips
 
-`google/gemma-4-E2B-it` can also be tuned on rows that carry an audio clip, and
-take audio after `convert litertlm`. Each row is a prompt, the answer, and a clip: a WAV
+`google/gemma-4-E2B-it` and `google/gemma-4-E4B-it`, and Nemotron 3.5 Bolt E2B and E4B, can
+also be tuned on rows that carry an audio clip, and take audio after `convert litertlm` and
+`convert onnx`. Gemma 4 31B's `config.json` has no `audio_config`, and it takes none. Each row is a prompt, the answer, and a clip: a WAV
 file of 16 kHz, mono, 16-bit PCM, from 161 samples (one soft token) to 8.16 s:
 
 ```json
@@ -646,18 +734,18 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
     reference encodes it whole, and that has not been measured.
   - It refuses a file whose samples are shorter than its header says, a row with
     both a picture and a clip, rows with and without clips in one file, and rows
-    with clips when `--base-model` is not given or names another id of the
-    gemma-4-e2b family.
-  - For a model outside that family an `audio` field is left out and the report
-    says so.
+    with clips when `--base-model` is not given or names another id of those
+    families.
+  - For any other model an `audio` field is left out and the report says so.
 - **tune** trains as for pictures: LoRA on the text tower, the towers and token
   embeddings frozen and checked unchanged after the merge, the bundle's template.
   - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.
   - It trains one clip per forward.
   - It runs in the `train-audio` environment, whose pins are `train-vision`'s.
-- **convert litertlm** exports the audio encoder (litert-torch's `multimodal_lm` task, no
-  vision encoder) in the `export-vision` environment. It reads the bundle back for
-  its audio sections, audio markers and template.
+- **convert litertlm** exports the audio encoder and the vision encoder (litert-torch's
+  `multimodal_lm` task), so that the bundle takes everything the checkpoint takes, in the
+  `export-vision` environment. It reads the bundle back for its audio sections, audio markers
+  and template.
 - **verify** gives the reference each clip's samples through the checkpoint's
   processor. It gives the candidate the clip's bytes in the message shape the app
   sends, with LiteRT-LM's CPU audio backend; `--backend gpu` and `--backend npu`
@@ -676,7 +764,9 @@ exact-match accuracy on held-out Speech Commands clips by more than half
 What has been measured is in
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-e2b-tuned-on-audio-clips-speech-commands):
 a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
-float32 bundle 0.0183 below it.
+float32 bundle 0.0183 below it. E4B and Bolt E2B and E4B, as `.litertlm` files and ONNX
+folders, are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
 [formats/lora-files-on-one-base]: formats.md#lora-files-on-one-base

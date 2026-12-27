@@ -30,7 +30,7 @@ from litetune.evaluate import (
     HuggingFaceBackend,
     LiteRtLmBackend,
 )
-from litetune.metrics import COST_RESOLVED
+from litetune.metrics import COST_RESOLVED, Z95
 from litetune.prompt_mode import PromptMode
 from litetune.verify import (
     DEVICE_CHECK,
@@ -507,7 +507,8 @@ def test_a_threshold_finer_than_the_interval_is_inconclusive(write_split):
         (1, 0.5, Status.INCONCLUSIVE),
         (1, 1.0, Status.PASSED),
         (400, 0.0, Status.INCONCLUSIVE),
-        (400, 0.0075, Status.PASSED),
+        (400, 0.0094, Status.INCONCLUSIVE),
+        (400, 0.0096, Status.PASSED),
     ],
 )
 def test_agreement_on_every_row_does_not_prove_a_zero_cost(write_split, n, threshold, status):
@@ -523,7 +524,14 @@ def test_agreement_on_every_row_does_not_prove_a_zero_cost(write_split, n, thres
     )
     assert result.status is status
     gate = result.manifest["gates"][0]
-    assert gate["ci95"] == pytest.approx(min(3 / n, 1.0))
+    # With no discordant row the interval reaches z²/(n + z²) on either side.
+    assert gate["ci95"] == pytest.approx(Z95**2 / (n + Z95**2), abs=1e-6)
+    reach = Z95**2 / (n + Z95**2)
+    assert gate["low"] == pytest.approx(-reach, abs=1e-6)
+    assert gate["high"] == pytest.approx(reach, abs=1e-6)
+    assert f"{-reach:+.4f}..{reach:+.4f}" in gate["detail"] and "±" not in gate["detail"]
+    # A positive gate this sample is too small for says how many rows it needs.
+    assert ("needs at least" in gate["detail"]) == (status is Status.INCONCLUSIVE and threshold > 0)
 
 
 def test_a_cost_within_the_threshold_passes(write_split):

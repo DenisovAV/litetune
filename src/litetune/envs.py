@@ -2955,6 +2955,7 @@ def cached_environments() -> list[CachedEnv]:
             TRAIN_VISION,
             TRAIN_AUDIO,
             TRAIN_QLORA,
+            TRAIN_VISION_QLORA,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -2967,6 +2968,7 @@ def cached_environments() -> list[CachedEnv]:
             ONNX_RUNTIME_CUDA,
             ONNX_RUNTIME_WEBGPU,
             ONNX_EXPORT,
+            ONNX_MOBIUS,
             VLA,
             VLA_SIM,
             VLA_LITERT_EXPORT,
@@ -3937,6 +3939,15 @@ TRAIN_VISION = StageEnv(
     ),
 )
 
+# TRAIN_VISION, plus what loads a base in 4 bits (TRAIN_QLORA's two): the environment
+# `tune` trains a picture checkpoint in when its base does not fit the GPU in bfloat16,
+# Gemma 4 31B's on one A100 40GB. Its own, so that TRAIN_VISION and TRAIN_QLORA stay the
+# environments their measured runs trained in.
+TRAIN_VISION_QLORA = StageEnv(
+    name="train-vision-qlora",
+    requirements=(*TRAIN_VISION.requirements, "bitsandbytes==0.51.0", "accelerate==1.16.0"),
+)
+
 # The environment `tune` trains Gemma 4 E2B on rows that carry an audio clip in, `verify`'s
 # float reference for those rows runs in. The pins are TRAIN_VISION's: torchvision stays for
 # audio rows because `AutoProcessor` builds `Gemma4Processor`, whose image processor imports
@@ -3954,7 +3965,7 @@ TRAIN_AUDIO = StageEnv(
 
 # EXPORT, plus torchvision: the environment `convert` exports a Gemma 4 checkpoint
 # tuned on images in, with its vision encoder, and one tuned on audio clips in,
-# with its audio encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
+# with its audio encoder and its vision encoder (`llm_audio.EXPORT_FLAGS`). A spike outside litetune
 # (2026-12-06) exported Gemma 4 E2B's audio encoder with the pins EXPORT had then; plain
 # EXPORT, without torchvision, was not tried for audio. litert-torch's `image_text_to_text`
 # task loads `transformers.AutoImageProcessor` for the vision export
@@ -4380,6 +4391,52 @@ ONNX_EXPORT = StageEnv(
         "onnx==1.24.0",
         "onnx-ir==1.2.0",
         "onnxscript==0.7.2",
+    ),
+)
+
+# `convert onnx` of a family mobius builds (`onnx_convert`, `onnx_mobius`: Gemma 4): Microsoft's
+# mobius exporter at its v0.2.0 tag, the runtime the probe and the media check load the folder
+# with, onnxruntime's quantizer for int8 and int4, and torchvision and Pillow for transformers'
+# Gemma4Processor, which the media check compares the runtime's processor with. Its own, so that
+# ONNX_EXPORT stays the environment its measured families were built in. These are the versions
+# the folders in MEASUREMENTS.md, *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio
+# clips*, were built with: torch 2.15.0 there, not ONNX_EXPORT's
+# 2.16.0, which was not run with mobius. mobius-onnx 0.2.0 is not on PyPI (its releases stop at
+# 0.1.0, read 2026-12-24): its tag's commit archive is installed, checked by sha256 as the NPU
+# source distributions are (`MOBIUS_ARCHIVE_URL`, `MOBIUS_ARCHIVE_SHA256`), and the pin's wheel
+# table entry says so (`wheels.OFF_PYPI`). Its requirements (pyproject.toml at that commit) are
+# each pinned here: huggingface_hub, ml_dtypes, numpy, onnx_ir, onnx-shape-inference,
+# onnxscript, rfc8785, safetensors, torch, tqdm and transformers.
+MOBIUS_ARCHIVE_URL = (
+    "https://github.com/onnxruntime/mobius/archive/fe7043a1356da535963822fda1a74f6e37046ba6.tar.gz"
+)
+# sha256 of that archive as GitHub served it on 2026-12-24 (41,442,712 bytes); its
+# src/mobius/__init__.py says __version__ "0.2.0".
+MOBIUS_ARCHIVE_SHA256 = "e381c8da5c51fbdcce29398171032fa5db69cc22746344bd8759d5e57b762ea9"
+ONNX_MOBIUS = StageEnv(
+    name="onnx-mobius",
+    requirements=(
+        *ONNX_RUNTIME.requirements,
+        "torch==2.15.0",
+        "torchvision==0.29.2",
+        "pillow==13.0.0",
+        "transformers==5.27.1",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnx-shape-inference==0.4.6",
+        "ml-dtypes==0.7.0",
+        "rfc8785==0.1.4",
+        "safetensors==0.8.0",
+        "huggingface-hub==2.8.0",
+        "tqdm==4.70.2",
+        "mobius-onnx==0.2.0",
+    ),
+    install_as=(
+        (
+            "mobius-onnx==0.2.0",
+            f"mobius-onnx @ {MOBIUS_ARCHIVE_URL}#sha256={MOBIUS_ARCHIVE_SHA256}",
+        ),
     ),
 )
 

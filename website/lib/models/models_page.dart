@@ -21,7 +21,7 @@ enum ModelsTab {
   llm(
     path: '/models',
     label: 'LLMs',
-    heading: 'Small language models converted and checked with litetune',
+    heading: 'Small language models fine-tuned and checked with litetune',
   ),
   embeddings(
     path: '/models/embeddings',
@@ -30,7 +30,7 @@ enum ModelsTab {
   ),
   robots(
     path: '/models/robots',
-    label: 'Robots',
+    label: 'Robot policies',
     heading: 'Robot policies converted and checked with litetune',
   ),
   speech(
@@ -53,9 +53,9 @@ enum ModelsTab {
 
   /// The page's h1, one per half so that no two pages share one. Each claims
   /// only what [ModelsPage.intro] says of every card -- compared with its
-  /// float reference -- plus, for the embedding half, that its one card is a
-  /// fine-tune (`EmbeddingModels.embeddingGemma2`), and for the speech half
-  /// that its cards are tuned by litetune (`SpeechModels`).
+  /// float reference -- plus, for the embedding half, that its cards are
+  /// fine-tunes (`EmbeddingModels.measured`), and for the speech half that its
+  /// cards are tuned by litetune (`SpeechModels`).
   final String heading;
 }
 

@@ -53,6 +53,7 @@ from litetune import (
     metrics,
     models,
     onnx_convert,
+    onnx_mobius,
     onnx_own_layout,
     onnx_verify,
     structured,
@@ -62,8 +63,9 @@ from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decision_verify import DEFAULT_ENGINE_ROWS, DEFAULT_THREADS
 from litetune.declarations import digest_matches, read_declarations, recorded_digest
 from litetune.devices import DEVICE_VARIABLE, DeviceSettingError, device_setting
+from litetune.embedding_models import named
 from litetune.embedding_tune import DIRECTION as EMBEDDING_DIRECTION
-from litetune.embedding_tune import EMBEDDING_MODEL, model_dir_hint
+from litetune.embedding_tune import model_dir_hint
 from litetune.evaluate import (
     AUDIO_BACKEND,
     BATCH_KILLED,
@@ -113,6 +115,7 @@ from litetune.metrics import (
     read_row_target,
     reasoning_unclosed,
     resolved_cost_limitation,
+    rows_short_of,
     runtime_calls,
     score_parsed,
     strip_reasoning,
@@ -889,13 +892,16 @@ class AudioInputs:
     # 0.20.0 give differently, by `llm_audio.reference_tokens` and
     # `llm_audio.runtime_tokens`: read from both sides' source, not measured.
     tokens_differ: int
+    # Where the candidate's audio encoder runs: LiteRT-LM's backend, or for an ONNX folder the
+    # execution provider it was built for, which runs its speech model too.
+    audio_backend: str = AUDIO_BACKEND
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "clips": len(self.clips),
             "distinct": len({c["sha256"] for c in self.clips}),
             "template_sha256": self.template_sha256,
-            "audio_backend": AUDIO_BACKEND,
+            "audio_backend": self.audio_backend,
             "tokens_differ": self.tokens_differ,
             "reference_environment": envs.TRAIN_AUDIO.name,
             # What the reference's script returned from `check_audio_padding`;
@@ -945,8 +951,13 @@ AUDIO_ATTENTION_UNSHOWN = (
 )
 
 
-def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, AudioInputs | None]:
-    """Why the split's audio clips cannot be compared, or what both sides are given for them."""
+def _audio_inputs(
+    request: VerifyRequest, split: Split, onnx: bool = False, provider: str | None = None
+) -> tuple[Check | None, AudioInputs | None]:
+    """Why the split's audio clips cannot be compared, or what both sides are given for them.
+    `onnx`: the candidate is an ONNX folder, which runs its audio model on the provider it was
+    built for (`onnx_verify.audio_refusal` held it to the reference's features), so the
+    LiteRT-LM backend rule below is not its."""
     clips = split.audio_clips or ()
 
     def refused(reason: str) -> tuple[Check, None]:
@@ -994,7 +1005,7 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
             "the held-out rows carry audio clips, and --scorer tool-call was asked. litetune "
             "measures an audio row's answer as text: drop --scorer"
         )
-    if request.backend != AUDIO_BACKEND:
+    if not onnx and request.backend != AUDIO_BACKEND:
         return refused(
             f"the held-out rows carry audio clips, and --backend {request.backend} was asked. "
             f"litetune measures them with LiteRT-LM's {AUDIO_BACKEND.upper()} backend for both "
@@ -1026,6 +1037,7 @@ def _audio_inputs(request: VerifyRequest, split: Split) -> tuple[Check | None, A
         template=template,
         template_sha256=str(record["template_sha256"]),
         tokens_differ=differ,
+        audio_backend=provider if onnx and provider else AUDIO_BACKEND,
     )
 
 
@@ -1166,10 +1178,6 @@ NPU_PICTURES = (
     "--backend npu measures text: the held-out rows carry pictures, and `convert litertlm --npu` "
     "compiles no vision encoder"
 )
-ONNX_AUDIO = (
-    "an ONNX folder is measured on text: the held-out rows carry audio clips, and "
-    "`convert onnx` builds no audio encoder"
-)
 NPU_AUDIO = (
     "--backend npu measures text: the held-out rows carry audio clips, and "
     "`convert litertlm --npu` compiles no audio encoder"
@@ -1239,7 +1247,7 @@ def build_backends(
     if request.backend == "npu":
         return _npu_backends(request, rendered)
     if onnx_convert.is_onnx_folder(Path(request.model)):
-        return _onnx_backends(request, pictures, rendered)
+        return _onnx_backends(request, pictures, rendered, audio)
     # Rows with a picture: the reference and the rendering check's tokenizer in
     # the environment that has the image processor, each given the pictures and
     # the bundle template; the candidate the pictures' bytes.
@@ -1402,11 +1410,13 @@ def _onnx_backends(
     request: VerifyRequest,
     pictures: PictureInputs | None = None,
     declarations: list | None = None,
+    audio: AudioInputs | None = None,
 ) -> BackendPair:
     """onnxruntime-genai on the folder as the candidate and the rendering check's runtime side
     (`onnx_verify`); the reference as on every path. Rows with a picture: the reference and the
     rendering check's tokenizer in the environment with the image processor, given the pictures
     and the template `tune` trained with, as for a bundle; the candidate the pictures' files.
+    Rows with an audio clip likewise, in the environment `tune` trained them in.
     `declarations`, on the tool path only: every side renders them, and the candidate's replies
     are read as calls (`onnx_verify.OnnxToolPathBackend`)."""
     provider = onnx_convert.provider_of(Path(request.model))
@@ -1416,6 +1426,10 @@ def _onnx_backends(
     images = pictures.images if pictures is not None else None
     template = pictures.template if pictures is not None else None
     reference_env = envs.TRAIN_VISION if pictures is not None else envs.TRAIN
+    clips = audio.clips if audio is not None else None
+    if audio is not None:
+        template = audio.template
+        reference_env = envs.TRAIN_AUDIO
     text = onnx_verify.OnnxTextBackend(
         folder=Path(request.model),
         decode=request.decode,
@@ -1425,6 +1439,10 @@ def _onnx_backends(
         image_token=_folder_image_token(request) if pictures is not None else None,
         vision_tokens=pictures.vision_tokens if pictures is not None else None,
         reference_around=_reference_around(request)[0] if pictures is not None else None,
+        audios=clips,
+        audio_token=llm_audio.AUDIO_TOKEN if audio is not None else None,
+        reference_audio_around=(_reference_audio_around(request)[0] if audio is not None else None),
+        trained_ids=_trained_ids(request, pictures, audio, reference_env),
         declarations=declarations,
     )
     candidate: GenerationBackend = (
@@ -1433,7 +1451,7 @@ def _onnx_backends(
             declarations=list(declarations),
             decode=request.decode,
             text=text,
-            wire=wire_format_for(request.reference).name,
+            wire=wire_format_for(_tools_model(request)).name,
             # No `enable_thinking`: this backend renders nothing itself; the folder's template
             # does, written to render as training did (`onnx_convert.thinking_off_template`).
         )
@@ -1453,6 +1471,7 @@ def _onnx_backends(
             images=images,
             template=template,
             vision_tokens=pictures.vision_tokens if pictures is not None else None,
+            audio=clips,
         ),
         # The rendering check loads the folder with its providers cleared, on the CPU, whatever
         # it is built for: the tokenizer and template are the same, so the CPU environment serves.
@@ -1467,6 +1486,7 @@ def _onnx_backends(
             reference_env=reference_env,
             images=images,
             template=template,
+            audio=clips,
             image_form=_own_image_form(request, pictures),
         ),
     )
@@ -1507,6 +1527,15 @@ def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | No
     (`onnx_verify.reference_picture_ids`). The folder's processor is held to these, so that a
     folder whose tokenizer moved a marker's name onto another id does not pass on its own word."""
     spec = llm_images.checkpoint_spec(request.reference)
+    exporter = onnx_convert.exporter_for(spec.family)
+    if isinstance(exporter, onnx_mobius.MobiusPath):
+        # mobius' folder: the Gemma 4 processor's markers, the spec's.
+        markers, unread = onnx_verify.reference_picture_ids(
+            request.reference, (spec.start_of_image, spec.image_token, spec.end_of_image)
+        )
+        if markers is None:
+            return None, unread
+        return (markers[0], markers[1], markers[2]), None
     layout = onnx_own_layout.layout_for(spec.family)
     theirs = {ours: name for name, ours in (layout.renames if layout is not None else {}).items()}
     start, end = onnx_verify.PICTURE_MARKERS
@@ -1517,6 +1546,50 @@ def _reference_around(request: VerifyRequest) -> tuple[tuple[int, int, int] | No
     return (ids[0], ids[1], ids[2]), None
 
 
+def _reference_audio_around(request: VerifyRequest) -> tuple[tuple[int, ...] | None, str | None]:
+    """`_reference_around` for a clip: the reference's ids for the Gemma 4 processor's audio
+    markers and its soft token (`llm_audio`)."""
+    names = (llm_audio.START_OF_AUDIO, llm_audio.AUDIO_TOKEN, llm_audio.END_OF_AUDIO)
+    ids, unread = onnx_verify.reference_picture_ids(request.reference, names)
+    return (ids, None) if ids is not None else (None, unread)
+
+
+def _trained_ids(
+    request: VerifyRequest,
+    pictures: PictureInputs | None,
+    audio: AudioInputs | None,
+    reference_env: envs.StageEnv,
+) -> onnx_verify.TrainedIds | None:
+    """For a folder mobius built, where its processor ids are held to the reference's own: the
+    reference's tokenizer rendering each row with the template `tune` trained with, a clip's
+    placeholder written with the runtime's wrap (`onnx_mobius.MobiusPath.runtime_wrap`), which
+    training did not have, so that the ids are held to exactly that difference. None for any
+    other folder, whose processor ids are held to its rendering (`onnx_verify.RUNTIME_SCRIPT`)."""
+    if pictures is None and audio is None:
+        return None
+    exporter = onnx_convert.exporter_for(llm_images.checkpoint_spec(request.reference).family)
+    if not isinstance(exporter, onnx_mobius.MobiusPath):
+        return None
+    if audio is not None:
+        before, after = exporter.runtime_wrap.get("audio", ("", ""))
+        token = llm_audio.AUDIO_TOKEN
+        return onnx_verify.TrainedIds(
+            reference=request.reference,
+            env=reference_env,
+            template=audio.template,
+            media="audio",
+            form=(token, before + token + after) if before or after else None,
+        )
+    assert pictures is not None
+    return onnx_verify.TrainedIds(
+        reference=request.reference,
+        env=reference_env,
+        template=pictures.template,
+        media="picture",
+        form=None,
+    )
+
+
 def _own_image_form(
     request: VerifyRequest, pictures: PictureInputs | None
 ) -> tuple[str, str] | None:
@@ -1525,7 +1598,12 @@ def _own_image_form(
     (`onnx_own_layout.OwnLayout.reference_image_form`); `None` otherwise."""
     if pictures is None:
         return None
-    layout = onnx_own_layout.layout_for(llm_images.checkpoint_spec(request.reference).family)
+    family = llm_images.checkpoint_spec(request.reference).family
+    exporter = onnx_convert.exporter_for(family)
+    if isinstance(exporter, onnx_mobius.MobiusPath):
+        # The folder's template writes the image part bare (`onnx_mobius.folder_template`).
+        return exporter.folder_image_part
+    layout = onnx_own_layout.layout_for(family)
     return layout.reference_image_form if layout is not None else None
 
 
@@ -1550,28 +1628,36 @@ def _onnx_comparable(request: VerifyRequest, folder: onnx_convert.OnnxFolder) ->
         return problem
     if folder.family is not None:
         rules = models.identify(request.reference)
-        if rules is not None and rules.config_only:
-            # The reference's config.json says only what FunctionGemma and Gemma 3 share
-            # (`gemma3-text-unidentified`): no family to compare. Convert took the identity
-            # it was given, which convert.json records, once config.json was that size's;
-            # the same check here, and only a reference that is not that size is refused.
-            identity = folder.report.identity if folder.report is not None else None
-            size = onnx_convert.size_of(identity) if identity else None
-            refusal = (
-                onnx_convert.config_refusal(Path(request.reference), size)
-                if size is not None
-                else None
-            )
-            if refusal is not None:
-                return (
-                    f"the folder's convert.json says it was built from {identity}, and the "
-                    f"reference {request.reference} is not that model: {refusal}"
-                )
-            return None
-        if rules is not None and rules.family != folder.family:
+        if rules is not None and not rules.config_only and rules.family != folder.family:
             return (
                 f"the folder's convert.json says it was built from a {folder.family} checkpoint, "
                 f"and the reference {request.reference} is {rules.family}: they are not one model"
+            )
+        # Convert took the identity it was given, which convert.json records, once the
+        # checkpoint's config.json was that size's (`onnx_convert.config_refusal`); the same
+        # check here, so that a reference of the family at another size (Qwen3-1.7B for a folder
+        # built from Qwen3-0.6B) is refused too, and so is a local reference no family rule
+        # claims, by its config.json alone. A reference whose config.json says only what
+        # FunctionGemma and Gemma 3 share (`gemma3-text-unidentified`) has no family to compare,
+        # and this is its only check.
+        identity = folder.report.identity if folder.report is not None else None
+        size = onnx_convert.size_of(identity) if identity else None
+        if size is None:
+            return None
+        reference = Path(request.reference)
+        if (rules is not None and rules.config_only) or (reference / "config.json").is_file():
+            refusal = onnx_convert.config_refusal(reference, size)
+        else:
+            named = onnx_convert.size_of(request.reference)
+            refusal = (
+                f"it is {named.name}, where the folder is {size.name}"
+                if named is not None and named != size
+                else None
+            )
+        if refusal is not None:
+            return (
+                f"the folder's convert.json says it was built from {identity}, and the "
+                f"reference {request.reference} is not that model: {refusal}"
             )
     return None
 
@@ -1615,7 +1701,7 @@ def _onnx_refusal(request: VerifyRequest, folder: onnx_convert.OnnxFolder) -> st
     except (OSError, ValueError) as exc:
         return f"the reference's litetune.json cannot be read: {exc}"
     if (request.declarations is not None or recorded is not None) and wire_format_for(
-        request.reference
+        _tools_model(request)
     ).name is None:
         why = (
             "--declarations was given"
@@ -1881,6 +1967,17 @@ def _model_rules(request: VerifyRequest) -> tuple[str, models.ModelRules | None]
         if rules is not None:
             return candidate, rules
     return request.reference, None
+
+
+def _tools_model(request: VerifyRequest) -> str:
+    """The model whose family's call format the run reads and writes calls in: the reference,
+    or, for a reference whose config.json cannot say its family (`config_only`), the identity
+    `_model_rules` recovers from what convert recorded (FunctionGemma converted with
+    `--base-model`)."""
+    rules = models.identify(request.reference)
+    if rules is not None and rules.config_only:
+        return _model_rules(request)[0]
+    return request.reference
 
 
 def _conversion_identity(request: VerifyRequest) -> tuple[str | None, str]:
@@ -2733,7 +2830,8 @@ def _verify_artifact(
                 "request",
                 f"{', '.join(flags)} {'does' if len(flags) == 1 else 'do'} not apply here: "
                 "they are for an embedding checkpoint, one whose litetune.json "
-                f"`tune --model {EMBEDDING_MODEL}` wrote, and {request.reference} records "
+                f"`tune --model` wrote for an embedding model ({named()}), and "
+                f"{request.reference} records "
                 f"none{model_dir_hint(request.reference)}"
                 + (
                     f"; --backend npu also runs an LLM file `convert litertlm --npu` wrote, and "
@@ -2792,11 +2890,7 @@ def _verify_artifact(
     if onnx is not None and split.images:
         # A folder without its convert.json is taken for the reference's family, which the
         # comparability check above has held it to where convert.json names one.
-        reference_rules = models.identify(request.reference)
-        refused = onnx_verify.picture_refusal(
-            onnx.path,
-            onnx.family or (reference_rules.family if reference_rules is not None else None),
-        )
+        refused = onnx_verify.picture_refusal(onnx.path, _onnx_family(onnx, request))
         if refused is None:
             # What the folder's processor is held to around each picture: the reference's ids.
             refused = _reference_around(request)[1]
@@ -2804,8 +2898,15 @@ def _verify_artifact(
             run.record(Check.failed("candidate", refused))
             return run.finish(Status.FAILED_HARNESS)
     if onnx is not None and split.audio_clips:
-        run.record(Check.failed("candidate", ONNX_AUDIO))
-        return run.finish(Status.FAILED_HARNESS)
+        refused = onnx_verify.audio_refusal(
+            onnx.path, _onnx_family(onnx, request), request.reference
+        )
+        if refused is None:
+            # What the folder's processor is held to in place of each clip: the reference's ids.
+            refused = _reference_audio_around(request)[1]
+        if refused is not None:
+            run.record(Check.failed("candidate", refused))
+            return run.finish(Status.FAILED_HARNESS)
     if npu_bundle is not None and split.audio_clips:
         run.record(Check.failed("candidate", NPU_AUDIO))
         return run.finish(Status.FAILED_HARNESS)
@@ -3020,7 +3121,12 @@ def _verify_artifact(
     # trained them through, and the backends it measured them on.
     audio: AudioInputs | None = None
     if split.audio_clips is not None:
-        refusal, audio = _audio_inputs(request, split)
+        refusal, audio = _audio_inputs(
+            request,
+            split,
+            onnx=onnx is not None,
+            provider=onnx.execution_provider if onnx is not None else None,
+        )
         if refusal is not None:
             run.record(refusal)
             return run.finish(Status.FAILED_HARNESS)
@@ -3035,11 +3141,14 @@ def _verify_artifact(
             )
         )
         run.manifest["harness"]["audio"] = audio.as_dict()
-        run.limitation(AUDIO_COMPARED)
-        run.limitation(AUDIO_PREFILL_UNCHECKED)
-        run.limitation(
-            AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
-        )
+        if onnx is not None:
+            run.limitation(onnx_verify.audio_compared(_onnx_family(onnx, request)))
+        else:
+            run.limitation(AUDIO_COMPARED)
+            run.limitation(AUDIO_PREFILL_UNCHECKED)
+            run.limitation(
+                AUDIO_TOKENS_DIFFER.format(differ=audio.tokens_differ, clips=len(audio.clips))
+            )
 
     # -- a LoRA file on a base with slots ------------------------------------
     # Before the generation: the file is checked against the base and shown
@@ -3419,6 +3528,15 @@ def _verify_artifact(
     if live.outcome is Outcome.UNCHECKED:
         return run.finish(Status.FAILED_HARNESS)
     if live.outcome is Outcome.FAILED:
+        # The rows it ran, unscored, where they were asked for: which rows were empty or ran
+        # on is what a reader needs to find why, and the manifest names only counts.
+        if request.dump_rows is not None and not pair.candidate.scores_structurally:
+            _dump_rows(
+                run,
+                request.dump_rows,
+                lambda: verify_rows.unscored_rows(split.examples, candidate.generations),
+                unscored=True,
+            )
         return run.finish(Status.FAILED_SMOKE)
 
     # -- do we need the reference? ----------------------------------------
@@ -3931,7 +4049,14 @@ def _verify_artifact(
         "sign": "positive conversion_cost means the converted model scores below the reference",
     }
     if isinstance(cost, Difference):
-        events.metric("conversion_cost", cost.value, ci95=cost.ci95, resolved=cost.resolved)
+        events.metric(
+            "conversion_cost",
+            cost.value,
+            ci95=cost.ci95,
+            low=cost.lower,
+            high=cost.upper,
+            resolved=cost.resolved,
+        )
         if not cost.resolved:
             run.limitation(cost.detail)
         said = resolved_cost_limitation(
@@ -4194,8 +4319,25 @@ def _rows_not_reached(request: VerifyRequest, manifest: dict[str, Any], status: 
         )
 
 
-def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[str, Any]]]) -> None:
-    """Write the rows file and record it, or record why it was not written.
+def _onnx_family(onnx: onnx_convert.OnnxFolder, request: VerifyRequest) -> str | None:
+    """The family an ONNX folder is read as: its convert.json's, else the reference's, which
+    the comparability check holds it to where convert.json names one."""
+    if onnx.family is not None:
+        return onnx.family
+    rules = models.identify(request.reference)
+    return rules.family if rules is not None else None
+
+
+def _dump_rows(
+    run: _Run,
+    path: Path,
+    rows_for: Callable[[], Sequence[Mapping[str, Any]]],
+    *,
+    unscored: bool = False,
+) -> None:
+    """Write the rows file and record it, or record why it was not written. `unscored`: the
+    rows of a run that ended before anything was scored (`verify_rows.unscored_rows`), said so
+    in the record (`unscored`), which `verify_rows.pointer` reads.
 
     Not a verdict: the measurement is complete by the time this runs, so a file
     that could not be written leaves the status alone and is named in the
@@ -4204,7 +4346,10 @@ def _dump_rows(run: _Run, path: Path, rows_for: Callable[[], Sequence[Mapping[st
     letting it out here would turn a finished measurement into a crash.
     """
     try:
-        run.manifest["rows_file"] = verify_rows.write_rows(path, rows_for())
+        block = verify_rows.write_rows(path, rows_for())
+        if unscored:
+            block["unscored"] = True
+        run.manifest["rows_file"] = block
     except Exception as exc:  # noqa: BLE001 - the verdict is already measured; see above
         logger.exception("the rows file %s was not written", path)
         # A `RowsError` names the path itself; anything else is a fault in
@@ -4454,11 +4599,17 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         return Status.FAILED_HARNESS
 
     threshold = request.max_conversion_cost
-    low, high = cost.value - cost.ci95, cost.value + cost.ci95
-    observed: dict[str, Any] = {"threshold": threshold, "value": cost.value, "ci95": cost.ci95}
+    # The interval's own ends: the paired score interval is not symmetric about the value
+    # (`metrics.paired_difference`).
+    low, high = cost.lower, cost.upper
+    observed: dict[str, Any] = {
+        "threshold": threshold,
+        "value": cost.value,
+        "ci95": cost.ci95,
+        "low": low,
+        "high": high,
+    }
     if cost.ci95_rule is not None:
-        # Which rule gave the width: McNemar's, or the rule of three when no pair,
-        # or one or two, were discordant (`metrics.paired_difference`).
         observed["ci95_rule"] = cost.ci95_rule
     name = "conversion cost within threshold"
     # The comparison is between the *interval* and the threshold, not between
@@ -4471,8 +4622,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
     if low > threshold:
         check = Check.failed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is entirely above "
-            f"{threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"entirely above {threshold:.4f}",
             observed=observed,
         )
         status = Status.FAILED_GATE
@@ -4495,7 +4646,8 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         # flat offset -- is its own change.
         check = Check.passed(
             name,
-            f"conversion cost {cost.value:+.4f} ±{cost.ci95:.4f} is within {threshold:.4f}",
+            f"conversion cost {cost.value:+.4f} (95 % interval {low:+.4f}..{high:+.4f}) is "
+            f"within {threshold:.4f}",
             observed=observed,
         )
         status = Status.PASSED
@@ -4506,7 +4658,7 @@ def _gate(run: _Run, request: VerifyRequest, cost: Difference | Unavailable) -> 
         check = Check.unchecked(
             name,
             f"the interval {low:+.4f}..{high:+.4f} straddles the threshold {threshold:.4f}; "
-            f"this split cannot resolve the gate",
+            f"this split cannot resolve the gate{rows_short_of(threshold, cost.n_a)}",
             observed=observed,
         )
         status = Status.INCONCLUSIVE

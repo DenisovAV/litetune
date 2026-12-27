@@ -185,7 +185,10 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
         name = int4_onnx.WRITE_CHECK.format(variant=variant)
         detail = next(c["detail"] for c in report["checks"] if c["name"] == name)
         assert detail.startswith("72 of the graph's 72 4-bit MatMulNBits nodes")
-        assert "KL to the float model on 96 held-back rows 0.30000 before, 0.10000 after" in detail
+        assert (
+            "KL to the float model on the 96 held-back rows that chose the step, "
+            "0.30000 before, 0.10000 after"
+        ) in detail
         # The tuning modelled the CPU provider's arithmetic; a GPU folder's check says so.
         assert ("CPU provider's arithmetic" in detail) is (variant != "cpu-int4-tuned")
     assert result.as_dict()["tuning"] == TUNING
@@ -570,6 +573,19 @@ def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
     run_onnx_export(_request(model, tmp_path, recipes=("int4-tuned",)))
     assert run.gptq_specs, "GPTQ never started"
     assert run.gptq_specs[0]["dense"] == ["linear_attn.in_proj_a", "linear_attn.in_proj_b"]
+
+
+@pytest.mark.parametrize(
+    "family",
+    ["gemma-4-e2b", "gemma-4-e4b", "gemma-4-31b", "nemotron-3.5-bolt-e2b", "nemotron-3.5-bolt-e4b"],
+)
+def test_gemma4s_per_layer_projection_and_its_norm_are_kept_as_mobius_builds_them(family):
+    # mobius builds both into the embedding graph from the float checkpoint, which the tuned
+    # weights' writer does not touch: GPTQ and the tuning must leave them as the float model's.
+    assert onnx_convert._dense(family) == (
+        "per_layer_model_projection",
+        "per_layer_projection_norm",
+    )
 
 
 def test_a_caller_whose_graph_uses_another_block_gets_gptq_on_that_block(run, tmp_path):

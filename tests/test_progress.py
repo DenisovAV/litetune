@@ -795,3 +795,26 @@ def test_a_stream_that_refuses_the_newline_does_not_fail_a_log_call():
     log.propagate = False
     log.warning("training timed out")  # must not raise
     assert "training timed out" in handler.stream.getvalue()
+
+
+def test_a_metric_with_its_interval_ends_is_shown_by_them():
+    # A paired interval is not symmetric (`metrics.paired_difference`): its ends, not ±ci95.
+    out = io.StringIO()
+    render = TerminalRenderer(out, tty=False)
+    render(
+        Event(
+            kind="metric",
+            data={
+                "name": "conversion_cost",
+                "value": 0.0078,
+                "ci95": 0.0103,
+                "low": 0.0018,
+                "high": 0.0182,
+            },
+        )
+    )
+    render(Event(kind="metric", data={"name": "accuracy", "value": 0.9, "ci95": 0.02}))
+    assert (
+        out.getvalue()
+        == "  conversion_cost: 0.0078 [+0.0018, +0.0182]\n  accuracy: 0.9000 ±0.0200\n"
+    )
