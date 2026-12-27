@@ -806,7 +806,10 @@ with a video:
 - **prepare** decodes each clip once, with torchcodec and the machine's FFmpeg, at the frames
   the checkpoint samples (one a second, at most 64), writes them as PNG files with the text
   between them, and proves per clip that they give the input ids of the checkpoint's own video
-  path.
+  path. The clips are decoded 32 to a process, each batch given an hour; a batch that runs out
+  names its rows. A clip torchcodec gives no length is refused naming its row, as the
+  checkpoint's own sampler cannot sample it. Every later stage holds a manifest to the
+  checkpoint, revision, recipe and sampling of its spec.
 - **tune** trains as for pictures, one turn of every frame of the row with its text between
   them, LoRA on the text decoder only. A split of rows with a video trains up to 8192 tokens
   where no `--max-seq-length` is given, the bundle's cache, which `prepare` holds every row to.
@@ -816,12 +819,16 @@ with a video:
   tokens and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
   An application on a GPU that is not Apple's must pass `max_num_tokens` 8192 itself.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run and checks it on 64
-  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)).
+  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); not yet run
+  on a real conversion. The GPTQ of `--recipe int4` refuses rows with a video for a checkpoint
+  trained on none, and so do `verify` and an embedding model's `tune` and `verify`.
 - **verify** gives both sides the frames as pictures of one turn with the text between them
   ([Rows with a video](verify.md#rows-with-a-video)). flutter_edge_ai cannot send such a turn
   today: it puts no text between a message's pictures.
 - **bundle** writes a `video` block into the contract of a checkpoint trained on video: the
-  recipe, the sampling, the text around the frames, and what the runtime needs.
+  recipe, the sampling, the text around the frames, and what the runtime needs, read from the
+  bundled file itself (a `.litertlm`'s `max_num_tokens`, an ONNX folder's recorded bound), and
+  refuses one that does not hold a video of the recipe.
 
 Each frame is resized as a picture is, straight to 512 x 512, in `tune` and in the runtime,
 where the checkpoint's own video path first resizes the longest edge to 512 and then stretches

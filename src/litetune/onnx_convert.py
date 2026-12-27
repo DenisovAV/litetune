@@ -3726,9 +3726,7 @@ def folder_frames_problem(folder: OnnxFolder, max_frames: int) -> str | None:
             f"the folder's convert.json records no passed {PARTS_CHECK!r} check, so nothing says "
             f"its {VISION_GRAPH} takes {max_frames} pictures in one run"
         )
-    observed = found[0].get("observed")
-    observed = observed if isinstance(observed, Mapping) else {}
-    bound, ran = observed.get("vision_batch"), observed.get("max_frames")
+    bound, ran = _recorded_frames(found[0])
     counts = [n for n in (bound, ran) if isinstance(n, int) and not isinstance(n, bool)]
     if len(counts) != 2 or min(counts) < max_frames:
         return (
@@ -3737,6 +3735,29 @@ def folder_frames_problem(folder: OnnxFolder, max_frames: int) -> str | None:
             "the checkpoint again with this litetune"
         )
     return None
+
+
+def _recorded_frames(check: Mapping[str, Any]) -> tuple[Any, Any]:
+    """The bound and the frames a parts check records its vision graph exported for and run
+    on (`vision_batch`, `max_frames` of its observed)."""
+    observed = check.get("observed")
+    observed = observed if isinstance(observed, Mapping) else {}
+    return observed.get("vision_batch"), observed.get("max_frames")
+
+
+def folder_vision_batch(folder: OnnxFolder, max_frames: int) -> int:
+    """The most pictures the folder's convert.json records its vision graph exported for in one
+    run, for a folder `folder_frames_problem` takes for `max_frames` frames; `ValueError` for one
+    it does not, with its reason."""
+    problem = folder_frames_problem(folder, max_frames)
+    if problem is not None:
+        raise ValueError(problem)
+    checks = folder.report.checks if folder.report is not None else ()
+    found = [c for c in checks if c.get("name") == PARTS_CHECK]
+    bound = _recorded_frames(found[0])[0] if len(found) == 1 else None
+    if not isinstance(bound, int) or isinstance(bound, bool):
+        raise ValueError(f"the folder's convert.json records no bound of its {VISION_GRAPH}")
+    return bound
 
 
 # The models of a folder besides its decoder, each with a session of its own where the folder

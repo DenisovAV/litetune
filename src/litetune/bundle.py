@@ -39,6 +39,7 @@ import logging
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -424,13 +425,93 @@ VIDEO_MAX_NUM_TOKENS: Final = (
 VIDEO_ONNX: Final = (
     "onnxruntime-genai is given the turn rendered by the folder's template, one image "
     "placeholder a frame, and the frames as that prompt's images in order (og.Images.open), "
-    "all through vision.onnx in one run of at most {bound} pictures "
-    "(onnx_own_layout.VISION_BATCH)"
+    "all through vision.onnx in one run of at most {bound} pictures, the bound the folder's "
+    "convert.json records"
 )
+
+# What reading a bundle's LlmMetadata is given: a choice, for a read of the file's header and
+# one section, and the environment's provisioning is outside it.
+MAX_NUM_TOKENS_TIMEOUT_S: Final = 600
+
+
+class VideoArtifactError(ContractError):
+    """The bundled model does not hold what its video record says it was built for."""
+
+
+def video_runtime(model: Path | None) -> VideoRuntime | None:
+    """What `model` is, for what its runtime needs of a video: a `.litertlm`, an ONNX folder,
+    or neither."""
+    from litetune.onnx_convert import is_onnx_folder
+
+    if model is None:
+        return None
+    if model.suffix == ".litertlm":
+        return "litertlm"
+    return "onnx" if is_onnx_folder(model) else None
+
+
+def bundle_max_num_tokens(
+    artifact: Path, env: envs.StageEnv = envs.RUNTIME, auto_provision: bool = True
+) -> int | None:
+    """The `max_num_tokens` the `.litertlm` at `artifact` declares in its LlmMetadata, read in
+    `env` by verify's own reading (`evaluate.BUNDLE_MAX_NUM_TOKENS_SOURCE`); None where it
+    declares none. `VideoArtifactError` where it cannot be read."""
+    from litetune.evaluate import BUNDLE_MAX_NUM_TOKENS_SOURCE
+
+    if auto_provision:
+        try:
+            env.provision()
+        except (RuntimeError, OSError) as exc:
+            logger.exception("could not provision environment %r", env.name)
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read, the {env.name} environment "
+                f"could not be provisioned: {exc}"
+            ) from exc
+    with tempfile.TemporaryDirectory(prefix="litetune-bundle-tokens-") as tmp:
+        script = Path(tmp) / "max_num_tokens.py"
+        answer = Path(tmp) / "max_num_tokens.json"
+        script.write_text(
+            "import json\nimport sys\n"
+            + BUNDLE_MAX_NUM_TOKENS_SOURCE
+            + "\n\nwith open(sys.argv[2], 'w', encoding='utf-8') as out:\n"
+            "    json.dump({'max_num_tokens': bundle_max_num_tokens(sys.argv[1])}, out)\n",
+            encoding="utf-8",
+        )
+        try:
+            proc = env.run(
+                ["python", str(script), str(Path(artifact).absolute()), str(answer)],
+                timeout=MAX_NUM_TOKENS_TIMEOUT_S,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.exception("could not read the LlmMetadata of %s", artifact)
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read: {type(exc).__name__}: {exc}"
+            ) from exc
+        if proc.returncode != 0 or not answer.is_file():
+            last = next(
+                (ln for ln in reversed((proc.stderr or "").splitlines()) if ln.strip()),
+                "no stderr",
+            )
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata could not be read: the reading exited "
+                f"{proc.returncode}: {envs.redact_text(last)}"
+            )
+        try:
+            read = json.loads(answer.read_text(encoding="utf-8")).get("max_num_tokens")
+        except (OSError, ValueError, AttributeError) as exc:
+            raise VideoArtifactError(
+                f"{artifact}: its LlmMetadata's reading could not be read: {exc}"
+            ) from exc
+    if read is not None and (not isinstance(read, int) or isinstance(read, bool)):
+        raise VideoArtifactError(f"{artifact}: its LlmMetadata's reading gave {read!r}")
+    return read
 
 
 def video_section(
-    record: Any, base_model: str, runtime: VideoRuntime | None
+    record: Any,
+    base_model: str,
+    model: Path | None,
+    read_max_num_tokens: Callable[[Path], int | None] | None = None,
 ) -> dict[str, Any] | None:
     """The contract's `video` block for a model `tune` trained on rows with a video, read from
     its training record's `video` (`llm_video.RECORD_KEY`), or None where the record has none.
@@ -438,12 +519,18 @@ def video_section(
     Held to the video spec of `base_model` as `convert` and `verify` hold it
     (`llm_video.record_problem`): a record of another recipe, or for a model litetune does not
     train on video, is a `ContractError`, since an application would be told to sample and
-    render frames this model was not trained on. `runtime` is what the bundled model is: what
-    LiteRT-LM or onnxruntime-genai needs of a video is said for it, and nothing for a
-    checkpoint.
+    render frames this model was not trained on. `model` is the bundled model
+    (`video_runtime`): what LiteRT-LM or onnxruntime-genai needs of a video is said for it, from
+    the artifact itself, and nothing for a checkpoint. A `.litertlm` whose LlmMetadata
+    `max_num_tokens` (`read_max_num_tokens`, `bundle_max_num_tokens` unless given) is not the
+    spec's `cache_length`, and an ONNX folder
+    whose convert.json does not record its vision graph taking the spec's `max_frames` in one
+    run (`onnx_convert.folder_frames_problem`), are a `VideoArtifactError`: the contract would
+    promise a video the artifact cannot hold.
     """
     if record is None:
         return None
+    runtime = video_runtime(model)
     spec = llm_video.video_spec_named(base_model)
     if spec is None:
         raise ContractError(
@@ -466,16 +553,34 @@ def video_section(
         "parts": dict(grammar),
         "trained_frames": dict(record["frames"]),
     }
-    if runtime == "litertlm":
+    if runtime == "litertlm" and model is not None:
+        tokens = (read_max_num_tokens or bundle_max_num_tokens)(model)
+        if tokens != spec.cache_length:
+            raise VideoArtifactError(
+                f"{model} holds a session to max_num_tokens {tokens} in its LlmMetadata, where "
+                f"{spec.model}'s video ({spec.recipe}, up to {spec.max_frames} frames) is built "
+                f"for {spec.cache_length}: the contract would promise a video the bundle cannot "
+                "hold. Convert the checkpoint again with this litetune"
+            )
         section["runtime"] = VIDEO_LITERTLM.format(processor=spec.picture.bundle_model_type)
-        section["context_length"] = spec.cache_length
+        section["context_length"] = tokens
         section["max_num_tokens"] = VIDEO_MAX_NUM_TOKENS.format(
-            tokens=spec.cache_length, frames=spec.max_frames
+            tokens=tokens, frames=spec.max_frames
         )
-    elif runtime == "onnx":
-        from litetune.onnx_own_layout import VISION_BATCH
+    elif runtime == "onnx" and model is not None:
+        from litetune.onnx_convert import folder_vision_batch, onnx_folder
 
-        section["runtime"] = VIDEO_ONNX.format(bound=VISION_BATCH[spec.picture.family])
+        folder = onnx_folder(model)
+        if folder is None:
+            raise VideoArtifactError(f"{model} is not an ONNX folder onnxruntime-genai loads")
+        try:
+            bound = folder_vision_batch(folder, spec.max_frames)
+        except ValueError as exc:
+            raise VideoArtifactError(
+                f"{model}: {exc}; the contract would promise a video of {spec.max_frames} "
+                "frames the folder is not shown to take"
+            ) from exc
+        section["runtime"] = VIDEO_ONNX.format(bound=bound)
     return section
 
 

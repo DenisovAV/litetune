@@ -1951,20 +1951,58 @@ def a_video_record(**changed) -> dict:
     return record
 
 
-def test_a_model_with_no_video_record_has_no_video_block():
+def _bundle_file(tmp_path, name="model.litertlm"):
+    model = tmp_path / name
+    model.write_bytes(b"weights")
+    return model
+
+
+def _tokens(value):
+    """A reading of a bundle's LlmMetadata `max_num_tokens` that gives `value`."""
+    return lambda path: value
+
+
+def _onnx_folder(tmp_path, monkeypatch, observed, outcome="passed"):
+    """An ONNX folder whose convert.json records the parts check's `observed`."""
+    import types
+
+    from litetune import onnx_convert
+
+    folder = tmp_path / "cpu-fp32"
+    folder.mkdir()
+    (folder / onnx_convert.GENAI_CONFIG).write_text("{}", encoding="utf-8")
+    checks = ({"name": onnx_convert.PARTS_CHECK, "outcome": outcome, "observed": observed},)
+    read = types.SimpleNamespace(
+        path=folder, report=types.SimpleNamespace(checks=checks), report_problem=None
+    )
+    monkeypatch.setattr(onnx_convert, "onnx_folder", lambda path: read)
+    return folder
+
+
+def test_a_model_with_no_video_record_has_no_video_block(tmp_path):
     from litetune.bundle import video_section
 
-    assert video_section(None, SMOLVLM2, "litertlm") is None
+    never = lambda path: pytest.fail("no record, nothing to read")  # noqa: E731
+    assert video_section(None, SMOLVLM2, _bundle_file(tmp_path), never) is None
     # And its contract keeps the keys it always had.
     assert "video" not in a_contract().as_dict()
 
 
-def test_a_video_block_says_how_a_bundle_is_sent_a_video():
+def test_a_video_block_says_how_a_bundle_is_sent_a_video(tmp_path):
     from litetune import llm_video
     from litetune.bundle import video_section
 
     spec = llm_video.SMOLVLM2_500M_VIDEO
-    block = video_section(a_video_record(), SMOLVLM2, "litertlm")
+    read = []
+
+    def tokens(path):
+        read.append(path)
+        return 8192
+
+    model = _bundle_file(tmp_path)
+    block = video_section(a_video_record(), SMOLVLM2, model, tokens)
+    # Read from the bundle itself.
+    assert read == [model]
     assert block is not None
     assert block["recipe"] == "smolvlm2-video/1" == spec.recipe
     assert block["revision"] == spec.revision
@@ -1984,20 +2022,91 @@ def test_a_video_block_says_how_a_bundle_is_sent_a_video():
     assert '{"type": "video"}' in block["runtime"]
 
 
-def test_an_onnx_folder_s_video_block_names_its_runtime_and_no_litert_cache():
+@pytest.mark.parametrize("bound", [64, 96])
+def test_an_onnx_folder_s_video_block_names_its_own_bound_and_no_litert_cache(
+    tmp_path, monkeypatch, bound
+):
     from litetune.bundle import video_section
-    from litetune.onnx_own_layout import VISION_BATCH
 
-    block = video_section(a_video_record(), SMOLVLM2, "onnx")
+    folder = _onnx_folder(tmp_path, monkeypatch, {"vision_batch": bound, "max_frames": 64})
+    never = lambda path: pytest.fail("an ONNX folder has no LlmMetadata")  # noqa: E731
+    block = video_section(a_video_record(), SMOLVLM2, folder, never)
     assert block is not None
     assert "onnxruntime-genai" in block["runtime"]
-    assert f"at most {VISION_BATCH['smolvlm2']} pictures" in block["runtime"]
+    # The bound the folder's own convert.json records, not a constant of this litetune.
+    assert (
+        f"at most {bound} pictures, the bound the folder's convert.json records"
+        in (block["runtime"])
+    )
     assert "context_length" not in block and "max_num_tokens" not in block
     # A checkpoint has no runtime to speak of.
-    plain = video_section(a_video_record(), SMOLVLM2, None)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    plain = video_section(a_video_record(), SMOLVLM2, checkpoint, never)
     assert plain is not None
     assert not {"runtime", "context_length", "max_num_tokens"} & set(plain)
     assert plain["recipe"] == block["recipe"]
+
+
+@pytest.mark.parametrize("tokens", [4096, None, 16384])
+def test_a_bundle_whose_cache_is_not_the_videos_is_refused(tmp_path, tokens):
+    from litetune.bundle import VideoArtifactError, video_section
+
+    model = _bundle_file(tmp_path)
+    with pytest.raises(VideoArtifactError) as refused:
+        video_section(a_video_record(), SMOLVLM2, model, _tokens(tokens))
+    said = str(refused.value)
+    assert said.startswith(f"{model} holds a session to max_num_tokens {tokens}")
+    assert "built for 8192" in said and "up to 64 frames" in said
+
+
+@pytest.mark.parametrize(
+    ("observed", "outcome", "said"),
+    [
+        ({"vision_batch": 16, "max_frames": None}, "passed", "exported for 16 pictures"),
+        ({"vision_batch": 64, "max_frames": 16}, "passed", "and run on 16"),
+        ({"vision_batch": 64, "max_frames": 64}, "failed", "records no passed"),
+    ],
+    ids=["16-frame-folder", "run-on-fewer", "parts-failed"],
+)
+def test_an_onnx_folder_not_shown_to_take_a_videos_frames_is_refused(
+    tmp_path, monkeypatch, observed, outcome, said
+):
+    from litetune.bundle import VideoArtifactError, video_section
+
+    folder = _onnx_folder(tmp_path, monkeypatch, observed, outcome)
+    with pytest.raises(VideoArtifactError, match=said) as refused:
+        video_section(a_video_record(), SMOLVLM2, folder, _tokens(8192))
+    assert "a video of 64 frames the folder is not shown to take" in str(refused.value)
+
+
+def test_the_bundles_max_num_tokens_is_read_by_verifys_own_reading(tmp_path, monkeypatch):
+    import subprocess
+
+    from litetune import bundle, envs
+    from litetune.evaluate import BUNDLE_MAX_NUM_TOKENS_SOURCE
+
+    model = _bundle_file(tmp_path)
+    seen = []
+
+    def run(self, args, timeout=None, **kwargs):
+        seen.append((self.name, args, timeout, Path(args[1]).read_text(encoding="utf-8")))
+        Path(args[3]).write_text(json.dumps({"max_num_tokens": 8192}), encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    assert bundle.bundle_max_num_tokens(model, auto_provision=False) == 8192
+    [(env, args, timeout, script)] = seen
+    assert env == envs.RUNTIME.name and args[2] == str(model.absolute())
+    assert timeout == bundle.MAX_NUM_TOKENS_TIMEOUT_S
+    assert BUNDLE_MAX_NUM_TOKENS_SOURCE in script
+
+    def fails(self, args, timeout=None, **kwargs):
+        return subprocess.CompletedProcess(args, 1, "", "ModuleNotFoundError: litert_lm_builder")
+
+    monkeypatch.setattr(envs.StageEnv, "run", fails)
+    with pytest.raises(bundle.VideoArtifactError, match="exited 1: ModuleNotFoundError"):
+        bundle.bundle_max_num_tokens(model, auto_provision=False)
 
 
 @pytest.mark.parametrize(
@@ -2010,17 +2119,17 @@ def test_an_onnx_folder_s_video_block_names_its_runtime_and_no_litert_cache():
     ],
     ids=["another-recipe", "no-frames", "not-an-object", "no-video-spec"],
 )
-def test_a_video_record_the_spec_does_not_read_is_refused(record, base, said):
+def test_a_video_record_the_spec_does_not_read_is_refused(tmp_path, record, base, said):
     from litetune.bundle import ContractError, video_section
 
     with pytest.raises(ContractError, match=said):
-        video_section(record, base, "litertlm")
+        video_section(record, base, _bundle_file(tmp_path), _tokens(8192))
 
 
-def test_a_video_block_round_trips_through_the_contract():
+def test_a_video_block_round_trips_through_the_contract(tmp_path):
     from litetune.bundle import video_section
 
-    block = video_section(a_video_record(), SMOLVLM2, "litertlm")
+    block = video_section(a_video_record(), SMOLVLM2, _bundle_file(tmp_path), _tokens(8192))
     contract = a_contract(base_model=SMOLVLM2, video=block)
     said = contract.as_dict()
     assert said["video"] == block
@@ -2101,14 +2210,41 @@ def _metrics(tmp_path, **record) -> str:
     return str(path)
 
 
-def test_bundle_writes_the_video_block_of_a_checkpoint_trained_on_video(tmp_path):
+@pytest.fixture
+def bundle_cache(monkeypatch):
+    """The bundle's LlmMetadata read as declaring `value[0]` tokens, without an environment."""
+    from litetune import bundle
+
+    value = [8192]
+    monkeypatch.setattr(bundle, "bundle_max_num_tokens", lambda path, *a, **k: value[0])
+    return value
+
+
+def test_bundle_writes_the_video_block_of_a_checkpoint_trained_on_video(tmp_path, bundle_cache):
     from litetune.bundle import video_section
     from litetune.cli import main
 
     metrics = _metrics(tmp_path, images={"model": SMOLVLM2}, video=a_video_record())
     main(_video_bundle_argv(tmp_path, "--train-metrics", metrics))
     contract = json.loads((tmp_path / "bundle" / CONTRACT_NAME).read_text(encoding="utf-8"))
-    assert contract["video"] == video_section(a_video_record(), SMOLVLM2, "litertlm")
+    assert contract["video"] == video_section(
+        a_video_record(), SMOLVLM2, tmp_path / "model.litertlm", _tokens(8192)
+    )
+
+
+def test_bundle_refuses_a_bundle_built_for_a_shorter_cache_naming_the_file(
+    tmp_path, bundle_cache, capsys
+):
+    from litetune import cli
+
+    bundle_cache[0] = 4096
+    metrics = _metrics(tmp_path, images={"model": SMOLVLM2}, video=a_video_record())
+    code = cli.main(_video_bundle_argv(tmp_path, "--train-metrics", metrics))
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    err = capsys.readouterr().err
+    assert "model.litertlm holds a session to max_num_tokens 4096" in err
+    assert "metrics.json" not in err
+    assert not (tmp_path / "bundle" / CONTRACT_NAME).exists()
 
 
 @pytest.mark.parametrize(

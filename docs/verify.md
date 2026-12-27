@@ -83,7 +83,12 @@ PNG's bytes, with text parts between them, never a video part, and with `max_num
 the bundle's own, which LiteRT-LM on a GPU that is not Apple's does not take from the bundle
 ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)); an ONNX
 folder on onnxruntime-genai as the images of one prompt, one placeholder a frame. `--backend npu`
-refuses them: `convert litertlm --npu` compiles no vision encoder.
+refuses them: `convert litertlm --npu` compiles no vision encoder. Rows with a video are refused
+for a reference with no video spec (Gemma 4, Qwen 3.5, a text model), whose split is read without
+them, rather than scored as their text. A row whose turn on LiteRT-LM fills the engine's
+`max_num_tokens` is that row's error, naming the tokens and the limit: LiteRT-LM ends a decode at
+a full cache as at a stop token and says nothing (`runtime/core/tasks.cc:155-157` at v0.21.0), so
+its answer would be cut where the reference's is not.
 
 That is the runtime's message shape, not what an application can send through flutter_edge_ai
 today. flutter_edge_ai puts a message's images before or after its text and none between them

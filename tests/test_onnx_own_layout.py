@@ -726,6 +726,54 @@ def test_parts_that_do_not_take_a_videos_frames_build_nothing(own_run, tmp_path,
     assert own_run.builds == []
 
 
+def test_convert_gives_internvl3s_parts_the_bound_pictures_always_had(monkeypatch, tmp_path):
+    # Its picture is no video spec's: the graph is exported for 16 pictures, no run on a
+    # video's frames is asked, and the batch parity is checked as for any layout. Not run on a
+    # real conversion yet.
+    import io
+    import types
+
+    from litetune.events import EventStream
+
+    asked: list[dict[str, Any]] = []
+    rows = INTERNVL3_LAYOUT.tokens_per_picture
+    answer = {
+        "ok": True,
+        "wrapper_vs_transformers": 0.0,
+        "graph_vs_wrapper": 1e-6,
+        "text_decoder_vs_checkpoint": 0.0,
+        "batch_vs_alone": 0.0,
+        "tokens_per_picture": rows,
+        "vision_batch": 16,
+        "max_frames": None,
+        "vision_rows_at_max_frames": None,
+        "peak_rss_mb_before_max_frames": None,
+        "vision_peak_rss_mb_at_max_frames": None,
+    }
+
+    def parts(request, folder, spec, mode):
+        asked.append(spec)
+        return answer, ""
+
+    monkeypatch.setattr(onnx_convert, "_run_parts_script", parts)
+    from litetune.checks import CheckSet
+
+    result = types.SimpleNamespace(checks=CheckSet("convert"))
+    request: Any = types.SimpleNamespace(model=tmp_path / "ivl")
+    events = EventStream(io.StringIO())
+    assert onnx_convert._own_parts(request, result, events, INTERNVL3_LAYOUT, tmp_path / "p")
+    (spec,) = asked
+    assert (spec["vision_batch"], spec["max_frames"]) == (16, None)
+    (check,) = result.checks.checks
+    assert check.outcome is Outcome.PASSED
+    assert "exported for up to 16 pictures in one run;" in check.detail
+    assert "two pictures in one batch give each one's rows alone" in check.detail
+    assert "as a video's frames are sent" not in check.detail
+    assert check.observed["batch_vs_alone"] == 0.0
+    assert "batch_gap = batch_parity(run, patches.numpy(), second)" in PARTS_SOURCE
+    assert PARTS_SOURCE.count("return vision_parts(spec, model, Vision().eval(),") == 2
+
+
 def test_internvl3_parts_are_not_run_on_frames_it_has_no_video_for():
     from litetune.onnx_convert import batch_problem
 

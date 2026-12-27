@@ -51,7 +51,7 @@ from litetune.bundle import (
     BundleResult,
     Contract,
     ContractError,
-    VideoRuntime,
+    VideoArtifactError,
     WireConvention,
     build_bundle,
     versions_from,
@@ -4023,16 +4023,10 @@ def _bundle(args: argparse.Namespace) -> int:
     established_against, runtime_notes = _runtime_established(manifest, versions_from(envs.RUNTIME))
     # A model trained on rows with a video: how an application sends it one, from the training
     # record that says so.
-    model_path = Path(args.model)
-    runtime: VideoRuntime | None = (
-        "litertlm"
-        if model_path.suffix == ".litertlm"
-        else "onnx"
-        if is_onnx_folder(model_path)
-        else None
-    )
     try:
-        video = video_section(recorded.get(llm_video.RECORD_KEY), args.base_model, runtime)
+        video = video_section(recorded.get(llm_video.RECORD_KEY), args.base_model, Path(args.model))
+    except VideoArtifactError as exc:
+        raise BundleInputError(str(exc)) from exc
     except ContractError as exc:
         raise BundleInputError(f"{args.train_metrics}: {exc}") from exc
     contract = Contract(
