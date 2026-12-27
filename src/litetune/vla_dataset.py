@@ -223,6 +223,11 @@ def is_vla_split(path: Path) -> bool:
     return record is not None and record.get("kind") == SPLIT_KIND
 
 
+def is_policy_config(config: Mapping[str, Any]) -> bool:
+    """A LeRobot policy's config.json of a type litetune serves (`POLICY_TYPES`)."""
+    return config.get("type") in POLICY_TYPES
+
+
 def is_vla_policy(path: Path) -> bool:
     """A VLA checkpoint: litetune's tune output, or a bare LeRobot policy of a supported type."""
     if not path.is_dir():
@@ -231,7 +236,7 @@ def is_vla_policy(path: Path) -> bool:
     if record is not None and record.get("direction") == DIRECTION:
         return True
     config = _json_object(path / "config.json")
-    return config is not None and config.get("type") in POLICY_TYPES
+    return config is not None and is_policy_config(config)
 
 
 def is_vla_onnx_folder(path: Path) -> bool:

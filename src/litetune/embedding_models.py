@@ -125,6 +125,21 @@ BGE_SMALL_EN_V15: Final = EmbeddingFamily(
     recipe_device="mps",
 )
 
+# The `convert` flags an exported family's convert (`embedding_encoder`) does not read, by the
+# argparse name and the flag: each is refused by name rather than ignored.
+ENCODER_EXPORT_UNREAD_FLAGS: Final[tuple[tuple[str, str], ...]] = (
+    ("calibration_data", "--calibration-data"),
+    ("cache_length", "--cache-length"),
+    ("flag", "--flag"),
+    ("externalize_embedder", "--externalize-embedder"),
+    ("train_metrics", "--train-metrics"),
+    ("base_model", "--base-model"),
+    ("weights", "--weights"),
+    ("npu", "--npu"),
+    ("base_litertlm", "--base-litertlm"),
+    ("base_litertlm_440m", "--base-litertlm-440m"),
+)
+
 FAMILIES: Final[tuple[EmbeddingFamily, ...]] = (EMBEDDING_GEMMA_2, BGE_SMALL_EN_V15)
 MODEL_IDS: Final[tuple[str, ...]] = tuple(family.model for family in FAMILIES)
 

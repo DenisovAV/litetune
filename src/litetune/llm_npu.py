@@ -62,13 +62,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, models
+from litetune import envs, inputs, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import NPU_SOCS, host_problem
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.recipes import resolve
 from litetune.storage import hash_file
+from litetune.verdict import Refusal
 
 logger = logging.getLogger(__name__)
 
@@ -407,6 +408,22 @@ def parameter_band(family: str) -> tuple[int, int]:
 def family_problem(family: str | None, identity: str, parameters: int | None = None) -> str | None:
     """Why this family, at this checkpoint size, is refused on `--npu`, or `None`. The size is
     `parameters` when the checkpoint's own count is known, otherwise read from `identity`."""
+    verdict = family_verdict(family, identity, parameters)
+    return verdict.reason if verdict is not None else None
+
+
+def family_verdict(
+    family: str | None, identity: str, parameters: int | None = None
+) -> Refusal | None:
+    """`family_problem`, saying which kind it is: a `BLOCKED` family is refused, a family or a
+    size not measured on this path is not built."""
+    verdict = _family_problem(family, identity, parameters)
+    if verdict is None:
+        return None
+    return Refusal("refused" if family in BLOCKED else "not_built", verdict)
+
+
+def _family_problem(family: str | None, identity: str, parameters: int | None) -> str | None:
     measured = ", ".join(f"{f} ({FAMILIES[f]})" for f in sorted(FAMILIES))
     if family in BLOCKED:
         return f"--npu: {identity} is {family}, which is refused here: {BLOCKED[family]}"
@@ -437,6 +454,19 @@ def family_problem(family: str | None, identity: str, parameters: int | None = N
     return None
 
 
+def media_problem(identity: str, takes: tuple[inputs.Input, ...]) -> str | None:
+    """Why `--npu` refuses a checkpoint that takes more than text, or None: every bundle this
+    path has compiled is of a text model (`FAMILIES`), and none carried a vision or audio tower."""
+    more = [i for i in takes if i != inputs.TEXT]
+    if not more:
+        return None
+    return (
+        f"--npu: {identity} takes {' and '.join(more)} as well as text; no bundle with a vision "
+        "or audio tower has been compiled on this path, which is measured on text models only, "
+        "so it is refused rather than compiled on trust"
+    )
+
+
 def request_problem(
     socs: tuple[str, ...],
     cache_length: int,
@@ -445,8 +475,10 @@ def request_problem(
     identity: str,
     decision: bool,
     parameters: int | None = None,
+    takes: tuple[inputs.Input, ...] = (inputs.TEXT,),
 ) -> str | None:
-    """Why `convert litertlm --npu` of an LLM checkpoint is refused, or `None`."""
+    """Why `convert litertlm --npu` of an LLM checkpoint is refused, or `None`. `takes` is what
+    the checkpoint's config.json says it takes (`inputs.takes`)."""
     unknown = [s for s in socs if s not in NPU_SOCS]
     if unknown:
         return f"--npu {', '.join(unknown)}: one of {', '.join(NPU_SOCS)}"
@@ -456,6 +488,12 @@ def request_problem(
         return f"--npu names a SoC twice: {', '.join(socs)}"
     if decision:
         return f"--npu: {identity} records a decision; {DECISION_REFUSAL}"
+    if family in BLOCKED or family not in FAMILIES:
+        # Before the towers, as the catalog asks it (`capabilities._llm_npu`): a known-broken
+        # family says so whatever the checkpoint takes.
+        return family_problem(family, identity, parameters)
+    if (media := media_problem(identity, takes)) is not None:
+        return media
     if not MIN_CACHE_LENGTH <= cache_length <= MAX_CACHE_LENGTH:
         return (
             f"--cache-length {cache_length}: from {MIN_CACHE_LENGTH} (one {PREFILL_LENGTH}-token "
@@ -468,6 +506,18 @@ def request_problem(
             "as every measured bundle's was"
         )
     return family_problem(family, identity, parameters)
+
+
+def _checkpoint_takes(model: Path) -> tuple[inputs.Input, ...]:
+    """What the checkpoint's config.json says it takes (`inputs.takes`); text where there is no
+    config.json object to read."""
+    try:
+        config = json.loads((model / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (inputs.TEXT,)
+    if not isinstance(config, dict):
+        return (inputs.TEXT,)
+    return inputs.takes(config)
 
 
 def read_calibration_rows(path: Path) -> list[dict[str, str]]:
@@ -760,6 +810,10 @@ def run_llm_npu_export(
     except ValueError as exc:
         return _cannot(result, events, NPU_REQUEST_CHECK, f"{request.model}: {exc}")
     result.parameters = parameters
+    try:
+        checkpoint_takes = _checkpoint_takes(Path(request.model))
+    except inputs.UnknownArchitecture as exc:
+        return _cannot(result, events, NPU_REQUEST_CHECK, f"{request.model}: {exc}")
     problem = request_problem(
         request.socs,
         request.cache_length,
@@ -767,6 +821,7 @@ def run_llm_npu_export(
         identity=result.identity,
         decision=decision,
         parameters=parameters,
+        takes=checkpoint_takes,
     )
     if problem:
         return _cannot(result, events, NPU_REQUEST_CHECK, problem)

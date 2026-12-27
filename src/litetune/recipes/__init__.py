@@ -112,6 +112,28 @@ def tuned(recipe: str) -> bool:
     return recipe.strip() in TUNED_RECIPES
 
 
+def tuned_int4_problem(
+    *, policy: bool = False, lora_base: bool = False, npu: bool = False, embedding: bool = False
+) -> str | None:
+    """Why `--recipe int4-tuned` is refused for this `convert litertlm`, or None: it is the
+    language model path's (`int4_tune`), for a checkpoint of one task."""
+    if policy:
+        return (
+            "--recipe int4-tuned is for language models; a VLA policy's int4 is tuned already "
+            "where the export environment sees a GPU: --recipe int4"
+        )
+    if lora_base:
+        return (
+            "--recipe int4-tuned tunes a checkpoint to its own float answers on its task's rows; "
+            "a LoRA base is shared by adapters of other tasks, and is not tuned"
+        )
+    if npu:
+        return "--recipe int4-tuned is block-32 int4, which --npu does not build"
+    if embedding:
+        return "--recipe int4-tuned is for language models, not an embedding checkpoint"
+    return None
+
+
 def resolve(recipe: str) -> str:
     """The recipe a name stands for: an alias's recipe, any other name as given."""
     return ALIASES.get(recipe, recipe)

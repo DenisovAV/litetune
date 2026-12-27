@@ -421,7 +421,7 @@ class EmbeddingExportRequest:
                 f"npu_timeout_s must be at least 1, got {self.npu_timeout_s}"
             )
         object.__setattr__(self, "npu", tuple(self.npu))
-        problem = _npu_request_problem(self.npu, self.weights)
+        problem = npu_request_problem(self.npu, self.weights)
         if problem is not None:
             raise EmbeddingExportError(problem)
         object.__setattr__(self, "model", Path(self.model))
@@ -474,7 +474,17 @@ class EmbeddingExportRequest:
         }
 
 
-def _npu_request_problem(socs: tuple[str, ...], weights: str) -> str | None:
+def npu_image_soc_problem(socs: tuple[str, ...], model: str) -> str | None:
+    """Why `--npu` with these SoCs is refused for a checkpoint tuned on images, or None. An
+    Intel LNL image file compiles both encoders (Google publishes no LNL text-vision file);
+    every other SoC splices into Google's file for it, which `VISION_NPU_FILES` pins."""
+    unpinned = [soc for soc in socs if soc not in VISION_NPU_FILES and soc not in INTEL_SOCS]
+    if not unpinned:
+        return None
+    return NPU_IMAGE_SOC_REFUSED.format(socs=", ".join(unpinned), model=model, pinned=npu_socs())
+
+
+def npu_request_problem(socs: tuple[str, ...], weights: str) -> str | None:
     """Why `--npu` with these SoCs and weights is refused, or None."""
     intel = [s for s in socs if s in INTEL_SOCS]
     qualcomm = [s for s in socs if s not in INTEL_SOCS]
@@ -604,15 +614,8 @@ def _refuse_request(request: EmbeddingExportRequest, record: EmbeddingRecord) ->
         owned.check_destination(request.report_path, owned.has_schema(EMBEDDING_CONVERT_SCHEMA))
     except owned.NotOurs as exc:
         raise EmbeddingExportError(f"{exc}; move it away or pass another --output-dir") from exc
-    # An Intel LNL image file compiles both encoders (Google publishes no LNL text-vision
-    # file); every other SoC splices into Google's file for it.
-    unpinned = [soc for soc in request.npu if soc not in VISION_NPU_FILES and soc not in INTEL_SOCS]
-    if record.is_image and unpinned:
-        raise EmbeddingExportError(
-            NPU_IMAGE_SOC_REFUSED.format(
-                socs=", ".join(unpinned), model=request.model, pinned=npu_socs()
-            )
-        )
+    if record.is_image and (problem := npu_image_soc_problem(request.npu, str(request.model))):
+        raise EmbeddingExportError(problem)
     if not record.is_image and request.base_litertlm_440m is not None:
         raise EmbeddingExportError(
             f"--base-litertlm-440m is Google's text-vision file, for a checkpoint tuned on "
