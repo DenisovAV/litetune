@@ -34,16 +34,28 @@ from dataclasses import replace
 from pathlib import Path
 from typing import IO, Any, NoReturn
 
-from litetune import calibration, envs, jsonfile, models, structured, stt_dataset, verify_rows
+from litetune import (
+    calibration,
+    envs,
+    jsonfile,
+    llm_video,
+    models,
+    structured,
+    stt_dataset,
+    verify_rows,
+)
 from litetune._version import __version__
 from litetune.bundle import (
     BundleError,
     BundleRequest,
     BundleResult,
     Contract,
+    ContractError,
+    VideoRuntime,
     WireConvention,
     build_bundle,
     versions_from,
+    video_section,
 )
 from litetune.checks import Outcome, worst
 from litetune.decision_verify import (
@@ -4009,6 +4021,20 @@ def _bundle(args: argparse.Namespace) -> int:
             "calls no tools; drop --declarations"
         )
     established_against, runtime_notes = _runtime_established(manifest, versions_from(envs.RUNTIME))
+    # A model trained on rows with a video: how an application sends it one, from the training
+    # record that says so.
+    model_path = Path(args.model)
+    runtime: VideoRuntime | None = (
+        "litertlm"
+        if model_path.suffix == ".litertlm"
+        else "onnx"
+        if is_onnx_folder(model_path)
+        else None
+    )
+    try:
+        video = video_section(recorded.get(llm_video.RECORD_KEY), args.base_model, runtime)
+    except ContractError as exc:
+        raise BundleInputError(f"{args.train_metrics}: {exc}") from exc
     contract = Contract(
         prompt_mode=prompt_mode,
         wire_convention=(WireConvention(args.wire_convention) if args.wire_convention else None),
@@ -4027,6 +4053,7 @@ def _bundle(args: argparse.Namespace) -> int:
         stop_tokens=stop_tokens,
         notes=tuple(args.note) + terminator_notes + (prompt_mode_note,),
         structured_output=structured_output,
+        video=video,
     )
     request = BundleRequest(
         output_dir=args.output_dir,

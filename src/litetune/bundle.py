@@ -44,9 +44,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, Literal
 
-from litetune import envs, jsonfile, owned, structured, wheels
+from litetune import envs, jsonfile, llm_video, owned, structured, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.decision_section import (
     SECTION_NAME,
@@ -215,6 +215,10 @@ class Contract:
     # whether a constrained reply was measured. `None` for every other model,
     # whose contract keeps the keys it always had.
     structured_output: Mapping[str, Any] | None = None
+    # How a model trained on video is sent one (`video_section`): its recipe, the text between
+    # the frames and what the runtime needs. `None` for every other model, whose contract
+    # keeps the keys it always had.
+    video: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.prompt_mode is None:
@@ -340,6 +344,7 @@ class Contract:
                 if self.structured_output is not None
                 else {}
             ),
+            **({"video": dict(self.video)} if self.video is not None else {}),
         }
 
     @classmethod
@@ -375,7 +380,103 @@ class Contract:
             notes=data.get("notes") or (),
             decision=data.get("decision"),
             structured_output=data.get("structured_output"),
+            video=data.get("video"),
         )
+
+
+# -- a model trained on video -----------------------------------------------------------------
+
+# What the bundled model is, for what its runtime needs of a video: a `.litertlm` for LiteRT-LM,
+# an ONNX folder for onnxruntime-genai, or neither (a checkpoint).
+VideoRuntime = Literal["litertlm", "onnx"]
+
+# A frame is a picture to every runtime litetune converts for: the turn the model was trained
+# on (`llm_video.VIDEO_TURN_SOURCE`'s `video_turn`) is the recipe's text parts with one image
+# part a frame between them, then the question.
+VIDEO_FRAMES_AS: Final = (
+    "each frame is one image part of the user turn, its picture's bytes as any picture this "
+    "model takes, in the order the frames were sampled, with the recipe's text parts between "
+    "them (parts) and the question after them (order)"
+)
+
+# LiteRT-LM 0.21.0 refuses a `{"type": "video"}` content item for every processor that is not
+# given a video expander (`multimodal_processor_helper.cc:219-224`); only its Qwen4 processor
+# is, and the `fast_vlm` processor of SmolVLM2's bundles is not
+# (`fastvlm_data_processor.cc:46-72`).
+VIDEO_LITERTLM: Final = (
+    "the bundle's LiteRT-LM processor ({processor}) has no video type: litert-lm 0.21.0 refuses a "
+    '{{"type": "video"}} content item for it ("Video input is not supported by this model.", '
+    "multimodal_processor_helper.cc:219-224), so a video is sent as its frames, as image parts"
+)
+
+# `engine_settings.cc` at v0.21.0: with no `max_num_tokens` from the caller, a GPU that is not
+# Apple's takes the bundle's metadata only up to 4096 and above it sizes the session from the
+# prompt the engine is given as a hint (:459-470), 4096 when it is given none (:477-495). A
+# video of the recipe's most frames is more than 4096 tokens (`models._SMOLVLM2_CACHE_REASON`).
+VIDEO_MAX_NUM_TOKENS: Final = (
+    "an application that runs this bundle on a GPU that is not Apple's must pass max_num_tokens "
+    "{tokens} itself: without it, litert-lm 0.21.0 takes the bundle's {tokens} only up to 4096 "
+    "there and otherwise sizes the session from the prompt it was given when the engine was "
+    "created, 4096 for none (engine_settings.cc:477-495), too few for a video of the recipe's "
+    "{frames} frames"
+)
+
+VIDEO_ONNX: Final = (
+    "onnxruntime-genai is given the turn rendered by the folder's template, one image "
+    "placeholder a frame, and the frames as that prompt's images in order (og.Images.open), "
+    "all through vision.onnx in one run of at most {bound} pictures "
+    "(onnx_own_layout.VISION_BATCH)"
+)
+
+
+def video_section(
+    record: Any, base_model: str, runtime: VideoRuntime | None
+) -> dict[str, Any] | None:
+    """The contract's `video` block for a model `tune` trained on rows with a video, read from
+    its training record's `video` (`llm_video.RECORD_KEY`), or None where the record has none.
+
+    Held to the video spec of `base_model` as `convert` and `verify` hold it
+    (`llm_video.record_problem`): a record of another recipe, or for a model litetune does not
+    train on video, is a `ContractError`, since an application would be told to sample and
+    render frames this model was not trained on. `runtime` is what the bundled model is: what
+    LiteRT-LM or onnxruntime-genai needs of a video is said for it, and nothing for a
+    checkpoint.
+    """
+    if record is None:
+        return None
+    spec = llm_video.video_spec_named(base_model)
+    if spec is None:
+        raise ContractError(
+            f"the training record says the model was trained on video, and --base-model "
+            f"{base_model} is not {llm_video.video_models()}, the models litetune trains on video"
+        )
+    problem = llm_video.record_problem(record, spec)
+    if problem is not None:
+        raise ContractError(f"the training record's video: {problem}")
+    grammar = llm_video.PARTS_GRAMMAR[spec.recipe]
+    section: dict[str, Any] = {
+        "recipe": spec.recipe,
+        "revision": spec.revision,
+        "sampling": dict(spec.sampling),
+        "max_frames": spec.max_frames,
+        "order": spec.order,
+        "frame_tokens": spec.picture.vision_tokens,
+        "frames_as": "image parts",
+        "frames_as_meaning": VIDEO_FRAMES_AS,
+        "parts": dict(grammar),
+        "trained_frames": dict(record["frames"]),
+    }
+    if runtime == "litertlm":
+        section["runtime"] = VIDEO_LITERTLM.format(processor=spec.picture.bundle_model_type)
+        section["context_length"] = spec.cache_length
+        section["max_num_tokens"] = VIDEO_MAX_NUM_TOKENS.format(
+            tokens=spec.cache_length, frames=spec.max_frames
+        )
+    elif runtime == "onnx":
+        from litetune.onnx_own_layout import VISION_BATCH
+
+        section["runtime"] = VIDEO_ONNX.format(bound=VISION_BATCH[spec.picture.family])
+    return section
 
 
 # ---------------------------------------------------------------------------

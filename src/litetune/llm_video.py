@@ -115,6 +115,32 @@ VIDEO_SPECS: Final[tuple[VideoSpec, ...]] = (SMOLVLM2_500M_VIDEO,)
 
 RECIPES: Final[tuple[str, ...]] = tuple(s.recipe for s in VIDEO_SPECS)
 
+# The text each recipe puts around a video's frames, as an application must write it to send a
+# video the model was trained on: what `FRAMES_SCRIPT`'s recipe function (`smolvlm2_parts`)
+# renders into a manifest's `parts`, said for the bundle's contract. The braces name what each
+# video fills in.
+PARTS_GRAMMAR: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
+    {
+        "smolvlm2-video/1": MappingProxyType(
+            {
+                "opening": (
+                    "You are provided the following series of {frames_in_words} frames from a "
+                    "{duration} [H:MM:SS] video.\n"
+                ),
+                "before_each_frame": "\nFrame from {minutes:02d}:{seconds:02d}:",
+                "after_the_frames": "\n\n",
+                "frames_in_words": "the number of frames, in English words (num2words)",
+                "duration": (
+                    "the clip's length in whole seconds as H:MM:SS (str of a timedelta), or the "
+                    "last frame's time where the clip gives no length"
+                ),
+                "minutes": "the whole minutes of the frame's time in the clip",
+                "seconds": "the whole seconds of the frame's time past its minutes",
+            }
+        ),
+    }
+)
+
 # Families whose checkpoints take video by their files and that litetune does not tune on
 # video, each with why, by `models.ModelRules.family`. `prepare` refuses their video rows with
 # it, and `capabilities` says it.
