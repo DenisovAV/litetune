@@ -112,6 +112,21 @@ from litetune.llm_images import (
     picture_spec_for,
     sha256_hex,
 )
+from litetune.llm_video import (
+    FRAMES_DIR,
+    VIDEO_DIR,
+    VIDEO_MEDIA,
+    VIDEO_NOT_BUILT,
+    VIDEO_SPECS,
+    ClipFacts,
+    ClipRequest,
+    TorchcodecVideoDecoder,
+    VideoCheckUnavailable,
+    VideoDecoder,
+    VideoSpec,
+    has_video,
+    video_spec_for,
+)
 from litetune.metrics import (
     END_CALL,
     ESCAPE_SPELLINGS,
@@ -1179,6 +1194,34 @@ class SplitClip:
 
 
 @dataclass(frozen=True)
+class SplitVideo:
+    """A row's video: the clip it is read from, and the manifest and frames `prepare` wrote.
+
+    One manifest per clip's bytes and recipe (`llm_video.FRAMES_SCRIPT`), named by its
+    sha256, and one file per frame's bytes, so a clip under several rows, or a frame two clips
+    share, is one file in the split.
+    """
+
+    source: Path
+    source_sha256: str
+    source_bytes: int
+    manifest_sha256: str
+    # Each frame's path in the split, in frame order.
+    frames: tuple[str, ...]
+    seconds: float
+
+    @property
+    def sha256(self) -> str:
+        """The digest the split's row names: the manifest's."""
+        return self.manifest_sha256
+
+    @property
+    def relative(self) -> str:
+        """The split row's `video`: relative to the split, with `/` on every platform."""
+        return f"{VIDEO_DIR}/{self.manifest_sha256}.json"
+
+
+@dataclass(frozen=True)
 class Row:
     """One example, carrying the line it came from so it can be named later."""
 
@@ -1200,6 +1243,8 @@ class Row:
     image_with_prompt: bool = False
     # A Gemma 4 row's audio clip (`llm_audio`), heard after the `prompt`.
     audio: SplitClip | None = None
+    # A row's video (`llm_video`), shown before the `prompt` as the frames of its manifest.
+    video: SplitVideo | None = None
     # An optional caller-supplied split group. Rows with the same value are
     # kept together; `None` preserves the split behaviour from before groups.
     group: str | None = None
@@ -1218,6 +1263,18 @@ class Row:
 
     def as_record(self) -> dict[str, Any]:
         grouped = {"group": self.group} if self.group is not None else {}
+        if self.video is not None:
+            # The manifest's digest: the manifest names every frame's, so `content_sha256`
+            # of the JSONL covers the frames' pixels through it.
+            return {
+                "prompt": self.prompt,
+                "video": self.video.relative,
+                "video_sha256": self.video.sha256,
+                "completion": self.completion,
+                "target": self.target if isinstance(self.target, str) else None,
+                "source_line": self.lineno,
+                **grouped,
+            }
         if self.audio is not None:
             # As a Gemma 4 picture row: the digest covers the clip's bytes.
             return {
@@ -2520,6 +2577,331 @@ def locate_llm_audio(
     return located
 
 
+# -- rows that carry a video (`llm_video`) -------------------------------------
+
+LLM_VIDEO_ROWS_FOR = "rows with a 'video' are read as videos for --base-model " + " or ".join(
+    s.model for s in VIDEO_SPECS
+)
+
+# As `IMAGES_NOT_READ`, for videos.
+VIDEO_NOT_READ = (
+    "{count} row(s) carry a 'video', and {model} is not a model litetune reads videos for: "
+    + LLM_VIDEO_ROWS_FOR
+    + ". Trained as their text alone, the rows would teach answers to videos the model never "
+    "sees; drop the 'video' from those rows, or name one of those models"
+)
+
+# For a family whose checkpoints take video and that litetune does not train on it, with why
+# (`llm_video.VIDEO_NOT_BUILT`).
+VIDEO_NOT_BUILT_FOR = (
+    "{count} row(s) carry a 'video', and litetune does not train {model} on video: {reason}. "
+    "Drop the 'video' from those rows, or name one of these: " + LLM_VIDEO_ROWS_FOR
+)
+
+VIDEO_WITHOUT_A_MODEL = (
+    "{count} row(s) carry a 'video', and no --base-model was named. " + LLM_VIDEO_ROWS_FOR + ": "
+    "pass --base-model, so that the videos are read, or are left out by a choice that names the "
+    "model"
+)
+
+# What a video row's measured length is (`LengthStats.measures`).
+VIDEO_LENGTH = (
+    "the user turn as the checkpoint's own processor expands it (the video's frames and text, "
+    "then the prompt), the completion as tune gives it, plus sequence_overhead_tokens"
+)
+
+VIDEO_OVER_BUDGET = (
+    "{where}: this row is {total} tokens with its video, over the {cache} tokens "
+    "{model}'s video is built for (`llm_video.VideoSpec.cache_length`, the cache a bundle holds "
+    "it in): its {frames} frames and their text with the prompt are {user} tokens, the answer "
+    "{completion}, and the ending tune appends {overhead} (`SEQUENCE_OVERHEAD_TOKENS`). "
+    "Truncating it would drop the supervised span; ask about a shorter clip, or give a shorter "
+    "answer{more}"
+)
+
+LLM_VIDEO_READ = (
+    "the rows' 'video' fields are read as videos: each clip is decoded once with the "
+    "checkpoint's own sampler and written as pictures with the text between them "
+    "({recipe}, `llm_video.FRAMES_SCRIPT`), proved to give the input ids of the checkpoint's "
+    "own video path"
+)
+
+
+@dataclass
+class VideoStats:
+    """What the videos of a split are."""
+
+    rows: int
+    clips: int
+    frames: int
+    seconds: dict[str, float]
+    # The bytes of every manifest and frame the split holds under `video/`.
+    bytes: int
+    recipe: str
+    decoder: dict[str, Any]
+    # The largest pixel difference any clip's proof recorded.
+    pixel_max_abs_diff: float
+    # The split's video directory, once written.
+    path: Path | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "rows": self.rows,
+            "clips": self.clips,
+            "frames": self.frames,
+            "seconds": self.seconds,
+            "bytes": self.bytes,
+            "recipe": self.recipe,
+            "decoder": self.decoder,
+            "pixel_max_abs_diff": self.pixel_max_abs_diff,
+            "path": str(self.path) if self.path is not None else None,
+        }
+
+
+def refuse_video_rows(model: str | None, objects: Sequence[tuple[int, dict[str, Any]]]) -> None:
+    """Refuse rows with a video for a model without a `VideoSpec`, before anything else is read
+    of them: `VIDEO_WITHOUT_A_MODEL`, `VIDEO_NOT_BUILT_FOR` for a family that table names, and
+    otherwise `VIDEO_NOT_READ`."""
+    count = sum(1 for _, obj in objects if has_video(obj))
+    if not count or video_spec_for(model) is not None:
+        return
+    if model is None:
+        raise PrepareError(VIDEO_WITHOUT_A_MODEL.format(count=count))
+    family = _family_of(model)
+    if family is not None and family in VIDEO_NOT_BUILT:
+        raise PrepareError(
+            VIDEO_NOT_BUILT_FOR.format(count=count, model=model, reason=VIDEO_NOT_BUILT[family])
+        )
+    raise PrepareError(VIDEO_NOT_READ.format(count=count, model=model))
+
+
+def locate_llm_videos(
+    path: Path,
+    objects: Sequence[tuple[int, dict[str, Any]]],
+    rows: Sequence[Row],
+    spec: VideoSpec,
+) -> list[Path]:
+    """Each row's clip, located; refused, naming the row, if it cannot be trained.
+
+    `rows` are `_rows_from(objects)`, in the same order. Refused: a file mixing rows with a
+    video and rows without, a `video` that is not the path of one file (a list asks for
+    several clips, which this path does not train), a row whose target is a tool call, and a
+    file that is not there or not a regular file. The path is read as an `image`'s is.
+    """
+    name = spec.picture.name
+    with_video = [lineno for lineno, obj in objects if has_video(obj)]
+    if len(with_video) != len(objects):
+        without = next(lineno for lineno, obj in objects if not has_video(obj))
+        raise PrepareError(
+            f"{path}:{without}: this row gives no video, and line {with_video[0]} does. A rows "
+            "file for videos gives one in every row; put the text rows in a file of their own"
+        )
+    located: list[Path] = []
+    for (lineno, obj), row in zip(objects, rows, strict=True):
+        where = f"{path}:{lineno}"
+        value = obj["video"]
+        if isinstance(value, list):
+            raise PrepareError(
+                f"{where}: 'video' gives {len(value)} clips. A row here is one video and one "
+                f"text; litetune has not trained {name} on several videos in one turn"
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise PrepareError(
+                f"{where}: 'video' must be the path of a video file, relative to "
+                f"{path.parent} or absolute; got {json.dumps(value)}"
+            )
+        if isinstance(row.target, ToolCall):
+            raise PrepareError(
+                f"{where}: this row's target is a tool call, and it gives a video. litetune "
+                f"trains {name} on videos with text answers only"
+            )
+        file = _image_path(path, value)
+        if not file.exists():
+            raise PrepareError(f"{where}: the video {value!r} does not exist (read as {file})")
+        if not file.is_file():
+            raise PrepareError(
+                f"{where}: the video {value!r} is not a regular file (read as {file})"
+            )
+        located.append(file)
+    return located
+
+
+def _clip_requests(
+    path: Path, rows: Sequence[Row], located: Sequence[Path]
+) -> tuple[list[ClipRequest], list[str], dict[str, int]]:
+    """One request per distinct clip, by its bytes, with the turns its rows ask; per row its
+    clip's sha256; and each clip's size. Two paths to the same bytes are one clip."""
+    digests: dict[Path, str] = {}
+    sizes: dict[str, int] = {}
+    turns: dict[str, list[tuple[str, str]]] = {}
+    sources: dict[str, Path] = {}
+    per_row: list[str] = []
+    for row, file in zip(rows, located, strict=True):
+        if file not in digests:
+            try:
+                digests[file] = sha256_hex(file)
+                sizes[digests[file]] = file.stat().st_size
+            except OSError as exc:
+                raise PrepareError(f"{path}:{row.lineno}: {file} could not be read: {exc}") from exc
+        sha = digests[file]
+        sources.setdefault(sha, file)
+        asked = turns.setdefault(sha, [])
+        if (row.prompt, row.completion) not in asked:
+            asked.append((row.prompt, row.completion))
+        per_row.append(sha)
+    requests = [ClipRequest(sources[sha], sha, tuple(asked)) for sha, asked in turns.items()]
+    return requests, per_row, sizes
+
+
+def open_llm_videos(
+    path: Path,
+    rows: Sequence[Row],
+    located: Sequence[Path],
+    spec: VideoSpec,
+    decoder: VideoDecoder,
+    staging: Path,
+) -> tuple[list[Row], VideoStats, list[str], list[tuple[int, int]]]:
+    """Decode each distinct clip into `staging/video/`, refuse what cannot be trained, and give
+    rows theirs.
+
+    Refused, naming the first row of the clip: a clip the processor could not read (its own
+    error), a proof whose input ids are unequal, whose pixel values differ by more than the
+    spec allows or whose token count does not give the proof's ids, and a row over
+    `VIDEO_OVER_BUDGET`. Returns the rows, the stats, the files written relative to the split,
+    and per row its (user, completion) tokens.
+    """
+    requests, per_row, sizes = _clip_requests(path, rows, located)
+    out = staging / VIDEO_DIR
+    try:
+        found = decoder.decode(requests, spec, out)
+    except VideoCheckUnavailable as exc:
+        raise PrepareError(
+            f"the videos could not be decoded, so no split was written: {exc}"
+        ) from exc
+    if len(found) != len(requests):
+        raise PrepareError(
+            f"the video decoder answered for {len(found)} of {len(requests)} clips; a split "
+            "cannot be written from a partial answer"
+        )
+    by_sha = {r.sha256: (r, f) for r, f in zip(requests, found, strict=True)}
+    first_line: dict[str, int] = {}
+    for row, sha in zip(rows, per_row, strict=True):
+        first_line.setdefault(sha, row.lineno)
+    for request, facts in zip(requests, found, strict=True):
+        _refuse_unproven(f"{path}:{first_line[request.sha256]}", request, facts, spec)
+    videos: dict[str, SplitVideo] = {}
+    files: set[str] = set()
+    for request, facts in zip(requests, found, strict=True):
+        manifest = str(facts.manifest)
+        files.add(f"{VIDEO_DIR}/{manifest}")
+        files.update(f"{VIDEO_DIR}/{frame}" for frame in facts.frames)
+        videos[request.sha256] = SplitVideo(
+            source=request.source,
+            source_sha256=request.sha256,
+            source_bytes=sizes[request.sha256],
+            manifest_sha256=str(facts.manifest_sha256),
+            frames=tuple(f"{VIDEO_DIR}/{frame}" for frame in facts.frames),
+            seconds=float(facts.seconds or 0.0),
+        )
+    tokens: list[tuple[int, int]] = []
+    over: list[tuple[Row, str, int, int, int]] = []
+    out_rows: list[Row] = []
+    for row, sha in zip(rows, per_row, strict=True):
+        request, facts = by_sha[sha]
+        user, completion = facts.tokens[request.turns.index((row.prompt, row.completion))]
+        tokens.append((user, completion))
+        total = user + completion + SEQUENCE_OVERHEAD_TOKENS
+        if total > spec.cache_length:
+            over.append((row, sha, total, user, completion))
+        out_rows.append(replace(row, video=videos[sha]))
+    if over:
+        row, sha, total, user, completion = over[0]
+        more = f". {len(over) - 1} more row(s) are over it too" if len(over) > 1 else ""
+        raise PrepareError(
+            VIDEO_OVER_BUDGET.format(
+                where=f"{path}:{row.lineno}",
+                total=total,
+                cache=spec.cache_length,
+                model=spec.model,
+                frames=len(videos[sha].frames),
+                user=user,
+                completion=completion,
+                overhead=SEQUENCE_OVERHEAD_TOKENS,
+                more=more,
+            )
+        )
+    seconds = [v.seconds for v in videos.values()]
+    stats = VideoStats(
+        rows=len(out_rows),
+        clips=len(videos),
+        frames=sum(1 for f in files if f.startswith(f"{VIDEO_DIR}/frames/")),
+        seconds={"min": min(seconds), "max": max(seconds), "total": sum(seconds)},
+        bytes=sum((staging / f).stat().st_size for f in files),
+        recipe=spec.recipe,
+        decoder=decoder.describe(),
+        pixel_max_abs_diff=max(float(f.proof.get("pixel_max_abs_diff") or 0.0) for f in found),
+    )
+    return out_rows, stats, sorted(files), tokens
+
+
+def _refuse_unproven(where: str, request: ClipRequest, facts: ClipFacts, spec: VideoSpec) -> None:
+    """Refuse a clip, naming its first row, that cannot be trained as frames: an error from the
+    checkpoint's processor, or a proof that does not hold."""
+    clip = request.source
+    if facts.error is not None:
+        raise PrepareError(
+            f"{where}: {clip} could not be read by {spec.model}'s own processor: {facts.error}"
+        )
+    proof = facts.proof
+    if not facts.proven:
+        raise PrepareError(
+            f"{where}: {clip}'s frames and text do not give the input ids of {spec.model}'s own "
+            f"video path ({spec.recipe}), so training on them would not train what the "
+            f"checkpoint sees of this video: {dict(proof)}"
+        )
+    diff = proof.get("pixel_max_abs_diff")
+    if not isinstance(diff, int | float) or isinstance(diff, bool) or diff > spec.pixel_tolerance:
+        raise PrepareError(
+            f"{where}: {clip}'s frames as pictures give pixel values that differ from "
+            f"{spec.model}'s own video path by {diff!r}, more than the {spec.pixel_tolerance} "
+            f"its spec allows ({spec.recipe}): {dict(proof)}"
+        )
+    if proof.get("counted_equal") is not True:
+        raise PrepareError(
+            f"{where}: {clip}'s turn, counted with the tokenizer alone, does not give the ids "
+            f"of {spec.model}'s processor, so its rows' lengths cannot be read: {dict(proof)}"
+        )
+
+
+def video_lengths(
+    rows: Sequence[Row],
+    tokens: Sequence[tuple[int, int]],
+    context_length: int,
+    counter: dict[str, Any],
+) -> LengthStats:
+    """The video rows' lengths, as the checkpoint's processor counted them (`VIDEO_LENGTH`),
+    against `context_length`."""
+    prompts = [user for user, _ in tokens]
+    completions = [completion for _, completion in tokens]
+    totals = [p + c + SEQUENCE_OVERHEAD_TOKENS for p, c in tokens]
+    return LengthStats(
+        n=len(rows),
+        context_length=context_length,
+        counter=counter,
+        prompt=_summary(prompts),
+        completion=_summary(completions),
+        total=_summary(totals),
+        supervised_tokens=sum(completions),
+        total_tokens=sum(totals),
+        over_length=tuple(
+            OverLength(lineno=row.lineno, tokens=total, prompt_tokens=p, completion_tokens=c)
+            for row, total, (p, c) in zip(rows, totals, tokens, strict=True)
+            if total > context_length
+        ),
+        measures=VIDEO_LENGTH,
+    )
+
+
 SPECIALS_UNCHECKED = (
     "the tokenizer could not be asked which special tokens the decision's prompts hold ({why}), "
     "so only litetune's own list of control text (`decisions.CONTROL_TEXT`) was checked, and a "
@@ -2844,6 +3226,8 @@ def content_key(row: Row) -> str:
     media = row.image.sha256 if row.image is not None else ""
     if row.audio is not None:
         media = row.audio.sha256
+    if row.video is not None:
+        media = row.video.sha256
     return f"{media}\x00{collapse_whitespace(row.prompt)}"
 
 
@@ -2947,6 +3331,8 @@ def row_split_groups(rows: Sequence[Row], *, pictures: bool) -> list[str]:
             keys.append(("picture", row.image.sha256))
         if pictures and row.audio is not None:
             keys.append(("clip", row.audio.sha256))
+        if pictures and row.video is not None:
+            keys.append(("video", row.video.sha256))
         for key in keys:
             if key in first:
                 union(i, first[key])
@@ -3769,6 +4155,9 @@ class PrepareRequest:
     # Image rows only: what opens the images. `None` takes `PillowImageInspector`,
     # the check inside `envs.EMBED_TRAIN`.
     images: ImageInspector | None = None
+    # Video rows only: what turns the clips into frames. `None` takes
+    # `TorchcodecVideoDecoder`, the checkpoint's own processor inside `envs.VIDEO_FRAMES`.
+    videos: VideoDecoder | None = None
     # `--tokenizer-revision` as given. Text rows read it through `tokens` only,
     # and without `--tokenizer` it is ignored, as it always was; image rows
     # refuse it with the other text flags.
@@ -3872,6 +4261,8 @@ class PrepareResult:
     images: ImageStats | None = None
     # Gemma 4 splits of rows with an audio clip only: what the clips are.
     audio: AudioStats | None = None
+    # Splits of rows with a video only: what the videos are.
+    video: VideoStats | None = None
     # Rows that repeat a prompt (`duplicate_profile`), and those that disagree.
     duplicates: DuplicateProfile = field(default_factory=lambda: DuplicateProfile(0, 0))
     # Caller-supplied split groups, before picture identity joins them.
@@ -3973,12 +4364,16 @@ class PrepareResult:
                 if self.images is not None
                 else "audio"
                 if self.audio is not None
+                else "video"
+                if self.video is not None
                 else "text"
             ),
             "images": self.images.as_dict() if self.images is not None else None,
             # Only for a split of rows with an audio clip, so a text or picture
             # report reads as it always did.
             **({"audio": self.audio.as_dict()} if self.audio is not None else {}),
+            # Only for a split of rows with a video, as for audio.
+            **({"video": self.video.as_dict()} if self.video is not None else {}),
             "checks": self.checks.as_dict() | {"skipped": [s.as_dict() for s in self.skipped]},
             "limitations": list(self.limitations),
             "spec_fragment": self.spec_fragment(),
@@ -4233,7 +4628,7 @@ def _check_lengths(
             EMBEDDING_LENGTHS.format(model=request.base_model, max_seq=RECIPE.max_seq_length)
         )
     with guard(LENGTH_CHECK) as sink:
-        if request.tokens is None:
+        if request.tokens is None and measured_already is None:
             sink.append(
                 Check.unchecked(
                     LENGTH_CHECK,
@@ -4248,14 +4643,19 @@ def _check_lengths(
                 # The measurement taken before the media were opened could not
                 # run; raised here so the guard records it as for text rows.
                 raise failed_already
+            counter = request.tokens
             if measured_already is not None:
+                # A video split's, counted by the checkpoint's processor with or without a
+                # tokenizer given.
                 stats = measured_already
+            elif counter is None:
+                raise RuntimeError("the length check ran with no tokenizer and no measurement")
             elif embedding and decision is not None:
-                stats = measure_embedded_lengths(rows, decision.decision, request.tokens, window)
+                stats = measure_embedded_lengths(rows, decision.decision, counter, window)
             elif picture_tokens == 0:
                 stats, notes, refusal = measure_trained_lengths(
                     rows,
-                    request.tokens,
+                    counter,
                     context_length,
                     evidence is not PromptMode.PRERENDERED,
                     tools,
@@ -4264,7 +4664,7 @@ def _check_lengths(
                 for note in notes:
                     result.limitation(note)
             else:
-                stats = measure_lengths(rows, request.tokens, context_length, picture_tokens)
+                stats = measure_lengths(rows, counter, context_length, picture_tokens)
             measured.append(stats)
             if refusal is not None:
                 sink.append(
@@ -4518,20 +4918,23 @@ def claim_output_dir(output_dir: Path, data: Path) -> OwnedFolder:
     """
     try:
         folder = OwnedFolder.claim(
-            output_dir, OWNER_MARKER, files=STAGE_FILES, folders=(IMAGES_DIR, AUDIO_DIR)
+            output_dir,
+            OWNER_MARKER,
+            files=STAGE_FILES,
+            folders=(IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"),
         )
     except (RecordRefused, NotOurs) as exc:
         raise PrepareError(f"--output-dir: {exc}") from exc
     where, source = output_dir.resolve(), data.resolve()
-    owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, OWNER_MARKER)
+    owned = (*STAGE_FILES, IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, OWNER_MARKER)
     if (source.parent == where and source.name in owned) or any(
-        source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR)
+        source.is_relative_to(where / name) for name in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR)
     ):
         raise PrepareError(
             f"--output-dir {output_dir} would overwrite --data {data}: prepare writes "
             f"{', '.join(STAGE_FILES)} there. Name another folder, or move the data"
         )
-    for media in (IMAGES_DIR, AUDIO_DIR):
+    for media in (IMAGES_DIR, AUDIO_DIR, VIDEO_DIR, f"{VIDEO_DIR}/{FRAMES_DIR}"):
         path = output_dir / media
         if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise PrepareError(
@@ -4694,6 +5097,15 @@ def _prepare(
             f"{request.data} holds image rows, and {request.base_model} takes text only (its "
             f"config.json has no vision_config); {IMAGE_ROWS_FOR}"
         )
+    # Video rows exist for the models with a `VideoSpec` (`llm_video`); for every other model a
+    # row with a `video` is refused, with why where its family's checkpoints take video.
+    refuse_video_rows(request.base_model, objects)
+    video_spec = None if embedding else video_spec_for(request.base_model)
+    llm_video = video_spec is not None and any(has_video(obj) for _, obj in objects)
+    if llm_video:
+        mixed = media_mix_problem(objects, VIDEO_MEDIA)
+        if mixed is not None:
+            raise PrepareError(f"{request.data}:{mixed[0]}: {mixed[1]}")
     picture_spec = picture_spec_for(request.base_model)
     llm_images = (
         not embedding and picture_spec is not None and any(has_image(obj) for _, obj in objects)
@@ -4732,6 +5144,10 @@ def _prepare(
     decision: DecisionProfile | None = None
     image_stats: ImageStats | None = None
     audio_stats: AudioStats | None = None
+    video_stats: VideoStats | None = None
+    # The files a video split's frames and manifests are, relative to --output-dir, written
+    # into the staging folder as they are decoded.
+    video_files: list[str] = []
     # The rows' lengths when they were measured before the pictures were opened,
     # or why they could not be.
     lengths: LengthStats | None = None
@@ -4747,6 +5163,19 @@ def _prepare(
             "these rows give audio clips, and --declarations was given. litetune trains Gemma 4 "
             "on audio clips with text answers only, never with a tool list"
         )
+    if llm_video and video_spec is not None:
+        if is_decision_split(objects, request.questions):
+            raise PrepareError(
+                f"these rows give videos and are read as decisions (labels, or --questions). "
+                f"litetune trains {video_spec.model} on videos with a text answer per row: give "
+                "each row a 'completion'"
+            )
+        if request.declarations is not None:
+            raise PrepareError(
+                f"these rows give videos, and --declarations was given. litetune trains "
+                f"{video_spec.picture.name} on videos with text answers only, never with a tool "
+                "list"
+            )
     if llm_images and is_decision_split(objects, request.questions):
         raise PrepareError(
             f"these rows give pictures and are read as decisions (labels, or --questions). "
@@ -4760,7 +5189,7 @@ def _prepare(
             "on pictures with text answers only, never with a tool list"
         )
     if has_schema(objects):
-        if image_mode or llm_images or llm_audio:
+        if image_mode or llm_images or llm_audio or llm_video:
             raise PrepareError(
                 "these rows give a 'schema' and media. litetune trains structured output on "
                 "text rows only"
@@ -4860,6 +5289,27 @@ def _prepare(
                     picture_files,
                     request.images or PillowImageInspector(env=envs.TRAIN_VISION),
                 )
+        if llm_video and video_spec is not None:
+            if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
+                raise PrepareError(
+                    "these rows give videos, and their prompts already carry turn markers. A "
+                    "video goes into the prompt through the template the runtime renders, so "
+                    "rows with videos give the user's text alone"
+                )
+            # Every refusal the rows file alone can give, first; then the clips are decoded,
+            # which provisions an environment, into the staging folder, and the lengths are
+            # the processor's own count of each row.
+            clip_files = locate_llm_videos(request.data, objects, rows, video_spec)
+            rows, video_stats, video_files, video_tokens = open_llm_videos(
+                request.data,
+                rows,
+                clip_files,
+                video_spec,
+                request.videos or TorchcodecVideoDecoder(),
+                folder.stage(),
+            )
+            if context_length is not None:
+                lengths = video_lengths(rows, video_tokens, context_length, video_stats.decoder)
         if llm_audio:
             if prompt_evidence([row.prompt for row in rows], family).mode is PromptMode.PRERENDERED:
                 raise PrepareError(
@@ -4924,6 +5374,7 @@ def _prepare(
         decision=decision,
         images=image_stats,
         audio=audio_stats,
+        video=video_stats,
         groups_used=any(row.group is not None for row in rows),
         groups_count=len({row.group for row in rows if row.group is not None}),
         structured_output=structured.one_schema(row.target for row in rows),
@@ -4974,6 +5425,8 @@ def _prepare(
         result.limitation(llm_images_read(spec))
         if request.tokens is not None:
             result.limitation(llm_image_lengths(spec))
+    if video_stats is not None:
+        result.limitation(LLM_VIDEO_READ.format(recipe=video_stats.recipe))
     if audio_stats is not None:
         audio_spec = audio_spec_for(request.base_model)
         result.limitation(llm_audio_read(audio_spec.model if audio_spec else AUDIO_MODEL))
@@ -5061,6 +5514,7 @@ def _prepare(
     grouped = (
         llm_images
         or llm_audio
+        or llm_video
         or image_stats is not None
         or explicit_groups
         or result.duplicates.rows > 0
@@ -5091,6 +5545,19 @@ def _prepare(
             0,
             request.heldout_size,
             by_key=explicit_groups,
+        )
+    elif llm_video and heldout_n >= 1:
+        # By clip, as pictures are: rows asking about one video go to one side.
+        halves, _ = _split_pictures(
+            result,
+            rows,
+            content_sha256,
+            request.seed,
+            heldout_n,
+            0,
+            request.heldout_size,
+            by_key=explicit_groups,
+            noun="video",
         )
     elif llm_audio and heldout_n >= 1:
         # By clip, as pictures are: rows giving the same bytes go to one side.
@@ -5261,6 +5728,8 @@ def _prepare(
         pictures = f" of {image_stats.files} picture(s)" if image_stats is not None else ""
         if audio_stats is not None:
             pictures = f" of {audio_stats.files} audio clip(s)"
+        if video_stats is not None:
+            pictures = f" of {video_stats.clips} video(s)"
         unsplit = "cannot be split into a training set and a held-out set"
         if len(rows) >= 2:
             # Two rows or more give no split only when they are one group.
@@ -5331,6 +5800,11 @@ def _prepare(
         except ImageCopyError as exc:
             raise PrepareError(str(exc)) from exc
         staged_files.extend(sorted(media))
+        # Already in the staging folder: the decoder wrote them there.
+        staged_files.extend(video_files)
+        if video_stats is not None:
+            video_stats.path = request.output_dir / VIDEO_DIR
+            events.artifact(str(video_stats.path), name=VIDEO_DIR, n=video_stats.clips)
         if image_stats is not None:
             image_stats.path = request.output_dir / IMAGES_DIR
             events.artifact(str(image_stats.path), name=IMAGES_DIR, n=image_stats.files)

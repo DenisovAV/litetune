@@ -150,6 +150,11 @@ def video_spec_for(model: str | None) -> VideoSpec | None:
     return video_spec_named(named)
 
 
+def has_video(obj: Mapping[str, Any]) -> bool:
+    """Whether a row gives a video: a `video` that is not null."""
+    return obj.get("video") is not None
+
+
 def split_media_for(model: str | None) -> tuple[str, ...]:
     """The media `split_media` reads in a split for `model`: `VIDEO_MEDIA` for a model with a
     `VideoSpec`, and `llm_audio.split_media_for`'s for any other."""

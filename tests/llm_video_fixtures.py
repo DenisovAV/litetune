@@ -7,6 +7,7 @@ import hashlib
 import json
 import struct
 import zlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -89,9 +90,14 @@ def nothing_beside(config: dict[str, Any]) -> inputs.CheckpointFiles:
 # -- a split's video, as `prepare` writes it -----------------------------------------------------
 
 
-def png(seed: int) -> bytes:
-    """A 2 x 2 RGB PNG; `seed` changes its pixels, so two seeds are two frames."""
-    rows = b"".join(b"\x00" + bytes((seed + i) % 256 for i in range(6)) for _ in range(2))
+def png(seed: int, pixels: bytes | None = None) -> bytes:
+    """A 2 x 2 RGB PNG; `seed` changes its pixels, so two seeds below 256 are two frames.
+    `pixels`, 12 bytes, are its pixels in place of the seed's."""
+    rows = (
+        b"\x00" + pixels[:6] + b"\x00" + pixels[6:12]
+        if pixels is not None
+        else b"".join(b"\x00" + bytes((seed + i) % 256 for i in range(6)) for _ in range(2))
+    )
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
@@ -157,3 +163,93 @@ def write_video(
     path = folder / f"{digest}.json"
     path.write_bytes(data)
     return path, digest
+
+
+# -- a decoder that needs no torch -------------------------------------------------------------
+
+
+class FakeVideoDecoder:
+    """`llm_video.VideoDecoder` without torch: each clip becomes `frames` deterministic PNGs
+    (`png`) and the manifest `llm_video.read_manifest` accepts, laid out as `FRAMES_SCRIPT`
+    lays them out.
+
+    The frames' pixels come from the clip's digest unless `shared` is set, when every clip gives
+    the same frames. Each row's turn counts `user` tokens and each completion its length in
+    characters. `unproven`, `errors`, `pixels` and `uncounted` set, by a clip's file name, a
+    proof whose input ids differ, the processor's error, a pixel difference, and a token count
+    that does not give the proof's ids.
+    """
+
+    def __init__(
+        self,
+        frames: int = 3,
+        user: int = 300,
+        shared: bool = False,
+        unproven: frozenset[str] = frozenset(),
+        errors: dict[str, str] | None = None,
+        pixels: dict[str, float] | None = None,
+        uncounted: frozenset[str] = frozenset(),
+    ) -> None:
+        self.frames = frames
+        self.user = user
+        self.shared = shared
+        self.unproven = unproven
+        self.errors = errors or {}
+        self.pixels = pixels or {}
+        self.uncounted = uncounted
+        self.calls: list[list[llm_video.ClipRequest]] = []
+
+    def describe(self) -> dict[str, Any]:
+        return {"decoder": "fake"}
+
+    def decode(
+        self, clips: Sequence[llm_video.ClipRequest], spec: llm_video.VideoSpec, out_dir: Path
+    ) -> list[llm_video.ClipFacts]:
+        self.calls.append(list(clips))
+        (out_dir / llm_video.FRAMES_DIR).mkdir(parents=True, exist_ok=True)
+        found = []
+        for clip in clips:
+            name = clip.source.name
+            if name in self.errors:
+                found.append(llm_video.ClipFacts(sha256=clip.sha256, error=self.errors[name]))
+                continue
+            listed = []
+            for index in range(self.frames):
+                key = f"{index}" if self.shared else f"{clip.sha256}:{index}"
+                data = png(0, hashlib.sha256(key.encode()).digest()[:12])
+                digest = hashlib.sha256(data).hexdigest()
+                (out_dir / llm_video.FRAMES_DIR / f"{digest}.png").write_bytes(data)
+                listed.append({"image": f"frames/{digest}.png", "sha256": digest})
+            proof = {
+                "question": llm_video.PROOF_QUESTION,
+                "input_ids_equal": name not in self.unproven,
+                "pixel_max_abs_diff": self.pixels.get(name, 0.0),
+                "counted_equal": name not in self.uncounted,
+                "user_tokens": self.user,
+            }
+            manifest = {
+                "schema": llm_video.MANIFEST_SCHEMA,
+                "recipe": spec.recipe,
+                "source": {"sha256": clip.sha256},
+                "frames": listed,
+                "parts": smolvlm2_parts(
+                    [f"00:{i:02d}" for i in range(self.frames)], "0:00:03", "three"
+                ),
+                "order": spec.order,
+                "proof": proof,
+            }
+            data = json.dumps(manifest, sort_keys=True).encode("utf-8")
+            digest = hashlib.sha256(data).hexdigest()
+            (out_dir / f"{digest}.json").write_bytes(data)
+            found.append(
+                llm_video.ClipFacts(
+                    sha256=clip.sha256,
+                    manifest=f"{digest}.json",
+                    manifest_sha256=digest,
+                    frames=tuple(f["image"] for f in listed),
+                    seconds=float(self.frames),
+                    proof=proof,
+                    tokens=tuple((self.user, len(completion)) for _, completion in clip.turns),
+                )
+            )
+        return found
