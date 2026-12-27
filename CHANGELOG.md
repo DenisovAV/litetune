@@ -4,6 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- `tune --quantized-base auto` on pictures counts the towers it keeps out of the 4 bits as held in float32 when it decides whether the base fits the GPU, where it counted them as 4-bit (#PR).
 - `convert litertlm --npu` refuses an LLM checkpoint that takes pictures or audio, since every bundle on that path is of a text model (#250).
 - The model matrix says refused for an NPU build of Gemma 4 E2B, E4B and Qwen 3.5, which `convert litertlm --npu` turns away as known to be broken, and no for an ONNX folder of Qwen3 8B, a size not built yet (#249).
 - `verify`'s float reference gets 30 s a prompt on top of its hour on a Mac's GPU and on CUDA too, as on the CPU, where a split of a few hundred prompts or more could run out of time (#248).

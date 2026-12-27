@@ -35,9 +35,11 @@ from litetune.checks import Outcome
 from litetune.events import EventStream
 from litetune.prompt_mode import PromptMode
 from litetune.quantized_base import (
+    NF4_BYTES,
     QUANTIZATION,
     QUANTIZED_BASE_CHECK,
     QUANTIZED_BASE_SOURCE,
+    UNQUANTIZED_BYTES,
     BaseSize,
     decide,
     read_size,
@@ -394,16 +396,51 @@ class Model:
     def named_modules(self):
         names = ("embed", "q", "k", "layers.0.experts", "odd", "lm_head")
         return list(zip(names, self.parts, strict=True))
+# Gemma 4's names, as `Gemma4ForConditionalGeneration` has them in transformers 5.27.1: the
+# tower's layers wrap their `nn.Linear` as `.linear` (`Gemma4ClippableLinear`, modeling_gemma4.py
+# :167-176), and the embedder's projection is one (`Gemma4MultimodalEmbedder`, :2111-2124).
+class Gemma4:
+    def __init__(self):
+        P = torch.Parameter
+        Linear, Module = torch.nn.Linear, torch.nn.Module
+        self.head = layer(Linear, weight=P(801))
+        self.modules = [
+            ("model", layer(Module)),
+            ("model.language_model.embed_tokens", layer(Module, weight=P(800))),
+            ("model.language_model.layers.0.self_attn.q_proj", layer(Linear, weight=P(64))),
+            ("model.language_model.layers.0.mlp.down_proj", layer(Linear, weight=P(128))),
+            ("model.vision_tower.encoder.layers.0.mlp.down_proj", layer(Module)),
+            ("model.vision_tower.encoder.layers.0.mlp.down_proj.linear",
+             layer(Linear, weight=P(900))),
+            ("model.vision_tower.encoder.layers.0.self_attn.q_proj.linear",
+             layer(Linear, weight=P(96))),
+            ("model.embed_vision.embedding_projection", layer(Linear, weight=P(40))),
+            ("lm_head", self.head),
+        ]
+    def tie_weights(self): pass
+    def get_output_embeddings(self): return self.head
+    def named_modules(self): return list(self.modules)
 class AutoModelForCausalLM:
     @staticmethod
     def from_config(config):
         assert torch.where == ["meta"], "built with real memory"
-        return Model(config.asked[1])
+        return Gemma4() if config.asked[0] == "gemma4" else Model(config.asked[1])
 """
 _STUB_QUANTIZERS = """
 class AutoHfQuantizer:
     @staticmethod
     def supports_quant_method(stored): return stored["quant_method"] == "bitsandbytes"
+"""
+# transformers 5.27.1's own, quantizers/quantizers_utils.py:26-37.
+_STUB_QUANTIZERS_UTILS = r"""
+import re
+def should_convert_module(full_name, patterns=None):
+    if patterns is None:
+        return True
+    boundary = r"(?:(?<=\.)|(?=\.|$))"
+    return not any(
+        re.match(rf"(?:{key}){boundary}", full_name) or full_name.endswith(key) for key in patterns
+    )
 """
 
 
@@ -421,6 +458,9 @@ class ProbeEnv:
         (package / "__init__.py").write_text(_STUB_TRANSFORMERS, encoding="utf-8")
         (package / "quantizers" / "__init__.py").write_text("", encoding="utf-8")
         (package / "quantizers" / "auto.py").write_text(_STUB_QUANTIZERS, encoding="utf-8")
+        (package / "quantizers" / "quantizers_utils.py").write_text(
+            _STUB_QUANTIZERS_UTILS, encoding="utf-8"
+        )
 
     def run(self, args, timeout=None):
         return subprocess.run(
@@ -448,6 +488,46 @@ def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
     assert read.gpu == "cuda"
     assert not read.quantized_already
     assert read.ram_bytes and read.ram_bytes > 2**30
+
+
+GEMMA4_SKIPPED = ("model.vision_tower", "model.embed_vision", "lm_head")
+
+
+def test_the_probe_counts_what_a_picture_run_keeps_out_of_4_bits_as_held_whole(tmp_path):
+    """The towers' linear layers, by Gemma 4's own names, stay in bfloat16 at load and
+    float32 once peft prepares the base: counted with the others, never as 4-bit."""
+    read, why = read_size(ProbeEnv(tmp_path), "gemma4", None, skip_modules=GEMMA4_SKIPPED)
+
+    assert why == ""
+    assert read.linear_parameters == 64 + 128
+    assert read.kept_whole_parameters == 900 + 96 + 40
+    assert read.other_parameters == 800 + 900 + 96 + 40 + 801
+    # Converted to float32 one tensor at a time like any other, and never dequantized.
+    assert read.largest_other == 900
+    assert read.largest_linear == 128
+    assert read.as_dict()["kept_whole_parameters"] == 900 + 96 + 40
+
+
+def test_the_probe_of_a_text_run_counts_every_linear_layer_but_the_head_in_4_bits(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "gemma4", None)
+
+    assert why == ""
+    assert read.linear_parameters == 64 + 128 + 900 + 96 + 40
+    assert read.kept_whole_parameters == 0
+    assert read.other_parameters == 800 + 801
+    assert read.largest_linear == 900
+
+
+def test_a_base_whose_towers_are_kept_whole_needs_their_float32_on_the_gpu():
+    """Gemma 4 31B's towers, counted on its meta model at 842da379 on transformers 5.27.1:
+    552,019,968 parameters, 0.27 GiB in 4 bits and 2.06 GiB held in float32."""
+    towers = 552_019_968
+    linear, other, largest = GEMMA4_31B
+    text = size(linear, other, largest)
+    pictures = size(linear - towers, other + towers, largest, kept_whole_parameters=towers)
+    grown = pictures.needed_in_nf4 - text.needed_in_nf4
+    assert grown == pytest.approx(towers * (UNQUANTIZED_BYTES - NF4_BYTES), abs=2)
+    assert pictures.bfloat16_bytes == text.bfloat16_bytes
 
 
 def test_the_probe_counts_a_tied_head_once_and_reads_the_revision_asked(tmp_path):
@@ -602,8 +682,8 @@ def sized(trainer, monkeypatch):  # noqa: F811
         size=size(*GEMMA4_31B, ram_bytes=10**12), asked=[], ran_in=[], trainer=trainer
     )
 
-    def answer(env, model, revision, timeout=0):
-        state.asked.append((env.name, model, revision))
+    def answer(env, model, revision, timeout=0, skip_modules=()):
+        state.asked.append((env.name, model, revision, tuple(skip_modules)))
         return state.size, "" if state.size else "offline"
 
     def run(self, args, timeout=3600, **kwargs):
@@ -659,7 +739,8 @@ def test_a_base_that_does_not_fit_trains_in_4_bits_and_says_so(sized, lora):
         "double_quant": True,
         "compute_dtype": "bfloat16",
     }
-    assert sized.asked == [("train", "Qwen/Qwen3-1.7B", "abc")]
+    # A run on text keeps nothing but the head out of the 4 bits, transformers' default.
+    assert sized.asked == [("train", "Qwen/Qwen3-1.7B", "abc", ())]
     assert sized.ran_in[-1] == "train-qlora"
     assert the_check(result).outcome is Outcome.PASSED
     report = result.as_dict()
@@ -765,7 +846,7 @@ def test_on_mps_a_base_that_does_not_fit_trains_in_4_bits_in_bfloat16(on_mps, lo
     # bfloat16 as on CUDA, not mps's float32 default.
     assert (config["dtype"], config["dtype_source"]) == ("bfloat16", QUANTIZED_MPS_DTYPE_SOURCE)
     assert on_mps.ran_in[-1] == "train-qlora"
-    assert on_mps.asked == [("train", "Qwen/Qwen3-1.7B", None)]
+    assert on_mps.asked == [("train", "Qwen/Qwen3-1.7B", None, ())]
     record = result.as_dict()["quantized_base_decision"]
     assert record["base"] == "nf4"
     assert "in float32" in record["reason"] and "Metal recommends" in record["reason"]
@@ -888,6 +969,15 @@ def test_a_picture_base_that_does_not_fit_trains_in_4_bits_in_the_picture_enviro
         "skip_modules": ["model.vision_tower", "model.embed_vision", "lm_head"],
     }
     assert config["images"] is not None
+    # The size is read with the same modules out of the 4 bits as the run keeps out.
+    assert sized.asked == [
+        (
+            "train-vision",
+            "google/gemma-4-31B-it",
+            None,
+            tuple(config["quantization"]["skip_modules"]),
+        )
+    ]
     assert sized.ran_in[-1] == "train-vision-qlora"
     assert "train-qlora" not in sized.ran_in
     assert result.as_dict()["request"]["environment"]["name"] == "train-vision-qlora"

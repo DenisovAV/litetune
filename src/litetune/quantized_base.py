@@ -28,7 +28,7 @@ import json
 import logging
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -116,6 +116,14 @@ SIZE_PROBE_TIMEOUT_S = 180
 # the checkpoint's tensors, which name things the load drops (a vision tower the
 # text class ignores) or rearranges (experts stored one by one and held as a single
 # tensor). No weight is read or downloaded. Prints one JSON line.
+#
+# argv[3], when given, is the JSON list of modules the run keeps out of the 4 bits
+# (`skip_modules`, a run on pictures). transformers leaves a module whole when that list
+# names it from the start of its full name or as its end (`should_convert_module`,
+# quantizers/quantizers_utils.py:26-37 in 5.27.1, which `replace_with_bnb_linear` asks of
+# every module, integrations/bitsandbytes.py:184-186), and peft then holds its weight in
+# float32 like every other parameter that is not 4-bit (`prepare_model_for_kbit_training`,
+# peft 0.22.0 utils/other.py:233-238). So such a linear weight counts with the others.
 SIZE_PROBE = r"""
 import json, os, sys
 
@@ -154,7 +162,10 @@ stored = getattr(config, "quantization_config", None) or getattr(
 )
 # A method transformers does not know is one it skips, loading plain weights.
 quantized = stored is not None and AutoHfQuantizer.supports_quant_method(stored)
-linear = other = largest = experts = largest_linear = 0
+skip = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else []
+if skip:
+    from transformers.quantizers.quantizers_utils import should_convert_module
+linear = other = largest = experts = largest_linear = kept_whole = 0
 if not quantized:
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config)
@@ -162,17 +173,22 @@ if not quantized:
     head = model.get_output_embeddings()
     seen = set()
     for path, module in model.named_modules():
+        skipped = bool(skip) and not should_convert_module(path, skip)
         for name, parameter in module.named_parameters(recurse=False):
             if id(parameter) in seen:
                 continue
             seen.add(id(parameter))
             count = parameter.numel()
             # What transformers replaces for bitsandbytes: `nn.Linear` itself, not a
-            # subclass, with the output head left out.
-            if type(module) is torch.nn.Linear and module is not head and name == "weight":
+            # subclass, with the output head and the modules the run names left out.
+            linear_weight = type(module) is torch.nn.Linear and name == "weight"
+            quantizable = linear_weight and module is not head
+            if quantizable and not skipped:
                 linear += count
                 largest_linear = max(largest_linear, count)
             else:
+                if quantizable:
+                    kept_whole += count
                 other += count
                 largest = max(largest, count)
                 if "expert" in path:
@@ -193,6 +209,7 @@ print(json.dumps({
     "other_parameters": other,
     "largest_other": largest,
     "largest_linear": largest_linear,
+    "kept_whole_parameters": kept_whole,
     "expert_parameters": experts,
     "quantized_already": quantized,
     "gpu_total_bytes": gpu_total_bytes,
@@ -227,6 +244,9 @@ class BaseSize:
     # The dtype the base trains in when it is not held in 4 bits: bfloat16 on CUDA,
     # float32 by default on mps. The run's, not the probe's: `decide` sets it.
     plain_dtype: str = COMPUTE_DTYPE
+    # Those of `other_parameters` in linear layers the run keeps out of the 4 bits
+    # (`skip_modules`): a run on pictures' towers, held in float32 like the rest.
+    kept_whole_parameters: int = 0
 
     @property
     def bfloat16_bytes(self) -> int:
@@ -269,6 +289,7 @@ class BaseSize:
             "linear_parameters": self.linear_parameters,
             "other_parameters": self.other_parameters,
             "expert_parameters": self.expert_parameters,
+            "kept_whole_parameters": self.kept_whole_parameters,
             "bfloat16_bytes": self.bfloat16_bytes,
             "needed_in_bfloat16": self.needed_in_bfloat16,
             # What mps's float32 default would need: on mps `auto` compares it first.
@@ -500,11 +521,20 @@ def merge_memory_warning(size: BaseSize | None) -> str | None:
 
 
 def read_size(
-    env: StageEnv, model: str, revision: str | None, timeout: int = SIZE_PROBE_TIMEOUT_S
+    env: StageEnv,
+    model: str,
+    revision: str | None,
+    timeout: int = SIZE_PROBE_TIMEOUT_S,
+    skip_modules: Sequence[str] = (),
 ) -> tuple[BaseSize | None, str]:
-    """The base's size, or None and why it was not read. Never raises on an answer it cannot use."""
+    """The base's size, or None and why it was not read. Never raises on an answer it cannot use.
+
+    `skip_modules` is what the run keeps out of the 4 bits, as the training script's
+    `skip_modules` names it: their linear layers count as held whole.
+    """
+    args = [model, revision or "", json.dumps(list(skip_modules))]
     try:
-        proc = env.run(["python", "-c", SIZE_PROBE, model, revision or ""], timeout=timeout)
+        proc = env.run(["python", "-c", SIZE_PROBE, *args], timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, f"building it from its config took more than {timeout}s"
     except (OSError, ValueError) as exc:
@@ -526,6 +556,7 @@ def read_size(
             other_parameters=int(answer["other_parameters"]),
             largest_other=int(answer["largest_other"]),
             largest_linear=int(answer["largest_linear"]),
+            kept_whole_parameters=int(answer["kept_whole_parameters"]),
             expert_parameters=int(answer["expert_parameters"]),
             gpu_total_bytes=int(answer["gpu_total_bytes"]),
             quantized_already=bool(answer["quantized_already"]),
