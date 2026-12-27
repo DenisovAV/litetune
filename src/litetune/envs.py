@@ -2956,6 +2956,7 @@ def cached_environments() -> list[CachedEnv]:
             TRAIN_AUDIO,
             TRAIN_QLORA,
             TRAIN_VISION_QLORA,
+            VIDEO_FRAMES,
             EXPORT,
             EXPORT_VISION,
             EMBED_TRAIN,
@@ -3937,6 +3938,24 @@ TRAIN_VISION = StageEnv(
         "pillow==13.0.0",
         "num2words==0.5.14",
     ),
+)
+
+# TRAIN_VISION, plus the decoder the checkpoint's own video processor reads a clip with: the
+# environment `prepare` turns a row's video into frames in (`llm_video.FRAMES_SCRIPT`). Its own,
+# so that TRAIN_VISION stays the environment its measured picture runs trained in.
+#
+# torchcodec because transformers 5.27.1 decodes a video with it and nothing else installed
+# here: `fetch_videos` loads every clip through torchcodec, falling back only to torchvision's
+# decoder (`video_utils.py:556-580`), which torchvision 0.29.2 no longer has. 0.17.0 is the
+# version VLA pins beside the same torch 2.15.0. It "uses the version of FFmpeg you already
+# have installed" (its 0.17.0 description on PyPI): the Debian package `ffmpeg` on Linux, and
+# on macOS Homebrew's, whose folder its macOS wheel names as the libraries' search path
+# (`LC_RPATH /opt/homebrew/opt/ffmpeg/lib` of each `libtorchcodec_core<N>.dylib`, read with
+# `otool -l`).
+VIDEO_FRAMES = StageEnv(
+    name="video-frames",
+    requirements=(*TRAIN_VISION.requirements, "torchcodec==0.17.0"),
+    system_requirements=("ffmpeg",),
 )
 
 # TRAIN_VISION, plus what loads a base in 4 bits (TRAIN_QLORA's two): the environment

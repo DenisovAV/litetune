@@ -148,3 +148,8 @@ these tests already pin where one holds the same bytes (`tests/llm_video_fixture
   read without it.
 
 `test_inputs_video.py` checks what each checkpoint's files say.
+
+`video/synth-10.5s.mp4` (sha256 `6a568b7654cea465d72e9dd90dc5199aefe58dbfcb0b3c263d6501f2228ae8be`)
+is a synthetic clip written for these tests on 2026-12-27 with PyAV: 252 frames at 24 fps,
+320x240, H.264 (`libx264`, `yuv420p`); frame `i` has red `(7 i) mod 256`, blue `(3 i) mod 256`
+and green rising from 0 to 255 left to right. `test_llm_video_frames_real.py` decodes it.
