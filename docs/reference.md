@@ -386,7 +386,8 @@ on Qwen3-1.7B, 0.0233 lower on average over five seeds
 
 On a Mac's GPU `--quantized-base nf4` holds the base in 4 bits, in bfloat16 as on
 CUDA, in the `train-qlora` environment, which installs on macOS 14 or later on
-Apple silicon. `auto` applies the same rule there against the working set Metal
+Apple silicon. bitsandbytes runs its PyTorch code there on every macOS, not the
+kernels it would otherwise fetch from the Hugging Face Hub on macOS 26 and later. `auto` applies the same rule there against the working set Metal
 recommends for the GPU (`torch.mps.recommended_max_memory()`; 51.8 GiB on one
 64 GiB Mac mini with an M5 Pro, macOS 27.0.1, torch 2.15.0), the ceiling litetune
 puts on a run's MPS allocations unless you set `PYTORCH_MPS_HIGH_WATERMARK_RATIO`

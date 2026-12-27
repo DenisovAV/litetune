@@ -71,6 +71,17 @@ NF4_BYTES = (4 + 0.127) / 8
 # float32, converting one tensor at a time with both copies in memory.
 UNQUANTIZED_BYTES = 4
 
+# What dequantizing one 4-bit layer for its matmul holds at its peak, per parameter, by
+# bitsandbytes 0.51.0's code for each GPU. CUDA's kernel writes the bfloat16 weight
+# directly (`cdequantize_blockwise_bf16_nf4`, backends/cuda/ops.py `_dequantize_4bit_impl`).
+# On mps, kept off the Hub kernels (`keep_bitsandbytes_on_its_pytorch_path`), it is
+# `_dequantize_4bit_compute` (backends/default/ops.py:270-292): the int32 codes go once
+# the float32 lookup is made, and the lookup, the float32 product and the bfloat16 result
+# are all alive at `.to(dtype)`, 4 + 4 + 2 bytes. That function is wrapped in
+# `torch.compile`, which may fuse it, and falls back to it as written when compiling fails;
+# the eager figure is the one counted.
+DEQUANTIZED_BYTES = {"cuda": BFLOAT16_BYTES, "mps": 10}
+
 SIZE_PROBE_TIMEOUT_S = 180
 
 # The memory a base is measured against on Apple's GPU (mps): Metal's recommended
@@ -207,7 +218,8 @@ class BaseSize:
     # The largest weight among `linear_parameters`: training dequantizes each 4-bit layer
     # to a whole weight in the compute dtype, one layer at a time (bitsandbytes 0.51.0,
     # `MatMul4Bit.backward` in autograd/_functions.py, and the forward's dequantize-and-
-    # linear fallback in backends/mps/ops.py and backends/cuda/ops.py).
+    # linear fallback in backends/mps/ops.py and backends/cuda/ops.py), at
+    # `DEQUANTIZED_BYTES` a parameter.
     largest_linear: int = 0
     # Which GPU `gpu_total_bytes` is: "cuda", the first device's total memory, or
     # "mps", Metal's recommended working set (above).
@@ -242,14 +254,14 @@ class BaseSize:
     @property
     def needed_in_nf4(self) -> int:
         """The least the GPU must hold: the conversion to float32 at its largest tensor,
-        or the converted base, a step's memory and the largest 4-bit layer dequantized
-        to bfloat16 for its matmul, whichever is more.
+        or the converted base, a step's memory and the largest 4-bit layer as it is
+        dequantized for its matmul (`DEQUANTIZED_BYTES`), whichever is more.
 
         The first is what torch had allocated when training began: 9.13 GiB computed
         and 9.15 measured on Qwen3-8B, 22.31 and 22.34 on Gemma 4 31B (2026-12-18).
         """
         held = self.linear_parameters * NF4_BYTES + self.other_parameters * UNQUANTIZED_BYTES
-        training = held + LEAST_WORKING_BYTES + self.largest_linear * BFLOAT16_BYTES
+        training = held + LEAST_WORKING_BYTES + self.largest_linear * DEQUANTIZED_BYTES[self.gpu]
         return int(max(held + self.largest_other * BFLOAT16_BYTES, training))
 
     def as_dict(self) -> dict[str, Any]:
@@ -259,6 +271,10 @@ class BaseSize:
             "expert_parameters": self.expert_parameters,
             "bfloat16_bytes": self.bfloat16_bytes,
             "needed_in_bfloat16": self.needed_in_bfloat16,
+            # What mps's float32 default would need: on mps `auto` compares it first.
+            "needed_in_float32": (self.linear_parameters + self.other_parameters)
+            * PLAIN_BYTES["float32"]
+            + LEAST_WORKING_BYTES,
             "needed_in_nf4": self.needed_in_nf4,
             "gpu_total_bytes": self.gpu_total_bytes,
             "ram_bytes": self.ram_bytes,
@@ -354,7 +370,7 @@ def _lighter_plain(
     scored lower where both fit on CUDA. None everywhere else, `_decide`'s to answer."""
     if (
         asked != AUTO
-        or resumed
+        or resumed is not None
         or size.quantized_already
         or size.needed_plain <= size.gpu_total_bytes
         or size.needed_in_bfloat16 > size.gpu_total_bytes
@@ -538,6 +554,8 @@ def load_quantized_base(auto_class, spec, torch, **kwargs):
     from transformers import BitsAndBytesConfig
 
     wanted = spec["quantization"]
+    if spec.get("device") == "mps":
+        keep_bitsandbytes_on_its_pytorch_path()
     # A run on pictures keeps the towers and the output head out of the 4 bits
     # (`skip_modules`): the bundle's encoders are exported from the towers as the base holds
     # them, and the merge must leave them so. Naming any module replaces transformers' own
@@ -658,12 +676,29 @@ def merge_into_dequantized_base(
     }
 
 
+# Why a run on mps does not take bitsandbytes' Hub kernels, as recorded.
+HUB_KERNELS_BLOCKED = (
+    "litetune keeps bitsandbytes on its PyTorch path on mps: its Hub kernels are code no "
+    "environment pins, fetched at a reference that can move"
+)
+
+
+def keep_bitsandbytes_on_its_pytorch_path():
+    """Every Mac runs the 4-bit layers the same way. On macOS 26 or later bitsandbytes
+    0.51.0 fetches compiled Metal kernels at the first 4-bit operation, from
+    `kernels-community/bitsandbytes-mps` at `version=1`, and runs plain PyTorch on an
+    older macOS or when that fetch fails (`backends/mps/ops.py:34-50`). It has no setting
+    to turn that off; `_kernel_load_failed`, the flag it pre-sets on an older macOS, makes
+    `_get_kernel` return None before trying. Hub code is kept out for the same reason
+    `USE_HUB_KERNELS=NO` keeps transformers' out (envs.py)."""
+    from bitsandbytes.backends.mps import ops
+
+    ops._kernel_load_failed = True
+
+
 def mps_kernels():
-    """Which code ran the 4-bit layers on mps. bitsandbytes 0.51.0 fetches compiled Metal
-    kernels from the Hub on macOS 26 or later, at the first 4-bit operation, from
-    `kernels-community/bitsandbytes-mps` at `version=1`, a reference that can move; on an
-    older macOS, or when that fetch fails, it runs them in plain PyTorch without saying so
-    (`backends/mps/ops.py:31-50`). Read after training, from the module that decided."""
+    """Which code ran the 4-bit layers on mps, read after training from the module that
+    decided (`keep_bitsandbytes_on_its_pytorch_path`)."""
     import platform
     import re
 
@@ -674,10 +709,13 @@ def mps_kernels():
         return {"hub_kernel": None, "why": "%s: %s" % (type(exc).__name__, exc), "macos": macos}
     kernel = getattr(ops, "_kernel", None)
     found = re.search(r"/snapshots/([0-9a-f]{40})/", getattr(kernel, "__file__", None) or "")
-    return {
+    record = {
         "hub_kernel": kernel is not None,
         "repo": "kernels-community/bitsandbytes-mps",
         "revision": found.group(1) if found else None,
         "macos": macos,
     }
+    if kernel is None and getattr(ops, "_kernel_load_failed", False):
+        record["why"] = HUB_KERNELS_BLOCKED
+    return record
 '''

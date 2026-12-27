@@ -131,6 +131,10 @@ def test_training_in_4_bits_holds_the_largest_layer_dequantized_besides():
     assert without.needed_in_nf4 == int(held + GIB)
     assert with_layer.needed_in_nf4 == int(held + GIB + widest * 2)
     assert with_layer.as_dict()["needed_in_nf4"] == with_layer.needed_in_nf4
+    # On mps the layer is dequantized in PyTorch: a float32 lookup, a float32 product and the
+    # bfloat16 result, 10 bytes a parameter at once.
+    on_mac = mac(linear, other, largest, largest_linear=widest)
+    assert on_mac.needed_in_nf4 == int(held + GIB + widest * 10)
     # Where the conversion of the largest unquantized tensor is the larger, it still decides.
     big_other = size(linear, other, 1e9, largest_linear=widest)
     assert big_other.needed_in_nf4 == int(held + 1e9 * 2)
@@ -153,6 +157,9 @@ def test_on_mps_the_base_is_measured_in_the_dtype_the_run_would_train_in():
         "at most 24.0 GiB for this Mac's GPU"
     )
     assert lighter.size.plain_dtype == "bfloat16"
+    # The float32 figure that decided it is on record beside the reason.
+    assert lighter.size.as_dict()["needed_in_float32"] == whole.size.plain_bytes + GIB
+    assert lighter.size.as_dict()["needed_in_float32"] > smaller.gpu_total_bytes
     assert lighter.size.as_dict()["needed_plain"] == lighter.size.plain_bytes + GIB
     # Asked for, 4 bits are still what was asked; and a 4-bit checkpoint resumes in them.
     assert decide("nf4", smaller, plain_dtype="float32").quantized
@@ -1037,6 +1044,42 @@ def test_a_bfloat16_run_resumes_in_bfloat16_on_a_smaller_gpu(sized, lora):
     assert "quantization" not in sized.trainer.configs[0]
 
 
+def test_on_mps_a_bfloat16_run_auto_chose_resumes_in_bfloat16_where_the_size_is_not_read(
+    on_mps, lora
+):
+    """The checkpoint says what the base was held in; the dtype `tune` would pick afresh on
+    mps, float32, is not what it trained in."""
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    assert on_mps.trainer.configs[-1]["dtype"] == "bfloat16"
+    on_mps.trainer.returncode = 0
+    on_mps.trainer.configs.clear()
+    on_mps.size = None
+    result = run_tune(lora(resume=True))
+    assert result.outcome is Outcome.PASSED, [c.detail for c in result.checks.checks]
+    (config,) = on_mps.trainer.configs
+    assert "quantization" not in config and config["dtype"] == "bfloat16"
+    record = result.as_dict()["quantized_base_decision"]
+    assert record["base"] == "bfloat16"
+    assert record["reason"] == "the checkpoint this run resumes trained on a base held in bfloat16"
+
+
+def test_on_mps_a_run_out_of_memory_in_bfloat16_is_offered_4_bits(on_mps, lora):
+    """Not retried on the CPU (a resumed checkpoint taken on mps), so the advice is the
+    way forward: 4 bits, as on CUDA, beside quitting what holds memory."""
+    on_mps.size = mac(*QWEN3_8B, 24 * GIB)
+    on_mps.trainer.returncode = -9
+    run_tune(lora())
+    on_mps.trainer.returncode = 1
+    on_mps.trainer.write_model = on_mps.trainer.write_adapter = False
+    on_mps.trainer.write_metrics = False
+    on_mps.trainer.stderr = "RuntimeError: MPS backend out of memory (MPS allocated: 20 GiB)"
+    result = run_tune(lora(resume=True))
+    failed = next(c for c in result.checks.checks if "out of memory" in c.detail)
+    assert "--quantized-base nf4 holds the base in 4 bits" in failed.detail
+
+
 def test_running_out_of_memory_offers_4_bits_and_does_not_take_them(sized, lora):
     sized.size = size(*QWEN3_8B)
     sized.trainer.returncode = 1
@@ -1186,14 +1229,34 @@ def test_the_real_script_loads_trains_and_merges_a_4_bit_base(request_for, stub_
     assert metrics["base_parameters"] == 1010 and metrics["gradient_checkpointing"] is True
 
 
+def _bitsandbytes_package(stubs, ops_source):
+    """`_SCRIPT_BITSANDBYTES` as a package with an mps backend whose `ops` is `ops_source`."""
+    package = stubs / "bitsandbytes"
+    (package / "backends" / "mps").mkdir(parents=True)
+    (package / "__init__.py").write_text(_SCRIPT_BITSANDBYTES, encoding="utf-8")
+    (package / "backends" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "backends" / "mps" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "backends" / "mps" / "ops.py").write_text(ops_source, encoding="utf-8")
+
+
+# The two module globals `backends/mps/ops.py` decides with, as bitsandbytes 0.51.0 sets
+# them on macOS 26 or later: no kernel yet, and a fetch not yet refused.
+_MPS_OPS = """
+_kernel = None
+_kernel_load_failed = False
+"""
+
+
 def test_on_mps_the_real_script_loads_the_4_bit_base_onto_apples_gpu(
     request_for,  # noqa: F811
     stub_env,  # noqa: F811
 ):
+    """And keeps bitsandbytes off its Hub kernels before anything loads, which the record
+    says: every Mac runs the 4-bit layers in the same PyTorch code."""
     stubs, _ = stub_env
     (stubs / "transformers.py").write_text(_SCRIPT_TRANSFORMERS, encoding="utf-8")
     (stubs / "peft.py").write_text(_SCRIPT_PEFT, encoding="utf-8")
-    (stubs / "bitsandbytes.py").write_text(_SCRIPT_BITSANDBYTES, encoding="utf-8")
+    _bitsandbytes_package(stubs, _MPS_OPS)
     request = request_for(method="lora")
 
     ran = run_real_script(request, stub_env, device="mps", quantization=QUANTIZATION)
@@ -1201,49 +1264,41 @@ def test_on_mps_the_real_script_loads_the_4_bit_base_onto_apples_gpu(
     assert ran.returncode == 0, ran.stderr
     trained = next(e for e in stub_log(stub_env) if e["event"] == "load")
     assert trained["device_map"] == {"": "mps"} and trained["q"] == [True, "nf4", True]
-    # bitsandbytes' mps backend is not importable from this stand-in: said, not guessed.
     kernels = json.loads((request.output_dir / "metrics.json").read_text())["quantized_base"][
         "mps_kernels"
     ]
-    assert kernels["hub_kernel"] is None and "ModuleNotFoundError" in kernels["why"]
+    assert kernels["hub_kernel"] is False and kernels["revision"] is None
+    assert kernels["why"].startswith("litetune keeps bitsandbytes on its PyTorch path")
 
 
-@pytest.mark.parametrize("fetched", [True, False])
-def test_on_mps_the_run_records_whether_the_hub_kernels_ran(
+def test_on_mps_a_hub_kernel_that_ran_anyway_is_recorded_with_its_snapshot(
     request_for,  # noqa: F811
     stub_env,  # noqa: F811
-    fetched,
 ):
-    """bitsandbytes 0.51.0 on mps runs Hub kernels on macOS 26 or later when it can fetch
-    them, plain PyTorch otherwise, and says neither: the record says which, and from which
-    snapshot."""
+    """The record reads the module, not litetune's intent."""
     stubs, _ = stub_env
     (stubs / "transformers.py").write_text(_SCRIPT_TRANSFORMERS, encoding="utf-8")
     (stubs / "peft.py").write_text(_SCRIPT_PEFT, encoding="utf-8")
-    package = stubs / "bitsandbytes"
-    (package / "backends" / "mps").mkdir(parents=True)
-    (package / "__init__.py").write_text(_SCRIPT_BITSANDBYTES, encoding="utf-8")
-    (package / "backends" / "__init__.py").write_text("", encoding="utf-8")
-    (package / "backends" / "mps" / "__init__.py").write_text("", encoding="utf-8")
     snapshot = "df29c19e0a8d673e32006fbdb0528a85ebec35db"
-    kernel = (
-        "import types\n_kernel = types.ModuleType('k')\n_kernel.__file__ = "
-        f"'/hub/kernels--kernels-community--bitsandbytes-mps/snapshots/{snapshot}/build/x.py'\n"
-        if fetched
-        else "_kernel = None\n"
+    _bitsandbytes_package(
+        stubs,
+        "import types\n_kernel_load_failed = False\n_kernel = types.ModuleType('k')\n"
+        f"_kernel.__file__ = '/hub/kernels--x/snapshots/{snapshot}/build/x.py'\n",
     )
-    (package / "backends" / "mps" / "ops.py").write_text(kernel, encoding="utf-8")
     request = request_for(method="lora")
 
     ran = run_real_script(request, stub_env, device="mps", quantization=QUANTIZATION)
 
     assert ran.returncode == 0, ran.stderr
-    metrics = json.loads((request.output_dir / "metrics.json").read_text())
-    kernels = metrics["quantized_base"]["mps_kernels"]
-    assert kernels["hub_kernel"] is fetched
-    assert kernels["revision"] == (snapshot if fetched else None)
-    assert kernels["repo"] == "kernels-community/bitsandbytes-mps"
-    assert "macos" in kernels
+    kernels = json.loads((request.output_dir / "metrics.json").read_text())["quantized_base"][
+        "mps_kernels"
+    ]
+    assert kernels == {
+        "hub_kernel": True,
+        "repo": "kernels-community/bitsandbytes-mps",
+        "revision": snapshot,
+        "macos": kernels["macos"],
+    }
 
 
 def test_the_environment_is_train_plus_the_4_bit_loader():

@@ -4824,12 +4824,20 @@ def _cuda_oom_advice(
     )
 
 
-def _mps_advice(stderr: str, memory: devices.MpsMemory | None, cpu_helps: bool = True) -> str:
+def _mps_advice(
+    stderr: str,
+    memory: devices.MpsMemory | None,
+    cpu_helps: bool = True,
+    quantized_base: QuantizedBaseDecision | None = None,
+) -> str:
     """ " (what to do)" for an MPS ending in `stderr`, or "" for any other ending.
 
-    `cpu_helps` False: the base was held in 4 bits, and the CPU is not offered."""
+    `cpu_helps` False: the base was held in 4 bits, and the CPU is not offered. A run
+    whose base could have gone into 4 bits and did not is offered them, as on CUDA
+    (`out_of_memory_advice`)."""
     if _MPS_OOM_RE.search(stderr or ""):
-        return f" ({devices.mps_oom_advice(memory, cpu_helps=cpu_helps)})"
+        four_bits = out_of_memory_advice(quantized_base)
+        return f" ({devices.mps_oom_advice(memory, cpu_helps=cpu_helps)}{four_bits})"
     if _MPS_DEVICE_FACT_RE.search(stderr or ""):
         return f" ({MPS_DEVICE_ADVICE})"
     return ""
@@ -5494,6 +5502,9 @@ def _decide_quantized_base(
     )
     resumed = _resumed_in_4_bits(request)
     plain = decide_dtype(request.dtype, device).dtype
+    if resumed is False and request.dtype is None:
+        # The base the checkpoint trained on, read from it, never decided afresh.
+        plain = _resumed_dtype(request) or plain
     decision = decide(asked, size, unknown, resumed, plain)
     result.quantized_base = decision
     if decision.refusal is not None:
@@ -5542,6 +5553,20 @@ def _resumed_in_4_bits(request: TuneRequest) -> bool | None:
     except CheckpointError:
         return None
     return None if saved is None else bool((saved.manifest.get("spec") or {}).get("quantization"))
+
+
+def _resumed_dtype(request: TuneRequest) -> str | None:
+    """The dtype the checkpoint a `--resume` run continues trained in, from its manifest;
+    `None` without one. What `tune` would choose afresh is not what it trained in: on mps
+    `auto` may have held a float32-sized base in bfloat16 (`quantized_base._lighter_plain`)."""
+    if not request.resume:
+        return None
+    try:
+        saved = read_checkpoint(request.checkpoint_dir)
+    except CheckpointError:
+        return None
+    dtype = None if saved is None else (saved.manifest.get("spec") or {}).get("dtype")
+    return dtype if isinstance(dtype, str) else None
 
 
 def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneResult:
@@ -6836,9 +6861,9 @@ def _train(
                     dtype=dtype,
                     micro_batch=micro_batch,
                 )
-        advice = _mps_advice(result.stderr, result.mps_memory, not four_bits) or _cuda_oom_advice(
-            result.stderr, request, micro_batch.size, result.quantized_base
-        )
+        advice = _mps_advice(
+            result.stderr, result.mps_memory, not four_bits, result.quantized_base
+        ) or _cuda_oom_advice(result.stderr, request, micro_batch.size, result.quantized_base)
         accelerator = Check.unchecked(
             TRAINING_CHECK,
             f"training exited {proc.returncode} on a machine failure "

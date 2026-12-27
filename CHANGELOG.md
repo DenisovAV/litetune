@@ -29,6 +29,7 @@ Newest first. Full notes for each release are on
 - `tune --method lora` holds the base in 4 bits (QLoRA) on a Mac's GPU as on CUDA: when its weights do not fit the working set Metal recommends, and with `--quantized-base nf4`.
 - `tune --method lora --quantized-base nf4` holds the base in 4 bits (QLoRA) on a Mac's GPU, on text rows; `auto` there applies CUDA's rule against the working set Metal recommends.
 - `tune --method lora --quantized-base nf4` holds the base in 4 bits (QLoRA) on a Mac's GPU, on text rows; `auto` there applies CUDA's rule against the working set Metal recommends (#246).
+- `tune --method lora --quantized-base nf4` holds the base in 4 bits (QLoRA) on a Mac's GPU, on text rows (#246).
 
 ## 0.13.2 — 2026-12-26
 - Convert again any recipe that a `convert litertlm` of 0.12.3 to 0.13.1 reported as failed or not checked: when its export failed, timed out or wrote more than one `.litertlm`, what it wrote was moved into the recipe folder all the same, over the bundle an earlier run had left there or under the bundle's usual name, and recorded as convert's own (#237).

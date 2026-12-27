@@ -29,9 +29,9 @@ train, and `--delivery` says what ships.
 - **QLoRA** is chosen for you on CUDA: with `auto`, `tune` holds the base in 4 bits
   only when its bfloat16 weights do not fit the GPU, because where both fit 4 bits
   scored lower. `nf4` asks for 4 bits on a base that fits, and `none` rules them out.
-  On a Mac's GPU `nf4` holds the base in 4 bits too, and `auto` applies the same rule
-  against the working set Metal recommends. It takes text rows, rows with a picture on
-  CUDA only, not rows with an audio clip, and the merged delivery only. The conditions are under
+  On a Mac's GPU, `--quantized-base nf4` holds the base in 4 bits. It takes text rows,
+  rows with a picture on CUDA only, not rows with an audio clip, and the merged delivery
+  only. The conditions are under
   [A base too large for the GPU](reference.md#a-base-too-large-for-the-gpu-4-bits-qlora).
 - **A LoRA file** needs `--method lora` and a base exported with
   `convert litertlm --lora-slots`. Which families take one, with which projections,
