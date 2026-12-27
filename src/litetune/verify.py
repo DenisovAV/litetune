@@ -50,6 +50,7 @@ from litetune import (
     llm_images,
     llm_npu,
     llm_npu_verify,
+    llm_video,
     metrics,
     models,
     onnx_convert,
@@ -2866,8 +2867,10 @@ def _verify_artifact(
     # -- the split ---------------------------------------------------------
     with guard("held-out data") as sink:
         # A row's audio clip is read only when the reference takes clips; for any other
-        # reference a split with one is refused, not scored as the row's text.
-        media = llm_audio.split_media_for(request.reference)
+        # reference a split with one is refused, not scored as the row's text. A row's video is
+        # read for a reference with a video spec, and refused by `load_split` until verify
+        # gives a row's frames.
+        media = llm_video.split_media_for(request.reference)
         split = load_split(request.data, limit=request.limit, media=media)
         unheard = 0 if "audio" in media else llm_audio.audio_rows_in(request.data)
         sink.append(

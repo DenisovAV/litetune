@@ -1766,11 +1766,11 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_quantizer",
         "litert_torch",
-        "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
+        "lerobot", "libero", "litetune", "mujoco", "num2words", "numpy", "onnx", "onnxruntime",
         "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
         "packaging", "peft", "psutil", "pyarrow", "safetensors",
         "sentence_transformers", "tokenizers",
-        "torch",
+        "torch", "torchcodec",
         "transformers", "yaml",
     }
 )  # fmt: skip

@@ -308,6 +308,13 @@ def load_split(
         found = split_media(path, limit=limit, media=media)
     except ImageRowError as exc:
         raise DataError(str(exc)) from exc
+    if found is not None and found[0].kind == "video":
+        # Read for a model with a video spec (`llm_video.split_media_for`); measured as a
+        # picture or as text, a row would score answers to frames the model was never given.
+        raise DataError(
+            f"{path}: its rows carry a video, and verify does not yet give a reference or a "
+            "runtime a row's frames; measure the checkpoint on rows with a picture or text"
+        )
     if found is not None:
         # The same rows, the same limit: `split_media` refuses a split where any
         # row lacks the kind of media the first one carries, so the two are one

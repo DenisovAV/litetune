@@ -30,7 +30,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
-from litetune import envs, llm_audio, llm_images
+from litetune import envs, jsonfile, llm_audio, llm_images, models
 from litetune.exits import read_returncode
 from litetune.llm_images import PictureSpec
 
@@ -161,6 +161,124 @@ def split_media_for(model: str | None) -> tuple[str, ...]:
     if video_spec_for(model) is not None:
         return VIDEO_MEDIA
     return llm_audio.split_media_for(model)
+
+
+def video_models() -> str:
+    """The models litetune trains on video, as a refusal names them."""
+    names = [s.model for s in VIDEO_SPECS]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+def video_rows_in(path: str | Path) -> int:
+    """How many rows of the JSONL split at `path` give a video (`has_video`), its lines split as
+    the split's readers split them (`jsonfile.jsonl_lines`). A line that is not a JSON object is
+    not counted: the split's own reader says what is wrong with it, as `llm_audio.audio_rows_in`
+    leaves it. A file that cannot be read raises (`OSError`, `UnicodeDecodeError`)."""
+    count = 0
+    for _, line in jsonfile.jsonl_lines(jsonfile.jsonl_text(path)):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and has_video(obj):
+            count += 1
+    return count
+
+
+# -- the record `tune` writes --------------------------------------------------------------------
+
+# The key of `litetune.json`, and of `tune`'s metrics, that records a run on rows with a video.
+# Such a run is a run on pictures too: its `images` record (`llm_images.RECORD_KEY`) is written
+# as for pictures, and this one beside it says the frames came from videos and by which recipe.
+RECORD_KEY: Final = "video"
+
+
+class VideoRecordError(llm_images.ImageRowError):
+    """A checkpoint's `video` record is not one `tune` writes for its model."""
+
+
+def script_spec(spec: VideoSpec) -> dict[str, Any]:
+    """What a stage's script is told of `spec` beside its picture spec's settings, under the
+    picture settings' `video`: what `video_manifest` and `video_turn` take, and the fields of the
+    record `tune` writes (`record_problem`). `frame_tokens` is the soft tokens of one frame, the
+    picture's `vision_tokens`; `cache_length` the bundle cache a video of `max_frames` needs."""
+    return {
+        "recipe": spec.recipe,
+        "revision": spec.revision,
+        "sampling": dict(spec.sampling),
+        "max_frames": spec.max_frames,
+        "order": spec.order,
+        "frame_tokens": spec.picture.vision_tokens,
+        "cache_length": spec.cache_length,
+    }
+
+
+def _same(a: object, b: object) -> bool:
+    # As JSON: a record is read from JSON, and `True` is not the frame count 1 there.
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def record_problem(record: Any, spec: VideoSpec) -> str | None:
+    """Why `record` is not a `video` record `tune` writes for `spec`'s model, or `None`.
+
+    Every field of `script_spec` as the spec gives it, and the frames the run saw: whole counts,
+    each video between one and `max_frames` frames, over at least one row.
+    """
+    if not isinstance(record, Mapping):
+        return f"'{RECORD_KEY}' is {record!r}, not an object"
+    for key, expected in script_spec(spec).items():
+        if not _same(record.get(key), expected):
+            return (
+                f"'{RECORD_KEY}.{key}' is {record.get(key)!r}; this litetune trains and exports "
+                f"{spec.model}'s video with {key} {expected!r} (recipe {spec.recipe})"
+            )
+    frames = record.get("frames")
+    given = [frames.get(k) for k in ("min", "max", "rows")] if isinstance(frames, Mapping) else []
+    counts = [n for n in given if isinstance(n, int) and _count(n)]
+    if len(counts) != 3:
+        return f"'{RECORD_KEY}.frames' is {frames!r}; it gives the min, max and rows of the run"
+    least, most, rows = counts
+    if not (1 <= least <= most <= spec.max_frames and rows >= 1):
+        return (
+            f"'{RECORD_KEY}.frames' is {frames!r}; a video {spec.model} trains on is between one "
+            f"and {spec.max_frames} frames, over at least one row"
+        )
+    return None
+
+
+def video_record(reference: str | Path, base_model: str | None = None) -> dict[str, Any] | None:
+    """The `video` record of a checkpoint `tune` trained on rows with a video; `None` for any
+    other.
+
+    Held to the video spec of the model it is of: its record's base, or `base_model`
+    (`--base-model`) for a record that names none. Raises `VideoRecordError` for a record that
+    names one and is not one this reads, one without the `images` record a run on video writes
+    beside it, and one whose model has no video spec; lets `models.read_training_record`'s own
+    errors through, as `llm_images.image_record` does.
+    """
+    read = models.read_training_record(str(reference))
+    if read is None:
+        return None
+    record = read[0].get(RECORD_KEY)
+    if record is None:
+        return None
+    if read[0].get(llm_images.RECORD_KEY) is None:
+        raise VideoRecordError(
+            f"{read[1]}: it records training on video and has no picture record, which a run on "
+            "video writes beside it: its frames' tower, template and processor are not recorded"
+        )
+    base = read[0].get("base_model")
+    named = base if isinstance(base, str) else base_model
+    spec = video_spec_named(named) if named else None
+    if spec is None:
+        raise VideoRecordError(
+            f"{read[1]}: it records training on video, and its base model {named!r} is not "
+            f"{video_models()}, the models litetune trains on video"
+        )
+    problem = record_problem(record, spec)
+    if problem is not None:
+        raise VideoRecordError(f"{read[1]}: {problem}")
+    return dict(record)
 
 
 # Kept as source because its consumers are scripts that run in a stage's environment and
