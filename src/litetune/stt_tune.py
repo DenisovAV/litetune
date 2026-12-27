@@ -318,6 +318,13 @@ def write(path, record):
     os.replace(path + ".tmp", path)
 
 
+def label_slice(prompt_len, sequence_len):
+    # The decoder is fed the sequence without its last token, and position i is scored on
+    # token i + 1: the transcript and the end token, sequence[prompt_len:], are the labels of
+    # positions prompt_len - 1 to sequence_len - 2.
+    return slice(prompt_len - 1, sequence_len - 1)
+
+
 def main():
     spec = json.load(open(sys.argv[1], encoding="utf-8"))
     out = {"stage": "model"}
@@ -443,7 +450,7 @@ def main():
         lab = torch.full((len(batch), width), -100, dtype=torch.long)
         for j, (_, prompt, y) in enumerate(batch):
             inp[j, : len(y) - 1] = torch.tensor(y[:-1])
-            lab[j, len(prompt) - 1 : len(y) - 1] = torch.tensor(y[len(prompt):])
+            lab[j, label_slice(len(prompt), len(y))] = torch.tensor(y[len(prompt):])
         loss = model(input_features=x, decoder_input_ids=inp.to(device), labels=lab.to(device)).loss
         value = float(loss.item())
         if not math.isfinite(value):

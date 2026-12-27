@@ -22,6 +22,7 @@ from conftest import mark_provisioned, probe_answer
 from litetune import envs, stt_dataset, stt_litert, stt_onnx, stt_prepare, stt_tune, stt_verify
 from litetune.checks import Outcome
 from litetune.cli import build_parser, main
+from litetune.verify import EXIT_CODES, Status
 
 RATE = stt_dataset.SAMPLE_RATE
 
@@ -755,7 +756,7 @@ def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignor
             if ok:
                 Path(v["path"]).mkdir(parents=True)
                 (Path(v["path"]) / "genai_config.json").write_text("{}")
-                (Path(v["path"]) / "tokenizer.json").write_text("{}")
+                (Path(v["path"]) / "tokenizer.json").write_text(json.dumps(TOKENIZER))
             builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
             if ok and v["provider"] == "cpu":
                 folders[v["name"]] = {"tokens": [1, 2], "same": probe_same}
@@ -1362,3 +1363,416 @@ def test_onnx_of_a_checkpoint_with_no_tuned_language_says_which_it_built_for(too
         stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onx")
     )
     assert any("built for 'en', litetune's default" in n for n in result.limitations)
+
+
+# --- the commands as a caller runs them -----------------------------------------------------------
+
+
+def _gated_folder(tmp_path: Path, toolchain: FakeSttToolchain) -> Path:
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    _record_digests(folder, stt_dataset.checkpoint_digests(tmp_path / "tune"))
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("text", "status"), [("habari", Status.PASSED), ("kwaheri sana", Status.FAILED_GATE)]
+)
+def test_cli_verify_of_a_whisper_exits_by_its_gate(toolchain, tmp_path, text, status):
+    folder = _gated_folder(tmp_path, toolchain)
+    toolchain.answer = decoded(lambda i: [9], lambda ids: text)
+    argv = ["verify", "--model", str(folder), "--reference", str(tmp_path / "tune")]
+    argv += ["--data", str(tmp_path / "prep" / "split.json")]
+    code = main([*argv, "--max-conversion-cost", "0.05", "--limit", "5"])
+    assert code == EXIT_CODES[status]
+    assert len(next(s for n, s in reversed(toolchain.specs) if n == "candidate.py")["rows"]) == 5
+
+
+@pytest.mark.parametrize("extra", [["--scorer", "exact"], ["--reference-role", "untuned_base"]])
+def test_cli_verify_of_a_whisper_refuses_an_llm_scorer_or_role(toolchain, tmp_path, extra):
+    folder = _gated_folder(tmp_path, toolchain)
+    before = len(toolchain.specs)
+    data = ["--data", str(tmp_path / "prep" / "split.json")]
+    code = main(
+        ["verify", "--model", str(folder), "--reference", str(tmp_path / "tune"), *data, *extra]
+    )
+    assert code == EXIT_CODES[Status.ERROR] and len(toolchain.specs) == before
+
+
+def test_a_threshold_of_zero_is_a_threshold():
+    cost = stt_dataset.PairedDifference(0.25, 0.375, 0.125, 0.0625, 0.25, 40, 6)
+    status, check, _ = stt_verify.gate(cost, 0.0)
+    assert status == "failed_gate" and check is not None
+
+
+def test_the_reference_scores_the_candidates_own_ids_with_the_tuned_tokenizer(toolchain, tmp_path):
+    folder = _gated_folder(tmp_path, toolchain)
+    toolchain.answer = decoded(lambda i: [100 + i], lambda ids: "habari")
+    stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"))
+    )
+    cand = next(s for n, s in reversed(toolchain.specs) if n == "candidate.py")
+    ref = next(s for n, s in reversed(toolchain.specs) if n == "reference.py")
+    assert ref["decode"] == {r["id"]: [100 + i] for i, r in enumerate(cand["rows"])}
+    assert ref["tokenizer"] == str(tmp_path / "tune" / "model")
+
+
+@pytest.mark.parametrize("reference", [True, False])
+def test_verify_takes_what_convert_litertlm_wrote(toolchain, tmp_path, reference):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(tmp_path / "tune"), output_dir=tmp_path / "lit", recipes=("int8",)
+        )
+    )
+    folder = tmp_path / "lit" / "int8"
+    (folder / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune") if reference else None
+        )
+    )
+    assert run.manifest["reference_twin"] == "same" and run.status == "passed", run.manifest
+
+
+def test_verify_takes_what_convert_onnx_wrote(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = built()
+    stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "onx")
+    )
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=tmp_path / "onx" / "cpu-int8", reference=None)
+    )
+    assert run.manifest["reference_twin"] == "same" and run.status == "passed", run.manifest
+
+
+def test_an_onnx_folder_that_did_not_load_fails_and_is_not_installed(toolchain, tmp_path):
+    answer = built()
+
+    def broken(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if out is not None:
+            out["probe"]["folders"]["cpu-int8"] = {"error": "RuntimeError: bad graph"}
+        return out
+
+    toolchain.answer = broken
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onx")
+    )
+    probe = next(
+        c for c in result.checks.checks if c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int8")
+    )
+    assert probe.outcome is Outcome.FAILED and "bad graph" in probe.detail
+    assert not (tmp_path / "onx" / "cpu-int8").exists()
+
+
+def test_wrong_signatures_on_one_precision_fail_the_whole_conversion(toolchain, tmp_path):
+    answer = exported()
+
+    def one_wrong(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if out is not None:
+            out["files"]["int8"]["signatures"] = {"serving_default": {}}
+        return out
+
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = one_wrong
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_litert.SIGNATURE_CHECK.format(precision="int8")]
+    assert not any((tmp_path / "lit" / p).exists() for p in stt_litert.PRECISIONS)
+
+
+@pytest.mark.parametrize("key", ["unmatched", "absent", "not_int4_block32"])
+def test_each_int4_mismatch_fails(key):
+    match = {"pairs": 65, key: ["decoder.layers.0.fc1"]}
+    check = stt_litert._int4_check({"method": "gptq", "clips": 4, "match": match})
+    assert check.outcome is Outcome.FAILED and key in check.detail
+
+
+def test_the_scripts_are_handed_the_revision_and_the_language(toolchain, tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    spec = next(s for n, s in reversed(toolchain.specs) if n == stt_tune.SCRIPT_NAME)
+    assert spec["revision"] == stt_dataset.MODELS["openai/whisper-tiny"]
+    assert {r["language"] for r in spec["train"]} == {"sw"}
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(tmp_path / "tune"), output_dir=tmp_path / "lit", recipes=("int8",)
+        )
+    )
+    assert toolchain.specs[-1][1]["language"] == "sw"
+    toolchain.answer = built()
+    stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "onx")
+    )
+    assert toolchain.specs[-1][1]["language"] == "sw"
+    stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-base", output_dir=tmp_path / "onx2")
+    )
+    assert toolchain.specs[-1][1]["revision"] == stt_dataset.MODELS["openai/whisper-base"]
+
+
+def test_tuning_gain_is_the_tuned_wer_minus_the_bases(toolchain, tmp_path):
+    folder = _gated_folder(tmp_path, toolchain)
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def worse_base(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "reference.py" and out is not None and "base" in out["sides"]:
+            for row in out["sides"]["base"].values():
+                row["text"] = "maneno mengine kabisa"
+        return out
+
+    toolchain.answer = worse_base
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"), with_base=True)
+    )
+    gain = run.manifest["tuning_gain"]
+    assert gain["base_wer"] > gain["tuned_wer"] and gain["difference"] < 0
+
+
+def _scope(source: str) -> dict[str, Any]:
+    scope: dict[str, Any] = {}
+    exec(source.split("\nmain()\n")[0], scope)  # noqa: S102
+    return scope
+
+
+def test_the_decode_loop_drops_the_end_token_and_says_when_it_hit_the_cap():
+    np = pytest.importorskip("numpy")
+    loop = _scope(stt_verify.REFERENCE_SCRIPT)["decode_loop"]
+    ids = {"prompt": [1, 2], "end": 5, "space": 3}
+
+    def ends_after(n):
+        def logits(toks):
+            v = np.zeros(8, np.float32)
+            v[5 if len(toks) >= 2 + n else 4] = 1.0
+            return v
+
+        return logits
+
+    assert loop(np, ends_after(3), ids) == ([4, 4, 4], False)
+    tokens, capped = loop(np, ends_after(10_000), ids)
+    assert capped and len(tokens) == stt_dataset.MAX_TOKENS - 2 and 5 not in tokens
+
+
+def test_convert_onnxs_probe_decodes_by_verifys_step():
+    np = pytest.importorskip("numpy")
+    policy = _scope(stt_onnx._ONNX_SCRIPT)["policy_step"]
+    step = _scope(stt_verify.REFERENCE_SCRIPT)["step"]
+    ids = {"prompt": [1, 2], "end": 5, "space": 3}
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        logits = rng.normal(size=8).astype(np.float32)
+        for first in (True, False):
+            assert policy(np, logits, first, 5, 3) == step(np, logits, first, ids)
+
+
+def test_the_training_labels_are_the_next_tokens_of_the_transcript():
+    scope = _scope(stt_tune._TRAIN_SCRIPT)
+    prompt, y = [1, 2, 3, 4], [1, 2, 3, 4, 10, 11, 12, 99]
+    fed = y[:-1]
+    labels: list[int | None] = [None] * len(fed)
+    labels[scope["label_slice"](len(prompt), len(y))] = y[len(prompt) :]
+    # Position i holds token fed[i] and is scored on the token that follows it.
+    assert labels == [None, None, None, 10, 11, 12, 99]
+    assert all(lab == y[i + 1] for i, lab in enumerate(labels) if lab is not None)
+
+
+def test_with_base_and_no_recorded_base_is_noted(toolchain, tmp_path):
+    folder = _gated_folder(tmp_path, toolchain)
+    path = tmp_path / "tune" / stt_dataset.RECORD_NAME
+    record = json.loads(path.read_text())
+    del record["base_model"]
+    path.write_text(json.dumps(record))
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"), with_base=True)
+    )
+    assert any(
+        n.startswith("--with-base: the reference records no base")
+        for n in run.manifest["limitations"]
+    )
+    assert "tuning_gain" not in run.manifest
+
+
+@pytest.mark.parametrize(
+    ("provider", "env"),
+    [
+        (None, envs.ONNX_RUNTIME),
+        ("cuda", envs.ONNX_RUNTIME_CUDA),
+        ("webgpu", envs.ONNX_RUNTIME_WEBGPU),
+    ],
+)
+def test_an_onnx_candidate_runs_in_its_providers_environment(
+    toolchain, tmp_path, monkeypatch, provider, env
+):
+    seen: list[Any] = []
+    real = stt_verify.environment_check
+
+    def spy(e, *args, **kw):
+        seen.append(e)
+        return real(e, *args, **kw)
+
+    monkeypatch.setattr(stt_verify, "environment_check", spy)
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = tmp_path / "onx" / f"{provider or 'cpu'}-int8"
+    folder.mkdir(parents=True)
+    options = {"provider_options": [{provider: {}}]} if provider else {}
+    (folder / "genai_config.json").write_text(
+        json.dumps({"model": {"decoder": {"session_options": options}}})
+    )
+    (folder / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    (folder.parent / "convert.json").write_text(
+        json.dumps(
+            {
+                "direction": "stt",
+                "format": "onnx",
+                "outcome": "passed",
+                "language": "sw",
+                "model": str(tmp_path / "tune"),
+                "folders": {folder.name: {}},
+            }
+        )
+    )
+    toolchain.answer = decoded(lambda i: [7], lambda ids: "habari")
+    stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder, reference=str(tmp_path / "tune"), backend="gpu" if provider else "cpu"
+        )
+    )
+    assert seen[0] is env and seen[1] is envs.TRAIN
+
+
+def test_cli_convert_onnx_of_a_whisper_builds_its_folders(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = built()
+    code = main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(tmp_path / "tune"),
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--recipe",
+            "int8",
+        ]
+    )
+    assert code == 0
+    name, spec = toolchain.specs[-1]
+    assert name == stt_onnx.SCRIPT_NAME
+    assert {v["precision"] for v in spec["variants"]} == {"int8"}
+
+
+def test_cli_convert_onnx_of_a_whisper_refuses_a_base_model(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    before = len(toolchain.specs)
+    code = main(
+        [
+            "convert",
+            "onnx",
+            "--model",
+            str(tmp_path / "tune"),
+            "--output-dir",
+            str(tmp_path / "o"),
+            "--base-model",
+            "openai/whisper-tiny",
+        ]
+    )
+    assert code == EXIT_CODES[Status.ERROR] and len(toolchain.specs) == before
+
+
+def test_cli_convert_litertlm_of_a_whisper_takes_its_recipes(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = exported()
+    main(
+        [
+            "convert",
+            "litertlm",
+            "--model",
+            str(tmp_path / "tune"),
+            "--output-dir",
+            str(tmp_path / "l"),
+            "--recipe",
+            "int8",
+        ]
+    )
+    name, spec = toolchain.specs[-1]
+    assert name == stt_litert.SCRIPT_NAME
+    assert [e["precision"] for e in spec["precisions"]] == ["int8"]
+
+
+@pytest.mark.parametrize(("answer", "code"), [(True, 0), (False, None)])
+def test_cli_tune_of_a_whisper_takes_its_method_and_exits_by_its_outcome(
+    toolchain, tmp_path, answer, code
+):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained if answer else (lambda script, spec: None)
+    got = main(
+        [
+            "tune",
+            "--model",
+            "openai/whisper-tiny",
+            "--data",
+            str(tmp_path / "prep" / "split.json"),
+            "--output-dir",
+            str(tmp_path / "t"),
+            "--method",
+            "full",
+        ]
+    )
+    assert toolchain.specs[-1][1]["method"] == "full"
+    assert got == 0 if code == 0 else got != 0
+
+
+def test_tune_records_its_split_by_an_absolute_path(toolchain, tmp_path, monkeypatch):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    monkeypatch.chdir(tmp_path)
+    toolchain.answer = trained
+    result = stt_tune.run_stt_tune(
+        stt_tune.SttTuneRequest(data=Path("prep") / "split.json", output_dir=tmp_path / "t")
+    )
+    assert result.outcome is Outcome.PASSED
+    record = json.loads((tmp_path / "t" / stt_dataset.RECORD_NAME).read_text())
+    assert record["split"]["path"] == str((tmp_path / "prep" / "split.json").resolve())
+
+
+def test_tune_with_a_device_setting_litetune_does_not_take_trains_nothing(
+    toolchain, tmp_path, monkeypatch
+):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    monkeypatch.setenv("LITETUNE_DEVICE", "tpu")
+    toolchain.answer = trained
+    before = len(toolchain.specs)
+    result = tune(tmp_path)
+    check = next(c for c in result.checks.checks if c.name == stt_tune.DEVICE_CHECK)
+    assert check.outcome is Outcome.UNCHECKED and "LITETUNE_DEVICE='tpu'" in check.detail
+    assert len(toolchain.specs) == before
+
+
+def test_tune_in_an_environment_that_is_not_ready_trains_nothing(toolchain, tmp_path, monkeypatch):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    monkeypatch.setattr(envs.StageEnv, "ready", property(lambda self: False))
+    toolchain.answer = trained
+    before = len(toolchain.specs)
+    result = tune(tmp_path, auto_provision=False)
+    check = next(c for c in result.checks.checks if c.name == stt_tune.ENV_CHECK)
+    assert check.outcome is Outcome.UNCHECKED
+    assert len(toolchain.specs) == before
