@@ -706,58 +706,42 @@ def test_a_source_that_cannot_be_read_is_an_image_copy_error_naming_it(tmp_path)
 # Text splits are what they were
 # ---------------------------------------------------------------------------
 
-# Text rows that also carry an "image" column, split by main (3cf0652): the
-# column is ignored there, as it is now for every model but EmbeddingGemma 2.
-EXTRA_IMAGE_COLUMN_SHA256 = {
-    "decision": {
-        "train.jsonl": "5c74cdb159d9a802896933b6d658b8e16389d9d407c631f8975e0dd808e402f0",
-        "calibration.jsonl": "6b60f093bf9b5ba124513b985730e2b05afa4fbc01070b7af2096be3c17808a2",
-        "heldout.jsonl": "fdd0152269e9068f9e5be9fcad9bf35e167290d7a60e44ba64b7752c39934460",
-        "decision.json": "f71a3b29efd9b30d82d104d7a0b6649376d19177890044e0435a44e202855db1",
-    },
-    "sft": {
-        "train.jsonl": "110709ca423e64adcdafe3ea5070ebd7dac9babf3d8676f4fbbbeff1eb704e4a",
-        "heldout.jsonl": "8c53e8d84ca2910209aacd98e050ac905edf612c5d45e7fd87357a5ab62839d2",
-    },
-}
-
 
 @pytest.mark.parametrize("case", ["decision", "sft"])
-def test_text_rows_with_an_image_column_split_as_on_main_for_an_llm(
+def test_rows_with_an_image_column_are_refused_for_an_llm_that_reads_no_pictures(
     tmp_path, case, certify_on_few_rows
 ):
+    # 0.13.2 dropped the column and split the rows as their text; a picture the model never sees
+    # is now refused (`prepare.IMAGES_NOT_READ`).
     if case == "decision":
         rows = [
             {"prompt": f"photo {i} of a {o}", "label": o, "image": f"pics/{o}-{i}.png"}
             for o in OPTIONS
             for i in range(12)
         ]
-        model, questions = "google/gemma-3-270m-it", _questions(tmp_path)
+        questions = _questions(tmp_path)
     else:
         rows = [
             {"prompt": f"say {i}", "completion": f"ok {i}", "image": "pics/x.png"}
             for i in range(30)
         ]
-        # A named model that takes no pictures: with none named, rows that carry
-        # an `image` are refused (`prepare.IMAGES_WITHOUT_A_MODEL`).
-        model, questions = "google/gemma-3-270m-it", None
+        questions = None
     inspector = FakeImageInspector()
-    result = prepare(
-        PrepareRequest(
-            data=_rows_file(tmp_path, rows, f"{case}.jsonl"),
-            output_dir=tmp_path / "split",
-            context_length=1024,
-            base_model=model,
-            questions=questions,
-            images=inspector,
+    with pytest.raises(
+        PrepareError, match=r"row\(s\) carry an 'image', and google/gemma-3-270m-it"
+    ):
+        prepare(
+            PrepareRequest(
+                data=_rows_file(tmp_path, rows, f"{case}.jsonl"),
+                output_dir=tmp_path / "split",
+                context_length=1024,
+                base_model="google/gemma-3-270m-it",
+                questions=questions,
+                images=inspector,
+            )
         )
-    )
-    assert inspector.calls == [] and result.images is None
-    assert result.as_dict()["modality"] == "text"
-    assert not (tmp_path / "split" / "images").exists()
-    for name, digest in EXTRA_IMAGE_COLUMN_SHA256[case].items():
-        written = (tmp_path / "split" / name).read_bytes()
-        assert hashlib.sha256(written).hexdigest() == digest, name
+    assert inspector.calls == []
+    assert not (tmp_path / "split" / "train.jsonl").exists()
 
 
 # sha256 of train/calibration/heldout.jsonl for `_text_rows` before image rows

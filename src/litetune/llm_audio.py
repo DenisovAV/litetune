@@ -61,6 +61,7 @@ clip is, in every process that reads one.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import wave
@@ -69,7 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from litetune import llm_images, models, towers
+from litetune import jsonfile, llm_images, models, towers
 from litetune.llm_images import (
     IMAGE_FAMILY,
     IMAGE_MODEL,
@@ -180,6 +181,22 @@ def audio_models() -> str:
 def has_audio(obj: Mapping[str, Any]) -> bool:
     """Whether a row gives an audio clip: an `audio` that is not null."""
     return obj.get("audio") is not None
+
+
+def audio_rows_in(path: str | Path) -> int:
+    """How many rows of the JSONL split at `path` give an audio clip (`has_audio`), its lines split
+    as the split's readers split them (`jsonfile.jsonl_lines`). A line that is not a JSON object
+    is not counted: the split's own reader says what is wrong with it. A file that cannot be read
+    raises (`OSError`, `UnicodeDecodeError`)."""
+    count = 0
+    for _, line in jsonfile.jsonl_lines(jsonfile.jsonl_text(path)):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and has_audio(obj):
+            count += 1
+    return count
 
 
 # What `split_media` gives for an audio split.

@@ -74,6 +74,7 @@ from litetune.llm_audio import (
     MICRO_BATCH,
     audio_family_spec,
     audio_models,
+    audio_rows_in,
     audio_spec_for,
     split_media_for,
 )
@@ -567,12 +568,18 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
 
 def picture_skip_modules(model: str) -> tuple[str, ...]:
     """What a run on pictures keeps out of the 4 bits: the modules under the spec's frozen
-    prefixes that hold linear layers, by their last name (`vision_tower`, `embed_vision`,
-    `audio_tower`, `embed_audio`; the token embeddings are no linear layer), and the output
-    head, transformers' own default that naming any module replaces."""
+    prefixes that hold linear layers, by their full name (`model.vision_tower`,
+    `model.embed_vision`, `model.audio_tower`, `model.embed_audio`; the token embeddings are
+    no linear layer), and the output head, transformers' own default that naming any module
+    replaces.
+
+    Full names, because transformers matches a name it is given from the start of a module's
+    full name or as its end (`should_convert_module`, quantizers/quantizers_utils.py in
+    5.27.1): `vision_tower` alone matches neither `model.vision_tower.encoder.layers.0.mlp.
+    down_proj.linear` nor any other layer of the tower, which went into the 4 bits."""
     spec = checkpoint_spec(model)
     names = [
-        prefix.rstrip(".").rsplit(".", 1)[-1]
+        prefix.rstrip(".")
         for prefix in spec.frozen_prefixes
         if not prefix.rstrip(".").endswith(("embed_tokens", "embed_tokens_per_layer"))
     ]
@@ -5463,8 +5470,8 @@ def _decide_quantized_base(
 QUANTIZED_LIMITATION = (
     "this LoRA trained on a 4-bit base (QLoRA) and was merged into those weights, dequantized. "
     "Where the base also fitted in bfloat16 that scored lower: Qwen3-1.7B on banking77, five "
-    "seeds, 0.0233 below LoRA on the bfloat16 base on average. Not measured on declarations, "
-    "decisions or structured output"
+    "seeds, 0.0233 below LoRA on the bfloat16 base on average. Not measured on rows with a "
+    "picture, declarations, decisions or structured output"
 )
 
 
@@ -5644,9 +5651,9 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     # costs nothing to find.
     # A split's media is its pictures or its audio clips, never both
     # (`split_media`); the audio path is the picture path with a clip in place
-    # of the picture. Audio clips are read for Gemma 4 E2B's family only
-    # (`llm_audio.split_media_for`): for any other model a row's `audio` is not
-    # read, and the split trains as it did before audio rows.
+    # of the picture. Audio clips are read for the models that take them
+    # (`llm_audio.split_media_for`): for any other model a row with an `audio`
+    # is refused.
     readable = split_media_for(request.model)
     try:
         media = split_media(request.data, media=readable)
@@ -5660,6 +5667,30 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                 observed={"data": str(request.data)},
             ),
         )
+    if "audio" not in readable:
+        # A row's clip this model does not hear is refused, not trained as the row's text: the
+        # answer it teaches would be one to a clip the model never hears.
+        try:
+            unheard = audio_rows_in(request.data)
+        except (OSError, UnicodeDecodeError) as exc:
+            return _refused(
+                result,
+                events,
+                Check.failed(AUDIO_CHECK, str(exc), observed={"data": str(request.data)}),
+            )
+        if unheard:
+            return _refused(
+                result,
+                events,
+                Check.failed(
+                    AUDIO_CHECK,
+                    f"{unheard} of the split's rows carry an audio clip, and {request.model} is "
+                    f"not {audio_models()}, the models litetune trains on audio clips. Trained "
+                    "as their text alone, the rows would teach answers to clips the model never "
+                    "hears; drop the 'audio' from those rows, or name one of those models",
+                    observed={"data": str(request.data), "rows": unheard},
+                ),
+            )
     pictures = media if media is not None and media[0].kind == "image" else None
     clips = media if media is not None and media[0].kind == "audio" else None
     if (refusal := _structured_refusal(request, result, pictures, clips)) is not None:

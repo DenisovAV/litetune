@@ -330,7 +330,7 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
   `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
   ([below](#smolvlm2-500m-tuned-on-pictures)), `OpenGVLab/InternVL3-1B-hf`
   ([below](#internvl3-1b-tuned-on-pictures)) and EmbeddingGemma 2 only.
-  For any other model an `image` field is left out and the report says so.
+  For any other model `prepare` and `tune` refuse rows with an `image`.
 - **tune** trains LoRA on the text tower (the seven projections), with the vision and
   audio towers and the token embeddings frozen and checked unchanged after the merge.
   The prompt is rendered with the template the converted bundle will carry --
@@ -713,7 +713,8 @@ litetune verify --model conv/dynamic_wi8_afp32/model.litertlm --reference run/mo
     both a picture and a clip, rows with and without clips in one file, and rows
     with clips when `--base-model` is not given or names another id of those
     families.
-  - For any other model an `audio` field is left out and the report says so.
+  - For any other model, the embedding models among them, `prepare` and `tune` refuse rows
+    with an `audio`.
 - **tune** trains as for pictures: LoRA on the text tower, the towers and token
   embeddings frozen and checked unchanged after the merge, the bundle's template.
   - The turn is the text and then the clip, the order flutter_edge_ai gives Gemma 4.

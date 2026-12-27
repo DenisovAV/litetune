@@ -3328,10 +3328,11 @@ def test_cjk_values_are_quoted_without_spaces():
 def test_an_empty_prompt_beside_a_picture_the_model_does_not_read_is_refused(
     write_jsonl, request_for
 ):
+    # The row asks nothing the model reads; the split is refused for its pictures first.
     records = [{"prompt": f"q{i}", "image": "x.png", "completion": f"a{i}"} for i in range(20)]
     records[2]["prompt"] = ""
 
-    with pytest.raises(PrepareError, match=r":3: the prompt is empty"):
+    with pytest.raises(PrepareError, match=r"20 row\(s\) carry an 'image'"):
         prepare(request_for(write_jsonl(records), base_model="Qwen/Qwen2.5-0.5B-Instruct"))
 
 

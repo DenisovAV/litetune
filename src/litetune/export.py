@@ -5590,7 +5590,7 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
         request.output_dir.mkdir(parents=True, exist_ok=True)
         shadow = repaired_checkpoint(model_path, vocab_config, request.output_dir)
         object.__setattr__(request, "_exporter_model", str(shadow))
-    interrupted = False
+    finished = False
     try:
         for recipe in request.recipes:
             events.note(f"exporting {recipe} on cpu", recipe=recipe, model=request.model)
@@ -5627,16 +5627,23 @@ def run_export(request: ExportRequest, events: EventStream | None = None) -> Exp
                     verified=False,
                 )
                 events.metric(f"{recipe} bytes", export.artifact_bytes, recipe=recipe)
-    except BaseException as exc:
-        # Interrupted (Ctrl-C, an exit), not failed: what the store holds is left for a rerun.
-        interrupted = not isinstance(exc, Exception)
-        raise
+        finished = True
     finally:
-        # The GPTQ checkpoint is a float copy of the model, removed when the sweep ends, and
+        # The GPTQ checkpoint is a float copy of the model, removed when the sweep succeeds, and
         # so is what the store kept for a rerun (`int4_resume.settle`); its report stays beside
-        # the recipes. A sweep interrupted, or a step killed, leaves the store as it is.
+        # the recipes. A sweep where a recipe GPTQ serves did not pass leaves the store as it is.
+        # A sweep GPTQ served no recipe of leaves the store too: it did not succeed at what the
+        # store holds, and clearing it would drop what a failed `int4` run left for its rerun.
         held_int4 = [request._int4, request._int4_tuned]  # type: ignore[attr-defined]
-        keep = int4_resume.keeps(held_int4, interrupted=interrupted)
+        served = [e for e in result.exports if request.gptq_applies(e.recipe)]
+        keep = int4_resume.keeps(
+            succeeded=finished
+            and bool(served)
+            and all(
+                e.ok or (tuned_recipe(e.recipe) and int4_resume.declined(held_int4[1]))
+                for e in served
+            )
+        )
         for weights in held_int4:
             if not keep or not (weights is not None and weights.kept):
                 int4_gptq.discard_checkpoint(weights)

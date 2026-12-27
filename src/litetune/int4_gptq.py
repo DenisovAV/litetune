@@ -407,7 +407,26 @@ def checkpoint_audio(model: str, base_model: str | None = None) -> dict[str, Any
         raise PictureRecordError(
             f"{model}: its audio record could not be read ({type(exc).__name__}: {exc})"
         ) from exc
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # Unreadable: whether it was trained on clips is unknown. A model of a family that takes
+        # them, or one that keeps the template `tune` writes for a run on clips or pictures, is
+        # refused rather than calibrated on its rows' text, which would fit GPTQ to inputs it may
+        # not have been trained on. A text checkpoint is calibrated on text, as it always was.
+        from litetune import llm_images
+
+        spec = _picture_spec_of(model, base_model)
+        kept = (Path(model) / llm_images.TEMPLATE_FILE).is_file()
+        if (spec is not None and spec.takes_audio) or (spec is None and kept):
+            said = (
+                f"of {spec.model}'s family, which takes clips"
+                if spec is not None
+                else f"of no family litetune can name, and it keeps {llm_images.TEMPLATE_FILE}"
+            )
+            raise PictureRecordError(
+                f"{model}: its litetune.json could not be read ({type(exc).__name__}: {exc}), "
+                "so whether it was trained on audio clips, and its GPTQ is to calibrate on "
+                f"them, is unknown; it is {said}"
+            ) from exc
         return None
     if record is None:
         return None
@@ -711,9 +730,6 @@ class Int4Weights:
     resume_record: str | None = None
     reused: bool = False
     kept: tuple[Path, ...] = ()
-    # The step did not finish within its time limit: a convert keeps the store for a rerun
-    # (`int4_resume.keeps`), as for a step killed by a signal.
-    timed_out: bool = False
 
     @property
     def gptq(self) -> bool:
@@ -1089,7 +1105,7 @@ def gptq_key(
     the script reads it, but for the paths of its own folder (named relative to it) and of the
     model (a repaired copy is a new folder each run), whose files' content is hashed instead;
     the pictures and clips the rows name (`media_digests`); and the environment it runs in, by
-    name and requirements (`env`)."""
+    name, requirements and the system packages it names (`env`)."""
     spec = _spec_dict(
         model="",
         work=Path("."),
@@ -1109,7 +1125,11 @@ def gptq_key(
         environment=(
             None
             if env is None
-            else {"name": env.name, "requirements": list(getattr(env, "requirements", ()))}
+            else {
+                "name": env.name,
+                "requirements": list(getattr(env, "requirements", ())),
+                "system_requirements": list(getattr(env, "system_requirements", ())),
+            }
         ),
     )
 
@@ -1356,9 +1376,7 @@ def _run(
             ["python", str(script), str(spec), str(result)], timeout=timeout, env=environ
         )
     except subprocess.TimeoutExpired:
-        stopped = unfinished(timed_out(timeout or 0), source)
-        stopped.timed_out = True
-        return stopped
+        return unfinished(timed_out(timeout or 0), source)
     except OSError as exc:
         return unfinished(f"the GPTQ step could not be started: {exc}", source)
     stderr = proc.stderr or ""
