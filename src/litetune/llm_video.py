@@ -139,6 +139,12 @@ def video_spec_named(name: str) -> VideoSpec | None:
     return next((s for s in VIDEO_SPECS if name.casefold() == s.model.casefold()), None)
 
 
+def video_spec_of_family(family: str) -> VideoSpec | None:
+    """The `VIDEO_SPECS` entry of the family `family` (`models.ModelRules.family`), by its
+    picture spec's; or `None`. What a bundle of any of the family's checkpoints is held to."""
+    return next((s for s in VIDEO_SPECS if s.picture.family == family), None)
+
+
 def video_spec_for(model: str | None) -> VideoSpec | None:
     """The `VIDEO_SPECS` entry whose model `model` is, by id or through its record; or `None`.
 

@@ -13,7 +13,16 @@ from typing import Any
 import pytest
 from conftest import FakeBackend
 from test_embedding_prepare_images import FakeImageInspector, _fake_image, _rows_file
-from test_smolvlm2 import SMOL, _Counter, trainer  # noqa: F401 -- the fixture is used by name
+from test_smolvlm2 import (  # noqa: F401 -- the fixtures are used by name
+    CHECKPOINT_TEMPLATE,
+    SMOL,
+    _checkpoint,
+    _Counter,
+    _export_request,
+    _refused,
+    trainer,
+    vision_bundle,
+)
 
 from litetune.checks import Outcome
 from litetune.prepare import PrepareError, PrepareRequest, prepare
@@ -175,3 +184,98 @@ def test_verify_records_the_terminators_it_scored_a_smolvlm2_reference_with(writ
     assert "<end_of_utterance>" in manifest["harness"]["terminators"]
     qwen = _verified(write_split, QWEN, "is it ripe?", "yes<end_of_utterance>")
     assert "<end_of_utterance>" not in qwen["harness"]["terminators"]
+
+
+# ---------------------------------------------------------------------------
+# convert litertlm: every SmolVLM2 bundle is built for the video spec's cache
+# ---------------------------------------------------------------------------
+
+
+def test_every_smolvlm2_export_carries_the_video_specs_cache(tmp_path, vision_bundle):  # noqa: F811
+    """A text-only bundle too: the flag is the family's, and beats `EXPORTER_SETTINGS`."""
+    from litetune import export, llm_video, models
+
+    assert models.SMOLVLM2_CACHE_LENGTH == str(llm_video.SMOLVLM2_500M_VIDEO.cache_length)
+    assert "--cache_length=4096" in export.EXPORTER_SETTINGS
+    assert "--llm_metadata_max_num_tokens_override=0" in export.EXPORTER_SETTINGS
+    for model in (SMOL, _checkpoint(tmp_path)):
+        request = _export_request(tmp_path, model)
+        argv = request.argv("dynamic_wi8_afp32", model=str(model))
+        cache = [a for a in argv if a.startswith("--cache_length")]
+        assert cache == ["--cache_length=8192"], model
+        assert "--llm_metadata_max_num_tokens_override=0" in argv
+        reason = next(f.reason for f in request.plan.rules.required_flags if f.value == "8192")
+        assert "text_config.max_position_embeddings" in reason and "4cde9d20" in reason
+    # Another family keeps the exporter setting.
+    other = export.ExportRequest(
+        model="OpenGVLab/InternVL3-1B-hf", output_dir=tmp_path / "o", recipes=("dynamic_wi8_afp32",)
+    )
+    assert "--cache_length=4096" in other.argv("dynamic_wi8_afp32")
+
+
+def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle):  # noqa: F811
+    from litetune.export import run_export
+
+    (exported,) = run_export(_export_request(tmp_path, _checkpoint(tmp_path))).exports
+    assert exported.ok, exported.check.detail
+    (artifact,) = vision_bundle.max_num_tokens
+    assert vision_bundle.max_num_tokens[artifact] == 8192
+
+
+@pytest.mark.parametrize("written", [4096, 8191, 8193, 16384])
+def test_a_bundle_whose_metadata_is_not_the_specs_cache_is_set_aside(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+    monkeypatch,
+    written,
+):
+    """What the exporter wrote, read back: a caller's own --cache_length or override, or an
+    exporter that wrote another, is refused for a picture and a text bundle alike."""
+    import test_export
+
+    monkeypatch.setattr(test_export, "max_num_tokens_written", lambda flags: written)
+    detail = _refused(tmp_path)
+    assert f"max_num_tokens {written}, where" in detail and "built for 8192" in detail
+
+
+def test_a_text_bundle_whose_metadata_is_not_the_specs_cache_is_set_aside(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+    monkeypatch,
+):
+    import test_export
+
+    from litetune.checks import Outcome
+    from litetune.export import REFUSED_SUFFIX, run_export
+
+    monkeypatch.setattr(test_export, "max_num_tokens_written", lambda flags: 4096)
+    vision_bundle.repack_toml = test_export.FAKE_TOML
+    vision_bundle.repack_graphs = {}
+    vision_bundle.metadata_extra = ""
+    vision_bundle.chat_template = CHECKPOINT_TEMPLATE
+    vision_bundle.special_tokens = {"bos_token": "<|im_start|>", "eos_token": "<end_of_utterance>"}
+    (exported,) = run_export(_export_request(tmp_path, SMOL)).exports
+    assert exported.check.outcome is Outcome.FAILED
+    assert "max_num_tokens 4096, where" in exported.check.detail
+    artifact = Path(exported.check.observed["artifact"])
+    assert artifact.with_name(artifact.name + REFUSED_SUFFIX).exists()
+
+
+def test_a_text_bundle_whose_metadata_cannot_be_read_back_is_set_aside(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+):
+    import test_export
+
+    from litetune.checks import Outcome
+    from litetune.export import run_export
+
+    vision_bundle.repack_toml = test_export.FAKE_TOML
+    vision_bundle.repack_graphs = {}
+    vision_bundle.metadata_extra = ""
+    vision_bundle.chat_template = CHECKPOINT_TEMPLATE
+    vision_bundle.special_tokens = {"bos_token": "<|im_start|>", "eos_token": "<end_of_utterance>"}
+    vision_bundle.repack_unpack_fails = True
+    (exported,) = run_export(_export_request(tmp_path, SMOL)).exports
+    assert exported.check.outcome is Outcome.UNCHECKED, exported.check.detail
+    assert "max_num_tokens could not be read back" in exported.check.detail

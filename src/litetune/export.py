@@ -50,6 +50,7 @@ from litetune import (
     litertlm_source,
     llm_audio,
     llm_images,
+    llm_video,
     metrics,
     models,
     owned,
@@ -2585,7 +2586,7 @@ says why the bundle itself is unsound, found before anything was unpacked.
 With `template_out` set, the bundle's LlmMetadata `jinja_prompt_template` is
 written there as JSON as soon as the first unpack has it --
   {"sections": <int>, "present": <bool>, "template": <str|null>,
-   "start_token": <str|[int]|null>}
+   "start_token": <str|[int]|null>, "max_num_tokens": <int|null>}
 -- and a rebuild that would change it is refused, so it describes the file
 that is left at `artifact` whatever happens after.
 
@@ -2760,6 +2761,9 @@ def chat_template_in(directory, doc, graphs=False):
         "present": present,
         "template": meta.jinja_prompt_template if present else None,
         "start_token": start,
+        # The most tokens the runtime holds a session to, which the exporter writes as the cache
+        # length under `--llm_metadata_max_num_tokens_override=0`; `None` where it is not set.
+        "max_num_tokens": int(meta.max_num_tokens) if has(meta, "max_num_tokens") else None,
         "vision": vision_in(doc, meta, directory if graphs else None),
         "audio": audio_in(doc, meta),
     }
@@ -3357,6 +3361,8 @@ class BundleTemplate:
     empty: bool = False
     # The section's `start_token`: its `token_str`, its ids, or None for none.
     start_token: str | list[int] | None = None
+    # The section's `max_num_tokens`, or None where it is not set.
+    max_num_tokens: int | None = None
     # What the bundle carries for pictures, as `_REPACK_SCRIPT`'s `vision_in`
     # read it: section types, Gemma 4's media fields, the sampler. `None` when
     # the reading did not say.
@@ -3599,12 +3605,16 @@ def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
     start = data.get("start_token")
     if not (start is None or isinstance(start, str) or isinstance(start, list)):
         return BundleTemplate(unread=f"the repack script's reading is not one this reads: {data!r}")
+    most = data.get("max_num_tokens")
+    if not (most is None or (isinstance(most, int) and not isinstance(most, bool))):
+        return BundleTemplate(unread=f"the repack script's reading is not one this reads: {data!r}")
     vision = data.get("vision")
     audio = data.get("audio")
     return BundleTemplate(
         text=text if data.get("present") else None,
         sections=sections,
         start_token=start,
+        max_num_tokens=most,
         vision=vision if isinstance(vision, dict) else None,
         audio=audio if isinstance(audio, dict) else None,
     )
@@ -3704,6 +3714,40 @@ def _template_carried(
             "rendering: the runtime's prompt would not begin as training's did",
             observed=observed
             | {"start_token": carried.start_token, "start_token_checked": composed.start_token},
+        )
+    return None
+
+
+def _cache_carried(
+    name: str, artifact: Path, carried: BundleTemplate | None, spec: llm_video.VideoSpec
+) -> Check | None:
+    """Refuse a bundle of a family whose checkpoint takes video (`spec`) whose LlmMetadata
+    `max_num_tokens` is not the spec's `cache_length`; None when it is.
+
+    Every bundle of the family, text-only too: an application can send a bundle any input its
+    checkpoint takes, and a session the runtime holds to fewer tokens than a video of the
+    checkpoint's own recipe needs cannot be given one. The exporter writes the cache length
+    there (`--llm_metadata_max_num_tokens_override=0`, `EXPORTER_SETTINGS`), so a caller's own
+    `--cache_length` or override is what this finds.
+    """
+    observed: dict[str, Any] = {"artifact": str(artifact), "cache_length": spec.cache_length}
+    if carried is None or carried.unread is not None:
+        why = carried.unread if carried is not None else "it was not read"
+        return Check.unchecked(
+            name,
+            f"{artifact.name}: its LlmMetadata's max_num_tokens could not be read back ({why}), "
+            f"so nothing shows it holds the {spec.cache_length} tokens a video of "
+            f"{spec.model}'s recipe {spec.recipe} needs",
+            observed=observed,
+        )
+    if carried.max_num_tokens != spec.cache_length:
+        return Check.failed(
+            name,
+            f"{artifact.name} holds a session to max_num_tokens {carried.max_num_tokens}, where "
+            f"{spec.model}'s bundles are built for {spec.cache_length}: a video of its recipe "
+            f"{spec.recipe} (up to {spec.max_frames} frames) needs that cache, and an "
+            "application can send the bundle one",
+            observed=observed | {"max_num_tokens": carried.max_num_tokens},
         )
     return None
 
@@ -4834,6 +4878,9 @@ def _export_recipe_staged(
         )
     if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)
+    video_spec = llm_video.video_spec_of_family(rules.family) if rules is not None else None
+    if refused is None and video_spec is not None:
+        refused = _cache_carried(name, artifact, repack.template, video_spec)
     # The spec of the model a checkpoint trained on pictures or on audio clips is of: a bundle
     # of one that takes both must carry both towers (`llm_images.MULTIMODAL_EXPORT_FLAGS`),
     # whichever it was trained on, and is read back for both.

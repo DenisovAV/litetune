@@ -121,6 +121,16 @@ ONNX_SCRIPTS = (
 )
 
 
+def max_num_tokens_written(flags: dict[str, str]) -> int:
+    """The LlmMetadata `max_num_tokens` litert-torch 0.11.1 writes for an export of `flags`:
+    the override where one is given, the cache length for an override of 0, 4096 unset
+    (`EXPORTER_SETTINGS`' description of both flags)."""
+    override = flags.get("llm_metadata_max_num_tokens_override")
+    if override is None:
+        return 4096
+    return int(flags.get("cache_length", "32771")) if int(override) == 0 else int(override)
+
+
 @dataclass
 class FakeToolchain:
     """Stands in for `envs.StageEnv.run`.
@@ -191,6 +201,9 @@ class FakeToolchain:
     # What the exporter embeds as the bundle's template, and how a test changes it.
     embedded: dict[str, str | None] = field(default_factory=dict)
     template_embedded: Callable[[str | None], str | None] | None = None
+    # The `max_num_tokens` the exporter writes into each bundle's LlmMetadata, by artifact, as
+    # litert-torch 0.11.1 decides it from the argv (`max_num_tokens_written`).
+    max_num_tokens: dict[str, int] = field(default_factory=dict)
     # The start token the exporter writes into each bundle's LlmMetadata, and the
     # special tokens the checkpoint's tokenizer declares to the compose script.
     start_token_embedded: str | None = None
@@ -260,6 +273,7 @@ class FakeToolchain:
                 body[24:32] = self.bundle_header_end.to_bytes(8, "little")
             (out_dir / name).write_bytes(bytes(body))
             self.embedded[str((out_dir / name).absolute())] = template
+            self.max_num_tokens[str((out_dir / name).absolute())] = max_num_tokens_written(flags)
         if run.raises is not None:
             raise run.raises
         return subprocess.CompletedProcess(args, run.returncode, run.stdout, run.stderr)
@@ -351,6 +365,7 @@ class FakeToolchain:
                 pack_rewrites_template=self.repack_pack_rewrites_template,
                 start_token=self.start_token_embedded,
                 metadata_extra=self.metadata_extra,
+                max_num_tokens=self.max_num_tokens,
                 embedded_path=str(embedded),
                 pack_drops_binary=self.repack_pack_drops_binary,
                 graphs=self.repack_graphs,
@@ -416,6 +431,7 @@ PACK_MISPLACES = {pack_misplaces}
 PACK_REWRITES_TEMPLATE = {pack_rewrites_template}
 START_TOKEN = {start_token!r}
 METADATA_EXTRA = {metadata_extra!r}
+MAX_NUM_TOKENS = {max_num_tokens!r}
 PACK_DROPS_BINARY = {pack_drops_binary}
 GRAPHS = {graphs!r}
 EMBEDDED = json.loads(Path({embedded_path!r}).read_text(encoding="utf-8"))
@@ -433,11 +449,13 @@ def _packed():
     return json.loads(Path(PACKED).read_text(encoding="utf-8"))
 
 
-def _metadata_text(template):
+def _metadata_text(template, most=None):
     start = "" if START_TOKEN is None else (
         "start_token: " + json.dumps({{"token_str": START_TOKEN}}) + "\\n"
     )
     start += METADATA_EXTRA
+    if most:
+        start += "max_num_tokens: " + json.dumps(most) + "\\n"
     if template is None:
         return start
     return start + "jinja_prompt_template: " + json.dumps(template) + "\\n"
@@ -449,7 +467,8 @@ def _contents_of(bundle_path):
     if not raw.startswith(MAGIC):
         # A pristine artifact from the export fake: its template is the one the
         # exporter fake embedded.
-        return DEFAULT_TOML, _metadata_text(EMBEDDED.get(os.path.abspath(bundle_path)))
+        path = os.path.abspath(bundle_path)
+        return DEFAULT_TOML, _metadata_text(EMBEDDED.get(path), MAX_NUM_TOKENS.get(path))
     toml = raw[len(MAGIC):].split(b"\\0", 1)[0].decode("utf-8")
     return toml, _packed().get(os.path.abspath(bundle_path), "")
 
@@ -751,6 +770,7 @@ _ZERO = {
     "token_str": "",
     "ids": [],
     "max_num_patches": 0,
+    "max_num_tokens": 0,
     "k": 0,
     "p": 0.0,
     "temperature": 0.0,
@@ -760,7 +780,7 @@ _ZERO = {
 
 # Scalars without presence in litert-lm-builder 0.18.0's proto: `HasField` raises
 # ValueError for them there, and so here.
-_NO_PRESENCE = {"max_num_patches", "k", "p", "temperature", "type"}
+_NO_PRESENCE = {"max_num_patches", "max_num_tokens", "k", "p", "temperature", "type"}
 
 
 class _Enum:

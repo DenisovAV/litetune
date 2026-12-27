@@ -124,7 +124,8 @@ def test_the_bundle_carries_the_packaged_template():
     plan = plan_export(SMOL, (), ("dynamic_wi8_afp32",))
     assert plan.usable
     packaged = models.packaged_template(models.SMOLVLM2_TEMPLATE_FILE)
-    assert plan.added == (f"{models.TEMPLATE_FLAG}={packaged}",)
+    # And the cache every SmolVLM2 bundle is built for (`_SMOLVLM2_CACHE_REASON`).
+    assert plan.added == (f"{models.TEMPLATE_FLAG}={packaged}", "--cache_length=8192")
     assert Path(packaged).read_bytes().decode("utf-8") == SMOLVLM2_TEMPLATE
 
 
