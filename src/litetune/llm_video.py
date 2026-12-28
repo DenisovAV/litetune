@@ -302,7 +302,7 @@ def record_problem(record: Any, spec: VideoSpec) -> str | None:
     for key, expected in script_spec(spec).items():
         if not _same(record.get(key), expected):
             return (
-                f"'{RECORD_KEY}.{key}' is {record.get(key)!r}; this litetune trains and exports "
+                f"'{RECORD_KEY}.{key}' is {record.get(key)!r}; this litetune trains and bundles "
                 f"{spec.model}'s video with {key} {expected!r} (recipe {spec.recipe})"
             )
     frames = record.get("frames")

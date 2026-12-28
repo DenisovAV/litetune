@@ -497,3 +497,19 @@ def test_verify_reads_a_video_split_as_tune_trained_it(tmp_path):
     assert llm_video.split_media_for(SMOL) == llm_video.VIDEO_MEDIA
     split = load_split(data, media=llm_video.split_media_for(SMOL))
     assert split.videos is not None and len(split.videos) == split.n
+
+
+def test_a_qwen_3_5_checkpoint_is_refused_with_the_tables_reason_through_its_record(
+    trainer, tmp_path
+):
+    # A checkpoint directory is named by its record (`models.identify` reads the sidecar).
+    model = tmp_path / "ckpt"
+    model.mkdir()
+    (model / "litetune.json").write_text(
+        json.dumps({"base_model": "Qwen/Qwen3.5-0.8B"}), encoding="utf-8"
+    )
+    result = run_tune(_request(tmp_path, _video_split(tmp_path), model=str(model)))
+    refused = check_named(result, VIDEO_CHECK)
+    assert refused.outcome is Outcome.FAILED
+    assert llm_video.VIDEO_NOT_BUILT["qwen-3.5"] in refused.detail
+    assert trainer.configs == []

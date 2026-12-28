@@ -947,9 +947,9 @@ def _audio_record_check(metrics: TrainingMetrics | None, spec: PictureSpec = GEM
 
 
 def _video_record_check(metrics: TrainingMetrics | None, spec: llm_video.VideoSpec) -> Check:
-    """Whether the run's `video` record is one `convert` and `verify` read as a run on `spec`'s
-    video (`llm_video.record_problem`). A run that reported metrics without it is failed: its
-    checkpoint would read as one trained on pictures alone."""
+    """Whether the run's `video` record is one `verify`, the GPTQ of `--recipe int4` and `bundle`
+    read as a run on `spec`'s video (`llm_video.record_problem`). A run that reported metrics
+    without it is failed: its checkpoint would read as one trained on pictures alone."""
     if metrics is None:
         return Check.unchecked(
             VIDEO_RECORD_CHECK,
@@ -967,7 +967,8 @@ def _video_record_check(metrics: TrainingMetrics | None, spec: llm_video.VideoSp
     if problem is not None:
         return Check.failed(
             VIDEO_RECORD_CHECK,
-            f"the checkpoint's video record is not one `convert` and `verify` read: {problem}",
+            "the checkpoint's video record is not one `verify`, the GPTQ of --recipe int4 and "
+            f"`bundle` read: {problem}",
             observed=observed,
         )
     return Check.passed(
