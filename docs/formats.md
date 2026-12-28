@@ -1476,7 +1476,17 @@ and `--no-provision`; every other `convert litertlm` flag is refused by name.
 0.20.0's own Whisper build: `encoder.onnx`, a decoder with its key-value cache,
 `genai_config.json`, the audio front end's `audio_processor_config.json` and the tokenizer. An
 app hands the folder to `og.Model`, gives the runtime's processor the clip and the prompt, and
-decodes with the app's policy. int4 is the builder's block-32 int4 (`k_quant_last`). Every CPU
+decodes with the app's policy. The builder writes the token table twice, for the embedding
+lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
+makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
+one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
+int4 holds the LiteRT int4 file's weights: GPTQ's, tuned the same way on the same clips (above),
+written over the builder's `MatMulNBits` nodes of the decoder, of the cross-attention keys and
+values and of the output projection, int4 in blocks of 32, over the encoder of the builder's int8
+build; the LayerNorms moved into those weights are set to identity. `convert.json` records each
+folder's rewrite under `graphs` and the tuning under `int4`, and the int4 check reads every
+written weight back from the saved graph. Without a split recorded by `tune`, int4 is the
+builder's block-32 int4 (`k_quant_last`), and the record says so. Every CPU
 folder decodes one training clip in onnxruntime-genai during `convert` (one second of silence
 when `tune` recorded no split), and the fp32 one must
 give the checkpoint's own tokens; a CUDA or WebGPU folder is run by `verify` where that provider

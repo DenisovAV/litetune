@@ -773,11 +773,23 @@ def test_the_app_mask_is_causal_and_masks_padding():
 # --- convert onnx ------------------------------------------------------------------------------
 
 
-def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignore[assignment]
+ONNX_TUNED_WEIGHTS = 21
+
+
+def built(
+    fail: set[str] = frozenset(),  # type: ignore[assignment]
+    probe_same: bool = True,
+    graphs: dict[str, Any] | None = None,
+    int4: dict[str, Any] | None = None,
+):
+    """The ONNX build script's answer: every variant built, its table shared and, with
+    calibration clips, its int4 the tuned weights; `graphs` and `int4` replace what it reports."""
+
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_onnx.SCRIPT_NAME:
             return None
-        builds, folders = {}, {}
+        builds, folders, rewrites = {}, {}, {}
+        tuned = bool(spec.get("calibration"))
         for v in spec["variants"]:
             ok = v["name"] not in fail
             if ok:
@@ -791,14 +803,34 @@ def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignor
                 config = {"model": {"type": "whisper", "encoder": sessions, "decoder": sessions}}
                 (Path(v["path"]) / "genai_config.json").write_text(json.dumps(config))
                 (Path(v["path"]) / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+                quantized = v["precision"] in ("int8", "int4")
+                rewrites[v["name"]] = {
+                    "bytes_built": 3_000_000,
+                    "bytes": 2_000_000,
+                    "table": {
+                        "kind": "quantized" if quantized else "float",
+                        "table_bytes": 1_000_000,
+                        **({"bits": 8, "block_size": 32, "moved": 0.006} if quantized else {}),
+                    },
+                }
+                if tuned and v["precision"] == "int4":
+                    rewrites[v["name"]]["int4"] = {
+                        "written": [f"w{i}" for i in range(ONNX_TUNED_WEIGHTS)],
+                        "read_back_max_abs": 0.0,
+                        "encoder": "int8",
+                    }
             builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
             if ok and v["provider"] == "cpu":
                 folders[v["name"]] = {"tokens": [1, 2], "same": probe_same}
-        return {
+        out = {
             "stage": "done",
             "builds": builds,
+            "graphs": rewrites if graphs is None else graphs,
             "probe": {"reference": [1, 2], "folders": folders},
         }
+        if tuned:
+            out["int4"] = {"weights": ONNX_TUNED_WEIGHTS, "tuning": TUNED} if int4 is None else int4
+        return out
 
     return answer
 

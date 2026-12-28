@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import test_stt
 from test_stt import built, toolchain, trained, tune
 from test_stt_litert import ScriptRig, rig
 
-from litetune import stt_dataset, stt_onnx
+from litetune import stt_dataset, stt_litert, stt_onnx
 from litetune.checks import Check, CheckSet, Outcome
 
 __all__ = ["rig", "toolchain"]  # the fixtures, imported so that pytest finds them here
@@ -237,3 +238,189 @@ def test_a_library_onnx_run_prints_no_events(toolchain, tmp_path, capsys):
     assert _cpu(tmp_path).outcome is Outcome.PASSED
     captured = capsys.readouterr()
     assert captured.out == "" and "stage_started" not in captured.err
+
+
+# --- one table, and the tuned int4 ---------------------------------------------------------------
+
+
+def _tuned_cpu(toolchain: Any, tmp_path: Path, **kw: Any) -> stt_onnx.SttOnnxResult:
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = built(**kw)
+    return _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+
+
+def test_every_folder_reports_its_table_shared(toolchain, tmp_path):
+    toolchain.answer = built()
+    result = _cpu(tmp_path)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    for precision in stt_onnx.PRECISIONS:
+        check = _check(result, stt_onnx.TABLE_CHECK.format(variant=f"cpu-{precision}"))
+        assert check.outcome is Outcome.PASSED
+        assert check.detail.endswith("1.0 MB of table removed")
+    assert _check(result, stt_onnx.TABLE_CHECK.format(variant="cpu-int8")).detail.startswith(
+        "the lookup reads the projection's 8-bit blocks of 32, 0.006 from the table"
+    )
+    record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
+    assert record["graphs"]["cpu-fp32"]["table"]["kind"] == "float"
+
+
+@pytest.mark.parametrize(
+    ("graph", "outcome", "said"),
+    [
+        (None, Outcome.UNCHECKED, "the script reports no rewrite of this folder"),
+        ({}, Outcome.UNCHECKED, "the script reports no rewrite of this folder"),
+        ({"error": "ValueError: two"}, Outcome.FAILED, "could not be shared: ValueError: two"),
+        ({"table": {}}, Outcome.FAILED, "the rewrite reports no shared table"),
+    ],
+)
+def test_a_folder_whose_table_was_not_shared_is_not_kept(toolchain, tmp_path, graph, outcome, said):
+    whole = built()
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = whole(script, spec)
+        assert out is not None
+        if graph is None:
+            del out["graphs"]["cpu-int8"]
+        else:
+            out["graphs"]["cpu-int8"] = graph
+        return out
+
+    toolchain.answer = answer
+    result = _cpu(tmp_path)
+    check = _check(result, stt_onnx.TABLE_CHECK.format(variant="cpu-int8"))
+    assert check.outcome is outcome and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int8").exists()
+    # Nothing is probed in a folder whose table is not known to be shared.
+    assert not any(
+        c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int8") for c in result.checks.checks
+    )
+
+
+def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
+    result = _tuned_cpu(toolchain, tmp_path)
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
+    assert check.detail == (
+        f"{test_stt.ONNX_TUNED_WEIGHTS} weights at int4 blocks of 32, read back within 0; "
+        "tuned, held-back KL 0.02 -> 0.015"
+    )
+    assert check.caveat is None
+    assert not any(
+        c.name == stt_onnx.INT4_CHECK.format(variant="cpu-int8") for c in result.checks.checks
+    )
+    spec = toolchain.specs[-1][1]
+    # The clips and settings stt_litert's convert hands its tuning (`test_stt_litert` checks
+    # which clips those are).
+    assert spec["calibration"]
+    split = stt_dataset.read_split(tmp_path / "prep" / "split.json")
+    calibration = stt_litert.calibration_clips(tmp_path / "prep" / "split.json")
+    assert len(spec["calibration"]) == len(calibration) <= len(split.train)
+    fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json", calibration)
+    assert [c["audio"] for c in spec["tuning"]["fit"]] == [str(c.audio) for c in fit]
+    assert [c["audio"] for c in spec["tuning"]["choose"]] == [str(c.audio) for c in choose]
+    assert {k: v for k, v in spec["tuning"].items() if k not in ("fit", "choose")} == {
+        k: v for k, v in stt_onnx.TUNING.items() if k not in ("fit_rows", "choose_rows")
+    }
+    record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
+    assert record["calibration"]["clips"] == len(spec["calibration"])
+    assert record["int4"]["weights"] == test_stt.ONNX_TUNED_WEIGHTS
+
+
+def test_the_script_is_staged_beside_gptq_core(toolchain, tmp_path):
+    staged: list[bool] = []
+    whole = built()
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        staged.append((Path(spec["result_out"]).parent / "gptq_core.py").is_file())
+        return whole(script, spec)
+
+    toolchain.answer = answer
+    _cpu(tmp_path)
+    assert staged == [True]
+
+
+@pytest.mark.parametrize(
+    ("graph", "info", "said"),
+    [
+        ({}, None, "the tuned int4 weights were not written into this folder"),
+        (
+            {"written": ["a"], "read_back_max_abs": 0.0},
+            None,
+            f"1 weights written, where the tuning made {test_stt.ONNX_TUNED_WEIGHTS}",
+        ),
+        ({"written": ["a"], "read_back_max_abs": 0.0}, {"weights": 0}, "where the tuning made 0"),
+        (
+            {"written": [], "read_back_max_abs": 0.0, "encoder": "int8"},
+            {"weights": 0},
+            "0 weights written, where the tuning made 0",
+        ),
+        (
+            {
+                "written": [f"w{i}" for i in range(test_stt.ONNX_TUNED_WEIGHTS)],
+                "read_back_max_abs": 0.5,
+            },
+            None,
+            "read back 0.5 from their grids",
+        ),
+        (
+            {"written": [f"w{i}" for i in range(test_stt.ONNX_TUNED_WEIGHTS)]},
+            None,
+            "read back None from their grids",
+        ),
+    ],
+)
+def test_an_int4_folder_without_the_tuned_weights_fails(toolchain, tmp_path, graph, info, said):
+    whole = built(int4=info)
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = whole(script, spec)
+        assert out is not None
+        if "cpu-int4" in out["graphs"]:
+            out["graphs"]["cpu-int4"] = {**out["graphs"]["cpu-int4"], "int4": graph}
+        return out
+
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = answer
+    result = _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int4",))
+    check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int4").exists()
+
+
+def test_an_int4_the_tuning_declined_passes_with_its_reason(toolchain, tmp_path):
+    info = {"weights": test_stt.ONNX_TUNED_WEIGHTS, "tuning": {"tuned": False, "reason": "1.9%"}}
+    result = _tuned_cpu(toolchain, tmp_path, int4=info)
+    check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.PASSED
+    assert check.caveat == "int4 not tuned: 1.9%"
+    assert "tuned, held-back" not in check.detail
+
+
+def test_int4_without_a_split_keeps_the_builders_rounding_and_says_so(toolchain, tmp_path):
+    toolchain.answer = built()
+    result = _cpu(tmp_path, recipes=("int4",))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert toolchain.specs[-1][1]["calibration"] == []
+    assert result.calibration is None
+    assert any("not GPTQ's tuned weights" in t for t in result.limitations)
+    assert not any(c.name.startswith("stt onnx int4") for c in result.checks.checks)
+
+
+def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
+    toolchain, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 2, "choose_rows": 2}
+    )
+    monkeypatch.setattr(stt_onnx, "calibration_clips", lambda path: [])
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = built()
+    _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int4",))
+    tuning = toolchain.specs[-1][1]["tuning"]
+    fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json", [])
+    assert len(fit) == len(choose) == 2
+    assert [c["audio"] for c in tuning["fit"]] == [str(c.audio) for c in fit]
+    assert [c["audio"] for c in tuning["choose"]] == [str(c.audio) for c in choose]

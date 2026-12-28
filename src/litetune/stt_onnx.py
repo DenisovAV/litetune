@@ -10,8 +10,14 @@ with the app's policy (`stt_dataset`).
 
 **One folder per provider and precision**, `C/<provider>-<precision>/`, as `onnx_convert` builds
 LLM folders: the builder's `-e` changes the graph. `PROVIDERS` are the builder's CPU, CUDA and
-WebGPU targets; `PRECISIONS` its `-p` (int4 is the builder's block-32 int4 with
+WebGPU targets; `PRECISIONS` its `-p` (int4 is built at the builder's block-32 int4 with
 `algo_config=k_quant_last`, as `onnx_convert.RECIPE_OPTIONS`).
+
+**After the build** (`stt_onnx_graph`): every decoder is made to hold the token table once
+(`share_table`, `TABLE_CHECK`), and, with calibration clips from the split `tune` recorded, an
+int4 folder gets the weights `stt_litert`'s int4 tuning makes (`TUNE_SOURCE`'s `tuned_grids`,
+run once for all providers) over the encoder of this provider's int8 build (`write_int4`,
+`INT4_CHECK`).
 
 **The probe.** Every CPU folder is loaded in onnxruntime-genai and decodes one clip -- a training
 clip of the split `tune` recorded, or one second of silence -- from the mel transformers' feature
@@ -22,8 +28,10 @@ provider is.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import shutil
 import subprocess
 import time
 from collections.abc import Mapping
@@ -31,14 +39,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, jsonfile, onnx_convert, stt_dataset
+from litetune import envs, int4_gptq, jsonfile, onnx_convert, stt_dataset
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
 from litetune.stt_dataset import SttError
-from litetune.stt_litert import _filled, environment_check, tune_record
+from litetune.stt_litert import (
+    TUNE_SOURCE,
+    TUNING,
+    _clip_spec,
+    _filled,
+    calibration_clips,
+    environment_check,
+    tune_record,
+    tuning_clips,
+)
+from litetune.stt_onnx_graph import GRAPH_FILLED, GRAPH_SOURCE
 from litetune.tune import _tail
 
 logger = logging.getLogger(__name__)
@@ -65,6 +83,11 @@ BUILD_CHECK: Final = "stt onnx build {variant}"
 PROBE_CHECK: Final = "stt onnx probe {variant}"
 FOLDER_CHECK: Final = "stt onnx folders"
 ACCUMULATION_CHECK: Final = "stt onnx webgpu accumulation {variant}"
+TABLE_CHECK: Final = "stt onnx table {variant}"
+INT4_CHECK: Final = "stt onnx int4 {variant}"
+# The largest difference a written int4 weight may read back with from its grid: what float16
+# scales round a code times a scale to.
+READ_BACK_TOLERANCE: Final = 1e-2
 
 
 class SttOnnxError(SttError):
@@ -118,6 +141,7 @@ class SttOnnxResult:
     folders: dict[str, dict[str, Any]] = field(default_factory=dict)
     script: dict[str, Any] = field(default_factory=dict)
     seconds: float | None = None
+    calibration: dict[str, Any] | None = None
     limitations: list[str] = field(default_factory=list)
 
     @property
@@ -137,6 +161,9 @@ class SttOnnxResult:
             "language": self.language,
             "folders": self.folders,
             "probe": self.script.get("probe"),
+            "graphs": self.script.get("graphs"),
+            "int4": self.script.get("int4"),
+            "calibration": self.calibration,
             "versions": self.script.get("versions"),
             "seconds": round(self.seconds, 1) if self.seconds is not None else None,
             "checks": self.checks.as_dict()["checks"],
@@ -158,9 +185,10 @@ def summarise(result: SttOnnxResult) -> list[str]:
 
 _ONNX_SOURCE: Final = (
     r"""
-import json, os, subprocess, sys, time
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
+NEG = -1e9
 WINDOW = @WINDOW@
 SAMPLE_RATE = @SAMPLE_RATE@
 MAX_TOKENS = @MAX_TOKENS@
@@ -171,6 +199,8 @@ BUILDER = @BUILDER@
 """
     + stt_dataset.CLIP_SOURCE
     + stt_dataset.GENERATOR_SOURCE
+    + TUNE_SOURCE
+    + _filled(GRAPH_SOURCE, GRAPH_FILLED)
     + r"""
 
 def write(path, record):
@@ -186,6 +216,78 @@ def policy_step(np, logits, first, end, space):
         v[space] = -np.inf
         v[end] = -np.inf
     return int(np.argmax(v))
+
+
+def tune_for_onnx(torch, model_dir, spec, out, result_path):
+    # stt_litert's int4 grids for this checkpoint (tuned_grids), with the tuned biases, the
+    # checkpoint's unfolded weights (to check each node by) and the decoder's layer count.
+    import transformers
+    import gptq_core as core
+    processor = transformers.WhisperProcessor.from_pretrained(model_dir)
+    model = transformers.WhisperForConditionalGeneration.from_pretrained(
+        model_dir, dtype=torch.float32).eval()
+    enc, dec = wrappers(model)
+    floats = {n: m.weight.detach().float().numpy().copy()
+              for n, m in all_linears(torch, enc, dec).items()}
+    info = {}
+    out["int4"] = info
+
+    def progress(report):
+        info["tuning"] = report
+        write(result_path, out)
+
+    linears, int4, grids, found = tuned_grids(
+        torch, core, enc, dec, processor, processor.tokenizer, spec["calibration"],
+        spec["tuning"], spec["language"], progress)
+    info.update(found)
+    biases = {n: linears[n].bias.detach().float().numpy() for n in int4
+              if linears[n].bias is not None}
+    return grids, biases, {n: floats[n] for n in grids}, model.config.decoder_layers
+
+
+def int8_encoder(entry, spec, model_dir):
+    # The folder with this provider's int8 encoder: the int8 variant's, or one built for it.
+    for other in spec["variants"]:
+        if other["provider"] == entry["provider"] and other["precision"] == "int8" and (
+                os.path.exists(os.path.join(other["path"], "encoder.onnx"))):
+            return other["path"]
+    path = os.path.join(spec["cache"], "int8-encoder-" + entry["provider"])
+    if not os.path.exists(os.path.join(path, "encoder.onnx")):
+        argv = [sys.executable, "-m", BUILDER, "-i", model_dir, "-o", path, "-p", "int8",
+                "-e", entry["provider"], "-c", spec["cache"]]
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise OSError("the int8 encoder build exited %d: %s"
+                          % (proc.returncode, (proc.stdout + proc.stderr)[-500:]))
+    return path
+
+
+def rewrite(np, entry, spec, model_dir, grids, biases, floats, layers):
+    # One built folder made to hold one table (share_table), and an int4 one the tuned
+    # weights (write_int4) over this provider's int8 encoder.
+    import onnx
+    folder = entry["path"]
+    sizes = lambda: sum(os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder))
+    record = {"bytes_built": sizes()}
+    dec_path = os.path.join(folder, "decoder.onnx")
+    enc_path = os.path.join(folder, "encoder.onnx")
+    decoder = load(onnx, dec_path)
+    if entry["precision"] == "int4" and grids:
+        source = int8_encoder(entry, spec, model_dir)
+        for name in ("encoder.onnx", "encoder.onnx.data"):
+            shutil.copyfile(os.path.join(source, name), os.path.join(folder, name))
+        encoder = load(onnx, enc_path)
+        models = {"encoder": encoder, "decoder": decoder}
+        record["int4"] = write_int4(np, models, grids, biases, floats, layers)
+        record["int4"]["encoder"] = "int8"
+        save(onnx, encoder, enc_path)
+    record["table"] = share_table(np, decoder)
+    save(onnx, decoder, dec_path)
+    if entry["precision"] == "int4" and grids:
+        record["int4"]["read_back_max_abs"] = read_back(
+            np, {"encoder": load(onnx, enc_path), "decoder": load(onnx, dec_path)}, grids)
+    record["bytes"] = sizes()
+    return record
 
 
 def main():
@@ -222,6 +324,24 @@ def main():
             "seconds": time.time() - started,
             "tail": (proc.stdout + proc.stderr)[-2000:],
         }
+        write(result_path, out)
+
+    built = [e for e in spec["variants"] if out["builds"][e["name"]]["returncode"] == 0]
+    grids = None
+    if spec.get("calibration") and any(e["precision"] == "int4" for e in built):
+        out["stage"] = "tune int4"
+        write(result_path, out)
+        grids, biases, floats, layers = tune_for_onnx(torch, model_dir, spec, out, result_path)
+    out["graphs"] = {}
+    for entry in built:
+        out["stage"] = "graph %s" % entry["name"]
+        write(result_path, out)
+        try:
+            out["graphs"][entry["name"]] = rewrite(np, entry, spec, model_dir, grids,
+                                                   grids and biases, grids and floats,
+                                                   grids and layers)
+        except (ValueError, KeyError, OSError) as exc:
+            out["graphs"][entry["name"]] = {"error": "%s: %s" % (type(exc).__name__, exc)}
         write(result_path, out)
 
     out["stage"] = "probe"
@@ -355,6 +475,26 @@ def _run(
         )
     probe_clip: dict[str, Any] | None = None
     recorded = ((record or {}).get("split") or {}).get("path")
+    calibration: list[stt_dataset.Clip] = []
+    fit: list[stt_dataset.Clip] = []
+    choose: list[stt_dataset.Clip] = []
+    if any(r == "int4" for _, r in request.variants):
+        if isinstance(recorded, str):
+            try:
+                calibration = calibration_clips(Path(recorded))
+                fit, choose = tuning_clips(Path(recorded), calibration)
+            except (OSError, SttError) as exc:
+                raise SttError(f"calibration clips from {recorded}: {exc}") from exc
+            result.calibration = {
+                "split": recorded,
+                "clips": len(calibration),
+                "tuning_clips": {"fit": len(fit), "choose": len(choose)},
+            }
+        else:
+            result.limitations.append(
+                "int4: no calibration clips (no split recorded by tune): the int4 folders keep "
+                "the builder's own rounding, not GPTQ's tuned weights"
+            )
     if isinstance(recorded, str):
         try:
             first = stt_dataset.read_split(recorded).train[0]
@@ -391,7 +531,14 @@ def _run(
         "cache": str(staging / "_cache"),
         "save_checkpoint": str(staging / "_checkpoint"),
         "result_out": str(staging / RESULT_NAME),
+        "calibration": [_clip_spec(c) for c in calibration],
+        "tuning": {
+            **{k: v for k, v in TUNING.items() if k not in ("fit_rows", "choose_rows")},
+            "fit": [_clip_spec(c) for c in fit],
+            "choose": [_clip_spec(c) for c in choose],
+        },
     }
+    shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
     (staging / SCRIPT_NAME).write_text(_ONNX_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
     events.note(f"building {len(variants)} onnxruntime-genai folders of {checkpoint}")
@@ -439,6 +586,7 @@ def _run(
         return
 
     builds = result.script.get("builds") or {}
+    graphs = result.script.get("graphs") or {}
     probe = (result.script.get("probe") or {}).get("folders") or {}
     keep: list[str] = []
     for entry in variants:
@@ -462,6 +610,17 @@ def _run(
                 BUILD_CHECK.format(variant=name), f"built in {built.get('seconds', 0):.0f} s"
             ),
         )
+        graph = _add(result, events, _table_check(name, graphs.get(name)))
+        if graph.outcome != Outcome.PASSED:
+            continue
+        if entry["precision"] == "int4" and result.calibration is not None:
+            tuned = _add(
+                result,
+                events,
+                _int4_check(name, graphs.get(name) or {}, result.script.get("int4") or {}),
+            )
+            if tuned.outcome != Outcome.PASSED:
+                continue
         if entry["provider"] == "cpu":
             found = probe.get(name) or {}
             check_name = PROBE_CHECK.format(variant=name)
@@ -537,6 +696,61 @@ def _accumulation(result: SttOnnxResult, events: EventStream, staging: Path, nam
         _add(result, events, Check.failed(check, f"genai_config.json could not be edited: {exc}"))
         return
     _add(result, events, Check.passed(check, onnx_convert.accumulation_detail(written)))
+
+
+def _table_check(name: str, graph: Mapping[str, Any] | None) -> Check:
+    """The folder's decoder holds one token table, read by the lookup and the projection."""
+    check = TABLE_CHECK.format(variant=name)
+    if not graph:
+        return Check.unchecked(check, "the script reports no rewrite of this folder")
+    if "error" in graph:
+        return Check.failed(check, f"the table could not be shared: {graph['error']}")
+    table = graph.get("table") or {}
+    if table.get("kind") not in ("float", "quantized"):
+        return Check.failed(check, f"the rewrite reports no shared table: {table}")
+    how = (
+        "the float projection's weight"
+        if table["kind"] == "float"
+        else f"the projection's {table.get('bits')}-bit blocks of {table.get('block_size')}, "
+        f"{table.get('moved', 0):.3g} from the table"
+    )
+    return Check.passed(
+        check,
+        f"the lookup reads {how}; {table.get('table_bytes', 0) / 1e6:.1f} MB of table removed",
+        observed={"bytes_built": graph.get("bytes_built"), "bytes": graph.get("bytes")},
+    )
+
+
+def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) -> Check:
+    """The folder holds the tuned int4 weights `stt_litert`'s tuning made, read back exactly."""
+    check = INT4_CHECK.format(variant=name)
+    written = graph.get("int4")
+    if not written:
+        return Check.failed(check, "the tuned int4 weights were not written into this folder")
+    expected = int(info.get("weights") or 0)
+    count = len(written.get("written") or [])
+    if expected == 0 or count != expected:
+        return Check.failed(check, f"{count} weights written, where the tuning made {expected}")
+    worst = written.get("read_back_max_abs")
+    if not isinstance(worst, int | float) or worst > READ_BACK_TOLERANCE:
+        return Check.failed(
+            check,
+            f"the written weights read back {worst} from their grids, over "
+            f"{READ_BACK_TOLERANCE}",
+        )
+    tuning = info.get("tuning") or {}
+    detail = f"{count} weights at int4 blocks of 32, read back within {worst:.2g}"
+    if tuning.get("tuned"):
+        detail += (
+            f"; tuned, held-back KL {tuning.get('kl_before', float('nan')):.4g} -> "
+            f"{tuning.get('kl_kept', float('nan')):.4g}"
+        )
+    passed = Check.passed(check, detail, observed=dict(written))
+    if tuning.get("tuned"):
+        return passed
+    return dataclasses.replace(
+        passed, caveat=f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}"
+    )
 
 
 def _drained(exc: subprocess.TimeoutExpired) -> str:

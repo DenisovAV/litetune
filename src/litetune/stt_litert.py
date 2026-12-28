@@ -439,34 +439,12 @@ def tuning_clips(
 
 # --- the script that runs in envs.EXPORT -------------------------------------------------------
 
-_EXPORT_SOURCE: Final = (
-    r"""
-import json, os, shutil, sys, time
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-REFUSED_EXIT = @REFUSED_EXIT@
-WINDOW = @WINDOW@
-SAMPLE_RATE = @SAMPLE_RATE@
-MAX_TOKENS = @MAX_TOKENS@
-MEL_BINS = @MEL_BINS@
-FRAMES = @FRAMES@
-POSITIONS = @POSITIONS@
-PROMPT_TOKENS = @PROMPT_TOKENS@
-END_TOKEN = @END_TOKEN@
-ENCODE = @ENCODE@
-DECODE = @DECODE@
-WRAPPER_TOLERANCE = @WRAPPER_TOLERANCE@
-NEG = -1e9
-"""
-    + stt_dataset.CLIP_SOURCE
-    + r'''
-
-def write(path, record):
-    with open(path + ".tmp", "w", encoding="utf-8") as handle:
-        json.dump(record, handle, indent=1)
-    os.replace(path + ".tmp", path)
+# What the export script and `convert onnx`'s script share: the export's encoder and decoder over
+# the checkpoint's own modules, and GPTQ with the tuning after it (`tuned_grids`). It reads the
+# names `WINDOW`, `SAMPLE_RATE`, `MAX_TOKENS`, `PROMPT_TOKENS`, `END_TOKEN` and `NEG`, and
+# `clip_samples` (`stt_dataset.CLIP_SOURCE`), which the script including it defines.
+TUNE_SOURCE: Final = r'''
+import time
 
 
 def attention(m, x, kv, mask, heads):
@@ -531,91 +509,6 @@ def app_mask(torch, length):
     for i in range(MAX_TOKENS):
         m[i, : min(i, length - 1) + 1] = 0.0
     return m[None, None]
-
-
-def export(litert_torch, torch, enc, dec, d_model, path):
-    mel = torch.zeros(1, MEL_BINS, FRAMES)
-    hidden = torch.zeros(1, POSITIONS, d_model)
-    ids = torch.zeros(1, MAX_TOKENS, dtype=torch.int32)
-    mask = torch.zeros(1, 1, MAX_TOKENS, MAX_TOKENS)
-    edge = litert_torch.signature(ENCODE, enc, (mel,)).signature(
-        DECODE, dec, (hidden, ids, mask)).convert()
-    edge.export(path)
-
-
-def quantize(source, dest, rules):
-    from litert_quantizer import quantizer, recipe as named
-
-    qt = quantizer.Quantizer(source)
-    qt.load_quantization_recipe(rules if isinstance(rules, list) else getattr(named, rules)())
-    qt.quantize().export_model(dest, overwrite=True)
-
-
-def run_file(path, mel, ids, mask):
-    from ai_edge_litert.interpreter import Interpreter
-
-    it = Interpreter(model_path=path)
-    sigs = it.get_signature_list()
-    enc = it.get_signature_runner(ENCODE)
-    dec = it.get_signature_runner(DECODE)
-    hidden = enc(args_0=mel)["output_0"]
-    logits = dec(args_0=hidden, args_1=ids, args_2=mask)["output_0"]
-    return sigs, hidden, logits
-
-
-def tensor_data(model, raw, tensor):
-    import numpy as np
-
-    buffer = model.buffers[tensor.buffer]
-    if buffer.data is not None and len(buffer.data):
-        return np.asarray(buffer.data, dtype=np.uint8)
-    if getattr(buffer, "offset", 0) and buffer.offset > 1:
-        return np.frombuffer(raw, dtype=np.uint8, offset=buffer.offset, count=buffer.size)
-    raise ValueError("no data for tensor %r" % tensor.name)
-
-
-def int4_weights(path, core):
-    """Every int4 block-32 fully connected weight in the file, dequantised; every other fully
-    connected weight's name and type; and each embedding table, with whether it is int4 block-32
-    and whether a fully connected op reads the same buffer."""
-    import numpy as np
-    from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
-
-    model = tfl.read_model(path)
-    raw = Path(path).read_bytes()
-    shipped, other, seen, lookups = [], [], set(), []
-    for graph in model.subgraphs:
-        for op in graph.operators:
-            kind = tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
-            if kind == "EMBEDDING_LOOKUP":
-                lookups.append(graph.tensors[op.inputs[1]])
-            if kind != "FULLY_CONNECTED":
-                continue
-            tensor = graph.tensors[op.inputs[1]]
-            name = tensor.name.decode("utf-8", "replace")
-            q = tensor.quantization
-            if tensor.buffer in seen:
-                continue
-            seen.add(tensor.buffer)
-            if not block32(tensor):
-                other.append({"tensor": name, "type": int(tensor.type)})
-                continue
-            rows, cols = (int(x) for x in tensor.shape)
-            ints = core.unpack_int4(tensor_data(model, raw, tensor), rows * cols)
-            st = graph.tensors[q.details.scales]
-            dtype = {1: np.float16, 0: np.float32}[int(st.type)]
-            scales = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
-            shipped.append((name, core.dequantize(ints.reshape(rows, cols),
-                                                  scales.astype(np.float32).reshape(rows, -1))))
-    tables = [{"tensor": t.name.decode("utf-8", "replace"), "int4_block32": block32(t),
-               "shared": t.buffer in seen} for t in lookups]
-    return shipped, other, tables
-
-
-def block32(tensor):
-    q = tensor.quantization
-    return bool(tensor.type == 17 and q is not None and q.detailsType == 2
-                and q.details.blockSize == 32)
 
 
 def int8_rows(w):
@@ -901,6 +794,139 @@ def tune_int4(torch, core, enc, dec, processor, tok, linears, grids, tuning, lan
     return tuned, report
 
 
+def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress):
+    """GPTQ's grids of the decoder's fully connected weights and the output projection, which is
+    the embedding table, tuned (`tune_int4`): the LayerNorms folded first (`fold_norms`), the
+    Hessians from `calibration`. Returns (every linear, the int4 ones, their grids, a report)."""
+    fold_norms(torch, enc, dec)
+    linears, h, counts = hessians(torch, enc, dec, processor, tok, calibration, language)
+    int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
+    grids, changed = gptq_grids(core, int4, h)
+    found = {"clips": len(calibration), "weights": len(grids), "blocks_made_recoverable": changed,
+             "unreached": sorted(n for n, c in counts.items() if c == 0 and n in int4)}
+    grids, found["tuning"] = tune_int4(torch, core, enc, dec, processor, tok, linears, grids,
+                                       tuning, language, progress)
+    return linears, int4, grids, found
+
+
+'''
+
+_EXPORT_SOURCE: Final = (
+    r"""
+import json, os, shutil, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+REFUSED_EXIT = @REFUSED_EXIT@
+WINDOW = @WINDOW@
+SAMPLE_RATE = @SAMPLE_RATE@
+MAX_TOKENS = @MAX_TOKENS@
+MEL_BINS = @MEL_BINS@
+FRAMES = @FRAMES@
+POSITIONS = @POSITIONS@
+PROMPT_TOKENS = @PROMPT_TOKENS@
+END_TOKEN = @END_TOKEN@
+ENCODE = @ENCODE@
+DECODE = @DECODE@
+WRAPPER_TOLERANCE = @WRAPPER_TOLERANCE@
+NEG = -1e9
+"""
+    + stt_dataset.CLIP_SOURCE
+    + TUNE_SOURCE
+    + r'''
+
+def write(path, record):
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def export(litert_torch, torch, enc, dec, d_model, path):
+    mel = torch.zeros(1, MEL_BINS, FRAMES)
+    hidden = torch.zeros(1, POSITIONS, d_model)
+    ids = torch.zeros(1, MAX_TOKENS, dtype=torch.int32)
+    mask = torch.zeros(1, 1, MAX_TOKENS, MAX_TOKENS)
+    edge = litert_torch.signature(ENCODE, enc, (mel,)).signature(
+        DECODE, dec, (hidden, ids, mask)).convert()
+    edge.export(path)
+
+
+def quantize(source, dest, rules):
+    from litert_quantizer import quantizer, recipe as named
+
+    qt = quantizer.Quantizer(source)
+    qt.load_quantization_recipe(rules if isinstance(rules, list) else getattr(named, rules)())
+    qt.quantize().export_model(dest, overwrite=True)
+
+
+def run_file(path, mel, ids, mask):
+    from ai_edge_litert.interpreter import Interpreter
+
+    it = Interpreter(model_path=path)
+    sigs = it.get_signature_list()
+    enc = it.get_signature_runner(ENCODE)
+    dec = it.get_signature_runner(DECODE)
+    hidden = enc(args_0=mel)["output_0"]
+    logits = dec(args_0=hidden, args_1=ids, args_2=mask)["output_0"]
+    return sigs, hidden, logits
+
+
+def tensor_data(model, raw, tensor):
+    import numpy as np
+
+    buffer = model.buffers[tensor.buffer]
+    if buffer.data is not None and len(buffer.data):
+        return np.asarray(buffer.data, dtype=np.uint8)
+    if getattr(buffer, "offset", 0) and buffer.offset > 1:
+        return np.frombuffer(raw, dtype=np.uint8, offset=buffer.offset, count=buffer.size)
+    raise ValueError("no data for tensor %r" % tensor.name)
+
+
+def int4_weights(path, core):
+    """Every int4 block-32 fully connected weight in the file, dequantised; every other fully
+    connected weight's name and type; and each embedding table, with whether it is int4 block-32
+    and whether a fully connected op reads the same buffer."""
+    import numpy as np
+    from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
+
+    model = tfl.read_model(path)
+    raw = Path(path).read_bytes()
+    shipped, other, seen, lookups = [], [], set(), []
+    for graph in model.subgraphs:
+        for op in graph.operators:
+            kind = tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
+            if kind == "EMBEDDING_LOOKUP":
+                lookups.append(graph.tensors[op.inputs[1]])
+            if kind != "FULLY_CONNECTED":
+                continue
+            tensor = graph.tensors[op.inputs[1]]
+            name = tensor.name.decode("utf-8", "replace")
+            q = tensor.quantization
+            if tensor.buffer in seen:
+                continue
+            seen.add(tensor.buffer)
+            if not block32(tensor):
+                other.append({"tensor": name, "type": int(tensor.type)})
+                continue
+            rows, cols = (int(x) for x in tensor.shape)
+            ints = core.unpack_int4(tensor_data(model, raw, tensor), rows * cols)
+            st = graph.tensors[q.details.scales]
+            dtype = {1: np.float16, 0: np.float32}[int(st.type)]
+            scales = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
+            shipped.append((name, core.dequantize(ints.reshape(rows, cols),
+                                                  scales.astype(np.float32).reshape(rows, -1))))
+    tables = [{"tensor": t.name.decode("utf-8", "replace"), "int4_block32": block32(t),
+               "shared": t.buffer in seen} for t in lookups]
+    return shipped, other, tables
+
+
+def block32(tensor):
+    q = tensor.quantization
+    return bool(tensor.type == 17 and q is not None and q.detailsType == 2
+                and q.details.blockSize == 32)
+
+
 def main():
     spec = json.load(open(sys.argv[1], encoding="utf-8"))
     result_path = spec["result_out"]
@@ -1000,26 +1026,18 @@ def main():
             info = {"method": "round_to_nearest" if not spec.get("calibration") else "gptq",
                     "int8_expected": int8_count}
             if spec.get("calibration"):
-                fold_norms(torch, enc, dec)
-                linears, h, counts = hessians(torch, enc, dec, processor, tok,
-                                              spec["calibration"], spec["language"])
-                int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
-                grids, changed = gptq_grids(core, int4, h)
-                info.update(clips=len(spec["calibration"]), weights=len(grids),
-                            blocks_made_recoverable=changed,
-                            unreached=sorted(n for n, c in counts.items()
-                                             if c == 0 and n in int4))
-                out["int4"] = info
 
                 def progress(report):
                     info["tuning"] = report
                     write(result_path, out)
 
+                out["int4"] = info
                 out["stage"] = "tune int4"
                 write(result_path, out)
-                grids, info["tuning"] = tune_int4(torch, core, enc, dec, processor, tok, linears,
-                                                  grids, spec["tuning"], spec["language"],
-                                                  progress)
+                linears, int4, grids, found = tuned_grids(
+                    torch, core, enc, dec, processor, tok, spec["calibration"], spec["tuning"],
+                    spec["language"], progress)
+                info.update(found)
                 out["stage"] = "quantize int4"
                 on_grid = write_grids(torch, core, int4, grids)
                 grid_file = str(work / "int4_grid.tflite")
