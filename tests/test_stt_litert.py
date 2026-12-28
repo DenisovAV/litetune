@@ -114,7 +114,7 @@ def test_fp16_is_refused_when_the_recipes_no_longer_hold_its_embedding_rule(monk
 
     def without_embedding(name: str) -> Any:
         rules = real(name)
-        if name == stt_litert.INT4_RECIPE:
+        if name == stt_litert._EMB8_RECIPE:
             return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
         return rules
 
@@ -133,6 +133,18 @@ def test_int4_without_clips_is_the_int4_recipe_rounded_to_nearest():
     )
 
 
+def test_int4_is_refused_when_the_recipes_no_longer_hold_the_shared_table_rule(monkeypatch):
+    real = recipes.readback_definition
+
+    def without_table(name: str, *, shared_table: bool = False) -> Any:
+        rules = real(name, shared_table=shared_table) or []
+        return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
+
+    monkeypatch.setattr(recipes, "readback_definition", without_table)
+    with pytest.raises(stt_litert.SttConvertError, match="no longer hold the rules"):
+        stt_litert.int4_rules(gptq=True)
+
+
 def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolchain, tmp_path):
     model = _tuned(tmp_path, toolchain)
     toolchain.answer = exported()
@@ -144,7 +156,8 @@ def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolc
     assert files["fp32"]["recipe"] is None
     assert files["fp16"]["recipe"] == "weight_only_wf16_emb32_afp32"
     assert files["int4"]["recipe"] == (
-        f"readback_{stt_litert.INT4_RECIPE}, encoder and output projection int8 (GPTQ)"
+        f"readback_{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
+        "encoder int8 (GPTQ, tuned)"
     )
 
 
@@ -167,7 +180,8 @@ def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_p
     assert result.outcome is Outcome.PASSED, result.as_dict()
     files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
     assert files["int4"]["recipe"] == (
-        f"{stt_litert.INT4_RECIPE}, encoder and output projection int8"
+        f"{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
+        "encoder int8"
     )
     int4 = toolchain.specs[-1][1]["precisions"][0]
     assert int4["rules"] == stt_litert.int4_rules(gptq=False)
@@ -320,8 +334,15 @@ def test_calibration_data_given_is_what_gptq_reads(toolchain, tmp_path):
     toolchain.answer = exported()
     result = _base_convert(tmp_path, recipes=("int4",), calibration_data=split)
     assert result.outcome is Outcome.PASSED, result.as_dict()
-    assert result.calibration == {"split": str(split), "clips": 1}
-    assert [c["completion"] for c in toolchain.specs[-1][1]["calibration"]] == ["habari"]
+    assert result.calibration == {
+        "split": str(split),
+        "clips": 1,
+        "tuning_clips": {"fit": 0, "choose": 0},
+    }
+    spec = toolchain.specs[-1][1]
+    assert [c["completion"] for c in spec["calibration"]] == ["habari"]
+    # The one clip is GPTQ's, so the tuning has none to fit on.
+    assert spec["tuning"]["fit"] == spec["tuning"]["choose"] == []
 
 
 # --- the environment ----------------------------------------------------------------------------
@@ -503,3 +524,108 @@ def test_fp32_logits_exactly_at_the_tolerance_pass_parity(toolchain, tmp_path):
     result = _base_convert(tmp_path)
     check = next(c for c in result.checks.checks if c.name == stt_litert.PARITY_CHECK)
     assert check.outcome is Outcome.PASSED, check.detail
+
+
+def test_the_tuning_fits_and_chooses_on_training_clips_gptq_did_not_read(tmp_path):
+    count = stt_litert.CALIBRATION_CLIPS + 40
+    rows = [
+        {"id": f"r{i}", "audio": f"audio/{i}.wav", "sha256": "0", "samples": 1, "completion": "x"}
+        for i in range(count)
+    ]
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": rows, "heldout": []}))
+    calibration = stt_litert.calibration_clips(path)
+    fit, choose = stt_litert.tuning_clips(path, calibration)
+    taken = {c.id for c in calibration}
+    assert len(fit) == 40 and choose == []
+    assert not taken & {c.id for c in fit}
+    pool = [f"r{i}" for i in range(count) if f"r{i}" not in taken]
+    random.Random(stt_litert.TUNING["seed"]).shuffle(pool)
+    assert [c.id for c in fit] == pool
+    assert stt_litert.tuning_clips(path, calibration) == (fit, choose)
+
+
+def test_the_tuning_takes_at_most_its_counts_of_clips(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 3, "choose_rows": 2}
+    )
+    rows = [
+        {"id": f"r{i}", "audio": f"audio/{i}.wav", "sha256": "0", "samples": 1, "completion": "x"}
+        for i in range(10)
+    ]
+    path = tmp_path / "split.json"
+    path.write_text(json.dumps({"kind": stt_dataset.SPLIT_KIND, "train": rows, "heldout": []}))
+    fit, choose = stt_litert.tuning_clips(path, [])
+    assert (len(fit), len(choose)) == (3, 2)
+    assert not {c.id for c in fit} & {c.id for c in choose}
+
+
+def _script_scope() -> dict[str, Any]:
+    scope: dict[str, Any] = {"__file__": "stt_export_script.py"}
+    exec(stt_litert._EXPORT_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+    return scope
+
+
+def test_the_tuning_student_computes_the_encoder_as_int8_channelwise():
+    import numpy as np
+
+    w = np.array([[0.5, -1.27, 0.0], [0.0, 0.0, 0.0], [2.0, 1.0, -0.013]], np.float32)
+    got = _script_scope()["int8_rows"](w)
+    # One scale per row, max |w| / 127, and a zero row left zero.
+    np.testing.assert_allclose(got[0], np.rint(w[0] / 0.01) * 0.01, rtol=1e-6)
+    np.testing.assert_array_equal(got[1], 0)
+    assert abs(got[2, 1] - round(1.0 / (2 / 127)) * (2 / 127)) < 1e-6
+    assert np.abs(got - w).max() <= np.abs(w).max(axis=1).max() / 254 + 1e-6
+
+
+@pytest.mark.parametrize(("fit", "choose"), [(63, 96), (768, 7), (0, 0)])
+def test_the_tuning_declines_too_few_clips_and_keeps_gptqs_grids(fit, choose):
+    grids = {"decoder.layers.0.fc1": ("q", "s")}
+    tuning = {
+        **stt_litert.TUNING,
+        "fit": [{}] * fit,
+        "choose": [{}] * choose,
+    }
+    torch = SimpleNamespace(nn=SimpleNamespace(functional=None))
+    kept, report = _script_scope()["tune_int4"](
+        torch, None, None, None, None, None, {}, grids, tuning, "sw", lambda r: None
+    )
+    assert kept is grids
+    assert report["tuned"] is False
+    assert report["reason"] == (
+        f"{fit} clips to fit on and {choose} to choose the step by; the tuning takes at least "
+        f"{stt_litert.TUNING['min_fit_rows']} and {stt_litert.TUNING['min_choose_rows']}"
+    )
+
+
+def test_a_block32_tensor_is_int4_with_blocks_of_32():
+    block32 = _script_scope()["block32"]
+
+    def tensor(type_: int, details: int, size: int) -> SimpleNamespace:
+        q = SimpleNamespace(detailsType=details, details=SimpleNamespace(blockSize=size))
+        return SimpleNamespace(type=type_, quantization=q)
+
+    assert block32(tensor(17, 2, 32))
+    assert not block32(tensor(9, 2, 32))
+    assert not block32(tensor(17, 1, 32))
+    assert not block32(tensor(17, 2, 64))
+    assert not block32(SimpleNamespace(type=17, quantization=None))
+
+
+def test_the_int4_file_keeps_the_encoders_weights_at_int8_and_no_other():
+    names = ["encoder.layers.0.fc1", "decoder.layers.0.fc1", "proj_out"]
+    assert _script_scope()["int8_names"](dict.fromkeys(names)) == ["encoder.layers.0.fc1"]
+
+
+def test_the_script_is_handed_the_tunings_settings_and_its_clips(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+        )
+    )
+    tuning = toolchain.specs[-1][1]["tuning"]
+    settings = {k: v for k, v in stt_litert.TUNING.items() if k not in ("fit_rows", "choose_rows")}
+    assert {k: tuning[k] for k in settings} == settings
+    assert set(tuning) == {*settings, "fit", "choose"}

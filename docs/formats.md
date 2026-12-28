@@ -1456,12 +1456,18 @@ each precision stores (`convert.json` names it under `storage`):
 | `fp32` | float32 | the export as it is |
 | `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
 | `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
-| `int4` | the decoder's weights int4 in blocks of 32 by GPTQ; the encoder's weights, the output projection and the embedding table int8 | GPTQ's weights, checked value for value in the file; the encoder at int4 carried most of the loss |
+| `int4` | the decoder's weights and the embedding table int4 in blocks of 32, the table one tensor with the output projection; the encoder's weights and its convolutions int8 | GPTQ's weights, tuned, checked value for value in the file; the embedding table is half of an int8 tiny, and one int4 copy serves the lookup and the projection |
 
 int4's GPTQ statistics come from 128 training clips of the split `tune` recorded, or
 `--calibration-data`; each LayerNorm's scale and shift is moved into the weights it feeds
-first, so the converter cannot take GPTQ's weights off the int4 grid. Without calibration clips
-the weights are rounded to nearest on the same grid, and the check says so. The export runs in
+first, so the converter cannot take GPTQ's weights off the int4 grid. Then the tuning keeps
+GPTQ's integers and trains one gain on every block's scale and the int4 layers' biases toward
+the float model's next-token distributions, on up to 768 other training clips, choosing the step
+by 96 more it never fits; it runs on the CPU inside `convert`, and is kept only where it brings
+that held-back KL at least 10% nearer. `convert.json` records it under `int4.tuning`, and the
+int4 check carries a caveat with the reason when the file holds GPTQ's weights untuned (fewer
+than 64 and 8 such clips, or too small a gain). Without calibration clips the weights are rounded
+to nearest on the same grid, and the check says so. The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
 and `--no-provision`; every other `convert litertlm` flag is refused by name.

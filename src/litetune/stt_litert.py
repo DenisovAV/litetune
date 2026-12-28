@@ -25,19 +25,25 @@ tokenizer and processor files, so each precision's folder is what the app is giv
   not convert a float16 gather).
 - `int8`: `INT8_RECIPE`, the quantizer's dynamic int8 (its weight-only int8 file is refused by
   the Metal GPU delegate: "Failed to modify graph with delegate", 2026-12-26).
-- `int4`: the decoder's fully connected weights on the int4 grid by GPTQ (block 32,
-  `gptq_core`), read back from a checkpoint already on that grid (`recipes.readback_recipe`);
-  the encoder's fully connected weights, the output projection and the embedding table int8
-  channelwise (`INT8_SCOPES`). Every int4 fully connected weight in the file is required to
-  equal one GPTQ wrote, value for value, and every other one to be int8 (`INT4_CHECK`). On
-  FLEURS Swahili an all-int4 file lost word error rate above noise at every size, and the
-  encoder's weights carried most of it (MEASUREMENTS.md, *Where Whisper's int4 loss comes
-  from*). GPTQ's input statistics come from the training clips the checkpoint's `litetune.json`
-  records, or `--calibration-data`; the Hessians are taken from the float model in one pass (not
-  layer by layer). Each LayerNorm's scale and shift is moved into the weights it feeds before
-  GPTQ (`fold` in the script): the converter folds the scale into them itself, column by column,
-  which would take GPTQ's weights off the grid. Without calibration clips the quantizer rounds
-  the weights to nearest on the same grid, with a caveat on the check.
+- `int4`: the decoder's fully connected weights and the embedding table on the int4 grid (block
+  32), the table in one buffer with the output projection, which reads it; the encoder's fully
+  connected weights and its two convolutions int8 channelwise (`int4_rules`). GPTQ (`gptq_core`)
+  puts the decoder's weights and the table on the grid, the table by the output projection's
+  input statistics; then the tuning (`TUNING`, `tune_int4` in the script) keeps GPTQ's integers
+  and trains one gain on every block's scale and the int4 layers' biases toward the float model's
+  next-token distributions on other training clips, and is kept only where it brings the held-back
+  KL `TUNING["min_gain"]` nearer. The file is read back from those weights
+  (`recipes.readback_definition`, the shared table's rules), and every int4 fully connected weight
+  in it is required to equal one the script wrote, value for value, the table to be the output
+  projection's int4 tensor, and the encoder's weights int8 (`INT4_CHECK`). On FLEURS Swahili every
+  int4 piece beyond the decoder lost word error rate above noise without the tuning
+  (MEASUREMENTS.md, *Where Whisper's int4 loss comes from*). GPTQ's input statistics come from the
+  training clips the checkpoint's `litetune.json` records, or `--calibration-data`; the Hessians
+  are taken from the float model in one pass (not layer by layer). Each LayerNorm's scale and
+  shift is moved into the weights it feeds before GPTQ (`fold` in the script): the converter folds
+  the scale into them itself, column by column, which would take GPTQ's weights off the grid; for
+  the same reason the tuning leaves the LayerNorms alone. Without calibration clips the quantizer
+  rounds the weights to nearest on the same grid, with a caveat on the check.
 
 `C/convert.json` records the run: the checkpoint and its digests, the language it was tuned
 for, each file's sha256 and the rules it was quantized with.
@@ -87,14 +93,17 @@ ENCODER_POSITIONS: Final = 1500
 
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 INT8_RECIPE: Final = "dynamic_wi8_afp32"
-INT4_RECIPE: Final = "dynamic_wi4b32_emb8_afp32"
-# The fully connected ops `precision_rules` keeps at int8 in the int4 file, by the scope name the
-# export gives them: every one of the encoder's, and the output projection (the decode
-# signature's output). `INT4_CHECK` counts them in the file, so a renamed scope fails convert.
-# litert-quantizer matches a rule against the op's output names joined by ";" (the output
-# projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
+# The int4 file is litert-quantizer's block-32 int4 (`dynamic_wi4b32_afp32`) with the embedding
+# table read back by the rule the output projection is, so that the two keep one int4 buffer
+# (`recipes.SHARED_READBACK_RECIPES`), and the encoder's fully connected ops and convolutions at
+# int8 channelwise.
+INT4_RECIPE: Final = "dynamic_wi4b32_afp32"
+# The fully connected ops `int4_rules` keeps at int8 in the int4 file, by the scope name the export
+# gives them: every one of the encoder's. `INT4_CHECK` counts them in the file, so a renamed scope
+# fails convert. litert-quantizer matches a rule against the op's output names joined by ";" (the
+# output projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
 HEAD_SCOPE: Final = r"^decode_output_0_output;"
-INT8_SCOPES: Final = (r"wrappers\.<locals>\.Encoder", HEAD_SCOPE)
+INT8_SCOPES: Final = (r"wrappers\.<locals>\.Encoder",)
 INT8_FC_CONFIG: Final[Mapping[str, Any]] = {
     "weight_tensor_config": {
         "num_bits": 8,
@@ -112,10 +121,11 @@ INT8_FC_CONFIG: Final[Mapping[str, Any]] = {
 # connected rules of litetune's weight_only_wf16_afp32 alone. In the fp32 export the table and the
 # output projection share one buffer, which the quantizer splits once the projection is float16;
 # where that makes the file larger than the fp32 export, the table is int8 channelwise, the
-# embedding rule of INT4_RECIPE. On FLEURS Swahili the int8 table cost word error rate above noise
-# on whisper-base and the float32 one did not (MEASUREMENTS.md, *Where Whisper's int4 loss comes
-# from*).
+# embedding rule of `dynamic_wi4b32_emb8_afp32`. On FLEURS Swahili the int8 table cost word error
+# rate above noise on whisper-base and the float32 one did not (MEASUREMENTS.md, *Where Whisper's
+# int4 loss comes from*).
 _FP16_BASE: Final = "weight_only_wf16_afp32"
+_EMB8_RECIPE: Final = "dynamic_wi4b32_emb8_afp32"
 FP16_TABLES: Final[Mapping[str, Mapping[str, str]]] = {
     "float32": {
         "recipe": "weight_only_wf16_emb32_afp32",
@@ -138,13 +148,30 @@ STORAGE: Final[Mapping[str, str]] = {
     ),
     "int8": "int8 weights, activations quantized at run time",
     "int4": (
-        "int4 decoder weights in blocks of 32; encoder, output projection and embedding "
-        "table int8"
+        "int4 decoder weights and embedding table in blocks of 32, the table shared with the "
+        "output projection; encoder int8"
     ),
 }
 # Clips GPTQ reads its input statistics from, drawn from the training clips by `CALIBRATION_SEED`.
 CALIBRATION_CLIPS: Final = 128
 CALIBRATION_SEED: Final = 0
+# The tuning after GPTQ (`tune_int4` in the script): one gain on every int4 block's scale and the
+# bias of every int4 layer, trained toward the float model's next-token distributions (KL) on
+# training clips GPTQ did not calibrate on, some to fit on and others, never fitted, to choose the
+# step by. The numbers are `int4_tune.TUNING`'s; each phase is (steps, learning rate) at a constant
+# rate. A tuning that does not bring the held-back KL `min_gain` nearer is not kept, and the file
+# holds GPTQ's weights.
+TUNING: Final[Mapping[str, Any]] = {
+    "fit_rows": 768,
+    "choose_rows": 96,
+    "min_fit_rows": 64,
+    "min_choose_rows": 8,
+    "batch": 8,
+    "phases": [[160, 2e-4], [240, 1e-4]],
+    "check_every": 40,
+    "min_gain": 0.1,
+    "seed": 1,
+}
 # The largest difference allowed between the wrapper's outputs and transformers' on one input.
 WRAPPER_TOLERANCE: Final = 1e-3
 # The largest difference allowed between the fp32 file's logits and the wrapper's.
@@ -199,28 +226,35 @@ def precision_rules(precision: str, gptq: bool) -> Any:
 
 
 def int4_rules(gptq: bool) -> list[dict[str, Any]]:
-    """The int4 recipe's rules with the fully connected ops of `INT8_SCOPES` overridden to int8:
-    litert-quantizer takes the last rule whose scope matches an op."""
-    base = (recipes.readback_definition if gptq else recipes.definition_of)(INT4_RECIPE) or []
-    fc = [r for r in base if r.get("operation") == "FULLY_CONNECTED"]
-    rest = [r for r in base if r.get("operation") != "FULLY_CONNECTED"]
-    if len(fc) != 1:
+    """The int4 rules: the fully connected weights and the embedding table at block-32 int4, read
+    back from weights GPTQ put on the grid (`recipes.readback_definition`, the shared table's
+    rules) or rounded to nearest without calibration clips; then the fully connected ops of
+    `INT8_SCOPES` and the convolutions at int8 channelwise. litert-quantizer takes the last rule
+    whose scope matches an op."""
+    shared = recipes.readback_definition(INT4_RECIPE, shared_table=True) or []
+    fc = [r for r in shared if r.get("operation") == "FULLY_CONNECTED"]
+    table = [r for r in shared if r.get("operation") == "EMBEDDING_LOOKUP"]
+    if len(fc) != 1 or len(table) != 1:
         raise SttConvertError(f"litetune's recipes no longer hold the rules of {INT4_RECIPE}")
+    int4 = [
+        {**r, "algorithm_key": r["algorithm_key"] if gptq else "min_max_uniform_quantize"}
+        for r in (*fc, *table)
+    ]
     int8 = [
         {
             "regex": scope,
-            "operation": "FULLY_CONNECTED",
+            "operation": operation,
             "algorithm_key": "min_max_uniform_quantize",
             "op_config": dict(INT8_FC_CONFIG),
         }
-        for scope in INT8_SCOPES
+        for scope, operation in (*((s, "FULLY_CONNECTED") for s in INT8_SCOPES), (".*", "CONV_2D"))
     ]
-    return [*fc, *int8, *rest]
+    return [*int4, *int8]
 
 
 def fp16_rules() -> dict[str, list[dict[str, Any]]]:
     """The rules of each of `FP16_TABLES`: the fully connected rules of litetune's float16 recipe,
-    with the embedding rule of its int4 recipe for the int8 table. The script builds the float32
+    with the embedding rule of `_EMB8_RECIPE` for the int8 table. The script builds the float32
     one first and the int8 one only when the first is larger than the fp32 export."""
     fc = [
         r
@@ -229,7 +263,7 @@ def fp16_rules() -> dict[str, list[dict[str, Any]]]:
     ]
     emb = [
         r
-        for r in recipes.definition_of(INT4_RECIPE) or []
+        for r in recipes.definition_of(_EMB8_RECIPE) or []
         if r.get("operation") == "EMBEDDING_LOOKUP"
     ]
     if not fc or len(emb) != 1:
@@ -253,11 +287,12 @@ def recipe_name(precision: str, gptq: bool, fp16_table: str | None = None) -> st
     if precision == "fp32":
         return None
     if precision == "fp16":
-        return FP16_TABLES[fp16_table]["recipe"] if fp16_table in FP16_TABLES else None
+        chosen = FP16_TABLES.get(fp16_table) if fp16_table is not None else None
+        return chosen["recipe"] if chosen is not None else None
     if precision == "int8":
         return INT8_RECIPE
-    name = f"{INT4_RECIPE}, encoder and output projection int8"
-    return f"readback_{name} (GPTQ)" if gptq else name
+    name = f"{INT4_RECIPE}, embedding table shared with the output projection, encoder int8"
+    return f"readback_{name} (GPTQ, tuned)" if gptq else name
 
 
 @dataclass(frozen=True)
@@ -380,12 +415,26 @@ def calibration_clips(
     split_path: Path, count: int = CALIBRATION_CLIPS, seed: int = CALIBRATION_SEED
 ) -> list[stt_dataset.Clip]:
     """`count` training clips of a split, drawn by `seed`, in the split's order."""
-    split = stt_dataset.read_split(split_path)
-    clips = list(split.train)
+    return _drawn(list(stt_dataset.read_split(split_path).train), count, seed)
+
+
+def _drawn(clips: list[stt_dataset.Clip], count: int, seed: int) -> list[stt_dataset.Clip]:
     if len(clips) > count:
         keep = set(random.Random(seed).sample(range(len(clips)), count))
         clips = [c for i, c in enumerate(clips) if i in keep]
     return clips
+
+
+def tuning_clips(
+    split_path: Path, calibration: Sequence[stt_dataset.Clip]
+) -> tuple[list[stt_dataset.Clip], list[stt_dataset.Clip]]:
+    """(clips to fit on, clips to choose the step by): training clips GPTQ did not calibrate on,
+    shuffled by `TUNING["seed"]`, `TUNING["fit_rows"]` and `TUNING["choose_rows"]` of them."""
+    taken = {c.id for c in calibration}
+    pool = [c for c in stt_dataset.read_split(split_path).train if c.id not in taken]
+    random.Random(TUNING["seed"]).shuffle(pool)
+    fit_n = int(TUNING["fit_rows"])
+    return pool[:fit_n], pool[fit_n : fit_n + int(TUNING["choose_rows"])]
 
 
 # --- the script that runs in envs.EXPORT -------------------------------------------------------
@@ -526,18 +575,21 @@ def tensor_data(model, raw, tensor):
 
 
 def int4_weights(path, core):
-    """Every int4 block-32 fully connected weight in the file, dequantised, and every other
-    fully connected weight's name and type."""
+    """Every int4 block-32 fully connected weight in the file, dequantised; every other fully
+    connected weight's name and type; and each embedding table, with whether it is int4 block-32
+    and whether a fully connected op reads the same buffer."""
     import numpy as np
     from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
 
     model = tfl.read_model(path)
     raw = Path(path).read_bytes()
-    shipped, other, seen = [], [], set()
+    shipped, other, seen, lookups = [], [], set(), []
     for graph in model.subgraphs:
         for op in graph.operators:
-            if tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode) != (
-                    "FULLY_CONNECTED"):
+            kind = tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
+            if kind == "EMBEDDING_LOOKUP":
+                lookups.append(graph.tensors[op.inputs[1]])
+            if kind != "FULLY_CONNECTED":
                 continue
             tensor = graph.tensors[op.inputs[1]]
             name = tensor.name.decode("utf-8", "replace")
@@ -545,7 +597,7 @@ def int4_weights(path, core):
             if tensor.buffer in seen:
                 continue
             seen.add(tensor.buffer)
-            if tensor.type != 17 or q is None or q.detailsType != 2 or q.details.blockSize != 32:
+            if not block32(tensor):
                 other.append({"tensor": name, "type": int(tensor.type)})
                 continue
             rows, cols = (int(x) for x in tensor.shape)
@@ -555,7 +607,24 @@ def int4_weights(path, core):
             scales = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
             shipped.append((name, core.dequantize(ints.reshape(rows, cols),
                                                   scales.astype(np.float32).reshape(rows, -1))))
-    return shipped, other
+    tables = [{"tensor": t.name.decode("utf-8", "replace"), "int4_block32": block32(t),
+               "shared": t.buffer in seen} for t in lookups]
+    return shipped, other, tables
+
+
+def block32(tensor):
+    q = tensor.quantization
+    return bool(tensor.type == 17 and q is not None and q.detailsType == 2
+                and q.details.blockSize == 32)
+
+
+def int8_rows(w):
+    """`w` as an int8 channelwise weight computes: one symmetric scale per row."""
+    import numpy as np
+
+    amax = np.abs(w).max(axis=1, keepdims=True)
+    s = np.where(amax > 0, amax / 127.0, 1.0)
+    return (np.clip(np.rint(w / s), -127, 127) * s).astype(np.float32)
 
 
 def fold(torch, norm, linears):
@@ -638,22 +707,198 @@ def hessians(torch, enc, dec, processor, tok, clips, language):
     return linears, h, counts
 
 
-def gptq_weights(torch, core, linears, h):
-    """GPTQ each weight on the grid, written back into the modules; returns the values."""
+def all_linears(torch, enc, dec):
+    linears = {}
+    for prefix, root in (("encoder", enc.e.layers), ("decoder", dec.d.layers)):
+        for name, module in root.named_modules():
+            if isinstance(module, torch.nn.Linear):
+                linears["%s.layers.%s" % (prefix, name)] = module
+    linears["proj_out"] = dec.proj
+    return linears
+
+
+def int8_names(linears):
+    """The fully connected weights the int4 file keeps at int8 (`INT8_SCOPES`): the encoder's."""
+    return [n for n in linears if n.startswith("encoder.")]
+
+
+def gptq_grids(core, linears, h):
+    """GPTQ each weight on the grid: {name: (integers, scales)}, and the blocks changed so that
+    the readback gives them back."""
     import numpy as np
 
-    on_grid, changed = {}, 0
+    grids, changed = {}, 0
     for name, module in linears.items():
-        w = module.weight.detach().to(torch.float32).numpy()
-        hm = h[name].numpy()
-        q, s = core.gptq(w, hm)
+        w = module.weight.detach().float().numpy()
+        q, s = core.gptq(w, h[name].numpy())
         q, n = core.make_recoverable(q, s, w)
         changed += n
-        values = core.dequantize(q, s)
-        on_grid[name] = values
-        module.weight = torch.nn.Parameter(torch.from_numpy(values.astype(np.float32)),
-                                           requires_grad=False)
-    return on_grid, changed
+        grids[name] = (q, s.astype(np.float32))
+    return grids, changed
+
+
+def write_grids(torch, core, linears, grids):
+    """Each grid's values written into its module's own weight, in place: the output
+    projection's weight is the embedding table's, and stays one tensor. Returns the values."""
+    import numpy as np
+
+    on_grid = {}
+    with torch.no_grad():
+        for name, (q, s) in grids.items():
+            values = core.dequantize(q, s).astype(np.float32)
+            linears[name].weight.copy_(torch.from_numpy(values))
+            on_grid[name] = values
+    return on_grid
+
+
+def causal(torch, length):
+    return torch.full((length, length), NEG).triu(1)[None, None]
+
+
+def tune_int4(torch, core, enc, dec, processor, tok, linears, grids, tuning, language, progress):
+    """GPTQ's integers kept; one gain on every block's scale and the bias of every int4 layer
+    trained toward the float decoder's next-token distributions (KL(float || int4) from the last
+    prompt token on), the encoder computing as the file's int8 one does. Returns (grids, report);
+    the grids are GPTQ's own when the tuning is not kept."""
+    import copy
+    import random
+    import numpy as np
+
+    F = torch.nn.functional
+    fit_clips, choose_clips = tuning["fit"], tuning["choose"]
+    report = {"fit_rows": len(fit_clips), "choose_rows": len(choose_clips), "tuned": False}
+    if len(fit_clips) < tuning["min_fit_rows"] or len(choose_clips) < tuning["min_choose_rows"]:
+        report["reason"] = ("%d clips to fit on and %d to choose the step by; the tuning takes "
+                            "at least %d and %d" % (len(fit_clips), len(choose_clips),
+                                                    tuning["min_fit_rows"],
+                                                    tuning["min_choose_rows"]))
+        return grids, report
+    started = time.time()
+    teacher = copy.deepcopy(dec).eval()
+    for p in list(teacher.parameters()) + list(dec.parameters()) + list(enc.parameters()):
+        p.requires_grad_(False)
+
+    def mel_of(clip):
+        samples = clip_samples(clip["audio"], clip["sha256"])
+        window = np.zeros(WINDOW, np.float32)
+        window[: len(samples)] = samples
+        return torch.from_numpy(processor.feature_extractor(
+            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features)
+
+    def ids_of(clip):
+        lang = clip.get("language") or language
+        prompt = [tok.convert_tokens_to_ids(t.replace("{language}", lang)) for t in PROMPT_TOKENS]
+        y = prompt + tok.encode(" " + clip["completion"].strip(), add_special_tokens=False)
+        y = y[: MAX_TOKENS - 1] + [tok.convert_tokens_to_ids(END_TOKEN)]
+        return torch.tensor([y[:-1]]), len(prompt) - 1
+
+    clips = list(fit_clips) + list(choose_clips)
+    with torch.no_grad():
+        float_hidden = [enc(mel_of(c)).half() for c in clips]
+        # The encoder as the file computes it: its fully connected weights and its convolutions
+        # int8 channelwise.
+        quantized = [m for n, m in linears.items() if n.startswith("encoder.")]
+        quantized += [enc.e.conv1, enc.e.conv2]
+        kept = [m.weight.detach().clone() for m in quantized]
+        for m in quantized:
+            w = m.weight.detach().float().numpy()
+            m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
+        int8_hidden = [enc(mel_of(c)).half() for c in clips]
+        for m, w in zip(quantized, kept):
+            m.weight.copy_(w)
+    rows = [{"float": f, "int8": q, "ids": ids_of(c)[0], "start": ids_of(c)[1]}
+            for c, f, q in zip(clips, float_hidden, int8_hidden)]
+    fit, choose = rows[: len(fit_clips)], rows[len(fit_clips):]
+    report["rows_seconds"] = time.time() - started
+
+    integers = {n: torch.from_numpy(q.astype(np.float32)) for n, (q, _) in grids.items()}
+    scales = {n: torch.from_numpy(s) for n, (_, s) in grids.items()}
+    gains = {n: torch.nn.Parameter(torch.ones_like(s)) for n, s in scales.items()}
+    biases = [linears[n].bias for n in grids if linears[n].bias is not None]
+    for b in biases:
+        b.requires_grad_(True)
+    trainable = list(gains.values()) + biases
+    weights = {n: linears[n].weight for n in grids}
+    tied = dec.d.embed_tokens.weight is dec.proj.weight
+
+    def place():
+        for n in grids:
+            w = integers[n] * (scales[n] * gains[n]).repeat_interleave(core.GROUP, dim=1)
+            for m in [linears[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
+                del m.weight
+                m.weight = w
+
+    def kl_of(batch):
+        total, count = 0.0, 0
+        for r in batch:
+            mask = causal(torch, r["ids"].shape[1])
+            with torch.no_grad():
+                t = teacher(r["float"].float(), r["ids"], mask)[0, r["start"]:]
+            s = dec(r["int8"].float(), r["ids"], mask)[0, r["start"]:]
+            total = total + F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1),
+                                     log_target=True, reduction="sum")
+            count += s.shape[0]
+        return total / count
+
+    def choose_kl():
+        with torch.no_grad():
+            place()
+            return float(sum(float(kl_of([r])) for r in choose) / len(choose))
+
+    def state():
+        return [t.detach().clone() for t in trainable]
+
+    initial = state()
+    first = choose_kl()
+    best = {"kl": first, "step": 0, "state": initial}
+    history = [[0, first]]
+    report.update(kl_before=first, history=history)
+    progress(report)
+    opt = torch.optim.Adam(trainable, lr=tuning["phases"][0][1])
+    rng, step = random.Random(tuning["seed"]), 0
+    for steps, lr in tuning["phases"]:
+        for group in opt.param_groups:
+            group["lr"] = lr
+        for _ in range(steps):
+            step += 1
+            place()
+            loss = kl_of(rng.sample(fit, tuning["batch"]))
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            if step % tuning["check_every"] == 0:
+                k = choose_kl()
+                history.append([step, k])
+                if k < best["kl"]:
+                    best = {"kl": k, "step": step, "state": state()}
+                report["seconds"] = time.time() - started
+                progress(report)
+    gain = (first - best["kl"]) / first if first > 0 else 0.0
+    keep = gain >= tuning["min_gain"]
+    with torch.no_grad():
+        for t, v in zip(trainable, best["state"] if keep else initial):
+            t.copy_(v)
+    for b in biases:
+        b.requires_grad_(False)
+    # The modules take their own weights back (the table and the projection one tensor again).
+    for n, w in weights.items():
+        for m in [linears[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
+            del m.weight
+            m.weight = w
+    report.update(kl_kept=best["kl"] if keep else first, step_kept=best["step"] if keep else 0,
+                  gain=gain, tuned=keep, seconds=time.time() - started)
+    if not keep:
+        report["reason"] = ("the held-back KL came %.1f%% nearer, under the %.0f%% the tuning "
+                            "takes" % (100 * gain, 100 * tuning["min_gain"]))
+        return grids, report
+    tuned, repaired = {}, 0
+    for n, (q, s) in grids.items():
+        s2 = core.stored_scale((scales[n] * gains[n]).detach().numpy())
+        q2, changed = core.make_recoverable(q, s2, None)
+        repaired += changed
+        tuned[n] = (q2, s2.astype(np.float32))
+    report["blocks_made_recoverable"] = repaired
+    return tuned, report
 
 
 def main():
@@ -748,31 +993,39 @@ def main():
             shutil.copyfile(float_file, dest)
         elif name == "int4":
             import gptq_core as core
-            linears = {}
-            for prefix, root in (("encoder", enc.e.layers), ("decoder", dec.d.layers)):
-                for mname, module in root.named_modules():
-                    if isinstance(module, torch.nn.Linear):
-                        linears["%s.layers.%s" % (prefix, mname)] = module
-            linears["proj_out"] = dec.proj
-            # The encoder's and the output projection's weights go to int8 (`INT8_SCOPES`):
-            # GPTQ writes only the decoder's.
-            int8_count = sum(1 for n in linears if not n.startswith("decoder."))
+            linears = all_linears(torch, enc, dec)
+            # The encoder's weights go to int8 (`INT8_SCOPES`): GPTQ writes the decoder's and the
+            # output projection's, which is the embedding table.
+            int8_count = len(int8_names(linears))
             info = {"method": "round_to_nearest" if not spec.get("calibration") else "gptq",
                     "int8_expected": int8_count}
             if spec.get("calibration"):
                 fold_norms(torch, enc, dec)
                 linears, h, counts = hessians(torch, enc, dec, processor, tok,
                                               spec["calibration"], spec["language"])
-                linears = {n: m for n, m in linears.items() if n.startswith("decoder.")}
-                on_grid, changed = gptq_weights(torch, core, linears, h)
-                info.update(clips=len(spec["calibration"]), weights=len(on_grid),
+                int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
+                grids, changed = gptq_grids(core, int4, h)
+                info.update(clips=len(spec["calibration"]), weights=len(grids),
                             blocks_made_recoverable=changed,
                             unreached=sorted(n for n, c in counts.items()
-                                             if c == 0 and n in linears))
+                                             if c == 0 and n in int4))
+                out["int4"] = info
+
+                def progress(report):
+                    info["tuning"] = report
+                    write(result_path, out)
+
+                out["stage"] = "tune int4"
+                write(result_path, out)
+                grids, info["tuning"] = tune_int4(torch, core, enc, dec, processor, tok, linears,
+                                                  grids, spec["tuning"], spec["language"],
+                                                  progress)
+                out["stage"] = "quantize int4"
+                on_grid = write_grids(torch, core, int4, grids)
                 grid_file = str(work / "int4_grid.tflite")
                 export(litert_torch, torch, enc, dec, config.d_model, grid_file)
                 quantize(grid_file, dest, rules)
-                shipped, other = int4_weights(dest, core)
+                shipped, other, tables = int4_weights(dest, core)
                 report = core.match_exact(shipped, on_grid)
                 info["match"] = {
                     "pairs": len(report.get("pairs", [])),
@@ -784,10 +1037,11 @@ def main():
                 }
             else:
                 quantize(float_file, dest, rules)
-                shipped, other = int4_weights(dest, core)
+                shipped, other, tables = int4_weights(dest, core)
                 info["int4_found"] = len(shipped)
                 info["match"] = {"not_int4_block32": [o for o in other if o["type"] != 9]}
             info["int8_found"] = sum(1 for o in other if o["type"] == 9)
+            info["tables"] = tables
             out["int4"] = info
         elif name == "fp16":
             # A float32 table, unless that makes the file larger than the fp32 export.
@@ -944,6 +1198,8 @@ def _run(
         )
 
     calibration: list[stt_dataset.Clip] = []
+    fit: list[stt_dataset.Clip] = []
+    choose: list[stt_dataset.Clip] = []
     if "int4" in request.precisions:
         source = request.calibration_data
         if source is None and record is not None:
@@ -952,9 +1208,14 @@ def _run(
         if source is not None:
             try:
                 calibration = calibration_clips(source)
+                fit, choose = tuning_clips(source, calibration)
             except (OSError, SttError) as exc:
                 raise SttConvertError(f"calibration clips from {source}: {exc}") from exc
-            result.calibration = {"split": str(source), "clips": len(calibration)}
+            result.calibration = {
+                "split": str(source),
+                "clips": len(calibration),
+                "tuning_clips": {"fit": len(fit), "choose": len(choose)},
+            }
         else:
             result.limitations.append(
                 "int4: no calibration clips (no split recorded by tune, no --calibration-data); "
@@ -981,15 +1242,12 @@ def _run(
         "revision": revision,
         "language": result.language,
         "precisions": entries,
-        "calibration": [
-            {
-                "audio": str(c.audio),
-                "sha256": c.sha256,
-                "completion": c.text,
-                "language": c.language,
-            }
-            for c in calibration
-        ],
+        "calibration": [_clip_spec(c) for c in calibration],
+        "tuning": {
+            **{k: v for k, v in TUNING.items() if k not in ("fit_rows", "choose_rows")},
+            "fit": [_clip_spec(c) for c in fit],
+            "choose": [_clip_spec(c) for c in choose],
+        },
         "work_dir": str(work),
         "save_checkpoint": str(work / "checkpoint") if not Path(checkpoint).is_dir() else None,
         "result_out": str(staging / RESULT_NAME),
@@ -1111,6 +1369,15 @@ def _run(
     _install(request, result, events, folder, staging, checkpoint)
 
 
+def _clip_spec(clip: stt_dataset.Clip) -> dict[str, Any]:
+    return {
+        "audio": str(clip.audio),
+        "sha256": clip.sha256,
+        "completion": clip.text,
+        "language": clip.language,
+    }
+
+
 def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
     name = SIGNATURE_CHECK.format(precision=precision)
     want = {
@@ -1150,18 +1417,32 @@ def _int8_problem(info: Mapping[str, Any]) -> str | None:
     expected, found = info.get("int8_expected"), info.get("int8_found")
     if not isinstance(expected, int) or found != expected:
         return (
-            f"{found} int8 fully connected weights in the file where the encoder and the output "
-            f"projection are {expected}"
+            f"{found} int8 fully connected weights in the file where the encoder's are {expected}"
+        )
+    return None
+
+
+def _table_problem(info: Mapping[str, Any]) -> str | None:
+    """Why the file's embedding table is not one int4 block-32 tensor shared with the output
+    projection."""
+    tables = info.get("tables")
+    if not isinstance(tables, list) or len(tables) != 1:
+        return f"{tables!r} embedding tables in the file where the decoder has one"
+    if not (tables[0].get("int4_block32") and tables[0].get("shared")):
+        return (
+            f"the embedding table {tables[0].get('tensor')} is not int4 block-32 in the output "
+            "projection's buffer"
         )
     return None
 
 
 def _int4_check(info: Mapping[str, Any]) -> Check:
     int8 = _int8_problem(info)
+    table = _table_problem(info)
     if info.get("method") != "gptq":
         other = (info.get("match") or {}).get("not_int4_block32")
-        if int8 or other:
-            problems = [p for p in (int8, other and f"not_int4_block32 {other}") if p]
+        if int8 or other or table:
+            problems = [p for p in (int8, other and f"not_int4_block32 {other}", table) if p]
             return Check.failed(
                 INT4_CHECK,
                 "the file's weights are not the int4 recipe's: " + "; ".join(problems),
@@ -1181,8 +1462,7 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         for key in ("unmatched", "absent", "not_int4_block32")
         if match.get(key)
     ]
-    if int8:
-        problems.append(int8)
+    problems += [p for p in (int8, table) if p]
     if info.get("unreached"):
         problems.append(
             f"no calibration clip reached {info['unreached']}, so GPTQ had no Hessian for them"
@@ -1193,13 +1473,27 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
             "the file's int4 weights are not the ones GPTQ wrote: " + "; ".join(problems),
             observed=dict(info),
         )
-    return Check.passed(
+    tuning = info.get("tuning") or {}
+    if tuning.get("tuned"):
+        how = (
+            f"GPTQ wrote from {info.get('clips')} calibration clips and the tuning moved "
+            f"(held-back KL {tuning.get('kl_before', float('nan')):.4g} -> "
+            f"{tuning.get('kl_kept', float('nan')):.4g})"
+        )
+    else:
+        how = f"GPTQ wrote from {info.get('clips')} calibration clips"
+    check = Check.passed(
         INT4_CHECK,
         f"every one of the {match.get('pairs')} int4 fully connected weights in the file equals "
-        f"the one GPTQ wrote from {info.get('clips')} calibration clips, and the "
-        f"{info.get('int8_found')} of the encoder and the output projection are int8",
+        f"the one {how}; the embedding table is the output projection's int4 tensor, and the "
+        f"{info.get('int8_found')} of the encoder are int8",
         observed=dict(info),
     )
+    if not tuning.get("tuned"):
+        check = dataclasses.replace(
+            check, caveat=f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}"
+        )
+    return check
 
 
 def _drained(exc: subprocess.TimeoutExpired) -> str:
@@ -1255,7 +1549,7 @@ def _install(
             "recipe": recipe_name(
                 precision, gptq=bool((result.calibration or {}).get("clips")), fp16_table=table
             ),
-            "storage": FP16_TABLES[table]["storage"]
+            "storage": FP16_TABLES[str(table)]["storage"]
             if precision == "fp16" and table in FP16_TABLES
             else STORAGE[precision],
         }
