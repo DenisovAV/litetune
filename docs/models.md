@@ -822,7 +822,9 @@ with a video:
   An application that passes `max_num_tokens` must pass at least 8192, since it replaces the
   bundle's on every backend, and on the GPU outside Apple platforms it must pass 8192.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run, its attention as
-  onnxruntime's MultiHeadAttention, which keeps no score matrix for the pictures of a run, and
+  onnxruntime's MultiHeadAttention, which onnxruntime's CPU provider runs in fp32 without a
+  score matrix for the pictures of a run where the CPU reports the size of its L2 cache and
+  `ORT_DISABLE_FLASH_ATTENTION` is not set, and
   checks it on 64, recording the script's peak RSS around that run
   ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)). The
   GPTQ of `--recipe int4` refuses rows with a video for a checkpoint

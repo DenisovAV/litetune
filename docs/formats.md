@@ -552,8 +552,12 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   exported for up to 64 pictures in one run, where InternVL3-1B's takes 16, since
   onnxruntime-genai runs every picture of a prompt through it at once and a video of the
   checkpoint's recipe gives up to 64 frames. Its attention is onnxruntime's
-  `com.microsoft.MultiHeadAttention`, one node a layer, which onnxruntime's CPU provider runs
-  without a score matrix for each picture and the WebGPU plugin runs on the GPU; a graph whose
+  `com.microsoft.MultiHeadAttention`, one node a layer, which the WebGPU plugin runs on the GPU
+  and onnxruntime 1.32.0's CPU provider in fp32, as a CPU folder's is, in blocks, without a
+  score matrix for each picture, where the CPU reports the size of its L2 cache and
+  `ORT_DISABLE_FLASH_ATTENTION` is not set (`multihead_attention.cc:206-221`); otherwise it
+  holds one, pictures × 12 heads × 1024 × 1024 in fp32 for SmolVLM2, for each layer as it runs
+  (`attention_cpu_base.h:144-145`). A graph whose
   attention came out as Softmax is refused, since it holds every layer's scores for all the
   pictures of a run. `convert onnx` checks two different pictures in one batch against each
   alone, runs it once on 64, and records the rows and the script's peak memory in its report

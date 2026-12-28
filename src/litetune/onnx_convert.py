@@ -1991,7 +1991,8 @@ BATCH_FACTS: Final = (
 
 
 # What the parts' answer says of the vision graph's attention (`onnx_own_layout.attention_held`):
-# onnxruntime's MultiHeadAttention, which keeps no score matrix for the pictures of a run.
+# onnxruntime's MultiHeadAttention, which the CPU provider runs without a score matrix where it
+# takes its flash path (`onnx_own_layout.MHA_IMPLEMENTATION`'s note).
 VISION_ATTENTION_OP: Final = "com.microsoft.MultiHeadAttention"
 
 

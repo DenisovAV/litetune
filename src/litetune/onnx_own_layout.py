@@ -548,11 +548,15 @@ def picture_axis_held(graph, bound):
 # scores, [pictures, heads, 1024, 1024] in fp32, 48 MiB a picture for SmolVLM2's 12 heads, and
 # onnxruntime-genai runs the graph once over every frame of a video (`multi_modal.cpp:810-811`
 # at v0.20.0): a convert of SmolVLM2-500M with the eager graph went from a peak RSS of 6,226 MiB
-# to 16,561 MiB running it on 64 pictures (2026-12-27). MultiHeadAttention keeps no score
-# matrix: one SigLIP layer at SmolVLM2's size, 16 pictures, took 981 MiB beside the eager
-# graph's 2,403 on onnxruntime 1.32.0's CPU provider without its arena, and the WebGPU plugin
-# 0.6.0 runs it on the GPU (an M5 Pro Mac, 2026-12-28). The tower is switched to it after the
-# reference rows are read with eager attention, so the wrapper's rows are held to those.
+# to 16,561 MiB running it on 64 pictures (2026-12-27). onnxruntime 1.32.0's CPU kernel for
+# MultiHeadAttention keeps no score matrix where it takes its flash path: fp32, no mask, bias or
+# past input (the nodes here take only q, k and v), `ORT_DISABLE_FLASH_ATTENTION` unset and an
+# L2 cache size reported (`multihead_attention.cc:206-221`); otherwise it allocates
+# batch × heads × rows × rows (`attention_cpu_base.h:144-145`). One SigLIP layer at SmolVLM2's
+# size, 16 pictures, took 981 MiB beside the eager graph's 2,403 on that provider without its
+# arena, and the WebGPU plugin 0.6.0 runs it on the GPU (an M5 Pro Mac, 2026-12-28). The tower
+# is switched to it after the reference rows are read with eager attention, so the wrapper's
+# rows are held to those.
 MHA_IMPLEMENTATION = "litetune_mha"
 MHA_DOMAIN = "com.microsoft"
 _MHA_TABLE = []
