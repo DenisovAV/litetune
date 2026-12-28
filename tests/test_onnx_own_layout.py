@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -770,7 +771,7 @@ def test_convert_gives_internvl3s_parts_the_bound_pictures_always_had(monkeypatc
     assert "two pictures in one batch give each one's rows alone" in check.detail
     assert "as a video's frames are sent" not in check.detail
     assert check.observed["batch_vs_alone"] == 0.0
-    assert "batch_gap = batch_parity(run, patches.numpy(), second)" in PARTS_SOURCE
+    assert "batch_gap = batch_parity(run, patches.numpy(), second.numpy())" in PARTS_SOURCE
     assert PARTS_SOURCE.count("return vision_parts(spec, model, Vision().eval(),") == 2
 
 
@@ -836,7 +837,7 @@ def test_the_batch_parity_takes_two_different_pictures():
 
 def test_the_script_checks_the_batch_on_a_second_picture_and_runs_the_frames():
     # The source as it calls them in `vision_parts`.
-    assert "batch_gap = batch_parity(run, patches.numpy(), second)" in PARTS_SOURCE
+    assert "batch_gap = batch_parity(run, patches.numpy(), second.numpy())" in PARTS_SOURCE
     # On every layout a video spec names; `batch_problem` refuses an answer without its rows.
     assert "    if frames:\n        at_frames = max_frames_run(run, int(frames)" in PARTS_SOURCE
     for key in onnx_convert.BATCH_FACTS + ("batch_vs_alone",):
@@ -923,3 +924,35 @@ def test_the_registry_reads_whether_a_video_fits_the_vision_graph(monkeypatch):
     assert "lays out no vision graph of its own" in str(
         frames_problem(replace(spec, picture=gemma))
     )
+
+
+def _vision_graph(dim_param: str, dim_value: int) -> Any:
+    dim = types.SimpleNamespace(dim_param=dim_param, dim_value=dim_value)
+    other = types.SimpleNamespace(dim_param="", dim_value=1)
+
+    def given(name, first):
+        shape = types.SimpleNamespace(dim=[first, other])
+        return types.SimpleNamespace(
+            name=name, type=types.SimpleNamespace(tensor_type=types.SimpleNamespace(shape=shape)))
+
+    inputs = [given("spatial_shapes", other), given("pixel_values", dim)]
+    return types.SimpleNamespace(graph=types.SimpleNamespace(input=inputs))
+
+
+def test_the_parts_script_takes_a_vision_graph_whose_picture_axis_a_run_sets():
+    assert _parts_namespace()["picture_axis_held"](_vision_graph("num_images", 0), 16) is None
+
+
+def test_the_parts_script_refuses_a_vision_graph_fixed_to_one_picture():
+    # InternVL3-1B-hf's, exported on a one-picture example: pixel_values [1, 1024, 588].
+    with pytest.raises(ValueError, match=r"takes 1 picture\(s\) per run, not up to 16"):
+        _parts_namespace()["picture_axis_held"](_vision_graph("", 1), 16)
+
+
+def test_the_vision_graph_is_exported_on_two_different_pictures():
+    # torch.export fixes a dynamic axis whose example size is 1; the second picture is the
+    # one the batch parity takes.
+    assert ("wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)),"
+            in PARTS_SOURCE)
+    assert "second = to_patches(picture.flip(-1), grid, patch)\n" in PARTS_SOURCE
+    assert '    picture_axis_held(graph, int(spec["vision_batch"]))\n' in PARTS_SOURCE

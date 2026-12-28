@@ -504,6 +504,15 @@ def save_text(spec, text, model):
 
 # Check `wrapper` against `get_image_features` on `picture`, export it as vision.onnx, check
 # the graph against it, and write the embedding table and parts.json.
+def picture_axis_held(graph, bound):
+    "vision.onnx's `pixel_values` with a picture axis a run sets, not one the export fixed."
+    (axis,) = [i.type.tensor_type.shape.dim[0] for i in graph.graph.input
+               if i.name == "pixel_values"]
+    if not axis.dim_param:
+        raise ValueError("vision.onnx takes %d picture(s) per run, not up to %d: its picture "
+                         "axis came out fixed" % (axis.dim_value, bound))
+
+
 def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, text_gap):
     import numpy as np
     import onnx
@@ -533,20 +542,37 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
                        float((reference - wrapped).abs().max()) / scale)
     path = os.path.join(out, "vision.onnx")
     pictures = torch.export.Dim("num_images", max=int(spec["vision_batch"]))
+    # Another picture of the same kind: the first mirrored, which random pixels are not.
+    second = to_patches(picture.flip(-1), grid, patch)
+    # Exported on two pictures, not one: torch.export specializes a dynamic axis whose example
+    # size is 1, and `torch.onnx.export` then writes the graph for one picture only
+    # (InternVL3-1B-hf's wrapper on a one-picture example, torch.export.export: "You marked
+    # num_images as dynamic but your code specialized it to be a constant (1)").
     torch.onnx.export(
-        wrapper, (patches, mask, shapes), path,
+        wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)), path,
         input_names=["pixel_values", "pixel_attention_mask", "spatial_shapes"],
         output_names=["image_features"],
         dynamic_shapes=({0: pictures}, {0: pictures}, {0: pictures}),
         dynamo=True, opset_version=21, external_data=False)
     graph = onnx.load(path)
     names = [i.name for i in graph.graph.input]
+    picture_axis_held(graph, int(spec["vision_batch"]))
     # The runtime's LFM2-VL processor hands these two whatever the picture; the graph takes
-    # them unused (lfm2_vl_image_processor.cpp:65-85 at v0.20.0).
+    # them unused (lfm2_vl_image_processor.cpp:65-85 at v0.20.0). An input the wrapper does not
+    # read keeps the exporter's example shape rather than `pictures` (InternVL3-1B's
+    # `spatial_shapes` came out [1, 2], and two pictures in one run were refused: "Got invalid
+    # dimensions for input: spatial_shapes ... index: 0 Got: 2 Expected: 1", convert onnx of
+    # OpenGVLab/InternVL3-1B-hf at 014c0583, 2026-12-28), so one no node reads is declared
+    # with the picture axis too.
+    read = {name for node in graph.graph.node for name in node.input}
     for name, shape in (("pixel_attention_mask", ["num_images", grid * grid]),
                         ("spatial_shapes", ["num_images", 2])):
         if name not in names:
             graph.graph.input.append(helper.make_tensor_value_info(name, TensorProto.INT64, shape))
+        elif name not in read:
+            (given,) = [i for i in graph.graph.input if i.name == name]
+            given.CopyFrom(helper.make_tensor_value_info(
+                name, given.type.tensor_type.elem_type, shape))
     stripped(graph)
     onnx.save(graph, path)
     session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
@@ -556,9 +582,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     graph_gap = held("vision.onnx's rows and the wrapper's",
                      float(np.abs(graph_rows - wrapped.numpy()).max()) / scale)
     run = graph_run(session, grid)
-    # Another picture of the same kind: the first mirrored, which random pixels are not.
-    second = to_patches(picture.flip(-1), grid, patch).numpy()
-    batch_gap = batch_parity(run, patches.numpy(), second)
+    batch_gap = batch_parity(run, patches.numpy(), second.numpy())
     frames = spec.get("max_frames")
     at_frames = {"vision_rows_at_max_frames": None, "peak_rss_mb_before_max_frames": None,
                  "vision_peak_rss_mb_at_max_frames": None}
