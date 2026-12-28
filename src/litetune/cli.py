@@ -4029,6 +4029,17 @@ def _bundle(args: argparse.Namespace) -> int:
         raise BundleInputError(str(exc)) from exc
     except ContractError as exc:
         raise BundleInputError(f"{args.train_metrics}: {exc}") from exc
+    if video is None and _measured_video(manifest):
+        raise BundleInputError(
+            f"{args.verify_manifest} measured rows with a video (harness.pictures.video), and "
+            + (
+                "no --train-metrics gives the training record"
+                if args.train_metrics is None
+                else f"{args.train_metrics} records no training on video"
+            )
+            + ": the contract's video block, how an application samples and sends the frames, "
+            "is read from that record, and a bundle without it would not say"
+        )
     contract = Contract(
         prompt_mode=prompt_mode,
         wire_convention=(WireConvention(args.wire_convention) if args.wire_convention else None),
@@ -4172,6 +4183,13 @@ def _decision_payload(manifest: dict[str, Any]) -> dict[str, Any] | None:
                 "(`prepare --calibration-size`) can let one be certified; run verify again"
             )
     return payload
+
+
+def _measured_video(manifest: Any) -> bool:
+    "Whether a verify manifest records rows with a video (`PictureInputs.as_dict`'s `video`)."
+    harness = manifest.get("harness") if isinstance(manifest, Mapping) else None
+    pictures = harness.get("pictures") if isinstance(harness, Mapping) else None
+    return isinstance(pictures, Mapping) and pictures.get("video") is not None
 
 
 def _check_decision(

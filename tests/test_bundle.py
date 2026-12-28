@@ -2267,3 +2267,46 @@ def test_bundle_refuses_a_video_record_of_another_recipe(tmp_path, capsys):
     assert code == cli.EXIT_CODES[cli.Status.ERROR]
     assert "metrics.json" in capsys.readouterr().err
     assert not (tmp_path / "bundle" / CONTRACT_NAME).exists()
+
+
+def _video_verify_manifest(tmp_path, video) -> str:
+    measured = {"sha256": hashlib.sha256((tmp_path / "model.litertlm").read_bytes()).hexdigest()}
+    path = tmp_path / "verify.json"
+    pictures = {"vision_tokens": 64, "video": video}
+    path.write_text(
+        json.dumps({"model": measured, "status": "passed", "harness": {"pictures": pictures}}),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "metrics", [None, {"images": {"model": SMOLVLM2}}], ids=["no-record", "pictures-only"]
+)
+def test_bundle_refuses_a_verify_of_video_rows_without_the_video_record(
+    tmp_path, metrics, capsys
+):
+    """The video block is read from the training record: a bundle whose verify measured rows
+    with a video, given no record of that training, would leave it out and say nothing."""
+    from litetune import cli
+
+    argv = _video_bundle_argv(tmp_path)
+    extra = () if metrics is None else ("--train-metrics", _metrics(tmp_path, **metrics))
+    manifest = _video_verify_manifest(tmp_path, {"recipe": "smolvlm2-video/1", "rows": 3})
+    code = cli.main([*argv, "--verify-manifest", manifest, *extra])
+    assert code == cli.EXIT_CODES[cli.Status.ERROR]
+    err = capsys.readouterr().err
+    assert "measured rows with a video (harness.pictures.video)" in err
+    said = "no --train-metrics gives" if metrics is None else "records no training on video"
+    assert said in err
+    assert not (tmp_path / "bundle" / CONTRACT_NAME).exists()
+
+
+def test_bundle_takes_a_verify_of_picture_rows_without_a_video_record(tmp_path):
+    from litetune.cli import main
+
+    argv = _video_bundle_argv(tmp_path)
+    manifest = _video_verify_manifest(tmp_path, None)
+    main([*argv, "--verify-manifest", manifest])
+    contract = json.loads((tmp_path / "bundle" / CONTRACT_NAME).read_text(encoding="utf-8"))
+    assert "video" not in contract
