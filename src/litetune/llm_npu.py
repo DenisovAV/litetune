@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from litetune import envs, inputs, models
+from litetune import envs, inputs, llm_video, models
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import NPU_SOCS, host_problem
 from litetune.events import EventStream
@@ -850,6 +850,17 @@ def run_llm_npu_export(
     except LlmNpuError as exc:
         grade = _failed if exc.cause == "data" else _cannot
         return grade(result, events, NPU_DATA_CHECK, str(exc))
+    # A text bundle's calibration renders a row's prompt and completion alone: a row with a
+    # video would calibrate it on the text of a turn the model is never given that way.
+    videos = llm_video.video_rows_in(request.calibration_data)
+    if videos:
+        return _failed(
+            result,
+            events,
+            NPU_DATA_CHECK,
+            f"--calibration-data {request.calibration_data}: "
+            + llm_video.unseen_videos(str(result.identity), videos, "calibrate it on"),
+        )
     taken = [dir_for(request.output_dir, soc) for soc in request.socs]
     taken.append(request.output_dir / RUN_REPORT_NAME)
     for path in taken:
