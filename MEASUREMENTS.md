@@ -6791,8 +6791,10 @@ scores below the reference.
 
 The `webgpu-int8` folder's loss is resolved: its whole interval lies above zero. Every bundle
 read back holds a session to `max_num_tokens` 8192, and on the CPU and the Mac's GPU verify sent
-8192 and the runtime reported it. The ONNX vision graph's run over 64 frames raised the export script's peak
-RSS from 6,226.0 MiB to 16,560.8 MiB.
+8192 and the runtime reported it. The ONNX folders above were built with the vision graph's
+attention written eager, a MatMul and a Softmax a layer, as `convert onnx` wrote it then; its
+run over 64 frames raised the export script's peak RSS from 6,226.0 MiB to 16,560.8 MiB.
+`convert onnx` now writes that attention as onnxruntime's MultiHeadAttention.
 
 ## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips
 

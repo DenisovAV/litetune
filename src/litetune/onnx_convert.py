@@ -1990,6 +1990,32 @@ BATCH_FACTS: Final = (
 )
 
 
+# What the parts' answer says of the vision graph's attention (`onnx_own_layout.attention_held`):
+# onnxruntime's MultiHeadAttention, which keeps no score matrix for the pictures of a run.
+VISION_ATTENTION_OP: Final = "com.microsoft.MultiHeadAttention"
+
+
+def attention_problem(got: Mapping[str, Any]) -> str | None:
+    """Why the parts' answer does not show `vision.onnx`'s attention as `VISION_ATTENTION_OP`
+    nodes, or None. Eager attention holds every layer's scores for all the pictures of a run,
+    and onnxruntime-genai runs the graph once over a video's frames."""
+    told = got.get("vision_attention")
+    nodes = told.get("nodes") if isinstance(told, Mapping) else None
+    if (
+        not isinstance(told, Mapping)
+        or told.get("op") != VISION_ATTENTION_OP
+        or not isinstance(nodes, int)
+        or isinstance(nodes, bool)
+        or nodes < 1
+    ):
+        return (
+            f"{VISION_GRAPH}'s attention is said to be {told!r}, not {VISION_ATTENTION_OP} "
+            "nodes: attention written eager holds every layer's scores for all the pictures "
+            "of a run"
+        )
+    return None
+
+
 def batch_problem(got: Mapping[str, Any], layout: OwnLayout) -> str | None:
     """Why the parts' answer does not show `vision.onnx` taking what the layout needs in one run,
     or None: the bound it was exported for is not `VISION_BATCH`'s for the family, and for a
@@ -2085,7 +2111,7 @@ def _own_parts(
         )
         return False
     facts = {k: got.get(k) for k in BATCH_FACTS}
-    problem = batch_problem(got, layout)
+    problem = attention_problem(got) or batch_problem(got, layout)
     if problem is not None:
         _add(
             result.checks,
@@ -2121,10 +2147,12 @@ def _own_parts(
             f"get_image_features and {got['graph_vs_wrapper']:.2g} from the module it was "
             "exported from, on one random picture, and two pictures in one batch give each "
             f"one's rows alone, in order, to {got['batch_vs_alone']:.2g}; it is exported for up "
-            f"to {facts['vision_batch']} pictures in one run{at_frames}; the text decoder saved "
+            f"to {facts['vision_batch']} pictures in one run, its attention "
+            f"{got['vision_attention']['nodes']} {VISION_ATTENTION_OP} nodes{at_frames}; the "
+            "text decoder saved "
             f"for the builder gives logits {got['text_decoder_vs_checkpoint']:.2g} of their "
             "largest from the checkpoint's on one prompt",
-            observed={**gaps, **facts},
+            observed={**gaps, **facts, "vision_attention": got["vision_attention"]},
         ),
     )
     return True

@@ -412,6 +412,7 @@ class FakeOwnRun(FakeRun):
                     "graph_vs_wrapper": 1e-6,
                     "text_decoder_vs_checkpoint": 0.0,
                     "batch_vs_alone": 0.0,
+                    "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 12},
                     # The bound and the frames the script was told, as the real one records them.
                     "vision_batch": spec.get("vision_batch"),
                     "max_frames": frames,
@@ -523,7 +524,79 @@ def test_the_parts_agreement_is_observed_all_three(own_run, tmp_path):
         "vision_rows_at_max_frames": 64 * 64,
         "peak_rss_mb_before_max_frames": 2048.0,
         "vision_peak_rss_mb_at_max_frames": 5120.5,
+        "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 12},
     }
+    assert "its attention 12 com.microsoft.MultiHeadAttention nodes;" in check.detail
+
+
+@pytest.mark.parametrize(
+    "told",
+    [
+        None,
+        "com.microsoft.MultiHeadAttention",
+        {"op": "Softmax", "nodes": 12},
+        {"op": "com.microsoft.Attention", "nodes": 12},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": 0},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": True},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": "12"},
+        {"op": "com.microsoft.MultiHeadAttention"},
+    ],
+    ids=["none", "not-an-object", "eager", "attention", "no-node", "bool", "str", "no-count"],
+)
+def test_parts_whose_vision_attention_is_not_multi_head_attention_build_nothing(
+    own_run, tmp_path, told
+):
+    # Eager attention holds every layer's scores for all the pictures of a run, and the
+    # runtime runs the graph once over a video's frames.
+    own_run.gaps = {"vision_attention": told}
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    said = _detail_of(result, "onnx own layout")
+    assert said.startswith(f"vision.onnx's attention is said to be {told!r}, not "), said
+    assert own_run.builds == []
+
+
+def _graph(*ops: tuple[str, str]) -> Any:
+    import types
+
+    nodes = [types.SimpleNamespace(domain=domain, op_type=op) for domain, op in ops]
+    return types.SimpleNamespace(graph=types.SimpleNamespace(node=nodes))
+
+
+MHA = ("com.microsoft", "MultiHeadAttention")
+
+
+def test_the_parts_script_counts_the_vision_graphs_multi_head_attention():
+    held = _parts_namespace()["attention_held"]
+    assert held(_graph(("", "MatMul"), MHA, ("", "Add"), MHA)) == 2
+
+
+@pytest.mark.parametrize(
+    "ops",
+    [
+        (("", "MatMul"), ("", "Softmax"), ("", "MatMul")),
+        (MHA, ("", "Softmax")),
+        (("", "MatMul"), ("", "Add")),
+        (("", "MultiHeadAttention"),),
+        (("com.microsoft", "Attention"),),
+    ],
+    ids=["eager", "one-layer-eager", "none", "default-domain", "packed-attention"],
+)
+def test_the_parts_script_refuses_a_vision_graph_whose_attention_is_eager(ops):
+    with pytest.raises(ValueError, match="its attention was written eager"):
+        _parts_namespace()["attention_held"](_graph(*ops))
+
+
+def test_the_tower_is_switched_after_its_reference_rows_and_exported_with_the_table():
+    # The wrapper's rows are held to get_image_features' read with eager attention.
+    reference = PARTS_SOURCE.index("        reference = pooled.reshape(-1, hidden)\n")
+    switch = PARTS_SOURCE.index(
+        "        cfg.vision_config._attn_implementation = MHA_IMPLEMENTATION\n"
+    )
+    wrapped = PARTS_SOURCE.index("        wrapped = wrapper(patches, mask, shapes)\n")
+    assert reference < switch < wrapped
+    assert "external_data=False, custom_translation_table=table)" in PARTS_SOURCE
+    assert "    attention_nodes = attention_held(graph)\n" in PARTS_SOURCE
 
 
 def test_the_parts_go_into_a_folder_no_other_run_has(own_run, tmp_path, monkeypatch):
@@ -745,6 +818,7 @@ def test_convert_gives_internvl3s_parts_the_bound_pictures_always_had(monkeypatc
         "graph_vs_wrapper": 1e-6,
         "text_decoder_vs_checkpoint": 0.0,
         "batch_vs_alone": 0.0,
+        "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 24},
         "tokens_per_picture": rows,
         "vision_batch": 16,
         "max_frames": None,
@@ -768,7 +842,10 @@ def test_convert_gives_internvl3s_parts_the_bound_pictures_always_had(monkeypatc
     assert (spec["vision_batch"], spec["max_frames"]) == (16, None)
     (check,) = result.checks.checks
     assert check.outcome is Outcome.PASSED
-    assert "exported for up to 16 pictures in one run;" in check.detail
+    assert (
+        "exported for up to 16 pictures in one run, its attention 24 "
+        "com.microsoft.MultiHeadAttention nodes;" in check.detail
+    )
     assert "two pictures in one batch give each one's rows alone" in check.detail
     assert "as a video's frames are sent" not in check.detail
     assert check.observed["batch_vs_alone"] == 0.0

@@ -6,7 +6,8 @@ folder's layout and declares it `model.type: "lfm2_vl"`, so that the runtime's s
 processor and pipeline run it, and nothing upstream changes. For SmolVLM2-500M:
 
 - `vision.onnx`: the checkpoint's vision tower and connector by `torch.onnx` (dynamo, opset 21,
-  fp32 at every recipe). It takes the patches the runtime's processor writes,
+  fp32 at every recipe), its attention as onnxruntime's MultiHeadAttention
+  (`multi_head_attention`). It takes the patches the runtime's processor writes,
   `[pictures, 1024, 768]`, rebuilds the picture from them and gives 64 rows of 960 for each;
 - `embeddings.onnx`: the token embedding table and a masked scatter of those rows into the
   placeholder's positions, the graph the builder writes for LFM2-VL
@@ -542,6 +543,99 @@ def picture_axis_held(graph, bound):
                          "axis came out fixed" % (axis.dim_value, bound))
 
 
+# The vision tower's attention as onnxruntime's MultiHeadAttention (com.microsoft), not the
+# MatMul, Softmax and MatMul torch.onnx writes of the eager one. Eager, every layer holds its
+# scores, [pictures, heads, 1024, 1024] in fp32, 48 MiB a picture for SmolVLM2's 12 heads, and
+# onnxruntime-genai runs the graph once over every frame of a video (`multi_modal.cpp:810-811`
+# at v0.20.0): a convert of SmolVLM2-500M with the eager graph went from a peak RSS of 6,226 MiB
+# to 16,561 MiB running it on 64 pictures (2026-12-27). MultiHeadAttention keeps no score
+# matrix: one SigLIP layer at SmolVLM2's size, 16 pictures, took 981 MiB beside the eager
+# graph's 2,403 on onnxruntime 1.32.0's CPU provider without its arena, and the WebGPU plugin
+# 0.6.0 runs it on the GPU (an M5 Pro Mac, 2026-12-28). The tower is switched to it after the
+# reference rows are read with eager attention, so the wrapper's rows are held to those.
+MHA_IMPLEMENTATION = "litetune_mha"
+MHA_DOMAIN = "com.microsoft"
+_MHA_TABLE = []
+
+
+def multi_head_attention():
+    "Register the attention implementation the tower is switched to, once per process, and "
+    "give torch.onnx's translation table for it: a custom op whose eager body is PyTorch's "
+    "scaled dot-product attention and whose graph is one MultiHeadAttention node. onnx has no "
+    "schema for onnxruntime's contrib operators, so the one onnxscript needs is registered "
+    "(the operator's inputs and attributes, onnxruntime's docs/ContribOperators.md)."
+    if _MHA_TABLE:
+        return _MHA_TABLE[0]
+    import onnxscript
+    import torch
+    from onnx import defs
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+    @torch.library.custom_op("litetune::multi_head_attention", mutates_args=())
+    def attend(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, num_heads: int,
+               scale: float) -> torch.Tensor:
+        b, s, e = query.shape
+
+        def split(t):
+            return t.reshape(b, s, num_heads, e // num_heads).transpose(1, 2)
+
+        out = torch.nn.functional.scaled_dot_product_attention(
+            split(query), split(key), split(value), scale=scale)
+        return out.transpose(1, 2).reshape(b, s, e)
+
+    @attend.register_fake
+    def _(query, key, value, num_heads, scale):
+        return torch.empty_like(query)
+
+    def attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0,
+                  **kwargs):
+        # The wrappers give every patch of a full picture and no mask, as the runtime's
+        # processor gives the graph; a mask here would be one the graph does not apply.
+        if attention_mask is not None:
+            raise ValueError("the vision tower was given an attention mask, which the graph's "
+                             "MultiHeadAttention would not apply")
+        b, h, s, d = query.shape
+
+        def flat(t):
+            return t.transpose(1, 2).reshape(b, s, h * d)
+
+        out = attend(flat(query), flat(key), flat(value), h, float(scaling))
+        return out.reshape(b, s, h, d), None
+
+    AttentionInterface.register(MHA_IMPLEMENTATION, attention)
+    AttentionMaskInterface.register(MHA_IMPLEMENTATION, sdpa_mask)
+    given = defs.OpSchema.FormalParameter
+    if not defs.has("MultiHeadAttention", MHA_DOMAIN):
+        defs.register_schema(defs.OpSchema(
+            "MultiHeadAttention", MHA_DOMAIN, 1,
+            inputs=[given("query", "T"), given("key", "T"), given("value", "T")],
+            outputs=[given("output", "T")],
+            type_constraints=[("T", ["tensor(float)", "tensor(float16)"], "")],
+            attributes=[defs.OpSchema.Attribute("num_heads", defs.OpSchema.AttrType.INT, ""),
+                        defs.OpSchema.Attribute("scale", defs.OpSchema.AttrType.FLOAT, "")]))
+    contrib = onnxscript.values.Opset(MHA_DOMAIN, 1)
+
+    def to_onnx(query, key, value, num_heads: int, scale: float):
+        return contrib.MultiHeadAttention(query, key, value, num_heads=num_heads, scale=scale)
+
+    _MHA_TABLE.append({torch.ops.litetune.multi_head_attention.default: to_onnx})
+    return _MHA_TABLE[0]
+
+
+def attention_held(graph):
+    "The number of MultiHeadAttention nodes in vision.onnx; refuses a graph with a Softmax "
+    "left, which is attention torch.onnx wrote eager, or with no MultiHeadAttention at all."
+    ops = [(node.domain, node.op_type) for node in graph.graph.node]
+    eager = sum(1 for _, op in ops if op == "Softmax")
+    fused = sum(1 for op in ops if op == (MHA_DOMAIN, "MultiHeadAttention"))
+    if eager or not fused:
+        raise ValueError("vision.onnx has %d Softmax and %d MultiHeadAttention nodes: its "
+                         "attention was written eager, holding every layer's scores"
+                         % (eager, fused))
+    return fused
+
+
 def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, text_gap):
     import numpy as np
     import onnx
@@ -565,6 +659,8 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         if isinstance(pooled, (list, tuple)):
             pooled = torch.cat(list(pooled))
         reference = pooled.reshape(-1, hidden)
+        table = multi_head_attention()
+        cfg.vision_config._attn_implementation = MHA_IMPLEMENTATION
         wrapped = wrapper(patches, mask, shapes)
     scale = float(wrapped.abs().max()) or 1.0
     wrapper_gap = held("the vision wrapper's rows and get_image_features'",
@@ -582,10 +678,11 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         input_names=["pixel_values", "pixel_attention_mask", "spatial_shapes"],
         output_names=["image_features"],
         dynamic_shapes=({0: pictures}, {0: pictures}, {0: pictures}),
-        dynamo=True, opset_version=21, external_data=False)
+        dynamo=True, opset_version=21, external_data=False, custom_translation_table=table)
     graph = onnx.load(path)
     names = [i.name for i in graph.graph.input]
     picture_axis_held(graph, int(spec["vision_batch"]))
+    attention_nodes = attention_held(graph)
     # The runtime's LFM2-VL processor hands these two whatever the picture; the graph takes
     # them unused (lfm2_vl_image_processor.cpp:348-353 at v0.20.0). An input the wrapper does not
     # read keeps the exporter's example shape rather than `pictures` (InternVL3-1B's
@@ -630,6 +727,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         "graph_vs_wrapper": graph_gap,
         "text_decoder_vs_checkpoint": text_gap,
         "batch_vs_alone": batch_gap,
+        "vision_attention": {"op": "%s.MultiHeadAttention" % MHA_DOMAIN, "nodes": attention_nodes},
         "vision_batch": int(spec["vision_batch"]),
         "max_frames": int(frames) if frames else None,
         **at_frames,
