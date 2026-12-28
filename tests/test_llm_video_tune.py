@@ -513,3 +513,40 @@ def test_a_qwen_3_5_checkpoint_is_refused_with_the_tables_reason_through_its_rec
     assert refused.outcome is Outcome.FAILED
     assert llm_video.VIDEO_NOT_BUILT["qwen-3.5"] in refused.detail
     assert trainer.configs == []
+
+
+def _video_record(**frames: object) -> dict[str, object]:
+    """The `video` record tune writes for SmolVLM2, its frames changed by `frames`."""
+    return {
+        **llm_video.script_spec(llm_video.SMOLVLM2_500M_VIDEO),
+        "frames": {"min": 1, "max": 64, "rows": 1, **frames},
+    }
+
+
+def test_a_record_of_one_to_max_frames_over_one_row_is_taken():
+    assert llm_video.record_problem(_video_record(), llm_video.SMOLVLM2_500M_VIDEO) is None
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        {"min": 0},
+        {"max": 65},
+        {"min": 5, "max": 4},
+        {"rows": 0},
+        {"min": True},
+        {"max": 64.0},
+        {"rows": -1},
+    ],
+    ids=["no-frame", "past-max", "min-past-max", "no-row", "bool", "float", "negative"],
+)
+def test_a_record_of_frames_out_of_bounds_is_refused(frames):
+    problem = llm_video.record_problem(_video_record(**frames), llm_video.SMOLVLM2_500M_VIDEO)
+    assert problem is not None and problem.startswith("'video.frames' is "), problem
+
+
+def test_a_record_without_frames_is_refused():
+    record = _video_record()
+    del record["frames"]
+    problem = llm_video.record_problem(record, llm_video.SMOLVLM2_500M_VIDEO)
+    assert "gives the min, max and rows of the run" in str(problem)
