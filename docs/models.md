@@ -817,7 +817,8 @@ with a video:
   The run's record says which recipe its frames came from; `verify`, the GPTQ of
   `--recipe int4` and `bundle` hold the checkpoint to it.
 - **convert litertlm** builds every SmolVLM2 bundle, text-only ones too, with a cache of 8192
-  tokens, refuses a `--cache_length` of the caller's own, and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
+  tokens, refuses a `--cache_length`, `--cache_lengths` or `--llm_metadata_max_num_tokens_override`
+  of the caller's own, and reads it back from the metadata and the graphs' KV cache ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
   An application that passes `max_num_tokens` must pass at least 8192, since it replaces the
   bundle's on every backend, and on the GPU outside Apple platforms it must pass 8192.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run, its attention as

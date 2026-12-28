@@ -84,8 +84,11 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips));
 - for every SmolVLM2-500M checkpoint, text-only ones too, a cache of 8192 tokens
   (`--cache_length=8192`) where litetune's export otherwise gives 4096, read back from the bundle's
-  metadata (`max_num_tokens`) and refused when it differs; a `--cache_length` of the caller's own
-  is refused before the export. The checkpoint takes video, an
+  metadata (`max_num_tokens`) and from every signature's KV cache in its graph, and refused when
+  either differs; a `--cache_length`, `--cache_lengths` or
+  `--llm_metadata_max_num_tokens_override` of the caller's own is refused before the export,
+  since the graphs are built for `--cache_lengths` where it is set and the metadata says
+  `--cache_length` or the override. The checkpoint takes video, an
   application can send a bundle anything its checkpoint takes, and its own recipe gives up to
   64 frames of 64 soft tokens and three markers each, 4,288 tokens before any text; 8192 is
   its `text_config.max_position_embeddings`. The KV cache doubles with it: 2 × 32 layers × 5

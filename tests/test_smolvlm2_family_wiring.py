@@ -226,6 +226,17 @@ def test_every_smolvlm2_export_carries_the_video_specs_cache(tmp_path, vision_bu
         # Its own value too: `convert litertlm` sets it.
         "--cache_length=8192",
         "--cache_length='8192'",
+        # What the graphs are built for where it is set, whatever --cache_length says
+        # (litert-torch 0.11.1 `export_lib.py:1091-1093`): a bundle whose metadata says 8192
+        # over a KV cache of 4096.
+        "--cache_lengths=4096",
+        "--cache-lengths=4096",
+        "--cache_lengths=4096,8192",
+        "--cache_lengths=8192",
+        # The metadata's max_num_tokens where it is not 0 (`litert_lm_builder.py:546-550`).
+        "--llm_metadata_max_num_tokens_override=4096",
+        "--llm_metadata_max_num_tokens_override=8192",
+        "--llm_metadata_max_num_tokens_override=0",
     ],
 )
 def test_a_callers_cache_length_is_refused_before_the_export(tmp_path, flag):
@@ -240,9 +251,11 @@ def test_a_callers_cache_length_is_refused_before_the_export(tmp_path, flag):
                 extra_flags=(flag,),
             )
         said = str(refused.value)
-        assert f"litetune refuses {flag}: `convert litertlm` sets --cache_length for " in said
+        assert f"litetune refuses {flag}: `convert litertlm` sets the cache for smolvlm2 " in said
         assert "every bundle of it is built for 8192 tokens" in said
-        assert said.endswith("Leave --cache_length out"), said
+        assert said.endswith(
+            "Leave --cache_length, --cache_lengths, --llm_metadata_max_num_tokens_override out"
+        ), said
 
 
 def test_a_checkpoint_named_by_base_model_alone_is_held_to_its_familys_cache(tmp_path):
@@ -255,7 +268,7 @@ def test_a_checkpoint_named_by_base_model_alone_is_held_to_its_familys_cache(tmp
         json.dumps({"model_type": "smolvlm", "architectures": ["SmolVLMForConditionalGeneration"]}),
         encoding="utf-8",
     )
-    with pytest.raises(models.FlagRefused, match="sets --cache_length for smolvlm2 itself"):
+    with pytest.raises(models.FlagRefused, match="sets the cache for smolvlm2 itself"):
         export.ExportRequest(
             model=str(model),
             base_model=SMOL,
@@ -265,16 +278,24 @@ def test_a_checkpoint_named_by_base_model_alone_is_held_to_its_familys_cache(tmp
         )
 
 
-def test_another_familys_cache_length_is_still_the_callers(tmp_path):
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--cache_length=2048",
+        "--cache_lengths=2048",
+        "--llm_metadata_max_num_tokens_override=2048",
+    ],
+)
+def test_another_familys_cache_flags_are_still_the_callers(tmp_path, flag):
     from litetune import export
 
     request = export.ExportRequest(
         model="OpenGVLab/InternVL3-1B-hf",
         output_dir=tmp_path / "o",
         recipes=("dynamic_wi8_afp32",),
-        extra_flags=("--cache_length=2048",),
+        extra_flags=(flag,),
     )
-    assert "--cache_length=2048" in request.argv("dynamic_wi8_afp32")
+    assert flag in request.argv("dynamic_wi8_afp32")
 
 
 def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle):  # noqa: F811
@@ -286,11 +307,137 @@ def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle): 
     assert vision_bundle.max_num_tokens[artifact] == 8192
     # The cache it read back, in the report, not only a refusal when it is another.
     assert exported.check.observed["max_num_tokens"] == 8192
+    assert exported.check.observed["kv_cache_signatures"] == ["decode", "prefill_128"]
+    # Rebuilt with the GPU key: its graphs read again were the original's.
+    assert exported.gpu_activation == "fp32" and exported.gpu_activation_note is None, (
+        exported.gpu_activation_note
+    )
     assert (
-        "; read back, it holds a session to max_num_tokens 8192, what a video of "
+        "; read back, it holds a session to max_num_tokens 8192 and its graphs a KV cache of "
+        "as many tokens in each signature (decode, prefill_128), what a video of "
         "HuggingFaceTB/SmolVLM2-500M-Video-Instruct's recipe smolvlm2-video/1 "
         "(up to 64 frames) needs — produced, not verified"
     ) in exported.check.detail
+
+
+def test_smolvlm2s_repack_reads_the_graphs_kv_cache(tmp_path, vision_bundle):  # noqa: F811
+    from litetune.export import run_export
+
+    (exported,) = run_export(_export_request(tmp_path, _checkpoint(tmp_path))).exports
+    assert exported.ok, exported.check.detail
+    (spec,) = vision_bundle.repack_specs
+    assert spec["kv_cache"] is True
+
+
+def test_a_rebuild_that_would_change_the_graphs_kv_cache_is_refused(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+):
+    """The rebuilt bundle is read again, its KV cache too: one whose graphs are not the
+    original's is not put in its place, and the reading still describes the file left."""
+    from litetune.export import run_export
+
+    vision_bundle.kv_cache_rebuilt = [4096]
+    (exported,) = run_export(_export_request(tmp_path, _checkpoint(tmp_path))).exports
+    assert exported.ok, exported.check.detail
+    assert exported.gpu_activation is None
+    assert "the rebuild changed the bundle's chat template" in (exported.gpu_activation_note or "")
+    assert exported.check.observed["kv_cache_signatures"] == ["decode", "prefill_128"]
+
+
+@pytest.mark.parametrize(
+    ("built", "short"),
+    [
+        # What `--cache_lengths=4096` builds under the rule's --cache_length=8192, whose
+        # metadata says 8192 (litert-torch 0.11.1 `export_lib.py:1091-1093`).
+        ([4096], "decode's kv_cache_k_0 is [1, 5, 4096, 64]"),
+        # One signature of two: every signature is read, not only the first.
+        ([4096, 8192], "decode_4096's kv_cache_k_0 is [1, 5, 4096, 64]"),
+        ([8193], "decode's kv_cache_k_0 is [1, 5, 8193, 64]"),
+    ],
+)
+def test_a_bundle_whose_graphs_are_not_the_specs_cache_is_set_aside(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+    monkeypatch,
+    built,
+    short,
+):
+    """Its metadata is the spec's 8192, read back and passed: only its graphs say otherwise."""
+    import test_export
+
+    monkeypatch.setattr(test_export, "kv_cache_lengths_built", lambda flags: built)
+    detail = _refused(tmp_path)
+    (artifact,) = vision_bundle.max_num_tokens
+    assert vision_bundle.max_num_tokens[artifact] == 8192
+    assert "graphs hold a KV cache of other than 8192 tokens (" in detail, detail
+    assert short in detail, detail
+    assert "where its metadata says 8192" in detail
+
+
+def test_a_bundle_whose_value_cache_alone_is_another_length_is_set_aside(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+    monkeypatch,
+):
+    """A value's sequence axis is its last (`core/cache.py`, `v_ts_idx`): a key of 8192 does not
+    stand for it."""
+    signatures = {
+        key: {
+            "inputs": {
+                "kv_cache_k_0": [1, 5, 8192, 64],
+                "kv_cache_v_0": [1, 5, 64, 4096 if key == "decode" else 8192],
+            },
+            "outputs": {"logits": [1, 1, 8]},
+        }
+        for key in ("prefill_128", "decode")
+    }
+    vision_bundle.repack_graphs = {
+        **vision_bundle.repack_graphs,
+        "prefill_decode.tflite": {"signatures": signatures},
+    }
+    detail = _refused(tmp_path)
+    assert "decode's kv_cache_v_0 is [1, 5, 64, 4096]" in detail, detail
+    assert "prefill_128's" not in detail and "kv_cache_k_0" not in detail
+
+
+@pytest.mark.parametrize(
+    ("graph", "said"),
+    [
+        # A graph `kv_caches` cannot read: the repack goes on, the reading says why.
+        (None, "its prefill_decode graph's KV cache could not be read back (JSONDecodeError"),
+        # One whose inputs are not named as litert-torch 0.11.1 names a KV cache.
+        (
+            {"signatures": {"decode": {"inputs": {"cache_0": [1, 5, 8192, 64]}, "outputs": {}}}},
+            "no signature of its prefill_decode graph (decode) takes a kv_cache_<k|v>_<n> input",
+        ),
+    ],
+)
+def test_a_bundle_whose_kv_cache_cannot_be_read_back_is_not_handed_on_as_checked(
+    tmp_path,
+    vision_bundle,  # noqa: F811
+    monkeypatch,
+    graph,
+    said,
+):
+    import test_export
+
+    from litetune.export import run_export
+
+    if graph is None:
+        # The fake writes `b"x"` for a graph it builds no KV cache for.
+        monkeypatch.setattr(test_export, "kv_cache_lengths_built", lambda flags: [])
+    else:
+        vision_bundle.repack_graphs = {
+            **vision_bundle.repack_graphs,
+            "prefill_decode.tflite": graph,
+        }
+    (exported,) = run_export(_export_request(tmp_path, _checkpoint(tmp_path))).exports
+    assert exported.check.outcome is Outcome.UNCHECKED, exported.check.detail
+    assert said in exported.check.detail, exported.check.detail
+    assert "so nothing shows its graphs hold the 8192 tokens its metadata says" in (
+        exported.check.detail
+    )
 
 
 @pytest.mark.parametrize("written", [4096, 8191, 8193, 16384])
