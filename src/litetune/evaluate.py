@@ -3363,9 +3363,11 @@ def constrained_conversation(schema):
 def cache_filled(runner, index, cache):
     """Refuse a row's turn that ended with the conversation's cache full: `cache` is the
     `max_num_tokens` the engine was given (`video_tokens`), and LiteRT-LM 0.21.0 ends a decode
-    there as it ends one at a stop token (`ShouldStop`, runtime/core/tasks.cc:155-157), the
-    stream saying nothing of it. Its answer was cut where the cache ran out, and the reference,
-    which has no such cache, was not; scored, the cut would read as conversion cost. A
+    there as it ends one at a stop token (`ShouldStop`, runtime/core/tasks.cc:155-157), and the
+    Python binding ends the stream on the engine's "Max number of tokens reached" without raising
+    it (python/litert_lm/conversation.py:646-653). Its answer was cut where the cache ran out,
+    and the reference, which has no such cache, was not; scored, the cut would read as
+    conversion cost. A
     conversation's `token_count` is the tokens in its KV cache, prefill and decode
     (python/litert_lm/interfaces.py:908-911)."""
     if not cache:
@@ -3374,9 +3376,10 @@ def cache_filled(runner, index, cache):
     if used >= int(cache):
         raise ValueError(
             "prompt %d with its video filled the bundle's cache: the conversation holds %d "
-            "tokens of the max_num_tokens %d the engine was given, and LiteRT-LM ends a turn "
-            "there without saying so (runtime/core/tasks.cc:155-157), so its answer was cut "
-            "and is not scored. Ask about a shorter clip, or verify with a smaller --max-tokens"
+            "tokens of the max_num_tokens %d the engine was given, and LiteRT-LM's Python "
+            "binding ends a turn there without raising "
+            "(python/litert_lm/conversation.py:646-653), so its answer was cut and is not scored. "
+            "Ask about a shorter clip, or verify with a smaller --max-tokens"
             % (index, used, int(cache))
         )
 
