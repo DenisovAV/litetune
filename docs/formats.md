@@ -1454,9 +1454,9 @@ each precision stores (`convert.json` names it under `storage`):
 | Precision | Weights | Why |
 |---|---|---|
 | `fp32` | float32 | the export as it is |
-| `fp16` | fp16 weights, int8 embedding table | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
+| `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
 | `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
-| `int4` | int4 weights in blocks of 32 by GPTQ, int8 embedding table | GPTQ's weights, checked value for value in the file |
+| `int4` | the decoder's weights int4 in blocks of 32 by GPTQ; the encoder's weights, the output projection and the embedding table int8 | GPTQ's weights, checked value for value in the file; the encoder at int4 carried most of the loss |
 
 int4's GPTQ statistics come from 128 training clips of the split `tune` recorded, or
 `--calibration-data`; each LayerNorm's scale and shift is moved into the weights it feeds

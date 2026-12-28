@@ -125,10 +125,12 @@ def test_fp16_is_refused_when_the_recipes_no_longer_hold_its_embedding_rule(monk
 
 def test_int4_without_clips_is_the_int4_recipe_rounded_to_nearest():
     rules = stt_litert.precision_rules("int4", gptq=False)
-    assert rules == recipes.definition_of(stt_litert.INT4_RECIPE)
+    assert rules == stt_litert.int4_rules(gptq=False)
     assert not any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in rules)
     fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
-    assert fc and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 4 for r in fc)
+    assert [r["op_config"]["weight_tensor_config"]["num_bits"] for r in fc] == [4] + [8] * len(
+        stt_litert.INT8_SCOPES
+    )
 
 
 def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolchain, tmp_path):
@@ -140,8 +142,23 @@ def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolc
     assert result.outcome is Outcome.PASSED, result.as_dict()
     files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
     assert files["fp32"]["recipe"] is None
-    assert files["fp16"]["recipe"] == stt_litert.FP16_RECIPE
-    assert files["int4"]["recipe"] == f"readback_{stt_litert.INT4_RECIPE} (GPTQ)"
+    assert files["fp16"]["recipe"] == "weight_only_wf16_emb32_afp32"
+    assert files["int4"]["recipe"] == (
+        f"readback_{stt_litert.INT4_RECIPE}, encoder and output projection int8 (GPTQ)"
+    )
+
+
+@pytest.mark.parametrize("table", ["float32", "int8"])
+def test_convert_json_names_the_fp16_table_the_script_chose(toolchain, tmp_path, table):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported(fp16_table=table)
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(model), output_dir=tmp_path / "lit")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    fp16 = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]["fp16"]
+    assert fp16["recipe"] == stt_litert.FP16_TABLES[table]["recipe"]
+    assert fp16["storage"] == stt_litert.FP16_TABLES[table]["storage"]
 
 
 def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_path):
@@ -149,9 +166,11 @@ def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_p
     result = _base_convert(tmp_path, recipes=("int4",))
     assert result.outcome is Outcome.PASSED, result.as_dict()
     files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
-    assert files["int4"]["recipe"] == stt_litert.INT4_RECIPE
+    assert files["int4"]["recipe"] == (
+        f"{stt_litert.INT4_RECIPE}, encoder and output projection int8"
+    )
     int4 = toolchain.specs[-1][1]["precisions"][0]
-    assert int4["rules"] == recipes.definition_of(stt_litert.INT4_RECIPE)
+    assert int4["rules"] == stt_litert.int4_rules(gptq=False)
 
 
 # --- the script's encode and decode -------------------------------------------------------------

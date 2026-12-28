@@ -598,7 +598,12 @@ SIGNATURES = {
 }
 
 
-def exported(match: dict[str, Any] | None = None, fp32_diff: float = 1e-5):
+def exported(
+    match: dict[str, Any] | None = None,
+    fp32_diff: float = 1e-5,
+    int8_found: int = 25,
+    fp16_table: str = "float32",
+):
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_litert.SCRIPT_NAME:
             return None
@@ -617,14 +622,19 @@ def exported(match: dict[str, Any] | None = None, fp32_diff: float = 1e-5):
             "wrapper": {"encoder_max_abs": 5e-5, "decoder_max_abs": 4e-5},
             "files": files,
         }
+        if any(e["precision"] == "fp16" for e in spec["precisions"]):
+            result["fp16_table"] = {"table": fp16_table, "bytes": 1, "fp32_bytes": 2}
         if any(e["precision"] == "int4" for e in spec["precisions"]):
             gptq = bool(spec["calibration"])
             result["int4"] = {
                 "method": "gptq" if gptq else "round_to_nearest",
                 "clips": len(spec["calibration"]),
+                # Whisper tiny: 24 encoder weights and the output projection at int8.
+                "int8_expected": 25,
+                "int8_found": int8_found,
                 "match": match
                 if match is not None
-                else {"pairs": 65, "unmatched": [], "absent": [], "not_int4_block32": []},
+                else {"pairs": 40, "unmatched": [], "absent": [], "not_int4_block32": []},
             }
         return result
 
@@ -658,7 +668,8 @@ def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
     assert record["language"] == "sw" and record["format"] == "litertlm"
     assert record["files"]["int8"]["recipe"] == stt_litert.INT8_RECIPE
-    assert record["files"]["fp16"]["storage"] == stt_litert.STORAGE["fp16"]
+    assert record["files"]["fp16"]["storage"] == stt_litert.FP16_TABLES["float32"]["storage"]
+    assert record["fp16_table"]["table"] == "float32"
     assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
     assert "model.safetensors" in record["checkpoint_sha256"]
 
@@ -1184,20 +1195,29 @@ def test_verify_takes_wer_as_its_scorer():
     assert args.scorer == "wer"
 
 
-def test_fp16_rules_keep_the_embedding_table_int8() -> None:
+def test_fp16_rules_leave_the_table_float32_or_make_it_int8() -> None:
     rules = stt_litert.precision_rules("fp16", gptq=False)
-    ops = [r["operation"] for r in rules]
-    assert ops.count("EMBEDDING_LOOKUP") == 1
-    emb = next(r for r in rules if r["operation"] == "EMBEDDING_LOOKUP")
-    assert emb["op_config"]["weight_tensor_config"]["num_bits"] == 8
-    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
-    assert fc and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 16 for r in fc)
+    assert set(rules) == set(stt_litert.FP16_TABLES)
+    assert not any(r["operation"] == "EMBEDDING_LOOKUP" for r in rules["float32"])
+    emb = [r for r in rules["int8"] if r["operation"] == "EMBEDDING_LOOKUP"]
+    assert len(emb) == 1 and emb[0]["op_config"]["weight_tensor_config"]["num_bits"] == 8
+    for table in rules.values():
+        fc = [r for r in table if r["operation"] == "FULLY_CONNECTED"]
+        cast = [r for r in fc if r["algorithm_key"] != "no_quantize"]
+        assert cast and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 16 for r in cast)
+    # With the float32 table the output projection keeps reading the table's buffer.
+    head = [r for r in rules["float32"] if r["algorithm_key"] == "no_quantize"]
+    assert [(r["operation"], r["regex"]) for r in head] == [
+        ("FULLY_CONNECTED", stt_litert.HEAD_SCOPE)
+    ]
+    assert not any(r["algorithm_key"] == "no_quantize" for r in rules["int8"])
     assert stt_litert.precision_rules("int8", gptq=False) == "dynamic_wi8_afp32"
 
 
 def test_every_precision_names_what_its_file_stores() -> None:
     assert set(stt_litert.STORAGE) == set(stt_litert.PRECISIONS)
-    assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, int8 embedding table")
+    assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, float32 embedding table")
+    assert stt_litert.FP16_TABLES["int8"]["storage"].startswith("fp16 weights, int8 embedding")
 
 
 class _FakeOg:
@@ -1381,7 +1401,17 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
             },
             Outcome.FAILED,
         ),
-        ({"method": "gptq", "clips": 4, "unreached": [], "match": {"pairs": 65}}, Outcome.PASSED),
+        (
+            {
+                "method": "gptq",
+                "clips": 4,
+                "unreached": [],
+                "match": {"pairs": 40},
+                "int8_expected": 25,
+                "int8_found": 25,
+            },
+            Outcome.PASSED,
+        ),
     ],
 )
 def test_an_int4_check_passes_only_on_weights_every_clip_reached_and_paired(info, outcome):
@@ -1591,9 +1621,42 @@ def test_wrong_signatures_on_one_precision_fail_the_whole_conversion(toolchain, 
 
 @pytest.mark.parametrize("key", ["unmatched", "absent", "not_int4_block32"])
 def test_each_int4_mismatch_fails(key):
-    match = {"pairs": 65, key: ["decoder.layers.0.fc1"]}
-    check = stt_litert._int4_check({"method": "gptq", "clips": 4, "match": match})
+    match = {"pairs": 40, key: ["decoder.layers.0.fc1"]}
+    info = {"method": "gptq", "clips": 4, "match": match, "int8_expected": 25, "int8_found": 25}
+    check = stt_litert._int4_check(info)
     assert check.outcome is Outcome.FAILED and key in check.detail
+
+
+@pytest.mark.parametrize("method", ["gptq", "round_to_nearest"])
+@pytest.mark.parametrize("found", [24, 26, None])
+def test_an_int4_file_without_the_int8_encoder_and_head_fails(method, found):
+    match = {"pairs": 40, "unmatched": [], "absent": [], "not_int4_block32": []}
+    info = {"method": method, "clips": 4, "match": match, "int8_expected": 25}
+    if found is not None:
+        info["int8_found"] = found
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.FAILED
+    assert f"{found} int8 fully connected weights" in check.detail
+
+
+@pytest.mark.parametrize("method", ["gptq", "round_to_nearest"])
+def test_an_int4_file_with_the_int8_encoder_and_head_passes(method):
+    match = {"pairs": 40, "unmatched": [], "absent": [], "not_int4_block32": []}
+    info = {"method": method, "clips": 4, "match": match, "int8_expected": 25, "int8_found": 25}
+    assert stt_litert._int4_check(info).outcome is Outcome.PASSED
+
+
+@pytest.mark.parametrize("gptq", [True, False])
+def test_int4_rules_put_the_encoder_and_head_at_int8_after_the_int4_rule(gptq):
+    rules = stt_litert.precision_rules("int4", gptq=gptq)
+    ops = [(r["operation"], r["regex"]) for r in rules]
+    assert ops[0] == ("FULLY_CONNECTED", ".*")
+    n = len(stt_litert.INT8_SCOPES)
+    assert ops[1 : 1 + n] == [("FULLY_CONNECTED", scope) for scope in stt_litert.INT8_SCOPES]
+    assert [op for op, _ in ops[1 + n :]] == ["EMBEDDING_LOOKUP"]
+    for rule in rules[1:3]:
+        assert rule["op_config"]["weight_tensor_config"]["num_bits"] == 8
+    assert rules[0]["op_config"]["weight_tensor_config"]["num_bits"] == 4
 
 
 def test_the_scripts_are_handed_the_revision_and_the_language(toolchain, tmp_path):

@@ -19,20 +19,25 @@ tokenizer and processor files, so each precision's folder is what the app is giv
 **Precisions** (`PRECISIONS`), each a set of litert-quantizer 0.12.0 rules:
 
 - `fp32`: the export as it is.
-- `fp16`: `FP16_RECIPE`, fully connected weights stored as float16 and the embedding table int8
-  channelwise (`fp16_rules`; the Metal GPU delegate refuses a float16 table).
+- `fp16`: fully connected weights stored as float16 and the embedding table float32
+  (`FP16_TABLES`), or int8 channelwise when a float32 table makes the file larger than the fp32
+  export (`fp16_rules`; the Metal GPU delegate refuses a float16 table, and litert-torch does
+  not convert a float16 gather).
 - `int8`: `INT8_RECIPE`, the quantizer's dynamic int8 (its weight-only int8 file is refused by
   the Metal GPU delegate: "Failed to modify graph with delegate", 2026-12-26).
-- `int4`: GPTQ on the int4 grid (block 32, `gptq_core`), the fully connected weights read back
-  from a checkpoint already on that grid (`recipes.readback_recipe`), the embedding table int8
-  channelwise; then every int4 fully connected weight in the file is required to equal one GPTQ
-  wrote, value for value (`INT4_CHECK`). GPTQ's input statistics come from the training clips the
-  checkpoint's `litetune.json` records, or `--calibration-data`; the Hessians are taken from the
-  float model in one pass (not layer by layer). Each LayerNorm's scale and shift is moved into
-  the weights it feeds before GPTQ (`fold` in the script): the converter folds the scale into
-  them itself, column by column, which would take GPTQ's weights off the grid. Without
-  calibration clips the quantizer rounds the weights to nearest on the same grid, with a caveat
-  on the check.
+- `int4`: the decoder's fully connected weights on the int4 grid by GPTQ (block 32,
+  `gptq_core`), read back from a checkpoint already on that grid (`recipes.readback_recipe`);
+  the encoder's fully connected weights, the output projection and the embedding table int8
+  channelwise (`INT8_SCOPES`). Every int4 fully connected weight in the file is required to
+  equal one GPTQ wrote, value for value, and every other one to be int8 (`INT4_CHECK`). On
+  FLEURS Swahili an all-int4 file lost word error rate above noise at every size, and the
+  encoder's weights carried most of it (MEASUREMENTS.md, *Where Whisper's int4 loss comes
+  from*). GPTQ's input statistics come from the training clips the checkpoint's `litetune.json`
+  records, or `--calibration-data`; the Hessians are taken from the float model in one pass (not
+  layer by layer). Each LayerNorm's scale and shift is moved into the weights it feeds before
+  GPTQ (`fold` in the script): the converter folds the scale into them itself, column by column,
+  which would take GPTQ's weights off the grid. Without calibration clips the quantizer rounds
+  the weights to nearest on the same grid, with a caveat on the check.
 
 `C/convert.json` records the run: the checkpoint and its digests, the language it was tuned
 for, each file's sha256 and the rules it was quantized with.
@@ -83,20 +88,59 @@ ENCODER_POSITIONS: Final = 1500
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 INT8_RECIPE: Final = "dynamic_wi8_afp32"
 INT4_RECIPE: Final = "dynamic_wi4b32_emb8_afp32"
-# litetune's weight_only_wf16_afp32 with its embedding rule taken from INT4_RECIPE (int8
-# channelwise): LiteRT 2.4.1's Metal delegate refuses a float16 embedding table ("EMBEDDING_LOOKUP:
-# Empty quantization params"), and a float32 one makes the file larger than the fp32 export.
-FP16_RECIPE: Final = "weight_only_wf16_emb8_afp32"
+# The fully connected ops `precision_rules` keeps at int8 in the int4 file, by the scope name the
+# export gives them: every one of the encoder's, and the output projection (the decode
+# signature's output). `INT4_CHECK` counts them in the file, so a renamed scope fails convert.
+# litert-quantizer matches a rule against the op's output names joined by ";" (the output
+# projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
+HEAD_SCOPE: Final = r"^decode_output_0_output;"
+INT8_SCOPES: Final = (r"wrappers\.<locals>\.Encoder", HEAD_SCOPE)
+INT8_FC_CONFIG: Final[Mapping[str, Any]] = {
+    "weight_tensor_config": {
+        "num_bits": 8,
+        "symmetric": True,
+        "granularity": "CHANNELWISE",
+        "dtype": "INT",
+    },
+    "compute_precision": "INTEGER",
+    "explicit_dequantize": False,
+    "skip_checks": False,
+    "min_weight_elements": 0,
+}
+# The fp16 file's embedding table. LiteRT 2.4.1's Metal delegate refuses a float16 one
+# ("EMBEDDING_LOOKUP: Empty quantization params"), so the table stays float32, the fully
+# connected rules of litetune's weight_only_wf16_afp32 alone. In the fp32 export the table and the
+# output projection share one buffer, which the quantizer splits once the projection is float16;
+# where that makes the file larger than the fp32 export, the table is int8 channelwise, the
+# embedding rule of INT4_RECIPE. On FLEURS Swahili the int8 table cost word error rate above noise
+# on whisper-base and the float32 one did not (MEASUREMENTS.md, *Where Whisper's int4 loss comes
+# from*).
 _FP16_BASE: Final = "weight_only_wf16_afp32"
+FP16_TABLES: Final[Mapping[str, Mapping[str, str]]] = {
+    "float32": {
+        "recipe": "weight_only_wf16_emb32_afp32",
+        "storage": "fp16 weights, float32 embedding table",
+    },
+    "int8": {
+        "recipe": "weight_only_wf16_emb8_afp32",
+        "storage": (
+            "fp16 weights, int8 embedding table (a float32 one made the file larger than the "
+            "fp32 export)"
+        ),
+    },
+}
 # What each precision's file stores, as `convert.json` and the summary name it.
 STORAGE: Final[Mapping[str, str]] = {
     "fp32": "float32 weights",
     "fp16": (
-        "fp16 weights, int8 embedding table (the Metal GPU delegate does not accept a float16 "
-        "embedding table)"
+        "fp16 weights, float32 embedding table, or int8 where float32 makes the file larger "
+        "than the fp32 export"
     ),
     "int8": "int8 weights, activations quantized at run time",
-    "int4": "int4 weights in blocks of 32, int8 embedding table",
+    "int4": (
+        "int4 decoder weights in blocks of 32; encoder, output projection and embedding "
+        "table int8"
+    ),
 }
 # Clips GPTQ reads its input statistics from, drawn from the training clips by `CALIBRATION_SEED`.
 CALIBRATION_CLIPS: Final = 128
@@ -151,14 +195,33 @@ def precision_rules(precision: str, gptq: bool) -> Any:
         return fp16_rules()
     if precision == "int8":
         return INT8_RECIPE
-    if gptq:
-        return recipes.readback_definition(INT4_RECIPE)
-    return recipes.definition_of(INT4_RECIPE)
+    return int4_rules(gptq)
 
 
-def fp16_rules() -> list[dict[str, Any]]:
-    """`FP16_RECIPE`: the fully connected rules of litetune's float16 recipe, and the embedding
-    rule of its int4 recipe."""
+def int4_rules(gptq: bool) -> list[dict[str, Any]]:
+    """The int4 recipe's rules with the fully connected ops of `INT8_SCOPES` overridden to int8:
+    litert-quantizer takes the last rule whose scope matches an op."""
+    base = (recipes.readback_definition if gptq else recipes.definition_of)(INT4_RECIPE) or []
+    fc = [r for r in base if r.get("operation") == "FULLY_CONNECTED"]
+    rest = [r for r in base if r.get("operation") != "FULLY_CONNECTED"]
+    if len(fc) != 1:
+        raise SttConvertError(f"litetune's recipes no longer hold the rules of {INT4_RECIPE}")
+    int8 = [
+        {
+            "regex": scope,
+            "operation": "FULLY_CONNECTED",
+            "algorithm_key": "min_max_uniform_quantize",
+            "op_config": dict(INT8_FC_CONFIG),
+        }
+        for scope in INT8_SCOPES
+    ]
+    return [*fc, *int8, *rest]
+
+
+def fp16_rules() -> dict[str, list[dict[str, Any]]]:
+    """The rules of each of `FP16_TABLES`: the fully connected rules of litetune's float16 recipe,
+    with the embedding rule of its int4 recipe for the int8 table. The script builds the float32
+    one first and the int8 one only when the first is larger than the fp32 export."""
     fc = [
         r
         for r in recipes.definition_of(_FP16_BASE) or []
@@ -171,20 +234,30 @@ def fp16_rules() -> list[dict[str, Any]]:
     ]
     if not fc or len(emb) != 1:
         raise SttConvertError(
-            f"litetune's recipes no longer hold the rules {FP16_RECIPE} is built from"
+            "litetune's recipes no longer hold the rules the fp16 files are built from"
         )
-    return [*fc, *emb]
+    # The output projection reads the table's own float32 buffer, which the quantizer would copy
+    # at float16 for it.
+    head = {
+        "regex": HEAD_SCOPE,
+        "operation": "FULLY_CONNECTED",
+        "algorithm_key": "no_quantize",
+        "op_config": {},
+    }
+    return {"float32": [*fc, head], "int8": [*fc, *emb]}
 
 
-def recipe_name(precision: str, gptq: bool) -> str | None:
-    """The name `precision_rules` stands for, as `convert.json` records it."""
+def recipe_name(precision: str, gptq: bool, fp16_table: str | None = None) -> str | None:
+    """The name `precision_rules` stands for, as `convert.json` records it; for fp16, that of the
+    table the script chose (None when it recorded none)."""
     if precision == "fp32":
         return None
     if precision == "fp16":
-        return FP16_RECIPE
+        return FP16_TABLES[fp16_table]["recipe"] if fp16_table in FP16_TABLES else None
     if precision == "int8":
         return INT8_RECIPE
-    return f"readback_{INT4_RECIPE} (GPTQ)" if gptq else INT4_RECIPE
+    name = f"{INT4_RECIPE}, encoder and output projection int8"
+    return f"readback_{name} (GPTQ)" if gptq else name
 
 
 @dataclass(frozen=True)
@@ -255,6 +328,7 @@ class SttConvertResult:
             "calibration": self.calibration,
             "wrapper": self.script.get("wrapper"),
             "int4": self.script.get("int4"),
+            "fp16_table": self.script.get("fp16_table"),
             "versions": self.script.get("versions"),
             "seconds": round(self.seconds, 1) if self.seconds is not None else None,
             "checks": self.checks.as_dict()["checks"],
@@ -266,7 +340,8 @@ def summarise(result: SttConvertResult) -> list[str]:
     lines = [f"outcome: {result.outcome.value}"]
     for precision, entry in result.files.items():
         lines.append(
-            f"  {precision}: {entry['path']} ({entry['bytes'] / 1e6:.1f} MB; {STORAGE[precision]})"
+            f"  {precision}: {entry['path']} ({entry['bytes'] / 1e6:.1f} MB; "
+            f"{entry.get('storage') or STORAGE[precision]})"
         )
     for check in result.checks.checks:
         if check.outcome != Outcome.PASSED:
@@ -508,7 +583,6 @@ def fold_norms(torch, enc, dec):
             fold(torch, layer.self_attn_layer_norm, [a.q_proj, a.k_proj, a.v_proj])
             fold(torch, layer.encoder_attn_layer_norm, [layer.encoder_attn.q_proj])
             fold(torch, layer.final_layer_norm, [layer.fc1])
-        fold(torch, dec.d.layer_norm, [dec.proj])
 
 
 def hessians(torch, enc, dec, processor, tok, clips, language):
@@ -621,9 +695,6 @@ def main():
     if spec.get("save_checkpoint"):
         model.save_pretrained(spec["save_checkpoint"])
         processor.save_pretrained(spec["save_checkpoint"])
-    # The projection gets its own copy of the table, so that GPTQ may change it alone.
-    model.proj_out.weight = torch.nn.Parameter(model.proj_out.weight.detach().clone(),
-                                               requires_grad=False)
     enc, dec = wrappers(model)
 
     out["stage"] = "wrapper"
@@ -683,15 +754,21 @@ def main():
                     if isinstance(module, torch.nn.Linear):
                         linears["%s.layers.%s" % (prefix, mname)] = module
             linears["proj_out"] = dec.proj
-            info = {"method": "round_to_nearest" if not spec.get("calibration") else "gptq"}
+            # The encoder's and the output projection's weights go to int8 (`INT8_SCOPES`):
+            # GPTQ writes only the decoder's.
+            int8_count = sum(1 for n in linears if not n.startswith("decoder."))
+            info = {"method": "round_to_nearest" if not spec.get("calibration") else "gptq",
+                    "int8_expected": int8_count}
             if spec.get("calibration"):
                 fold_norms(torch, enc, dec)
                 linears, h, counts = hessians(torch, enc, dec, processor, tok,
                                               spec["calibration"], spec["language"])
+                linears = {n: m for n, m in linears.items() if n.startswith("decoder.")}
                 on_grid, changed = gptq_weights(torch, core, linears, h)
                 info.update(clips=len(spec["calibration"]), weights=len(on_grid),
                             blocks_made_recoverable=changed,
-                            unreached=sorted(n for n, c in counts.items() if c == 0))
+                            unreached=sorted(n for n, c in counts.items()
+                                             if c == 0 and n in linears))
                 grid_file = str(work / "int4_grid.tflite")
                 export(litert_torch, torch, enc, dec, config.d_model, grid_file)
                 quantize(grid_file, dest, rules)
@@ -703,11 +780,25 @@ def main():
                     "absent": report.get("absent", []),
                     "duplicates": len(report.get("duplicates", [])),
                     "fused": len(report.get("fused", [])),
-                    "not_int4_block32": other,
+                    "not_int4_block32": [o for o in other if o["type"] != 9],
                 }
             else:
                 quantize(float_file, dest, rules)
+                shipped, other = int4_weights(dest, core)
+                info["int4_found"] = len(shipped)
+                info["match"] = {"not_int4_block32": [o for o in other if o["type"] != 9]}
+            info["int8_found"] = sum(1 for o in other if o["type"] == 9)
             out["int4"] = info
+        elif name == "fp16":
+            # A float32 table, unless that makes the file larger than the fp32 export.
+            quantize(float_file, dest, rules["float32"])
+            table = {"float32_bytes": os.path.getsize(dest),
+                     "fp32_bytes": os.path.getsize(float_file)}
+            table["table"] = "float32" if table["float32_bytes"] <= table["fp32_bytes"] else "int8"
+            if table["table"] == "int8":
+                quantize(float_file, dest, rules["int8"])
+            table["bytes"] = os.path.getsize(dest)
+            out["fp16_table"] = table
         else:
             quantize(float_file, dest, rules)
         sigs, _, file_logits = run_file(dest, probe["mel"], probe["ids"], probe["mask"])
@@ -1054,8 +1145,28 @@ def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
     return check
 
 
+def _int8_problem(info: Mapping[str, Any]) -> str | None:
+    """Why the file's int8 fully connected weights are not the ones `INT8_SCOPES` names."""
+    expected, found = info.get("int8_expected"), info.get("int8_found")
+    if not isinstance(expected, int) or found != expected:
+        return (
+            f"{found} int8 fully connected weights in the file where the encoder and the output "
+            f"projection are {expected}"
+        )
+    return None
+
+
 def _int4_check(info: Mapping[str, Any]) -> Check:
+    int8 = _int8_problem(info)
     if info.get("method") != "gptq":
+        other = (info.get("match") or {}).get("not_int4_block32")
+        if int8 or other:
+            problems = [p for p in (int8, other and f"not_int4_block32 {other}") if p]
+            return Check.failed(
+                INT4_CHECK,
+                "the file's weights are not the int4 recipe's: " + "; ".join(problems),
+                observed=dict(info),
+            )
         return dataclasses.replace(
             Check.passed(INT4_CHECK, "int4 weights rounded to nearest on the block-32 grid"),
             caveat="no calibration clips: the int4 weights are not GPTQ'd",
@@ -1070,6 +1181,8 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         for key in ("unmatched", "absent", "not_int4_block32")
         if match.get(key)
     ]
+    if int8:
+        problems.append(int8)
     if info.get("unreached"):
         problems.append(
             f"no calibration clip reached {info['unreached']}, so GPTQ had no Hessian for them"
@@ -1083,7 +1196,8 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
     return Check.passed(
         INT4_CHECK,
         f"every one of the {match.get('pairs')} int4 fully connected weights in the file equals "
-        f"the one GPTQ wrote from {info.get('clips')} calibration clips",
+        f"the one GPTQ wrote from {info.get('clips')} calibration clips, and the "
+        f"{info.get('int8_found')} of the encoder and the output projection are int8",
         observed=dict(info),
     )
 
@@ -1131,14 +1245,19 @@ def _install(
             result, events, Check.unchecked(FOLDER_CHECK, f"the files could not be moved in: {exc}")
         )
         return
+    table = (result.script.get("fp16_table") or {}).get("table")
     for precision in request.precisions:
         path = request.output_dir / precision / FILE_NAME
         result.files[precision] = {
             "path": str(path),
             "bytes": path.stat().st_size,
             "sha256": stt_dataset.sha256_file(path),
-            "recipe": recipe_name(precision, gptq=bool((result.calibration or {}).get("clips"))),
-            "storage": STORAGE[precision],
+            "recipe": recipe_name(
+                precision, gptq=bool((result.calibration or {}).get("clips")), fp16_table=table
+            ),
+            "storage": FP16_TABLES[table]["storage"]
+            if precision == "fp16" and table in FP16_TABLES
+            else STORAGE[precision],
         }
         events.artifact(str(path), name=f"{precision}/{FILE_NAME}")
     _add(
