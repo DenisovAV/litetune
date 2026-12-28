@@ -1578,7 +1578,7 @@ def _refuse_prompt(where: str, obj: Mapping[str, Any]) -> None:
             f"{where}: the 'prompt' is {json.dumps(prompt)[:80]}, not a string; it must be the "
             "text the model is asked"
         )
-    if not prompt.strip() and not (has_image(obj) or has_audio(obj)):
+    if not prompt.strip() and not (has_image(obj) or has_audio(obj) or has_video(obj)):
         raise PrepareError(
             f"{where}: the prompt is empty. A text row asks the model something; a row that "
             "asks nothing trains an answer to no question"
@@ -2872,7 +2872,14 @@ def _refuse_unproven(where: str, request: ClipRequest, facts: ClipFacts, spec: V
             f"checkpoint sees of this video: {dict(proof)}"
         )
     diff = proof.get("pixel_max_abs_diff")
-    if not isinstance(diff, int | float) or isinstance(diff, bool) or diff > spec.pixel_tolerance:
+    # NaN compares false with any tolerance: a difference that is not a finite number is not
+    # one within it.
+    if (
+        not isinstance(diff, int | float)
+        or isinstance(diff, bool)
+        or not math.isfinite(diff)
+        or diff > spec.pixel_tolerance
+    ):
         raise PrepareError(
             f"{where}: {clip}'s frames as pictures give pixel values that differ from "
             f"{spec.model}'s own video path by {diff!r}, more than the {spec.pixel_tolerance} "

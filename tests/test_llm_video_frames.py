@@ -160,7 +160,7 @@ def test_a_script_that_exits_non_zero_after_answering_is_not_believed(monkeypatc
 
 
 def test_an_answer_for_another_clip_is_unavailable(monkeypatch, tmp_path):
-    run, _ = _answering({"clips": [_answer(sha256="d" * 64)]})
+    run, _ = _answering({"versions": {}, "clips": [_answer(sha256="d" * 64)]})
     monkeypatch.setattr(envs.StageEnv, "run", run)
     with pytest.raises(VideoCheckUnavailable, match="where a{64} was asked"):
         TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)
@@ -519,3 +519,26 @@ def test_batches_decoded_by_two_versions_are_not_one_decoding(monkeypatch, tmp_p
         TorchcodecVideoDecoder(auto_provision=False, batch=1).decode(
             _clips(tmp_path, 2), SPEC, tmp_path / "video"
         )
+
+
+@pytest.mark.parametrize("versions", [None, ["torchcodec"], "0.17.0"])
+def test_an_answer_that_does_not_say_what_decoded_it_is_unavailable(
+    monkeypatch, tmp_path, versions
+):
+    payload: dict[str, Any] = {"clips": [_answer()]}
+    if versions is not None:
+        payload["versions"] = versions
+    run, _ = _answering(payload)
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    with pytest.raises(VideoCheckUnavailable, match="answered the versions"):
+        TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), -1.0])
+def test_an_answer_of_a_length_that_is_not_a_finite_time_is_unavailable(
+    monkeypatch, tmp_path, seconds
+):
+    run, _ = _answering({"versions": {}, "clips": [_answer(seconds=seconds)]})
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    with pytest.raises(VideoCheckUnavailable, match="answered a length of"):
+        TorchcodecVideoDecoder(auto_provision=False).decode([_clip(tmp_path)], SPEC, tmp_path)

@@ -348,6 +348,15 @@ def test_a_video_row_without_a_model_is_refused(tmp_path):
             FakeVideoDecoder(pixels={"scene-2.mp4": 1e-7}),
             r":7: .*scene-2.mp4's frames as pictures give pixel values that differ .* by 1e-07",
         ),
+        # NaN compares false with any tolerance, and shapes that differ give no difference.
+        (
+            FakeVideoDecoder(pixels={"scene-2.mp4": float("nan")}),
+            r":7: .*scene-2.mp4's frames as pictures give pixel values that differ .* by nan",
+        ),
+        (
+            FakeVideoDecoder(pixels={"scene-2.mp4": None}),
+            r":7: .*scene-2.mp4's frames as pictures give pixel values that differ .* by None",
+        ),
         (
             FakeVideoDecoder(uncounted=frozenset({"scene-2.mp4"})),
             r":7: .*scene-2.mp4's turn, counted with the tokenizer alone, does not give the ids",
@@ -605,3 +614,11 @@ def test_mp4_mov_matroska_and_avi_are_decoded(tmp_path, data):
     (tmp_path / "clips" / "scene-1.mp4").write_bytes(data)
     result = prepare(_request(tmp_path, rows))
     assert result.outcome is not Outcome.FAILED
+
+
+def test_a_row_with_a_video_and_no_question_is_taken_as_a_picture_row_is(tmp_path):
+    # A caption of the clip asks nothing in words: the video is what the row asks about.
+    rows = _rows(tmp_path)
+    rows[0] = {**rows[0], "prompt": ""}
+    prepare(_request(tmp_path, rows=rows))
+    assert any(r["prompt"] == "" and "video" in r for r in _split(tmp_path))

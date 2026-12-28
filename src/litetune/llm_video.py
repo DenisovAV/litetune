@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import subprocess
 import tempfile
@@ -1336,7 +1337,12 @@ def facts_from(answer: Mapping[str, Any], turns: int) -> ClipFacts:
     ):
         raise VideoCheckUnavailable(f"the video check answered the frames {frames!r}")
     seconds = answer.get("seconds")
-    if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds < 0:
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, int | float)
+        or not math.isfinite(seconds)
+        or seconds < 0
+    ):
         raise VideoCheckUnavailable(f"the video check answered a length of {seconds!r}")
     proof = answer.get("proof")
     if not isinstance(proof, dict) or not isinstance(proof.get("input_ids_equal"), bool):
@@ -1518,7 +1524,9 @@ class TorchcodecVideoDecoder:
         if not all(isinstance(a, dict) for a in answers):
             raise VideoCheckUnavailable("the video check answered something other than an object")
         versions = payload.get("versions")
-        versions = versions if isinstance(versions, dict) else None
+        if not isinstance(versions, dict):
+            # The split records what decoded its frames; an answer that does not say is not one.
+            raise VideoCheckUnavailable(f"the video check answered the versions {versions!r}")
         if number > 1 and versions != self.versions:
             # One environment decodes every batch; a split whose clips were decoded by two
             # versions of it would not be one decoding.
