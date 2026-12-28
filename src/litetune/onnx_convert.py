@@ -3117,42 +3117,50 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def add_webgpu_fp32_accumulation(config_path: Path) -> list[str]:
+    """Set `WEBGPU_FP32_ACCUMULATION` in every session of the genai_config.json at
+    `config_path` that opens on WebGPU, for every path that builds a folder (the builder's,
+    mobius', and Whisper's in `stt_onnx`). Returns the sessions edited; raises ValueError when
+    none names the webgpu provider, and OSError or ValueError when the file cannot be read."""
+    key, value = WEBGPU_FP32_ACCUMULATION
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError("it has no model block")
+    written = []
+    for name, section in model.items():
+        for entry in _section_options(section) or []:
+            if isinstance(entry.get("webgpu"), dict):
+                entry["webgpu"][key] = value
+                written.append(name)
+    if not written:
+        raise ValueError("no session names the webgpu provider")
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    return written
+
+
+def accumulation_detail(written: list[str]) -> str:
+    key, value = WEBGPU_FP32_ACCUMULATION
+    return (
+        f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
+        "up in float32, not in the output's float16"
+    )
+
+
 def _webgpu_accumulation(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
-    """For a WebGPU folder: every session genai_config.json opens on WebGPU adds up its MatMul
-    products in float32 (`WEBGPU_FP32_ACCUMULATION`), which the builder does not write."""
+    """For a WebGPU folder, the builder's or mobius': `add_webgpu_fp32_accumulation`."""
     if export.execution_provider != "webgpu":
         return
     name = ACCUMULATION_CHECK.format(recipe=export.variant)
-    key, value = WEBGPU_FP32_ACCUMULATION
-    path = staging.out / GENAI_CONFIG
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-        model = config["model"]
-        written = []
-        for section_name in ("decoder", *OTHER_SESSIONS):
-            options = _section_options(model.get(section_name)) or []
-            for entry in options:
-                if isinstance(entry.get("webgpu"), dict):
-                    entry["webgpu"][key] = value
-                    written.append(section_name)
-        if not written:
-            raise ValueError("no session names the webgpu provider")
-        path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+        written = add_webgpu_fp32_accumulation(staging.out / GENAI_CONFIG)
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
         _stop(
             export.checks,
             events,
             Check.failed(name, f"{GENAI_CONFIG} could not be edited: {exc}"),
         )
-    _add(
-        export.checks,
-        events,
-        Check.passed(
-            name,
-            f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
-            "up in float32, not in the output's float16",
-        ),
-    )
+    _add(export.checks, events, Check.passed(name, accumulation_detail(written)))
 
 
 def _picture_folder(

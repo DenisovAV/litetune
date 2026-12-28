@@ -64,6 +64,7 @@ REQUEST_CHECK: Final = "stt onnx request"
 BUILD_CHECK: Final = "stt onnx build {variant}"
 PROBE_CHECK: Final = "stt onnx probe {variant}"
 FOLDER_CHECK: Final = "stt onnx folders"
+ACCUMULATION_CHECK: Final = "stt onnx webgpu accumulation {variant}"
 
 
 class SttOnnxError(SttError):
@@ -494,6 +495,8 @@ def _run(
                     observed=found,
                 ),
             )
+        if entry["provider"] == "webgpu":
+            _accumulation(result, events, staging, name)
         base = staging / name
         keep += [f"{name}/{p.name}" for p in sorted(base.iterdir()) if p.is_file()]
     if result.checks.outcome != Outcome.PASSED:
@@ -523,6 +526,19 @@ def _run(
         events,
         Check.passed(FOLDER_CHECK, f"{len(variants)} folders in {request.output_dir}"),
     )
+
+
+def _accumulation(result: SttOnnxResult, events: EventStream, staging: Path, name: str) -> None:
+    """A webgpu folder's MatMuls add up in float32 (`onnx_convert.add_webgpu_fp32_accumulation`)."""
+    from litetune import onnx_convert
+
+    check = ACCUMULATION_CHECK.format(variant=name)
+    try:
+        written = onnx_convert.add_webgpu_fp32_accumulation(staging / name / "genai_config.json")
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        _add(result, events, Check.failed(check, f"genai_config.json could not be edited: {exc}"))
+        return
+    _add(result, events, Check.passed(check, onnx_convert.accumulation_detail(written)))
 
 
 def _drained(exc: subprocess.TimeoutExpired) -> str:
