@@ -819,8 +819,9 @@ with a video:
   tokens and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
   An application on a GPU that is not Apple's must pass `max_num_tokens` 8192 itself.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run and checks it on 64
-  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); not yet run
-  on a real conversion. The GPTQ of `--recipe int4` refuses rows with a video for a checkpoint
+  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); in two
+  conversions that run took 10.1 GiB and 7.2 GiB more memory than the export before it. The
+  GPTQ of `--recipe int4` refuses rows with a video for a checkpoint
   trained on none, and so do `verify` and an embedding model's `tune` and `verify`.
 - **verify** gives both sides the frames as pictures of one turn with the text between them
   ([Rows with a video](verify.md#rows-with-a-video)). flutter_edge_ai cannot send such a turn
@@ -834,7 +835,11 @@ Each frame is resized as a picture is, straight to 512 x 512, in `tune` and in t
 where the checkpoint's own video path first resizes the longest edge to 512 and then stretches
 the frame to 512 x 512 (transformers 5.27.1 `models/smolvlm/video_processing_smolvlm.py:158-178`),
 as its picture path already differs from `tune`'s. The input ids are the checkpoint's: `prepare`
-proves them per clip. Nothing has been measured on video yet.
+proves them per clip.
+
+Measured on CLEVRER's descriptive questions, 307 held-out rows on clips the training never saw,
+at every precision on LiteRT-LM (the Mac's CPU and GPU) and on onnxruntime-genai (CPU and
+WebGPU) ([MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-video-clevrer)).
 
 [MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 

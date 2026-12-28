@@ -6749,6 +6749,51 @@ values.
 | `int4-tuned` | 675,630,912 | CPU | 0.8533 | +0.0067 ±0.0185, 8 discordant, unresolved |
 | `int4-tuned` | 675,630,912 | Mac GPU text, CPU vision | 0.8467 | +0.0133 ±0.0207, 10 discordant, unresolved |
 
+## SmolVLM2-500M on video: CLEVRER
+
+Measured 2026-12-27 and 2026-12-28 with litetune's own stages on a Mac mini (Apple M5 Pro). The
+rows are 1,104 of CLEVRER's descriptive questions (`ghomasHudson/clevrer`, config `descriptive`)
+on 101 clips of 5.12 s, each asked "Answer with one word." `prepare` decoded every clip once into
+the frames the checkpoint's own processor samples, 5 per clip at 1 fps, and split the rows by
+clip: 797 training rows on 73 clips and 307 held-out rows on 28 others. Every stage reads those
+frames, each one a picture in its turn with the checkpoint's own text around it.
+
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `4cde9d20`, LoRA on the text model, lr 2e-4,
+2 epochs, batch 8, seed 0, `tune` on MPS in float32 with a sequence length of 8192: 200 steps in
+2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
+recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
+CPU and WebGPU folders; their vision graph takes a video's 64 frames in one run, and two pictures
+in one batch give each one's rows alone to 2e-06.
+
+`verify --scorer exact-text` on all 307 held-out rows, on LiteRT-LM 0.21.0 and onnxruntime-genai
+0.20.0. The reference is the tuned checkpoint in transformers, float32: 0.4984 ±0.0559. Every
+verify rendered the same prompt token ids as the reference on all 307 rows. The interval is
+Tango's 95 % interval for the paired difference; a positive cost means the converted model
+scores below the reference.
+
+| file, 307 held-out rows | bytes | backend | score | cost of conversion (paired) | agreement with the reference |
+|---|---|---|---|---|---|
+| `fp32` | 1,743,450,464 | CPU text, CPU vision | 0.5016 | −0.0033 [−0.0245, +0.0170], 7 discordant, unresolved | 0.9739 |
+| `fp32` | 1,743,450,464 | Mac GPU text, Mac GPU vision | 0.5016 | −0.0033 [−0.0245, +0.0170], 7 discordant, unresolved | 0.9772 |
+| `fp16` | 925,397,344 | CPU text, CPU vision | 0.5016 | −0.0033 [−0.0245, +0.0170], 7 discordant, unresolved | 0.9739 |
+| `fp16` | 925,397,344 | Mac GPU text, Mac GPU vision | 0.5016 | −0.0033 [−0.0245, +0.0170], 7 discordant, unresolved | 0.9772 |
+| `int8` | 523,563,360 | CPU text, CPU vision | 0.5244 | −0.0261 [−0.0625, +0.0082], 28 discordant, unresolved | 0.9023 |
+| `int8` | 523,563,360 | Mac GPU text, Mac GPU vision | 0.5081 | −0.0098 [−0.0405, +0.0197], 19 discordant, unresolved | 0.9381 |
+| `int4` | 337,195,360 | CPU text, CPU vision | 0.4919 | +0.0065 [−0.0310, +0.0445], 32 discordant, unresolved | 0.8730 |
+| `int4` | 337,195,360 | Mac GPU text, Mac GPU vision | 0.4984 | 0.0000 [−0.0377, +0.0377], 32 discordant, unresolved | 0.8860 |
+| ONNX `cpu-fp32` | 2,034,058,558 | onnxruntime-genai CPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
+| ONNX `cpu-int8` | 993,696,148 | onnxruntime-genai CPU | 0.4886 | +0.0098 [−0.0114, +0.0335], 9 discordant, unresolved | 0.9674 |
+| ONNX `cpu-int4` | 842,835,094 | onnxruntime-genai CPU | 0.4886 | +0.0098 [−0.0447, +0.0644], 71 discordant, unresolved | 0.7329 |
+| ONNX `webgpu-fp32` | 2,034,059,254 | onnxruntime-genai WebGPU, Mac GPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
+| ONNX `webgpu-fp16` | 1,214,504,980 | onnxruntime-genai WebGPU, Mac GPU | 0.4853 | +0.0130 [−0.0139, +0.0420], 16 discordant, unresolved | 0.9446 |
+| ONNX `webgpu-int8` | 875,288,191 | onnxruntime-genai WebGPU, Mac GPU | 0.4723 | +0.0261 [+0.0075, +0.0519], 10 discordant, resolved | 0.9642 |
+| ONNX `webgpu-int4` | 724,427,098 | onnxruntime-genai WebGPU, Mac GPU | 0.4919 | +0.0065 [−0.0476, +0.0607], 70 discordant, unresolved | 0.7362 |
+
+The `webgpu-int8` folder's loss is resolved: its whole interval lies above zero. Every bundle
+read back holds a session to `max_num_tokens` 8192, and on the Mac's GPU verify sent 8192 and the
+runtime reported it. The ONNX vision graph's run over 64 frames raised the export script's peak
+RSS from 6,226.0 MiB to 16,560.8 MiB.
+
 ## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips
 
 Measured 2026-12-24 to 2026-12-26: Gemma 4 E2B and E4B and Nemotron 3.5 Bolt E2B and E4B, each

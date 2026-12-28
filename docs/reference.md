@@ -116,7 +116,7 @@ section in the export environment. Measured on macOS:
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `prepare` with `--tokenizer`, or with `--base-model` of a language model, whose tokenizer it then counts with | `tune`'s environment | as for `tune` |
-| `prepare` of rows with a video | `video-frames`: `train-vision` plus `torchcodec` | not measured |
+| `prepare` of rows with a video | `video-frames`: `train-vision` plus `torchcodec` | 1.0 GB |
 | `prepare` without either, and `bundle` of any other model | nothing | — |
 | `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
 | `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |

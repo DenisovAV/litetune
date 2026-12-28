@@ -549,8 +549,10 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   onnxruntime-genai runs every picture of a prompt through it at once and a video of the
   checkpoint's recipe gives up to 64 frames; `convert onnx` checks two different pictures in one
   batch against each alone, runs it once on 64, and records the rows and the script's peak
-  memory in its report ([Video](models.md#video)). Neither the 64-picture bound, nor the batch
-  check, which InternVL3-1B's parts now run too, has been through a real conversion yet. Refused with the reason: a checkpoint trained
+  memory in its report ([Video](models.md#video)). On SmolVLM2-500M tuned on video, the 64 frames
+  gave 4,096 rows and raised the script's peak RSS from 6,226 MiB to 16,561 MiB
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-video-clevrer)); InternVL3-1B's parts
+  run the batch check too. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
   Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 26B-A4B and 12B
   (not built through mobius here), EmbeddingGemma 2 (a bge-small-en-v1.5 fine-tune is exported as
