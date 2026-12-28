@@ -36,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from packaging.requirements import InvalidRequirement, Requirement
 
@@ -843,6 +843,30 @@ class ExportRequest:
             )
             text_extension = (path, source)
         object.__setattr__(self, "_text_extension", text_extension)
+        # Every bundle of a family whose checkpoint takes video is held to its spec's cache
+        # after the export (`_cache_carried`), and `convert litertlm` sets that cache itself
+        # (the rule's `--cache_length`). A caller's own setting is refused here, before anything
+        # runs: one of another value Fire reads as a string ('4096') wins over the rule's
+        # (`models.RequiredFlag.satisfied_by`) and was refused only after the whole export.
+        cache_rules = models.identify(self.base_model or self.model)
+        video_spec = (
+            llm_video.video_spec_of_family(cache_rules.family) if cache_rules is not None else None
+        )
+        if cache_rules is not None and video_spec is not None:
+            try:
+                caller_set = models.parse_exporter_flags(self.model, requested)
+            except models.FlagRefused:
+                caller_set = {}
+            setting = caller_set.get(models.flag_key(CACHE_LENGTH_FLAG))
+            if setting is not None:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {setting.token}: `convert litertlm` sets "
+                    f"{CACHE_LENGTH_FLAG} for {cache_rules.family} itself, and every bundle of "
+                    f"it is built for {video_spec.cache_length} tokens, since a video of "
+                    f"{video_spec.model}'s recipe {video_spec.recipe} (up to "
+                    f"{video_spec.max_frames} frames) needs that cache and an application can "
+                    "send any bundle of the family one. Leave --cache_length out"
+                )
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -3716,6 +3740,10 @@ def _template_carried(
             | {"start_token": carried.start_token, "start_token_checked": composed.start_token},
         )
     return None
+
+
+# The exporter's cache length (`models.SMOLVLM2_CACHE_LENGTH` for SmolVLM2's rule).
+CACHE_LENGTH_FLAG: Final = "--cache_length"
 
 
 def _cache_carried(

@@ -213,6 +213,70 @@ def test_every_smolvlm2_export_carries_the_video_specs_cache(tmp_path, vision_bu
     assert "--cache_length=4096" in other.argv("dynamic_wi8_afp32")
 
 
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--cache_length=4096",
+        "--cache-length=4096",
+        "--cache_length=16384",
+        # Fire reads these as strings: the rule took them, and only the bundle read back after
+        # the whole export refused them (`export._cache_carried`).
+        "--cache_length='4096'",
+        '--cache_length="4096"',
+        # Its own value too: `convert litertlm` sets it.
+        "--cache_length=8192",
+        "--cache_length='8192'",
+    ],
+)
+def test_a_callers_cache_length_is_refused_before_the_export(tmp_path, flag):
+    from litetune import export, models
+
+    for model in (SMOL, _checkpoint(tmp_path)):
+        with pytest.raises(models.FlagRefused) as refused:
+            export.ExportRequest(
+                model=str(model),
+                output_dir=tmp_path / "out",
+                recipes=("dynamic_wi8_afp32",),
+                extra_flags=(flag,),
+            )
+        said = str(refused.value)
+        assert f"litetune refuses {flag}: `convert litertlm` sets --cache_length for " in said
+        assert "every bundle of it is built for 8192 tokens" in said
+        assert said.endswith("Leave --cache_length out"), said
+
+
+def test_a_checkpoint_named_by_base_model_alone_is_held_to_its_familys_cache(tmp_path):
+    # It records nothing: the family is the one --base-model names.
+    from litetune import export, models
+
+    model = tmp_path / "unrecorded"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": "smolvlm", "architectures": ["SmolVLMForConditionalGeneration"]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(models.FlagRefused, match="sets --cache_length for smolvlm2 itself"):
+        export.ExportRequest(
+            model=str(model),
+            base_model=SMOL,
+            output_dir=tmp_path / "out",
+            recipes=("dynamic_wi8_afp32",),
+            extra_flags=("--cache_length='4096'",),
+        )
+
+
+def test_another_familys_cache_length_is_still_the_callers(tmp_path):
+    from litetune import export
+
+    request = export.ExportRequest(
+        model="OpenGVLab/InternVL3-1B-hf",
+        output_dir=tmp_path / "o",
+        recipes=("dynamic_wi8_afp32",),
+        extra_flags=("--cache_length=2048",),
+    )
+    assert "--cache_length=2048" in request.argv("dynamic_wi8_afp32")
+
+
 def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle):  # noqa: F811
     from litetune.export import run_export
 
