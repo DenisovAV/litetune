@@ -460,6 +460,18 @@ def test_a_smolvlm2_checkpoint_is_built_in_litetunes_own_layout(own_run, tmp_pat
     assert report["family"] == "smolvlm2"
     # The staging of the parts is gone, and nothing of it was published.
     assert not any(p.name.startswith(".parts") for p in (tmp_path / "out").iterdir())
+    webgpu = json.loads((tmp_path / "out" / f"webgpu-{recipe}" / GENAI_CONFIG).read_text())
+    sessions = [
+        section["session_options"]["provider_options"]
+        for section in webgpu["model"].values()
+        if isinstance(section, dict) and "session_options" in section
+    ]
+    want = (
+        [{"webgpu": {}}]
+        if recipe == "fp32"
+        else [{"webgpu": {"enableMatmulFp32Accumulation": "1"}}]
+    )
+    assert len(sessions) >= 2 and all(options == want for options in sessions)
 
 
 def test_parts_that_failed_build_nothing(own_run, tmp_path):

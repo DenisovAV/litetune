@@ -751,12 +751,18 @@ PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
 ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
 # The WebGPU execution provider's option that makes MatMul, Gemm and MatMulNBits add up their
-# products in float32. Off by default, they add up in the output's type, float16 for a fp16
-# folder (onnxruntime 1.32.0 `webgpu_provider_options.h:71`, `webgpu_execution_provider.h:69-72`,
-# `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes provider_options through as written and
-# turns it on itself only for a batch above 1 (`src/ep/webgpu/session_options.cpp:18-31`).
-# Measured on Qwen2.5-0.5B-Instruct's webgpu-fp16 folder, an Apple Silicon Mac's GPU, 1000
-# emotion rows against the float32 model: 17 rows answered differently without it, 2 with it.
+# products in float32. Off by default, they add up in the output's type, float16 for a folder
+# whose activations are float16 (onnxruntime 1.32.0 `webgpu_provider_options.h:71`,
+# `webgpu_execution_provider.h:69-72`, `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes
+# provider_options through as written and turns it on itself only for a batch above 1 and for
+# dflash2 (`src/ep/webgpu/session_options.cpp:18-31`). It acts only where a MatMul's input is
+# float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it. On an Apple GPU it
+# also turns off the subgroup-matrix MatMul (`math/matmul.cc:515`), whose Metal kernels cannot
+# yet take float16 inputs to float32 results (microsoft/onnxruntime#34028): measure its price
+# there again when the pin moves. microsoft/onnxruntime#34521 makes the 8x8x8 MatMulNBits tile
+# add up in float32 by itself. Measured on Qwen2.5-0.5B-Instruct's webgpu-fp16 folder, an Apple
+# Silicon Mac's GPU, 1000 emotion rows against the float32 model: 17 rows answered differently
+# without it, 2 with it.
 WEBGPU_FP32_ACCUMULATION: Final = ("enableMatmulFp32Accumulation", "1")
 
 NOT_VERIFIED: Final = (
@@ -3117,24 +3123,47 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def accumulates_in_float32(provider: str, precision: str) -> bool:
+    """Whether litetune sets `WEBGPU_FP32_ACCUMULATION` on a folder: a WebGPU folder whose
+    MatMuls take float16 inputs, which is every precision but fp32 (`math/matmul.cc:314-315`)."""
+    return provider.lower() == "webgpu" and precision != "fp32"
+
+
+def _sessions(node: Any, path: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every dict under `node` with a `session_options` -- a model section and the sessions
+    nested in it, such as a decoder's `pipeline` list -- with where it is."""
+    if isinstance(node, dict):
+        if isinstance(node.get("session_options"), dict):
+            yield path, node
+        for key, value in node.items():
+            if key != "session_options":
+                yield from _sessions(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _sessions(value, path)
+
+
 def add_webgpu_fp32_accumulation(config_path: Path) -> list[str]:
     """Set `WEBGPU_FP32_ACCUMULATION` in every session of the genai_config.json at
     `config_path` that opens on WebGPU, for every path that builds a folder (the builder's,
-    mobius', and Whisper's in `stt_onnx`). Returns the sessions edited; raises ValueError when
-    none names the webgpu provider, and OSError or ValueError when the file cannot be read."""
+    mobius', litetune's own layout and Whisper's in `stt_onnx`). The provider's name is matched
+    without case, as onnxruntime-genai does (`config.cpp:238-239`), and a value the builder
+    wrote is replaced. Returns the sessions edited; raises ValueError when none opens on WebGPU,
+    and OSError or ValueError when the file cannot be read."""
     key, value = WEBGPU_FP32_ACCUMULATION
     config = json.loads(config_path.read_text(encoding="utf-8"))
     model = config.get("model") if isinstance(config, dict) else None
     if not isinstance(model, dict):
         raise ValueError("it has no model block")
     written = []
-    for name, section in model.items():
+    for where, section in _sessions(model, ""):
         for entry in _section_options(section) or []:
-            if isinstance(entry.get("webgpu"), dict):
-                entry["webgpu"][key] = value
-                written.append(name)
+            for provider, options in entry.items():
+                if provider.lower() == "webgpu" and isinstance(options, dict):
+                    options[key] = value
+                    written.append(where)
     if not written:
-        raise ValueError("no session names the webgpu provider")
+        raise ValueError("no session opens on the webgpu provider")
     config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
     return written
 
@@ -3143,13 +3172,14 @@ def accumulation_detail(written: list[str]) -> str:
     key, value = WEBGPU_FP32_ACCUMULATION
     return (
         f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
-        "up in float32, not in the output's float16"
+        "up its float16 inputs in float32, not in float16"
     )
 
 
 def _webgpu_accumulation(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
-    """For a WebGPU folder, the builder's or mobius': `add_webgpu_fp32_accumulation`."""
-    if export.execution_provider != "webgpu":
+    """For a WebGPU folder, the builder's, mobius' or litetune's own layout:
+    `add_webgpu_fp32_accumulation`, where `accumulates_in_float32`."""
+    if not accumulates_in_float32(export.execution_provider, export.recipe):
         return
     name = ACCUMULATION_CHECK.format(recipe=export.variant)
     try:

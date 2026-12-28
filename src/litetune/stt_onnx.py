@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, jsonfile, stt_dataset
+from litetune import envs, jsonfile, onnx_convert, stt_dataset
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -495,7 +495,7 @@ def _run(
                     observed=found,
                 ),
             )
-        if entry["provider"] == "webgpu":
+        if onnx_convert.accumulates_in_float32(entry["provider"], entry["precision"]):
             _accumulation(result, events, staging, name)
         base = staging / name
         keep += [f"{name}/{p.name}" for p in sorted(base.iterdir()) if p.is_file()]
@@ -530,8 +530,6 @@ def _run(
 
 def _accumulation(result: SttOnnxResult, events: EventStream, staging: Path, name: str) -> None:
     """A webgpu folder's MatMuls add up in float32 (`onnx_convert.add_webgpu_fp32_accumulation`)."""
-    from litetune import onnx_convert
-
     check = ACCUMULATION_CHECK.format(variant=name)
     try:
         written = onnx_convert.add_webgpu_fp32_accumulation(staging / name / "genai_config.json")
