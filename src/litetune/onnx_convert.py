@@ -749,6 +749,15 @@ MEDIA_CHECK: Final = "onnx media {recipe}"
 GRAPH_NAMES_CHECK: Final = "onnx graph names {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
+ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
+# The WebGPU execution provider's option that makes MatMul, Gemm and MatMulNBits add up their
+# products in float32. Off by default, they add up in the output's type, float16 for a fp16
+# folder (onnxruntime 1.32.0 `webgpu_provider_options.h:71`, `webgpu_execution_provider.h:69-72`,
+# `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes provider_options through as written and
+# turns it on itself only for a batch above 1 (`src/ep/webgpu/session_options.cpp:18-31`).
+# Measured on Qwen2.5-0.5B-Instruct's webgpu-fp16 folder, an Apple Silicon Mac's GPU, 1000
+# emotion rows against the float32 model: 17 rows answered differently without it, 2 with it.
+WEBGPU_FP32_ACCUMULATION: Final = ("enableMatmulFp32Accumulation", "1")
 
 NOT_VERIFIED: Final = (
     "not verified: a folder the builder wrote and the runtime loaded is not a measured model. "
@@ -2144,6 +2153,7 @@ def _build_one(
             _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
+        _webgpu_accumulation(export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
         _unwrap_decoder(export, events, staging)
@@ -3105,6 +3115,44 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
                 {"height": size[0], "width": size[1], **STRAIGHT_RESIZE}
             )
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _webgpu_accumulation(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
+    """For a WebGPU folder: every session genai_config.json opens on WebGPU adds up its MatMul
+    products in float32 (`WEBGPU_FP32_ACCUMULATION`), which the builder does not write."""
+    if export.execution_provider != "webgpu":
+        return
+    name = ACCUMULATION_CHECK.format(recipe=export.variant)
+    key, value = WEBGPU_FP32_ACCUMULATION
+    path = staging.out / GENAI_CONFIG
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        model = config["model"]
+        written = []
+        for section_name in ("decoder", *OTHER_SESSIONS):
+            options = _section_options(model.get(section_name)) or []
+            for entry in options:
+                if isinstance(entry.get("webgpu"), dict):
+                    entry["webgpu"][key] = value
+                    written.append(section_name)
+        if not written:
+            raise ValueError("no session names the webgpu provider")
+        path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{GENAI_CONFIG} could not be edited: {exc}"),
+        )
+    _add(
+        export.checks,
+        events,
+        Check.passed(
+            name,
+            f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
+            "up in float32, not in the output's float16",
+        ),
+    )
 
 
 def _picture_folder(

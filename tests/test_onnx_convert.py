@@ -760,6 +760,33 @@ def _published_report(run, tmp_path: Path) -> dict[str, Any]:
     return _report(tmp_path)[0]
 
 
+def test_a_webgpu_folder_adds_up_its_matmuls_in_float32_and_a_cpu_folder_is_left_alone(
+    run, tmp_path
+):
+    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    assert result.outcome is Outcome.PASSED
+    webgpu = json.loads((tmp_path / "out" / "webgpu-fp32" / GENAI_CONFIG).read_text("utf-8"))
+    options = webgpu["model"]["decoder"]["session_options"]["provider_options"]
+    assert options == [{"webgpu": {"enableMatmulFp32Accumulation": "1"}}]
+    assert _checks(result)["onnx webgpu accumulation webgpu-fp32"] == "passed"
+    assert "decoder" in _detail_of(result, "onnx webgpu accumulation webgpu-fp32")
+    cpu = json.loads((tmp_path / "out" / "cpu-fp32" / GENAI_CONFIG).read_text("utf-8"))
+    assert cpu["model"]["decoder"]["session_options"]["provider_options"] == []
+    assert "onnx webgpu accumulation cpu-fp32" not in _checks(result)
+    # The folder's report describes the edited file, so the folder is still recognised.
+    folder = onnx_folder(tmp_path / "out" / "webgpu-fp32")
+    assert folder is not None and folder.convert_json_matches
+
+
+def test_the_builder_s_own_webgpu_options_are_kept_beside_the_accumulation(run, tmp_path):
+    run.written_options = {"webgpu": [{"webgpu": {"enableGraphCapture": "0"}}]}
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+    config = json.loads((tmp_path / "out" / "webgpu-fp32" / GENAI_CONFIG).read_text("utf-8"))
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [
+        {"webgpu": {"enableGraphCapture": "0", "enableMatmulFp32Accumulation": "1"}}
+    ]
+
+
 @pytest.mark.parametrize(
     "written, opens_on",
     [([], "cpu"), ([{"cuda": {}}], "cuda"), ("x", "a provider list it cannot read")],

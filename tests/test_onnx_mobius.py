@@ -483,6 +483,22 @@ def test_a_bolt_picture_checkpoint_is_built_by_mobius_with_the_trained_template(
     assert "stay in float" in limitations
 
 
+def test_every_session_of_a_bolt_webgpu_folder_adds_up_in_float32(run, tmp_path):
+    result = run_onnx_export(_request(_bolt(tmp_path), tmp_path))
+    assert result.outcome is Outcome.PASSED, _not_passed(result)
+    config = json.loads((tmp_path / "out" / "webgpu-fp32" / GENAI_CONFIG).read_text("utf-8"))
+    sessions = {
+        name: section["session_options"]["provider_options"]
+        for name, section in config["model"].items()
+        if isinstance(section, dict) and "session_options" in section
+    }
+    assert set(sessions) == {"decoder", "embedding", "vision", "speech"}
+    for options in sessions.values():
+        assert options == [{"webgpu": {"enableMatmulFp32Accumulation": "1"}}]
+    cpu = json.loads((tmp_path / "out" / "cpu-fp32" / GENAI_CONFIG).read_text("utf-8"))
+    assert cpu["model"]["vision"]["session_options"]["provider_options"] == []
+
+
 def test_the_int8_recipe_is_quantized_after_the_float_export(run, tmp_path):
     result = run_onnx_export(_request(_bolt(tmp_path), tmp_path, recipes=("int8",)))
     assert result.outcome is Outcome.PASSED, _not_passed(result)

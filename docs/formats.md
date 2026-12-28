@@ -467,6 +467,12 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
+- **A `webgpu-*` folder adds up in float32.** Its `genai_config.json` sets the WebGPU
+  provider's `enableMatmulFp32Accumulation` to `"1"` in every session, which the builder does
+  not write. Without it, MatMul, Gemm and MatMulNBits add up their products in the output's
+  type, float16 for `webgpu-fp16`. On Qwen2.5-0.5B-Instruct's `webgpu-fp16` folder, on an
+  Apple Silicon Mac's GPU against the float32 model on 1,000 rows, 17 rows answered
+  differently without the option and 2 with it.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   For SmolVLM2-500M and InternVL3-1B, which the builder has no model for, it builds the
