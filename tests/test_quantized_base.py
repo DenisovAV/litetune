@@ -357,7 +357,8 @@ _STUB_TRANSFORMERS = r"""
 import sys, torch
 def layer(kind, **parameters):
     made = kind()
-    made.named_parameters = lambda recurse: parameters.items()
+    made.parameters = parameters
+    made.named_parameters = lambda recurse: list(parameters.items())
     return made
 class AutoConfig:
     @staticmethod
@@ -375,12 +376,35 @@ class AutoConfig:
                 "quant_method": "bitsandbytes" if model == "repack" else "custom"
             }
         return config
-class Model:
+class Loaded:
+    # What transformers' quantizer reads of a model: its parameters by full name, each once,
+    # as torch's `named_parameters` gives them, its tied weights and its fp32 modules.
+    all_tied_weights_keys = {}
+    _keep_in_fp32_modules = set()
+    ties = []
+    def tie_weights(self):
+        for module, parameter in self.ties:
+            module.parameters["weight"] = parameter
+    def get_output_embeddings(self): return self.head
+    def named_parameters(self):
+        seen = set()
+        for path, module in self.named_modules():
+            for name, parameter in module.named_parameters(recurse=False):
+                if id(parameter) not in seen:
+                    seen.add(id(parameter))
+                    yield f"{path}.{name}", parameter
+class Model(Loaded):
     def __init__(self, revision):
         P = torch.Parameter
         self.table = P(800)
         Linear, Module = torch.nn.Linear, torch.nn.Module
-        self.head = layer(Linear, weight=self.table if revision == "tied" else P(801))
+        # A head of its own until the model is tied, as transformers builds one.
+        self.head = layer(Linear, weight=P(800 if revision == "tied" else 801))
+        if revision == "tied":
+            self.ties = [(self.head, self.table)]
+            self.all_tied_weights_keys = {"lm_head.weight": "embed.weight"}
+        if revision == "fp32":
+            self._keep_in_fp32_modules = {"k"}
         self.parts = [
             layer(Module, weight=self.table),
             layer(Linear, weight=P(64), bias=P(8)),
@@ -389,21 +413,139 @@ class Model:
             layer(type("Subclass", (Linear,), {}), weight=P(30)),
             self.head,
         ]
-    def tie_weights(self): pass
-    def get_output_embeddings(self): return self.head
     def named_modules(self):
         names = ("embed", "q", "k", "layers.0.experts", "odd", "lm_head")
         return list(zip(names, self.parts, strict=True))
+# Gemma 4's names, as `Gemma4ForConditionalGeneration` has them in transformers 5.27.1: the
+# tower's layers wrap their `nn.Linear` as `.linear` (`Gemma4ClippableLinear`, modeling_gemma4.py
+# :167-176), the embedder's projection is one (`Gemma4MultimodalEmbedder`, :2111-2124) and the
+# last parameter before the head, and the head is tied to the token embeddings once the model
+# is. Two names Gemma 4 does not have sit beside them: each holds a tower's name, but not as a
+# module of its own.
+class Gemma4(Loaded):
+    def __init__(self):
+        P = torch.Parameter
+        Linear, Module = torch.nn.Linear, torch.nn.Module
+        table = P(800)
+        self.head = layer(Linear, weight=P(800))
+        self.ties = [(self.head, table)]
+        self.all_tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+        self.modules = [
+            ("model", layer(Module)),
+            ("model.language_model.embed_tokens", layer(Module, weight=table)),
+            ("model.language_model.layers.0.self_attn.q_proj", layer(Linear, weight=P(64))),
+            ("model.language_model.layers.0.mlp.down_proj", layer(Linear, weight=P(128))),
+            ("model.language_model.vision_tower_gate", layer(Linear, weight=P(16))),
+            ("model.vision_tower.encoder.layers.0.mlp.down_proj", layer(Module)),
+            ("model.vision_tower.encoder.layers.0.mlp.down_proj.linear",
+             layer(Linear, weight=P(900))),
+            ("model.vision_tower.encoder.layers.0.self_attn.q_proj.linear",
+             layer(Linear, weight=P(96))),
+            ("model.embed_vision_norm", layer(Linear, weight=P(8))),
+            ("model.embed_vision.embedding_projection", layer(Linear, weight=P(40))),
+            ("lm_head", self.head),
+        ]
+    def named_modules(self): return list(self.modules)
+# The three rules a name transformers keeps whole matches by (quantizers_utils.py:31-34), and
+# transformers' own `Conv1D`, which its 4-bit load converts like `nn.Linear`.
+class Named(Loaded):
+    _keep_in_fp32_modules = ["gate"]
+    def __init__(self):
+        P = torch.Parameter
+        Linear = torch.nn.Linear
+        from transformers.pytorch_utils import Conv1D
+        self.head = layer(Linear, weight=P(801))
+        self.modules = [
+            ("layers.0.mlp.up_proj", layer(Linear, weight=P(64))),
+            ("layers.0.mlp.gate", layer(Linear, weight=P(32))),
+            ("layers.0.mlp.gate_proj", layer(Linear, weight=P(16))),
+            ("layers.1.mlp.down_proj", layer(Linear, weight=P(128))),
+            ("layers.1.attn.c_attn", layer(Conv1D, weight=P(24), bias=P(6))),
+            ("lm_head", self.head),
+        ]
+    def named_modules(self): return list(self.modules)
+def build(config):
+    assert torch.where == ["meta"], "built with real memory"
+    model = {"gemma4": Gemma4, "names": Named}.get(config.asked[0])
+    model = model() if model else Model(config.asked[1])
+    # As `PreTrainedModel._from_config` does, unless `no_tie_weights` turned it off.
+    model.tie_weights()
+    return model
 class AutoModelForCausalLM:
     @staticmethod
     def from_config(config):
-        assert torch.where == ["meta"], "built with real memory"
-        return Model(config.asked[1])
+        if config.asked[0] == "vlm":
+            raise ValueError("Unrecognized configuration class for AutoModelForCausalLM.")
+        return build(config)
+class AutoModelForImageTextToText:
+    @staticmethod
+    def from_config(config): return build(config)
 """
 _STUB_QUANTIZERS = """
 class AutoHfQuantizer:
     @staticmethod
     def supports_quant_method(stored): return stored["quant_method"] == "bitsandbytes"
+"""
+# As transformers 5.27.1 has them, quantizers/base.py:38-62 and :260-280.
+_STUB_QUANTIZERS_BASE = r"""
+def get_keys_to_not_convert(model) -> list:
+    tied_keys = set()
+    if len(model.all_tied_weights_keys) > 0:
+        tied = model.all_tied_weights_keys
+        tied_keys = set(tied.values()) | set(tied.keys())
+    last_module_key = {list(model.named_parameters())[-1][0]}
+    output_emb_module = model.get_output_embeddings()
+    output_emb_keys = {
+        name
+        for name, module in model.named_modules()
+        if output_emb_module is not None and id(module) == id(output_emb_module)
+    }
+    modules_to_not_convert = tied_keys | last_module_key | output_emb_keys
+    modules_to_not_convert = list({k.removesuffix(".weight") for k in modules_to_not_convert})
+    return list(modules_to_not_convert)
+class HfQuantizer:
+    @staticmethod
+    def get_modules_to_not_convert(
+        model, skip_modules=None, keep_in_fp32_modules=None, add_default_skips=False
+    ):
+        if skip_modules is None or add_default_skips:
+            modules_to_not_convert = get_keys_to_not_convert(model)
+        else:
+            modules_to_not_convert = []
+        if skip_modules is not None:
+            modules_to_not_convert.extend(skip_modules)
+        if keep_in_fp32_modules is not None:
+            modules_to_not_convert.extend(keep_in_fp32_modules)
+        modules_to_not_convert = list(set(modules_to_not_convert))
+        return modules_to_not_convert
+"""
+# As transformers 5.27.1 has it, initialization.py:290-305: tying turned off while it holds.
+_STUB_INITIALIZATION = """
+import contextlib
+@contextlib.contextmanager
+def no_tie_weights():
+    from transformers import Loaded
+    original = Loaded.tie_weights
+    Loaded.tie_weights = lambda self: None
+    try:
+        yield
+    finally:
+        Loaded.tie_weights = original
+"""
+_STUB_PYTORCH_UTILS = """
+import torch
+class Conv1D(torch.nn.Module): pass
+"""
+# transformers 5.27.1's own, quantizers/quantizers_utils.py:26-37.
+_STUB_QUANTIZERS_UTILS = r"""
+import re
+def should_convert_module(full_name, patterns=None):
+    if patterns is None:
+        return True
+    boundary = r"(?:(?<=\.)|(?=\.|$))"
+    return not any(
+        re.match(rf"(?:{key}){boundary}", full_name) or full_name.endswith(key) for key in patterns
+    )
 """
 
 
@@ -419,8 +561,14 @@ class ProbeEnv:
         package = self.stub / "transformers"
         (package / "quantizers").mkdir(parents=True)
         (package / "__init__.py").write_text(_STUB_TRANSFORMERS, encoding="utf-8")
+        (package / "initialization.py").write_text(_STUB_INITIALIZATION, encoding="utf-8")
+        (package / "pytorch_utils.py").write_text(_STUB_PYTORCH_UTILS, encoding="utf-8")
         (package / "quantizers" / "__init__.py").write_text("", encoding="utf-8")
         (package / "quantizers" / "auto.py").write_text(_STUB_QUANTIZERS, encoding="utf-8")
+        (package / "quantizers" / "base.py").write_text(_STUB_QUANTIZERS_BASE, encoding="utf-8")
+        (package / "quantizers" / "quantizers_utils.py").write_text(
+            _STUB_QUANTIZERS_UTILS, encoding="utf-8"
+        )
 
     def run(self, args, timeout=None):
         return subprocess.run(
@@ -436,8 +584,10 @@ def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
     read, why = read_size(ProbeEnv(tmp_path), "org/model", None)
 
     assert why == ""
-    # A linear layer's weight, and not its bias, nor the head, nor experts in one tensor.
+    # A linear layer's weight, and not its bias, nor experts in one tensor, nor the head,
+    # which transformers keeps whole by default as the output layer and the last.
     assert read.linear_parameters == 64 + 128
+    assert read.kept_whole_parameters == 801
     # Nor a subclass of one, which transformers leaves as it is.
     assert read.other_parameters == 800 + 8 + 5000 + 30 + 801
     assert read.expert_parameters == 5000
@@ -448,6 +598,81 @@ def test_the_probe_sorts_parameters_by_what_4_bits_does_to_them(tmp_path):
     assert read.gpu == "cuda"
     assert not read.quantized_already
     assert read.ram_bytes and read.ram_bytes > 2**30
+
+
+GEMMA4_SKIPPED = ("model.vision_tower", "model.embed_vision", "lm_head")
+
+
+def test_the_probe_counts_what_a_picture_run_keeps_out_of_4_bits_as_held_whole(tmp_path):
+    """The towers' linear layers, by Gemma 4's own names, stay in bfloat16 at load and
+    float32 once peft prepares the base: counted with the others, never as 4-bit."""
+    read, why = read_size(ProbeEnv(tmp_path), "gemma4", None, skip_modules=GEMMA4_SKIPPED)
+
+    assert why == ""
+    # A name that only holds a tower's, inside a module or past its end, is not the tower's.
+    assert read.linear_parameters == 64 + 128 + 16 + 8
+    assert read.kept_whole_parameters == 900 + 96 + 40
+    assert read.other_parameters == 800 + 900 + 96 + 40
+    # Converted to float32 one tensor at a time like any other, and never dequantized.
+    assert read.largest_other == 900
+    assert read.largest_linear == 128
+    assert read.as_dict()["kept_whole_parameters"] == 900 + 96 + 40
+
+
+def test_the_probe_of_a_text_run_keeps_what_transformers_keeps_whole_by_default(tmp_path):
+    """With no list, transformers' own defaults: the tied weights, the output head, and the
+    module of the model's last parameter, read of the model as `from_pretrained` builds it,
+    untied, where the last parameter is the head's own. The embedder's projection, last
+    before the head, goes into the 4 bits; the head, tied, counts once, as the table."""
+    read, why = read_size(ProbeEnv(tmp_path), "gemma4", None)
+
+    assert why == ""
+    assert read.linear_parameters == 64 + 128 + 16 + 900 + 96 + 8 + 40
+    assert read.kept_whole_parameters == 0
+    assert read.other_parameters == 800
+    assert read.largest_linear == 900
+
+
+def test_the_probe_matches_names_by_suffix_and_as_a_pattern_and_converts_conv1d(tmp_path):
+    """`gate` from the model's float32 modules keeps `layers.0.mlp.gate` whole by its end, and
+    not `gate_proj`. transformers' `Conv1D` goes into the 4 bits; its bias does not."""
+    read, why = read_size(ProbeEnv(tmp_path), "names", None)
+    assert why == ""
+    assert read.linear_parameters == 64 + 16 + 128 + 24
+    assert read.kept_whole_parameters == 32 + 801
+    assert read.other_parameters == 32 + 6 + 801
+
+    # A name given as a pattern matches every module it describes, up to a module's end.
+    pattern = r"layers\.\d\.mlp\.down_proj"
+    read, why = read_size(ProbeEnv(tmp_path / "pattern"), "names", None, skip_modules=(pattern,))
+    assert why == ""
+    assert read.linear_parameters == 64 + 16 + 24 + 801
+    assert read.kept_whole_parameters == 128 + 32
+
+
+def test_the_probe_builds_the_model_with_the_class_the_run_loads_it_with(tmp_path):
+    """A vision-language checkpoint `AutoModelForCausalLM` does not map is read at all only
+    with the class the run names for it."""
+    read, why = read_size(ProbeEnv(tmp_path), "vlm", None, auto_model="AutoModelForImageTextToText")
+    assert why == "" and read.linear_parameters == 64 + 128
+    read, why = read_size(ProbeEnv(tmp_path / "causal"), "vlm", None)
+    assert read is None and why.startswith("ValueError: Unrecognized configuration class")
+
+
+def test_a_list_of_modules_replaces_transformers_defaults_as_the_load_does(tmp_path):
+    """Naming any module leaves out the defaults, the head among them: a list that does not
+    name it puts it in the 4 bits, and the probe counts it so."""
+    read, why = read_size(ProbeEnv(tmp_path), "org/model", None, skip_modules=("q",))
+    assert why == ""
+    assert read.linear_parameters == 128 + 801
+    assert read.kept_whole_parameters == 64
+
+
+def test_the_probe_keeps_the_models_float32_modules_whole(tmp_path):
+    read, why = read_size(ProbeEnv(tmp_path), "org/model", "fp32")
+    assert why == ""
+    assert read.linear_parameters == 64
+    assert read.kept_whole_parameters == 128 + 801
 
 
 def test_the_probe_counts_a_tied_head_once_and_reads_the_revision_asked(tmp_path):
@@ -599,11 +824,12 @@ def sized(trainer, monkeypatch):  # noqa: F811
     trainer.probe_device = "cuda"
     trainer.device = "cuda"
     state = SimpleNamespace(
-        size=size(*GEMMA4_31B, ram_bytes=10**12), asked=[], ran_in=[], trainer=trainer
+        size=size(*GEMMA4_31B, ram_bytes=10**12), asked=[], classes=[], ran_in=[], trainer=trainer
     )
 
-    def answer(env, model, revision, timeout=0):
-        state.asked.append((env.name, model, revision))
+    def answer(env, model, revision, timeout=0, skip_modules=(), auto_model=None):
+        state.asked.append((env.name, model, revision, tuple(skip_modules)))
+        state.classes.append(auto_model)
         return state.size, "" if state.size else "offline"
 
     def run(self, args, timeout=3600, **kwargs):
@@ -659,7 +885,10 @@ def test_a_base_that_does_not_fit_trains_in_4_bits_and_says_so(sized, lora):
         "double_quant": True,
         "compute_dtype": "bfloat16",
     }
-    assert sized.asked == [("train", "Qwen/Qwen3-1.7B", "abc")]
+    # A run on text keeps nothing but the head out of the 4 bits, transformers' default.
+    assert sized.asked == [("train", "Qwen/Qwen3-1.7B", "abc", ())]
+    # Built as the run loads it, with transformers' default class for a text checkpoint.
+    assert sized.classes == [None]
     assert sized.ran_in[-1] == "train-qlora"
     assert the_check(result).outcome is Outcome.PASSED
     report = result.as_dict()
@@ -765,7 +994,7 @@ def test_on_mps_a_base_that_does_not_fit_trains_in_4_bits_in_bfloat16(on_mps, lo
     # bfloat16 as on CUDA, not mps's float32 default.
     assert (config["dtype"], config["dtype_source"]) == ("bfloat16", QUANTIZED_MPS_DTYPE_SOURCE)
     assert on_mps.ran_in[-1] == "train-qlora"
-    assert on_mps.asked == [("train", "Qwen/Qwen3-1.7B", None)]
+    assert on_mps.asked == [("train", "Qwen/Qwen3-1.7B", None, ())]
     record = result.as_dict()["quantized_base_decision"]
     assert record["base"] == "nf4"
     assert "in float32" in record["reason"] and "Metal recommends" in record["reason"]
@@ -888,12 +1117,40 @@ def test_a_picture_base_that_does_not_fit_trains_in_4_bits_in_the_picture_enviro
         "skip_modules": ["model.vision_tower", "model.embed_vision", "lm_head"],
     }
     assert config["images"] is not None
+    # The size is read with the same modules out of the 4 bits as the run keeps out.
+    assert sized.asked == [
+        (
+            "train-vision",
+            "google/gemma-4-31B-it",
+            None,
+            tuple(config["quantization"]["skip_modules"]),
+        )
+    ]
     assert sized.ran_in[-1] == "train-vision-qlora"
     assert "train-qlora" not in sized.ran_in
     assert result.as_dict()["request"]["environment"]["name"] == "train-vision-qlora"
     assert said(result)
     # No 4-bit run on pictures is measured: the report says so.
     assert any("Not measured on rows with a picture" in x for x in result.limitations)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "LiquidAI/LFM2.5-VL-450M",
+        "OpenGVLab/InternVL3-1B-hf",
+        "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    ],
+)
+def test_a_vision_language_base_is_sized_with_the_class_the_run_loads_it_with(
+    sized, lora, tmp_path, model
+):
+    """`AutoModelForCausalLM` maps none of these: built with it, the probe would read no
+    size, and `auto` would keep the base whole however little the GPU has."""
+    run_tune(_picture_run(lora, tmp_path, model))
+    (config,) = sized.trainer.configs
+    assert config["auto_model"] == "AutoModelForImageTextToText"
+    assert sized.classes == [config["auto_model"]]
 
 
 def test_on_mps_a_picture_base_is_not_held_in_4_bits(on_mps, lora, tmp_path):
