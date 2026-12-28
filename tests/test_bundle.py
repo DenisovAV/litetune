@@ -2283,9 +2283,7 @@ def _video_verify_manifest(tmp_path, video) -> str:
 @pytest.mark.parametrize(
     "metrics", [None, {"images": {"model": SMOLVLM2}}], ids=["no-record", "pictures-only"]
 )
-def test_bundle_refuses_a_verify_of_video_rows_without_the_video_record(
-    tmp_path, metrics, capsys
-):
+def test_bundle_refuses_a_verify_of_video_rows_without_the_video_record(tmp_path, metrics, capsys):
     """The video block is read from the training record: a bundle whose verify measured rows
     with a video, given no record of that training, would leave it out and say nothing."""
     from litetune import cli
