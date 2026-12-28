@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from llm_video_fixtures import FakeVideoDecoder, avi, box, ebml, mkv, mp4
+from llm_video_fixtures import FakeVideoDecoder, avi, box, clip_id, ebml, mkv, mp4
 from test_embedding_prepare_images import _fake_image, _records, _rows_file
 
 from litetune import envs, llm_video
@@ -430,6 +430,7 @@ def test_the_check_reads_the_window_ffmpeg_probes():
         # A DASH manifest's text past the window FFmpeg probes is not probed.
         (mp4(b"\x00" * HEAD + MPD), ".mp4"),
     ],
+    ids=clip_id,
 )
 def test_a_well_formed_container_is_taken(data, name):
     assert _problem(data) is None
@@ -597,6 +598,7 @@ def test_a_video_carrying_a_manifest_in_the_window_is_refused_by_its_line(tmp_pa
 @pytest.mark.parametrize(
     "data",
     [mp4(b"rest"), mp4(b"rest", brand=b"qt  "), mkv(), avi(), mp4(b"\x01" * (2 * HEAD))],
+    ids=clip_id,
 )
 def test_mp4_mov_matroska_and_avi_are_decoded(tmp_path, data):
     rows = _rows(tmp_path)

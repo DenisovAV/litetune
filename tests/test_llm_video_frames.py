@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from llm_video_fixtures import mp4, smolvlm2_parts
+from llm_video_fixtures import clip_id, mp4, smolvlm2_parts
 
 from litetune import envs, llm_video
 from litetune.llm_video import (
@@ -402,6 +402,7 @@ MPD = b'<MPD profiles="urn:mpeg:dash:profile:isoff-live:2011"><BaseURL>/etc/</Ba
             "ValueError: carries b'<mpd' in its first 1048576 bytes, which FFmpeg's DASH",
         ),
     ],
+    ids=clip_id,
 )
 def test_the_script_refuses_what_ffmpeg_could_probe_as_a_manifest(tmp_path, data, refusal):
     facts, processor, _ = _run_clip(tmp_path, data)

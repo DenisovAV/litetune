@@ -173,6 +173,15 @@ def write_video(
 # -- a clip's container, as `llm_video.CONTAINER_SOURCE` reads it ------------------------------
 
 
+def clip_id(value: object) -> str | None:
+    """A test id for a clip's bytes: its length and the start of its sha256. pytest's own id is
+    the bytes escaped, megabytes for a clip past `CONTAINER_HEAD`, and on Windows it goes into
+    `PYTEST_CURRENT_TEST`, which takes at most 32767 characters."""
+    if isinstance(value, bytes):
+        return f"{len(value)}B-{hashlib.sha256(value).hexdigest()[:8]}"
+    return None
+
+
 def box(kind: bytes, payload: bytes) -> bytes:
     """An ISO base media box: its 32-bit big-endian size, its type, its payload
     (ISO/IEC 14496-12, 4.2)."""

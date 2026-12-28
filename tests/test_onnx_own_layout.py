@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -868,6 +869,7 @@ def test_frames_that_give_other_rows_or_cannot_run_are_refused():
         namespace["max_frames_run"](out_of_memory, 64, 4, 6, 4)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no `resource` module")
 @pytest.mark.parametrize("platform, peak", [("darwin", 3 * 1024 * 1024), ("linux", 3 * 1024)])
 def test_the_peak_rss_is_read_in_the_platforms_unit(monkeypatch, platform, peak):
     import resource
@@ -959,3 +961,12 @@ def test_the_vision_graph_is_exported_on_two_different_pictures():
     )
     assert "second = to_patches(picture.flip(-1), grid, patch)\n" in PARTS_SOURCE
     assert '    picture_axis_held(graph, int(spec["vision_batch"]))\n' in PARTS_SOURCE
+
+
+def test_windows_reads_its_peak_working_set_not_getrusage(monkeypatch):
+    # Windows has no `resource`; the script asks the process's own memory counters there.
+    namespace = _parts_namespace()
+    monkeypatch.setattr(sys, "platform", "win32")
+    namespace["windows_peak_working_set_mb"] = lambda: 12.5
+    assert namespace["peak_rss_mb"]() == 12.5
+    assert "PeakWorkingSetSize" in PARTS_SOURCE and "K32GetProcessMemoryInfo" in PARTS_SOURCE

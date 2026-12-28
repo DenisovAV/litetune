@@ -439,11 +439,39 @@ def batch_parity(run, first, second):
                 float(np.abs(together - alone).max()) / scale)
 
 
+def windows_peak_working_set_mb():
+    "This process's peak working set in MiB, by K32GetProcessMemoryInfo; None if it fails."
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                "PagefileUsage", "PeakPagefileUsage")]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    counters = Counters()
+    counters.cb = ctypes.sizeof(Counters)
+    if not kernel32.K32GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return None
+    return round(counters.PeakWorkingSetSize / (1024 * 1024), 1)
+
+
 def peak_rss_mb():
-    "This process's peak resident set so far, in MiB, or None where the platform has no "
-    "getrusage. ru_maxrss is in bytes on macOS (getrusage(2): 'the maximum resident set size "
-    "utilized (in bytes)') and in kilobytes on Linux (getrusage(2), Linux man-pages: 'in "
-    "kilobytes')."
+    "This process's peak resident set so far, in MiB. ru_maxrss is in bytes on macOS "
+    "(getrusage(2): 'the maximum resident set size utilized (in bytes)') and in kilobytes on "
+    "Linux (getrusage(2), Linux man-pages: 'in kilobytes'); Windows has no getrusage, and its "
+    "peak working set is PROCESS_MEMORY_COUNTERS.PeakWorkingSetSize, in bytes "
+    "(K32GetProcessMemoryInfo, psapi.h)."
+    if sys.platform == "win32":
+        return windows_peak_working_set_mb()
     try:
         import resource
     except ImportError:

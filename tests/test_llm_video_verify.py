@@ -613,7 +613,7 @@ def _reference(tmp_path: Path, video: Any = "spec") -> Path:
     from litetune.llm_images import TEMPLATE_FILE
 
     model = _video_checkpoint(tmp_path / "ref", video=video)
-    (model / TEMPLATE_FILE).write_text(SMOLVLM2_TEMPLATE, encoding="utf-8")
+    (model / TEMPLATE_FILE).write_bytes(SMOLVLM2_TEMPLATE.encode())
     sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
     sidecar["prompt_mode"] = "runtime_rendered"
     (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
