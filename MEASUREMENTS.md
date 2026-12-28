@@ -6762,8 +6762,9 @@ frames, each one a picture in its turn with the checkpoint's own text around it.
 2 epochs, batch 8, seed 0, `tune` on MPS in float32 with a sequence length of 8192: 200 steps in
 2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
 recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
-CPU and WebGPU folders; their vision graph takes a video's 64 frames in one run, giving 4,096
-rows for them, and two pictures in one batch give each one's rows alone to 2e-06.
+CPU and WebGPU folders; their vision graph, its attention onnxruntime's MultiHeadAttention, takes
+a video's 64 frames in one run, giving 4,096 rows for them, and two pictures in one batch give
+each one's rows alone to 2.1e-06.
 
 `verify --scorer exact-text` on all 307 held-out rows, on LiteRT-LM 0.21.0 and onnxruntime-genai
 0.20.0. The reference is the tuned checkpoint in transformers, float32: 0.4984 ±0.0559. Every
@@ -6781,20 +6782,18 @@ scores below the reference.
 | `int8` | 523,563,360 | Mac GPU text, Mac GPU vision | 0.5081 | −0.0098 [−0.0405, +0.0197], 19 discordant, unresolved | 0.9381 |
 | `int4` | 337,195,360 | CPU text, CPU vision | 0.4919 | +0.0065 [−0.0310, +0.0445], 32 discordant, unresolved | 0.8730 |
 | `int4` | 337,195,360 | Mac GPU text, Mac GPU vision | 0.4984 | 0.0000 [−0.0377, +0.0377], 32 discordant, unresolved | 0.8860 |
-| ONNX `cpu-fp32` | 2,034,058,558 | onnxruntime-genai CPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
-| ONNX `cpu-int8` | 993,696,148 | onnxruntime-genai CPU | 0.4886 | +0.0098 [−0.0114, +0.0335], 9 discordant, unresolved | 0.9674 |
-| ONNX `cpu-int4` | 842,835,094 | onnxruntime-genai CPU | 0.4886 | +0.0098 [−0.0447, +0.0644], 71 discordant, unresolved | 0.7329 |
-| ONNX `webgpu-fp32` | 2,034,059,254 | onnxruntime-genai WebGPU, Mac GPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
-| ONNX `webgpu-fp16` | 1,214,504,980 | onnxruntime-genai WebGPU, Mac GPU | 0.4853 | +0.0130 [−0.0139, +0.0420], 16 discordant, unresolved | 0.9446 |
-| ONNX `webgpu-int8` | 875,288,191 | onnxruntime-genai WebGPU, Mac GPU | 0.4723 | +0.0261 [+0.0075, +0.0519], 10 discordant, resolved | 0.9642 |
-| ONNX `webgpu-int4` | 724,427,098 | onnxruntime-genai WebGPU, Mac GPU | 0.4919 | +0.0065 [−0.0476, +0.0607], 70 discordant, unresolved | 0.7362 |
+| ONNX `cpu-fp32` | 2,034,054,151 | onnxruntime-genai CPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
+| ONNX `cpu-int8` | 993,691,741 | onnxruntime-genai CPU | 0.4984 | 0.0000 [−0.0235, +0.0235], 10 discordant, unresolved | 0.9642 |
+| ONNX `cpu-int4` | 842,830,687 | onnxruntime-genai CPU | 0.4886 | +0.0098 [−0.0440, +0.0637], 69 discordant, unresolved | 0.7427 |
+| ONNX `webgpu-fp32` | 2,034,054,847 | onnxruntime-genai WebGPU, Mac GPU | 0.4984 | 0.0000 [−0.0124, +0.0124], 0 discordant, unresolved | 1.0000 |
+| ONNX `webgpu-fp16` | 1,214,500,573 | onnxruntime-genai WebGPU, Mac GPU | 0.4853 | +0.0130 [−0.0139, +0.0420], 16 discordant, unresolved | 0.9479 |
+| ONNX `webgpu-int8` | 875,283,784 | onnxruntime-genai WebGPU, Mac GPU | 0.4788 | +0.0195 [−0.0008, +0.0449], 10 discordant, unresolved | 0.9674 |
+| ONNX `webgpu-int4` | 724,422,691 | onnxruntime-genai WebGPU, Mac GPU | 0.5016 | −0.0033 [−0.0578, +0.0513], 71 discordant, unresolved | 0.7329 |
 
-The `webgpu-int8` folder's loss is resolved: its whole interval lies above zero. Every bundle
+No loss in the table is resolved: every interval includes zero. Every bundle
 read back holds a session to `max_num_tokens` 8192, and on the CPU and the Mac's GPU verify sent
-8192 and the runtime reported it. The ONNX folders above were built with the vision graph's
-attention written eager, a MatMul and a Softmax a layer, as `convert onnx` wrote it then; its
-run over 64 frames raised the export script's peak RSS from 6,226.0 MiB to 16,560.8 MiB.
-`convert onnx` now writes that attention as onnxruntime's MultiHeadAttention.
+8192 and the runtime reported it. The ONNX vision graph's run over 64 frames raised the export
+script's peak RSS from 5,998.3 MiB to 11,134.5 MiB.
 
 ## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips
 
