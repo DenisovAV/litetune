@@ -372,3 +372,292 @@ def test_int4_codes_pack_as_matmulnbits_reads_them(g):
     assert (g["unpack"](np, packed, 4, 2, 32) - 8 == q).all()
     # -8 and -7 side by side: the first in the low nibble.
     assert g["pack4"](np, np.array([[-8, -7] * 16]))[0, 0, 0] == 0x10
+
+
+# --- the encoder's attention at int8, and float16 storage ----------------------------------------
+
+HEADS, SEQ = 4, 6
+
+
+def _encoder(np: Any, k: int = WIDTH, dtype: Any = None) -> tuple[Any, Any]:  # noqa: D401
+    """x -> Attention(com.microsoft, packed weight [K, 3K], bias) -> `out`, the builder's encoder
+    attention; and the float weight."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    w = np.random.default_rng(5).standard_normal((k, 3 * k)).astype(dtype or np.float32) * 0.1
+    b = np.zeros(3 * k, dtype or np.float32)
+    elem = TensorProto.FLOAT16 if dtype == np.float16 else TensorProto.FLOAT
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Attention",
+                ["x", "model.layers.0.attn.qkv_proj.weight", "model.layers.0.attn.qkv_proj.bias"],
+                ["out"],
+                domain="com.microsoft",
+                num_heads=HEADS,
+                name="attn",
+            )
+        ],
+        "encoder",
+        [helper.make_tensor_value_info("x", elem, [1, SEQ, k])],
+        [helper.make_tensor_value_info("out", elem, None)],
+        [
+            numpy_helper.from_array(w, "model.layers.0.attn.qkv_proj.weight"),
+            numpy_helper.from_array(b, "model.layers.0.attn.qkv_proj.bias"),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+    )
+    return model, w
+
+
+def _out(model: Any, x: Any) -> Any:
+    ort = pytest.importorskip("onnxruntime")
+
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    return session.run(["out"], {"x": x})[0]
+
+
+def test_the_encoders_attention_weight_is_stored_int8_and_computes_as_its_blocks(g):
+    import numpy as np
+    from onnx import numpy_helper
+
+    model, w = _encoder(np)
+    x = np.random.default_rng(6).standard_normal((1, SEQ, WIDTH)).astype(np.float32)
+    before = _out(model, x)
+    report = g["int8_attention"](np, model)
+    after = _out(model, x)
+
+    name = "model.layers.0.attn.qkv_proj.weight"
+    assert (report["attention"], report["int8"], report["written"]) == (1, 1, [name])
+    inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    assert name not in inits
+    q, s = inits[name + "/int8"], inits[name + "/scale"]
+    assert q.dtype == np.int8 and q.shape == w.shape and s.shape == (WIDTH // 32, 3 * WIDTH)
+    blocks = w.reshape(-1, 32, 3 * WIDTH)
+    np.testing.assert_allclose(s, np.abs(blocks).max(axis=1) / 127, rtol=1e-6)
+    np.testing.assert_array_equal(q, np.round(blocks / s[:, None, :]).reshape(w.shape))
+    assert q.max() == 127 and q.min() == -127
+    back = (q.reshape(-1, 32, 3 * WIDTH) * s[:, None, :]).reshape(w.shape)
+    assert report["max_moved"] == pytest.approx(g["relative"](np, back, w))
+    assert report["max_moved"] < 0.01
+    dq = next(n for n in model.graph.node if n.op_type == "DequantizeLinear")
+    assert g["attr"](dq, "block_size") == 32 and g["attr"](dq, "axis") == 0
+    assert max(o.version for o in model.opset_import if o.domain in ("", "ai.onnx")) >= 21
+    assert g["relative"](np, after, before) < 0.02
+    # Again: the weight is counted as int8 and nothing is written twice.
+    again = g["int8_attention"](np, model)
+    assert (again["attention"], again["int8"], again["written"]) == (1, 1, [])
+    np.testing.assert_array_equal(_out(model, x), after)
+
+
+def test_a_float16_attention_weight_keeps_float16_scales(g):
+    import numpy as np
+    from onnx import numpy_helper
+
+    model, _ = _encoder(np, dtype=np.float16)
+    g["int8_attention"](np, model)
+    inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    assert inits["model.layers.0.attn.qkv_proj.weight/scale"].dtype == np.float16
+
+
+def test_an_attention_weight_off_the_blocks_of_32_is_refused(g):
+    import numpy as np
+
+    model, _ = _encoder(np, k=40)
+    with pytest.raises(ValueError, match="not \\[K, 3N\\] with K in blocks of 32"):
+        g["int8_attention"](np, model)
+
+
+def test_an_attention_weight_some_other_node_makes_is_refused(g):
+    import numpy as np
+    from onnx import helper
+
+    model, _ = _encoder(np)
+    name = "model.layers.0.attn.qkv_proj.weight"
+    for t in list(model.graph.initializer):
+        if t.name == name:
+            t.name = "raw"
+    model.graph.node.insert(0, helper.make_node("Identity", ["raw"], [name]))
+    with pytest.raises(ValueError, match="neither an initializer nor int8"):
+        g["int8_attention"](np, model)
+
+
+def test_an_attention_weight_int8_cannot_hold_is_refused(g):
+    import numpy as np
+
+    moved = g["int8_attention"](np, _encoder(np)[0])["max_moved"]
+    g["ATTENTION_TOLERANCE"] = moved * 1.01
+    assert g["int8_attention"](np, _encoder(np)[0])["int8"] == 1
+    g["ATTENTION_TOLERANCE"] = moved * 0.99
+    with pytest.raises(ValueError, match="from the float one, over"):
+        g["int8_attention"](np, _encoder(np)[0])
+
+
+def test_an_attention_weight_a_dequantize_of_other_than_int8_makes_is_refused(g):
+    import numpy as np
+    from onnx import helper, numpy_helper
+
+    model, _ = _encoder(np)
+    name = "model.layers.0.attn.qkv_proj.weight"
+    for t in list(model.graph.initializer):
+        if t.name == name:
+            model.graph.initializer.remove(t)
+    codes = np.zeros((WIDTH, 3 * WIDTH), np.uint8)
+    model.graph.initializer.extend(
+        [numpy_helper.from_array(codes, "codes"), numpy_helper.from_array(np.float32(1), "s")]
+    )
+    model.graph.node.insert(0, helper.make_node("DequantizeLinear", ["codes", "s"], [name]))
+    with pytest.raises(ValueError, match="neither an initializer nor int8"):
+        g["int8_attention"](np, model)
+
+
+ROWS = 16  # positions of 16 x 96 values: over HALF_MINIMUM
+
+
+def _mixed(np: Any) -> Any:
+    """x -> Add(a large float table) -> MatMulNBits (float32 scales) -> Add(a small bias)."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(7)
+    big = rng.standard_normal((ROWS, WIDTH)).astype(np.float32)
+    small = rng.standard_normal(64).astype(np.float32)
+    b, s, z = _quantized(np, rng.standard_normal((64, WIDTH)).astype(np.float32), 8, True)
+    names = ["fc.MatMul.weight_Q8", "fc.MatMul.weight_scale", "fc.MatMul.weight_zp"]
+    graph = helper.make_graph(
+        [
+            helper.make_node("Add", ["x", "positions"], ["h"]),
+            helper.make_node(
+                "MatMulNBits",
+                ["h", *names],
+                ["y"],
+                domain="com.microsoft",
+                K=WIDTH,
+                N=64,
+                bits=8,
+                block_size=32,
+            ),
+            helper.make_node("Add", ["y", "fc.bias"], ["out"]),
+        ],
+        "mixed",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, ROWS, WIDTH])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, None)],
+        [
+            numpy_helper.from_array(big, "positions"),
+            numpy_helper.from_array(small, "fc.bias"),
+            numpy_helper.from_array(b, names[0]),
+            numpy_helper.from_array(s, names[1]),
+            numpy_helper.from_array(z, names[2]),
+        ],
+    )
+    return helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+
+
+def test_floats_no_quantized_op_reads_are_stored_float16_and_computed_float32(g):
+    import numpy as np
+    import onnx
+    from onnx import numpy_helper
+
+    model = _mixed(np)
+    x = np.random.default_rng(8).standard_normal((1, ROWS, WIDTH)).astype(np.float32)
+    before = _out(model, x)
+    assert g["float32_left"](model) == ["positions"]
+    report = g["half_floats"](np, model)
+    after = _out(model, x)
+
+    assert report == {
+        "tensors": 1,
+        "bytes_before": ROWS * WIDTH * 4,
+        "bytes_after": ROWS * WIDTH * 2,
+    }
+    inits = {t.name: t for t in model.graph.initializer}
+    assert inits["positions/float16"].data_type == onnx.TensorProto.FLOAT16
+    assert "positions" not in inits
+    # The quantized op's scales and the bias too small for a Cast of its own stay float32.
+    assert inits["fc.MatMul.weight_scale"].data_type == onnx.TensorProto.FLOAT
+    assert inits["fc.bias"].data_type == onnx.TensorProto.FLOAT
+    cast = next(n for n in model.graph.node if n.op_type == "Cast")
+    assert g["attr"](cast, "to") == onnx.TensorProto.FLOAT and list(cast.output) == ["positions"]
+    assert g["float32_left"](model) == []
+    assert after.dtype == np.float32
+    np.testing.assert_allclose(after, before, rtol=2e-2, atol=2e-2)
+    half = numpy_helper.to_array(inits["positions/float16"])
+    assert half.dtype == np.float16
+    # Again: nothing left to store.
+    assert g["half_floats"](np, model)["tensors"] == 0
+
+
+def test_the_inputs_of_quantized_ops_are_kept_at_their_type(g):
+    import numpy as np
+    from onnx import helper
+
+    model = _mixed(np)
+    model_in = g["quantized_inputs"](model.graph)
+    assert model_in == {"fc.MatMul.weight_Q8", "fc.MatMul.weight_scale", "fc.MatMul.weight_zp"}
+    enc, _ = _encoder(np)
+    g["int8_attention"](np, enc)
+    name = "model.layers.0.attn.qkv_proj.weight"
+    assert {name + "/int8", name + "/scale"} <= g["quantized_inputs"](enc.graph)
+    gbq = helper.make_node("GatherBlockQuantized", ["data", "ids", "scales", "zp"], ["rows"])
+    graph = helper.make_graph([gbq], "lookup", [], [])
+    assert {"data", "scales", "zp"} <= g["quantized_inputs"](graph)
+
+
+def test_the_scales_of_a_quantized_op_stay_float32_however_large(g):
+    import numpy as np
+    import onnx
+
+    model, _ = _encoder(np, k=128)  # scales of 4 x 384 values: over HALF_MINIMUM
+    g["int8_attention"](np, model)
+    assert g["half_floats"](np, model)["tensors"] == 0
+    scale = next(t for t in model.graph.initializer if t.name.endswith("/scale"))
+    assert scale.data_type == onnx.TensorProto.FLOAT
+    assert g["float32_left"](model) == []
+
+
+@pytest.fixture
+def script() -> dict[str, Any]:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from litetune import stt_onnx
+
+    scope: dict[str, Any] = {"__file__": "stt_onnx_script.py"}
+    exec(stt_onnx._ONNX_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+    return scope
+
+
+@pytest.mark.parametrize(
+    ("provider", "precision", "attention", "storage"),
+    [
+        ("cpu", "fp32", False, False),
+        ("cpu", "fp16", False, False),
+        ("cpu", "int8", True, True),
+        ("cpu", "int4", True, True),
+        ("cuda", "int8", True, False),
+        ("webgpu", "int4", True, False),
+    ],
+)
+def test_int8_and_int4_folders_get_int8_attention_and_cpu_ones_float16_storage(
+    script, tmp_path, provider, precision, attention, storage
+):
+    import numpy as np
+    import onnx
+
+    script["save"](onnx, _encoder(np)[0], str(tmp_path / "encoder.onnx"))
+    script["save"](onnx, _decoder(np, _table(np), "float"), str(tmp_path / "decoder.onnx"))
+    entry = {"path": str(tmp_path), "provider": provider, "precision": precision}
+    record = script["rewrite"](np, entry, {}, str(tmp_path), None, None, None, None)
+
+    assert ("encoder_attention" in record) is attention
+    assert ("float16_storage" in record) is storage
+    encoder = onnx.load(str(tmp_path / "encoder.onnx"))
+    dequantized = [n for n in encoder.graph.node if n.op_type == "DequantizeLinear"]
+    assert len(dequantized) == (1 if attention else 0)
+    if storage:
+        assert record["float16_storage"]["float32_left"] == []
+        assert record["float16_storage"]["decoder"]["tensors"] >= 1

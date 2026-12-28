@@ -424,3 +424,89 @@ def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
     assert len(fit) == len(choose) == 2
     assert [c["audio"] for c in tuning["fit"]] == [str(c.audio) for c in fit]
     assert [c["audio"] for c in tuning["choose"]] == [str(c.audio) for c in choose]
+
+
+# --- the encoder's attention at int8, and float16 storage on the CPU -----------------------------
+
+
+def test_quantized_folders_report_int8_attention_and_cpu_ones_float16_storage(toolchain, tmp_path):
+    toolchain.answer = built()
+    result = _onnx(tmp_path, providers=("cpu", "webgpu"))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    names = {c.name for c in result.checks.checks}
+    for provider in ("cpu", "webgpu"):
+        for precision in ("int8", "int4"):
+            check = _check(
+                result, stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-{precision}")
+            )
+            assert check.detail == (
+                "the encoder's 4 attention weights are int8 in blocks of 32, within 0.004 of the "
+                "float ones"
+            )
+        for precision in ("fp32", "fp16"):
+            assert stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-{precision}") not in names
+    check = _check(result, stt_onnx.STORAGE_CHECK.format(variant="cpu-int8"))
+    assert check.detail == (
+        "25 float tensors stored at float16 and computed at float32, 13.0 MB -> 6.5 MB"
+    )
+    assert stt_onnx.STORAGE_CHECK.format(variant="cpu-int4") in names
+    assert not any(
+        stt_onnx.STORAGE_CHECK.format(variant=v) in names
+        for v in ("cpu-fp32", "cpu-fp16", "webgpu-int8", "webgpu-int4")
+    )
+    record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
+    assert record["graphs"]["webgpu-int4"]["encoder_attention"]["int8"] == 4
+
+
+def _replaced(name: str, key: str, value: Any) -> Any:
+    whole = built()
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = whole(script, spec)
+        assert out is not None
+        if value is None:
+            out["graphs"][name].pop(key, None)
+        else:
+            out["graphs"][name][key] = value
+        return out
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        (None, "the script reports no int8 attention for this encoder"),
+        ({}, "the script reports no int8 attention for this encoder"),
+        ({"attention": 4, "int8": 3, "max_moved": 0.0}, "3 of the encoder's 4 attention weights"),
+        ({"attention": 0, "int8": 0, "max_moved": 0.0}, "0 of the encoder's 0 attention weights"),
+        ({"attention": 4, "int8": 4, "max_moved": 0.5}, "are 0.5 from the float ones, over 0.02"),
+        ({"attention": 4, "int8": 4}, "are None from the float ones"),
+    ],
+)
+def test_an_encoder_whose_attention_is_not_int8_is_not_kept(toolchain, tmp_path, value, said):
+    toolchain.answer = _replaced("cpu-int8", "encoder_attention", value)
+    result = _cpu(tmp_path)
+    check = _check(result, stt_onnx.ATTENTION_CHECK.format(variant="cpu-int8"))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int8").exists()
+    assert not any(
+        c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int8") for c in result.checks.checks
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        (None, "the script reports no float16 storage for this folder"),
+        ({"float32_left": ["encoder:w"]}, "float32 tensors left in the folder: ['encoder:w']"),
+        ({}, "the script reports no float16 storage"),
+        ({"encoder": {}}, "float32 tensors left in the folder: None"),
+    ],
+)
+def test_a_cpu_folder_that_keeps_float32_tensors_is_not_kept(toolchain, tmp_path, value, said):
+    toolchain.answer = _replaced("cpu-int4", "float16_storage", value)
+    result = _cpu(tmp_path)
+    check = _check(result, stt_onnx.STORAGE_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int4").exists()

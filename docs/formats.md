@@ -1485,7 +1485,12 @@ written over the builder's `MatMulNBits` nodes of the decoder, of the cross-atte
 values and of the output projection, int4 in blocks of 32, over the encoder of the builder's int8
 build; the LayerNorms moved into those weights are set to identity. `convert.json` records each
 folder's rewrite under `graphs` and the tuning under `int4`, and the int4 check reads every
-written weight back from the saved graph. Without a split recorded by `tune`, int4 is the
+written weight back from the saved graph. In every int8 and int4 folder the encoder's packed
+attention weight, which the builder writes at float, is stored int8 in blocks of 32 behind a
+`DequantizeLinear`; in a CPU int8 or int4 folder, which the builder computes at float32, every
+other float tensor of at least 1,024 values that no quantized op reads is stored at float16
+behind a `Cast` back to float32. `convert.json` records both per folder under `graphs`
+(`encoder_attention`, `float16_storage`). Without a split recorded by `tune`, int4 is the
 builder's block-32 int4 (`k_quant_last`), and the record says so. Every CPU
 folder decodes one training clip in onnxruntime-genai during `convert` (one second of silence
 when `tune` recorded no split), and the fp32 one must

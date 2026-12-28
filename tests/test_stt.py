@@ -813,6 +813,27 @@ def built(
                         **({"bits": 8, "block_size": 32, "moved": 0.006} if quantized else {}),
                     },
                 }
+                if quantized:
+                    rewrites[v["name"]]["encoder_attention"] = {
+                        "attention": 4,
+                        "int8": 4,
+                        "written": [f"a{i}" for i in range(4)],
+                        "max_moved": 0.004,
+                    }
+                if quantized and v["provider"] == "cpu":
+                    rewrites[v["name"]]["float16_storage"] = {
+                        "encoder": {
+                            "tensors": 20,
+                            "bytes_before": 12_000_000,
+                            "bytes_after": 6_000_000,
+                        },
+                        "decoder": {
+                            "tensors": 5,
+                            "bytes_before": 1_000_000,
+                            "bytes_after": 500_000,
+                        },
+                        "float32_left": [],
+                    }
                 if tuned and v["precision"] == "int4":
                     rewrites[v["name"]]["int4"] = {
                         "written": [f"w{i}" for i in range(ONNX_TUNED_WEIGHTS)],

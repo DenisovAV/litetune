@@ -56,7 +56,7 @@ from litetune.stt_litert import (
     tune_record,
     tuning_clips,
 )
-from litetune.stt_onnx_graph import GRAPH_FILLED, GRAPH_SOURCE
+from litetune.stt_onnx_graph import ATTENTION_TOLERANCE, GRAPH_FILLED, GRAPH_SOURCE
 from litetune.tune import _tail
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,8 @@ FOLDER_CHECK: Final = "stt onnx folders"
 ACCUMULATION_CHECK: Final = "stt onnx webgpu accumulation {variant}"
 TABLE_CHECK: Final = "stt onnx table {variant}"
 INT4_CHECK: Final = "stt onnx int4 {variant}"
+ATTENTION_CHECK: Final = "stt onnx encoder attention {variant}"
+STORAGE_CHECK: Final = "stt onnx float16 storage {variant}"
 # The largest difference a written int4 weight may read back with from its grid: what float16
 # scales round a code times a scale to.
 READ_BACK_TOLERANCE: Final = 1e-2
@@ -263,29 +265,44 @@ def int8_encoder(entry, spec, model_dir):
 
 
 def rewrite(np, entry, spec, model_dir, grids, biases, floats, layers):
-    # One built folder made to hold one table (share_table), and an int4 one the tuned
-    # weights (write_int4) over this provider's int8 encoder.
+    # One built folder made to hold one table (share_table); an int8 or int4 one its encoder's
+    # attention at int8 (int8_attention) and, on the CPU, its other floats stored at float16
+    # (half_floats); an int4 one the tuned weights (write_int4) over this provider's int8 encoder.
     import onnx
     folder = entry["path"]
     sizes = lambda: sum(os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder))
     record = {"bytes_built": sizes()}
     dec_path = os.path.join(folder, "decoder.onnx")
     enc_path = os.path.join(folder, "encoder.onnx")
+    quantized = entry["precision"] in ("int8", "int4")
+    half = quantized and entry["provider"] == "cpu"
+    tuned = entry["precision"] == "int4" and grids
     decoder = load(onnx, dec_path)
-    if entry["precision"] == "int4" and grids:
+    if tuned:
         source = int8_encoder(entry, spec, model_dir)
-        for name in ("encoder.onnx", "encoder.onnx.data"):
-            shutil.copyfile(os.path.join(source, name), os.path.join(folder, name))
-        encoder = load(onnx, enc_path)
-        models = {"encoder": encoder, "decoder": decoder}
-        record["int4"] = write_int4(np, models, grids, biases, floats, layers)
+        if os.path.realpath(source) != os.path.realpath(folder):
+            for name in ("encoder.onnx", "encoder.onnx.data"):
+                shutil.copyfile(os.path.join(source, name), os.path.join(folder, name))
+    encoder = load(onnx, enc_path) if (tuned or quantized) else None
+    if tuned:
+        record["int4"] = write_int4(np, {"encoder": encoder, "decoder": decoder}, grids, biases,
+                                    floats, layers)
         record["int4"]["encoder"] = "int8"
-        save(onnx, encoder, enc_path)
     record["table"] = share_table(np, decoder)
+    if quantized:
+        record["encoder_attention"] = int8_attention(np, encoder)
+    if half:
+        record["float16_storage"] = {"encoder": half_floats(np, encoder),
+                                     "decoder": half_floats(np, decoder)}
+    if encoder is not None:
+        save(onnx, encoder, enc_path)
     save(onnx, decoder, dec_path)
-    if entry["precision"] == "int4" and grids:
-        record["int4"]["read_back_max_abs"] = read_back(
-            np, {"encoder": load(onnx, enc_path), "decoder": load(onnx, dec_path)}, grids)
+    saved = {"encoder": load(onnx, enc_path), "decoder": load(onnx, dec_path)}
+    if tuned:
+        record["int4"]["read_back_max_abs"] = read_back(np, saved, grids)
+    if half:
+        record["float16_storage"]["float32_left"] = [
+            "%s:%s" % (part, n) for part, m in saved.items() for n in float32_left(m)]
     record["bytes"] = sizes()
     return record
 
@@ -613,6 +630,12 @@ def _run(
         graph = _add(result, events, _table_check(name, graphs.get(name)))
         if graph.outcome != Outcome.PASSED:
             continue
+        if entry["precision"] in ("int8", "int4"):
+            checks = [_attention_check(name, graphs.get(name) or {})]
+            if entry["provider"] == "cpu":
+                checks.append(_storage_check(name, graphs.get(name) or {}))
+            if any(_add(result, events, c).outcome != Outcome.PASSED for c in checks):
+                continue
         if entry["precision"] == "int4" and result.calibration is not None:
             tuned = _add(
                 result,
@@ -718,6 +741,52 @@ def _table_check(name: str, graph: Mapping[str, Any] | None) -> Check:
         check,
         f"the lookup reads {how}; {table.get('table_bytes', 0) / 1e6:.1f} MB of table removed",
         observed={"bytes_built": graph.get("bytes_built"), "bytes": graph.get("bytes")},
+    )
+
+
+def _attention_check(name: str, graph: Mapping[str, Any]) -> Check:
+    """Every attention weight of the folder's encoder is int8 (`int8_attention`)."""
+    check = ATTENTION_CHECK.format(variant=name)
+    att = graph.get("encoder_attention")
+    if not att:
+        return Check.failed(check, "the script reports no int8 attention for this encoder")
+    total, int8 = int(att.get("attention") or 0), int(att.get("int8") or 0)
+    if total == 0 or int8 != total:
+        return Check.failed(check, f"{int8} of the encoder's {total} attention weights are int8")
+    moved = att.get("max_moved")
+    if not isinstance(moved, int | float) or moved > ATTENTION_TOLERANCE:
+        return Check.failed(
+            check,
+            f"the int8 attention weights are {moved} from the float ones, over "
+            f"{ATTENTION_TOLERANCE}",
+        )
+    return Check.passed(
+        check,
+        f"the encoder's {total} attention weights are int8 in blocks of 32, within "
+        f"{moved:.2g} of the float ones",
+        observed=dict(att),
+    )
+
+
+def _storage_check(name: str, graph: Mapping[str, Any]) -> Check:
+    """A CPU int8 or int4 folder stores the floats it does not quantize at float16
+    (`half_floats`)."""
+    check = STORAGE_CHECK.format(variant=name)
+    storage = graph.get("float16_storage")
+    if not storage:
+        return Check.failed(check, "the script reports no float16 storage for this folder")
+    left = storage.get("float32_left")
+    if not isinstance(left, list) or left:
+        return Check.failed(check, f"float32 tensors left in the folder: {left}")
+    parts = [storage.get(p) or {} for p in ("encoder", "decoder")]
+    before = sum(int(p.get("bytes_before") or 0) for p in parts)
+    after = sum(int(p.get("bytes_after") or 0) for p in parts)
+    count = sum(int(p.get("tensors") or 0) for p in parts)
+    return Check.passed(
+        check,
+        f"{count} float tensors stored at float16 and computed at float32, "
+        f"{before / 1e6:.1f} MB -> {after / 1e6:.1f} MB",
+        observed=dict(storage),
     )
 
 

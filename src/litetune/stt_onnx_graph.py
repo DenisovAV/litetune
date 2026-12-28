@@ -21,6 +21,22 @@ dropped only for an attention key, whose bias moves every score of a query by th
 so changes no softmax. Which node holds which weight is read from its name and checked by its
 values against the checkpoint's own weight.
 
+**The encoder's attention at int8.** The builder's encoder computes self-attention with the packed
+`Attention` op (com.microsoft), whose query, key and value weights are one initializer the
+builder writes at the folder's float type and does not quantize, whatever `-p` says
+(onnxruntime-genai 0.20.0, `builders/base.py:5301-5306`; its `main` writes it the same way on
+2026-12-28, and no issue or pull request about it was found). `int8_attention` stores each at
+int8, symmetric blocks of 32 along its input axis, behind a `DequantizeLinear`; the LiteRT file
+holds these weights at int8 too.
+
+**Float16 storage on the CPU.** For int8 and int4 on the CPU the builder computes in float32,
+and writes every float it does not quantize at float32 (`quantization/quant_config.py:367-376`):
+the convolutions, the position tables, the attention weights, biases and norms.
+`half_floats` stores those at float16 behind a `Cast` to float32, so the graph still computes in
+float32; the quantized ops' own inputs (`MatMulNBits`' and `GatherBlockQuantized`'s scales,
+`DequantizeLinear`'s) are left as they are, since those ops take them at the float type they
+compute in.
+
 `GRAPH_SOURCE` runs inside `envs.ONNX_EXPORT` (onnx, numpy), in `stt_onnx`'s script.
 """
 
@@ -36,11 +52,18 @@ TIED_TOLERANCE: Final = 0.2
 # A builder node is taken for the checkpoint weight its name says when its values are within
 # this of it, by the same measure.
 NODE_TOLERANCE: Final = 0.2
+# An int8 attention weight is kept when it is within this of the float one, by the same measure:
+# symmetric int8 blocks of 32 move a weight by well under 1% of it.
+ATTENTION_TOLERANCE: Final = 0.02
+# Float initializers smaller than this many values are not worth a Cast node of their own.
+HALF_MINIMUM: Final = 1024
 
 GRAPH_SOURCE: Final = r'''
 TABLE = "decoder.embed_tokens.weight"
 TIED_TOLERANCE = @TIED_TOLERANCE@
 NODE_TOLERANCE = @NODE_TOLERANCE@
+ATTENTION_TOLERANCE = @ATTENTION_TOLERANCE@
+HALF_MINIMUM = @HALF_MINIMUM@
 
 
 def graph_inits(graph):
@@ -340,6 +363,126 @@ def read_back(np, models, grids):
     return worst
 
 
+def default_opset(model, version):
+    """The default domain's opset raised to at least `version`."""
+    for o in model.opset_import:
+        if o.domain in ("", "ai.onnx"):
+            o.version = max(o.version, version)
+            return
+    import onnx
+    model.opset_import.append(onnx.helper.make_opsetid("", version))
+
+
+def int8_attention(np, model):
+    """Each packed `Attention`'s float weight stored at int8, symmetric blocks of 32 along its
+    input axis, behind a `DequantizeLinear` that gives it back at its float type. A weight a
+    `DequantizeLinear` of int8 already gives is counted as it is. Returns a report."""
+    import onnx
+    from onnx import helper, numpy_helper
+    g = model.graph
+    inits = graph_inits(g)
+    report = {"attention": 0, "int8": 0, "written": [], "max_moved": 0.0}
+    made = []
+    for node in g.node:
+        if node.op_type != "Attention" or node.domain != "com.microsoft":
+            continue
+        report["attention"] += 1
+        name = node.input[1]
+        if name not in inits:
+            maker = producer_of(g, name)
+            q = inits.get(maker.input[0]) if maker is not None else None
+            if maker is not None and maker.op_type == "DequantizeLinear" and q is not None and (
+                    q.data_type == onnx.TensorProto.INT8):
+                report["int8"] += 1
+                continue
+            raise ValueError("the attention weight %s is neither an initializer nor int8" % name)
+        w = numpy_helper.to_array(inits[name])
+        if w.ndim != 2 or w.shape[0] % 32:
+            raise ValueError("the attention weight %s is %s, not [K, 3N] with K in blocks of 32"
+                             % (name, list(w.shape)))
+        k, cols = w.shape
+        blocks = w.astype(np.float32).reshape(k // 32, 32, cols)
+        scale = np.abs(blocks).max(axis=1) / 127.0
+        scale[scale == 0] = 1.0
+        scale = scale.astype(w.dtype)
+        q = np.clip(np.round(blocks / scale.astype(np.float32)[:, None, :]), -127, 127)
+        q = q.astype(np.int8).reshape(k, cols)
+        back = (q.reshape(k // 32, 32, cols).astype(np.float32)
+                * scale.astype(np.float32)[:, None, :]).reshape(k, cols)
+        moved = relative(np, back, w)
+        if moved > ATTENTION_TOLERANCE:
+            raise ValueError("the int8 attention weight %s is %.3g from the float one, over %g"
+                             % (name, moved, ATTENTION_TOLERANCE))
+        drop_init(g, name)
+        g.initializer.append(numpy_helper.from_array(q, name + "/int8"))
+        g.initializer.append(numpy_helper.from_array(scale, name + "/scale"))
+        made.append(helper.make_node("DequantizeLinear", [name + "/int8", name + "/scale"], [name],
+                                     axis=0, block_size=32, name=name + "/dequantize"))
+        report["int8"] += 1
+        report["written"].append(name)
+        report["max_moved"] = max(report["max_moved"], moved)
+    for i, node in enumerate(made):
+        g.node.insert(i, node)
+    if made:
+        # DequantizeLinear's block_size is opset 21's.
+        default_opset(model, 21)
+    return report
+
+
+def quantized_inputs(graph):
+    """The initializers quantized ops read at their own float type: kept at it."""
+    keep = set()
+    for node in graph.node:
+        if node.op_type in ("MatMulNBits", "GatherBlockQuantized", "DequantizeLinear"):
+            keep.update(node.input[1:] if node.op_type != "DequantizeLinear" else node.input)
+            if node.op_type == "GatherBlockQuantized":
+                keep.add(node.input[0])
+    return keep
+
+
+def half_floats(np, model):
+    """Every float32 initializer of at least HALF_MINIMUM values that no quantized op reads,
+    stored at float16 behind a Cast back to float32. Returns a report."""
+    import onnx
+    from onnx import helper, numpy_helper
+    g = model.graph
+    keep = quantized_inputs(g)
+    report = {"tensors": 0, "bytes_before": 0, "bytes_after": 0}
+    made = []
+    for t in list(g.initializer):
+        if t.data_type != onnx.TensorProto.FLOAT or t.name in keep:
+            continue
+        a = numpy_helper.to_array(t)
+        if a.size < HALF_MINIMUM:
+            continue
+        g.initializer.remove(t)
+        g.initializer.append(numpy_helper.from_array(a.astype(np.float16), t.name + "/float16"))
+        made.append(helper.make_node("Cast", [t.name + "/float16"], [t.name],
+                                     to=onnx.TensorProto.FLOAT, name=t.name + "/to_float32"))
+        report["tensors"] += 1
+        report["bytes_before"] += int(a.nbytes)
+        report["bytes_after"] += int(a.size * 2)
+    for i, node in enumerate(made):
+        g.node.insert(i, node)
+    return report
+
+
+def float32_left(model):
+    """The float32 initializers of at least HALF_MINIMUM values no quantized op reads."""
+    import onnx
+    keep = quantized_inputs(model.graph)
+    return sorted(t.name for t in model.graph.initializer
+                  if t.data_type == onnx.TensorProto.FLOAT and t.name not in keep
+                  and int(np_size(t)) >= HALF_MINIMUM)
+
+
+def np_size(t):
+    n = 1
+    for d in t.dims:
+        n *= d
+    return n
+
+
 def load(onnx, path):
     return onnx.load(path)
 
@@ -357,4 +500,6 @@ def save(onnx, model, path):
 GRAPH_FILLED: Final = {
     "@TIED_TOLERANCE@": TIED_TOLERANCE,
     "@NODE_TOLERANCE@": NODE_TOLERANCE,
+    "@ATTENTION_TOLERANCE@": ATTENTION_TOLERANCE,
+    "@HALF_MINIMUM@": HALF_MINIMUM,
 }
