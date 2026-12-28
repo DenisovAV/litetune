@@ -123,16 +123,24 @@ SIZE_PROBE_TIMEOUT_S = 180
 # `llm_int8_skip_modules` -- argv[3], the JSON list the training script passes, a run on
 # pictures' towers and head, or none -- and the model's `_keep_in_fp32_modules`. With no
 # list, that is transformers' defaults (`get_keys_to_not_convert`, base.py:38-62): tied
-# weights, the last parameter's module and the output head. Then `replace_with_bnb_linear`
-# leaves each module `should_convert_module` matches (integrations/bitsandbytes.py:184-189,
-# quantizers/quantizers_utils.py:26-37), and peft holds the weight of a layer left whole in
-# float32 like every other parameter that is not 4-bit (`prepare_model_for_kbit_training`,
-# peft 0.22.0 utils/other.py:233-238). So such a linear weight counts with the others.
+# weights, the last parameter's module and the output head. `from_pretrained` asks it of
+# the model as built untied, before a weight is loaded (`init.no_tie_weights` in
+# `get_init_context`, modeling_utils.py:3824 and :4435-4447), so the probe does too: there
+# the last parameter is a head of its own even where the checkpoint ties it, where on the
+# tied model it would be whatever precedes the head. The model is tied afterwards only so
+# that a tied weight counts once. The class is the run's (argv[4], `ModelRules.auto_model`),
+# which builds a vision-language checkpoint `AutoModelForCausalLM` does not map. Then
+# `replace_with_bnb_linear` converts each `nn.Linear` and `Conv1D` that `should_convert_module`
+# does not match (integrations/bitsandbytes.py:184-189, quantizers/quantizers_utils.py:26-37),
+# and peft holds the weight of a layer left whole in float32 like every other parameter that
+# is not 4-bit (`prepare_model_for_kbit_training`, peft 0.22.0 utils/other.py:233-238). So
+# such a linear weight counts with the others.
 SIZE_PROBE = r"""
 import json, os, sys
 
 import torch
-from transformers import AutoConfig, AutoModelForCausalLM
+import transformers
+from transformers import AutoConfig
 from transformers.quantizers.auto import AutoHfQuantizer
 
 
@@ -167,17 +175,24 @@ stored = getattr(config, "quantization_config", None) or getattr(
 # A method transformers does not know is one it skips, loading plain weights.
 quantized = stored is not None and AutoHfQuantizer.supports_quant_method(stored)
 skip = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else []
+# The class the run loads the model with (argv[4], `tune.auto_model_class`).
+auto = getattr(transformers, (sys.argv[4:] or [""])[0] or "AutoModelForCausalLM")
 linear = other = largest = experts = largest_linear = kept_whole = 0
 if not quantized:
-    with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(config)
-    model.tie_weights()
+    from transformers.initialization import no_tie_weights
+    from transformers.pytorch_utils import Conv1D
     from transformers.quantizers.base import HfQuantizer
     from transformers.quantizers.quantizers_utils import should_convert_module
 
+    # Untied, as `from_pretrained` builds the model and its quantizer reads it, before any
+    # weight is loaded and tied (`get_init_context`, modeling_utils.py:3824).
+    with no_tie_weights(), torch.device("meta"):
+        model = auto.from_config(config)
     whole = HfQuantizer.get_modules_to_not_convert(
         model, skip or None, model._keep_in_fp32_modules
     )
+    # Tied as the loaded model is, so that a tied weight counts once.
+    model.tie_weights()
     seen = set()
     for path, module in model.named_modules():
         skipped = not should_convert_module(path, whole)
@@ -187,8 +202,10 @@ if not quantized:
             seen.add(id(parameter))
             count = parameter.numel()
             # What transformers replaces for bitsandbytes: `nn.Linear` itself, not a
-            # subclass, where the modules it keeps whole do not name it.
-            quantizable = type(module) is torch.nn.Linear and name == "weight"
+            # subclass, and its own `Conv1D`, where the modules it keeps whole do not name it.
+            quantizable = (type(module) is torch.nn.Linear or isinstance(module, Conv1D)) and (
+                name == "weight"
+            )
             if quantizable and not skipped:
                 linear += count
                 largest_linear = max(largest_linear, count)
@@ -284,7 +301,7 @@ class BaseSize:
         dequantized for its matmul (`DEQUANTIZED_BYTES`), whichever is more.
 
         The first is what torch had allocated when training began: 9.13 GiB computed
-        and 9.15 measured on Qwen3-8B, 22.32 and 22.34 on Gemma 4 31B (2026-12-18).
+        and 9.15 measured on Qwen3-8B, 22.30 and 22.34 on Gemma 4 31B (2026-12-18).
         """
         held = self.linear_parameters * NF4_BYTES + self.other_parameters * UNQUANTIZED_BYTES
         training = held + LEAST_WORKING_BYTES + self.largest_linear * DEQUANTIZED_BYTES[self.gpu]
@@ -532,14 +549,16 @@ def read_size(
     revision: str | None,
     timeout: int = SIZE_PROBE_TIMEOUT_S,
     skip_modules: Sequence[str] = (),
+    auto_model: str | None = None,
 ) -> tuple[BaseSize | None, str]:
     """The base's size, or None and why it was not read. Never raises on an answer it cannot use.
 
     `skip_modules` is what the run keeps out of the 4 bits, as the training script's
     `skip_modules` names it; none leaves transformers' defaults. Linear layers kept out
-    count as held whole.
+    count as held whole. `auto_model` is the transformers auto class the run loads the
+    model with (`ModelRules.auto_model`); none is `AutoModelForCausalLM`.
     """
-    args = [model, revision or "", json.dumps(list(skip_modules))]
+    args = [model, revision or "", json.dumps(list(skip_modules)), auto_model or ""]
     try:
         proc = env.run(["python", "-c", SIZE_PROBE, *args], timeout=timeout)
     except subprocess.TimeoutExpired:

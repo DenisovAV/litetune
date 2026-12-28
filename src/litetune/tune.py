@@ -5499,10 +5499,17 @@ def _decide_quantized_base(
         return _no_pictures_in_4_bits_here() if asked == NF4 else None
     # What the training script keeps out of the 4 bits is held whole, and counted so.
     skipped = picture_skip_modules(request.model) if request.trains_pictures else ()
+    # Built with the class the run loads it with, which a vision-language checkpoint needs.
     size, unknown = (
         (None, "")
         if asked == NONE
-        else read_size(request.env, request.model, request.revision, skip_modules=skipped)
+        else read_size(
+            request.env,
+            request.model,
+            request.revision,
+            skip_modules=skipped,
+            auto_model=request.auto_model,
+        )
     )
     resumed = _resumed_in_4_bits(request)
     plain = decide_dtype(request.dtype, device).dtype
