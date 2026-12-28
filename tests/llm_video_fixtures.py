@@ -236,7 +236,7 @@ class FakeVideoDecoder:
         shared: bool = False,
         unproven: frozenset[str] = frozenset(),
         errors: dict[str, str] | None = None,
-        pixels: dict[str, float] | None = None,
+        pixels: dict[str, float | None] | None = None,
         uncounted: frozenset[str] = frozenset(),
     ) -> None:
         self.frames = frames
