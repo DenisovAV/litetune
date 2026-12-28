@@ -410,16 +410,20 @@ VIDEO_LITERTLM: Final = (
     "multimodal_processor_helper.cc:219-224), so a video is sent as its frames, as image parts"
 )
 
-# `engine_settings.cc` at v0.21.0: with no `max_num_tokens` from the caller, a GPU that is not
-# Apple's takes the bundle's metadata only up to 4096 and above it sizes the session from the
-# prompt the engine is given as a hint (:459-470), 4096 when it is given none (:477-495). A
-# video of the recipe's most frames is more than 4096 tokens (`models._SMOLVLM2_CACHE_REASON`).
+# `engine_settings.cc` at v0.21.0: a `max_num_tokens` the caller passes is the session's on
+# every backend, the bundle's metadata read only when it passes none (:477). With none, a build
+# outside Apple platforms takes the metadata on the GPU only up to 4096 (`#if
+# !defined(__APPLE__)`) and above it sizes the session from the prompt the engine is given as a
+# hint (:459-470), 4096 when it is given none (:477-495). A video of the recipe's most frames is
+# more than 4096 tokens (`models._SMOLVLM2_CACHE_REASON`).
 VIDEO_MAX_NUM_TOKENS: Final = (
-    "an application that runs this bundle on a GPU that is not Apple's must pass max_num_tokens "
-    "{tokens} itself: without it, litert-lm 0.21.0 takes the bundle's {tokens} only up to 4096 "
-    "there and otherwise sizes the session from the prompt it was given when the engine was "
-    "created, 4096 for none (engine_settings.cc:477-495), too few for a video of the recipe's "
-    "{frames} frames"
+    "an application that passes max_num_tokens to litert-lm 0.21.0 must pass at least {tokens}: "
+    "the value it passes is the session's on every backend, in place of the bundle's {tokens} "
+    "(engine_settings.cc:477). One that passes none gets the bundle's {tokens}, except on the "
+    "GPU outside Apple platforms, where the runtime takes it only up to 4096 and otherwise sizes "
+    "the session from the prompt it was given when the engine was created, 4096 for none "
+    "(engine_settings.cc:477-495), so there it must pass {tokens}. Fewer is too few for a video "
+    "of the recipe's {frames} frames"
 )
 
 VIDEO_ONNX: Final = (

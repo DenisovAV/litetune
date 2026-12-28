@@ -2013,10 +2013,12 @@ def test_a_video_block_says_how_a_bundle_is_sent_a_video(tmp_path):
     assert block["frames_as"] == "image parts"
     assert block["parts"] == dict(llm_video.PARTS_GRAMMAR[spec.recipe])
     assert block["trained_frames"] == {"min": 3, "max": 64, "rows": 2}
-    # The bundle's cache, and what an application on another GPU than Apple's must pass.
+    # The bundle's cache, and the max_num_tokens an application must pass at least.
     assert block["context_length"] == 8192 == spec.cache_length
-    assert "max_num_tokens 8192" in block["max_num_tokens"]
-    assert "not Apple's" in block["max_num_tokens"]
+    assert "in place of the bundle's 8192" in block["max_num_tokens"]
+    assert "must pass at least 8192" in block["max_num_tokens"]
+    assert "on every backend" in block["max_num_tokens"]
+    assert "outside Apple platforms" in block["max_num_tokens"]
     assert "engine_settings.cc:477-495" in block["max_num_tokens"]
     assert "(fast_vlm) has no video type" in block["runtime"]
     assert '{"type": "video"}' in block["runtime"]

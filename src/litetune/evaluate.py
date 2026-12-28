@@ -3284,8 +3284,8 @@ def bundle_sampler(path):
 def video_tokens(spec):
     """The spec with `max_num_tokens` set to the bundle's own where any row carries a video.
 
-    The engine takes the bundle's `max_num_tokens` when the caller sets none, except on a GPU
-    that is not Apple's when it is above 4096: there it uses
+    The engine takes the bundle's `max_num_tokens` when the caller sets none, except on the GPU
+    of a build outside Apple platforms when it is above 4096: there it uses
     `((prompt + 1023) / 4096 + 1) * 4096` (LiteRT-LM 0.21.0 `engine_settings.cc:477-495`). A
     video of the checkpoint's own recipe is longer than 4096 tokens (`llm_video.VideoSpec`), so
     for rows with a video the engine is given the bundle's value, on every backend, and a

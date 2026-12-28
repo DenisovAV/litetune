@@ -116,7 +116,7 @@ For a model trained on rows with a video, given its `--train-metrics`, the contr
 says how to send it one: the recipe and the checkpoint revision it is of, the sampling, the most
 frames and where the question goes, the text the recipe writes around the frames, each frame
 as an image part (the bundle's `fast_vlm` processor has no video type), and for a `.litertlm`
-its tokens and the `max_num_tokens` an application on a GPU that is not Apple's must pass, read
+its tokens and the `max_num_tokens` an application must pass at least, read
 from the file's own LlmMetadata; for an ONNX folder, the most pictures its `convert.json` records
 `vision.onnx` taking in one run. A record of another recipe than the checkpoint's video spec is
 refused, and so is a `.litertlm` not built for 8192 tokens and a folder not recorded taking 64

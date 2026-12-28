@@ -818,7 +818,8 @@ with a video:
   `--recipe int4` and `bundle` hold the checkpoint to it.
 - **convert litertlm** builds every SmolVLM2 bundle, text-only ones too, with a cache of 8192
   tokens and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
-  An application on a GPU that is not Apple's must pass `max_num_tokens` 8192 itself.
+  An application that passes `max_num_tokens` must pass at least 8192, since it replaces the
+  bundle's on every backend, and on the GPU outside Apple platforms it must pass 8192.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run and checks it on 64
   ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); in the
   measured conversion that run raised the script's peak RSS from 6,226 MiB to 16,561 MiB. The

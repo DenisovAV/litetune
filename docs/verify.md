@@ -80,7 +80,7 @@ or by another recipe. Both sides get the frames as pictures of one user turn, as
 them: the float reference through the checkpoint's own processor, 64 soft tokens a frame, with
 the recipe's text between the frames; a `.litertlm` on LiteRT-LM as one image part a frame, the
 PNG's bytes, with text parts between them, never a video part, and with `max_num_tokens` 8192,
-the bundle's own, which LiteRT-LM on a GPU that is not Apple's does not take from the bundle
+the bundle's own, which LiteRT-LM on the GPU outside Apple platforms does not take from the bundle
 ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)); an ONNX
 folder on onnxruntime-genai as the images of one prompt, one placeholder a frame. `--backend npu`
 refuses them: `convert litertlm --npu` compiles no vision encoder. Rows with a video are refused

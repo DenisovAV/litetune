@@ -132,8 +132,10 @@ android:required="false"/>` (plus the `-pixel`/`-car` names the loader also
 tries) or the runtime reports "Can not find OpenCL library on this device":
 in that case it is the missing declaration, not the device — though the
 same string covers devices with no public OpenCL at all. Set an output cap
-and a `maxNumTokens`: a bundle's KV cache is 4096 (a SmolVLM2-500M bundle's 8192, which a
-GPU that is not Apple's does not take from the bundle unless the app passes it, a base with
+and a `maxNumTokens`: a bundle's KV cache is 4096 (a SmolVLM2-500M bundle's 8192, which the
+`maxNumTokens` the app passes replaces on every backend, so pass at least 8192 for a video,
+and which the GPU outside Apple platforms does not take from the bundle when the app passes
+none; flutter_edge_ai passes its `maxTokens` as it, 1024 unless set; a base with
 LoRA slots 2048 by default, an LLM bundle compiled for an NPU 1024 by default) and a run that does not stop fills it (13 of 20 GPU rows ran to 3,500 `<pad>` tokens and 53 s each
 before the fp32 fix; capping at 1024 cut that to 6 s by cutting the garbage,
 not by fixing it). And give `EngineConfig.cacheDir` a writable directory.

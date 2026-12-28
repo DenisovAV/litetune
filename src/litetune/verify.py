@@ -768,8 +768,9 @@ VIDEOS_COMPARED = (
 
 VIDEO_MAX_NUM_TOKENS = (
     "the candidate engine was given max_num_tokens {tokens}, the bundle's own, for rows with a "
-    "video: LiteRT-LM uses a smaller one on a GPU that is not Apple's unless it is given one "
-    "(engine_settings.cc:477-495 at 0.21.0), so an application on such a GPU must pass it too"
+    "video: LiteRT-LM uses a smaller one on the GPU outside Apple platforms unless it is given "
+    "one, and the one it is given in place of the bundle's anywhere (engine_settings.cc:477-495 "
+    "at 0.21.0), so an application must pass at least as many"
 )
 VISION_BACKEND_CHECK = "picture backends keep the requested safeguards"
 
