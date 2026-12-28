@@ -220,6 +220,13 @@ def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle): 
     assert exported.ok, exported.check.detail
     (artifact,) = vision_bundle.max_num_tokens
     assert vision_bundle.max_num_tokens[artifact] == 8192
+    # The cache it read back, in the report, not only a refusal when it is another.
+    assert exported.check.observed["max_num_tokens"] == 8192
+    assert (
+        "; read back, it holds a session to max_num_tokens 8192, what a video of "
+        "HuggingFaceTB/SmolVLM2-500M-Video-Instruct's recipe smolvlm2-video/1 "
+        "(up to 64 frames) needs — produced, not verified"
+    ) in exported.check.detail
 
 
 @pytest.mark.parametrize("written", [4096, 8191, 8193, 16384])

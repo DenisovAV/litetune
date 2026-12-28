@@ -5065,6 +5065,13 @@ def _export_recipe_staged(
                 if mended is not None and (mended.blocks or mended.observed.get("unread"))
                 else ""
             )
+            + (
+                f"; read back, it holds a session to max_num_tokens "
+                f"{repack.template.max_num_tokens}, what a video of {video_spec.model}'s recipe "
+                f"{video_spec.recipe} (up to {video_spec.max_frames} frames) needs"
+                if video_spec is not None and repack.template is not None
+                else ""
+            )
             + " — produced, not verified",
             observed=observed
             | {
@@ -5077,7 +5084,12 @@ def _export_recipe_staged(
                 "vision": vision,
                 "verified": False,
             }
-            | ({"audio": audio} if audio is not None else {}),
+            | ({"audio": audio} if audio is not None else {})
+            | (
+                {"max_num_tokens": repack.template.max_num_tokens}
+                if video_spec is not None and repack.template is not None
+                else {}
+            ),
         ),
     )
 
