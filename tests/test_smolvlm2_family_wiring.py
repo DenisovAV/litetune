@@ -309,9 +309,9 @@ def test_a_picture_bundle_of_8192_tokens_is_handed_on(tmp_path, vision_bundle): 
     assert exported.check.observed["max_num_tokens"] == 8192
     assert exported.check.observed["kv_cache_signatures"] == ["decode", "prefill_128"]
     # Rebuilt with the GPU key: its graphs read again were the original's.
-    assert exported.gpu_activation == "fp32" and exported.gpu_activation_note is None, (
-        exported.gpu_activation_note
-    )
+    assert (
+        exported.gpu_activation == "fp32" and exported.gpu_activation_note is None
+    ), exported.gpu_activation_note
     assert (
         "; read back, it holds a session to max_num_tokens 8192 and its graphs a KV cache of "
         "as many tokens in each signature (decode, prefill_128), what a video of "
