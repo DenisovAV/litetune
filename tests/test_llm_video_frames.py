@@ -317,14 +317,25 @@ class _Decoder:
 
 
 class _Processor:
-    """Records the path its video path is given and what that file holds then."""
+    """Records the path its video path is given and what that file holds then. `own_ids` and
+    `own_pixels` are what its own video path gives, in place of what it gives the frames as
+    pictures; its tokenizer counts a turn's pieces between frames from `first_id`."""
 
     image_token = "<image>"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        own_ids: list[list[int]] | None = None,
+        own_pixels: list[list[float]] | None = None,
+        first_id: int = 0,
+    ) -> None:
         self.video_paths: list[tuple[str, bytes]] = []
         self.video_processor = types.SimpleNamespace(sample_frames=lambda metadata, **kw: [0, 2])
-        self.tokenizer = lambda text, **kw: {"input_ids": list(range(len(text.split("<i>"))))}
+        self.tokenizer = lambda text, **kw: {
+            "input_ids": list(range(first_id, first_id + len(text.split("<i>"))))
+        }
+        self.own_ids = own_ids or [[1, 2, 3]]
+        self.own_pixels = own_pixels or [[0.0]]
 
     def apply_chat_template(self, messages: Any, tokenize: bool = False, **kwargs: Any) -> Any:
         content = messages[0]["content"]
@@ -332,14 +343,16 @@ class _Processor:
         if video:
             path = video[0]["path"]
             self.video_paths.append((path, Path(path).read_bytes()))
-            return {"input_ids": _Array([[1, 2, 3]]), "pixel_values": _Array([[0.0]])}
+            return {"input_ids": _Array(self.own_ids), "pixel_values": _Array(self.own_pixels)}
         return "".join(c.get("text", "<image>") for c in content)
 
     def __call__(self, **kwargs: Any) -> Any:
         return {"input_ids": _Array([[1, 2, 3]]), "pixel_values": _Array([[0.0]])}
 
 
-def _run_clip(tmp_path: Path, data: bytes) -> tuple[dict[str, Any], _Processor, Path]:
+def _run_clip(
+    tmp_path: Path, data: bytes, processor: _Processor | None = None
+) -> tuple[dict[str, Any], _Processor, Path]:
     from PIL import Image
 
     namespace: dict[str, Any] = {"__name__": "frames"}
@@ -347,7 +360,7 @@ def _run_clip(tmp_path: Path, data: bytes) -> tuple[dict[str, Any], _Processor, 
     source = tmp_path / "rows" / "clip.mp4"
     source.parent.mkdir()
     source.write_bytes(data)
-    processor = _Processor()
+    processor = processor or _Processor()
     out = tmp_path / "video"
     (out / "frames").mkdir(parents=True)
     tools = {
@@ -380,6 +393,39 @@ def test_the_checkpoints_video_path_is_given_a_copy_of_the_hashed_bytes(tmp_path
     assert held == MP4
     # Gone once the clip is done: nothing of it reaches the split.
     assert not Path(path).exists()
+
+
+def test_the_proof_holds_where_the_checkpoints_own_path_gives_what_the_frames_give(tmp_path):
+    facts, _, _ = _run_clip(tmp_path, MP4, _Processor(first_id=1))
+    assert facts["error"] is None
+    proof = facts["proof"]
+    assert proof["input_ids_equal"] is True
+    assert proof["pixel_max_abs_diff"] == 0.0
+    assert proof["pixel_shapes"] == [[1, 1], [1, 1]]
+    assert proof["user_tokens"] == 3
+    assert proof["counted_equal"] is True
+    assert proof["question"] == llm_video.PROOF_QUESTION
+
+
+@pytest.mark.parametrize(
+    ("processor", "said"),
+    [
+        (_Processor(own_ids=[[1, 2, 4]], first_id=1), {"input_ids_equal": False}),
+        (_Processor(own_ids=[[1, 2, 3, 4]], first_id=1), {"user_tokens": 4}),
+        (_Processor(own_pixels=[[0.25]], first_id=1), {"pixel_max_abs_diff": 0.25}),
+        (
+            _Processor(own_pixels=[[0.0, 0.0]], first_id=1),
+            {"pixel_max_abs_diff": None, "pixel_shapes": [[1, 2], [1, 1]]},
+        ),
+        (_Processor(), {"counted_equal": False}),
+    ],
+    ids=["ids", "length", "pixels", "shapes", "counted"],
+)
+def test_the_proof_says_where_the_checkpoints_own_path_differs(tmp_path, processor, said):
+    facts, _, _ = _run_clip(tmp_path, MP4, processor)
+    # The script reports; prepare's `_refuse_unproven` is what refuses (test_llm_video_prepare).
+    assert facts["error"] is None
+    assert {key: facts["proof"][key] for key in said} == said
 
 
 def test_the_script_refuses_a_playlist_before_anything_opens_it(tmp_path):
