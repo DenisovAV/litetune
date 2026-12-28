@@ -970,3 +970,11 @@ def test_windows_reads_its_peak_working_set_not_getrusage(monkeypatch):
     namespace["windows_peak_working_set_mb"] = lambda: 12.5
     assert namespace["peak_rss_mb"]() == 12.5
     assert "PeakWorkingSetSize" in PARTS_SOURCE and "K32GetProcessMemoryInfo" in PARTS_SOURCE
+
+
+def test_a_peak_rss_the_script_could_not_read_is_said_so_not_none_mib(own_run, tmp_path):
+    own_run.gaps = {"peak_rss_mb_before_max_frames": None, "vision_peak_rss_mb_at_max_frames": None}
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    said = _detail_of(result, "onnx own layout")
+    assert "gave 4096 rows, the script's peak RSS could not be read on this platform" in said
+    assert "None MiB" not in said

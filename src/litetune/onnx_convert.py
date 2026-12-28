@@ -2096,11 +2096,18 @@ def _own_parts(
     frames = facts["max_frames"]
     # A measurement, not a cap (`onnx_own_layout.max_frames_run`); the peak is the script's
     # whole process, the checkpoint's load included.
+    after, before = (
+        facts["vision_peak_rss_mb_at_max_frames"],
+        facts["peak_rss_mb_before_max_frames"],
+    )
+    peak = (
+        f"the script's peak RSS {after} MiB after that run and {before} MiB before it"
+        if after is not None and before is not None
+        else "the script's peak RSS could not be read on this platform"
+    )
     at_frames = (
         f"; {frames} pictures in one batch, as a video's frames are sent, gave "
-        f"{facts['vision_rows_at_max_frames']} rows, the script's peak RSS "
-        f"{facts['vision_peak_rss_mb_at_max_frames']} MiB after that run and "
-        f"{facts['peak_rss_mb_before_max_frames']} MiB before it"
+        f"{facts['vision_rows_at_max_frames']} rows, {peak}"
         if frames is not None
         else ""
     )

@@ -199,8 +199,9 @@ def max_frames_of(layout: OwnLayout) -> int | None:
 def vision_batch(layout: OwnLayout) -> int:
     """The most pictures `vision.onnx` takes in one run, as its export declares it: a video's
     frames go through it in one batch (onnxruntime-genai 0.20.0's `lfm2_vl` runs the generic
-    `VisionState` once over every image of the prompt, `multi_modal.cpp:177-188`), so the
-    larger of `PICTURE_BATCH` and the video specs' `max_frames` (`max_frames_of`)."""
+    `VisionState` once over every image of the prompt, `multi_modal.cpp:171-183` and
+    `810-811`), so the larger of `PICTURE_BATCH` and the video specs' `max_frames`
+    (`max_frames_of`)."""
     frames = max_frames_of(layout)
     return PICTURE_BATCH if frames is None else max(PICTURE_BATCH, frames)
 
@@ -586,7 +587,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     names = [i.name for i in graph.graph.input]
     picture_axis_held(graph, int(spec["vision_batch"]))
     # The runtime's LFM2-VL processor hands these two whatever the picture; the graph takes
-    # them unused (lfm2_vl_image_processor.cpp:65-85 at v0.20.0). An input the wrapper does not
+    # them unused (lfm2_vl_image_processor.cpp:348-353 at v0.20.0). An input the wrapper does not
     # read keeps the exporter's example shape rather than `pictures` (InternVL3-1B's
     # `spatial_shapes` came out [1, 2], and two pictures in one run were refused: "Got invalid
     # dimensions for input: spatial_shapes ... index: 0 Got: 2 Expected: 1", convert onnx of
