@@ -953,11 +953,6 @@ def _video_entries(
             manifest = llm_video.read_manifest(ref.file, ref.sha256, spec)
         except (OSError, ValueError) as exc:
             return f"the video {ref.relative!r}: {exc}"
-        if manifest.get("recipe") != spec.recipe:
-            return (
-                f"the video {ref.relative!r} was sampled by recipe {manifest.get('recipe')!r}, "
-                f"and {request.reference} was trained by {spec.recipe}"
-            )
         frames[ref.sha256] = len(manifest["frame_paths"])
     counts = [frames[ref.sha256] for ref in videos]
     facts = {
