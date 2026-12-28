@@ -933,7 +933,8 @@ def _vision_graph(dim_param: str, dim_value: int) -> Any:
     def given(name, first):
         shape = types.SimpleNamespace(dim=[first, other])
         return types.SimpleNamespace(
-            name=name, type=types.SimpleNamespace(tensor_type=types.SimpleNamespace(shape=shape)))
+            name=name, type=types.SimpleNamespace(tensor_type=types.SimpleNamespace(shape=shape))
+        )
 
     inputs = [given("spatial_shapes", other), given("pixel_values", dim)]
     return types.SimpleNamespace(graph=types.SimpleNamespace(input=inputs))
@@ -952,7 +953,9 @@ def test_the_parts_script_refuses_a_vision_graph_fixed_to_one_picture():
 def test_the_vision_graph_is_exported_on_two_different_pictures():
     # torch.export fixes a dynamic axis whose example size is 1; the second picture is the
     # one the batch parity takes.
-    assert ("wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)),"
-            in PARTS_SOURCE)
+    assert (
+        "wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)),"
+        in PARTS_SOURCE
+    )
     assert "second = to_patches(picture.flip(-1), grid, patch)\n" in PARTS_SOURCE
     assert '    picture_axis_held(graph, int(spec["vision_batch"]))\n' in PARTS_SOURCE
