@@ -221,20 +221,23 @@ def test_a_manifest_of_another_kind_is_refused(tmp_path, changed, said):
         video_manifest(str(path), digest, _terms(64))
 
 
+ONCE_IN_ORDER = "not each of its 2 frames once and in order"
+
+
 @pytest.mark.parametrize(
-    "parts",
+    ("parts", "said"),
     [
-        [{"frame": 0}],
-        [{"frame": 1}, {"frame": 0}],
-        [{"frame": 0}, {"frame": 0}, {"frame": 1}],
-        [{"frame": 0}, {"frame": 1}, {"frame": 2}],
-        [{"frame": 0}, {"frame": True}],
+        ([{"frame": 0}], r"gives frames \[0\] in its parts, " + ONCE_IN_ORDER),
+        ([{"frame": 1}, {"frame": 0}], r"gives frames \[1, 0\] in its parts, " + ONCE_IN_ORDER),
+        ([{"frame": 0}, {"frame": 0}, {"frame": 1}], r"\[0, 0, 1\] in its parts, " + ONCE_IN_ORDER),
+        ([{"frame": 0}, {"frame": 1}, {"frame": 2}], r"\[0, 1, 2\] in its parts, " + ONCE_IN_ORDER),
+        ([{"frame": 0}, {"frame": True}], "has a frame part that is not an index"),
     ],
     ids=["one-missing", "reversed", "twice", "one-too-many", "bool"],
 )
-def test_parts_that_do_not_give_each_frame_once_in_order_are_refused(tmp_path, parts):
+def test_parts_that_do_not_give_each_frame_once_in_order_are_refused(tmp_path, parts, said):
     path, digest = write_video(tmp_path, 2, parts=parts)
-    with pytest.raises(ValueError, match="frame"):
+    with pytest.raises(ValueError, match=said):
         video_manifest(str(path), digest, _terms(64))
 
 
