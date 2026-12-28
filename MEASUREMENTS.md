@@ -6762,8 +6762,8 @@ frames, each one a picture in its turn with the checkpoint's own text around it.
 2 epochs, batch 8, seed 0, `tune` on MPS in float32 with a sequence length of 8192: 200 steps in
 2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
 recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
-CPU and WebGPU folders; their vision graph takes a video's 64 frames in one run, and two pictures
-in one batch give each one's rows alone to 2e-06.
+CPU and WebGPU folders; their vision graph takes a video's 64 frames in one run, giving 4,096
+rows for them, and two pictures in one batch give each one's rows alone to 2e-06.
 
 `verify --scorer exact-text` on all 307 held-out rows, on LiteRT-LM 0.21.0 and onnxruntime-genai
 0.20.0. The reference is the tuned checkpoint in transformers, float32: 0.4984 ±0.0559. Every
@@ -6790,8 +6790,8 @@ scores below the reference.
 | ONNX `webgpu-int4` | 724,427,098 | onnxruntime-genai WebGPU, Mac GPU | 0.4919 | +0.0065 [−0.0476, +0.0607], 70 discordant, unresolved | 0.7362 |
 
 The `webgpu-int8` folder's loss is resolved: its whole interval lies above zero. Every bundle
-read back holds a session to `max_num_tokens` 8192, and on the Mac's GPU verify sent 8192 and the
-runtime reported it. The ONNX vision graph's run over 64 frames raised the export script's peak
+read back holds a session to `max_num_tokens` 8192, and on the CPU and the Mac's GPU verify sent
+8192 and the runtime reported it. The ONNX vision graph's run over 64 frames raised the export script's peak
 RSS from 6,226.0 MiB to 16,560.8 MiB.
 
 ## Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips

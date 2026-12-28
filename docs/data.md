@@ -120,7 +120,8 @@ target that is a tool call, rows read as decisions or given `--declarations`, ro
 for a model litetune does not train on video (for Qwen 3.5 with why,
 [Video](models.md#video)), and a row longer with its video than the 8192 tokens a SmolVLM2
 bundle holds. CLEVRER's descriptive questions (`ghomasHudson/clevrer` on the Hugging Face Hub,
-config `descriptive`) are the rows litetune's video measurement uses; none is recorded yet.
+config `descriptive`) are the rows litetune's video measurement uses
+([MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-video-clevrer)).
 
 Speech rows for a Whisper are JSONL with a clip in place of a prompt:
 `{"audio": "clips/0001.wav", "completion": "what the clip says"}`, with an optional

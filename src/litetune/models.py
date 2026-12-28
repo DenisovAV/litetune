@@ -1994,13 +1994,11 @@ SMOLVLM2_CACHE_LENGTH = "8192"
 
 # Sourced: tests/fixtures/hf_configs/HuggingFaceTB--SmolVLM2-500M-Video-Instruct.json, the
 # checkpoint's config.json at 4cde9d20 (`text_config.max_position_embeddings` 8192), and
-# `llm_video.SMOLVLM2_500M_VIDEO` (64 frames, 64 soft tokens and 3 markers each). The text
-# between frames is counted as an estimate (about 8 tokens a frame, research for the video
-# design, 2026-12-27), not measured.
+# `llm_video.SMOLVLM2_500M_VIDEO` (64 frames, 64 soft tokens and 3 markers each).
 _SMOLVLM2_CACHE_REASON = (
     "the checkpoint takes video, and its own recipe gives up to 64 frames of 64 soft tokens and "
     "three markers each: 4,288 tokens before the timestamps and the question between them, "
-    "about 4.8k with them, more than the 4096 litetune otherwise exports (EXPORTER_SETTINGS). "
+    "already more than the 4096 litetune otherwise exports (EXPORTER_SETTINGS). "
     "8192 is the checkpoint's text_config.max_position_embeddings (config.json at 4cde9d20). "
     "Every bundle gets it, text-only ones too, because an application can send a bundle any "
     "input its checkpoint takes"

@@ -770,6 +770,7 @@ What has been measured is in
 a reference of 0.9284 on 656 held-out clips, an int8 bundle 0.0168 below it and a
 float32 bundle 0.0183 below it. E4B and Bolt E2B and E4B, as `.litertlm` files and ONNX
 folders, are in
+[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 
 ## Video
 
@@ -819,8 +820,8 @@ with a video:
   tokens and reads it back ([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)).
   An application on a GPU that is not Apple's must pass `max_num_tokens` 8192 itself.
 - **convert onnx** exports `vision.onnx` for up to 64 pictures in one run and checks it on 64
-  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); in two
-  conversions that run took 10.1 GiB and 7.2 GiB more memory than the export before it. The
+  ([An ONNX folder](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)); in the
+  measured conversion that run raised the script's peak RSS from 6,226 MiB to 16,561 MiB. The
   GPTQ of `--recipe int4` refuses rows with a video for a checkpoint
   trained on none, and so do `verify` and an embedding model's `tune` and `verify`.
 - **verify** gives both sides the frames as pictures of one turn with the text between them
@@ -840,8 +841,6 @@ proves them per clip.
 Measured on CLEVRER's descriptive questions, 307 held-out rows on clips the training never saw,
 at every precision on LiteRT-LM (the Mac's CPU and GPU) and on onnxruntime-genai (CPU and
 WebGPU) ([MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-video-clevrer)).
-
-[MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips).
 
 [formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]: formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx
 [formats/lora-files-on-one-base]: formats.md#lora-files-on-one-base

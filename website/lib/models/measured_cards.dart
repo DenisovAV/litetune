@@ -72,8 +72,9 @@ enum ModelFormat {
 /// For a language model and an embedding model, read from the checkpoint's
 /// `config.json` at the card's revision: [images] where `vision_config` is
 /// set, [audio] where `audio_config` is, and [text] always; [video] where it
-/// has a vision tower and its processor's files or chat template say it
-/// takes video (litetune's `inputs.video_evidence`). The fields are
+/// has a vision tower and its `config.json`'s `video_token_id`, its
+/// processor's files or its chat template say it takes video (litetune's
+/// `inputs.video_evidence`). The fields are
 /// pinned in `test/fixtures/model_configs.json`, which
 /// `model_inputs_test.dart` checks every card against. For a robot policy,
 /// read from the converted graph's inputs (`vla_convert.interface_block`,
