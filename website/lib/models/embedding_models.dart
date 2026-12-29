@@ -37,7 +37,12 @@ class EmbeddingModels extends StatelessComponent {
     name: 'EmbeddingGemma 2',
     slug: 'embeddinggemma-2',
     formats: [ModelFormat.litertLm],
-    inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
+    inputs: [
+      ModelInput.text,
+      ModelInput.images,
+      ModelInput.audio,
+      ModelInput.video,
+    ],
     output: ModelOutput.vector,
     how: 'centroid decider, 2,617 held-out rows',
     what:

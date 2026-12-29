@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -381,6 +383,8 @@ class FakeOwnRun(FakeRun):
     parts_fail: bool = False
     rows: int = 64
     modes: list[str] = field(default_factory=list)
+    # The parts specs the script was given, each run.
+    specs: list[dict[str, Any]] = field(default_factory=list)
     # What the parts' answer says of their agreement with the checkpoint, over the defaults.
     gaps: dict[str, Any] = field(default_factory=dict)
     # The folder the parts were written into, each run.
@@ -394,17 +398,27 @@ class FakeOwnRun(FakeRun):
             spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
             self.modes.append(spec["mode"])
             if spec["mode"] == "parts":
+                self.specs.append(spec)
                 out = Path(spec["out"])
                 self.parts_dirs.append(out)
                 _tokenizer(out / TEXT_DIR)
                 (out / VISION_GRAPH).write_bytes(b"vision")
                 (out / "embed_weight.npy").write_bytes(b"weight")
+                frames = spec.get("max_frames")
                 meta = {
                     "image_token_id": 49190,
                     "tokens_per_picture": self.rows,
                     "wrapper_vs_transformers": 0.0,
                     "graph_vs_wrapper": 1e-6,
                     "text_decoder_vs_checkpoint": 0.0,
+                    "batch_vs_alone": 0.0,
+                    "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 12},
+                    # The bound and the frames the script was told, as the real one records them.
+                    "vision_batch": spec.get("vision_batch"),
+                    "max_frames": frames,
+                    "vision_rows_at_max_frames": frames * self.rows if frames else None,
+                    "peak_rss_mb_before_max_frames": 2048.0 if frames else None,
+                    "vision_peak_rss_mb_at_max_frames": 5120.5 if frames else None,
                     **self.gaps,
                 }
                 (out / PARTS_META).write_text(json.dumps(meta), encoding="utf-8")
@@ -487,6 +501,8 @@ def test_parts_that_failed_build_nothing(own_run, tmp_path):
     "gaps",
     [
         {"text_decoder_vs_checkpoint": 0.1},
+        {"batch_vs_alone": 0.1},
+        {"batch_vs_alone": None},
         {"text_decoder_vs_checkpoint": float("nan")},
         {"graph_vs_wrapper": float("nan")},
         {"wrapper_vs_transformers": float("inf")},
@@ -514,7 +530,85 @@ def test_the_parts_agreement_is_observed_all_three(own_run, tmp_path):
         "wrapper_vs_transformers": 0.0,
         "graph_vs_wrapper": 1e-6,
         "text_decoder_vs_checkpoint": 2e-6,
+        "batch_vs_alone": 0.0,
+        "vision_batch": 64,
+        "max_frames": 64,
+        "vision_rows_at_max_frames": 64 * 64,
+        "peak_rss_mb_before_max_frames": 2048.0,
+        "vision_peak_rss_mb_at_max_frames": 5120.5,
+        "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 12},
     }
+    assert "its attention 12 com.microsoft.MultiHeadAttention nodes;" in check.detail
+
+
+@pytest.mark.parametrize(
+    "told",
+    [
+        None,
+        "com.microsoft.MultiHeadAttention",
+        {"op": "Softmax", "nodes": 12},
+        {"op": "com.microsoft.Attention", "nodes": 12},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": 0},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": True},
+        {"op": "com.microsoft.MultiHeadAttention", "nodes": "12"},
+        {"op": "com.microsoft.MultiHeadAttention"},
+    ],
+    ids=["none", "not-an-object", "eager", "attention", "no-node", "bool", "str", "no-count"],
+)
+def test_parts_whose_vision_attention_is_not_multi_head_attention_build_nothing(
+    own_run, tmp_path, told
+):
+    # Eager attention holds every layer's scores for all the pictures of a run, and the
+    # runtime runs the graph once over a video's frames.
+    own_run.gaps = {"vision_attention": told}
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    said = _detail_of(result, "onnx own layout")
+    assert said.startswith(f"vision.onnx's attention is said to be {told!r}, not "), said
+    assert own_run.builds == []
+
+
+def _graph(*ops: tuple[str, str]) -> Any:
+    import types
+
+    nodes = [types.SimpleNamespace(domain=domain, op_type=op) for domain, op in ops]
+    return types.SimpleNamespace(graph=types.SimpleNamespace(node=nodes))
+
+
+MHA = ("com.microsoft", "MultiHeadAttention")
+
+
+def test_the_parts_script_counts_the_vision_graphs_multi_head_attention():
+    held = _parts_namespace()["attention_held"]
+    assert held(_graph(("", "MatMul"), MHA, ("", "Add"), MHA)) == 2
+
+
+@pytest.mark.parametrize(
+    "ops",
+    [
+        (("", "MatMul"), ("", "Softmax"), ("", "MatMul")),
+        (MHA, ("", "Softmax")),
+        (("", "MatMul"), ("", "Add")),
+        (("", "MultiHeadAttention"),),
+        (("com.microsoft", "Attention"),),
+    ],
+    ids=["eager", "one-layer-eager", "none", "default-domain", "packed-attention"],
+)
+def test_the_parts_script_refuses_a_vision_graph_whose_attention_is_eager(ops):
+    with pytest.raises(ValueError, match="its attention was written eager"):
+        _parts_namespace()["attention_held"](_graph(*ops))
+
+
+def test_the_tower_is_switched_after_its_reference_rows_and_exported_with_the_table():
+    # The wrapper's rows are held to get_image_features' read with eager attention.
+    reference = PARTS_SOURCE.index("        reference = pooled.reshape(-1, hidden)\n")
+    switch = PARTS_SOURCE.index(
+        "        cfg.vision_config._attn_implementation = MHA_IMPLEMENTATION\n"
+    )
+    wrapped = PARTS_SOURCE.index("        wrapped = wrapper(patches, mask, shapes)\n")
+    assert reference < switch < wrapped
+    assert "external_data=False, custom_translation_table=table)" in PARTS_SOURCE
+    assert "    attention_nodes = attention_held(graph)\n" in PARTS_SOURCE
 
 
 def test_the_parts_go_into_a_folder_no_other_run_has(own_run, tmp_path, monkeypatch):
@@ -655,3 +749,321 @@ def test_verify_counts_a_pictures_soft_tokens_by_the_folders_name_for_them():
     assert token(INTERNVL3_1B.model) == "<image>" != INTERNVL3_1B.image_token
     assert token(SMOL) == "<image>" == SMOLVLM2_500M.image_token
     assert token("LiquidAI/LFM2.5-VL-450M") == "<image>"
+
+
+# ---------------------------------------------------------------------------
+# A video's frames through vision.onnx in one run
+# ---------------------------------------------------------------------------
+
+
+def test_the_vision_batch_is_the_video_specs_max_frames_where_one_names_the_layout():
+    from litetune import llm_video
+    from litetune.onnx_own_layout import PICTURE_BATCH, VISION_BATCH, max_frames_of
+
+    assert llm_video.SMOLVLM2_500M_VIDEO.picture is SMOLVLM2_LAYOUT.picture
+    assert VISION_BATCH["smolvlm2"] == llm_video.SMOLVLM2_500M_VIDEO.max_frames == 64
+    assert max_frames_of(SMOLVLM2_LAYOUT) == 64
+    # No video spec names InternVL3's picture: the bound pictures always had.
+    assert max_frames_of(INTERNVL3_LAYOUT) is None
+    assert VISION_BATCH["internvl3"] == PICTURE_BATCH == 16
+
+
+@pytest.mark.parametrize("frames, bound", [(100, 100), (8, 16)])
+def test_the_bound_follows_the_specs_not_a_number_of_its_own(monkeypatch, frames, bound):
+    from dataclasses import replace
+
+    from litetune import llm_video, onnx_own_layout
+
+    spec = replace(llm_video.SMOLVLM2_500M_VIDEO, max_frames=frames)
+    monkeypatch.setattr(llm_video, "VIDEO_SPECS", (spec,))
+    assert onnx_own_layout.vision_batch(SMOLVLM2_LAYOUT) == bound
+
+
+def test_the_vision_graph_is_exported_for_the_bound_it_is_given():
+    assert 'Dim("num_images", max=int(spec["vision_batch"]))' in PARTS_SOURCE
+    assert "max=16" not in PARTS_SOURCE
+
+
+def test_convert_gives_the_parts_script_the_layouts_bound_and_frames(own_run, tmp_path):
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    (spec,) = own_run.specs
+    assert spec["vision_batch"] == 64 and spec["max_frames"] == 64
+    said = _detail_of(result, "onnx own layout")
+    assert "exported for up to 64 pictures in one run" in said
+    assert "64 pictures in one batch, as a video's frames are sent, gave 4096 rows" in said
+    assert "5120.5 MiB after that run" in said
+
+
+@pytest.mark.parametrize(
+    "gaps, said",
+    [
+        ({"vision_batch": 16}, "was exported for 16 pictures in one run, where smolvlm2 takes 64"),
+        ({"max_frames": None}, "was run on None pictures in one batch"),
+        ({"max_frames": 1}, "was run on 1 pictures in one batch"),
+        ({"vision_rows_at_max_frames": 64}, "gives 64 rows for 64 pictures in one batch"),
+        ({"vision_rows_at_max_frames": None}, "gives None rows for 64 pictures in one batch"),
+    ],
+)
+def test_parts_that_do_not_take_a_videos_frames_build_nothing(own_run, tmp_path, gaps, said):
+    own_run.gaps = gaps
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    assert result.outcome is Outcome.FAILED
+    assert said in _detail_of(result, "onnx own layout")
+    assert own_run.builds == []
+
+
+def test_convert_gives_internvl3s_parts_the_bound_pictures_always_had(monkeypatch, tmp_path):
+    # Its picture is no video spec's: the graph is exported for 16 pictures, no run on a
+    # video's frames is asked, and the batch parity is checked as for any layout. Not run on a
+    # real conversion yet.
+    import io
+    import types
+
+    from litetune.events import EventStream
+
+    asked: list[dict[str, Any]] = []
+    rows = INTERNVL3_LAYOUT.tokens_per_picture
+    answer = {
+        "ok": True,
+        "wrapper_vs_transformers": 0.0,
+        "graph_vs_wrapper": 1e-6,
+        "text_decoder_vs_checkpoint": 0.0,
+        "batch_vs_alone": 0.0,
+        "vision_attention": {"op": "com.microsoft.MultiHeadAttention", "nodes": 24},
+        "tokens_per_picture": rows,
+        "vision_batch": 16,
+        "max_frames": None,
+        "vision_rows_at_max_frames": None,
+        "peak_rss_mb_before_max_frames": None,
+        "vision_peak_rss_mb_at_max_frames": None,
+    }
+
+    def parts(request, folder, spec, mode):
+        asked.append(spec)
+        return answer, ""
+
+    monkeypatch.setattr(onnx_convert, "_run_parts_script", parts)
+    from litetune.checks import CheckSet
+
+    result = types.SimpleNamespace(checks=CheckSet("convert"))
+    request: Any = types.SimpleNamespace(model=tmp_path / "ivl")
+    events = EventStream(io.StringIO())
+    assert onnx_convert._own_parts(request, result, events, INTERNVL3_LAYOUT, tmp_path / "p")
+    (spec,) = asked
+    assert (spec["vision_batch"], spec["max_frames"]) == (16, None)
+    (check,) = result.checks.checks
+    assert check.outcome is Outcome.PASSED
+    assert (
+        "exported for up to 16 pictures in one run, its attention 24 "
+        "com.microsoft.MultiHeadAttention nodes;" in check.detail
+    )
+    assert "two pictures in one batch give each one's rows alone" in check.detail
+    assert "as a video's frames are sent" not in check.detail
+    assert check.observed["batch_vs_alone"] == 0.0
+    assert "batch_gap = batch_parity(run, patches.numpy(), second.numpy())" in PARTS_SOURCE
+    assert PARTS_SOURCE.count("return vision_parts(spec, model, Vision().eval(),") == 2
+
+
+def test_internvl3_parts_are_not_run_on_frames_it_has_no_video_for():
+    from litetune.onnx_convert import batch_problem
+
+    rows = INTERNVL3_LAYOUT.tokens_per_picture
+    got = {"vision_batch": 16, "max_frames": None, "vision_rows_at_max_frames": None}
+    assert batch_problem(got, INTERNVL3_LAYOUT) is None
+    assert "where internvl3 takes 16" in str(
+        batch_problem({**got, "vision_batch": 64}, INTERNVL3_LAYOUT)
+    )
+    assert batch_problem(
+        {**got, "max_frames": 16, "vision_rows_at_max_frames": 16 * rows}, INTERNVL3_LAYOUT
+    )
+
+
+class _Graph:
+    """vision.onnx as a function of its patches: each picture's rows its patches' row sums,
+    `rows` per picture, so a batch gives each picture's rows in order unless `mix` says how a
+    broken batch axis would move them."""
+
+    def __init__(self, rows: int = 4, mix: str | None = None) -> None:
+        self.rows = rows
+        self.mix = mix
+        self.batches: list[int] = []
+
+    def __call__(self, patches):
+        self.batches.append(int(patches.shape[0]))
+        per = patches.reshape(patches.shape[0], self.rows, -1).sum(-1)
+        if self.mix == "reversed":
+            per = per[::-1]
+        if self.mix == "first" and per.shape[0] > 1:
+            per = np.repeat(per[:1], per.shape[0], axis=0)
+        return per.reshape(-1, 1).astype(np.float32)
+
+
+def _pictures(seed: int) -> Any:
+    return np.random.default_rng(seed).uniform(-1, 1, size=(1, 8, 3)).astype(np.float32)
+
+
+def test_two_pictures_in_one_batch_give_each_ones_rows_alone_in_order():
+    graph = _Graph()
+    gap = _parts_namespace()["batch_parity"](graph, _pictures(1), _pictures(2))
+    assert gap == 0.0
+    # The two together, then each alone.
+    assert graph.batches == [2, 1, 1]
+
+
+@pytest.mark.parametrize("mix", ["reversed", "first"])
+def test_a_batch_axis_that_moves_a_pictures_rows_is_refused(mix):
+    with pytest.raises(ValueError, match="two pictures in one batch and for each alone"):
+        _parts_namespace()["batch_parity"](_Graph(mix=mix), _pictures(1), _pictures(2))
+
+
+def test_the_batch_parity_takes_two_different_pictures():
+    parity = _parts_namespace()["batch_parity"]
+    with pytest.raises(ValueError, match="two different pictures"):
+        parity(_Graph(), _pictures(1), _pictures(1))
+    with pytest.raises(ValueError, match="two different pictures"):
+        parity(_Graph(), np.concatenate([_pictures(1), _pictures(2)]), _pictures(3))
+
+
+def test_the_script_checks_the_batch_on_a_second_picture_and_runs_the_frames():
+    # The source as it calls them in `vision_parts`.
+    assert "batch_gap = batch_parity(run, patches.numpy(), second.numpy())" in PARTS_SOURCE
+    # On every layout a video spec names; `batch_problem` refuses an answer without its rows.
+    assert "    if frames:\n        at_frames = max_frames_run(run, int(frames)" in PARTS_SOURCE
+    for key in onnx_convert.BATCH_FACTS + ("batch_vs_alone",):
+        assert f'"{key}"' in PARTS_SOURCE, key
+
+
+def test_the_frames_run_gives_rows_per_picture_and_the_peak_rss():
+    namespace = _parts_namespace()
+    graph = _Graph(rows=4)
+    got = namespace["max_frames_run"](graph, 64, 4, 6, 4)
+    assert graph.batches == [64]
+    assert got["vision_rows_at_max_frames"] == 256
+    assert isinstance(got["vision_peak_rss_mb_at_max_frames"], float)
+    assert got["vision_peak_rss_mb_at_max_frames"] >= got["peak_rss_mb_before_max_frames"] > 0
+
+
+def test_frames_that_give_other_rows_or_cannot_run_are_refused():
+    namespace = _parts_namespace()
+    with pytest.raises(
+        ValueError, match="gives 128 rows for 64 pictures in one batch, not 64 of 4"
+    ):
+        namespace["max_frames_run"](_Graph(rows=2), 64, 4, 6, 4)
+
+    def out_of_memory(patches):
+        raise MemoryError("bad allocation")
+
+    with pytest.raises(RuntimeError, match="did not run 64 pictures in one batch: MemoryError"):
+        namespace["max_frames_run"](out_of_memory, 64, 4, 6, 4)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no `resource` module")
+@pytest.mark.parametrize("platform, peak", [("darwin", 3 * 1024 * 1024), ("linux", 3 * 1024)])
+def test_the_peak_rss_is_read_in_the_platforms_unit(monkeypatch, platform, peak):
+    import resource
+    import sys
+    import types
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(resource, "getrusage", lambda who: types.SimpleNamespace(ru_maxrss=peak))
+    assert _parts_namespace()["peak_rss_mb"]() == 3.0
+
+
+def _folder(observed: dict[str, Any] | None, outcome: str = "passed") -> Any:
+    from types import SimpleNamespace
+
+    checks = (
+        []
+        if observed is None
+        else [{"name": "onnx own layout", "outcome": outcome, "observed": observed}]
+    )
+    return SimpleNamespace(report=SimpleNamespace(checks=tuple(checks)), report_problem=None)
+
+
+def test_a_folder_is_taken_for_a_video_where_its_record_says_the_frames():
+    from types import SimpleNamespace
+
+    from litetune.onnx_convert import folder_frames_problem
+
+    assert folder_frames_problem(_folder({"vision_batch": 64, "max_frames": 64}), 64) is None
+    for observed in (
+        {"vision_batch": 16, "max_frames": None},
+        {"vision_batch": 64, "max_frames": 16},
+        {},
+    ):
+        assert "convert the checkpoint again" in str(folder_frames_problem(_folder(observed), 64))
+    assert "records no passed" in str(folder_frames_problem(_folder(None), 64))
+    assert "records no passed" in str(
+        folder_frames_problem(_folder({"vision_batch": 64, "max_frames": 64}, "failed"), 64)
+    )
+    bare = SimpleNamespace(report=None, report_problem="no convert.json")
+    assert "has no convert.json" in str(folder_frames_problem(bare, 64))
+
+
+def test_the_registry_reads_whether_a_video_fits_the_vision_graph(monkeypatch):
+    from dataclasses import replace
+
+    from litetune import llm_video, onnx_own_layout
+    from litetune.onnx_own_layout import frames_problem
+
+    spec = llm_video.SMOLVLM2_500M_VIDEO
+    assert frames_problem(spec) is None
+    monkeypatch.setattr(onnx_own_layout, "VISION_BATCH", {"smolvlm2": 16, "internvl3": 16})
+    assert "takes at most 16 pictures in one run" in str(frames_problem(spec))
+    gemma = llm_video.llm_images.GEMMA4_E2B
+    assert "lays out no vision graph of its own" in str(
+        frames_problem(replace(spec, picture=gemma))
+    )
+
+
+def _vision_graph(dim_param: str, dim_value: int) -> Any:
+    dim = types.SimpleNamespace(dim_param=dim_param, dim_value=dim_value)
+    other = types.SimpleNamespace(dim_param="", dim_value=1)
+
+    def given(name, first):
+        shape = types.SimpleNamespace(dim=[first, other])
+        return types.SimpleNamespace(
+            name=name, type=types.SimpleNamespace(tensor_type=types.SimpleNamespace(shape=shape))
+        )
+
+    inputs = [given("spatial_shapes", other), given("pixel_values", dim)]
+    return types.SimpleNamespace(graph=types.SimpleNamespace(input=inputs))
+
+
+def test_the_parts_script_takes_a_vision_graph_whose_picture_axis_a_run_sets():
+    assert _parts_namespace()["picture_axis_held"](_vision_graph("num_images", 0), 16) is None
+
+
+def test_the_parts_script_refuses_a_vision_graph_fixed_to_one_picture():
+    # InternVL3-1B-hf's, exported on a one-picture example: pixel_values [1, 1024, 588].
+    with pytest.raises(ValueError, match=r"takes 1 picture\(s\) per run, not up to 16"):
+        _parts_namespace()["picture_axis_held"](_vision_graph("", 1), 16)
+
+
+def test_the_vision_graph_is_exported_on_two_different_pictures():
+    # torch.export fixes a dynamic axis whose example size is 1; the second picture is the
+    # one the batch parity takes.
+    assert (
+        "wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)),"
+        in PARTS_SOURCE
+    )
+    assert "second = to_patches(picture.flip(-1), grid, patch)\n" in PARTS_SOURCE
+    assert '    picture_axis_held(graph, int(spec["vision_batch"]))\n' in PARTS_SOURCE
+
+
+def test_windows_reads_its_peak_working_set_not_getrusage(monkeypatch):
+    # Windows has no `resource`; the script asks the process's own memory counters there.
+    namespace = _parts_namespace()
+    monkeypatch.setattr(sys, "platform", "win32")
+    namespace["windows_peak_working_set_mb"] = lambda: 12.5
+    assert namespace["peak_rss_mb"]() == 12.5
+    assert "PeakWorkingSetSize" in PARTS_SOURCE and "K32GetProcessMemoryInfo" in PARTS_SOURCE
+
+
+def test_a_peak_rss_the_script_could_not_read_is_said_so_not_none_mib(own_run, tmp_path):
+    own_run.gaps = {"peak_rss_mb_before_max_frames": None, "vision_peak_rss_mb_at_max_frames": None}
+    result = run_onnx_export(_request(_smol_checkpoint(tmp_path), tmp_path))
+    said = _detail_of(result, "onnx own layout")
+    assert "gave 4096 rows, the script's peak RSS could not be read on this platform" in said
+    assert "None MiB" not in said

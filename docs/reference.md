@@ -97,6 +97,13 @@ On Linux they also need system packages pip cannot install: `ffmpeg` for `vla` a
 `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim` and
 `vla-groot-sim`.
 
+`prepare` of rows with a video decodes them in `video-frames` (`train-vision` plus
+`torchcodec==0.17.0`), which needs an FFmpeg torchcodec can load: on Linux the `ffmpeg`
+package, on macOS Homebrew's `ffmpeg`, where torchcodec's wheel looks for it
+(`/opt/homebrew/opt/ffmpeg/lib`). Without one, `prepare` stops and says so; it decodes with no
+other decoder, since the checkpoint's own video path, which each clip's frames are proved
+against, decodes with torchcodec.
+
 ### Stage environments
 
 Each of `tune`, `convert litertlm`, `convert onnx`, `verify` and `towers`, and `prepare` of a
@@ -109,6 +116,7 @@ section in the export environment. Measured on macOS:
 | `tune` | `torch`, `transformers`, `peft` | 588 MB |
 | `convert litertlm` | the `litert-torch` export toolchain | **1.6 GB** |
 | `prepare` with `--tokenizer`, or with `--base-model` of a language model, whose tokenizer it then counts with | `tune`'s environment | as for `tune` |
+| `prepare` of rows with a video | `video-frames`: `train-vision` plus `torchcodec` | 1.0 GB |
 | `prepare` without either, and `bundle` of any other model | nothing | — |
 | `bundle` of a decision model or a LoRA file | the export environment | as for `convert litertlm` |
 | `towers` | the runtime environment alone, the candidate's half of `verify`'s | part of `verify`'s |
@@ -122,7 +130,8 @@ dependencies, several hundred megabytes each.
 
 The table lists the main ones. The others: `train-qlora`
 (`tune`'s with bitsandbytes, for a base held in 4 bits), `train-vision`,
-`train-audio` and `export-vision` (pictures and audio clips), `embed-train` (EmbeddingGemma 2 and
+`train-audio` and `export-vision` (pictures and audio clips), `video-frames` (`prepare` of
+rows with a video), `embed-train` (EmbeddingGemma 2 and
 bge-small-en-v1.5, and the sentence-transformers reference of a bge-small-en-v1.5 convert) and
 `embed-export` (EmbeddingGemma 2; bge-small-en-v1.5 converts in `export` and `onnx-export`), `npu-qualcomm`, `npu-llm`, `npu-vla` and `npu-intel` (`convert litertlm --npu`), and a
 robot policy's: `vla` (LeRobot with SmolVLA, ONNX Runtime and ai-edge-litert; `prepare` of a

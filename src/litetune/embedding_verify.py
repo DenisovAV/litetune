@@ -140,6 +140,7 @@ from litetune.embedding_tune import (
     processor_digests,
     read_image_split,
     refuse_audio_rows,
+    refuse_video_rows,
     states_of,
     texts_in_both,
 )
@@ -1766,11 +1767,11 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_quantizer",
         "litert_torch",
-        "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
-        "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
+        "lerobot", "libero", "litetune", "mujoco", "num2words", "numpy", "onnx", "onnxruntime",
+        "onnxruntime_ep_webgpu", "onnxruntime_genai", "onnxscript", "openvino",
         "packaging", "peft", "psutil", "pyarrow", "safetensors",
         "sentence_transformers", "tokenizers",
-        "torch",
+        "torch", "torchcodec",
         "transformers", "yaml",
     }
 )  # fmt: skip
@@ -2372,6 +2373,7 @@ def _read_states(path: Path, decision: Decision, what: str) -> list[LabelledText
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
     refuse_audio_rows(Path(path), what)
+    refuse_video_rows(Path(path), what)
     states = states_of(rows, decision, Path(path))
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")

@@ -6,7 +6,8 @@ folder's layout and declares it `model.type: "lfm2_vl"`, so that the runtime's s
 processor and pipeline run it, and nothing upstream changes. For SmolVLM2-500M:
 
 - `vision.onnx`: the checkpoint's vision tower and connector by `torch.onnx` (dynamo, opset 21,
-  fp32 at every recipe). It takes the patches the runtime's processor writes,
+  fp32 at every recipe), its attention as onnxruntime's MultiHeadAttention
+  (`multi_head_attention`). It takes the patches the runtime's processor writes,
   `[pictures, 1024, 768]`, rebuilds the picture from them and gives 64 rows of 960 for each;
 - `embeddings.onnx`: the token embedding table and a masked scatter of those rows into the
   placeholder's positions, the graph the builder writes for LFM2-VL
@@ -50,7 +51,15 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from litetune.llm_images import INTERNVL3_1B, INTERNVL3_TEMPLATE, SMOLVLM2_500M, SMOLVLM2_TEMPLATE
+from litetune import llm_video
+from litetune.llm_images import (
+    INTERNVL3_1B,
+    INTERNVL3_TEMPLATE,
+    SMOLVLM2_500M,
+    SMOLVLM2_TEMPLATE,
+    PictureSpec,
+)
+from litetune.llm_video import VideoSpec
 
 PARTS_SCRIPT_NAME: Final = "onnx_own_layout.py"
 PARTS_DIR: Final = "parts"
@@ -67,6 +76,10 @@ CHAT_TEMPLATE_FILE: Final = "chat_template.jinja"
 # tuned InternVL3-1B, whose vision tower is 24 layers of 1,024 in fp32. A patch or channel in
 # the wrong place moves rows by their own size, far above this.
 PARITY_TOLERANCE: Final = 1e-4
+# The most pictures one run of `vision.onnx` was exported for before a video's frames went
+# through it: `torch.export.Dim("num_images", max=16)`. A layout whose picture spec a
+# `llm_video.VideoSpec` names takes that spec's `max_frames` in one run instead (`VISION_BATCH`).
+PICTURE_BATCH: Final = 16
 
 # The roles a template written out of `capitalize` names, the three this path renders.
 _ROLES: Final = (("user", "User"), ("assistant", "Assistant"), ("system", "System"))
@@ -89,6 +102,8 @@ class OwnLayout:
     """One family's folder in LFM2-VL's layout: what the folder renames, writes and checks."""
 
     family: str
+    # The picture spec whose pictures, and whose videos' frames, the folder is sent.
+    picture: PictureSpec
     # The checkpoint's token -> the name the runtime's LFM2-VL processor writes it by.
     renames: Mapping[str, str]
     # What the folder's template writes for an image part, in the folder's names.
@@ -127,6 +142,7 @@ class OwnLayout:
 
 SMOLVLM2_LAYOUT: Final = OwnLayout(
     family="smolvlm2",
+    picture=SMOLVLM2_500M,
     renames=MappingProxyType(
         {"<global-img>": "<|image_start|>", "<fake_token_around_image>": "<|image_end|>"}
     ),
@@ -150,6 +166,7 @@ SMOLVLM2_LAYOUT: Final = OwnLayout(
 # checkpoint's writes. Its template has no `capitalize`.
 INTERNVL3_LAYOUT: Final = OwnLayout(
     family="internvl3",
+    picture=INTERNVL3_1B,
     renames=MappingProxyType(
         {"<img>": "<|image_start|>", "</img>": "<|image_end|>", "<IMG_CONTEXT>": "<image>"}
     ),
@@ -171,6 +188,54 @@ OWN_LAYOUTS: Final[Mapping[str, OwnLayout]] = MappingProxyType(
 
 def layout_for(family: str | None) -> OwnLayout | None:
     return OWN_LAYOUTS.get(family or "")
+
+
+def max_frames_of(layout: OwnLayout) -> int | None:
+    """The most frames one video gives for the `llm_video.VIDEO_SPECS` whose picture is the
+    layout's, or None where no video spec names it."""
+    frames = [s.max_frames for s in llm_video.VIDEO_SPECS if s.picture is layout.picture]
+    return max(frames) if frames else None
+
+
+def vision_batch(layout: OwnLayout) -> int:
+    """The most pictures `vision.onnx` takes in one run, as its export declares it: a video's
+    frames go through it in one batch (onnxruntime-genai 0.20.0's `lfm2_vl` runs the generic
+    `VisionState` once over every image of the prompt, `multi_modal.cpp:171-183` and
+    `810-811`), so the larger of `PICTURE_BATCH` and the video specs' `max_frames`
+    (`max_frames_of`)."""
+    frames = max_frames_of(layout)
+    return PICTURE_BATCH if frames is None else max(PICTURE_BATCH, frames)
+
+
+# Each layout's bound, by family: what the parts script exports `vision.onnx` for, and what
+# `convert onnx` reads back from it.
+VISION_BATCH: Final[Mapping[str, int]] = MappingProxyType(
+    {family: vision_batch(layout) for family, layout in OWN_LAYOUTS.items()}
+)
+
+
+def frames_problem(spec: VideoSpec) -> str | None:
+    """Why a folder `convert onnx` builds cannot take a video of `spec` in one run of its vision
+    graph, or None: its family is not laid out by litetune (`OWN_LAYOUTS`), the layout's picture
+    is not the spec's, or the graph's bound (`VISION_BATCH`) is below `spec.max_frames`."""
+    layout = layout_for(spec.picture.family)
+    if layout is None:
+        return (
+            f"convert onnx lays out no vision graph of its own for {spec.picture.family}, so no "
+            f"bound on the frames of a {spec.model} video in one run is declared"
+        )
+    if layout.picture is not spec.picture:
+        return (
+            f"the {layout.family} layout is built for {layout.picture.model}'s pictures, not "
+            f"{spec.model}'s"
+        )
+    bound = VISION_BATCH[layout.family]
+    if bound < spec.max_frames:
+        return (
+            f"{VISION_GRAPH} takes at most {bound} pictures in one run, and a {spec.model} video "
+            f"gives up to {spec.max_frames} frames (recipe {spec.recipe})"
+        )
+    return None
 
 
 # -- the host's part: the folder's files, once the graphs are written -----------------------------
@@ -286,11 +351,14 @@ def finish_folder(folder: Path, layout: OwnLayout) -> None:
 
 # -- the environment's part: the graphs and the text checkpoint, in envs.ONNX_EXPORT -------------
 
-# Spec: {"mode": "parts", "family", "model", "out", "answer"} writes into `out` the text
-# checkpoint the builder is given (`text/`), `vision.onnx`, the embedding table
-# (`embed_weight.npy`) and `parts.json`; {"mode": "embeddings", "decoder", "weight", "out",
-# "image_token_id", "answer"} writes `embeddings.onnx` at the dtype the decoder takes
-# `inputs_embeds` in. Each writes {"ok": true, ...} or {"ok": false, "reason"} to `answer`.
+# Spec: {"mode": "parts", "family", "model", "out", "vision_batch", "max_frames", "answer"}
+# writes into `out` the text checkpoint the builder is given (`text/`), `vision.onnx` exported
+# for up to `vision_batch` pictures in one run, the embedding table (`embed_weight.npy`) and
+# `parts.json`; with `max_frames` (None for a layout no video spec names) it also runs the graph
+# once on that many pictures in one batch and records the rows and the process's peak RSS;
+# {"mode": "embeddings", "decoder", "weight", "out", "image_token_id", "answer"} writes
+# `embeddings.onnx` at the dtype the decoder takes `inputs_embeds` in. Each writes
+# {"ok": true, ...} or {"ok": false, "reason"} to `answer`.
 PARTS_SOURCE: Final = (
     r'''
 """litetune's own ONNX layout: the parts the builder does not write. See onnx_own_layout."""
@@ -333,6 +401,115 @@ def stripped(model):
     return model
 
 
+def to_patches(picture, grid, patch):
+    "A [1, 3, h, w] picture as the runtime's processor gives it: its patches, row by row, each "
+    "patch's pixels (y, x, channel)."
+    return picture.reshape(1, 3, grid, patch, grid, patch).permute(
+        0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
+
+
+def graph_run(session, grid):
+    "vision.onnx on a batch of patches, with the mask and shapes the runtime's processor gives."
+    import numpy as np
+
+    def run(patches):
+        n = patches.shape[0]
+        return session.run(None, {
+            "pixel_values": patches,
+            "pixel_attention_mask": np.ones((n, grid * grid), dtype=np.int64),
+            "spatial_shapes": np.tile(np.array([[grid, grid]], dtype=np.int64), (n, 1)),
+        })[0]
+
+    return run
+
+
+def batch_parity(run, first, second):
+    "The graph's rows for two different pictures in one batch against each picture's alone, "
+    "concatenated in order: a picture's rows that land on the other's, or a batch axis the "
+    "patch rebuild mixes up, moves them by their own size."
+    import numpy as np
+
+    if first.shape[0] != 1 or second.shape[0] != 1 or np.array_equal(first, second):
+        raise ValueError("the batch parity takes two different pictures, one each")
+    together = run(np.concatenate([first, second]))
+    alone = np.concatenate([run(first), run(second)])
+    if together.shape != alone.shape:
+        raise ValueError("vision.onnx gives %s rows for two pictures in one batch and %s for each "
+                         "alone" % (list(together.shape), list(alone.shape)))
+    scale = float(np.abs(alone).max()) or 1.0
+    return held("vision.onnx's rows for two pictures in one batch and for each alone",
+                float(np.abs(together - alone).max()) / scale)
+
+
+def windows_peak_working_set_mb():
+    "This process's peak working set in MiB, by K32GetProcessMemoryInfo; None if it fails."
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                "PagefileUsage", "PeakPagefileUsage")]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    counters = Counters()
+    counters.cb = ctypes.sizeof(Counters)
+    if not kernel32.K32GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        return None
+    return round(counters.PeakWorkingSetSize / (1024 * 1024), 1)
+
+
+def peak_rss_mb():
+    "This process's peak resident set so far, in MiB. ru_maxrss is in bytes on macOS "
+    "(getrusage(2): 'the maximum resident set size utilized (in bytes)') and in kilobytes on "
+    "Linux (getrusage(2), Linux man-pages: 'in kilobytes'); Windows has no getrusage, and its "
+    "peak working set is PROCESS_MEMORY_COUNTERS.PeakWorkingSetSize, in bytes "
+    "(K32GetProcessMemoryInfo, psapi.h)."
+    if sys.platform == "win32":
+        return windows_peak_working_set_mb()
+    try:
+        import resource
+    except ImportError:
+        return None
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
+
+
+def max_frames_run(run, frames, patches_per_picture, patch_values, rows_per_picture):
+    "The graph on `frames` random pictures in one batch, as a video of that many frames is sent: "
+    "the rows it gives, which must be `rows_per_picture` each, and the peak RSS before and after. "
+    "A measurement, not a cap; a run that cannot allocate fails the parts, named."
+    import numpy as np
+
+    patches = np.random.default_rng(0).uniform(
+        -1.0, 1.0, size=(frames, patches_per_picture, patch_values)).astype(np.float32)
+    before = peak_rss_mb()
+    try:
+        rows = run(patches)
+    except Exception as exc:
+        raise RuntimeError("vision.onnx did not run %d pictures in one batch: %s: %s"
+                           % (frames, type(exc).__name__, exc)) from exc
+    after = peak_rss_mb()
+    if rows.shape[0] != frames * rows_per_picture:
+        raise ValueError("vision.onnx gives %d rows for %d pictures in one batch, not %d of %d"
+                         % (rows.shape[0], frames, frames, rows_per_picture))
+    if not np.isfinite(rows).all():
+        raise ValueError("vision.onnx gives rows that are not finite for %d pictures in one batch"
+                         % frames)
+    return {
+        "vision_rows_at_max_frames": int(rows.shape[0]),
+        "peak_rss_mb_before_max_frames": before,
+        "vision_peak_rss_mb_at_max_frames": after,
+    }
+
+
 def text_parity(model, text, ids):
     "The text decoder saved for the builder against the checkpoint's, on one prompt."
     import torch
@@ -357,6 +534,112 @@ def save_text(spec, text, model):
 
 # Check `wrapper` against `get_image_features` on `picture`, export it as vision.onnx, check
 # the graph against it, and write the embedding table and parts.json.
+def picture_axis_held(graph, bound):
+    "vision.onnx's `pixel_values` with a picture axis a run sets, not one the export fixed."
+    (axis,) = [i.type.tensor_type.shape.dim[0] for i in graph.graph.input
+               if i.name == "pixel_values"]
+    if not axis.dim_param:
+        raise ValueError("vision.onnx takes %d picture(s) per run, not up to %d: its picture "
+                         "axis came out fixed" % (axis.dim_value, bound))
+
+
+# The vision tower's attention as onnxruntime's MultiHeadAttention (com.microsoft), not the
+# MatMul, Softmax and MatMul torch.onnx writes of the eager one. Eager, every layer holds its
+# scores, [pictures, heads, 1024, 1024] in fp32, 48 MiB a picture for SmolVLM2's 12 heads, and
+# onnxruntime-genai runs the graph once over every frame of a video (`multi_modal.cpp:810-811`
+# at v0.20.0): a convert of SmolVLM2-500M with the eager graph went from a peak RSS of 6,226 MiB
+# to 16,561 MiB running it on 64 pictures (2026-12-27). onnxruntime 1.32.0's CPU kernel for
+# MultiHeadAttention keeps no score matrix where it takes its flash path: fp32, no mask, bias or
+# past input (the nodes here take only q, k and v), `ORT_DISABLE_FLASH_ATTENTION` unset and an
+# L2 cache size reported (`multihead_attention.cc:206-221`); otherwise it allocates
+# batch × heads × rows × rows (`attention_cpu_base.h:144-145`). One SigLIP layer at SmolVLM2's
+# size, 16 pictures, took 981 MiB beside the eager graph's 2,403 on that provider without its
+# arena, and the WebGPU plugin 0.6.0 runs it on the GPU (an M5 Pro Mac, 2026-12-28). The tower
+# is switched to it after the reference rows are read with eager attention, so the wrapper's
+# rows are held to those.
+MHA_IMPLEMENTATION = "litetune_mha"
+MHA_DOMAIN = "com.microsoft"
+_MHA_TABLE = []
+
+
+def multi_head_attention():
+    "Register the attention implementation the tower is switched to, once per process, and "
+    "give torch.onnx's translation table for it: a custom op whose eager body is PyTorch's "
+    "scaled dot-product attention and whose graph is one MultiHeadAttention node. onnx has no "
+    "schema for onnxruntime's contrib operators, so the one onnxscript needs is registered "
+    "(the operator's inputs and attributes, onnxruntime's docs/ContribOperators.md)."
+    if _MHA_TABLE:
+        return _MHA_TABLE[0]
+    import onnxscript
+    import torch
+    from onnx import defs
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+    @torch.library.custom_op("litetune::multi_head_attention", mutates_args=())
+    def attend(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, num_heads: int,
+               scale: float) -> torch.Tensor:
+        b, s, e = query.shape
+
+        def split(t):
+            return t.reshape(b, s, num_heads, e // num_heads).transpose(1, 2)
+
+        out = torch.nn.functional.scaled_dot_product_attention(
+            split(query), split(key), split(value), scale=scale)
+        return out.transpose(1, 2).reshape(b, s, e)
+
+    @attend.register_fake
+    def _(query, key, value, num_heads, scale):
+        return torch.empty_like(query)
+
+    def attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0,
+                  **kwargs):
+        # The wrappers give every patch of a full picture and no mask, as the runtime's
+        # processor gives the graph; a mask here would be one the graph does not apply.
+        if attention_mask is not None:
+            raise ValueError("the vision tower was given an attention mask, which the graph's "
+                             "MultiHeadAttention would not apply")
+        b, h, s, d = query.shape
+
+        def flat(t):
+            return t.transpose(1, 2).reshape(b, s, h * d)
+
+        out = attend(flat(query), flat(key), flat(value), h, float(scaling))
+        return out.reshape(b, s, h, d), None
+
+    AttentionInterface.register(MHA_IMPLEMENTATION, attention)
+    AttentionMaskInterface.register(MHA_IMPLEMENTATION, sdpa_mask)
+    given = defs.OpSchema.FormalParameter
+    if not defs.has("MultiHeadAttention", MHA_DOMAIN):
+        defs.register_schema(defs.OpSchema(
+            "MultiHeadAttention", MHA_DOMAIN, 1,
+            inputs=[given("query", "T"), given("key", "T"), given("value", "T")],
+            outputs=[given("output", "T")],
+            type_constraints=[("T", ["tensor(float)", "tensor(float16)"], "")],
+            attributes=[defs.OpSchema.Attribute("num_heads", defs.OpSchema.AttrType.INT, ""),
+                        defs.OpSchema.Attribute("scale", defs.OpSchema.AttrType.FLOAT, "")]))
+    contrib = onnxscript.values.Opset(MHA_DOMAIN, 1)
+
+    def to_onnx(query, key, value, num_heads: int, scale: float):
+        return contrib.MultiHeadAttention(query, key, value, num_heads=num_heads, scale=scale)
+
+    _MHA_TABLE.append({torch.ops.litetune.multi_head_attention.default: to_onnx})
+    return _MHA_TABLE[0]
+
+
+def attention_held(graph):
+    "The number of MultiHeadAttention nodes in vision.onnx; refuses a graph with a Softmax "
+    "left, which is attention torch.onnx wrote eager, or with no MultiHeadAttention at all."
+    ops = [(node.domain, node.op_type) for node in graph.graph.node]
+    eager = sum(1 for _, op in ops if op == "Softmax")
+    fused = sum(1 for op in ops if op == (MHA_DOMAIN, "MultiHeadAttention"))
+    if eager or not fused:
+        raise ValueError("vision.onnx has %d Softmax and %d MultiHeadAttention nodes: its "
+                         "attention was written eager, holding every layer's scores"
+                         % (eager, fused))
+    return fused
+
+
 def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, text_gap):
     import numpy as np
     import onnx
@@ -366,8 +649,7 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
 
     out = spec["out"]
     cfg = model.config
-    patches = picture.reshape(1, 3, grid, patch, grid, patch).permute(
-        0, 2, 4, 3, 5, 1).reshape(1, grid * grid, patch * patch * 3)
+    patches = to_patches(picture, grid, patch)
     mask = torch.ones(1, grid * grid, dtype=torch.int64)
     shapes = torch.tensor([[grid, grid]])
     with torch.no_grad():
@@ -381,26 +663,46 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         if isinstance(pooled, (list, tuple)):
             pooled = torch.cat(list(pooled))
         reference = pooled.reshape(-1, hidden)
+        table = multi_head_attention()
+        cfg.vision_config._attn_implementation = MHA_IMPLEMENTATION
         wrapped = wrapper(patches, mask, shapes)
     scale = float(wrapped.abs().max()) or 1.0
     wrapper_gap = held("the vision wrapper's rows and get_image_features'",
                        float((reference - wrapped).abs().max()) / scale)
     path = os.path.join(out, "vision.onnx")
-    pictures = torch.export.Dim("num_images", max=16)
+    pictures = torch.export.Dim("num_images", max=int(spec["vision_batch"]))
+    # Another picture of the same kind: the first mirrored, which random pixels are not.
+    second = to_patches(picture.flip(-1), grid, patch)
+    # Exported on two pictures, not one: torch.export specializes a dynamic axis whose example
+    # size is 1, and `torch.onnx.export` then writes the graph for one picture only
+    # (InternVL3-1B-hf's wrapper on a one-picture example, torch.export.export: "You marked
+    # num_images as dynamic but your code specialized it to be a constant (1)").
     torch.onnx.export(
-        wrapper, (patches, mask, shapes), path,
+        wrapper, (torch.cat([patches, second]), mask.repeat(2, 1), shapes.repeat(2, 1)), path,
         input_names=["pixel_values", "pixel_attention_mask", "spatial_shapes"],
         output_names=["image_features"],
         dynamic_shapes=({0: pictures}, {0: pictures}, {0: pictures}),
-        dynamo=True, opset_version=21, external_data=False)
+        dynamo=True, opset_version=21, external_data=False, custom_translation_table=table)
     graph = onnx.load(path)
     names = [i.name for i in graph.graph.input]
+    picture_axis_held(graph, int(spec["vision_batch"]))
+    attention_nodes = attention_held(graph)
     # The runtime's LFM2-VL processor hands these two whatever the picture; the graph takes
-    # them unused (lfm2_vl_image_processor.cpp:65-85 at v0.20.0).
+    # them unused (lfm2_vl_image_processor.cpp:348-353 at v0.20.0). An input the wrapper does not
+    # read keeps the exporter's example shape rather than `pictures` (InternVL3-1B's
+    # `spatial_shapes` came out [1, 2], and two pictures in one run were refused: "Got invalid
+    # dimensions for input: spatial_shapes ... index: 0 Got: 2 Expected: 1", convert onnx of
+    # OpenGVLab/InternVL3-1B-hf at 014c0583, 2026-12-28), so one no node reads is declared
+    # with the picture axis too.
+    read = {name for node in graph.graph.node for name in node.input}
     for name, shape in (("pixel_attention_mask", ["num_images", grid * grid]),
                         ("spatial_shapes", ["num_images", 2])):
         if name not in names:
             graph.graph.input.append(helper.make_tensor_value_info(name, TensorProto.INT64, shape))
+        elif name not in read:
+            (given,) = [i for i in graph.graph.input if i.name == name]
+            given.CopyFrom(helper.make_tensor_value_info(
+                name, given.type.tensor_type.elem_type, shape))
     stripped(graph)
     onnx.save(graph, path)
     session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
@@ -409,6 +711,14 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
     graph_rows = session.run(None, feeds)[0]
     graph_gap = held("vision.onnx's rows and the wrapper's",
                      float(np.abs(graph_rows - wrapped.numpy()).max()) / scale)
+    run = graph_run(session, grid)
+    batch_gap = batch_parity(run, patches.numpy(), second.numpy())
+    frames = spec.get("max_frames")
+    at_frames = {"vision_rows_at_max_frames": None, "peak_rss_mb_before_max_frames": None,
+                 "vision_peak_rss_mb_at_max_frames": None}
+    if frames:
+        at_frames = max_frames_run(run, int(frames), grid * grid, patch * patch * 3,
+                                   int(graph_rows.shape[0]))
     weight = embedding.weight.detach().numpy()
     np.save(os.path.join(out, "embed_weight.npy"), weight.astype(np.float32))
     meta = {
@@ -420,6 +730,11 @@ def vision_parts(spec, model, wrapper, picture, grid, patch, hidden, embedding, 
         "wrapper_vs_transformers": wrapper_gap,
         "graph_vs_wrapper": graph_gap,
         "text_decoder_vs_checkpoint": text_gap,
+        "batch_vs_alone": batch_gap,
+        "vision_attention": {"op": "%s.MultiHeadAttention" % MHA_DOMAIN, "nodes": attention_nodes},
+        "vision_batch": int(spec["vision_batch"]),
+        "max_frames": int(frames) if frames else None,
+        **at_frames,
     }
     with open(os.path.join(out, "parts.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f)

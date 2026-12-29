@@ -28,6 +28,7 @@ STAGES = (
     envs.TRAIN_AUDIO,
     envs.TRAIN_QLORA,
     envs.TRAIN_VISION_QLORA,
+    envs.VIDEO_FRAMES,
     envs.EMBED_TRAIN,
     envs.NPU_QUALCOMM,
     envs.NPU_LLM,

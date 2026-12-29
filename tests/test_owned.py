@@ -355,6 +355,27 @@ def test_a_record_key_that_is_not_a_file_the_stage_writes_is_refused(tmp_path, k
     assert (tmp_path / "outside.txt").read_bytes() == b"keep"
 
 
+def test_a_folder_below_another_is_written_into_when_it_is_named(tmp_path):
+    """`prepare` writes a video's frames into `video/frames`, below its manifests."""
+    root = tmp_path / "out"
+    (root / "pics" / "deeper").mkdir(parents=True)
+    (root / "pics" / "deeper" / "x.png").write_bytes(b"p")
+    (root / MARKER).write_text(
+        json.dumps(
+            {
+                "schema": SCHEMA,
+                "files": {"pics/deeper/x.png": sha256_of(root / "pics/deeper/x.png")},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    folder = OwnedFolder.claim(root, MARKER, files=FILES, folders=("pics", "pics/deeper"))
+    assert folder.owned("pics/deeper/x.png")
+    with pytest.raises(RecordRefused, match="not a file this stage writes"):
+        OwnedFolder.claim(root, MARKER, files=FILES, folders=("pics/deeper/x",))
+
+
 def test_a_file_below_a_linked_folder_is_not_owned_and_not_removed(tmp_path):
     """Codex pass 3: a parent link made a file outside the folder look recorded."""
     folder = _owned(tmp_path / "out", {"pics/x.png": b"p"})

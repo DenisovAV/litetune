@@ -1156,11 +1156,18 @@ def test_every_error_the_script_raises_on_purpose_is_a_run_refusal():
 
     Not the audio sources it shares with `verify`: the clip reader's errors are
     re-raised as refusals where training reads a clip, and the audio tower's
-    checks are about the model's code path, which a run's data cannot fix.
+    checks are about the model's code path, which a run's data cannot fix. Nor the
+    video manifest reader every stage shares (`llm_video.VIDEO_TURN_SOURCE`), whose
+    errors are re-raised as refusals where training reads a video.
     """
+    from litetune.llm_video import VIDEO_TURN_SOURCE
     from litetune.tune import AUDIO_ATTENTION_SOURCE, AUDIO_CLIP_SOURCE
 
-    own = _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "").replace(AUDIO_CLIP_SOURCE, "")
+    own = (
+        _TRAIN_SCRIPT.replace(AUDIO_ATTENTION_SOURCE, "")
+        .replace(AUDIO_CLIP_SOURCE, "")
+        .replace(VIDEO_TURN_SOURCE, "")
+    )
     assert own != _TRAIN_SCRIPT
     assert "raise ValueError(" not in own
     assert own.count("raise RunRefused(") >= 20

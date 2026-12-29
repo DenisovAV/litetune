@@ -659,3 +659,13 @@ def test_the_tuning_reads_the_picture_evidence_with_its_base_model(tmp_path):
     )
     assert isinstance(weights, int4_gptq.Int4Weights)
     assert "disagrees on whether" in str(weights.reason)
+
+
+def test_a_text_checkpoint_is_not_tuned_on_rows_with_a_video(tmp_path):
+    from test_int4_gptq_pictures import _video_rows
+
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    weights = _spec_tuned(tmp_path, model, _video_rows(tmp_path))
+    assert isinstance(weights, int4_gptq.Int4Weights)
+    assert "20 of the rows carry a video" in str(weights.reason)
+    assert "would fit its int4 to answers to videos" in str(weights.reason)

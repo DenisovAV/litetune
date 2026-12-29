@@ -18,7 +18,8 @@ Each line:
   counted (`evaluate.load_split`). The split format has no row id.
 - `prompt` and `target`, as the split gives them; a target call is written as
   `{"name", "args"}` with its arguments typed. A row with a picture adds
-  `image` and `image_sha256`; one with an audio clip `audio` and `audio_sha256`.
+  `image` and `image_sha256`; one with an audio clip `audio` and `audio_sha256`;
+  one with a video `video` and `video_sha256`, its manifest's.
 - `candidate` and `reference`: each side's `text` (the generation before
   anything is removed), `scored_text` where reasoning was removed before
   scoring, and `correct`. A call-reading scorer adds `call` (the one call the
@@ -134,6 +135,8 @@ def _base(example: Example) -> dict[str, Any]:
         row.update(example.image.as_dict())
     if example.audio is not None:
         row.update(example.audio.as_dict())
+    if example.video is not None:
+        row.update(example.video.as_dict())
     row["target"] = _target(example.target)
     return row
 

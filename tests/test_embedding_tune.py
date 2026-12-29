@@ -525,6 +525,28 @@ def test_verify_refuses_a_held_out_split_whose_rows_carry_a_clip(tmp_path):
         _read_states(s.heldout, _decision(), "held-out")
 
 
+@pytest.mark.parametrize("model", ["google/embeddinggemma-2", "BAAI/bge-small-en-v1.5"])
+def test_a_split_whose_rows_carry_a_video_is_refused(toolchain, tmp_path, model):
+    s = _split(tmp_path)
+    lines = s.train.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"video": "video/m.json"}
+    s.train.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"1 row\(s\) of the training split .* 'video'"):
+        run_embedding_tune(_request(s, tmp_path, model=model))
+    assert toolchain.calls == []
+
+
+def test_verify_refuses_a_held_out_split_whose_rows_carry_a_video(tmp_path):
+    from litetune.embedding_verify import _read_states
+
+    s = _split(tmp_path)
+    lines = s.heldout.read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0]) | {"video": "video/m.json"}
+    s.heldout.write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match="no embedding model litetune tunes sees a video"):
+        _read_states(s.heldout, _decision(), "held-out")
+
+
 def test_another_revision_is_refused(split, tmp_path):
     with pytest.raises(EmbeddingTuneError, match="914f7f89"):
         _request(split, tmp_path, revision="main")
@@ -727,7 +749,9 @@ def test_any_other_model_goes_to_the_llm_path_with_its_defaults(dispatched, spli
     assert "embedding" not in dispatched
     request = dispatched["llm"]
     assert (request.method, request.epochs, request.batch_size) == ("full", 1.0, 8)
-    assert (request.max_seq_length, request.seed) == (1024, 0)
+    # Not declared: `TuneRequest.seq_length` decides it once the split's media are known, 1024
+    # for a split without a video (`tune.DEFAULT_MAX_SEQ_LENGTH`).
+    assert (request.max_seq_length, request.seed) == (None, 0)
     assert (request.lora_rank, request.lora_alpha, request.lora_dropout) == (16, 32, 0.05)
     assert request.attn_implementation == "eager"
 

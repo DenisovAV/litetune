@@ -478,6 +478,29 @@ def audio_rows_problem(model: str, source: CalibrationSource) -> str | None:
     return None
 
 
+def unseen_video_problem(
+    model: str, source: CalibrationSource, base_model: str | None = None
+) -> str | None:
+    """Why the rows of `source` cannot calibrate the checkpoint at `model` where it was not
+    trained on pictures (`checkpoint_pictures` is None, so `picture_rows_problem` does not read
+    them): any of them carries a video, which a text or audio checkpoint's rows are rendered
+    without, so its int4 would be fitted to their text alone. None for rows the model writes
+    itself and for rows without one. `base_model` is `--base-model`."""
+    from litetune import llm_video
+
+    if source.path is None:
+        return None
+    try:
+        unseen = llm_video.video_rows_in(source.path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the calibration rows ({source.detail}) could not be read for videos: {exc}"
+    if not unseen:
+        return None
+    return f"the calibration rows ({source.detail}): " + llm_video.unseen_videos(
+        base_model or model, unseen, "fit its int4 to"
+    )
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
     """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
 
@@ -574,7 +597,7 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
     read beside any evidence of pictures; with none, the checkpoint is calibrated on text, as
     before pictures were.
     """
-    from litetune import llm_images
+    from litetune import llm_images, llm_video
 
     unreadable: Exception | None = None
     try:
@@ -619,6 +642,22 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
             }
         )
     )
+    # A run on rows with a video writes its `video` record beside `images`
+    # (`llm_video.video_record`, held to its model's video spec): its rows are rendered with the
+    # spec's recipe, as `tune` gave it (`TuneRequest.video_spec`).
+    try:
+        video = llm_video.video_record(model, base_model)
+    except (OSError, ValueError) as exc:
+        raise PictureRecordError(
+            f"{model}: its video record could not be read ({type(exc).__name__}: {exc})"
+        ) from exc
+    if video is not None:
+        video_spec = llm_video.video_spec_named(spec.model)
+        if video_spec is None:
+            raise PictureRecordError(
+                f"{model}: it records training on video, and {spec.model} has no video spec"
+            )
+        built["video"] = llm_video.script_spec(video_spec)
     for path, beside in evidence.beside:
         if not isinstance(beside, dict):
             continue
@@ -1019,6 +1058,13 @@ def run_gptq(
         if problem is not None:
             return unfinished(problem, source)
         may_generate = False
+    if pictures is None:
+        # A checkpoint trained on pictures has its rows' videos read by `picture_rows_problem`;
+        # any other renders a row's text alone, so a row with a video is refused, not
+        # calibrated on as its text.
+        problem = unseen_video_problem(trained, source, base_model)
+        if problem is not None:
+            return unfinished(problem, source)
     fields: dict[str, Any] = {
         "source": source,
         "rendering": rendering,
@@ -1139,12 +1185,12 @@ def media_digests(rows: Path | None) -> dict[str, str]:
     one reader of a split's media finds them (`llm_images.split_media`); empty for text rows.
     Rows it refuses are keyed by what it said, which names the file and, for one that changed,
     its digest."""
-    from litetune import llm_audio, llm_images
+    from litetune import llm_audio, llm_images, llm_video
 
     if rows is None or not rows.is_file():
         return {}
     try:
-        refs = llm_images.split_media(rows, media=llm_audio.FAMILY_MEDIA)
+        refs = llm_images.split_media(rows, media=(*llm_audio.FAMILY_MEDIA, llm_video.RECORD_KEY))
     except (llm_images.ImageRowError, OSError, UnicodeDecodeError) as exc:
         return {"refused": str(exc)}
     return {ref.relative: owned.sha256_of(ref.file) for ref in refs or ()}
@@ -1218,7 +1264,7 @@ def picture_rows_problem(model: str, source: CalibrationSource) -> str | None:
     every picture a relative path inside the file's directory, there, and with its row's
     sha256). The file may be one `tune` never read (`--calibration-data`), and the script reads
     each row's picture under its directory."""
-    from litetune import llm_images
+    from litetune import llm_images, llm_video
 
     if source.path is None:
         return (
@@ -1227,9 +1273,30 @@ def picture_rows_problem(model: str, source: CalibrationSource) -> str | None:
             "it was not trained on. Pass the training split with --calibration-data"
         )
     try:
-        refs = llm_images.split_media(source.path)
+        video = llm_video.video_record(model)
+    except (OSError, ValueError) as exc:
+        return f"{model}: its video record could not be read: {exc}"
+    try:
+        # A video row is read wherever it is given, so that one is refused by name for a
+        # checkpoint that was not trained on video rather than calibrated as its text.
+        refs = llm_images.split_media(source.path, media=llm_video.VIDEO_MEDIA)
     except (OSError, ValueError) as exc:  # ImageRowError, and a file that is not UTF-8
         return f"the calibration rows' pictures were refused: {exc}"
+    kinds = {ref.kind for ref in refs or ()}
+    if video is None and llm_video.RECORD_KEY in kinds:
+        return (
+            f"{model} was trained on pictures, and the calibration rows ({source.detail}) carry "
+            "videos: it records no video recipe (`llm_video.RECORD_KEY`), so their frames would "
+            "be rendered by none. Pass rows with their pictures, such as the training split "
+            "`tune` recorded"
+        )
+    if video is not None and llm_video.RECORD_KEY not in kinds:
+        return (
+            f"{model} was trained on rows with a video, and the calibration rows "
+            f"({source.detail}) carry none: calibrated on "
+            f"{'pictures' if kinds else 'text'}, its int4 would be fitted to rows it was not "
+            "trained on. Pass rows with their videos, such as the training split `tune` recorded"
+        )
     if refs is None:
         return (
             f"{model} was trained on pictures, and the calibration rows ({source.detail}) carry "
@@ -1894,9 +1961,13 @@ def picture_template(model_dir, images):
 
 def has_pictures(spec, rows):
     "Whether `rows` are calibrated with their pictures: rows of a checkpoint `tune` trained on "
-    "pictures (the spec names its `images`), at least one of them with a picture."
-    return bool(spec.get("images")) and rows is not None and any(
-        row.get("image") is not None for row in rows
+    "pictures (the spec names its `images`), at least one of them with a picture, or with a "
+    "video where the spec names the images' `video`, whose frames are pictures."
+    images = spec.get("images")
+    return bool(images) and rows is not None and any(
+        row.get("image") is not None
+        or (bool(images.get("video")) and row.get("video") is not None)
+        for row in rows
     )
 
 

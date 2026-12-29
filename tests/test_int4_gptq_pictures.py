@@ -924,3 +924,39 @@ def test_rows_whose_pictures_the_split_holds_go_to_the_script(tmp_path):
     model, _ = _tuned(tmp_path)
     spec = _spec_of(tmp_path, model, _picture_rows(tmp_path))
     assert spec["images"]
+
+
+def _video_rows(tmp_path, rows=20):
+    """Rows that each name a video, as a split `prepare` wrote for SmolVLM2 names them."""
+    data = tmp_path / "videos" / "rows.jsonl"
+    data.parent.mkdir(exist_ok=True)
+    row = {"prompt": "p", "completion": "c", "video": "video/m.json", "video_sha256": "a" * 64}
+    data.write_text((json.dumps(row) + "\n") * rows, encoding="utf-8")
+    return data
+
+
+@pytest.mark.parametrize(
+    ("base", "reason"),
+    [("Qwen/Qwen3-0.6B", None), ("Qwen/Qwen3.5-0.8B", "takes a video as pairs of frames")],
+)
+def test_a_text_checkpoint_is_not_calibrated_on_rows_with_a_video(tmp_path, base, reason):
+    # Its rows are rendered as their text: a video among them is refused by name, not
+    # calibrated on as the row's text.
+    model, _ = _tuned(tmp_path, base, pictures=False)
+    weights = _run(tmp_path, model, _video_rows(tmp_path))
+    assert weights.unfinished
+    assert weights.reason.startswith("the calibration rows (")
+    assert f"20 of the rows carry a video, and {model} is not" in weights.reason
+    assert "would fit its int4 to answers to videos the model never sees" in weights.reason
+    if reason is not None:
+        assert reason in weights.reason
+    assert not (tmp_path / "work").exists()
+
+
+def test_rows_without_a_video_and_rows_the_model_writes_are_no_video_problem(tmp_path):
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    text = _picture_rows(tmp_path, text=True)
+    source = int4_gptq.CalibrationSource(text, "data", "the rows")
+    assert int4_gptq.unseen_video_problem(str(model), source) is None
+    none = int4_gptq.CalibrationSource(None, int4_gptq.SELF_GENERATED, "the model's own")
+    assert int4_gptq.unseen_video_problem(str(model), none) is None

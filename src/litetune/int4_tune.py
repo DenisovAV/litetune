@@ -260,14 +260,20 @@ def run_tune(
             audio = int4_gptq.checkpoint_audio(trained, base_model)
         except int4_gptq.PictureRecordError as exc:
             return int4_gptq.unfinished(str(exc), gptq.calibration)
+    rows = int4_gptq.CalibrationSource(
+        None if isinstance(report.get("generated"), dict) else Path(data),
+        gptq.calibration.origin if gptq.calibration is not None else None,
+        f"the rows GPTQ calibrated on, {data}",
+    )
     if pictures is not None or audio is not None:
-        rows = int4_gptq.CalibrationSource(
-            None if isinstance(report.get("generated"), dict) else Path(data),
-            gptq.calibration.origin if gptq.calibration is not None else None,
-            f"the rows GPTQ calibrated on, {data}",
-        )
         check = int4_gptq.picture_rows_problem if audio is None else int4_gptq.audio_rows_problem
         problem = check(trained, rows)
+        if problem is not None:
+            return int4_gptq.unfinished(problem, gptq.calibration)
+    if pictures is None:
+        # As GPTQ's (`int4_gptq.unseen_video_problem`): rows with a video are not tuned on as
+        # their text.
+        problem = int4_gptq.unseen_video_problem(trained, rows, base_model)
         if problem is not None:
             return int4_gptq.unfinished(problem, gptq.calibration)
     fields: dict[str, Any] = {

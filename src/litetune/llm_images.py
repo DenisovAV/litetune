@@ -808,9 +808,11 @@ def sha256_hex(path: Path) -> str:
     return digest.hexdigest()
 
 
-# The media a Gemma 4 row may carry, as the key that names its file, and what a
-# message says it is. A row carries one of them or none (`split_media`).
-MEDIA = {"image": "picture", "audio": "audio clip"}
+# The media a row may carry, as the key that names its file, and what a message says it
+# is: a picture, an audio clip (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B) or a
+# video (`llm_video.VIDEO_SPECS`), whose file is the manifest `prepare` wrote for it. A row
+# carries one of them or none (`split_media`).
+MEDIA = {"image": "picture", "audio": "audio clip", "video": "video"}
 
 # What `split_media` reads unless asked for more: pictures, as it always has.
 # Only a split for a model whose spec takes audio clips (Gemma 4 E2B and E4B,
@@ -819,7 +821,7 @@ MEDIA = {"image": "picture", "audio": "audio clip"}
 # a medium.
 PICTURE_MEDIA = ("image",)
 
-# Why a row giving both a picture and an audio clip is refused.
+# Why a row giving both a picture and an audio clip is refused (`both_media`).
 BOTH_MEDIA = (
     "this row gives both a picture and an audio clip. litetune trains a row with one or the "
     "other: the one turn carrying both that litetune's measurements hold, a picture and a tone "
@@ -830,6 +832,19 @@ BOTH_MEDIA = (
 
 def _a(noun: str) -> str:
     return f"an {noun}" if noun[0] in "aeiou" else f"a {noun}"
+
+
+def both_media(kinds: Sequence[str]) -> str:
+    """Why a row giving more than one of `MEDIA` (`kinds`, in the split's order) is refused:
+    `BOTH_MEDIA` for a picture and an audio clip, which litetune measured, and otherwise that
+    a row is trained with one medium."""
+    if set(kinds) == {"image", "audio"}:
+        return BOTH_MEDIA
+    given = " and ".join(_a(MEDIA[kind]) for kind in kinds)
+    return (
+        f"this row gives {given}. litetune trains a row with one of them, and has no rule for "
+        "a turn that carries more than one; give each in a row of its own"
+    )
 
 
 @dataclass(frozen=True)
@@ -866,8 +881,8 @@ def media_mix_problem(
     concern: whether a split may mix them with rows that do is the caller's.
     """
     for lineno, obj in objects:
-        if len(_kinds_of(obj, media)) > 1:
-            return lineno, BOTH_MEDIA
+        if len(kinds := _kinds_of(obj, media)) > 1:
+            return lineno, both_media(kinds)
     first: tuple[int, str] | None = None
     for lineno, obj in objects:
         kinds = _kinds_of(obj, media)
