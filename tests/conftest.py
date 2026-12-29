@@ -127,6 +127,23 @@ def _forget_reported_drops():
 
 
 @pytest.fixture(autouse=True)
+def _no_docker_unless_handed_one(monkeypatch):
+    """No test reaches this machine's Docker: a stage handed no `container.Docker` finds none.
+    A test of the container path hands in its own fake (`tests/test_container.py`)."""
+    from litetune import container
+
+    def missing(argv, timeout, stdin=None):
+        raise FileNotFoundError("docker (not reached from the tests)")
+
+    container.forget_runtimes()
+    monkeypatch.setattr(
+        container, "default_docker", lambda: container.Docker(short=missing, attached=missing)
+    )
+    yield
+    container.forget_runtimes()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_env_cache(monkeypatch, tmp_path):
     """Point the stage-environment cache at this test's own directory.
 

@@ -62,6 +62,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from litetune import container as containers
 from litetune import devices as cpu_devices
 from litetune import envs
 from litetune._version import __version__
@@ -135,6 +136,39 @@ LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 TASKS_PER_SUITE = 10
 EPISODES_PER_TASK = 10
 PROTOCOL_EPISODES = len(LIBERO_SUITES) * TASKS_PER_SUITE * EPISODES_PER_TASK
+
+
+@dataclass(frozen=True)
+class ClosedLoopProtocol:
+    """Which episodes the closed loop runs: the first `tasks_per_suite` tasks of each suite,
+    `episodes_per_task` episodes each."""
+
+    name: str
+    tasks_per_suite: int
+    episodes_per_task: int
+
+    @property
+    def per_suite(self) -> int:
+        return self.tasks_per_suite * self.episodes_per_task
+
+
+FULL_PROTOCOL = ClosedLoopProtocol("full", TASKS_PER_SUITE, EPISODES_PER_TASK)
+# What the closed loop runs in a container (`container`): one episode of task 0 of each suite,
+# on both sides. A full run in the 6-CPU Linux VM of a Mac was estimated at 30-70 hours (one
+# 80-step episode took 490 s there, 2026-12-28), past CLOSED_LOOP_TIMEOUT_S. It shows whether the
+# converted policy completes LIBERO tasks in closed loop beside the float one on the same seeds;
+# it measures no conversion cost.
+SMOKE_PROTOCOL = ClosedLoopProtocol("smoke", 1, 1)
+SMOKE_GATE = (
+    "the smoke protocol ran (task 0 of each suite, one episode per side, in a container): it "
+    "shows the converted policy in closed loop and measures no conversion cost"
+)
+SMOKE_LIMITATION = (
+    "the closed loop ran the smoke protocol in a Linux container on this machine: one episode "
+    "of task 0 of each suite per side. Each episode says whether that policy finished that task "
+    "on that seed; together they are not a measurement of either policy or of the conversion. "
+    "The full protocol runs on a Linux machine"
+)
 LIBERO_REPOS = ("lerobot/libero", "HuggingFaceVLA/libero")
 # `lerobot/libero`'s shapes (docs/notes/vla.md section 1 table: state 8, action 7, two cameras),
 # and the observation names LeRobot's LIBERO env gives its two cameras by default
@@ -251,6 +285,74 @@ class StageEnvLike(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+class SimInContainer:
+    """The simulator's environment in a Linux container (`container.Plan`), as `StageEnvLike`:
+    every run mounts the folders the closed loop reads and writes, and nothing else."""
+
+    def __init__(
+        self, plan: containers.Plan, reads: Sequence[Path], writes: Sequence[Path], auto: bool
+    ) -> None:
+        self.plan, self.reads, self.writes, self.auto = plan, list(reads), list(writes), auto
+        self._ready = False
+
+    @property
+    def name(self) -> str:
+        return self.plan.env.name
+
+    @property
+    def identity(self) -> str | None:
+        return self.plan.identity
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
+    def unready_detail(self) -> str:
+        return f"is not provisioned in its {self.plan.platform} container"
+
+    def refusal(self) -> str | None:
+        return None
+
+    def provision(self, events: Any = None, force: bool = False) -> Path:
+        self.plan.provision(events=events, build=self.auto)
+        self._ready = True
+        return Path(containers.ENV_ROOT)
+
+    def run(
+        self, args: list[str], timeout: int | None = 3600, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return self.plan.entry(
+            ["run", self.name, "--", *args], timeout, self.reads, self.writes, env
+        )
+
+
+def hub_cache() -> Path:
+    """The Hugging Face hub cache this host uses: HF_HUB_CACHE, else HF_HOME/hub, else
+    huggingface/hub under the XDG cache home (huggingface_hub's constants)."""
+    if _os.environ.get("HF_HUB_CACHE"):
+        return Path(_os.environ["HF_HUB_CACHE"])
+    home = _os.environ.get("HF_HOME") or str(
+        Path(_os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "huggingface"
+    )
+    return Path(home) / "hub"
+
+
+CONTAINER_WORK_FOLDER = "container-work"
+NO_GROOT_CONTAINER = (
+    "; a GR00T policy's simulator environment does not run in a container on this machine "
+    "either: {why}"
+)
+NO_CONTAINER = (
+    "; where a local Docker runs, litetune runs the closed loop in a Linux container instead, "
+    "and here {why}"
+)
+CONTAINER_GPU = (
+    "--backend gpu: the closed loop runs in a Linux container on this machine, and a container "
+    "here has no GPU; the closed loop with a GPU runs on a Linux machine with one"
+)
+
+
 @dataclass(frozen=True)
 class VlaVerifyRequest:
     """Everything one VLA verification needs.
@@ -284,6 +386,8 @@ class VlaVerifyRequest:
     offline_env: StageEnvLike | None = None
     sim_env: StageEnvLike | None = None
     platform: str = sys.platform
+    # The Docker a closed loop runs in where this host cannot run it; tests hand in a fake.
+    docker: containers.Docker | None = None
 
     def resolved_offline_env(self, groot: bool = False) -> StageEnvLike:
         if self.offline_env is not None:
@@ -2219,6 +2323,9 @@ def run_script(
         run.failure = f"no result after {timeout} s (timeout)"
         run.timed_out = True
         return run
+    except containers.ContainerError as exc:
+        run.failure = f"the container did not start the script: {exc}"
+        return run
     except OSError as exc:
         run.failure = f"the script could not be started: {type(exc).__name__}: {exc}"
         return run
@@ -2490,14 +2597,25 @@ class LiberoTasks:
     def languages(self) -> set[str]:
         return {language for rows in self.tasks.values() for _, language, _ in rows}
 
-    def expected_episodes(self, seed: int) -> set[EpisodeKey]:
-        """Every key the protocol runs: each task, `EPISODES_PER_TASK` episodes from `seed`."""
+    def expected_episodes(
+        self, seed: int, episodes_per_task: int = EPISODES_PER_TASK
+    ) -> set[EpisodeKey]:
+        """Every key the protocol runs: each task, `episodes_per_task` episodes from `seed`."""
         return {
             (suite, task_id, i, seed + i)
             for suite, rows in self.tasks.items()
             for task_id, _, _ in rows
-            for i in range(EPISODES_PER_TASK)
+            for i in range(episodes_per_task)
         }
+
+    def first(self, count: int) -> LiberoTasks:
+        """These tasks with only the first `count` of each suite (task ids 0..count-1)."""
+        return LiberoTasks(
+            tasks={s: tuple(r for r in rows if r[0] < count) for s, rows in self.tasks.items()},
+            width=self.width,
+            max_length=self.max_length,
+            step_limits=dict(self.step_limits),
+        )
 
     def only(self, suites: Sequence[str]) -> LiberoTasks:
         """These tasks restricted to `suites`."""
@@ -2576,12 +2694,18 @@ def covered_suites(split_tasks: Iterable[str], listed: LiberoTasks) -> list[str]
     ]
 
 
-def protocol_problem(report: Mapping[str, Any], side: str, expected: set[EpisodeKey]) -> str | None:
+def protocol_problem(
+    report: Mapping[str, Any],
+    side: str,
+    expected: set[EpisodeKey],
+    per_suite: int = FULL_PROTOCOL.per_suite,
+) -> str | None:
     """Whether one side ran exactly the protocol's episodes, or what it ran instead. The protocol
-    is `EPISODES_PER_TASK` episodes of each of `TASKS_PER_SUITE` tasks of each suite it runs
-    (`covered_suites`; all four make `PROTOCOL_EPISODES`)."""
+    is `per_suite` episodes of each suite it runs (`covered_suites`): `EPISODES_PER_TASK` of each
+    of `TASKS_PER_SUITE` tasks, all four suites making `PROTOCOL_EPISODES`, or the smoke
+    protocol's one of task 0."""
     suites = {key[0] for key in expected}
-    whole = len(suites) * TASKS_PER_SUITE * EPISODES_PER_TASK
+    whole = len(suites) * per_suite
     if not suites <= set(LIBERO_SUITES) or len(expected) != whole:
         return f"the protocol derived {len(expected)} episodes, not {whole}"
     try:
@@ -3458,6 +3582,8 @@ def reference_key_fields(
         "processors": _digests(policy, processors),
         "protocol": {
             **{k: protocol.get(k) for k in keep},
+            # Only where it is not the full protocol, so the full protocol's keys stay as they were.
+            **({"name": protocol["protocol"]} if "protocol" in protocol else {}),
             "tasks": {
                 suite: [[task_id, language] for task_id, language, _ in rows]
                 for suite, rows in sorted(listed.tasks.items())
@@ -4081,13 +4207,14 @@ def _cache_reference(
     expected: set[EpisodeKey],
     key_fields: Callable[[str], dict[str, Any]],
     reference_run: dict[str, Any],
+    per_suite: int = FULL_PROTOCOL.per_suite,
 ) -> None:
     """Write the reference side just run to the cache when it is complete: it finished, said
     where it ran, and holds every episode of the protocol. A partial side is never written."""
     if start is None:
         reference_run["cache_note"] = "not cached: the reference side wrote no side_start line"
         return
-    problem = protocol_problem(run.report, "reference", expected)
+    problem = protocol_problem(run.report, "reference", expected, per_suite)
     if problem is not None:
         reference_run["cache_note"] = f"not cached: {problem}"
         return
@@ -4139,11 +4266,23 @@ def _closed_loop(
         return _not_closed(
             state, manifest, finish, "not_applicable", f"{exc}; LIBERO cannot feed this policy"
         )
+    plan: containers.Plan | None = None
     if not request.platform.startswith("linux"):
-        # A closed loop that cannot run here stays unmeasured, whatever its cameras are named.
-        return _not_closed(
-            state, manifest, finish, "not_run", NOT_LINUX.format(platform=request.platform)
+        # A closed loop that cannot run here stays unmeasured, whatever its cameras are named,
+        # unless it can run in a Linux container on this machine (`container`).
+        sim = request.resolved_sim_env(groot)
+        planned = (
+            containers.plan(sim, docker=request.docker)
+            if isinstance(sim, envs.StageEnv)
+            else "the simulator's environment is not one litetune defines"
         )
+        not_linux = NOT_LINUX.format(platform=request.platform)
+        if isinstance(planned, str):
+            why = (NO_GROOT_CONTAINER if groot else NO_CONTAINER).format(why=planned)
+            return _not_closed(state, manifest, finish, "not_run", not_linux + why)
+        if request.backend == "gpu":
+            return _not_closed(state, manifest, finish, "not_run", CONTAINER_GPU)
+        plan = planned
     if unmatched is not None:
         manifest["closed_loop"] = {"status": "could_not_check", "reason": str(unmatched)}
         manifest["gates"].append(
@@ -4157,7 +4296,23 @@ def _closed_loop(
         state.limitations.extend(LIMITATIONS[2:])
         state.add(Check.unchecked(CAMERA_CHECK, str(unmatched)))
         return finish(Status.FAILED_HARNESS)
-    sim_env = request.resolved_sim_env(groot)
+    run_protocol = FULL_PROTOCOL if plan is None else SMOKE_PROTOCOL
+    work_root: Path | None = None
+    sim_env: StageEnvLike
+    if plan is None:
+        sim_env = request.resolved_sim_env(groot)
+    else:
+        # The closed loop's temporary folder is one docker shares (the system's temporary folder
+        # on macOS is not), under litetune's cache, beside and not holding its environments.
+        work_root = envs.litetune_cache_root() / CONTAINER_WORK_FOLDER
+        work_root.mkdir(parents=True, exist_ok=True)
+        reads = sorted({request.model, request.reference, request.data, policy, model}, key=str)
+        writes = [work_root, reference_cache_dir(), hub_cache()]
+        sim_env = SimInContainer(plan, reads, writes, request.auto_provision)
+        if request.threads is not None and request.threads > plan.runtime.cpus:
+            # Every CPU of this machine is not what the container has: its VM's are.
+            request = replace(request, threads=plan.runtime.cpus)
+            manifest["threads"]["closed_loop"] = {"count": plan.runtime.cpus, "from": "docker info"}
     script = GROOT_CLOSED_LOOP_SCRIPT if groot else CLOSED_LOOP_SCRIPT
     host_refusal = sim_env.refusal()
     if host_refusal is not None:
@@ -4171,7 +4326,7 @@ def _closed_loop(
         return finish(Status.FAILED_HARNESS)
     protocol: dict[str, Any] = {
         "suites": list(LIBERO_SUITES),
-        "episodes_per_task": EPISODES_PER_TASK,
+        "episodes_per_task": run_protocol.episodes_per_task,
         "init_states": True,
         "hard_reset": True,
         "batch_size": 1,
@@ -4238,7 +4393,11 @@ def _closed_loop(
         }
         return block | {key: value for key, value in extra.items() if value is not None}
 
-    with tempfile.TemporaryDirectory(prefix="litetune-vla-sim-") as tmp:
+    if plan is not None:
+        protocol["protocol"] = run_protocol.name
+        protocol["tasks_per_suite"] = run_protocol.tasks_per_suite
+        manifest["container"] = plan.record()
+    with tempfile.TemporaryDirectory(prefix="litetune-vla-sim-", dir=work_root) as tmp:
         work = Path(tmp)
         listing = run_script(
             sim_env,
@@ -4353,7 +4512,16 @@ def _closed_loop(
                 f"{listed.width}",
             )
         )
-        expected = listed.expected_episodes(split.seed)
+        listed = listed.first(run_protocol.tasks_per_suite)
+        expected = listed.expected_episodes(split.seed, run_protocol.episodes_per_task)
+        if plan is not None:
+            steps = sum(listed.step_limits.get(suite, 0) for suite in listed.tasks)
+            events.note(
+                f"the closed loop runs the smoke protocol in a {plan.platform} container: "
+                f"{len(expected)} episode(s) per side, at most {steps} simulator steps each side "
+                "(one 80-step episode took 490 s in such a container on an Apple Silicon Mac "
+                "under load, 2026-12-28)"
+            )
 
         def key_fields(device: str) -> dict[str, Any]:
             return reference_key_fields(
@@ -4437,7 +4605,7 @@ def _closed_loop(
                         **common,
                         "mode": "rollouts",
                         "side": side,
-                        "episodes_per_task": EPISODES_PER_TASK,
+                        "episodes_per_task": run_protocol.episodes_per_task,
                         "seed": split.seed,
                         "threads": request.threads,
                         "rename_map": rename_map,
@@ -4502,7 +4670,13 @@ def _closed_loop(
                 return finish(Status.FAILED_HARNESS)
             if side == "reference":
                 _cache_reference(
-                    run, timings[side], starts[side], expected, key_fields, reference_run
+                    run,
+                    timings[side],
+                    starts[side],
+                    expected,
+                    key_fields,
+                    reference_run,
+                    run_protocol.per_suite,
                 )
                 if reference_run.get("cache_path"):
                     events.note(f"reference cached at {reference_run['cache_path']}")
@@ -4584,9 +4758,9 @@ def _closed_loop(
         ran = runtime_problem(runtime, request.backend)
         if ran is not None:
             return failed(ACCELERATOR_CHECK, f"closed loop: {ran}")
-    expected = listed.expected_episodes(split.seed)
+    expected = listed.expected_episodes(split.seed, run_protocol.episodes_per_task)
     for side, run in sides.items():
-        problem = protocol_problem(run.report, side, expected)
+        problem = protocol_problem(run.report, side, expected, run_protocol.per_suite)
         if problem is not None:
             return failed(PROTOCOL_CHECK, problem)
     state.add(Check.passed(PROTOCOL_CHECK, f"{len(expected)} episodes on each side"))
@@ -4598,6 +4772,51 @@ def _closed_loop(
         manifest["closed_loop"] = closed_failed(reason=str(exc))
         return refuse(PAIRING_CHECK, str(exc))
     state.add(Check.passed(PAIRING_CHECK, f"{len(keys)} episodes, the same keys on both sides"))
+    per_episode = [
+        {
+            "suite": k[0],
+            "task_id": k[1],
+            "episode_index": k[2],
+            "seed": k[3],
+            "reference": r,
+            "candidate": c,
+        }
+        for k, r, c in zip(keys, ref_success, cand_success, strict=True)
+    ]
+    if run_protocol is SMOKE_PROTOCOL:
+        manifest["closed_loop"] = {
+            "status": "smoke",
+            "protocol": protocol,
+            "episodes": len(keys),
+            "finished": {"reference": sum(ref_success), "candidate": sum(cand_success)},
+            "reference_device": reference_device,
+            "candidate_policy_calls": calls,
+            "reference_run": reference_run,
+            "candidate_runtime_record": runtime or None,
+            "assignment": {side: run.report.get("assignment") for side, run in sides.items()},
+            "cpu_count": {side: run.report.get("cpu_count") for side, run in sides.items()},
+            "timings": timings,
+            "devices": devices,
+            "renderer": renderers,
+            "stopped_by": None,
+            "seconds": {side: run.report.get("seconds") for side, run in sides.items()},
+            "libero_config": {side: run.report.get("libero_config") for side, run in sides.items()},
+            "per_episode": per_episode,
+        }
+        manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
+        manifest["gates"].append(
+            {"name": "conversion_cost", "outcome": Outcome.UNCHECKED.value, "detail": SMOKE_GATE}
+        )
+        state.limitations.append(SMOKE_LIMITATION)
+        if request.max_conversion_cost is not None:
+            state.add(
+                Check.unchecked(
+                    GATE_CHECK,
+                    f"threshold {request.max_conversion_cost} could not be applied: {SMOKE_GATE}",
+                )
+            )
+            return finish(Status.FAILED_HARNESS)
+        return finish(Status.UNMEASURED)
     ref_rate = Proportion.of(sum(ref_success), len(keys))
     cand_rate = Proportion.of(sum(cand_success), len(keys))
     cost = paired_difference(ref_success, cand_success)
@@ -4634,17 +4853,7 @@ def _closed_loop(
         # Files in this run's temporary directory, gone after the run; recorded so the
         # manifest says LIBERO read litetune's config and not the host's ~/.libero.
         "libero_config": {side: run.report.get("libero_config") for side, run in sides.items()},
-        "per_episode": [
-            {
-                "suite": k[0],
-                "task_id": k[1],
-                "episode_index": k[2],
-                "seed": k[3],
-                "reference": r,
-                "candidate": c,
-            }
-            for k, r, c in zip(keys, ref_success, cand_success, strict=True)
-        ],
+        "per_episode": per_episode,
     }
     manifest["versions"]["closed_loop"] = sides["reference"].report.get("versions")
     for label, rate in (("reference", ref_rate), ("candidate", cand_rate)):
@@ -4766,6 +4975,19 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
     elif offline:
         lines.append(f"  offline: {offline.get('status')} — {offline.get('reason') or ''}".rstrip())
     closed = _mapping(manifest.get("closed_loop"))
+    if closed.get("status") == "smoke":
+        platform = _mapping(manifest.get("container")).get("platform")
+        lines.append(
+            f"  LIBERO smoke protocol in a {platform} container: one episode of task 0 of each "
+            "suite per side"
+        )
+        for row in closed.get("per_episode") or []:
+            row = _mapping(row)
+            lines.append(
+                f"    {row.get('suite')} task {row.get('task_id')} (seed {row.get('seed')}): "
+                f"reference {'finished' if row.get('reference') else 'did not finish'}, "
+                f"candidate {'finished' if row.get('candidate') else 'did not finish'}"
+            )
     if closed.get("status") == "measured":
         success = _mapping(closed.get("success"))
         for side in ("reference", "candidate"):
@@ -4796,7 +5018,7 @@ def summarise(manifest: dict[str, Any]) -> list[str]:
                 f"  reference reused, not run: {reference_run.get('cache_path')} (made "
                 f"{produced.get('at')} on {produced.get('host')})"
             )
-    elif closed:
+    elif closed and closed.get("status") != "smoke":
         lines.append(
             f"  closed loop: {closed.get('status')} — {closed.get('reason') or ''}".rstrip()
         )

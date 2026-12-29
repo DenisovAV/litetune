@@ -8,6 +8,7 @@ classes, and a numpy evaluator (`_evaluate`) computes each graph before and afte
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -17,10 +18,11 @@ from typing import Any
 
 import pytest
 from conftest import machine, mark_provisioned
+from test_container import FakeDocker
 from test_script_names import _undefined_globals
 from test_vla_litert import _policy_dir
 
-from litetune import cli, envs, vla_groot, vla_litert, vla_npu, vla_verify, wheels
+from litetune import cli, container, envs, vla_groot, vla_litert, vla_npu, vla_verify, wheels
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import STAMP_BYTES
 from litetune.events import EventStream
@@ -121,19 +123,31 @@ class Bench:
         return result
 
     def run(self, env, args):
-        assert env.name == envs.NPU_VLA.name
+        assert env.name in (envs.NPU_VLA.name, envs.NPU_VLA_HOST.name)
         spec = json.loads(Path(args[2]).read_text())
         self.specs.append(spec)
+        if spec.get("phase") == "prepare":
+            graph = Path(spec["work"]) / "rewritten.tflite"
+            graph.write_bytes(b"rewritten")
+            prepared = {k: v for k, v in self.answer.items() if k in ("changes", "change_parity")}
+            prepared |= {
+                "ok": True,
+                "phase": "prepare",
+                "graph": str(graph),
+                "compiled_from_sha256": "1" * 64,
+            }
+            Path(spec["answer"]).write_text(json.dumps(prepared))
+            return subprocess.CompletedProcess(args, 0, "", "said")
         if self.answer is not None:
             Path(spec["answer"]).write_text(json.dumps(self.answer))
         if self.compiled is not None:
             Path(spec["out"]).write_bytes(self.compiled)
         return subprocess.CompletedProcess(args, self.returncode, "", "said")
 
-    def go(self, host=LINUX, **kwargs):
+    def go(self, host=LINUX, output_dir=None, **kwargs):
         request = VlaNpuRequest(
             model=str(self.tmp / "policy"),
-            output_dir=self.tmp / "out",
+            output_dir=output_dir or self.tmp / "out",
             socs=("QCS8275",),
             auto_provision=False,
             **kwargs,
@@ -178,11 +192,131 @@ def test_the_folder_holds_the_compiled_graph_the_processors_and_its_record(bench
     assert float_export["published"] is False, "it went with the staging folder"
 
 
-def test_another_host_is_refused_before_the_export(bench):
-    result = bench.go(host=("darwin", "arm64"))
+def test_another_host_without_docker_is_refused_before_the_export(bench):
+    def missing(argv, timeout, stdin=None):
+        raise FileNotFoundError("docker")
+
+    container.forget_runtimes()
+    result = bench.go(host=("darwin", "arm64"), docker=container.Docker(short=missing))
     assert result.outcome is Outcome.UNCHECKED
-    assert "Linux x86-64 only" in result.checks.checks[0].detail
+    detail = result.checks.checks[0].detail
+    assert "Linux x86-64 only" in detail and "there is no docker command" in detail
     assert bench.exports == [] and bench.left() == []
+
+
+def _container_bench(
+    bench, monkeypatch, pi: str = "Function not implemented", workarounds: list[str] | None = None
+):
+    """A Mac with Docker: the rewrites through `host_env`, the compile in a fake container."""
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    container.forget_runtimes()
+    fake = FakeDocker()
+    compiles: list[dict[str, Any]] = []
+
+    def entry(rest, made):
+        if rest[0] == "provision":
+            answer = {
+                "ready": True,
+                "identity": "inner",
+                "machine": "x86_64",
+                "versions": {"ai-edge-litert": "2.4.1"},
+                "packages": {"libc++1": "14"},
+            }
+            return subprocess.CompletedProcess(rest, 0, json.dumps(answer), "")
+        if rest[0] == "pi-probe":
+            return subprocess.CompletedProcess(rest, 0, f"pi-futex {pi}", "")
+        assert rest[:3] == ["run", "npu-vla", "--"], rest
+        spec = json.loads(Path(rest[-1]).read_text())
+        compiles.append(
+            {"spec": spec, "env": made["env"], "mounts": made["mounts"], "argv": rest[3:]}
+        )
+        assert spec["phase"] == "compile" and Path(spec["graph"]).read_bytes() == b"rewritten"
+        answer = {k: v for k, v in bench.answer.items() if k not in ("changes", "change_parity")}
+        Path(spec["answer"]).write_text(json.dumps({**answer, "workarounds": workarounds or []}))
+        Path(spec["out"]).write_bytes(b"compiled")
+        return subprocess.CompletedProcess(rest, 0, "", "")
+
+    fake.entry = entry
+    mark_provisioned(envs.NPU_VLA_HOST)
+    return fake, compiles
+
+
+def test_on_a_mac_with_docker_the_compile_runs_in_an_amd64_container(bench, monkeypatch):
+    fake, compiles = _container_bench(bench, monkeypatch)
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert [s["phase"] for s in bench.specs] == ["prepare"], "the rewrites ran here"
+    (compiled,) = compiles
+    work = Path(compiled["spec"]["work"])
+    user_mounts = [m for m in compiled["mounts"] if not m[0].endswith("/src")]
+    assert user_mounts == [(str(work), False)], "only the SoC's work folder is mounted"
+    assert compiled["env"]["LITETUNE_PRELOAD"] == container.NOPI_LIBRARY
+    record = json.loads((bench.tmp / "out" / "npu-QCS8275" / CONVERT_RECORD_NAME).read_text())
+    assert record["container"]["platform"] == "linux/amd64"
+    assert record["container"]["emulated"] is True
+    assert record["container"]["workarounds"] == [container.PI_WORKAROUND]
+    assert record["environment"]["name"] == "npu-vla-host"
+    assert record["environment"]["compile"] == {"name": "npu-vla", "identity": "inner"}
+    assert record["npu"]["compiled_from_sha256"] == "1" * 64
+    assert record["npu"]["compiler"] == {"ai-edge-litert": "2.4.1"}
+    builds = [c for c in fake.calls if c[1] == "build"]
+    assert builds and builds[0][builds[0].index("--platform") + 1] == "linux/amd64"
+
+
+def test_a_relative_output_dir_reaches_the_container_as_absolute_paths(bench, monkeypatch):
+    # The container starts in its own working folder: a relative path names nothing there.
+    fake, compiles = _container_bench(bench, monkeypatch)
+    monkeypatch.chdir(bench.tmp)
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker, output_dir=Path("out"))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    (compiled,) = compiles
+    spec = compiled["spec"]
+    assert all(Path(spec[k]).is_absolute() for k in ("model", "out", "work", "answer", "graph"))
+    assert compiled["argv"][1:] and all(Path(a).is_absolute() for a in compiled["argv"][1:])
+    assert spec["threads"] == 6, "docker's machine's CPUs"
+
+
+def test_with_pi_futexes_the_compile_gets_no_preload(bench, monkeypatch):
+    fake, compiles = _container_bench(bench, monkeypatch, pi="ok")
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "LITETUNE_PRELOAD" not in compiles[0]["env"]
+    record = json.loads((bench.tmp / "out" / "npu-QCS8275" / CONVERT_RECORD_NAME).read_text())
+    assert record["container"]["workarounds"] == []
+
+
+def test_a_container_that_cannot_be_made_stops_before_the_export(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    fake.create_fails = "Cannot connect to the Docker daemon"
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.UNCHECKED
+    assert "Cannot connect to the Docker daemon" in result.checks.checks[-1].detail
+    assert bench.exports == []
+
+
+def test_a_compile_the_container_failed_is_unchecked_with_its_words(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    original = fake.entry
+
+    def entry(rest, made):
+        if rest[0] == "run":
+            spec = json.loads(Path(rest[-1]).read_text())
+            Path(spec["answer"]).write_text(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "cause": "run",
+                        "reason": "apply_plugin_main was ended by signal 11",
+                    }
+                )
+            )
+            return subprocess.CompletedProcess(rest, 3, "", "")
+        return original(rest, made)
+
+    fake.entry = entry
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.UNCHECKED
+    assert "signal 11" in result.checks.checks[-1].detail and bench.left() == []
 
 
 def test_an_existing_folder_is_not_written_over(bench):
@@ -717,3 +851,118 @@ def test_anything_else_is_refused(script, changed, cause):
 
 def test_the_script_names_nothing_it_does_not_define():
     assert _undefined_globals(COMPILE_SCRIPT, "COMPILE_SCRIPT") == set()
+
+
+# -- the script's two halves ----------------------------------------------------------------------
+
+
+def _phased(script, monkeypatch, tmp_path):
+    calls: list[str] = []
+    space = dict(script)
+    graph = tmp_path / "rewritten.tflite"
+    graph.write_bytes(b"g")
+
+    def rewrite(spec):
+        calls.append("rewrite")
+        return graph, {"changes": {}, "change_parity": {}}
+
+    def sdk_libs():
+        calls.append("sdk_libs")
+        return "libs"
+
+    def compile_graph(spec, g, libs):
+        calls.append(f"compile {Path(g).name} {libs}")
+        return {"ok": True, "model": spec["out"]}
+
+    exec("pass", space)
+    for name, fn in (
+        ("rewrite", rewrite),
+        ("sdk_libs", sdk_libs),
+        ("compile_graph", compile_graph),
+    ):
+        space[name] = fn
+    main = type(script["main"])(script["main"].__code__, space)
+    return main, calls, graph
+
+
+def test_the_prepare_half_rewrites_and_never_asks_for_the_sdk(script, monkeypatch, tmp_path):
+    main, calls, graph = _phased(script, monkeypatch, tmp_path)
+    got = main({"phase": "prepare", "out": "o"})
+    assert calls == ["rewrite"]
+    assert got["graph"] == str(graph) and got["phase"] == "prepare"
+    assert got["compiled_from_sha256"] == __import__("hashlib").sha256(b"g").hexdigest()
+
+
+def test_the_compile_half_compiles_the_graph_it_is_given(script, monkeypatch, tmp_path):
+    main, calls, graph = _phased(script, monkeypatch, tmp_path)
+    main({"phase": "compile", "graph": str(graph), "out": "o"})
+    assert calls == ["sdk_libs", "compile rewritten.tflite libs"]
+
+
+def test_both_halves_in_one_process_ask_for_the_sdk_first(script, monkeypatch, tmp_path):
+    main, calls, _ = _phased(script, monkeypatch, tmp_path)
+    got = main({"out": "o"})
+    assert calls == ["sdk_libs", "rewrite", "compile rewritten.tflite libs"]
+    assert "compiled_from_sha256" in got
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_the_packages_folder_leaves_the_compilers_path_only_where_its_gpu_library_kills(
+    script, monkeypatch, tmp_path, killed
+):
+    root = tmp_path / "ai_edge_litert"
+    (root / "tools").mkdir(parents=True)
+    (root / script["GPU_LIBRARY"]).write_bytes(b"lib")
+    space = dict(script)
+    space["WORKAROUNDS"] = []
+    space["subprocess"] = SimpleNamespace(
+        run=lambda argv, capture_output: SimpleNamespace(returncode=-4 if killed else 0)
+    )
+    loader_path = type(script["loader_path"])(script["loader_path"].__code__, space)
+    path = os.pathsep.join([str(root), str(root / "vendors")])
+    got = loader_path(path, str(root))
+    if killed:
+        assert got == str(root / "vendors") and space["WORKAROUNDS"] == [script["GPU_WORKAROUND"]]
+    else:
+        assert got == path and space["WORKAROUNDS"] == []
+
+
+def test_a_compile_workaround_reaches_the_record(bench, monkeypatch):
+    fake, compiles = _container_bench(bench, monkeypatch, workarounds=["gpu-accelerator-hidden"])
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    record = json.loads((bench.tmp / "out" / "npu-QCS8275" / CONVERT_RECORD_NAME).read_text())
+    assert record["container"]["workarounds"] == [
+        container.PI_WORKAROUND,
+        "gpu-accelerator-hidden",
+    ]
+
+
+@pytest.mark.parametrize("preload", [None, "/opt/litetune/nopi.so"])
+def test_the_compiler_alone_gets_the_preload(script, monkeypatch, tmp_path, preload):
+    seen: list[dict[str, str]] = []
+    space = dict(script)
+    common = SimpleNamespace(
+        get_resource=lambda p: tmp_path / p, construct_ld_library_path=lambda: ""
+    )
+    aot = ModuleType("ai_edge_litert.aot.core")
+    aot.common = common
+    for name in ("ai_edge_litert", "ai_edge_litert.aot"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "ai_edge_litert.aot.core", aot)
+
+    def fake_run(argv, env, stdout, stderr):
+        seen.append(env)
+        Path(tmp_path / "out.tflite").write_bytes(b"x")
+        return SimpleNamespace(returncode=0)
+
+    space["subprocess"] = SimpleNamespace(run=fake_run, STDOUT=subprocess.STDOUT)
+    if preload:
+        monkeypatch.setenv("LITETUNE_PRELOAD", preload)
+    else:
+        monkeypatch.delenv("LITETUNE_PRELOAD", raising=False)
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    apply_plugin = type(script["apply_plugin"])(script["apply_plugin"].__code__, space)
+    apply_plugin("m", str(tmp_path / "out.tflite"), "QCS8275", tmp_path / "log", "libs")
+    (env,) = seen
+    assert env.get("LD_PRELOAD") == preload

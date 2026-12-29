@@ -967,7 +967,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     too, --timeout-s's that it bounds int4-tuned's tuning too, and --calibration-data's that an
     LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
     pictures is never calibrated on rows it writes itself, and --recipe's that a
-    bge-small-en-v1.5 fine-tune builds all four precisions when none is given."""
+    bge-small-en-v1.5 fine-tune builds all four precisions when none is given, and --npu's that a
+    SmolVLA policy also compiles on a Mac in a Linux x86-64 container where Docker runs."""
     expected = json.loads(
         (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
     )

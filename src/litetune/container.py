@@ -1,0 +1,863 @@
+"""A step this host cannot run, run in a Linux container on it.
+
+Two steps need what a Mac does not have. The Qualcomm compiler is a Linux x86-64 program (it ships
+in ai-edge-litert's manylinux x86-64 wheel only), and LIBERO's simulator environment is built on
+Linux only. Where a local Docker answers, litetune runs those steps in a Linux container by
+itself; where none answers, the stage refuses as it always did. There is no flag.
+
+- **Plan** (`plan`): the platform (`linux/<arch>`), whether this machine emulates it, the Docker
+  that answered, and the image. An environment runs natively where it is built on the host's own
+  architecture; a step that needs a program built for one architecture names it (`arch`).
+- **Image** (`dockerfile`): written by litetune -- `BASE_IMAGE` pinned by its multi-platform
+  index digest, the environment's Debian `system_requirements` from the image's own bookworm
+  sources, litetune's two dependencies -- and tagged with the hash of its text and platform.
+  Built once and found again by that tag; no public image is pulled under its own tag (a
+  `--platform` pull of a tag replaces the local image of the other architecture, which other
+  containers may be using). The Debian versions installed are read back (`dpkg-query`) and
+  recorded.
+- **Environments**: litetune's own `StageEnv`, provisioned inside by the same code as on a Linux
+  host (`python -m litetune.container provision NAME`), in a named volume per architecture. Its
+  identity, readiness and versions are read inside: the host's `StageEnv.identity` hashes the
+  host's Python. Nothing with thousands of files is put on a folder shared with the host: Docker on
+  macOS keeps every shared file the VM has touched open on the Mac, and an `npm ci` on a shared
+  folder used up macOS's vnodes and took a machine down (2026-11-17).
+- **Folders**: a step names what it reads (mounted read-only) and what it writes; nothing else is
+  mounted, each at its own absolute path, so arguments and spec files need no rewriting.
+  `checked_mounts` refuses `/`, the home folder itself, the environment cache and anything holding
+  it, and a path that is a link to another (`/tmp` on macOS is `/private/tmp`). Before each step a
+  probe container reads a nonce litetune wrote in every folder and writes one back into every
+  folder it writes: Docker creates an empty folder in its VM for a path the VM does not share, and
+  a step would then "pass" with its output left in the VM.
+- **Lifetime**: `docker create` (the id comes back at once; a random name; labels with litetune's
+  pid and start time), then `docker start -a`, then `docker rm -f` by id whatever happened. Ending
+  the client does not end a container, so litetune also keeps a heartbeat file in the step's first
+  written folder, and the entry inside stops the step when it has not changed for
+  `HEARTBEAT_STALE_S`: a litetune killed outright still ends its container. Containers litetune
+  left behind are reported (`left_behind`), never removed.
+
+Emulated x86-64 (qemu-user) before qemu 7.2 has no priority-inheritance futexes; the Qualcomm
+compiler's logger stops on `FUTEX_LOCK_PI` there. The compile step probes for them inside the
+container (`PI_PROBE`) and, only where the probe fails, runs the compiler with `NOPI_LIBRARY`
+preloaded: a `pthread_mutexattr_setprotocol` that leaves its mutexes ordinary ones. The record
+names that workaround (`PI_WORKAROUND`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import platform as _platform
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from litetune import envs, wheels
+
+logger = logging.getLogger(__name__)
+
+DOCKER: Final = "docker"
+# python:3.12-slim-bookworm's multi-platform index (linux/amd64 and linux/arm64 among its images),
+# read 2026-12-28 from `docker image inspect` of a pull on this project's Mac.
+BASE_IMAGE: Final = (
+    "python:3.12-slim-bookworm@sha256:"
+    "632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+)
+BASE_PYTHON: Final = (3, 12)
+# litetune's own dependencies (pyproject.toml), exact in the image.
+PYTHON_REQUIREMENTS: Final = ("pyyaml==6.0.3", "packaging==26.3")
+IMAGE_REPOSITORY: Final = "litetune-stage"
+ENV_ROOT: Final = "/litetune/envs"
+HOME: Final = "/litetune/home"
+NOPI_LIBRARY: Final = "/opt/litetune/nopi.so"
+NOPI_SOURCE: Final = (
+    "#include <pthread.h>\n"
+    "int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int p) "
+    "{ (void)a; (void)p; return 0; }\n"
+)
+PI_WORKAROUND: Final = "pi-mutex-noop"
+# FUTEX_LOCK_PI (6) on a word nobody holds: the kernel takes it and answers 0; qemu-user before
+# 7.2 answers ENOSYS. SYS_futex is 202 on x86-64 and 98 on aarch64.
+PI_PROBE: Final = (
+    "import ctypes, os, platform\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    "number = {'x86_64': 202, 'aarch64': 98}[platform.machine()]\n"
+    "word = ctypes.c_uint32(0)\n"
+    "got = libc.syscall(number, ctypes.byref(word), 6, 0, None, None, 0)\n"
+    "print('pi-futex', 'ok' if got == 0 else os.strerror(ctypes.get_errno()))\n"
+)
+HEARTBEAT_NAME: Final = ".litetune-heartbeat"
+HEARTBEAT_EVERY_S: Final = 10.0
+HEARTBEAT_STALE_S: Final = 90.0
+NONCE_PREFIX: Final = ".litetune-nonce-"
+LABEL: Final = "litetune.stage"
+# The host's variables a step may need, passed by name so their values are not in docker's
+# arguments, which `ps` shows: the token among them.
+PASSED_VARIABLES: Final = (
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_HUB_OFFLINE",
+    "HF_ENDPOINT",
+    "LITETUNE_ALLOW_MISSING_WHEELS",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+)
+PROBE_TIMEOUT_S: Final = 30
+BUILD_TIMEOUT_S: Final = 3600
+# How much longer provisioning gets in an emulated container than `envs.PROVISION_TIMEOUT_S`: on
+# 2026-12-28, under qemu-x86_64 7.0 on an M4 Mac mini, building ai-edge-litert-sdk-qualcomm 2.4.1
+# alone (QAIRT's 3 GB download and unpacking) took about 35 minutes, past the 30 the host gets.
+EMULATED_SLOWDOWN: Final = 4
+_MACHINES: Final = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+
+# `sh -c SHARED_PROBE sh TOKEN NAME FOLDER MODE [FOLDER MODE ...]`: each folder holds NAME with
+# TOKEN in it, and a written one ("rw") gets NAME.back written back.
+SHARED_PROBE = """token=$1; name=$2; shift 2
+while [ $# -gt 1 ]; do
+  [ "$(cat "$1/$name" 2>/dev/null)" = "$token" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
+  if [ "$2" = rw ]; then printf '%s\\n' "$token" > "$1/$name.back" || exit 3; fi
+  shift 2
+done"""
+
+
+NOT_SHARED = (
+    "a folder of the step is not shared with docker's machine, so a container would not see it "
+    "and its output would stay inside docker's VM. Share it in docker's settings (with Colima, "
+    "`mounts` in its colima.yaml), or use a folder under one that is shared"
+)
+
+
+class ContainerError(RuntimeError):
+    """Docker did not do what was asked, before the step began; the message carries its words."""
+
+
+class Runner(Protocol):
+    """How docker is called: a short command, and the step itself (`attached`)."""
+
+    def __call__(
+        self, argv: Sequence[str], timeout: float | None, stdin: str | None = None
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+def run_docker(
+    argv: Sequence[str], timeout: float | None, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """A short docker command, its output captured."""
+    return subprocess.run(
+        list(argv),
+        input=stdin,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_attached(
+    argv: Sequence[str], timeout: float | None, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """The step's `docker start -a`: guarded as every stage process is (`envs._run_guarded`)."""
+    return envs._run_guarded(list(argv), timeout)
+
+
+@dataclass(frozen=True)
+class Docker:
+    short: Runner = run_docker
+    attached: Runner = run_attached
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """The Docker that answered."""
+
+    version: str
+    arch: str  # "amd64" or "arm64", as Docker's platforms name them
+    cpus: int
+    memory: int
+    endpoint: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": "docker",
+            "version": self.version,
+            "arch": self.arch,
+            "cpus": self.cpus,
+            "memory_bytes": self.memory,
+            # The kind only: the socket's path is this machine's (a report names no local path).
+            "endpoint": self.endpoint.split("://", 1)[0],
+        }
+
+
+def _tail(proc: subprocess.CompletedProcess[str], limit: int = 600) -> str:
+    said = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+    return said[-limit:] or f"exit {proc.returncode}"
+
+
+def _local(endpoint: str) -> bool:
+    return endpoint.startswith(("unix://", "npipe://"))
+
+
+def probe_runtime(docker: Docker) -> Runtime | str:
+    """The local Docker this host has, or why there is none (a clause)."""
+    try:
+        context = docker.short(
+            [DOCKER, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            PROBE_TIMEOUT_S,
+        )
+        fmt = "{{.ServerVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}|{{.OSType}}"
+        info = docker.short([DOCKER, "info", "--format", fmt], PROBE_TIMEOUT_S)
+    except FileNotFoundError:
+        return "there is no docker command"
+    except subprocess.TimeoutExpired:
+        return f"docker did not answer within {PROBE_TIMEOUT_S}s"
+    except OSError as exc:
+        return f"docker could not be started: {exc}"
+    endpoint = (os.environ.get("DOCKER_HOST") or context.stdout or "").strip()
+    if context.returncode != 0 and not os.environ.get("DOCKER_HOST"):
+        return f"docker context inspect failed: {_tail(context, 300)}"
+    if not _local(endpoint):
+        return (
+            f"docker's endpoint is {endpoint!r}, not a local socket: the folders litetune mounts "
+            "are this machine's"
+        )
+    parts = (info.stdout or "").strip().split("|")
+    if info.returncode != 0 or len(parts) != 5:
+        return f"docker info failed: {_tail(info, 300)}"
+    version, machine, cpus, memory, os_type = (p.strip() for p in parts)
+    arch = _MACHINES.get(machine.lower())
+    if os_type != "linux" or arch is None:
+        return f"docker runs {os_type} {machine} containers, not Linux x86-64 or arm64 ones"
+    try:
+        return Runtime(version, arch, int(cpus), int(memory), endpoint)
+    except ValueError:
+        return f"docker info answered {info.stdout.strip()!r}"
+
+
+def linux_host(arch: str, python: tuple[int, int] = BASE_PYTHON) -> wheels.Host:
+    """`BASE_IMAGE`'s interpreter on `arch` as pip sees it: CPython 3.12 on glibc 2.36 (Debian
+    bookworm), so every manylinux tag from 2_36 down, and the plain linux one."""
+    machine = "x86_64" if arch == "amd64" else "aarch64"
+    platforms = [f"manylinux_2_{minor}_{machine}" for minor in range(36, 16, -1)]
+    platforms += [f"manylinux2014_{machine}", f"linux_{machine}"]
+    return wheels.Host.of(platforms, python)
+
+
+def builds_on(env: envs.StageEnv, arch: str) -> str | None:
+    """Why `env` is not built in a Linux `arch` container, or None: its own rule (`only_on`),
+    its Python floor, then PyPI's file lists."""
+    host = linux_host(arch)
+    if env.only_on is not None and not env.only_on[0](host):
+        return f"environment {env.name!r} is built on {env.only_on[1]} only"
+    if host.python < env.lowest_python:
+        return f"environment {env.name!r} needs a newer Python than the image's"
+    reason = env.unprovisionable(host)
+    return f"environment {env.name!r} {reason}" if reason else None
+
+
+def dockerfile(packages: Sequence[str], nopi: bool) -> str:
+    """The image's text. The same packages give the same text, and the same tag."""
+    install = (
+        "RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends {pkgs} "
+        "&& rm -rf /var/lib/apt/lists/*\n"
+    )
+    lines = []
+    if nopi:
+        source = NOPI_SOURCE.replace("\\", "\\\\").replace("\n", "\\n").replace("%", "%%")
+        lines += [
+            f"FROM {BASE_IMAGE} AS nopi\n",
+            install.replace("{pkgs}", "gcc libc6-dev"),
+            f"RUN printf '{source}' > /nopi.c && gcc -shared -fPIC -O2 -o /nopi.so /nopi.c\n",
+        ]
+    lines.append(f"FROM {BASE_IMAGE}\n")
+    if packages:
+        lines.append(install.replace("{pkgs}", " ".join(sorted(set(packages)))))
+    if nopi:
+        lines.append(f"COPY --from=nopi /nopi.so {NOPI_LIBRARY}\n")
+    lines.append(
+        "RUN pip install --no-cache-dir --disable-pip-version-check "
+        + " ".join(PYTHON_REQUIREMENTS)
+        + f" && mkdir -p {ENV_ROOT} {HOME} && chmod 1777 {ENV_ROOT} {HOME}\n"
+    )
+    return "".join(lines)
+
+
+def image_tag(text: str, arch: str) -> str:
+    digest = hashlib.sha256(f"linux/{arch}\n{text}".encode()).hexdigest()[:12]
+    return f"{IMAGE_REPOSITORY}:{digest}"
+
+
+def checked_mounts(
+    reads: Iterable[str | Path], writes: Iterable[str | Path], home: Path | None = None
+) -> list[tuple[str, bool]]:
+    """`(folder, read_only)` for a step, every folder checked, a folder both read and written
+    mounted once, writable; one reached through a link is mounted from its real path at this
+    one. A written folder that does not exist yet is made. `ValueError` names the first folder
+    that may not be mounted."""
+    home = (home or Path.home()).resolve()
+    cache = envs.env_cache_root().resolve()
+    found: dict[str, bool] = {}
+    for paths, read_only in ((writes, False), (reads, True)):
+        for raw in paths:
+            given = Path(os.path.abspath(raw))
+            if not read_only:
+                given.mkdir(parents=True, exist_ok=True)
+            elif not given.exists():
+                raise ValueError(f"{given} does not exist, and the step reads it")
+            folder = given if given.is_dir() else given.parent
+            # A folder reached through a link is mounted from where it is (`_create`), at the
+            # path the step was given, and checked as both.
+            real = folder.resolve()
+            if any(f == f.parent or f == home for f in (folder, real)):
+                raise ValueError(f"{folder} is not mounted whole into a container")
+            if any(
+                f == cache or cache.is_relative_to(f) or f.is_relative_to(cache)
+                for f in (folder, real)
+            ):
+                raise ValueError(
+                    f"{folder} holds litetune's environments ({cache}); they stay out of "
+                    "containers, which have their own"
+                )
+            key = str(folder)
+            found[key] = found.get(key, True) and read_only
+    return sorted(found.items())
+
+
+@dataclass
+class Plan:
+    """Where a step runs: one image on one platform, on this host's Docker."""
+
+    env: envs.StageEnv
+    arch: str
+    runtime: Runtime
+    nopi: bool = False
+    docker: Docker = field(default_factory=Docker)
+    image: str | None = None
+    image_id: str | None = None
+    # What `provision` read inside: identity, versions, the Debian packages, `uname -m`.
+    inside: dict[str, Any] = field(default_factory=dict)
+    workarounds: list[str] = field(default_factory=list)
+    preload: str | None = None
+
+    @property
+    def platform(self) -> str:
+        return f"linux/{self.arch}"
+
+    @property
+    def emulated(self) -> bool:
+        return self.arch != self.runtime.arch
+
+    @property
+    def text(self) -> str:
+        return dockerfile(self.env.system_requirements, self.nopi)
+
+    @property
+    def name(self) -> str:
+        return self.env.name
+
+    @property
+    def identity(self) -> str | None:
+        return self.inside.get("identity")
+
+    @property
+    def user(self) -> str | None:
+        return f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else None
+
+    def record(self) -> dict[str, Any]:
+        """What a stage's record says about where the step ran."""
+        return {
+            "platform": self.platform,
+            "emulated": self.emulated,
+            "machine_inside": self.inside.get("machine"),
+            "host_machine": _platform.machine(),
+            "runtime": self.runtime.as_dict(),
+            "image": self.image,
+            "image_id": self.image_id,
+            "base_image": BASE_IMAGE,
+            "debian_packages": self.inside.get("packages"),
+            "environment": {
+                "name": self.env.name,
+                "identity": self.identity,
+                "versions": self.inside.get("versions"),
+            },
+            "volume": self.volume,
+            "user": self.user,
+            "workarounds": list(self.workarounds),
+        }
+
+    @property
+    def volume(self) -> str:
+        return f"litetune-envs-{self.arch}"
+
+    @property
+    def home_volume(self) -> str:
+        return f"litetune-home-{self.arch}"
+
+    # -- docker calls -------------------------------------------------------------------------
+
+    def ensure_image(self, events: Any = None) -> str:
+        """The image, built if this Docker does not have it."""
+        if self.image is not None:
+            return self.image
+        tag = image_tag(self.text, self.arch)
+        inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag]
+        found = self.docker.short(inspect, PROBE_TIMEOUT_S)
+        if found.returncode != 0 or not found.stdout.strip():
+            if events:
+                events.note(
+                    f"building the container image {tag} for {self.platform} once: the "
+                    f"{BASE_IMAGE.split('@')[0]} base (about 50 MB) and "
+                    f"{', '.join(sorted(self.env.system_requirements)) or 'no Debian packages'}"
+                    + (", under emulation" if self.emulated else "")
+                )
+            built = self.docker.short(
+                [
+                    DOCKER,
+                    "build",
+                    "--platform",
+                    self.platform,
+                    "--label",
+                    f"{LABEL}=image",
+                    "-t",
+                    tag,
+                    "-",
+                ],
+                BUILD_TIMEOUT_S,
+                self.text,
+            )
+            if built.returncode != 0:
+                raise ContainerError(
+                    f"docker build of {tag} for {self.platform} failed: {_tail(built)}"
+                )
+            found = self.docker.short(inspect, PROBE_TIMEOUT_S)
+            if found.returncode != 0 or not found.stdout.strip():
+                raise ContainerError(f"docker built {tag} and then did not find it: {_tail(found)}")
+        self.image, self.image_id = tag, found.stdout.strip()
+        return tag
+
+    def _create(
+        self,
+        command: Sequence[str],
+        mounts: Sequence[tuple[str, bool]],
+        variables: Mapping[str, str],
+        pass_tokens: bool = True,
+    ) -> str:
+        name = f"litetune-{self.env.name}-{secrets.token_hex(4)}"
+        package = str(Path(__file__).resolve().parent.parent)
+        argv = [
+            DOCKER,
+            "create",
+            "--init",
+            "--name",
+            name,
+            "--platform",
+            self.platform,
+            "--label",
+            f"{LABEL}={self.env.name}",
+            "--label",
+            f"litetune.pid={os.getpid()}",
+            "--label",
+            f"litetune.started={int(time.time())}",
+            "-v",
+            f"{self.volume}:{ENV_ROOT}",
+            "-v",
+            f"{self.home_volume}:{HOME}",
+            "--mount",
+            f"type=bind,src={package},dst={package},readonly",
+        ]
+        if self.user:
+            argv += ["--user", self.user]
+        for folder, read_only in mounts:
+            # `--mount`, not `-v`: a source docker's machine does not have is an error, not an
+            # empty folder made there.
+            source = os.path.realpath(folder)
+            spec = f"type=bind,src={source},dst={folder}" + (",readonly" if read_only else "")
+            argv += ["--mount", spec]
+        fixed = {
+            "HOME": HOME,
+            "USER": "litetune",
+            "LITETUNE_ENV_DIR": ENV_ROOT,
+            "PYTHONPATH": package,
+            "PYTHONUNBUFFERED": "1",
+            **variables,
+        }
+        for key, value in fixed.items():
+            argv += ["-e", f"{key}={value}"]
+        for key in PASSED_VARIABLES if pass_tokens else ():
+            if key in os.environ and key not in fixed:
+                argv += ["-e", key]
+        argv += ["-w", HOME, self.ensure_image(), *command]
+        made = self.docker.short(argv, PROBE_TIMEOUT_S * 4)
+        if made.returncode != 0 or not made.stdout.strip():
+            raise ContainerError(f"docker create on {self.platform} failed: {_tail(made)}")
+        return made.stdout.strip().splitlines()[-1]
+
+    def _remove(self, container: str) -> None:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            self.docker.short([DOCKER, "rm", "-f", container], PROBE_TIMEOUT_S * 4)
+
+    def run(
+        self,
+        command: Sequence[str],
+        timeout: float | None,
+        reads: Iterable[str | Path] = (),
+        writes: Iterable[str | Path] = (),
+        variables: Mapping[str, str] | None = None,
+        check_shared: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        """`command` in a new container of this plan. `ContainerError` for anything docker
+        refused before the command began; after that, the command's own exit."""
+        writes = list(writes)
+        try:
+            mounts = checked_mounts(reads, writes)
+        except ValueError as exc:
+            raise ContainerError(f"the step's folders cannot be mounted: {exc}") from None
+        if check_shared and mounts:
+            self._check_shared(mounts)
+        beat = Path(os.path.abspath(writes[0])) / HEARTBEAT_NAME if writes else None
+        extra = dict(variables or {})
+        if beat is not None:
+            extra["LITETUNE_HEARTBEAT"] = str(beat)
+        container = self._create(command, mounts, extra)
+        stop = threading.Event()
+        pulse = _Heartbeat(beat, stop) if beat is not None else None
+        try:
+            if pulse:
+                pulse.start()
+            return self.docker.attached([DOCKER, "start", "-a", container], timeout)
+        finally:
+            stop.set()
+            if pulse is not None and pulse.is_alive():
+                pulse.join(HEARTBEAT_EVERY_S)
+            self._remove(container)
+            if beat is not None:
+                with contextlib.suppress(OSError):
+                    beat.unlink()
+
+    def _check_shared(self, mounts: Sequence[tuple[str, bool]]) -> None:
+        """Every mounted folder is this machine's own: a nonce written here is read there, and
+        one written there in a written folder is read here."""
+        token = secrets.token_hex(8)
+        name = NONCE_PREFIX + token
+        # The folders reach the shell as arguments, never as script text.
+        args = [token, name]
+        for folder, read_only in mounts:
+            Path(folder, name).write_text(token, encoding="utf-8")
+            args += [folder, "ro" if read_only else "rw"]
+        try:
+            try:
+                container = self._create(
+                    ["sh", "-c", SHARED_PROBE, "sh", *args], mounts, {}, pass_tokens=False
+                )
+            except ContainerError as exc:
+                if "does not exist" not in str(exc):
+                    raise
+                raise ContainerError(f"{NOT_SHARED}: {exc}") from None
+            try:
+                said = self.docker.short([DOCKER, "start", "-a", container], PROBE_TIMEOUT_S * 4)
+            finally:
+                self._remove(container)
+            for folder, read_only in mounts:
+                back = Path(folder, name + ".back")
+                if said.returncode != 0 or (not read_only and not back.is_file()):
+                    raise ContainerError(f"{folder}: {NOT_SHARED} ({_tail(said, 200)})")
+        finally:
+            for folder, _ in mounts:
+                for leftover in (name, name + ".back"):
+                    with contextlib.suppress(OSError):
+                        Path(folder, leftover).unlink()
+
+    def entry(
+        self,
+        args: Sequence[str],
+        timeout: float | None,
+        reads: Iterable[str | Path] = (),
+        writes: Iterable[str | Path] = (),
+        variables: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """`python -m litetune.container ARGS` in a container: litetune's own code inside."""
+        return self.run(
+            ["python", "-m", "litetune.container", *args], timeout, reads, writes, variables
+        )
+
+    @property
+    def provision_timeout(self) -> int:
+        return envs.PROVISION_TIMEOUT_S * (EMULATED_SLOWDOWN if self.emulated else 1)
+
+    def provision(self, events: Any = None, build: bool = True) -> None:
+        """The image and the environment, built where they are not (`build`; without it only
+        asked whether they are there); `inside` read back. Docker or the build running out of
+        time is a `ContainerError` too."""
+        try:
+            self._provision(events, build)
+        except subprocess.TimeoutExpired as exc:
+            raise ContainerError(
+                f"environment {self.env.name!r} was not provisioned in its {self.platform} "
+                f"container within {round(exc.timeout)} s"
+            ) from None
+
+    def _provision(self, events: Any, build: bool) -> None:
+        self.ensure_image(events)
+        if events and build:
+            events.note(
+                f"environment {self.env.name!r} is built in its {self.platform} container"
+                + (" under emulation" if self.emulated else "")
+                + " once, into docker volume "
+                + self.volume
+            )
+        budget = self.provision_timeout
+        args = ["provision", self.env.name, "--timeout", str(budget)]
+        # The container's own budget runs out first, so its words come back.
+        proc = self.entry([*args, *([] if build else ["--check"])], budget + PROBE_TIMEOUT_S * 10)
+        answer = _last_json(proc.stdout)
+        if not build and isinstance(answer, dict) and answer.get("ready") is False:
+            raise ContainerError(
+                f"environment {self.env.name!r} is not provisioned in its {self.platform} "
+                "container, and --no-provision does not build it"
+            )
+        if proc.returncode != 0 or not isinstance(answer, dict) or answer.get("ready") is not True:
+            raise ContainerError(
+                f"environment {self.env.name!r} could not be provisioned in its {self.platform} "
+                f"container: {_tail(proc, 900)}"
+            )
+        self.inside = answer
+
+    def gate_pi_mutexes(self) -> None:
+        """Probe for priority-inheritance futexes inside; where there are none, name the
+        workaround and preload `NOPI_LIBRARY` for the compiler (the image must have it)."""
+        proc = self.entry(["pi-probe"], PROBE_TIMEOUT_S * 4)
+        said = (proc.stdout or "").strip().splitlines()
+        answer = said[-1] if said else ""
+        if proc.returncode != 0 or not answer.startswith("pi-futex "):
+            raise ContainerError(f"the futex probe did not run in {self.platform}: {_tail(proc)}")
+        if answer == "pi-futex ok":
+            return
+        if not self.nopi:
+            raise ContainerError(
+                f"{self.platform} has no priority-inheritance futexes ({answer}), and this image "
+                "has no workaround for them"
+            )
+        if PI_WORKAROUND not in self.workarounds:
+            self.workarounds.append(PI_WORKAROUND)
+        self.preload = NOPI_LIBRARY
+
+
+def _last_json(text: str | None) -> Any:
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            with contextlib.suppress(ValueError):
+                return json.loads(line)
+    return None
+
+
+class _Heartbeat(threading.Thread):
+    """Writes a counter into `path` every `HEARTBEAT_EVERY_S` until `stop`."""
+
+    def __init__(self, path: Path, stop: threading.Event) -> None:
+        super().__init__(daemon=True, name="litetune-container-heartbeat")
+        self.path, self.stop = path, stop
+
+    def run(self) -> None:
+        count = 0
+        while True:
+            count += 1
+            with contextlib.suppress(OSError):
+                self.path.write_text(str(count), encoding="utf-8")
+            if self.stop.wait(HEARTBEAT_EVERY_S):
+                return
+
+
+_RUNTIMES: dict[int, Runtime | str] = {}
+
+
+def default_docker() -> Docker:
+    """The Docker a stage uses when it is handed none: this machine's `docker` command."""
+    return Docker()
+
+
+def plan(
+    env: envs.StageEnv, arch: str | None = None, nopi: bool = False, docker: Docker | None = None
+) -> Plan | str:
+    """`env` in a container on this host, or why there is none (a clause).
+
+    `arch` names the architecture a step needs (a program built for it); without it the
+    container is the host's own architecture, where the environment is built there."""
+    docker = docker or default_docker()
+    key = id(docker.short)
+    if key not in _RUNTIMES:
+        _RUNTIMES[key] = probe_runtime(docker)
+    found = _RUNTIMES[key]
+    if isinstance(found, str):
+        return found
+    target = arch or found.arch
+    why = builds_on(env, target)
+    if why is not None:
+        return f"{why}, in a linux/{target} container too"
+    return Plan(env, target, found, nopi, docker)
+
+
+def forget_runtimes() -> None:
+    _RUNTIMES.clear()
+
+
+def left_behind(
+    docker: Docker | None = None, alive: Callable[[int], bool] | None = None
+) -> list[str]:
+    """Containers of litetune whose litetune is gone: reported, never removed."""
+    docker = docker or default_docker()
+    alive = alive or _pid_alive
+    try:
+        listed = docker.short(
+            [
+                DOCKER,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={LABEL}",
+                "--format",
+                '{{.ID}} {{.Label "litetune.pid"}} {{.Names}}',
+            ],
+            PROBE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    stale = []
+    for line in (listed.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1].isdigit() and not alive(int(parts[1])):
+            stale.append(parts[2])
+    return stale
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+# -- inside the container -------------------------------------------------------------------------
+
+
+def _named(name: str) -> envs.StageEnv:
+    for value in vars(envs).values():
+        if isinstance(value, envs.StageEnv) and value.name == name:
+            return value
+    raise SystemExit(f"litetune.container: no environment named {name!r}")
+
+
+def _watch_heartbeat(path: str, stale_s: float = HEARTBEAT_STALE_S) -> threading.Event:
+    """Ends this process (SIGTERM: `envs._run_guarded` then ends its child) once `path` stops
+    changing: the litetune that started the container is gone. Set the event to stop watching."""
+    import signal
+
+    done = threading.Event()
+
+    def watch() -> None:
+        seen, since = None, time.monotonic()
+        while not done.wait(min(HEARTBEAT_EVERY_S, stale_s / 3)):
+            try:
+                now = Path(path).read_text(encoding="utf-8")
+            except OSError:
+                now = None
+            if now != seen:
+                seen, since = now, time.monotonic()
+            elif time.monotonic() - since > stale_s:
+                print(
+                    f"litetune.container: {path} has not changed for {stale_s:.0f}s; the "
+                    "litetune that started this container is gone, stopping",
+                    file=sys.stderr,
+                )
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    threading.Thread(target=watch, daemon=True, name="litetune-heartbeat-watch").start()
+    return done
+
+
+def _versions(env: envs.StageEnv) -> dict[str, str]:
+    probe = (
+        "import importlib.metadata as m, json; "
+        "print(json.dumps({d.metadata['Name']: d.version for d in m.distributions()}))"
+    )
+    proc = env.run(["python", "-c", probe], timeout=600)
+    found = _last_json(proc.stdout)
+    return found if isinstance(found, dict) else {}
+
+
+def _packages(names: Sequence[str]) -> dict[str, str]:
+    if not names:
+        return {}
+    proc = subprocess.run(
+        ["dpkg-query", "-W", "-f", "${Package} ${Version}\\n", *names],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return dict(line.split(" ", 1) for line in proc.stdout.splitlines() if " " in line)
+
+
+def main(argv: Sequence[str]) -> int:
+    """`provision NAME`, `run NAME -- ARGS...`, `pi-probe` inside a container."""
+    beat = os.environ.get("LITETUNE_HEARTBEAT")
+    if beat:
+        _watch_heartbeat(beat)
+    if argv[:1] == ["pi-probe"]:
+        exec(PI_PROBE, {})  # noqa: S102 -- litetune's own constant
+        return 0
+    if len(argv) < 2 or argv[0] not in ("provision", "run"):
+        print(
+            "usage: python -m litetune.container provision NAME | run NAME -- ARGS | pi-probe",
+            file=sys.stderr,
+        )
+        return 2
+    env = _named(argv[1])
+    if argv[0] == "provision":
+        logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+        rest = list(argv[2:])
+        budget = int(rest[rest.index("--timeout") + 1]) if "--timeout" in rest else None
+        if "--check" not in rest:
+            if budget:
+                env.provision(timeout=budget)
+            else:
+                env.provision()
+        print(
+            json.dumps(
+                {
+                    "ready": env.ready,
+                    "identity": env.identity,
+                    "path": str(env.path),
+                    "machine": _platform.machine(),
+                    "python": _platform.python_version(),
+                    "versions": _versions(env) if env.ready else {},
+                    "packages": _packages(env.system_requirements),
+                }
+            )
+        )
+        return 0 if env.ready else 1
+    rest = list(argv[2:])
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    variables = {k: v for k in ("LITETUNE_PRELOAD",) if (v := os.environ.get(k))}
+    proc = env.run(rest, timeout=None, env=variables or None)
+    sys.stdout.write(proc.stdout or "")
+    sys.stderr.write(proc.stderr or "")
+    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

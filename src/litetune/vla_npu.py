@@ -34,7 +34,9 @@ measurements/2026-12-21-smolvla-boards).
 float16 only: int4 weights with float activations stay on the CPU, and the int4 file with int16
 activations that did run on that board was not faster. GR00T N1.7 is four graphs and is refused.
 
-Linux x86-64 only, as every Qualcomm compile here (`embedding_npu.host_problem`). The board needs
+Linux x86-64, as every Qualcomm compile here (`embedding_npu.host_problem`); elsewhere, where a
+local Docker runs, the export and rewrite run on this host and the compile in a Linux x86-64
+container (`container`). The board needs
 ai-edge-litert 2.4.1 with the QAIRT 2.52 runtime the file was compiled with.
 """
 
@@ -51,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, vla_litert
+from litetune import container, envs, vla_litert
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.embedding_npu import STAMP_BYTES, host_problem
 from litetune.events import EventStream
@@ -147,6 +149,11 @@ class VlaNpuRequest:
     auto_provision: bool = True
     groot: bool = False
     env: envs.StageEnv = envs.NPU_VLA
+    # Where this host cannot compile: the rewrites run here in `host_env`, the compile in `env`
+    # in a Linux x86-64 container (`container.plan`, unless a plan is handed in).
+    host_env: envs.StageEnv = envs.NPU_VLA_HOST
+    compile_plan: container.Plan | None = None
+    docker: container.Docker | None = None
 
     def __post_init__(self) -> None:
         problem = request_problem(self.socs, self.recipes, self.groot)
@@ -180,10 +187,23 @@ class VlaNpuResult:
     compiled: dict[str, dict[str, Any]] = field(default_factory=dict)
     seconds: dict[str, float] = field(default_factory=dict)
     limitations: list[str] = field(default_factory=lambda: [NOT_RUN, RANDOM_RANGES, NEEDS])
+    # Where the compile ran when this host could not: the container's plan.
+    plan: container.Plan | None = None
 
     @property
     def outcome(self) -> Outcome:
         return self.checks.outcome
+
+    def environment(self) -> dict[str, Any]:
+        """The environments the folder was made in, and the container the compile ran in."""
+        request = self.request
+        if self.plan is None:
+            return {"name": request.env.name, "identity": request.env.identity}
+        return {
+            "name": request.host_env.name,
+            "identity": request.host_env.identity,
+            "compile": {"name": request.env.name, "identity": self.plan.identity},
+        }
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -194,6 +214,8 @@ class VlaNpuResult:
             "outcome": self.outcome.value,
             "request": self.request.as_dict(),
             "checks": self.checks.as_dict(),
+            "environment": self.environment(),
+            "container": self.plan.record() if self.plan is not None else None,
             "float_export": self.source.as_dict() if self.source is not None else None,
             "npu": {
                 soc: {
@@ -227,7 +249,18 @@ def run_vla_npu(
 
     problem = host_problem(*host) if host is not None else host_problem()
     if problem:
-        return stop(Check.unchecked(REQUEST_CHECK, problem))
+        planned = request.compile_plan or container.plan(
+            request.env, arch="amd64", nopi=True, docker=request.docker
+        )
+        if isinstance(planned, str):
+            return stop(
+                Check.unchecked(
+                    REQUEST_CHECK,
+                    f"{problem}. Where a local Docker runs, litetune compiles in a Linux x86-64 "
+                    f"container instead; here {planned}",
+                )
+            )
+        result.plan = planned
     # Before the environment, whose first use downloads the SDK; the export asks again.
     _, refused = resolve_policy(Path(request.model), vla_litert.COMMAND, vla_litert.RESERVED)
     if refused:
@@ -249,7 +282,7 @@ def run_vla_npu(
             REQUEST_CHECK, f"{shareable_name(request.model)} for {', '.join(request.socs)}"
         ),
     )
-    env = request.env
+    env = request.env if result.plan is None else request.host_env
     try:
         if request.auto_provision:
             env.provision(events=events)
@@ -258,7 +291,32 @@ def run_vla_npu(
         return stop(Check.unchecked(ENV_CHECK, f"{env.name}: {type(exc).__name__}: {exc}"))
     if not env.ready:
         return stop(Check.unchecked(ENV_CHECK, f"environment {env.name!r} {env.unready_detail}"))
-    _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
+    if result.plan is not None:
+        # Before the export, the longer half: the compile's container, its environment and
+        # whether it needs the PI-mutex workaround.
+        plan = result.plan
+        try:
+            plan.provision(events=events, build=request.auto_provision)
+            plan.gate_pi_mutexes()
+        except container.ContainerError as exc:
+            return stop(Check.unchecked(ENV_CHECK, str(exc)))
+        events.note(
+            f"the compile runs in {request.env.name} in a {plan.platform} container"
+            + (" under emulation, slower than on a Linux x86-64 machine" if plan.emulated else "")
+            + (f"; workaround {', '.join(plan.workarounds)}" if plan.workarounds else "")
+        )
+        _add(
+            result.checks,
+            events,
+            Check.passed(
+                ENV_CHECK,
+                f"{env.name} ({env.identity}) ready here; {request.env.name} ({plan.identity}) "
+                f"ready in {plan.image} ({plan.platform}"
+                + (", emulated)" if plan.emulated else ")"),
+            ),
+        )
+    else:
+        _add(result.checks, events, Check.passed(ENV_CHECK, f"{env.name} ({env.identity}) ready"))
 
     staging = request.output_dir / f".vla-npu.partial-{os.getpid()}"
     try:
@@ -348,64 +406,101 @@ def _one(
     events: EventStream,
 ) -> None:
     """Rewrite, compile and publish for one SoC; every outcome is a check on `result`."""
-    work = staging / soc
+    # Absolute: a container starts in its own working folder, where a relative --output-dir
+    # names nothing.
+    work = Path(os.path.abspath(staging / soc))
+    source = Path(os.path.abspath(source))
     work.mkdir()
     script, spec, answer = work / SCRIPT_NAME, work / "spec.json", work / "answer.json"
     script.write_text(COMPILE_SCRIPT, encoding="utf-8")
     record = json.loads((source / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
-    spec.write_text(
-        json.dumps(
-            {
-                "model": str(source / MODEL_FILE),
-                "out": str(work / MODEL_FILE),
-                "work": str(work),
-                "soc": soc,
-                "interface": record["interface"],
-                "square_limit": SQUARE_LIMIT,
-                "mask_fill": MASK_FILL,
-                "probe_inputs": PROBE_INPUTS,
-                "seed": PROBE_SEED,
-                "tolerance": CHANGE_TOLERANCE,
-                "threads": os.cpu_count() or 1,
-                "stamp_bytes": STAMP_BYTES,
-                "system_requirements": list(request.env.system_requirements_on("linux")),
-                "answer": str(answer),
-            }
-        ),
-        encoding="utf-8",
-    )
-    events.note(f"compiling the policy for {soc} in {request.env.name}", soc=soc)
+    base = {
+        "model": str(source / MODEL_FILE),
+        "out": str(work / MODEL_FILE),
+        "work": str(work),
+        "soc": soc,
+        "interface": record["interface"],
+        "square_limit": SQUARE_LIMIT,
+        "mask_fill": MASK_FILL,
+        "probe_inputs": PROBE_INPUTS,
+        "seed": PROBE_SEED,
+        "tolerance": CHANGE_TOLERANCE,
+        # The compile half's CPUs are docker's machine's where it runs in a container.
+        "threads": (result.plan.runtime.cpus if result.plan else os.cpu_count()) or 1,
+        "stamp_bytes": STAMP_BYTES,
+        "system_requirements": list(request.env.system_requirements_on("linux")),
+        "answer": str(answer),
+    }
     name = COMPILE_CHECK.format(soc=soc)
-    started = time.monotonic()
-    try:
-        proc = request.env.run(["python", str(script), str(spec)], timeout=request.timeout_s)
-    except subprocess.TimeoutExpired:
-        _add(result.checks, events, Check.unchecked(name, f"no result within {request.timeout_s}s"))
-        return
-    except OSError as exc:
-        _add(result.checks, events, Check.unchecked(name, f"could not be started: {exc}"))
-        return
-    result.seconds[f"compile_{soc}"] = round(time.monotonic() - started, 3)
-    said = (proc.stderr or "").strip()[-600:] or "no stderr"
-    try:
-        got = json.loads(answer.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        got = None
-    if not isinstance(got, dict):
-        reading = read_returncode(proc.returncode)
-        _add(
-            result.checks,
-            events,
-            Check.unchecked(name, f"{reading.describe('the script')}: {said}"),
+    plan = result.plan
+    # One process here, or the two halves: the rewrites here, the compile in the container.
+    phases = ("all",) if plan is None else ("prepare", "compile")
+    got: dict[str, Any] = {}
+    for phase in phases:
+        spec.write_text(
+            json.dumps({**base, "phase": phase, **({"graph": got["graph"]} if got else {})}),
+            encoding="utf-8",
         )
-        return
-    if got.get("ok") is not True:
-        # `run` and `script` are faults of the run; any other cause is about the graph.
-        cause, reason = str(got.get("cause", "run")), str(got.get("reason", got))
-        where = CHANGE_CHECK.format(soc=soc) if cause == "rewrite" else name
-        verdict = Check.unchecked if cause in ("run", "script") else Check.failed
-        _add(result.checks, events, verdict(where, reason))
-        return
+        answer.unlink(missing_ok=True)
+        where = request.env.name if phase != "prepare" else request.host_env.name
+        events.note(f"compiling the policy for {soc} in {where} ({phase})", soc=soc)
+        started = time.monotonic()
+        argv = ["python", str(script), str(spec)]
+        try:
+            if plan is None:
+                proc = request.env.run(argv, timeout=request.timeout_s)
+            elif phase == "prepare":
+                proc = request.host_env.run(argv, timeout=request.timeout_s)
+            else:
+                proc = plan.entry(
+                    ["run", request.env.name, "--", *argv],
+                    request.timeout_s,
+                    writes=[work],
+                    variables={"LITETUNE_PRELOAD": plan.preload} if plan.preload else None,
+                )
+        except subprocess.TimeoutExpired:
+            _add(
+                result.checks,
+                events,
+                Check.unchecked(name, f"no result within {request.timeout_s}s"),
+            )
+            return
+        except container.ContainerError as exc:
+            _add(result.checks, events, Check.unchecked(name, str(exc)))
+            return
+        except OSError as exc:
+            _add(result.checks, events, Check.unchecked(name, f"could not be started: {exc}"))
+            return
+        key = "compile" if phase != "prepare" else "prepare"
+        result.seconds[f"{key}_{soc}"] = round(time.monotonic() - started, 3)
+        said = (proc.stderr or "").strip()[-600:] or "no stderr"
+        try:
+            answered = json.loads(answer.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            answered = None
+        if not isinstance(answered, dict):
+            reading = read_returncode(proc.returncode)
+            _add(
+                result.checks,
+                events,
+                Check.unchecked(name, f"{reading.describe('the script')} ({phase}): {said}"),
+            )
+            return
+        if answered.get("ok") is not True:
+            # `run` and `script` are faults of the run; any other cause is about the graph.
+            cause, reason = str(answered.get("cause", "run")), str(answered.get("reason", answered))
+            where = CHANGE_CHECK.format(soc=soc) if cause == "rewrite" else name
+            verdict = Check.unchecked if cause in ("run", "script") else Check.failed
+            _add(result.checks, events, verdict(where, reason))
+            return
+        if proc.returncode != 0:
+            break
+        got.update(answered)
+    got.pop("phase", None)
+    got.pop("graph", None)
+    if plan is not None:
+        # What the compile itself had to work round in the container (`GPU_WORKAROUND`).
+        plan.workarounds.extend(w for w in got.get("workarounds", ()) if w not in plan.workarounds)
     missing = [k for k in ANSWER_KEYS if k not in got]
     if proc.returncode != 0 or missing or not (work / MODEL_FILE).is_file():
         _add(
@@ -484,7 +579,8 @@ def _publish(
         "checks": vla_litert._no_local([c.as_dict() for c in result.checks.checks], needles),
         "npu": {"soc": soc, "precision": PRECISION, **result.compiled[soc]},
         "float_export": {k: record.get(k) for k in SOURCE_FACTS},
-        "environment": {"name": request.env.name, "identity": request.env.identity},
+        "environment": result.environment(),
+        **({"container": result.plan.record()} if result.plan is not None else {}),
         "request": {
             "model": shareable_name(request.model),
             "npu": list(request.socs),
@@ -560,6 +656,12 @@ SIGNATURE = "serving_default"
 FLOAT16_MAX = 65504.0
 FLATBUFFER_MAX = 2 ** 31 - 2 ** 26  # flatbuffers stops at 2 GiB; the rest is for what is added
 FLOAT16_SMALL = 2.0 ** -20  # 16 times float16's smallest number above 0
+# apply_plugin_main tries to load LiteRT's GPU accelerators by name from LD_LIBRARY_PATH, and
+# ai-edge-litert 2.4.1's Linux WebGPU one dies with SIGILL as it loads under qemu-x86_64 7.0
+# (2026-12-28, in litetune's container on a Mac). The compile does not use a GPU.
+GPU_LIBRARY = "libLiteRtWebGpuAccelerator.so"
+GPU_WORKAROUND = "gpu-accelerator-hidden"
+WORKAROUNDS = []
 
 
 class Refused(Exception):
@@ -903,14 +1005,37 @@ def sdk_libs():
     return libs
 
 
+def loader_path(path, root):
+    """`path` (ai-edge-litert's folders), less the package's own folder where loading its GPU
+    accelerator from there kills a process (`GPU_WORKAROUND`, recorded); else unchanged."""
+    gpu = os.path.join(root, GPU_LIBRARY)
+    if not os.path.exists(gpu):
+        return path
+    probe = subprocess.run([sys.executable, "-c", "import ctypes, sys; ctypes.CDLL(sys.argv[1])",
+                            gpu], capture_output=True)
+    if probe.returncode >= 0:
+        return path
+    if GPU_WORKAROUND not in WORKAROUNDS:
+        WORKAROUNDS.append(GPU_WORKAROUND)
+    top = os.path.realpath(root)
+    return os.pathsep.join(d for d in path.split(os.pathsep) if d and os.path.realpath(d) != top)
+
+
 def apply_plugin(model, out, soc, log, libs):
     from ai_edge_litert.aot.core import common
     binary = str(common.get_resource(pathlib.Path("tools/apply_plugin_main")))
     plugin = os.path.dirname(str(common.get_resource(
         pathlib.Path("vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so"))))
     env = os.environ.copy()
-    lib = common.construct_ld_library_path()
+    # The package's own folder: tools/apply_plugin_main is one below it.
+    root = str(pathlib.Path(binary).parent.parent)
+    lib = loader_path(common.construct_ld_library_path(), root)
     env["LD_LIBRARY_PATH"] = str(libs) + (os.pathsep + lib if lib else "")
+    # Set by litetune only in an emulated container without PI futexes (`container.PI_WORKAROUND`),
+    # for this process alone.
+    preload = os.environ.get("LITETUNE_PRELOAD")
+    if preload:
+        env["LD_PRELOAD"] = preload
     started = time.time()
     with open(log, "wb") as f:
         code = subprocess.run(
@@ -982,22 +1107,38 @@ def check_compiled(compiled, source, soc, stamp_bytes, stats, system_requirement
     return stamp
 
 
-def main(spec):
-    libs = sdk_libs()
-    rewritten, facts = rewrite(spec)
-    seconds, stats = apply_plugin(rewritten, spec["out"], spec["soc"],
-                                  pathlib.Path(spec["work"]) / "compile.log", libs)
-    stamp = check_compiled(describe(spec["out"]), describe(rewritten), spec["soc"],
-                           spec["stamp_bytes"], stats, spec["system_requirements"])
+def sha256_of(path):
     sha = hashlib.sha256()
-    with open(spec["out"], "rb") as f:
+    with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 22), b""):
             sha.update(block)
+    return sha.hexdigest()
+
+
+def compile_graph(spec, graph, libs):
+    seconds, stats = apply_plugin(graph, spec["out"], spec["soc"],
+                                  pathlib.Path(spec["work"]) / "compile.log", libs)
+    stamp = check_compiled(describe(spec["out"]), describe(graph), spec["soc"],
+                           spec["stamp_bytes"], stats, spec["system_requirements"])
     return {"ok": True, "model": spec["out"], "bytes": os.path.getsize(spec["out"]),
-            "sha256": sha.hexdigest(), "compile_s": round(seconds, 1), "partitions": stats,
-            "stamp": stamp, **facts,
+            "sha256": sha256_of(spec["out"]), "compile_s": round(seconds, 1),
+            "partitions": stats, "stamp": stamp, "workarounds": list(WORKAROUNDS),
             "compiler": {d: importlib.metadata.version(d)
                          for d in ("ai-edge-litert", "ai-edge-litert-sdk-qualcomm")}}
+
+
+def main(spec):
+    # "prepare" and "compile" are the two halves, run in two environments where this host cannot
+    # compile (litetune runs the second in a Linux x86-64 container); "all" is both, here.
+    phase = spec.get("phase", "all")
+    if phase == "compile":
+        return compile_graph(spec, spec["graph"], sdk_libs())
+    libs = sdk_libs() if phase == "all" else None
+    rewritten, facts = rewrite(spec)
+    facts = {**facts, "compiled_from_sha256": sha256_of(rewritten)}
+    if phase == "prepare":
+        return {"ok": True, "phase": "prepare", "graph": str(rewritten), **facts}
+    return {**compile_graph(spec, rewritten, libs), **facts}
 
 
 if __name__ == "__main__":

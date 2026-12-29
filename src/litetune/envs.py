@@ -4194,6 +4194,15 @@ NPU_VLA = StageEnv(
     installed_files_why=_QAIRT_DOWNLOAD,
 )
 
+# The first half of `--npu` for a VLA policy on a host that cannot compile (`vla_npu`, phase
+# "prepare"): the graph rewrites, the recipes and their CPU checks, which need ai-edge-litert's
+# interpreter and schema and nothing of the Qualcomm SDK. NPU_VLA's pins without the SDK; the
+# compile half runs in NPU_VLA in a Linux x86-64 container (`container`).
+NPU_VLA_HOST = StageEnv(
+    name="npu-vla-host",
+    requirements=tuple(r for r in NPU_VLA.requirements if not r.startswith("ai-edge-litert-sdk")),
+)
+
 # The environment `convert` writes an EmbeddingGemma 2 file in (`embedding_export`): the graft,
 # the towers, Google's file fetched, an image checkpoint's splice, and an Intel NPU compile's
 # cut and pack (`npu_intel`). Its own, without EXPORT's litert-torch, because litert-torch
@@ -4656,7 +4665,9 @@ VLA_SIM = StageEnv(
     ),
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
     python_floor=(3, 12),
-    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+    # aarch64: built in a linux/arm64 container on a Mac on 2026-12-28 with these pins, and one
+    # LIBERO episode (libero_spatial task 0) ran there to success.
+    only_on=(wheels.linux_x86_64_or_aarch64, "Linux x86-64 or aarch64"),
 )
 
 # Closed-loop `verify` of a GR00T LiteRT folder in LIBERO: VLA_GROOT's pins with LeRobot's `libero`

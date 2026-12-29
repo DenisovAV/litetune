@@ -65,10 +65,10 @@ Where each stage runs:
 | `convert onnx` | yes | yes | yes | 3.12–3.14 |
 | `verify` of an ONNX folder | yes | yes; `cuda-*` folders refused | yes for `cpu-*` | 3.12–3.14 |
 | a Whisper: `convert litertlm` | x86_64 only | yes | no | 3.12–3.14; run on 3.12 and 3.13 |
-| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` no | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
+| a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` compiles in a Linux x86-64 container where Docker runs | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
 | a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.14; run on 3.12 |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.14; run on 3.12 |
-| a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
+| a robot policy: `verify` in LIBERO's simulator | x86_64 only | SmolVLA where Docker runs: a smoke run of 8 episodes in a Linux container, no gate | no | 3.12–3.13; run on 3.12 |
 
 No stage that builds an environment runs on an Intel Mac, a 32-bit Python or musl
 Linux (Alpine), and on an ARM64 Python on Windows only `towers`, which needs the runtime

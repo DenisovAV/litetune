@@ -3642,3 +3642,148 @@ def test_unmatched_cameras_carry_the_limitations_every_missing_closed_loop_carri
     result = run_vla_verify(request(tree, ok_offline(), sim))
     for text in vla_verify.LIMITATIONS[2:]:
         assert text in result.manifest["limitations"]
+
+
+# -- the closed loop in a container (`litetune.container`) ----------------------------------------
+
+
+def _smoke(reference_finishes: bool = True, candidate_finishes: bool = True):
+    keys = [(s, 0, 0) for s in LIBERO_SUITES]
+    return (
+        episodes({k: reference_finishes for k in keys}),
+        episodes({k: candidate_finishes and k[0] != "libero_10" for k in keys}),
+    )
+
+
+def _in_container(tmp_path: Path, monkeypatch, handler, **overrides: Any):
+    from test_container import FakeDocker
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    fake = FakeDocker()
+    inside = FakeEnv("vla-sim", handler)
+    mounts: list[list[tuple[str, bool]]] = []
+
+    def entry(rest, made):
+        if rest[0] == "provision":
+            answer = {"ready": True, "identity": "simid", "machine": "aarch64", "versions": {}}
+            return subprocess.CompletedProcess(rest, 0, json.dumps(answer), "")
+        assert rest[:3] == ["run", "vla-sim", "--"], rest
+        mounts.append(made["mounts"])
+        return inside.run(rest[3:])
+
+    fake.entry = entry
+    fields = {"sim_env": None, "platform": "darwin", "docker": fake.docker, **overrides}
+    tree = make_tree(tmp_path)
+    return request(tree, ok_offline(), **fields), inside, mounts, fake
+
+
+def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, monkeypatch):
+    req, inside, mounts, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "smoke", closed.get("reason")
+    assert closed["protocol"]["protocol"] == "smoke" and closed["episodes"] == 4
+    assert closed["finished"] == {"reference": 4, "candidate": 3}
+    assert "success" not in closed and "success_drop" not in closed
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert {s["side"] for s in rollouts} == {"reference", "candidate"}
+    for spec in rollouts:
+        assert spec["episodes_per_task"] == 1
+        assert set(spec["tasks_per_suite"].values()) == {1}
+    (gate,) = [g for g in result.manifest["gates"] if g["name"] == "conversion_cost"]
+    assert gate["outcome"] == Outcome.UNCHECKED.value and gate["detail"] == vla_verify.SMOKE_GATE
+    assert vla_verify.SMOKE_LIMITATION in result.manifest["limitations"]
+    assert result.status is Status.UNMEASURED
+    container_record = result.manifest["container"]
+    assert container_record["platform"] == "linux/arm64" and container_record["emulated"] is False
+    lines = "\n".join(vla_verify.summarise(result.manifest))
+    assert "smoke protocol in a linux/arm64 container" in lines
+    assert "libero_10 task 0" in lines and "candidate did not finish" in lines
+    assert "success" not in lines.lower().split("smoke")[1], "never a success rate"
+    assert not any(line.rstrip().endswith("—") for line in lines.splitlines())
+    assert "closed loop: smoke" not in lines, "the smoke lines say it, once"
+    hub, cache = str(tmp_path / "hub"), str(tmp_path / "cache")
+    for one in mounts:
+        written = {f for f, ro in one if not ro}
+        assert hub in written and any(f.startswith(cache) for f in written)
+        assert not any(f == str(Path.home()) for f, _ in one)
+
+
+def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_path, monkeypatch):
+    monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 32)
+    req, inside, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert rollouts and {s["threads"] for s in rollouts} == {6}
+    assert result.manifest["threads"]["closed_loop"] == {"count": 6, "from": "docker info"}
+
+
+def test_a_threshold_cannot_be_applied_to_a_smoke_run(tmp_path, monkeypatch):
+    req, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()), max_conversion_cost=0.1)
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert outcomes(result.manifest)[vla_verify.GATE_CHECK] == Outcome.UNCHECKED.value
+
+
+def test_the_smoke_reference_has_its_own_cache_key(tmp_path, monkeypatch):
+    protocol = {"suites": list(LIBERO_SUITES), "episodes_per_task": 10}
+    listed = vla_verify.LiberoTasks(
+        tasks={s: ((0, "x", 3), (1, "y", 3)) for s in LIBERO_SUITES}, width=48, max_length=48
+    )
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / vla_verify.POLICY_CONFIG).write_text("{}")
+    (policy / vla_verify.POLICY_WEIGHTS).write_bytes(b"w")
+    common = dict(
+        policy=policy,
+        processors=(),
+        listed=listed,
+        listing_versions={},
+        render={},
+        sim_env=FakeEnv("vla-sim", lambda spec: (0, None)),
+        device="cpu",
+        threads_per_child=4,
+        listing_gl={},
+        assets_sha256=None,
+    )
+    full = vla_verify.reference_key_fields(protocol=protocol, **common)
+    assert "name" not in full["protocol"], "the full protocol's key is what it was"
+    smoke = vla_verify.reference_key_fields(
+        protocol={**protocol, "episodes_per_task": 1, "protocol": "smoke"},
+        **{**common, "listed": listed.first(1)},
+    )
+    assert smoke["protocol"]["name"] == "smoke" and smoke != full
+
+
+def test_no_docker_keeps_the_linux_only_reason_and_says_why_there_is_no_container(tmp_path):
+    tree = make_tree(tmp_path)
+    result = run_vla_verify(request(tree, ok_offline(), sim_env=None, platform="darwin"))
+    reason = result.manifest["closed_loop"]["reason"]
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert "Linux only" in reason and "there is no docker command" in reason
+
+
+def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    fake.unshared.add(str(tmp_path / "hub"))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "failed" and "not shared" in closed["reason"]
+    assert result.status is Status.FAILED_HARNESS
+
+
+def test_the_smoke_protocol_counts_its_own_episodes():
+    keys = {(s, 0, 0, SEED) for s in LIBERO_SUITES}
+    report = {
+        "episodes": [
+            {"suite": s, "task_id": 0, "episode_index": 0, "seed": SEED, "success": True}
+            for s in LIBERO_SUITES
+        ]
+    }
+    per_suite = vla_verify.SMOKE_PROTOCOL.per_suite
+    assert vla_verify.protocol_problem(report, "reference", keys, per_suite) is None
+    assert "not 400" in str(vla_verify.protocol_problem(report, "reference", keys))

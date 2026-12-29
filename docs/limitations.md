@@ -627,7 +627,16 @@ flags, and that bundle runs.
   `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
   LIBERO environment, which is Linux-only; on another host, or for a dataset that is not
-  LIBERO, `verify` reports the offline action difference and ends `unmeasured` (exit 3).
+  LIBERO, `verify` reports the offline action difference and ends `unmeasured` (exit 3). On a
+  Mac where Docker runs, a SmolVLA policy's closed loop runs as a smoke run in a Linux container:
+  task 0 of each suite, one episode per side, which shows the policy runs in the simulator and
+  gates nothing; it also ends `unmeasured`, and `--max-conversion-cost` makes it `failed_harness`.
+- **A container sees only folders Docker shares.** On a Mac, litetune mounts each folder a step
+  reads or writes (the model, the reference, litetune's cache and the Hugging Face cache for the
+  closed loop; the output folder for `--npu`) at its own path, from where a link points, and
+  first checks that a container sees it. Colima shares the home folder by default; a folder
+  elsewhere, or a cache linked to another disk, stops the step with the folder
+  named until it is shared in Docker's settings (Colima: `mounts` in its `colima.yaml`).
   Offline |Δ| has no threshold, so on your own LeRobot dataset that is always the outcome.
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
