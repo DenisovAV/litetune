@@ -1,0 +1,342 @@
+"""Whisper's int4 QAT (`stt_litert.TUNE_SOURCE`'s `qat_int4`) on a small random Whisper, with torch
+on the CPU.
+
+`test_stt_litert` fakes the export script's answer and runs its torch-free parts. Here the parts
+that compute run: the grid QAT trains through against the converter's own rounding
+(`gptq_core.rtn`), the int8 inputs against XNNPACK's dynamic int8 written out apart from them, the
+step QAT keeps, its stop, and the weights it leaves behind. They skip without torch and
+transformers; the CI job `int4-tuning-on-small-models` runs them, and a skip there fails it.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.util
+import sys
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from litetune import int4_gptq, stt_litert
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+np = pytest.importorskip("numpy")
+
+
+@pytest.fixture
+def script(tmp_path, monkeypatch):
+    folder = tmp_path / "script"
+    folder.mkdir()
+    path = folder / stt_litert.SCRIPT_NAME
+    path.write_text(stt_litert._EXPORT_SCRIPT.split("\nmain()\n")[0], encoding="utf-8")
+    (folder / int4_gptq.CORE_FILE.name).write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    monkeypatch.delitem(sys.modules, "gptq_core", raising=False)
+    namespace: dict[str, Any] = {"__name__": "stt_export_script", "__file__": str(path)}
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)  # noqa: S102
+    return namespace
+
+
+@pytest.fixture
+def core(script):
+    # The gptq_core the script imports, from the script's own folder.
+    path = Path(script["__file__"]).with_name(int4_gptq.CORE_FILE.name)
+    spec = importlib.util.spec_from_file_location("gptq_core", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# -- the grid and the inputs ----------------------------------------------------------------------
+
+
+def test_fake_int4_is_the_converters_grid_and_passes_the_gradient(script, core):
+    torch.manual_seed(0)
+    w = torch.randn(6, 96)
+    w[0, :32] = 0.0  # a block of zeros
+    w[1, 32:64] *= 1e-12  # a block whose scale is under float16's least value
+    w[2, 64:96] = torch.linspace(-7, 7, 32)  # integers on the grid, ties included
+    w.requires_grad_(True)
+    got = script["fake_int4"](torch, core, w)
+    q, s = core.rtn(w.detach().numpy(), clip=False)
+    np.testing.assert_array_equal(got.detach().numpy(), core.dequantize(q, s))
+    upstream = torch.randn(6, 96)
+    (got * upstream).sum().backward()
+    torch.testing.assert_close(w.grad, upstream, rtol=0, atol=0)
+
+
+def _xnnpack_int8(x: Any, axis: Any) -> Any:
+    """XNNPACK's dynamic int8 (`xnn_qd8_asymmetric_quantization_params`): the range with 0 in it
+    over 255 levels, the zero point rounded and clamped."""
+    lo = np.minimum(x.min(axis, keepdims=True), 0)
+    hi = np.maximum(x.max(axis, keepdims=True), 0)
+    scale = (hi - lo) / 255
+    zero = np.clip(np.rint(-128 - lo / scale), -128, 127)
+    return (np.clip(np.rint(x / scale) + zero, -128, 127) - zero) * scale
+
+
+@pytest.mark.parametrize("per_row", [True, False])
+def test_an_input_goes_through_int8_as_xnnpack_computes_it(script, per_row):
+    torch.manual_seed(1)
+    x = torch.randn(2, 5, 64) * 3
+    x[0, 0] = torch.rand(64) + 0.5  # a row of positive values only: the range is widened to 0
+    x.requires_grad_(True)
+    got = script["int8_input"](torch, x, per_row)
+    axis = -1 if per_row else (1, 2)
+    expected = _xnnpack_int8(x.detach().double().numpy(), axis)
+    np.testing.assert_allclose(got.detach().numpy(), expected, rtol=0, atol=1e-5)
+    upstream = torch.randn(2, 5, 64)
+    (got * upstream).sum().backward()
+    torch.testing.assert_close(x.grad, upstream, rtol=0, atol=0)
+
+
+# -- QAT on a small random Whisper ----------------------------------------------------------------
+
+
+class _Tokenizer:
+    """The two calls the script makes: a special token's id and a transcript's ids."""
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return 1 if token == "<|endoftext|>" else 2 + sum(map(ord, token)) % 10
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [12 + ord(c) % 80 for c in text][:12]
+
+
+def _clips(tmp_path: Path, count: int) -> list[dict[str, Any]]:
+    rng = np.random.default_rng(0)
+    clips = []
+    for i in range(count):
+        path = tmp_path / "audio" / f"{i}.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as clip:
+            clip.setnchannels(1)
+            clip.setsampwidth(2)
+            clip.setframerate(16000)
+            clip.writeframes((rng.normal(0, 3000, 8000)).astype("<i2").tobytes())
+        clips.append(
+            {
+                "audio": str(path),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "completion": f"habari ya {i} asubuhi",
+                "language": "sw",
+            }
+        )
+    return clips
+
+
+def _whisper(script):
+    torch.manual_seed(0)
+    config = transformers.WhisperConfig(
+        vocab_size=96,
+        d_model=64,
+        encoder_layers=1,
+        decoder_layers=1,
+        encoder_attention_heads=2,
+        decoder_attention_heads=2,
+        encoder_ffn_dim=128,
+        decoder_ffn_dim=128,
+        num_mel_bins=80,
+        max_source_positions=1500,
+        max_target_positions=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=1,
+        decoder_start_token_id=1,
+    )
+    model = transformers.WhisperForConditionalGeneration(config).eval()
+    enc, dec = script["wrappers"](model)
+    script["fold_norms"](torch, enc, dec)
+    linears = script["all_linears"](torch, enc, dec)
+    int4 = {n: m for n, m in linears.items() if n not in script["int8_names"](linears)}
+    return enc, dec, copy.deepcopy(dec).eval(), linears, int4
+
+
+QAT = {
+    "lr": 1e-3,
+    "batch": 4,
+    "ce": 0.2,
+    "check_every": 1,
+    "patience": 100,
+    "epochs": 2,
+    "min_train_rows": 4,
+    "seed": 3,
+}
+
+
+def _qat(script, core, tmp_path, train: int, choose: int, model: Any = None, **settings: Any):
+    enc, dec, teacher, linears, int4 = model or _whisper(script)
+    floats = {n: m.weight.detach().clone() for n, m in int4.items()}
+    clips = _clips(tmp_path, train + choose)
+    tuning = {"min_choose_rows": 2, "train": clips[:train], "choose": clips[train:]}
+    processor = SimpleProcessor()
+    grids, report = script["qat_int4"](
+        torch, core, enc, dec, teacher, processor, _Tokenizer(), linears, int4, tuning,
+        {**QAT, **settings}, "sw", lambda r: None,
+    )  # fmt: skip
+    return grids, report, dec, int4, floats
+
+
+class SimpleProcessor:
+    feature_extractor = transformers.WhisperFeatureExtractor()
+
+
+def _grids_of(core, int4) -> dict[str, Any]:
+    out = {}
+    for n, m in int4.items():
+        w = m.weight.detach().float().numpy()
+        q, s = core.rtn(w, clip=False)
+        out[n] = (core.make_recoverable(q, s, w)[0], s)
+    return out
+
+
+def test_qat_keeps_the_step_of_the_lowest_held_back_kl_and_its_grid(script, core, tmp_path):
+    model = _whisper(script)
+    grids, report, dec, int4, floats = _qat(script, core, tmp_path, 8, 2, model, lr=1e-4, ce=0.0)
+    steps, kls = zip(*report["history"], strict=True)
+    assert steps == tuple(range(len(steps)))  # a check after every step, step 0 included
+    assert report["kl_kept"] == min(kls) < report["kl_before"] == kls[0]
+    # The lowest is not the last check: the weights kept are that step's, not the last ones.
+    assert 0 < report["step_kept"] == steps[kls.index(min(kls))] < steps[-1]
+    again = _qat(script, core, tmp_path, 8, 2, model, lr=0.0, patience=1)[1]
+    assert again["kl_before"] == pytest.approx(report["kl_kept"], rel=1e-5)
+    assert report["trained"] is True and report["stopped"] == "epochs"
+    assert report["steps"] == 2 * (8 // QAT["batch"])  # two epochs of two batches
+    # The grids are the converter's rounding of the weights left in the modules, which moved.
+    for n, (q, s) in _grids_of(core, int4).items():
+        np.testing.assert_array_equal(grids[n][0], q)
+        np.testing.assert_array_equal(grids[n][1], s)
+    assert any(not torch.equal(int4[n].weight, floats[n]) for n in int4)
+    # The table and the projection are one tensor again, a parameter that trains no more.
+    assert dec.d.embed_tokens.weight is dec.proj.weight
+    assert not dec.proj.weight.requires_grad
+    assert all(not m.bias.requires_grad for m in int4.values() if m.bias is not None)
+
+
+def test_qat_stops_after_patience_checks_without_a_lower_kl(script, core, tmp_path):
+    grids, report, dec, int4, floats = _qat(
+        script, core, tmp_path, 8, 2, lr=0.0, patience=2, epochs=5
+    )
+    # The learning rate is 0: no check is lower than step 0, and the third check is not reached.
+    assert report["stopped"] == "patience" and report["steps"] == 2
+    assert report["step_kept"] == 0 and report["trained"] is False
+    assert report["kl_kept"] == report["kl_before"]
+    assert report["reason"] == "no check brought the held-back KL below the untrained grid's"
+    for n in int4:
+        torch.testing.assert_close(int4[n].weight, floats[n], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("train", "choose"), [(3, 2), (8, 1)])
+def test_qat_declines_too_few_clips_and_rounds_the_float_weights(
+    script, core, tmp_path, train, choose
+):
+    grids, report, dec, int4, floats = _qat(script, core, tmp_path, train, choose)
+    assert report["trained"] is False
+    assert report["reason"] == (
+        f"{train} clips to train on and {choose} to choose the step by; QAT takes at least "
+        f"{QAT['min_train_rows']} and 2"
+    )
+    for n, (q, s) in _grids_of(core, int4).items():
+        torch.testing.assert_close(int4[n].weight, floats[n], rtol=0, atol=0)
+        np.testing.assert_array_equal(grids[n][0], q)
+        np.testing.assert_array_equal(grids[n][1], s)
+
+
+def test_tuned_grids_runs_qat_then_the_tuning_and_leaves_the_model_on_the_cpu(
+    script, core, tmp_path
+):
+    torch.manual_seed(0)
+    enc, dec, _, _, _ = _whisper(script)
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[2, 1e-3]],
+        "check_every": 1,
+        "min_gain": 0.0,
+        "fit": clips[:8],
+        "choose": clips[8:],
+        "qat": QAT,
+    }
+    seen: list[str] = []
+    # tuned_grids folds the norms again: folded already, they are left as they are.
+    linears, int4, grids, found = script["tuned_grids"](
+        torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+        lambda key, report: seen.append(key),
+    )  # fmt: skip
+    assert found["device"] == script["training_device"](torch)
+    assert found["clips"] == 8 and found["weights"] == len(grids) == len(int4)
+    assert found["qat"]["train_rows"] == 8 and found["tuning"]["fit_rows"] == 8
+    # QAT's teacher is the float model: its first KL is the one QAT alone measures.
+    alone = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]
+    assert found["qat"]["kl_before"] == pytest.approx(alone["kl_before"], rel=1e-5)
+    assert seen[0] == "qat" and seen[-1] == "tuning"
+    assert dec.proj.weight.device.type == "cpu"
+    assert dec.d.embed_tokens.weight is dec.proj.weight
+
+
+@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "int8_rows"])
+def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_path, identity):
+    # QAT's KL is measured through the weights' int4 grid, the int8 inputs and the encoder's int8
+    # weights: each taken away gives another KL.
+    real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    keep = {
+        "fake_int4": lambda torch, core, w: w,
+        "int8_input": lambda torch, x, per_row=True: x,
+        "int8_rows": lambda w: w,
+    }[identity]
+    script[identity] = keep
+    other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    assert other != pytest.approx(real, rel=1e-5)
+
+
+def test_qat_trains_the_biases_and_its_loss_takes_the_cross_entropy(script, core, tmp_path):
+    model = _whisper(script)
+    biases = {n: m.bias.detach().clone() for n, m in model[4].items() if m.bias is not None}
+    without = _qat(script, core, tmp_path, 8, 2, model, lr=1e-4, ce=0.0)[1]
+    assert without["trained"] is True
+    assert any(not torch.equal(model[4][n].bias, b) for n, b in biases.items())
+    with_ce = _qat(script, core, tmp_path, 8, 2, None, lr=1e-4, ce=0.2)[1]
+    assert with_ce["history"][1][1] != pytest.approx(without["history"][1][1], rel=1e-4)
+
+
+def test_qat_takes_exactly_its_least_counts_of_clips(script, core, tmp_path):
+    report = _qat(script, core, tmp_path, QAT["min_train_rows"], 2, lr=1e-4, epochs=1)[1]
+    assert "reason" not in report or report["trained"] is False
+    assert report["steps"] == 1 and len(report["history"]) == 2
+
+
+def test_the_grids_give_back_a_block_the_readback_would_lose(script, core, tmp_path):
+    model = _whisper(script)
+    with torch.no_grad():
+        # Codes 7, 5, 2 and 0: no gap of one step, so the readback would take a scale of two.
+        model[4]["proj_out"].weight[0, :32] = 0.0
+        model[4]["proj_out"].weight[0, :3] = torch.tensor([0.7, 0.5, 0.2])
+    grids, report = _qat(script, core, tmp_path, 3, 2, model)[:2]
+    assert report["blocks_made_recoverable"] >= 1
+    assert core.readable(*grids["proj_out"]).all()
+
+
+def test_a_lower_kl_starts_the_patience_again(script, core, tmp_path):
+    # At this rate the KL goes up at the first check and the fourth, each time followed by a
+    # lower one: two checks without a lower one never come in a row, so all 8 steps run.
+    report = _qat(script, core, tmp_path, 8, 2, lr=1.5e-4, ce=0.0, epochs=4, patience=2)[1]
+    kls = [k for _, k in report["history"]]
+    assert kls[1] > kls[0] and kls[4] > min(kls[:4])
+    assert report["stopped"] == "epochs" and report["steps"] == 8
+    assert report["step_kept"] == kls.index(min(kls))
+
+
+def test_the_encoders_states_qat_trains_on_have_int8_inputs(script, core, tmp_path):
+    # The convolutions' inputs are int8 only in the encoder, whose states are computed once.
+    real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    rows = script["int8_input"]
+    script["int8_input"] = lambda torch, x, per_row=True: rows(torch, x, per_row) if per_row else x
+    other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    assert other != pytest.approx(real, rel=1e-5)

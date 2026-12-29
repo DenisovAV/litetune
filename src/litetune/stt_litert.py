@@ -609,6 +609,7 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
                                                     tuning["min_choose_rows"]))
         return grids, report
     started = time.time()
+    dev = dec.proj.weight.device
     for p in list(teacher.parameters()) + list(dec.parameters()) + list(enc.parameters()):
         p.requires_grad_(False)
 
@@ -617,7 +618,7 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         window = np.zeros(WINDOW, np.float32)
         window[: len(samples)] = samples
         return torch.from_numpy(processor.feature_extractor(
-            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features)
+            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features).to(dev)
 
     def ids_of(clip):
         lang = clip.get("language") or language
@@ -628,16 +629,16 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
 
     clips = list(fit_clips) + list(choose_clips)
     with torch.no_grad():
-        float_hidden = [enc(mel_of(c)).half() for c in clips]
+        float_hidden = [enc(mel_of(c)).half().cpu() for c in clips]
         # The encoder as the file computes it: its fully connected weights and its convolutions
         # int8 channelwise.
         quantized = [m for n, m in linears.items() if n.startswith("encoder.")]
         quantized += [enc.e.conv1, enc.e.conv2]
         kept = [m.weight.detach().clone() for m in quantized]
         for m in quantized:
-            w = m.weight.detach().float().numpy()
+            w = m.weight.detach().float().cpu().numpy()
             m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
-        int8_hidden = [enc(mel_of(c)).half() for c in clips]
+        int8_hidden = [enc(mel_of(c)).half().cpu() for c in clips]
         for m, w in zip(quantized, kept):
             m.weight.copy_(w)
     rows = [{"float": f, "int8": q, "ids": ids_of(c)[0], "start": ids_of(c)[1]}
@@ -645,8 +646,8 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
     fit, choose = rows[: len(fit_clips)], rows[len(fit_clips):]
     report["rows_seconds"] = time.time() - started
 
-    integers = {n: torch.from_numpy(q.astype(np.float32)) for n, (q, _) in grids.items()}
-    scales = {n: torch.from_numpy(s) for n, (_, s) in grids.items()}
+    integers = {n: torch.from_numpy(q.astype(np.float32)).to(dev) for n, (q, _) in grids.items()}
+    scales = {n: torch.from_numpy(s).to(dev) for n, (_, s) in grids.items()}
     gains = {n: torch.nn.Parameter(torch.ones_like(s)) for n, s in scales.items()}
     biases = [linears[n].bias for n in grids if linears[n].bias is not None]
     for b in biases:
@@ -665,10 +666,11 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
     def kl_of(batch):
         total, count = 0.0, 0
         for r in batch:
-            mask = causal(torch, r["ids"].shape[1])
+            ids = r["ids"].to(dev)
+            mask = causal(torch, ids.shape[1]).to(dev)
             with torch.no_grad():
-                t = teacher(r["float"].float(), r["ids"], mask)[0, r["start"]:]
-            s = dec(r["int8"].float(), r["ids"], mask)[0, r["start"]:]
+                t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
+            s = dec(r["int8"].to(dev).float(), ids, mask)[0, r["start"]:]
             total = total + F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1),
                                      log_target=True, reduction="sum")
             count += s.shape[0]
@@ -727,12 +729,22 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         return grids, report
     tuned, repaired = {}, 0
     for n, (q, s) in grids.items():
-        s2 = core.stored_scale((scales[n] * gains[n]).detach().numpy())
+        s2 = core.stored_scale((scales[n] * gains[n]).detach().cpu().numpy())
         q2, changed = core.make_recoverable(q, s2, None)
         repaired += changed
         tuned[n] = (q2, s2.astype(np.float32))
     report["blocks_made_recoverable"] = repaired
     return tuned, report
+
+
+def training_device(torch):
+    """Where QAT and the tuning run: a CUDA GPU, else the Mac's GPU (mps), else the CPU. The file
+    is exported and quantized on the CPU either way."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
 
 
 def fake_int4(torch, core, w):
@@ -777,7 +789,7 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     def grids_of():
         out, repaired = {}, 0
         for n, m in int4.items():
-            w = m.weight.detach().float().numpy()
+            w = m.weight.detach().float().cpu().numpy()
             q, s = core.rtn(w, clip=False)
             q, changed = core.make_recoverable(q, s, w)
             repaired += changed
@@ -791,6 +803,7 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
                                            qat["min_train_rows"], tuning["min_choose_rows"]))
         return grids_of(), report
     started = time.time()
+    dev = dec.proj.weight.device
     for p in list(teacher.parameters()) + list(dec.parameters()) + list(enc.parameters()):
         p.requires_grad_(False)
     act = {"on": False}
@@ -812,16 +825,16 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
         window = np.zeros(WINDOW, np.float32)
         window[: len(samples)] = samples
         mel = torch.from_numpy(processor.feature_extractor(
-            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features)
+            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features).to(dev)
         lang = clip.get("language") or language
         prompt = [tok.convert_tokens_to_ids(t.replace("{language}", lang)) for t in PROMPT_TOKENS]
         y = prompt + tok.encode(" " + clip["completion"].strip(), add_special_tokens=False)
         y = y[: MAX_TOKENS - 1] + [end]
         with torch.no_grad():
             act["on"] = False
-            float_hidden = enc(mel).half()
+            float_hidden = enc(mel).half().cpu()
             act["on"] = True
-            int8_hidden = enc(mel).half()
+            int8_hidden = enc(mel).half().cpu()
         return {"float": float_hidden, "int8": int8_hidden, "ids": torch.tensor([y[:-1]]),
                 "labels": torch.tensor(y[1:]), "start": len(prompt) - 1}
 
@@ -831,7 +844,7 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     kept = [m.weight.detach().clone() for m in quantized]
     with torch.no_grad():
         for m in quantized:
-            w = m.weight.detach().float().numpy()
+            w = m.weight.detach().float().cpu().numpy()
             m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
     train = [row_of(c) for c in train_clips]
     choose = [row_of(c) for c in choose_clips]
@@ -856,16 +869,18 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     def loss_of(batch, ce):
         total, count = 0.0, 0
         for r in batch:
-            mask = causal(torch, r["ids"].shape[1])
+            ids = r["ids"].to(dev)
+            mask = causal(torch, ids.shape[1]).to(dev)
             with torch.no_grad():
                 act["on"] = False
-                t = teacher(r["float"].float(), r["ids"], mask)[0, r["start"]:]
+                t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
             act["on"] = True
-            s = dec(r["int8"].float(), r["ids"], mask)[0, r["start"]:]
+            s = dec(r["int8"].to(dev).float(), ids, mask)[0, r["start"]:]
             total = total + F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1),
                                      log_target=True, reduction="sum")
             if ce:
-                total = total + ce * F.cross_entropy(s, r["labels"][r["start"]:], reduction="sum")
+                labels = r["labels"][r["start"]:].to(dev)
+                total = total + ce * F.cross_entropy(s, labels, reduction="sum")
             count += s.shape[0]
         return total / count
 
@@ -943,7 +958,10 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     teacher = copy.deepcopy(dec).eval()
     linears = all_linears(torch, enc, dec)
     int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
-    found = {"clips": len(calibration)}
+    device = training_device(torch)
+    found = {"clips": len(calibration), "device": device}
+    for m in (enc, dec, teacher):
+        m.to(device)
     grids, found["qat"] = qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4,
                                    {**tuning, "train": calibration}, tuning["qat"], language,
                                    lambda report: progress("qat", report))
@@ -952,6 +970,8 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     grids, found["tuning"] = tune_int4(torch, core, enc, dec, teacher, processor, tok, linears,
                                        grids, tuning, language,
                                        lambda report: progress("tuning", report))
+    for m in (enc, dec):
+        m.to("cpu")
     return linears, int4, grids, found
 
 '''

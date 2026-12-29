@@ -619,3 +619,27 @@ def test_the_script_is_handed_the_tunings_settings_and_its_clips(toolchain, tmp_
     assert {k: tuning[k] for k in settings} == settings
     assert set(tuning) == {*settings, "fit", "choose", "qat"}
     assert tuning["qat"] == stt_litert.QAT
+
+
+@pytest.mark.parametrize(
+    ("cuda", "mps", "device"),
+    [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu"), (False, None, "cpu")],
+)
+def test_qat_and_the_tuning_run_on_a_gpu_when_there_is_one(cuda, mps, device):
+    backends = (
+        SimpleNamespace()
+        if mps is None
+        else SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps))
+    )
+    torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: cuda), backends=backends)
+    assert _script_scope()["training_device"](torch) == device
+
+
+def test_the_script_names_its_int4_method_as_the_check_reads_it():
+    # The check takes "qat" for weights the script trained and wrote; any other name for the
+    # rounding the quantizer does by itself.
+    assert (
+        'info = {"method": "round_to_nearest" if not spec.get("calibration") else "qat",'
+        in stt_litert._EXPORT_SCRIPT
+    )
+    assert stt_litert._int4_check({"method": "qat", "match": {}}).outcome is Outcome.UNCHECKED
