@@ -1107,14 +1107,18 @@ class DiskFeeds:
     the graphs run, and a held-out set of a thousand chunks would otherwise hold their images,
     about 1.8 MB a chunk, beside the float policy. A sequence of the same tuples, read back."""
 
-    def __init__(self, at, np):
-        self.at, self.np, self.count = Path(at), np, 0
+    def __init__(self, at, np, expected):
+        self.at, self.np, self.count, self.expected = Path(at), np, 0, expected
 
     def append(self, feeds):
         images, keeps, tokens, masks, noise = feeds
         arrays = {f"image{k}": image for k, image in enumerate(images)}
-        self.np.savez(self.at / f"{self.count}.npz", keeps=self.np.asarray(keeps, bool),
-                      tokens=tokens, masks=masks, noise=noise, **arrays)
+        path = self.at / f"{self.count}.npz"
+        self.np.savez(path, keeps=self.np.asarray(keeps, bool), tokens=tokens, masks=masks,
+                      noise=noise, **arrays)
+        if self.count == 0:
+            # The first sample's bytes for each of the rest (`stage_room`), before they are kept.
+            stage_room(self.at, path.stat().st_size * (self.expected - 1), "reference")
         self.count += 1
 
     def __len__(self):
@@ -1204,7 +1208,7 @@ def run(spec):
     original = modeling_pi05.PI05Pytorch.sample_actions
     # In the host's work directory for this run (`stage_dir`), which it removes on every exit.
     kept = Path(tempfile.mkdtemp(prefix="pi05-feeds-", dir=spec["stage_dir"]))
-    feeds = DiskFeeds(kept, np)
+    feeds = DiskFeeds(kept, np, len(rows))
     record = pi05_record(candidate, feeds)
     modeling_pi05.PI05Pytorch.sample_actions = original
     tokens = {}

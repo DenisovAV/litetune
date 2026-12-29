@@ -3660,7 +3660,7 @@ def test_offline_verify_keeps_what_the_graphs_are_given_on_disk(tmp_path):
     # The references for every sample come first; their feeds wait on disk, not beside the policy.
     ns: dict[str, Any] = {"__name__": "pi05_offline_test"}
     exec(compile(vla_pi05_verify.OFFLINE_SCRIPT, "<pi05-offline>", "exec"), ns)
-    feeds = ns["DiskFeeds"](tmp_path, np)
+    feeds = ns["DiskFeeds"](tmp_path, np, 3)
     rng = np.random.default_rng(0)
     given = []
     for _ in range(3):
@@ -3683,3 +3683,38 @@ def test_offline_verify_keeps_what_the_graphs_are_given_on_disk(tmp_path):
     assert feeds[-1][4].shape == (1, 4, 6)
     with pytest.raises(IndexError):
         feeds[3]
+
+
+def test_offline_verify_checks_the_disk_before_it_keeps_the_feeds(tmp_path, monkeypatch):
+    import shutil
+
+    ns: dict[str, Any] = {"__name__": "pi05_offline_test"}
+    exec(compile(vla_pi05_verify.OFFLINE_SCRIPT, "<pi05-offline>", "exec"), ns)
+    usage = types.SimpleNamespace(total=10**12, used=0, free=1000)
+    monkeypatch.setattr(shutil, "disk_usage", lambda at: usage)
+    feeds = ns["DiskFeeds"](tmp_path, np, 10**6)
+    one = (
+        [np.zeros((1, 3, 8, 8), np.float32)],
+        [True],
+        np.zeros((1, 5), np.int64),
+        np.ones((1, 5), bool),
+        np.zeros((1, 4, 6), np.float32),
+    )
+    with pytest.raises(RuntimeError, match="the reference stage keeps"):
+        feeds.append(one)
+
+
+def test_the_hosts_memory_reads_where_os_sysconf_is_missing(monkeypatch):
+    # Windows has no os.sysconf: the host's copy of the script's memory_bytes still runs there.
+    monkeypatch.delattr(os, "sysconf")
+    found = vla_verify.memory_bytes()
+    assert found is None or found > 0
+
+
+def test_policy_parameters_counts_the_lm_head_copy_under_openpis_names(tmp_path):
+    head = "paligemma_with_expert.paligemma.lm_head.weight"
+    for name, prefix in (("lerobot", "model."), ("openpi", "")):
+        weights = tmp_path / f"{name}.safetensors"
+        weights.write_bytes(safetensors_bytes({prefix + head: [5, 2], prefix + "x": [12]}))
+        # 10 + 12 elements, and the lm_head's 10 again: LeRobot copies it under either name.
+        assert vla_pi05_verify.policy_parameters(weights) == 32

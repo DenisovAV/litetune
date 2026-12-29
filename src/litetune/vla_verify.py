@@ -4749,7 +4749,7 @@ def memory_bytes() -> int | None:
     import ast
 
     tree = ast.parse(_CLOSED_LOOP_SOURCE)
-    wanted = {"CGROUP_MEMORY_LIMITS", "cgroup_limit_files", "memory_bytes"}
+    wanted = {"CGROUP_MEMORY_LIMITS", "cgroup_limit_files", "windows_memory_bytes", "memory_bytes"}
     nodes: list[ast.stmt] = [
         n
         for n in tree.body
@@ -4761,7 +4761,7 @@ def memory_bytes() -> int | None:
     ]
     if len(nodes) != len(wanted):
         raise RuntimeError("the closed-loop script no longer defines memory_bytes as it did")
-    names: dict[str, Any] = {"os": _os}
+    names: dict[str, Any] = {"os": _os, "sys": sys}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "<memory_bytes>", "exec"), names)
     found = names["memory_bytes"]()
     return int(found) if found is not None else None
