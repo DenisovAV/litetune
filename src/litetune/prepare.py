@@ -2431,7 +2431,7 @@ LLM_AUDIO_READ = (
 
 def llm_audio_read(model: str) -> str:
     """The limitation an audio split's report says the `audio` fields became, for `model`'s
-    spec: Gemma 4 E2B's since 0.10.5, the others' since the release after 0.13.2."""
+    spec: Gemma 4 E2B's since 0.10.5, the others' since 0.13.3."""
     if model.casefold() == AUDIO_MODEL.casefold():
         return LLM_AUDIO_READ
     if model.casefold() == "nvidia/nvidia-nemotron-3.5-bolt-e2b-bf16":

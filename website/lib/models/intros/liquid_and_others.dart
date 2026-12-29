@@ -330,7 +330,10 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
       (
         text:
             "Fine-tuned with LoRA on the single-call rows of google/mobile-actions and asked through LiteRT-LM's tool path, the float model scored 0.9125 exact match on 640 held-out calls.",
-        sources: ["lfm2-and-lfm25-through-the-runtimes-tool-path"],
+        sources: [
+          "lfm2-and-lfm25-through-the-runtimes-tool-path",
+          "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+        ],
         rows: [
           (
             runtime: "LiteRT-LM 0.20.0, CPU",
@@ -363,6 +366,33 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             cost: "+0.0656 ±0.0225",
             verdict: CostVerdict.loss,
             source: "lfm2-and-lfm25-through-the-runtimes-tool-path",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "fp32",
+            float: "0.9125",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int8",
+            float: "0.9125",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4",
+            float: "0.9125",
+            cost: "+0.0094 ±0.0123",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
           ),
         ],
       ),
@@ -621,7 +651,10 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
       (
         text:
             "Fine-tuned with LoRA on the single-call rows of google/mobile-actions and asked through LiteRT-LM's tool path, the float model scored 0.9297 exact match on 640 held-out calls.",
-        sources: ["lfm2-and-lfm25-through-the-runtimes-tool-path"],
+        sources: [
+          "lfm2-and-lfm25-through-the-runtimes-tool-path",
+          "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+        ],
         rows: [
           (
             runtime: "LiteRT-LM 0.20.0, CPU",
@@ -654,6 +687,33 @@ const Map<String, ModelIntro> kLiquidAndOtherIntros = {
             cost: "+0.0063 ±0.0087",
             verdict: CostVerdict.noise,
             source: "lfm2-and-lfm25-through-the-runtimes-tool-path",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "fp32",
+            float: "0.9297",
+            cost: "0.0000 ±0.0047",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int8",
+            float: "0.9297",
+            cost: "+0.0016 ±0.0047",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI 0.20.0, Linux x86-64 CPU",
+            precision: "int4",
+            float: "0.9297",
+            cost: "−0.0016 ±0.0081",
+            verdict: CostVerdict.noise,
+            source:
+                "minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders",
           ),
         ],
       ),

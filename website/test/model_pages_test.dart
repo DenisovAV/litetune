@@ -296,7 +296,15 @@ void main() {
       for (final entry in kModelPages.where((e) => e.tab == ModelsTab.llm)) {
         final text = _text(ModelPage.sections(entry.run, measurements).body);
         final description = modelPageDescription(entry);
-        if (modelTask(entry.run).contains('bean leaves')) {
+        if (modelTask(entry.run).contains('Speech Commands')) {
+          // Text, pictures and clips: each task on the page, and no count in
+          // the description, which three counts would not fit.
+          for (final task in ['banking77', 'beans', 'Speech Commands']) {
+            expect(text, contains(task), reason: entry.run.name);
+          }
+          expect(description, isNot(contains('held-out')));
+          continue;
+        } else if (modelTask(entry.run).contains('bean leaves')) {
           expect(text, contains('beans'), reason: entry.run.name);
         } else if (modelTask(entry.run).contains('banking77')) {
           // By name, or by the split the second family's banking77 run made.
