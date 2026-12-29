@@ -23,17 +23,22 @@ itself; where none answers, the stage refuses as it always did. There is no flag
   folder used up macOS's vnodes and took a machine down (2026-11-17).
 - **Folders**: a step names what it reads (mounted read-only) and what it writes; nothing else is
   mounted, each at its own absolute path, so arguments and spec files need no rewriting.
-  `checked_mounts` refuses `/`, the home folder itself, the environment cache and anything holding
-  it, and a path that is a link to another (`/tmp` on macOS is `/private/tmp`). Before each step a
-  probe container reads a nonce litetune wrote in every folder and writes one back into every
-  folder it writes: Docker creates an empty folder in its VM for a path the VM does not share, and
-  a step would then "pass" with its output left in the VM.
+  A file is mounted as itself, a folder whole. `checked_mounts` refuses `/`, the home folder
+  itself, the environment cache and anything holding it, and a path with a comma (`--mount` splits
+  on them); a path reached through a link is mounted from where it is, at the path the step was
+  given (`/tmp` on macOS is `/private/tmp`). Before each step a probe container reads a nonce
+  litetune wrote in every folder it can write and writes one back into every folder the step
+  writes: Docker on macOS sees only the folders its VM shares, and a step whose output stayed in
+  the VM would otherwise "pass".
 - **Lifetime**: `docker create` (the id comes back at once; a random name; labels with litetune's
   pid and start time), then `docker start -a`, then `docker rm -f` by id whatever happened. Ending
-  the client does not end a container, so litetune also keeps a heartbeat file in the step's first
-  written folder, and the entry inside stops the step when it has not changed for
-  `HEARTBEAT_STALE_S`: a litetune killed outright still ends its container. Containers litetune
-  left behind are reported (`left_behind`), never removed.
+  the client does not end a container, so litetune also keeps a heartbeat file, its name the
+  step's own, in the step's first written folder (a new one under `work_root` for a step that
+  writes none), and the entry inside stops the step when it has not changed for
+  `HEARTBEAT_STALE_S`: a litetune killed outright still ends its container. Containers a litetune
+  that is gone left behind are named before each provisioning (`left_behind`), never removed.
+- **Hosts**: containers are started on a Mac only (`HOST_SYSTEMS`): that is where these steps
+  have run in one.
 
 Emulated x86-64 (qemu-user) before qemu 7.2 has no priority-inheritance futexes; the Qualcomm
 compiler's logger stops on `FUTEX_LOCK_PI` there. The compile step probes for them inside the
@@ -51,6 +56,8 @@ import logging
 import os
 import platform as _platform
 import secrets
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,7 +66,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import IO, Any, Final, Protocol
 
 from litetune import envs, wheels
 
@@ -96,6 +103,15 @@ PI_PROBE: Final = (
     "print('pi-futex', 'ok' if got == 0 else os.strerror(ctypes.get_errno()))\n"
 )
 HEARTBEAT_NAME: Final = ".litetune-heartbeat"
+# Where a step that writes no folder keeps its heartbeat: under litetune's cache, which a shared
+# folder must hold anyway, beside and not inside its environments.
+WORK_FOLDER: Final = "container-work"
+# Where litetune's own package is mounted: the package alone, so the host's other site-packages
+# never shadow the image's.
+PACKAGE_ROOT: Final = "/litetune/pkg"
+# The systems litetune starts containers on: macOS, where these steps have run in one (2026-12-28).
+# A Windows path is no container's, and on Linux the steps run on the host.
+HOST_SYSTEMS: Final = ("darwin",)
 HEARTBEAT_EVERY_S: Final = 10.0
 HEARTBEAT_STALE_S: Final = 90.0
 NONCE_PREFIX: Final = ".litetune-nonce-"
@@ -209,6 +225,22 @@ def _local(endpoint: str) -> bool:
     return endpoint.startswith(("unix://", "npipe://"))
 
 
+def _host_system() -> str:
+    return sys.platform
+
+
+def work_root() -> Path:
+    return envs.litetune_cache_root() / WORK_FOLDER
+
+
+def _signalled(returncode: int) -> int:
+    """A container's exit as the host reads one: 128+n, how the entry inside (`main`) and
+    `--init` report a child that signal n ended, is -n."""
+    if 128 < returncode < 128 + signal.NSIG:
+        return 128 - returncode
+    return returncode
+
+
 def probe_runtime(docker: Docker) -> Runtime | str:
     """The local Docker this host has, or why there is none (a clause)."""
     try:
@@ -255,11 +287,12 @@ def linux_host(arch: str, python: tuple[int, int] = BASE_PYTHON) -> wheels.Host:
 
 
 def builds_on(env: envs.StageEnv, arch: str) -> str | None:
-    """Why `env` is not built in a Linux `arch` container, or None: its own rule (`only_on`),
-    its Python floor, then PyPI's file lists."""
+    """Why `env` is not built in a Linux `arch` container, or None: its own rule (`container_on`,
+    else `only_on`), its Python floor, then PyPI's file lists."""
     host = linux_host(arch)
-    if env.only_on is not None and not env.only_on[0](host):
-        return f"environment {env.name!r} is built on {env.only_on[1]} only"
+    rule = env.container_on or env.only_on
+    if rule is not None and not rule[0](host):
+        return f"environment {env.name!r} is built on {rule[1]} only"
     if host.python < env.lowest_python:
         return f"environment {env.name!r} needs a newer Python than the image's"
     reason = env.unprovisionable(host)
@@ -301,10 +334,10 @@ def image_tag(text: str, arch: str) -> str:
 def checked_mounts(
     reads: Iterable[str | Path], writes: Iterable[str | Path], home: Path | None = None
 ) -> list[tuple[str, bool]]:
-    """`(folder, read_only)` for a step, every folder checked, a folder both read and written
-    mounted once, writable; one reached through a link is mounted from its real path at this
-    one. A written folder that does not exist yet is made. `ValueError` names the first folder
-    that may not be mounted."""
+    """`(path, read_only)` for a step, every path checked, one both read and written mounted
+    once, writable; a file is mounted as itself, and a path reached through a link from its real
+    path at this one. A written folder that does not exist yet is made. `ValueError` names the
+    first path that may not be mounted."""
     home = (home or Path.home()).resolve()
     cache = envs.env_cache_root().resolve()
     found: dict[str, bool] = {}
@@ -315,11 +348,16 @@ def checked_mounts(
                 given.mkdir(parents=True, exist_ok=True)
             elif not given.exists():
                 raise ValueError(f"{given} does not exist, and the step reads it")
-            folder = given if given.is_dir() else given.parent
-            # A folder reached through a link is mounted from where it is (`_create`), at the
-            # path the step was given, and checked as both.
+            # A file is mounted as itself (its folder may be the home folder); a path reached
+            # through a link is mounted from where it is (`_create`), at the path the step was
+            # given, and checked as both.
+            folder = given
             real = folder.resolve()
-            if any(f == f.parent or f == home for f in (folder, real)):
+            if "," in str(folder) or "," in str(real):
+                raise ValueError(
+                    f"{folder} has a comma in its path, which docker's --mount splits on"
+                )
+            if folder.is_dir() and any(f == f.parent or f == home for f in (folder, real)):
                 raise ValueError(f"{folder} is not mounted whole into a container")
             if any(
                 f == cache or cache.is_relative_to(f) or f.is_relative_to(cache)
@@ -406,13 +444,19 @@ class Plan:
 
     # -- docker calls -------------------------------------------------------------------------
 
-    def ensure_image(self, events: Any = None) -> str:
-        """The image, built if this Docker does not have it."""
+    def ensure_image(self, events: Any = None, build: bool = True) -> str:
+        """The image, built if this Docker does not have it (`build`; without it, a
+        `ContainerError` that it is not there)."""
         if self.image is not None:
             return self.image
         tag = image_tag(self.text, self.arch)
         inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag]
         found = self.docker.short(inspect, PROBE_TIMEOUT_S)
+        if (found.returncode != 0 or not found.stdout.strip()) and not build:
+            raise ContainerError(
+                f"the container image {tag} for {self.platform} is not built, and "
+                "--no-provision does not build it"
+            )
         if found.returncode != 0 or not found.stdout.strip():
             if events:
                 events.note(
@@ -454,7 +498,7 @@ class Plan:
         pass_tokens: bool = True,
     ) -> str:
         name = f"litetune-{self.env.name}-{secrets.token_hex(4)}"
-        package = str(Path(__file__).resolve().parent.parent)
+        package = str(Path(__file__).resolve().parent)
         argv = [
             DOCKER,
             "create",
@@ -474,7 +518,7 @@ class Plan:
             "-v",
             f"{self.home_volume}:{HOME}",
             "--mount",
-            f"type=bind,src={package},dst={package},readonly",
+            f"type=bind,src={package},dst={PACKAGE_ROOT}/litetune,readonly",
         ]
         if self.user:
             argv += ["--user", self.user]
@@ -488,7 +532,7 @@ class Plan:
             "HOME": HOME,
             "USER": "litetune",
             "LITETUNE_ENV_DIR": ENV_ROOT,
-            "PYTHONPATH": package,
+            "PYTHONPATH": PACKAGE_ROOT,
             "PYTHONUNBUFFERED": "1",
             **variables,
         }
@@ -498,14 +542,24 @@ class Plan:
             if key in os.environ and key not in fixed:
                 argv += ["-e", key]
         argv += ["-w", HOME, self.ensure_image(), *command]
-        made = self.docker.short(argv, PROBE_TIMEOUT_S * 4)
+        try:
+            made = self.docker.short(argv, PROBE_TIMEOUT_S * 4)
+        except subprocess.TimeoutExpired:
+            # Docker may have made it without saying so: removed by its name, which is ours.
+            self._remove(name)
+            raise
         if made.returncode != 0 or not made.stdout.strip():
             raise ContainerError(f"docker create on {self.platform} failed: {_tail(made)}")
         return made.stdout.strip().splitlines()[-1]
 
     def _remove(self, container: str) -> None:
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            self.docker.short([DOCKER, "rm", "-f", container], PROBE_TIMEOUT_S * 4)
+        try:
+            gone = self.docker.short([DOCKER, "rm", "-f", container], PROBE_TIMEOUT_S * 4)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("container %s was not removed: %s", container, exc)
+            return
+        if gone.returncode != 0 and "no such container" not in _tail(gone).lower():
+            logger.warning("container %s was not removed: %s", container, _tail(gone, 300))
 
     def run(
         self,
@@ -517,33 +571,68 @@ class Plan:
         check_shared: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         """`command` in a new container of this plan. `ContainerError` for anything docker
-        refused before the command began; after that, the command's own exit."""
-        writes = list(writes)
+        refused, or did not answer, before the command began; after that, the command's own
+        exit, a signal's as a negative code (`_signalled`)."""
+        written: list[str | Path] = list(writes)
+        # A step that writes nothing still has a heartbeat: in a folder of its own.
+        own = None if written else Path(tempfile.mkdtemp(prefix="beat-", dir=_made(work_root())))
+        try:
+            return self._run(
+                command, timeout, reads, written if own is None else [own], variables, check_shared
+            )
+        finally:
+            if own is not None:
+                with contextlib.suppress(OSError):
+                    own.rmdir()
+
+    def _run(
+        self,
+        command: Sequence[str],
+        timeout: float | None,
+        reads: Iterable[str | Path],
+        writes: list[Any],
+        variables: Mapping[str, str] | None,
+        check_shared: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        beat = Path(os.path.abspath(writes[0])) / f"{HEARTBEAT_NAME}-{secrets.token_hex(6)}"
+        extra = {**(variables or {}), "LITETUNE_HEARTBEAT": str(beat)}
+        try:
+            mounts = self.mounts(reads, writes, check_shared)
+            container = self._create(command, mounts, extra)
+        except subprocess.TimeoutExpired as exc:
+            raise ContainerError(
+                f"docker did not answer within {round(exc.timeout)} s before the step began"
+            ) from None
+        except OSError as exc:
+            raise ContainerError(f"docker could not be run before the step began: {exc}") from None
+        stop = threading.Event()
+        pulse = _Heartbeat(beat, stop)
+        try:
+            pulse.start()
+            proc = self.docker.attached([DOCKER, "start", "-a", container], timeout)
+            proc.returncode = _signalled(proc.returncode)
+            return proc
+        finally:
+            stop.set()
+            if pulse.is_alive():
+                pulse.join(HEARTBEAT_EVERY_S)
+            self._remove(container)
+            with contextlib.suppress(OSError):
+                beat.unlink()
+
+    def mounts(
+        self, reads: Iterable[str | Path], writes: Iterable[str | Path], check_shared: bool = True
+    ) -> list[tuple[str, bool]]:
+        """The step's mounts, checked (`checked_mounts`) and, with `check_shared`, probed
+        (`_check_shared`): a `ContainerError` names what cannot be mounted. A stage asks this
+        before its long half, so a folder docker cannot see is named before the hours, not after."""
         try:
             mounts = checked_mounts(reads, writes)
         except ValueError as exc:
             raise ContainerError(f"the step's folders cannot be mounted: {exc}") from None
         if check_shared and mounts:
             self._check_shared(mounts)
-        beat = Path(os.path.abspath(writes[0])) / HEARTBEAT_NAME if writes else None
-        extra = dict(variables or {})
-        if beat is not None:
-            extra["LITETUNE_HEARTBEAT"] = str(beat)
-        container = self._create(command, mounts, extra)
-        stop = threading.Event()
-        pulse = _Heartbeat(beat, stop) if beat is not None else None
-        try:
-            if pulse:
-                pulse.start()
-            return self.docker.attached([DOCKER, "start", "-a", container], timeout)
-        finally:
-            stop.set()
-            if pulse is not None and pulse.is_alive():
-                pulse.join(HEARTBEAT_EVERY_S)
-            self._remove(container)
-            if beat is not None:
-                with contextlib.suppress(OSError):
-                    beat.unlink()
+        return mounts
 
     def _check_shared(self, mounts: Sequence[tuple[str, bool]]) -> None:
         """Every mounted folder is this machine's own: a nonce written here is read there, and
@@ -552,10 +641,17 @@ class Plan:
         name = NONCE_PREFIX + token
         # The folders reach the shell as arguments, never as script text.
         args = [token, name]
-        for folder, read_only in mounts:
-            Path(folder, name).write_text(token, encoding="utf-8")
-            args += [folder, "ro" if read_only else "rw"]
         try:
+            for folder, read_only in mounts:
+                if not Path(folder).is_dir():
+                    continue  # a file: `--mount` refuses one docker's machine does not have
+                try:
+                    Path(folder, name).write_text(token, encoding="utf-8")
+                except OSError:
+                    if not read_only:
+                        raise
+                    continue  # a folder only read, and not writable here: --mount checks it
+                args += [folder, "ro" if read_only else "rw"]
             try:
                 container = self._create(
                     ["sh", "-c", SHARED_PROBE, "sh", *args], mounts, {}, pass_tokens=False
@@ -572,8 +668,12 @@ class Plan:
                 back = Path(folder, name + ".back")
                 if said.returncode != 0 or (not read_only and not back.is_file()):
                     raise ContainerError(f"{folder}: {NOT_SHARED} ({_tail(said, 200)})")
+        except OSError as exc:
+            raise ContainerError(f"the step's folders could not be probed: {exc}") from None
         finally:
             for folder, _ in mounts:
+                if not Path(folder).is_dir():
+                    continue
                 for leftover in (name, name + ".back"):
                     with contextlib.suppress(OSError):
                         Path(folder, leftover).unlink()
@@ -608,7 +708,16 @@ class Plan:
             ) from None
 
     def _provision(self, events: Any, build: bool) -> None:
-        self.ensure_image(events)
+        stale = left_behind(self.docker)
+        if stale:
+            said = (
+                f"containers a litetune that is gone left behind are still there: "
+                f"{', '.join(stale)}; litetune does not remove them (docker rm -f NAME does)"
+            )
+            logger.warning("%s", said)
+            if events:
+                events.note(said)
+        self.ensure_image(events, build=build)
         if events and build:
             events.note(
                 f"environment {self.env.name!r} is built in its {self.platform} container"
@@ -636,7 +745,12 @@ class Plan:
     def gate_pi_mutexes(self) -> None:
         """Probe for priority-inheritance futexes inside; where there are none, name the
         workaround and preload `NOPI_LIBRARY` for the compiler (the image must have it)."""
-        proc = self.entry(["pi-probe"], PROBE_TIMEOUT_S * 4)
+        try:
+            proc = self.entry(["pi-probe"], PROBE_TIMEOUT_S * 4)
+        except subprocess.TimeoutExpired:
+            raise ContainerError(
+                f"the futex probe did not answer within {PROBE_TIMEOUT_S * 4} s in {self.platform}"
+            ) from None
         said = (proc.stdout or "").strip().splitlines()
         answer = said[-1] if said else ""
         if proc.returncode != 0 or not answer.startswith("pi-futex "):
@@ -653,6 +767,26 @@ class Plan:
         self.preload = NOPI_LIBRARY
 
 
+def open_plain(path: str | Path) -> IO[str]:
+    """`path` open for reading as text where it is a regular file, else `OSError`: a folder a
+    container writes may hold a link or a pipe in its place, which this neither follows nor
+    waits on."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _made(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 def _last_json(text: str | None) -> Any:
     for line in reversed((text or "").splitlines()):
         line = line.strip()
@@ -662,7 +796,7 @@ def _last_json(text: str | None) -> Any:
     return None
 
 
-def _replace_text(path: Path, text: str) -> None:
+def replace_text(path: Path, text: str) -> None:
     """`text` into `path` by a new file renamed over it: the container can write the folder, so
     what is at `path` may be a link it planted, which a rename replaces and an open would follow."""
     fd, temporary = tempfile.mkstemp(prefix=".litetune-", dir=path.parent)
@@ -688,7 +822,7 @@ class _Heartbeat(threading.Thread):
         while True:
             count += 1
             with contextlib.suppress(OSError):
-                _replace_text(self.path, str(count))
+                replace_text(self.path, str(count))
             if self.stop.wait(HEARTBEAT_EVERY_S):
                 return
 
@@ -708,6 +842,8 @@ def plan(
 
     `arch` names the architecture a step needs (a program built for it); without it the
     container is the host's own architecture, where the environment is built there."""
+    if _host_system() not in HOST_SYSTEMS:
+        return "litetune starts its Linux containers on a Mac only"
     docker = docker or default_docker()
     key = id(docker.short)
     if key not in _RUNTIMES:

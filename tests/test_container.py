@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -106,8 +107,12 @@ def _parse_create(argv: list[str]) -> dict[str, Any]:
         elif flag == "--mount":
             fields = dict(f.partition("=")[::2] for f in argv[i + 1].split(","))
             assert fields["type"] == "bind"
-            assert fields["src"] == os.path.realpath(fields["dst"]), "from where it is"
-            made["mounts"].append((fields["dst"], "readonly" in fields))
+            if fields["dst"] == f"{container.PACKAGE_ROOT}/litetune":
+                assert "readonly" in fields
+                made["package"] = fields["src"]
+            else:
+                assert fields["src"] == os.path.realpath(fields["dst"]), "from where it is"
+                made["mounts"].append((fields["dst"], "readonly" in fields))
             i += 2
         elif flag == "-e":
             key, eq, value = argv[i + 1].partition("=")
@@ -266,7 +271,12 @@ def test_reads_are_read_only_writes_are_made_and_a_folder_both_is_writable(fake,
         [reads / "config.json", tmp_path / "out"], [writes, reads], home=tmp_path / "home"
     )
     assert writes.is_dir()
-    assert dict(got) == {str(reads): False, str(tmp_path / "out"): True, str(writes): False}
+    assert dict(got) == {
+        str(reads): False,
+        str(reads / "config.json"): True,  # a file as itself, not its folder
+        str(tmp_path / "out"): True,
+        str(writes): False,
+    }
 
 
 @pytest.mark.parametrize("which", ["root", "home"])
@@ -328,15 +338,18 @@ def test_a_step_mounts_only_its_folders_and_passes_tokens_by_name(fake, tmp_path
     proc = plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
     assert proc.returncode == 0
     made = [c for c in fake.containers.values() if c["command"][0] == "python"][-1]
-    package = str(Path(container.__file__).resolve().parent.parent)
     folders = {m for m in made["mounts"] if m[0].startswith("/")}
-    assert folders == {(package, True), (str(reads), True), (str(writes), False)}
+    assert folders == {(str(reads), True), (str(writes), False)}
+    # litetune's own package alone, read-only: never the host's site-packages beside it.
+    assert made["package"] == str(Path(container.__file__).resolve().parent)
+    assert made["env"]["PYTHONPATH"] == container.PACKAGE_ROOT
     assert made["env"]["HF_TOKEN"] is None, "the name only; docker reads the value"
     assert "hf_secret" not in json.dumps(fake.calls)
     assert made["labels"]["litetune.pid"] == str(os.getpid())
     assert made["labels"][container.LABEL] == "vla-sim"
     assert made["env"]["LITETUNE_ENV_DIR"] == container.ENV_ROOT
-    assert made["env"]["LITETUNE_HEARTBEAT"] == str(writes / container.HEARTBEAT_NAME)
+    beat = Path(made["env"]["LITETUNE_HEARTBEAT"])
+    assert beat.parent == writes and beat.name.startswith(container.HEARTBEAT_NAME + "-")
     if hasattr(os, "getuid"):
         assert made["--user"] == f"{os.getuid()}:{os.getgid()}"
 
@@ -468,9 +481,19 @@ def test_provisioning_reads_identity_and_versions_inside(fake):
 def test_no_provision_only_asks(fake):
     seen = _answers(fake, ready=False)
     plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    fake.images[container.image_tag(plan.text, "amd64")] = "sha256:there"
     with pytest.raises(ContainerError, match="--no-provision"):
         plan.provision(build=False)
     assert seen[0][:2] == ["provision", "npu-vla"] and seen[0][-1] == "--check"
+    assert not [c for c in fake.calls if c[1] == "build"]
+
+
+def test_no_provision_does_not_build_a_missing_image(fake):
+    seen = _answers(fake, ready=True)
+    plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    with pytest.raises(ContainerError, match="is not built, and --no-provision"):
+        plan.provision(build=False)
+    assert not [c for c in fake.calls if c[1] == "build"] and seen == []
 
 
 def test_a_failed_provision_says_what_happened_inside(fake):
@@ -656,3 +679,154 @@ def test_the_heartbeat_replaces_a_link_the_container_planted_and_never_follows_i
     assert victim.read_text(encoding="utf-8") == "keep"
     assert not beat.is_symlink() and beat.read_text(encoding="utf-8") == "1"
     assert [p.name for p in beat.parent.iterdir()] == [container.HEARTBEAT_NAME]
+
+
+# -- review fixes: hosts, timeouts, heartbeats, folders -------------------------------------------
+
+
+@pytest.mark.parametrize("system", ["win32", "linux"])
+def test_containers_are_started_on_a_mac_only(fake, monkeypatch, system):
+    monkeypatch.setattr(container, "_host_system", lambda: system)
+    said = container.plan(envs.VLA_SIM, docker=fake.docker)
+    assert said == "litetune starts its Linux containers on a Mac only"
+    assert fake.calls == [], "docker is not even asked"
+
+
+def test_the_simulator_is_wider_in_a_container_than_on_a_host():
+    # aarch64 in a container (measured there), x86-64 alone on a host.
+    assert container.builds_on(envs.VLA_SIM, "arm64") is None
+    assert envs.VLA_SIM.only_on is not None
+    assert not envs.VLA_SIM.only_on[0](container.linux_host("arm64"))
+
+
+def test_docker_not_answering_before_the_step_is_a_container_error(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    short = fake.short
+    timed_out: list[str] = []
+
+    def slow_create(argv, timeout, stdin=None):
+        if argv[1] == "create" and "python" in argv:
+            timed_out.append(argv[argv.index("--name") + 1])
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return short(argv, timeout, stdin)
+
+    plan.docker = Docker(short=slow_create, attached=fake.attached)
+    with pytest.raises(ContainerError, match="did not answer within 120 s before the step began"):
+        plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
+    # Docker may have made it anyway: removed by the name litetune gave it.
+    (name,) = timed_out
+    assert name in fake.removed
+
+
+def test_a_futex_probe_out_of_time_is_a_container_error(fake):
+    plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    fake.attached_raises = subprocess.TimeoutExpired(["docker"], 120)
+    with pytest.raises(ContainerError, match="futex probe did not answer"):
+        plan.gate_pi_mutexes()
+
+
+def test_a_step_that_writes_nothing_still_has_a_heartbeat_of_its_own(fake, tmp_path):
+    seen = _answers(fake)
+    plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    plan.provision()
+    made = [
+        c
+        for c in fake.containers.values()
+        if c["command"][:3] == ["python", "-m", "litetune.container"]
+    ]
+    beats = {Path(c["env"]["LITETUNE_HEARTBEAT"]) for c in made}
+    assert len(beats) == len(made) == len(seen), "one heartbeat per step"
+    work = container.work_root()
+    for beat in beats:
+        assert beat.parent.parent == work and not beat.parent.exists(), "its folder is gone after"
+    for c in made:
+        (written,) = [f for f, ro in c["mounts"] if not ro]
+        assert Path(written).parent == work
+
+
+def test_two_steps_in_one_folder_never_share_a_heartbeat(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    for _ in range(2):
+        plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
+    made = [c for c in fake.containers.values() if c["command"][0] == "python"]
+    assert len({c["env"]["LITETUNE_HEARTBEAT"] for c in made}) == 2
+
+
+def test_provisioning_names_containers_a_gone_litetune_left(fake, caplog):
+    _answers(fake)
+    fake.ps = "a1 999999999 litetune-npu-vla-old\n"
+    plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    noted: list[str] = []
+    plan.provision(events=SimpleNamespace(note=noted.append))
+    assert any("litetune-npu-vla-old" in n and "does not remove" in n for n in noted)
+    assert "litetune-npu-vla-old" not in fake.removed
+
+
+def test_a_step_a_signal_ended_reads_as_that_signal(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.entry = lambda rest, c: _done(rest, 137)
+    proc = plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
+    assert proc.returncode == -9
+    fake.entry = lambda rest, c: _done(rest, 3)
+    assert plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes]).returncode == 3
+
+
+def test_a_container_docker_did_not_remove_is_logged(fake, tmp_path, caplog):
+    plan, reads, writes = _step(fake, tmp_path)
+    short = fake.short
+
+    def stuck(argv, timeout, stdin=None):
+        if argv[1] == "rm":
+            return _done(argv, 1, err="Error response from daemon: device busy")
+        return short(argv, timeout, stdin)
+
+    plan.docker = Docker(short=stuck, attached=fake.attached)
+    with caplog.at_level("WARNING", logger="litetune.container"):
+        plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
+    assert "was not removed" in caplog.text and "device busy" in caplog.text
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid") or os.getuid() == 0, reason="root writes anywhere")
+def test_a_read_folder_this_user_cannot_write_is_still_mounted(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    (reads / "weights").write_text("w")
+    reads.chmod(0o555)
+    try:
+        proc = plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
+    finally:
+        reads.chmod(0o755)
+    assert proc.returncode == 0
+    assert [p.name for p in reads.iterdir()] == ["weights"]
+
+
+def test_a_path_with_a_comma_is_refused_before_docker(fake, tmp_path):
+    plan, reads, _ = _step(fake, tmp_path)
+    with pytest.raises(ContainerError, match="has a comma in its path"):
+        plan.entry(["run", "vla-sim", "--"], 5, [reads], [tmp_path / "QCS8275,fp16"])
+    assert not [c for c in fake.calls if c[1] == "create"]
+
+
+def test_a_file_is_mounted_as_itself_even_in_the_home_folder(fake, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    split = home / "split.json"
+    split.write_text("{}")
+    assert container.checked_mounts([split], [], home=home) == [(str(split), True)]
+
+
+def test_a_planted_link_or_pipe_is_never_read_through(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("host's own")
+    link = tmp_path / "answer.json"
+    link.symlink_to(secret)
+    with pytest.raises(OSError):
+        container.open_plain(link)
+    if hasattr(os, "mkfifo"):
+        pipe = tmp_path / "progress.jsonl"
+        os.mkfifo(pipe)
+        with pytest.raises(OSError, match="not a regular file"):
+            container.open_plain(pipe)  # returns at once: neither read nor waited on
+    plain = tmp_path / "plain"
+    plain.write_text("ok")
+    with container.open_plain(plain) as handle:
+        assert handle.read() == "ok"

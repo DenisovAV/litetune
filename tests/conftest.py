@@ -129,8 +129,12 @@ def _forget_reported_drops():
 @pytest.fixture(autouse=True)
 def _no_docker_unless_handed_one(monkeypatch):
     """No test reaches this machine's Docker: a stage handed no `container.Docker` finds none.
-    A test of the container path hands in its own fake (`tests/test_container.py`)."""
+    A test of the container path hands in its own fake (`tests/test_container.py`). Every host
+    is a Mac to `container.plan`, so the container path is the same on every CI runner; a test
+    of the host rule sets its own."""
     from litetune import container
+
+    monkeypatch.setattr(container, "_host_system", lambda: "darwin")
 
     def missing(argv, timeout, stdin=None):
         raise FileNotFoundError("docker (not reached from the tests)")

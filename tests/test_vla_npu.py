@@ -237,6 +237,9 @@ def _container_bench(
         return subprocess.CompletedProcess(rest, 0, "", "")
 
     fake.entry = entry
+    # The image is there: a run without provisioning never builds one.
+    text = container.dockerfile(envs.NPU_VLA.system_requirements, nopi=True)
+    fake.images[container.image_tag(text, "amd64")] = "sha256:there"
     mark_provisioned(envs.NPU_VLA_HOST)
     return fake, compiles
 
@@ -248,8 +251,7 @@ def test_on_a_mac_with_docker_the_compile_runs_in_an_amd64_container(bench, monk
     assert [s["phase"] for s in bench.specs] == ["prepare"], "the rewrites ran here"
     (compiled,) = compiles
     work = Path(compiled["spec"]["work"])
-    user_mounts = [m for m in compiled["mounts"] if not m[0].endswith("/src")]
-    assert user_mounts == [(str(work), False)], "only the SoC's work folder is mounted"
+    assert compiled["mounts"] == [(str(work), False)], "only the SoC's work folder is mounted"
     assert compiled["env"]["LITETUNE_PRELOAD"] == container.NOPI_LIBRARY
     record = json.loads((bench.tmp / "out" / "npu-QCS8275" / CONVERT_RECORD_NAME).read_text())
     assert record["container"]["platform"] == "linux/amd64"
@@ -259,8 +261,8 @@ def test_on_a_mac_with_docker_the_compile_runs_in_an_amd64_container(bench, monk
     assert record["environment"]["compile"] == {"name": "npu-vla", "identity": "inner"}
     assert record["npu"]["compiled_from_sha256"] == "1" * 64
     assert record["npu"]["compiler"] == {"ai-edge-litert": "2.4.1"}
-    builds = [c for c in fake.calls if c[1] == "build"]
-    assert builds and builds[0][builds[0].index("--platform") + 1] == "linux/amd64"
+    assert {c["--platform"] for c in fake.containers.values()} == {"linux/amd64"}
+    assert not [c for c in fake.calls if c[1] == "build"], "without provisioning, no build"
 
 
 def test_a_relative_output_dir_reaches_the_container_as_absolute_paths(bench, monkeypatch):
@@ -291,6 +293,33 @@ def test_a_container_that_cannot_be_made_stops_before_the_export(bench, monkeypa
     result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
     assert result.outcome is Outcome.UNCHECKED
     assert "Cannot connect to the Docker daemon" in result.checks.checks[-1].detail
+    assert bench.exports == []
+
+
+def test_an_output_folder_docker_cannot_see_stops_before_the_export(bench, monkeypatch):
+    fake, compiles = _container_bench(bench, monkeypatch)
+    staging = bench.tmp / "out" / f".vla-npu.partial-{os.getpid()}"
+    fake.unshared.add(str(staging))
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.UNCHECKED
+    assert "not shared" in result.checks.checks[-1].detail
+    assert bench.exports == [] and compiles == []
+    assert not staging.exists()
+
+
+def test_a_futex_probe_out_of_time_is_unchecked_not_a_crash(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    original = fake.entry
+
+    def entry(rest, made):
+        if rest[0] == "pi-probe":
+            raise subprocess.TimeoutExpired(rest, 120)
+        return original(rest, made)
+
+    fake.entry = entry
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.UNCHECKED
+    assert "futex probe did not answer" in result.checks.checks[-1].detail
     assert bench.exports == []
 
 
@@ -906,7 +935,7 @@ def test_both_halves_in_one_process_ask_for_the_sdk_first(script, monkeypatch, t
     assert "compiled_from_sha256" in got
 
 
-@pytest.mark.parametrize("killed", [False, True])
+@pytest.mark.parametrize("killed", [False, True, "hung"])
 def test_the_packages_folder_leaves_the_compilers_path_only_where_its_gpu_library_kills(
     script, monkeypatch, tmp_path, killed
 ):
@@ -915,9 +944,13 @@ def test_the_packages_folder_leaves_the_compilers_path_only_where_its_gpu_librar
     (root / script["GPU_LIBRARY"]).write_bytes(b"lib")
     space = dict(script)
     space["WORKAROUNDS"] = []
-    space["subprocess"] = SimpleNamespace(
-        run=lambda argv, capture_output: SimpleNamespace(returncode=-4 if killed else 0)
-    )
+
+    def run(argv, capture_output, timeout):
+        if killed == "hung":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return SimpleNamespace(returncode=-4 if killed else 0)
+
+    space["subprocess"] = SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
     loader_path = type(script["loader_path"])(script["loader_path"].__code__, space)
     path = os.pathsep.join([str(root), str(root / "vendors")])
     got = loader_path(path, str(root))

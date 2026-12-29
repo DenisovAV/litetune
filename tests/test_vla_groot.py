@@ -1985,3 +1985,20 @@ def test_a_tune_output_whose_base_was_a_local_directory_is_published(
     assert record["source"]["base_model"] == name
     assert record["source"]["base_revision"] == revision
     assert "/litetune-test-home" not in text
+
+
+def test_a_groot_closed_loop_is_not_put_in_a_container_even_on_an_x86_docker(tmp_path, monkeypatch):
+    # An Intel Mac's Docker runs linux/amd64, where GR00T's simulator would build: the container
+    # path has run SmolVLA's closed loop only.
+    from test_container import FakeDocker
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    fake = FakeDocker(arch="amd64")
+    tree = groot_tree(tmp_path)
+    offline = FakeEnv("vla-groot", lambda spec: (0, offline_report(runtime=groot_runtime())))
+    req = request(tree, offline, platform="darwin", sim_env=None, docker=fake.docker)
+    result = vla_verify.run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run"
+    assert "not yet a GR00T policy's" in closed["reason"]
+    assert not [c for c in fake.calls if c[1] in ("create", "build")]

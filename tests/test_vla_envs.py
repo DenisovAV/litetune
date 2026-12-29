@@ -211,11 +211,11 @@ def test_the_pythons_offered_start_at_the_floor(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# VLA_SIM is built on Linux only, x86-64 or aarch64
+# VLA_SIM is built on Linux x86-64 only
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["macosx_arm64", "win_amd64"])
+@pytest.mark.parametrize("name", ["macosx_arm64", "win_amd64", "linux_aarch64"])
 def test_vla_sim_refuses_other_hosts_by_name(monkeypatch, tmp_path, name):
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path))
     monkeypatch.setenv(envs.ALLOW_MISSING_WHEELS, "1")
@@ -226,7 +226,7 @@ def test_vla_sim_refuses_other_hosts_by_name(monkeypatch, tmp_path, name):
         VLA_SIM.provision()
 
     assert str(caught.value).startswith(
-        f"environment 'vla-sim' is built on Linux x86-64 or aarch64 only; this is {host.platform}"
+        f"environment 'vla-sim' is built on Linux x86-64 only; this is {host.platform}"
     )
     assert reached == []
 

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -3704,11 +3704,31 @@ def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, 
     assert "success" not in lines.lower().split("smoke")[1], "never a success rate"
     assert not any(line.rstrip().endswith("—") for line in lines.splitlines())
     assert "closed loop: smoke" not in lines, "the smoke lines say it, once"
-    hub, cache = str(tmp_path / "hub"), str(tmp_path / "cache")
+    work = str(tmp_path / "cache" / "container-work")
     for one in mounts:
-        written = {f for f, ro in one if not ro}
-        assert hub in written and any(f.startswith(cache) for f in written)
+        # One written folder, the run's own; the reference and hub caches stay the host's.
+        (written,) = [f for f, ro in one if not ro]
+        assert Path(written).parent == Path(work)
+        assert not any(f.startswith(str(tmp_path / "hub")) for f, _ in one)
         assert not any(f == str(Path.home()) for f, _ in one)
+
+
+def test_relative_paths_reach_the_container_as_absolute_ones(tmp_path, monkeypatch):
+    # The container starts in its own working folder: a relative path names nothing there.
+    req, inside, mounts, _ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.chdir(tmp_path)
+    req = replace(
+        req,
+        model=Path(os.path.relpath(req.model, tmp_path)),
+        reference=Path(os.path.relpath(req.reference, tmp_path)),
+    )
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke"
+    for spec in inside.specs:
+        assert Path(spec["policy"]).is_absolute()
+        for key in ("onnx", "litert"):
+            if key in spec:
+                assert Path(spec[key]).is_absolute(), (key, spec[key])
 
 
 def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_path, monkeypatch):
@@ -3769,11 +3789,13 @@ def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
     tmp_path, monkeypatch
 ):
     req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
-    fake.unshared.add(str(tmp_path / "hub"))
+    fake.unshared.add(os.path.abspath(req.model))
     result = run_vla_verify(req)
     closed = result.manifest["closed_loop"]
     assert closed["status"] == "failed" and "not shared" in closed["reason"]
     assert result.status is Status.FAILED_HARNESS
+    # Named before the environment, the long half: nothing was provisioned.
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
 
 
 def test_the_smoke_protocol_counts_its_own_episodes():
@@ -3787,3 +3809,32 @@ def test_the_smoke_protocol_counts_its_own_episodes():
     per_suite = vla_verify.SMOKE_PROTOCOL.per_suite
     assert vla_verify.protocol_problem(report, "reference", keys, per_suite) is None
     assert "not 400" in str(vla_verify.protocol_problem(report, "reference", keys))
+
+
+def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tmp_path):
+    victim = tmp_path / "victim.py"
+    victim.write_text("host's own")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "side.py").symlink_to(victim)
+    (work / "side.json").symlink_to(victim)
+    env = FakeEnv("vla-sim", lambda spec: (0, {"ok": True}))
+    vla_verify.run_script(env, "print('x')", {"mode": "tasks"}, work, "side", 60)
+    assert victim.read_text() == "host's own"
+    assert not (work / "side.py").is_symlink() and (work / "side.py").read_text() == "print('x')"
+
+
+def test_a_report_the_container_left_as_a_link_is_not_read(tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"ok": true, "planted": true}')
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def plant(spec):
+        Path(spec["report"]).symlink_to(secret)
+        return 0, None
+
+    env = FakeEnv("vla-sim", plant)
+    run = vla_verify.run_script(env, "x", {"mode": "tasks"}, work, "side", 60)
+    assert "planted" not in run.report
+    assert run.failure is not None and "could not be read" in run.failure

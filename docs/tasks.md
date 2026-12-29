@@ -811,7 +811,8 @@ litetune convert litertlm --model tuned --output-dir conv --recipe fp32 --recipe
 
 # 4. Compare with the float policy: actions offline on held-out episodes, then task
 #    success in LIBERO's simulator, paired episode by episode (Linux x86-64; on a Mac with
-#    Docker, a smoke run of 8 episodes in a container that gates nothing).
+#    Docker, a smoke run of one episode per suite and side in a container that gates
+#    nothing).
 litetune verify --model conv/int8 --reference tuned --data split/split.json
 #    an ONNX folder the same way:  litetune verify --model onnx/int8 --reference tuned \
 #                                  --data split/split.json
@@ -875,7 +876,8 @@ sides — and pairs the episodes. The task-success difference is the conversion 
 ([What verify checks](verify.md#what-verify-checks-and-what-litetune-checks-for-you)). Where the
 closed loop cannot run (not Linux x86-64 and no container for it, or a dataset that is not LIBERO), or
 runs only as the smoke run in a container on a Mac, the run ends
-`unmeasured`, never `passed`, and exits 3. On your own LeRobot dataset that is always the
+`unmeasured`, never `passed`, and exits 3 (`failed_harness` where `--max-conversion-cost` asks
+for a gate the smoke run cannot apply). On your own LeRobot dataset that is always the
 outcome: the offline |Δ| is the result, and it has no threshold.
 
 The float side of the closed loop is the slow half, and it is the same for every recipe: litetune

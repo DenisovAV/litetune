@@ -3047,6 +3047,9 @@ class StageEnv:
     # install. A rule of litetune's own, so `LITETUNE_ALLOW_MISSING_WHEELS` does
     # not lift it. Not part of `identity`.
     only_on: tuple[Callable[[wheels.Host], bool], str] | None = None
+    # The same rule for a Linux container litetune starts (`container.builds_on`), where it is
+    # wider than `only_on`; None where it is `only_on`. Not part of `identity`.
+    container_on: tuple[Callable[[wheels.Host], bool], str] | None = None
 
     def __post_init__(self) -> None:
         unpinned = [r for r in self.requirements if not _is_pinned(r)]
@@ -4665,9 +4668,10 @@ VLA_SIM = StageEnv(
     ),
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
     python_floor=(3, 12),
-    # aarch64: built in a linux/arm64 container on a Mac on 2026-12-28 with these pins, and one
-    # LIBERO episode (libero_spatial task 0) ran there to success.
-    only_on=(wheels.linux_x86_64_or_aarch64, "Linux x86-64 or aarch64"),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+    # aarch64 in a container only: built in a linux/arm64 container on a Mac on 2026-12-28 with
+    # these pins, and one LIBERO episode (libero_spatial task 0) ran there to success.
+    container_on=(wheels.linux_x86_64_or_aarch64, "Linux x86-64 or aarch64"),
 )
 
 # Closed-loop `verify` of a GR00T LiteRT folder in LIBERO: VLA_GROOT's pins with LeRobot's `libero`

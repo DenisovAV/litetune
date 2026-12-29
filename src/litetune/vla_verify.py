@@ -160,14 +160,14 @@ FULL_PROTOCOL = ClosedLoopProtocol("full", TASKS_PER_SUITE, EPISODES_PER_TASK)
 # it measures no conversion cost.
 SMOKE_PROTOCOL = ClosedLoopProtocol("smoke", 1, 1)
 SMOKE_GATE = (
-    "the smoke protocol ran (task 0 of each suite, one episode per side, in a container): it "
-    "shows the converted policy in closed loop and measures no conversion cost"
+    "the smoke protocol ran (task 0 of each suite it covers, one episode per side, in a "
+    "container): it shows the converted policy in closed loop and measures no conversion cost"
 )
 SMOKE_LIMITATION = (
     "the closed loop ran the smoke protocol in a Linux container on this machine: one episode "
-    "of task 0 of each suite per side. Each episode says whether that policy finished that task "
-    "on that seed; together they are not a measurement of either policy or of the conversion. "
-    "The full protocol runs on a Linux machine"
+    "of task 0 of each suite it covers per side. Each episode says whether that policy finished "
+    "that task on that seed; together they are not a measurement of either policy or of the "
+    "conversion. The full protocol runs on a Linux machine"
 )
 LIBERO_REPOS = ("lerobot/libero", "HuggingFaceVLA/libero")
 # `lerobot/libero`'s shapes (docs/notes/vla.md section 1 table: state 8, action 7, two cameras),
@@ -338,14 +338,13 @@ def hub_cache() -> Path:
     return Path(home) / "hub"
 
 
-CONTAINER_WORK_FOLDER = "container-work"
 NO_GROOT_CONTAINER = (
     "; a GR00T policy's simulator environment does not run in a container on this machine "
     "either: {why}"
 )
 NO_CONTAINER = (
-    "; where a local Docker runs, litetune runs the closed loop in a Linux container instead, "
-    "and here {why}"
+    "; on a Mac where a local Docker runs, litetune runs the closed loop in a Linux container "
+    "instead, and here {why}"
 )
 CONTAINER_GPU = (
     "--backend gpu: the closed loop runs in a Linux container on this machine, and a container "
@@ -2315,8 +2314,10 @@ def run_script(
     """Write `source` and `spec` under `work`, run it in `env`, read its report back."""
     run = ScriptRun()
     script, spec_path, report = work / f"{name}.py", work / f"{name}.json", work / f"{name}.out"
-    script.write_text(source, encoding="utf-8")
-    spec_path.write_text(json.dumps({**spec, "report": str(report)}), encoding="utf-8")
+    # By rename: in a folder a container writes, a link planted at either name is replaced,
+    # never followed.
+    containers.replace_text(script, source)
+    containers.replace_text(spec_path, json.dumps({**spec, "report": str(report)}))
     try:
         proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -2331,7 +2332,8 @@ def run_script(
         return run
     if report.is_file():
         try:
-            loaded = json.loads(report.read_text(encoding="utf-8"))
+            with containers.open_plain(report) as handle:
+                loaded = json.loads(handle.read())
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             run.failure = f"the script's report could not be read: {exc}"
             return run
@@ -2803,7 +2805,8 @@ def read_progress(path: Path) -> ProgressFile:
     """Every line of `path`; a line that does not parse is kept as a problem, never raised."""
     read = ProgressFile()
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with containers.open_plain(path) as handle:
+            text = handle.read()
     except FileNotFoundError:
         read.unread = "the side wrote no progress file"
         return read
@@ -3086,7 +3089,7 @@ class EpisodeWatcher:
         """Emit every complete line appended since the last read."""
         with self._lock:
             try:
-                with self._path.open("r", encoding="utf-8", errors="replace") as handle:
+                with containers.open_plain(self._path) as handle:
                     handle.seek(self._offset)
                     chunk = handle.read()
                     self._offset = handle.tell()
@@ -3836,7 +3839,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
         return refuse(REQUEST_CHECK, f"--threads {request.threads} is not a positive count")
 
     # -- the candidate -------------------------------------------------------------
-    model = Path(request.model)
+    # Absolute: a container starts in its own working folder, where a relative path names nothing.
+    model = Path(_os.path.abspath(request.model))
     litert = is_vla_litert_folder(model)
     if not (litert or is_vla_onnx_folder(model)):
         return refuse(
@@ -3920,7 +3924,8 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if resolved_note is not None:
         state.limitations.append(resolved_note)
         manifest["reference"]["resolved"] = str(reference)
-    policy = policy_dir(reference) if is_vla_policy(reference) else None
+    found = policy_dir(reference) if is_vla_policy(reference) else None
+    policy = Path(_os.path.abspath(found)) if found is not None else None
     if policy is None:
         return refuse(
             REFERENCE_CHECK,
@@ -4272,7 +4277,9 @@ def _closed_loop(
         # unless it can run in a Linux container on this machine (`container`).
         sim = request.resolved_sim_env(groot)
         planned = (
-            containers.plan(sim, docker=request.docker)
+            "litetune runs a SmolVLA policy's closed loop in one, not yet a GR00T policy's"
+            if groot
+            else containers.plan(sim, docker=request.docker)
             if isinstance(sim, envs.StageEnv)
             else "the simulator's environment is not one litetune defines"
         )
@@ -4299,16 +4306,29 @@ def _closed_loop(
     run_protocol = FULL_PROTOCOL if plan is None else SMOKE_PROTOCOL
     work_root: Path | None = None
     sim_env: StageEnvLike
+    in_container: SimInContainer | None = None
     if plan is None:
         sim_env = request.resolved_sim_env(groot)
     else:
         # The closed loop's temporary folder is one docker shares (the system's temporary folder
-        # on macOS is not), under litetune's cache, beside and not holding its environments.
-        work_root = envs.litetune_cache_root() / CONTAINER_WORK_FOLDER
+        # on macOS is not), under litetune's cache, beside and not holding its environments. Each
+        # run mounts its own (below). The reference cache stays the host's; the hub cache is
+        # only read, where a policy is a snapshot in it.
+        work_root = containers.work_root()
         work_root.mkdir(parents=True, exist_ok=True)
-        reads = sorted({request.model, request.reference, request.data, policy, model}, key=str)
-        writes = [work_root, reference_cache_dir(), hub_cache()]
-        sim_env = SimInContainer(plan, reads, writes, request.auto_provision)
+        reads = sorted({policy, model}, key=str)
+        hub = Path(_os.path.abspath(hub_cache()))
+        if any(p.is_relative_to(hub) for p in reads):
+            # A snapshot's files are links into the cache's blobs: the cache is read too.
+            reads = [hub, *(p for p in reads if not p.is_relative_to(hub))]
+        in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
+        try:
+            # Before the environment, the long half: a folder docker cannot see is named now.
+            plan.mounts(reads, [work_root])
+        except containers.ContainerError as exc:
+            manifest["closed_loop"] = {"status": "failed", "reason": str(exc)}
+            state.add(Check.unchecked(ENV_CHECK, str(exc)))
+            return finish(Status.FAILED_HARNESS)
         if request.threads is not None and request.threads > plan.runtime.cpus:
             # Every CPU of this machine is not what the container has: its VM's are.
             request = replace(request, threads=plan.runtime.cpus)
@@ -4399,6 +4419,8 @@ def _closed_loop(
         manifest["container"] = plan.record()
     with tempfile.TemporaryDirectory(prefix="litetune-vla-sim-", dir=work_root) as tmp:
         work = Path(tmp)
+        if in_container is not None:
+            in_container.writes = [work]
         listing = run_script(
             sim_env,
             script,

@@ -42,6 +42,7 @@ ai-edge-litert 2.4.1 with the QAIRT 2.52 runtime the file was compiled with.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -256,8 +257,8 @@ def run_vla_npu(
             return stop(
                 Check.unchecked(
                     REQUEST_CHECK,
-                    f"{problem}. Where a local Docker runs, litetune compiles in a Linux x86-64 "
-                    f"container instead; here {planned}",
+                    f"{problem}. On a Mac where a local Docker runs, litetune compiles in a "
+                    f"Linux x86-64 container instead; here {planned}",
                 )
             )
         result.plan = planned
@@ -324,6 +325,14 @@ def run_vla_npu(
         staging.mkdir()
     except OSError as exc:
         return stop(Check.unchecked(REQUEST_CHECK, f"the output folder could not be used: {exc}"))
+    if result.plan is not None:
+        # Before the export: the compile writes here from its container.
+        try:
+            result.plan.mounts([], [os.path.abspath(staging)])
+        except container.ContainerError as exc:
+            with contextlib.suppress(OSError):
+                staging.rmdir()
+            return stop(Check.unchecked(REQUEST_CHECK, str(exc)))
     try:
         started = time.monotonic()
         exported = vla_litert.run_vla_litert_export(
@@ -475,7 +484,8 @@ def _one(
         result.seconds[f"{key}_{soc}"] = round(time.monotonic() - started, 3)
         said = (proc.stderr or "").strip()[-600:] or "no stderr"
         try:
-            answered = json.loads(answer.read_text(encoding="utf-8"))
+            with container.open_plain(answer) as handle:
+                answered = json.loads(handle.read())
         except (OSError, ValueError):
             answered = None
         if not isinstance(answered, dict):
@@ -1011,10 +1021,14 @@ def loader_path(path, root):
     gpu = os.path.join(root, GPU_LIBRARY)
     if not os.path.exists(gpu):
         return path
-    probe = subprocess.run([sys.executable, "-c", "import ctypes, sys; ctypes.CDLL(sys.argv[1])",
-                            gpu], capture_output=True)
-    if probe.returncode >= 0:
-        return path
+    try:
+        probe = subprocess.run([sys.executable, "-c",
+                                "import ctypes, sys; ctypes.CDLL(sys.argv[1])", gpu],
+                               capture_output=True, timeout=300)
+        if probe.returncode >= 0:
+            return path
+    except subprocess.TimeoutExpired:
+        pass  # a load that never returns is no better than one that kills
     if GPU_WORKAROUND not in WORKAROUNDS:
         WORKAROUNDS.append(GPU_WORKAROUND)
     top = os.path.realpath(root)
