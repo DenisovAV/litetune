@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -641,3 +642,17 @@ def test_a_mount_source_dockers_machine_lacks_is_named_as_unshared(fake, tmp_pat
     with pytest.raises(ContainerError, match="not shared with docker's machine"):
         plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes])
     assert not list(writes.glob(container.NONCE_PREFIX + "*")), "the nonce files are removed"
+
+
+def test_the_heartbeat_replaces_a_link_the_container_planted_and_never_follows_it(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+    beat = tmp_path / "work" / container.HEARTBEAT_NAME
+    beat.parent.mkdir()
+    beat.symlink_to(victim)
+    stop = threading.Event()
+    stop.set()
+    container._Heartbeat(beat, stop).run()
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert not beat.is_symlink() and beat.read_text(encoding="utf-8") == "1"
+    assert [p.name for p in beat.parent.iterdir()] == [container.HEARTBEAT_NAME]

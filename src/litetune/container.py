@@ -53,6 +53,7 @@ import platform as _platform
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -661,6 +662,20 @@ def _last_json(text: str | None) -> Any:
     return None
 
 
+def _replace_text(path: Path, text: str) -> None:
+    """`text` into `path` by a new file renamed over it: the container can write the folder, so
+    what is at `path` may be a link it planted, which a rename replaces and an open would follow."""
+    fd, temporary = tempfile.mkstemp(prefix=".litetune-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
 class _Heartbeat(threading.Thread):
     """Writes a counter into `path` every `HEARTBEAT_EVERY_S` until `stop`."""
 
@@ -673,7 +688,7 @@ class _Heartbeat(threading.Thread):
         while True:
             count += 1
             with contextlib.suppress(OSError):
-                self.path.write_text(str(count), encoding="utf-8")
+                _replace_text(self.path, str(count))
             if self.stop.wait(HEARTBEAT_EVERY_S):
                 return
 
