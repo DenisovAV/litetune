@@ -760,6 +760,131 @@ def _published_report(run, tmp_path: Path) -> dict[str, Any]:
     return _report(tmp_path)[0]
 
 
+ACC = {"enableMatmulFp32Accumulation": "1"}
+
+
+def _options(tmp_path: Path, variant: str) -> Any:
+    config = json.loads((tmp_path / "out" / variant / GENAI_CONFIG).read_text("utf-8"))
+    return config["model"]["decoder"]["session_options"]["provider_options"]
+
+
+@pytest.mark.parametrize("recipe", ["fp16", "int8"])
+def test_a_webgpu_fp16_or_int8_folder_adds_up_its_matmuls_in_float32(run, tmp_path, recipe):
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=(recipe,))
+    )
+    assert result.outcome is Outcome.PASSED, _checks(result)
+    assert _options(tmp_path, f"webgpu-{recipe}") == [{"webgpu": ACC}]
+    check = f"onnx webgpu accumulation webgpu-{recipe}"
+    assert _checks(result)[check] == "passed"
+    assert _detail_of(result, check).startswith(
+        "enableMatmulFp32Accumulation=1 in the webgpu provider_options of decoder:"
+    )
+    # Only WebGPU: a CUDA folder keeps the builder's options, a CPU folder has none.
+    assert _options(tmp_path, f"cuda-{recipe}") == [{"cuda": {}}]
+    if recipe != "fp16":
+        assert _options(tmp_path, f"cpu-{recipe}") == []
+    assert not any(c.startswith("onnx webgpu accumulation c") for c in _checks(result))
+    # The folder's report describes the edited file, so the folder is still recognised.
+    folder = onnx_folder(tmp_path / "out" / f"webgpu-{recipe}")
+    assert folder is not None and folder.convert_json_matches
+
+
+@pytest.mark.parametrize("recipe", ["fp32", "int4"])
+def test_a_webgpu_fp32_or_int4_folder_is_left_as_the_builder_wrote_it(run, tmp_path, recipe):
+    # fp32's MatMuls add up in float32 already (matmul.cc:314-315); int4's answers did not move
+    # with the option, and its prefill was slower.
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=(recipe,))
+    )
+    assert result.outcome is Outcome.PASSED
+    assert _options(tmp_path, f"webgpu-{recipe}") == [{"webgpu": {}}]
+    assert not any(c.startswith("onnx webgpu accumulation") for c in _checks(result))
+
+
+def test_the_accumulation_replaces_a_value_the_builder_wrote_and_keeps_its_other_options(
+    run, tmp_path
+):
+    written = [{"webgpu": {"enableGraphCapture": "0", "enableMatmulFp32Accumulation": "0"}}]
+    run.written_options = {"webgpu": written}
+    run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("fp16",)))
+    assert _options(tmp_path, "webgpu-fp16") == [
+        {"webgpu": {"enableGraphCapture": "0", "enableMatmulFp32Accumulation": "1"}}
+    ]
+
+
+def test_the_accumulation_reads_the_provider_s_name_without_case(tmp_path):
+    # As onnxruntime-genai does (config.cpp:238-239); a WebGPU session among others is the
+    # only one edited.
+    path = tmp_path / GENAI_CONFIG
+    sessions = [{"WebGPU": {}}, {"cuda": {}}]
+    path.write_text(
+        json.dumps({"model": {"decoder": {"session_options": {"provider_options": sessions}}}})
+    )
+    assert onnx_convert.add_webgpu_fp32_accumulation(path) == ["decoder"]
+    options = json.loads(path.read_text())["model"]["decoder"]["session_options"][
+        "provider_options"
+    ]
+    assert options == [{"WebGPU": ACC}, {"cuda": {}}]
+
+
+@pytest.mark.parametrize("provider", ["webgpu", "WebGPU", "WEBGPU"])
+def test_which_folders_add_up_in_float32_reads_the_provider_without_case(provider):
+    # Whisper's request takes its providers as given (stt_onnx.SttOnnxRequest.providers).
+    assert onnx_convert.accumulates_in_float32(provider, "fp16")
+    assert onnx_convert.accumulates_in_float32(provider, "int8")
+    assert not onnx_convert.accumulates_in_float32(provider, "int4")
+    assert not onnx_convert.accumulates_in_float32(provider, "fp32")
+    assert not onnx_convert.accumulates_in_float32("cuda", "fp16")
+
+
+def test_a_config_with_no_webgpu_session_is_refused(tmp_path):
+    path = tmp_path / GENAI_CONFIG
+    path.write_text(
+        json.dumps({"model": {"decoder": {"session_options": {"provider_options": []}}}})
+    )
+    with pytest.raises(ValueError, match="no session opens on the webgpu provider"):
+        onnx_convert.add_webgpu_fp32_accumulation(path)
+
+
+def test_a_session_nested_in_the_decoder_s_pipeline_adds_up_in_float32_too(run, tmp_path):
+    def nest(out: Path) -> None:
+        path = out / GENAI_CONFIG
+        config = json.loads(path.read_text("utf-8"))
+        session = {
+            "filename": "part.onnx",
+            "session_options": {"provider_options": [{"webgpu": {}}]},
+        }
+        config["model"]["decoder"]["pipeline"] = [{"part": session}]
+        path.write_text(json.dumps(config), "utf-8")
+
+    run.on_build = nest
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("int8",))
+    )
+    config = json.loads((tmp_path / "out" / "webgpu-int8" / GENAI_CONFIG).read_text("utf-8"))
+    part = config["model"]["decoder"]["pipeline"][0]["part"]
+    assert part["session_options"]["provider_options"] == [{"webgpu": ACC}]
+    assert "decoder.pipeline.part" in _detail_of(result, "onnx webgpu accumulation webgpu-int8")
+
+
+def test_a_config_the_accumulation_cannot_edit_fails_and_publishes_nothing(
+    run, tmp_path, monkeypatch
+):
+    def refuse(path: Path) -> list[str]:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(onnx_convert, "add_webgpu_fp32_accumulation", refuse)
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("fp16",))
+    )
+    assert result.outcome is Outcome.FAILED
+    assert _checks(result)["onnx webgpu accumulation webgpu-fp16"] == "failed"
+    assert "read-only" in _detail_of(result, "onnx webgpu accumulation webgpu-fp16")
+    assert not (tmp_path / "out" / "webgpu-fp16").exists()
+    assert (tmp_path / "out" / "cuda-fp16").exists()
+
+
 @pytest.mark.parametrize(
     "written, opens_on",
     [([], "cpu"), ([{"cuda": {}}], "cuda"), ("x", "a provider list it cannot read")],

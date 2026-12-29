@@ -755,7 +755,14 @@ def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignor
             ok = v["name"] not in fail
             if ok:
                 Path(v["path"]).mkdir(parents=True)
-                (Path(v["path"]) / "genai_config.json").write_text("{}")
+                # The builder's whisper.py writes the provider in the encoder's and the decoder's
+                # session_options; the CPU gets none.
+                options: list[dict[str, Any]] = (
+                    [] if v["provider"] == "cpu" else [{v["provider"]: {}}]
+                )
+                sessions = {"session_options": {"provider_options": options}}
+                config = {"model": {"type": "whisper", "encoder": sessions, "decoder": sessions}}
+                (Path(v["path"]) / "genai_config.json").write_text(json.dumps(config))
                 (Path(v["path"]) / "tokenizer.json").write_text(json.dumps(TOKENIZER))
             builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
             if ok and v["provider"] == "cpu":
@@ -785,6 +792,79 @@ def test_convert_onnx_writes_a_folder_per_provider_and_precision(toolchain, tmp_
     assert spec["probe_clip"] is not None
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
+
+
+def test_a_whisper_webgpu_folder_adds_up_its_matmuls_in_float32(toolchain, tmp_path):
+    toolchain.answer = built()
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    for name in ("webgpu-fp32", "webgpu-int4"):
+        left = json.loads((tmp_path / "onnx" / name / "genai_config.json").read_text())
+        assert left["model"]["encoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
+        check = stt_onnx.ACCUMULATION_CHECK.format(variant=name)
+        assert not any(c.name == check for c in result.checks.checks)
+    for name in ("webgpu-fp16", "webgpu-int8"):
+        config = json.loads((tmp_path / "onnx" / name / "genai_config.json").read_text())
+        for section in ("encoder", "decoder"):
+            options = config["model"][section]["session_options"]["provider_options"]
+            assert options == [{"webgpu": {"enableMatmulFp32Accumulation": "1"}}], (name, section)
+        check = stt_onnx.ACCUMULATION_CHECK.format(variant=name)
+        assert any(c.name == check and c.outcome is Outcome.PASSED for c in result.checks.checks)
+    cpu = json.loads((tmp_path / "onnx" / "cpu-fp32" / "genai_config.json").read_text())
+    assert cpu["model"]["encoder"]["session_options"]["provider_options"] == []
+    # convert.json carries the check.
+    said = (tmp_path / "onnx" / "convert.json").read_text()
+    assert stt_onnx.ACCUMULATION_CHECK.format(variant="webgpu-fp16") in said
+
+
+def test_a_whisper_webgpu_folder_with_no_webgpu_session_fails_and_is_not_kept(toolchain, tmp_path):
+    answer = built()
+
+    def plant(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        got = answer(script, spec)
+        for v in spec["variants"]:
+            if v["name"] == "webgpu-int8":
+                (Path(v["path"]) / "genai_config.json").write_text('{"model": {}}')
+        return got
+
+    toolchain.answer = plant
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_onnx.ACCUMULATION_CHECK.format(variant="webgpu-int8")]
+    assert not (tmp_path / "onnx" / "webgpu-int8").exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("gone"),
+        UnicodeDecodeError("utf-8", b"", 0, 1, "bad"),
+        ValueError("x"),
+        KeyError("model"),
+        TypeError("x"),
+    ],
+)
+def test_a_whisper_config_that_cannot_be_edited_fails_its_check(
+    toolchain, tmp_path, monkeypatch, error
+):
+    # As onnx_convert._webgpu_accumulation catches them: a check that fails, not a traceback.
+    def refuse(path: Path) -> list[str]:
+        raise error
+
+    monkeypatch.setattr(stt_onnx.onnx_convert, "add_webgpu_fp32_accumulation", refuse)
+    toolchain.answer = built()
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path / "onnx", recipes=("fp16",)
+        )
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_onnx.ACCUMULATION_CHECK.format(variant="webgpu-fp16")]
+    assert not (tmp_path / "onnx" / "webgpu-fp16").exists()
 
 
 def test_an_fp32_folder_that_decodes_otherwise_fails(toolchain, tmp_path):

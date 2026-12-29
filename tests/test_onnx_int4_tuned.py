@@ -29,7 +29,7 @@ from test_onnx_convert import (  # noqa: F401
 
 from litetune import envs, int4_gptq, int4_onnx, int4_resume, int4_tune, onnx_convert
 from litetune.checks import Outcome
-from litetune.onnx_convert import run_onnx_export
+from litetune.onnx_convert import GENAI_CONFIG, run_onnx_export
 
 TUNING = {
     "tuned": True,
@@ -191,6 +191,9 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
         ) in detail
         # The tuning modelled the CPU provider's arithmetic; a GPU folder's check says so.
         assert ("CPU provider's arithmetic" in detail) is (variant != "cpu-int4-tuned")
+    config = json.loads((tmp_path / "out" / "webgpu-int4-tuned" / GENAI_CONFIG).read_text())
+    # int4-tuned is int4's graph: no float32 sums on WebGPU (`ACCUMULATED_PRECISIONS`).
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
     assert result.as_dict()["tuning"] == TUNING
     # GPTQ's and the tuning's work does not stay in the output directory.
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()

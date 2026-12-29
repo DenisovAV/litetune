@@ -751,6 +751,26 @@ MEDIA_CHECK: Final = "onnx media {recipe}"
 GRAPH_NAMES_CHECK: Final = "onnx graph names {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
+ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
+# The WebGPU execution provider's option that makes MatMul, Gemm and MatMulNBits add up their
+# products in float32. Off by default, they add up in the output's type, float16 for a folder
+# whose activations are float16 (onnxruntime 1.32.0 `webgpu_provider_options.h:71`,
+# `webgpu_execution_provider.h:69-72`, `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes
+# provider_options through as written and turns it on itself only for a batch above 1 and for
+# dflash2 (`src/ep/webgpu/session_options.cpp:18-31`). It acts only where a MatMul's input is
+# float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it, and so is an int4
+# or int4-tuned one. On five checkpoints (2026-12-29, an Apple GPU, 1,000 emotion rows each)
+# fp16 and int8 came closer to the float model on all five; int4's rows that differed from it
+# went 175/58/158/49/284 -> 177/55/147/46/283, small against int4's own distance from the float
+# model, no interval measured. Prefill on Qwen2.5-0.5B-Instruct alone: int4 3,694 -> 3,452
+# tokens/s, fp16 4,348 -> 3,875; int8's speed was not measured. On an Apple GPU it
+# also turns off the subgroup-matrix MatMul (`math/matmul.cc:515`), whose Metal kernels cannot
+# yet take float16 inputs to float32 results (microsoft/onnxruntime#34028): measure its price
+# there again when the pin moves. microsoft/onnxruntime#34521 makes the 8x8x8 MatMulNBits tile
+# add up in float32 by itself. Measured on Qwen2.5-0.5B-Instruct's webgpu-fp16 folder, an Apple
+# Silicon Mac's GPU, 1000 emotion rows against the float32 model: 17 rows answered differently
+# without it, 2 with it.
+WEBGPU_FP32_ACCUMULATION: Final = ("enableMatmulFp32Accumulation", "1")
 
 NOT_VERIFIED: Final = (
     "not verified: a folder the builder wrote and the runtime loaded is not a measured model. "
@@ -2246,6 +2266,7 @@ def _build_one(
             _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
+        _webgpu_accumulation(export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
         _unwrap_decoder(export, events, staging)
@@ -3207,6 +3228,80 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
                 {"height": size[0], "width": size[1], **STRAIGHT_RESIZE}
             )
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+# The precisions whose WebGPU folders get `WEBGPU_FP32_ACCUMULATION` (see there for why).
+ACCUMULATED_PRECISIONS: Final = ("fp16", "int8")
+
+
+def accumulates_in_float32(provider: str, precision: str) -> bool:
+    """Whether litetune sets `WEBGPU_FP32_ACCUMULATION` on a folder: a WebGPU fp16 or int8
+    folder (`ACCUMULATED_PRECISIONS`)."""
+    return provider.lower() == "webgpu" and precision in ACCUMULATED_PRECISIONS
+
+
+def _sessions(node: Any, path: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every dict under `node` with a `session_options` -- a model section and the sessions
+    nested in it, such as a decoder's `pipeline` list -- with where it is."""
+    if isinstance(node, dict):
+        if isinstance(node.get("session_options"), dict):
+            yield path, node
+        for key, value in node.items():
+            if key != "session_options":
+                yield from _sessions(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _sessions(value, path)
+
+
+def add_webgpu_fp32_accumulation(config_path: Path) -> list[str]:
+    """Set `WEBGPU_FP32_ACCUMULATION` in every session of the genai_config.json at
+    `config_path` that opens on WebGPU, for every path that builds a folder (the builder's,
+    mobius', litetune's own layout and Whisper's in `stt_onnx`). The provider's name is matched
+    without case, as onnxruntime-genai does (`config.cpp:238-239`), and a value the builder
+    wrote is replaced. Returns the sessions edited; raises ValueError when none opens on WebGPU,
+    and OSError or ValueError when the file cannot be read."""
+    key, value = WEBGPU_FP32_ACCUMULATION
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError("it has no model block")
+    written = []
+    for where, section in _sessions(model, ""):
+        for entry in _section_options(section) or []:
+            for provider, options in entry.items():
+                if provider.lower() == "webgpu" and isinstance(options, dict):
+                    options[key] = value
+                    written.append(where)
+    if not written:
+        raise ValueError("no session opens on the webgpu provider")
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    return written
+
+
+def accumulation_detail(written: list[str]) -> str:
+    key, value = WEBGPU_FP32_ACCUMULATION
+    return (
+        f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
+        "up its float16 inputs in float32, not in float16"
+    )
+
+
+def _webgpu_accumulation(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
+    """For a WebGPU folder, the builder's, mobius' or litetune's own layout:
+    `add_webgpu_fp32_accumulation`, where `accumulates_in_float32`."""
+    if not accumulates_in_float32(export.execution_provider, export.recipe):
+        return
+    name = ACCUMULATION_CHECK.format(recipe=export.variant)
+    try:
+        written = add_webgpu_fp32_accumulation(staging.out / GENAI_CONFIG)
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{GENAI_CONFIG} could not be edited: {exc}"),
+        )
+    _add(export.checks, events, Check.passed(name, accumulation_detail(written)))
 
 
 def _picture_folder(
