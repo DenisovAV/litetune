@@ -67,7 +67,7 @@ Where each stage runs:
 | a Whisper: `convert litertlm` | x86_64 only | yes | no | 3.12–3.14; run on 3.12 and 3.13 |
 | a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` no | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
 | a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.14; run on 3.12 |
-| a robot policy (π0.5): `tune`, `convert litertlm`, `convert onnx`, `verify` offline | x86_64 only (`tune` on CUDA) | yes; `tune` not run there | no | 3.12–3.14; run on 3.12 |
+| a robot policy (π0.5): `tune`, `convert litertlm`, `convert onnx`, `verify` offline | x86_64 (`tune` on CUDA) | `convert`, `verify` | — | 3.12–3.14; run on 3.12 |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.14; run on 3.12 |
 | a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 

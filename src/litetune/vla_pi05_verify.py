@@ -61,15 +61,23 @@ def closed_loop_refusal(config: Mapping[str, Any]) -> str | None:
 # 25.70 GB with 3.59 GB. The two ONNX peaks are equal whatever the graphs, so the policy's own
 # share is taken from them.
 POLICY_OVERHEAD: Final = 1.4
+# Offline verify holds more beside the policy while it computes the references: its peaks with the
+# policy the larger part were 25.70 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4 on Linux's GPU)
+# and 27.92 GB (LiteRT int8 on the CPU) for v044's 16.58 GB of float32 parameters, 1.69 times
+# them at most. Once the policy is freed, the graphs one at a time beside the process's own
+# `OFFLINE_HOST` bytes: on Linux's GPU 40.5 GB at fp32 and 30.2 GB at int8 where the largest graph
+# alone peaked at 39.18 and 28.87 (MEASUREMENTS.md, π0.5 on Linux: LiteRT's GPU accelerator).
+OFFLINE_POLICY_OVERHEAD: Final = 1.7
+OFFLINE_HOST: Final = 2_500_000_000
 GRAPH_FACTOR: Final[Mapping[str, float]] = {"litert": 2.5, "onnx": 0.75}
-# A candidate on the GPU holds its graphs in the GPU's memory too, at `GPU_GRAPH_FACTOR` times
-# their files: the largest ratio of GPU peak to graph size that offline verify of v044's ONNX
-# folders measured on an NVIDIA L4 (2026-12-27, nvidia-smi each minute), rounded up: fp32 16,742
-# MiB for 12.1 GiB of graphs (1.35), fp16 16,744 MiB for 6.0 GiB (2.73), int8 6,444 MiB for
-# 3.3 GiB (1.91), int4 4,378 MiB for 2.1 GiB (2.04). LiteRT is given the same factor, unmeasured,
-# for a Mac, where the GPU's memory is the machine's and torch cannot read it; on Linux it is
-# planned from its own peaks (`LINUX_LITERT_GPU_DEVICE_PEAKS`).
-GPU_GRAPH_FACTOR: Final[Mapping[str, float]] = {"litert": 2.8, "onnx": 2.8}
+# A candidate on the GPU holds its graphs in the GPU's memory too, at `GPU_GRAPH_FACTOR[recipe]`
+# times their files: per recipe, the ratio of GPU peak to graph size that offline verify of v044's
+# ONNX folders measured on an NVIDIA L4 (2026-12-27, nvidia-smi each minute), rounded up to a
+# tenth: fp32 16,742 MiB for 12.1 GiB of graphs (1.35), fp16 16,744 MiB for 6.0 GiB (2.73), int8
+# 6,444 MiB for 3.3 GiB (1.91), int4 4,378 MiB for 2.1 GiB (2.04); a recipe not among them, the
+# largest. LiteRT uses the same factors on a Mac, where the GPU's memory is the machine's; on
+# Linux it is planned from its own peaks (`LINUX_LITERT_GPU_DEVICE_PEAKS`).
+GPU_GRAPH_FACTOR: Final[Mapping[str, float]] = {"fp32": 1.4, "fp16": 2.8, "int8": 2.0, "int4": 2.1}
 # The GPU memory one π0.5 LiteRT graph took on Linux's GPU accelerator, at most over the four, by
 # recipe: offline verify of v044's folders, one graph open at a time with sharing off, on an
 # NVIDIA L4 (2026-12-28, nvidia-smi every 10 s), in MiB. Which graph each peak was is not
@@ -110,10 +118,10 @@ def policy_parameters(weights: Path) -> int:
     return count
 
 
-def policy_held(weights: Path) -> int:
+def policy_held(weights: Path, overhead: float = POLICY_OVERHEAD) -> int:
     """The bytes a closed-loop child's float32 policy takes: its parameters at 4 bytes, times
-    `POLICY_OVERHEAD`."""
-    return int(policy_parameters(weights) * 4 * POLICY_OVERHEAD)
+    `overhead` (`POLICY_OVERHEAD`; offline verify's, `OFFLINE_POLICY_OVERHEAD`)."""
+    return int(policy_parameters(weights) * 4 * overhead)
 
 
 def pi05_memory(
@@ -122,10 +130,12 @@ def pi05_memory(
     on_gpu: bool = False,
     compiled: int | None = None,
     compiled_gpu: int | None = None,
+    recipe: str | None = None,
 ) -> dict[str, int]:
     """{"gpu": bytes, "ram": bytes} one closed-loop child needs (vla_verify.memory_children): the
     float32 policy for the reference, and that plus the graphs for the candidate. A candidate
-    `on_gpu` also needs "candidate_gpu" bytes of the GPU's memory for its graphs. `compiled`, where
+    `on_gpu` also needs "candidate_gpu" bytes of the GPU's memory for its graphs, at the folder's
+    `recipe`'s `GPU_GRAPH_FACTOR`. `compiled`, where
     given, is what the graphs take in RAM once compiled (`linux_litert_gpu_plan`'s "graphs"), in
     place of their files times `GRAPH_FACTOR`; `compiled_gpu` likewise for the GPU's memory
     (`linux_litert_gpu_plan`'s "gpu_graphs")."""
@@ -139,9 +149,8 @@ def pi05_memory(
         graphs = compiled
     need = {"gpu": held, "ram": held + int(graphs)}
     if on_gpu:
-        need["candidate_gpu"] = int(
-            tflite * GPU_GRAPH_FACTOR["litert"] + onnx * GPU_GRAPH_FACTOR["onnx"]
-        )
+        factor = GPU_GRAPH_FACTOR.get(recipe or "", max(GPU_GRAPH_FACTOR.values()))
+        need["candidate_gpu"] = int((tflite + onnx) * factor)
         if compiled_gpu is not None:
             need["candidate_gpu"] = compiled_gpu
     return need
@@ -150,7 +159,7 @@ def pi05_memory(
 # Each π0.5 graph's peak RSS on Linux, compiled alone on LiteRT's GPU accelerator with constant
 # tensor sharing off, by recipe: v044's folders on an NVIDIA L4 (ai-edge-litert 2.4.1, WebGPU over
 # Vulkan, enforce_f32), 2026-12-27, GNU time's maximum resident set size in KiB. With sharing off,
-# which on Linux it must be (sharing stops the process there, LiteRT#10446), each graph compiles
+# which on Linux it must be (sharing stops the process there, LiteRT#13533), each graph compiles
 # its own copy of the weights, so the four a closed-loop candidate holds open take the sum. A
 # process that only compiled one graph started at 0.04 GB, so the sum counts little twice. int4 is
 # the rank-2 rewrite's (`vla_pi05`), whose embed graph is int8's byte for byte. fp16's embed,
@@ -261,10 +270,11 @@ def offline_plan(
     held: int, folder: Path, linux_gpu: Mapping[str, Any] | None, memory: int | None
 ) -> dict[str, Any]:
     """What offline verify of a π0.5 folder holds at its peak, and whether `memory` holds it: the
-    float policy while the references are computed (`held`), then, once it is freed, the graphs:
-    on Linux's GPU accelerator one at a time, the largest of `linux_gpu`'s scaled peaks;
-    elsewhere the files at `GRAPH_FACTOR` (LiteRT's one at a time is bounded by the four). Fits
-    where `memory` is not known, which the plan then says."""
+    float policy while the references are computed (`held`, at `OFFLINE_POLICY_OVERHEAD`), then,
+    once it is freed, the graphs beside `OFFLINE_HOST`: on Linux's GPU accelerator one at a time,
+    the largest of `linux_gpu`'s scaled peaks; elsewhere the files at `GRAPH_FACTOR` (LiteRT's one
+    at a time is bounded by the four). Fits where `memory` is not known, which the plan then
+    says."""
     peaks = linux_gpu.get("graph_peaks") if linux_gpu is not None else None
     estimated = not peaks
     if peaks:
@@ -275,7 +285,7 @@ def offline_plan(
             p.stat().st_size for pattern in ("*.onnx", "*.onnx.data") for p in folder.glob(pattern)
         )
         graphs = int(tflite * GRAPH_FACTOR["litert"] + onnx * GRAPH_FACTOR["onnx"])
-    need = max(held, graphs)
+    need = max(held, graphs + OFFLINE_HOST)
     return {
         "policy": held,
         "graphs": graphs,
@@ -294,7 +304,7 @@ def linux_litert_gpu_refusal(plan: Mapping[str, Any]) -> str | None:
         return None
     lead = (
         "on Linux, LiteRT's GPU accelerator compiles each π0.5 graph with its own copy of the "
-        "weights (constant tensor sharing stops the process there, LiteRT#10446), and the closed "
+        "weights (constant tensor sharing stops the process there, LiteRT#13533), and the closed "
         "loop holds all four open beside the float policy"
     )
     if plan["graphs"] is None:
@@ -423,10 +433,10 @@ class Pi05Candidate:
         import numpy as np
 
         self.np = np
-        self.kind = pi05.get("runtime", "litert")
+        self.kind = pi05["runtime"]
         if self.kind not in PI05_GRAPHS:
             raise RuntimeError(f"no π0.5 candidate for runtime {self.kind!r}")
-        self.accelerator = pi05.get("accelerator", "cpu")
+        self.accelerator = pi05["accelerator"]
         if self.accelerator not in ("cpu", "gpu"):
             raise RuntimeError(f"a π0.5 folder is not served on the {self.accelerator!r} "
                                "accelerator")
@@ -485,7 +495,7 @@ class Pi05Candidate:
         # GR00T's GPU options: float32 (enforce_f32), and constant_tensor_sharing by
         # `gpu_sharing`: on a Mac's Metal GPU every π0.5 graph but an fp32 or fp16 embed. On Linux
         # (WebGPU over Vulkan, an NVIDIA L4, ai-edge-litert 2.4.1, 2026-12-27) sharing
-        # stopped the process (signal 11, LiteRT#10446) compiling every graph of every recipe,
+        # stopped the process (signal 11, LiteRT#13533) compiling every graph of every recipe,
         # and without it every graph compiled fully accelerated and ran, int4's with the export's
         # rank-2 rewrite (`vla_pi05.RANK2_FC_SOURCE`).
         sharing[g] = gpu_sharing(pi05["paths"][g], gpu)
@@ -527,7 +537,7 @@ class Pi05Candidate:
     def _open_onnx(self, pi05, threads):
         import onnxruntime as ort
 
-        provider = pi05.get("provider", "cpu")
+        provider = pi05["provider"]
         on_gpu = self.accelerator == "gpu"
         if provider not in PI05_ONNX_PROVIDERS or (provider == "cpu") == on_gpu:
             raise RuntimeError(f"no ONNX Runtime provider {provider!r} for the "
@@ -744,6 +754,12 @@ class Pi05Candidate:
         times, dt = step_times(self.steps)
         for t in times:
             (v,) = self._run("step", x, np.full((1,), t, np.float32), keys, values, pad, offset)
+            # A narrower velocity would broadcast over the chunk and still read as an answer.
+            if np.shape(v) != x.shape:
+                raise ValueError(
+                    f"the step graph gave a velocity of shape {tuple(np.shape(v))} for an "
+                    f"action chunk of {tuple(x.shape)}"
+                )
             x = (x + np.float32(dt) * v).astype(np.float32)
         return x
 

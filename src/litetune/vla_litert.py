@@ -2022,10 +2022,10 @@ def no_float_embedding_table(path):
 
 def gpu_sharing(path, gpu):
     """Whether the LiteRT file at `path` is compiled with constant_tensor_sharing, the one rule
-    every verify script follows: never off the GPU, and never on Linux, where sharing stopped the
-    process (signal 11, google-ai-edge/LiteRT#10446: WebGPU over Vulkan on an NVIDIA L4,
-    ai-edge-litert 2.4.1, 2026-12-27) on every π0.5 graph; elsewhere exactly when the file holds
-    no float embedding table (`no_float_embedding_table`)."""
+    every verify script follows: never off the GPU, and never on Linux, where a graph compiled
+    with sharing stops the process (signal 11, google-ai-edge/LiteRT#13533: every wheel from
+    2.1.6, add_simple.tflite included); elsewhere exactly when the file holds no float embedding
+    table (`no_float_embedding_table`)."""
     import sys
 
     return gpu and not sys.platform.startswith("linux") and no_float_embedding_table(path)

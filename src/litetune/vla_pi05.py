@@ -206,7 +206,8 @@ def config_refusal(config: Mapping[str, Any]) -> str | None:
             "the policy holds a PEFT adapter (use_peft): convert reads a plain policy, which "
             "`tune` writes with the adapter merged"
         )
-    width = config.get("tokenizer_max_length")
+    # A config without it takes PI05Config's default (lerobot 0.7.1 configuration_pi05.py:89).
+    width = config.get("tokenizer_max_length", PI05_TOKENIZER_MAX_LENGTH)
     if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
         return f"the policy's config.json has no usable tokenizer_max_length ({width!r})"
     return None
@@ -286,8 +287,14 @@ PATCHES: Final = (
     },
 )
 
+# PI05Config's tokenizer_max_length (lerobot 0.7.1 configuration_pi05.py:89).
+PI05_TOKENIZER_MAX_LENGTH: Final = 200
 NOT_VERIFIED: Final = vg.NOT_VERIFIED
-CPU_ONLY: Final = vl.CPU_ONLY
+# Where convert's parity ran, and where verify runs the graphs.
+CPU_ONLY: Final = (
+    "the parity run used LiteRT's CompiledModel with the CPU accelerator; verify --backend gpu "
+    "runs the graphs on LiteRT's GPU accelerator"
+)
 RANDOM_INPUTS: Final = vg.RANDOM_INPUTS
 TOKENIZER_MODEL: Final = (
     "the preprocessor tokenizes with the tokenizer its config names (π0.5: "
@@ -601,9 +608,10 @@ FP32_MIN_COSINE: Final = 0.9999
 def fp32_problem(
     recipe: str, block: Mapping[str, Any], cosine_required: bool = False
 ) -> str | None:
-    """Why an fp32 chain is not the policy's function, or None (any other recipe: None).
+    """Why an fp32 chain is not the policy's function, or None (any other recipe: None). A name
+    is the recipe it stands for (`vla_litert.resolve`): "none" is fp32's too.
     `cosine_required` for ONNX, whose chain carries a cosine (vla_pi05_onnx.onnx_e2e)."""
-    if recipe != "fp32":
+    if vl.resolve(recipe) != recipes.NO_QUANTIZATION:
         return None
     reference = block.get("reference_mean_abs")
     if not _number(reference) or reference <= 0:
@@ -1636,8 +1644,10 @@ GRAPHS = ("embed", "vision", "prefix", "head")
 
 
 def peak_rss():
-    import resource
-
+    try:
+        import resource
+    except ImportError:  # Windows
+        return None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # ru_maxrss is bytes on macOS and kilobytes on Linux.
     return int(peak if sys.platform == "darwin" else peak * 1024)

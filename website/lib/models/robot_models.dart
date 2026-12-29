@@ -25,7 +25,7 @@ import 'measured_cards.dart';
 /// compared offline). Its architecture, PaliGemma (gemma_2b) with a Gemma 300M action
 /// expert, is the checkpoint's `config.json` (`paligemma_variant`,
 /// `action_expert_variant`).
-/// That it tunes with LoRA (the method that has run on it, on CUDA), the
+/// That it tunes with LoRA, the
 /// four recipes and the CPU are the README's π0.5 row and docs/models.md, *Robot policies: π0.5*; `tune`
 /// refuses `--quantized-base` on a VLA split (`vla_tune.LLM_ONLY_FLAGS`).
 /// "About 3.6B parameters" is the sum of the tensor shapes in its
@@ -84,7 +84,7 @@ class RobotModels extends StatelessComponent {
   );
 
   static const MeasuredRun pi05 = (
-    name: 'π0.5 LIBERO',
+    name: 'π0.5',
     slug: 'pi05',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.text, ModelInput.images, ModelInput.robotState],

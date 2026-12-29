@@ -574,7 +574,7 @@ void main() {
       'Whisper tiny FLEURS Swahili': ModelType.stt,
       'Whisper base FLEURS Swahili': ModelType.stt,
       'Whisper small FLEURS Swahili': ModelType.stt,
-      'π0.5 LIBERO': ModelType.vla,
+      'π0.5': ModelType.vla,
     });
     // Every other card is a language model of text alone.
     for (final MapEntry(:key, :value) in kinds.entries) {

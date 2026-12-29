@@ -589,12 +589,9 @@ def train_argv(
             # 107-108); a checkpoint trained with its VLM frozen would pass both on from its
             # config.json. A LoRA run's scope is its targets, so it leaves them as they are.
             argv += ["--policy.train_expert_only=false", "--policy.freeze_vision_encoder=false"]
-        # v044's config.json asks for torch.compile in max-autotune mode; PI05Config's default
-        # is off (configuration_pi05.py:102), and so is this run's, on every device. With it,
-        # a LoRA run of v044 failed on both devices it was tried on: on mps inductor's generated
-        # Metal kernel did not compile at the first training step (2026-12-25, Apple M5 Pro), and
-        # on CUDA at batch 16 the first backward ran out of an A100's 40 GB (37.5 GiB allocated);
-        # without it the same run took 14.08 GB by LeRobot's mem_gb (2026-12-25).
+        # v044's config.json asks for torch.compile in max-autotune mode; this run turns it off
+        # on every device, PI05Config's default (configuration_pi05.py:102); the LoRA run took
+        # 14.08 GB without it, by LeRobot's mem_gb (2026-12-25).
         argv.append("--policy.compile_model=false")
     if device is not None:
         argv.append(f"--policy.device={device}")
@@ -698,10 +695,16 @@ def digest(path):
     + PI05_LOADER_SOURCE
     + r'''
 
-# How far a merged weight's change may sit from the adapter's own update (`expected_deltas`),
-# relative to the largest element of that update, before the update counts as lost: a merge in
-# bfloat16 rounds most of a small update away (8 bits of mantissa), a float32 one keeps it.
-MERGE_TOLERANCE = 0.01
+# Each dtype's machine epsilon (torch.finfo(dtype).eps), by str(dtype): a merged weight is
+# checked against base + update within the rounding of the dtype it is held in (`merge_change`).
+DTYPE_EPS = {"torch.float32": 2.0**-23, "torch.float16": 2.0**-10, "torch.bfloat16": 2.0**-7}
+# How many epsilons of |base + update| and |update| an element of a merged weight may sit from
+# base + update: PEFT rounds the update once in the weight's dtype and the sum once more
+# (peft 0.22.0 tuners/lora/layer.py), each within half an epsilon; four leaves room for the
+# update's own matmul in that dtype.
+MERGE_ROUNDINGS = 4.0
+# The smallest normal float32: a bound of zero (a zero weight and a zero update) still divides.
+FLOAT_TINY = 2.0**-126
 
 
 def expected_deltas(peft_model):
@@ -727,9 +730,11 @@ def expected_deltas(peft_model):
 def merge_change(before, after, expected=None):
     """How many tensors the merge changed, of those both state dicts hold, and how many of the
     merged ones hold a value that is not finite (a diverged adapter: its nan would otherwise
-    compare as no change). With `expected` (`expected_deltas`), also how far each adapted
-    weight's change is from the adapter's update, relative to that update's largest element,
-    and how many lost it (`MERGE_TOLERANCE`)."""
+    compare as no change). With `expected` (`expected_deltas`), also each adapted weight against
+    its base plus the adapter's update: the worst element's distance as a fraction of what the
+    weight's dtype rounds (`MERGE_ROUNDINGS` epsilons of |base + update| and |update|), and how
+    many tensors exceed it, a merge that lost the update. An update of zero on a weight the merge
+    left alone matches; that the merge changed anything at all is `changed_tensors`."""
     shared = sorted(set(before) & set(after))
     changed = nonfinite = 0
     worst = 0.0
@@ -753,14 +758,19 @@ def merge_change(before, after, expected=None):
             if key not in before or key not in after:
                 missing += 1
                 continue
-            got = after[key].detach().float().cpu() - before[key].float()
-            scale = want.abs().max().item()
-            if got.shape != want.shape or scale == 0.0:
+            merged = after[key].detach()
+            eps = DTYPE_EPS.get(str(merged.dtype))
+            want = want.float()
+            if eps is None or tuple(merged.shape) != tuple(want.shape):
                 missing += 1
                 continue
-            error = (got - want).abs().max().item() / scale
+            if not want.numel():
+                continue
+            target = before[key].float() + want
+            bound = (target.abs() + want.abs()) * (MERGE_ROUNDINGS * eps) + FLOAT_TINY
+            error = ((merged.float().cpu() - target).abs() / bound).max().item()
             relative = max(relative, error)
-            lost += error > MERGE_TOLERANCE
+            lost += error > 1.0
         out.update({"expected_tensors": len(expected), "unmatched_tensors": missing,
                     "worst_relative_error": relative, "lost_tensors": lost})
     return out
@@ -974,10 +984,25 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
     return policy, adapter
 
 
+def pi05_state_name(name):
+    """The state-dict name LeRobot loads a π0.5 file's tensor under (lerobot 0.7.1
+    policies/pi05/modeling_pi05.py, `_fix_pytorch_state_dict_keys` and
+    `_convert_openpi_state_dict`): OpenPI's `action_time_mlp_in.` and `action_time_mlp_out.` are
+    `time_mlp_in.` and `time_mlp_out.`, and a key without the `model.` prefix gains it."""
+    for old, new in (("action_time_mlp_in.", "time_mlp_in."),
+                     ("action_time_mlp_out.", "time_mlp_out.")):
+        if name.startswith(old):
+            name = new + name[len(old):]
+            break
+    return name if name.startswith("model.") else "model." + name
+
+
 def write_in_base_layout(policy, base_weights, policy_dir, adapted):
     """The merged π0.5 policy as its base's `model.safetensors` holds it: every tensor the adapter
-    left alone byte for byte the base's, in its dtype, and each adapted one (`adapted`, names
-    `expected_deltas` gives) in float32, which keeps its update (`merge_change`). LeRobot's own
+    left alone byte for byte the base's, under the base's name and in its dtype, and each adapted
+    one (`adapted`, the state-dict names `expected_deltas` gives) in float32, which keeps its
+    update (`merge_change`). A base file's name is matched to the policy's by LeRobot's own
+    rule (`pi05_state_name`): an OpenPI checkpoint's keys carry no `model.` prefix. LeRobot's own
     save writes its in-memory state instead: the lm_head again as the language embedding and the
     vision path in float32, a file larger than the base's. Raises ValueError if an adapted
     weight is not in the base's file under its name and shape."""
@@ -988,18 +1013,19 @@ def write_in_base_layout(policy, base_weights, policy_dir, adapted):
     state = policy.state_dict()
     out = {}
     with safe_open(str(base_weights), "pt") as base:
-        names = set(base.keys())
+        names = {pi05_state_name(name): name for name in base.keys()}
         missing = [name for name in adapted if name not in names]
         if missing:
             raise ValueError(
                 f"the base's model.safetensors has no {', '.join(missing[:5])}: the merged "
                 "weights cannot be written in its layout"
             )
+        wanted = {names[name]: name for name in adapted}
         metadata = base.metadata()
         for name in base.keys():
             tensor = base.get_tensor(name)
-            if name in adapted:
-                merged = state[name].detach().to("cpu", torch.float32).contiguous()
+            if name in wanted:
+                merged = state[wanted[name]].detach().to("cpu", torch.float32).contiguous()
                 if tuple(merged.shape) != tuple(tensor.shape):
                     raise ValueError(
                         f"{name} is {tuple(merged.shape)} merged and {tuple(tensor.shape)} in "
@@ -1454,9 +1480,9 @@ def _policy_problem(
         if isinstance(merge, Mapping) and isinstance(lost, int) and not isinstance(lost, bool):
             if lost > 0:
                 return (
-                    f"merging the adapter lost its update in {lost} tensor(s) (worst relative "
-                    f"error {merge.get('worst_relative_error')!r}): the policy written is not "
-                    "the tuned one",
+                    f"merging the adapter lost its update in {lost} tensor(s) (worst element "
+                    f"{merge.get('worst_relative_error')!r} times what the weight's dtype "
+                    "rounds from base + update): the policy written is not the tuned one",
                     merge,
                 )
         unmatched = merge.get("unmatched_tensors") if isinstance(merge, Mapping) else None

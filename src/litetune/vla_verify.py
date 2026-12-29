@@ -120,8 +120,8 @@ from litetune.vla_pi05 import GRAPHS as PI05_GRAPHS
 from litetune.vla_pi05 import TOKENIZER_FINGERPRINT, pi05_graphs, pi05_tokenizer
 from litetune.vla_pi05_onnx import pi05_onnx_graphs
 from litetune.vla_pi05_verify import CLOSED_LOOP_ACTION_STEPS as PI05_ACTION_STEPS
-from litetune.vla_pi05_verify import OFFLINE_SCRIPT as PI05_OFFLINE_SCRIPT
 from litetune.vla_pi05_verify import (
+    OFFLINE_POLICY_OVERHEAD,
     PI05_CANDIDATE_SOURCE,
     PI05_REFERENCE_SOURCE,
     closed_loop_refusal,
@@ -131,6 +131,7 @@ from litetune.vla_pi05_verify import (
     pi05_memory,
     policy_held,
 )
+from litetune.vla_pi05_verify import OFFLINE_SCRIPT as PI05_OFFLINE_SCRIPT
 from litetune.vla_tune import POLICY_DIR_NAME
 
 logger = logging.getLogger(__name__)
@@ -432,7 +433,7 @@ class LitertCandidate:
         # through its external-weights path, where without it building them overran a heap
         # buffer; with it, a float32 embedding table stops the process ("EMBEDDING_LOOKUP:
         # Unsupported external weights type: 1"), and the int8 one compiles (2026-12-12).
-        # Never on Linux (`gpu_sharing`, LiteRT#10446).
+        # Never on Linux (`gpu_sharing`, LiteRT#13533).
         sharing = gpu_sharing(litert["path"], accelerator == "gpu")
         options = Options(hardware_accelerators=chosen,
                           cpu_options=CpuOptions(num_threads=threads),
@@ -2505,10 +2506,8 @@ def pi05_policy_once(lerobot_eval):
     key, `pi05_policy_key`; any other is refused).
 
     A child runs lerobot-eval once per suite it holds (`run_child`), and each run builds its own
-    policy (lerobot 0.7.1 scripts/lerobot_eval.py eval_main, make_policy). A 23-child closed
-    loop on a 541 GB machine had a child exit -9 as its children moved to their second suite
-    (2026-12-25, MEASUREMENTS.md *A robot policy: π0.5 in LIBERO*), each about to load the
-    float32 policy again (v044's 4,143,404,816 parameters, `vla_pi05_verify.policy_parameters`,
+    policy (lerobot 0.7.1 scripts/lerobot_eval.py eval_main, make_policy), the float32 policy
+    again each time (v044's 4,143,404,816 parameters, `vla_pi05_verify.policy_parameters`,
     16.6 GB); here it is loaded once. Nothing of the policy is carried between episodes: rollout
     resets it first, and eval_main puts it in eval mode. Returns the count of builds and reuses."""
     make_policy = lerobot_eval.make_policy
@@ -4509,7 +4508,7 @@ def run_vla_verify(request: VlaVerifyRequest, events: EventStream | None = None)
     if pi05:
         # The offline run's peak, before it starts: the policy, then the graphs once it is freed.
         try:
-            held = policy_held(policy / POLICY_WEIGHTS)
+            held = policy_held(policy / POLICY_WEIGHTS, OFFLINE_POLICY_OVERHEAD)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.exception("could not read the policy's parameter count")
             return refuse(
@@ -4915,6 +4914,7 @@ def _closed_loop(
                 on_gpu=_mapping(candidate.get("pi05")).get("accelerator") == "gpu",
                 compiled=linux_gpu["graphs"] if linux_gpu is not None else None,
                 compiled_gpu=linux_gpu["gpu_graphs"] if linux_gpu is not None else None,
+                recipe=(_json_object(model / CONVERT_RECORD_NAME) or {}).get("recipe"),
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.exception("could not read the policy's parameter count")

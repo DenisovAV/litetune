@@ -715,67 +715,49 @@ the vision tower on a -1 image for each empty camera and then masks its tokens o
 attention; the host feeds zeros and skips the call, and convert measures what that changes (0 on
 the four probes). The prompt is LeRobot's: the task, then the state's 256 bins, then
 `Action: `. LeRobot's tokenizer step cuts a prompt at `tokenizer_max_length` without saying so;
-every litetune script that preprocesses refuses one instead.
+every litetune script that preprocesses takes prompts up to that length whole.
 
-LiteRT's int4 is GR00T's selection (`vla_groot.generated`): rounded to nearest, with int8
+LiteRT's int4 is GR00T's selection (`vla_groot.generated`): int4 is rounded to nearest, with int8
 channelwise for a fully connected weight whose input a block of 32 does not divide (SigLIP's MLP
 down projections, 4,304 wide) and for one with a block whose int4 scale would be 0 in float16, and
-int4 with one scale per channel for a weight one block wide; on v044, SigLIP's 27 down projections,
-one SigLIP up projection and six of the head's weights are int8 (MEASUREMENTS.md). GPTQ is not wired for these graphs, and the int4 build check carries that as its
-caveat. ONNX's int8 and int4 are GR00T's `MatMulNBits` recipes; ONNX Runtime 1.32.0's quantizer
-pads the 4,304 input to whole blocks of 32 (`matmul_nbits_quantizer.py`). The embedding table is
-the exception: GR00T's `quantize_dynamic` of the Gather gives the whole table one scale, which on
-this Gemma table (|w| up to 11.6, a row's peak 1.35 at the median) moves an entry by 14.4% of the
-mean |w| on 20,000 sampled rows and took the int8 chain to a cosine of 0.598; π0.5's table is int8
-with one scale per hidden column (`vla_pi05_onnx.table_int8`), 1.0% on the same rows, and the
-chain's cosine is 0.99914 (MEASUREMENTS.md, *A robot policy: π0.5 in LIBERO*).
+int4 with one scale per channel for a weight one block wide. ONNX's int8 and int4 are GR00T's
+`MatMulNBits` recipes; ONNX Runtime 1.32.0's quantizer pads the 4,304 input to whole blocks of 32
+(`matmul_nbits_quantizer.py`). The embedding table is int8 with one scale per hidden column
+(`vla_pi05_onnx.table_int8`), where GR00T's `quantize_dynamic` of the Gather gives the whole table
+one scale, and the int8 chain's cosine with the policy is 0.99914 (MEASUREMENTS.md, *A robot
+policy: π0.5 in LIBERO*).
 
 `verify --backend gpu` runs the LiteRT graphs as GR00T's run (`vla_pi05_verify.Pi05Candidate`):
 CompiledModel's GPU accelerator alone, float32 activations (`enforce_f32`), on a Mac constant
-tensor sharing for every graph but an fp32 or fp16 `embed` (`no_float_embedding_table`), and a run
-refused unless every graph is fully accelerated. On Linux sharing is off: on an NVIDIA L4
-(WebGPU over Vulkan, ai-edge-litert 2.4.1, 2026-12-27) each graph of each recipe opened with it
-stopped the process with signal 11 within a second, google-ai-edge/LiteRT#10446 (closed; the
-commit that fixed it, bf73b21c, was reverted the same day by dc90c901). Without it every graph
-compiles fully accelerated, int4's once its quantized fully connected ops take a rank-2 input:
-ml_drift refused them ("Unable to parse bc coord for BATCH axis" on a `convolution1x1` whose
-requested output shape is batch-first, google-ai-edge/LiteRT#12496, open, its fix #12497
-unmerged), and `vla_pi05.RANK2_FC_SOURCE` puts a RESHAPE before each FULLY_CONNECTED with
-quantized weights, a rank-3 input and a rank-2 output, the weights byte for byte and the CPU's
-outputs bit for bit. `verify` on Linux's GPU reads each graph before it opens one and refuses a
-folder that still has an int4 op of that shape (`pi05_rank3_int4_fc`; v044's int8 graphs compiled
-there without the rewrite); the Metal delegate builds blockwise int4 only with sharing
-(google-ai-edge/LiteRT#13457 and #13133). Without sharing each graph's compile alone peaks far
-over its file (int8's 0.32 GB head at 28.9 GB, fp32's at 39.2 GB), and the int8 verify, the four
-graphs and the float policy in one process, left the 64 GB host unresponsive. The offline
-comparison computes every reference first, frees the policy, and runs the graphs one at a time,
-every sample through each (`Pi05Candidate.run_all`, the same chunks bit for bit as the four run
-together, on a Mac's Metal GPU too); so every recipe verified on the L4 (MEASUREMENTS.md *π0.5 on
-Linux: LiteRT's GPU accelerator*). The closed loop needs all four graphs at every step beside the
-policy, so on Linux's GPU it plans them from each graph's peak compiled alone on the L4
+tensor sharing for every graph but an fp32 or fp16 `embed` (`no_float_embedding_table`), every
+graph fully accelerated. On Linux sharing is off (`vla_litert.gpu_sharing`,
+google-ai-edge/LiteRT#13533), and every graph compiles fully accelerated, int4's with its
+quantized fully connected ops given a rank-2 input: `vla_pi05.RANK2_FC_SOURCE` puts a RESHAPE
+before each FULLY_CONNECTED with quantized weights, a rank-3 input and a rank-2 output, the
+weights byte for byte and the CPU's outputs bit for bit (google-ai-edge/LiteRT#12496). `verify`
+on Linux's GPU reads each graph's int4 ops before it opens one (`pi05_rank3_int4_fc`). Without
+sharing each graph compiles its own weights, so the offline comparison computes every reference
+first, frees the policy, and runs the graphs one at a time, every sample through each
+(`Pi05Candidate.run_all`, the same chunks bit for bit as the four run together, on a Mac's Metal
+GPU too); every recipe verified so on the L4 (MEASUREMENTS.md *π0.5 on Linux: LiteRT's GPU
+accelerator*). The closed loop holds all four graphs at every step beside the policy, so on
+Linux's GPU it plans them from each graph's peak compiled alone on the L4
 (`vla_pi05_verify.LINUX_LITERT_GPU_PEAKS`) plus the float policy, against the machine's memory,
-and records the plan (`linux_litert_gpu_plan`): int4 fits 64 GB, int8, fp16 and fp32 do not. The first fp32 run on a Mac's Metal GPU
-(ai-edge-litert 2.4.1) moved the actions by 0.668 on average with all four graphs fully
-accelerated; `embed`, `vision` and `prefix` matched the CPU on the same inputs and the head did
-not. Two shapes in the head were computed wrongly there, each found again on a minimal graph: a
-softmax of scores plus a bias built by appending a constant block of zeros to the prefix's bias
-(max |Δ| 0.865 against the CPU on random scores), and a 2-D (50, 1024) tensor times a constant
-(1, 1, 1024), which is what the converter wrote for the gated attention output (max |Δ| 13.6 on
-random inputs). `vla_pi05_script.ExpertStep` extends the pad mask with ones before the
-arithmetic and keeps the attention output and its gate two-dimensional: the same values element
-by element, held to LeRobot's bias by a torch test, and the ONNX step shares the code. With the
-ten steps unrolled each step's gate is a constant, and the converter's FuseFullyConnectedAndMul
-(TensorFlow's `optimize_pass.cc`) folds a constant multiply of the same rank into the fully
-connected weight before it, one copy per step; `_gated` clamps the projection to ±3e38 first,
-which changes only a value beyond float32's largest, so the multiply stays apart. The fp32
-`head.tflite` holds each of the expert's weights once: 126 buffers of at least 1 MiB, 1.25 GB,
-where the head before the Metal rewrite held each MLP down projection once per step, 3.97 GB
-(read from the files' flatbuffers). The ONNX graphs run on onnxruntime's WebGPU plugin provider
-(onnxruntime-ep-webgpu 0.6.0, in `vla-pi05`) off Linux, and on its CUDA provider on Linux
-(`vla-pi05-cuda`, which swaps onnxruntime for onnxruntime-gpu 1.32.0) with its TF32 off
-(`PI05_PROVIDER_OPTIONS`, read back from each session and held in the run's record: onnxruntime
-defaults it on, `cuda_execution_provider_info.h:90-91` at v1.32.0), the CPU fallback off and
-each graph's first run profiled: on WebGPU and on CUDA no operator may run elsewhere. The device lookup and the profile reading are
+and records the plan (`linux_litert_gpu_plan`).
+
+`vla_pi05_script.ExpertStep` extends the pad mask with ones before the arithmetic and keeps the
+attention output and its gate two-dimensional, the same values element by element, held to
+LeRobot's bias by a torch test; the ONNX step shares the code. With the ten steps unrolled each
+step's gate is a constant, and the converter's FuseFullyConnectedAndMul (TensorFlow's
+`optimize_pass.cc`) would fold a constant multiply of the same rank into the fully connected
+weight before it, one copy per step; `_gated` clamps the projection to ±3e38 first, which changes
+only a value beyond float32's largest, so the multiply stays apart. The ONNX
+graphs run on onnxruntime's WebGPU plugin provider (onnxruntime-ep-webgpu 0.6.0, in `vla-pi05`)
+off Linux, and on its CUDA provider on Linux (`vla-pi05-cuda`, which swaps onnxruntime for
+onnxruntime-gpu 1.32.0) with its TF32 off (`PI05_PROVIDER_OPTIONS`, read back from each session and
+held in the run's record: onnxruntime defaults it on, `cuda_execution_provider_info.h:90-91` at
+v1.32.0), the CPU fallback off and each graph's first run profiled: on WebGPU and on CUDA every
+operator runs on the GPU provider. The device lookup and the profile reading are
 `ort_gpu.ORT_GPU_SOURCE`, which bge-small-en-v1.5's ONNX engine includes too.
 
 ### Measured
@@ -783,19 +765,16 @@ each graph's first run profiled: on WebGPU and on CUDA no operator may run elsew
 What was measured on `lerobot/pi05_libero_finetuned_v044` is in MEASUREMENTS.md, *A robot policy:
 π0.5 in LIBERO*: each graph against what LeRobot computed on the same seeded observations and the
 four chained against `predict_action_chunk` with the same noise, for every recipe of both
-formats; offline `verify` of the fp32 and int8 folders on held-out LIBERO episodes; two changes to
-the expert step that the fp32 gate fails; the LoRA plan built as `lerobot-train` builds it; and
-LiteRT and ONNX int8 in LIBERO's closed loop, both sides taking 10 of each chunk's 50 actions
-(LeRobot's LIBERO setting for π0.5).
+formats; offline `verify` of every recipe on held-out LIBERO episodes; two changes to the expert
+step that the fp32 gate fails; the LoRA plan built as `lerobot-train` builds it; and LiteRT and
+ONNX int8 in LIBERO's closed loop, both sides taking 10 of each chunk's 50 actions (LeRobot's
+LIBERO setting for π0.5).
 
-A closed-loop process runs one lerobot-eval per suite it holds, and each run builds its own policy
-(lerobot 0.7.1 `scripts/lerobot_eval.py`, `eval_main`); the first closed-loop run had a process
-killed (exit −9) as the processes moved to their second suite, so a π0.5 process builds the policy
-once and hands it to every later suite (`pi05_policy_once`, which refuses a run asking for another
-policy). `tune` has trained v044 with LoRA on one GPU, with torch.compile off (the checkpoint's
-own setting, `compile_model: true` in `max-autotune`, stopped at step 0's backward with 37.49 GiB
-allocated by PyTorch on the 39.49 GiB A100), and the tuned policy converted to both formats and
-verified offline (MEASUREMENTS.md, *A π0.5 tuned by litetune from `lerobot/pi05_libero_finetuned_v044`*).
+A closed-loop process runs one lerobot-eval per suite it holds (lerobot 0.7.1
+`scripts/lerobot_eval.py`, `eval_main`); a π0.5 process builds the policy once for all its suites
+(`pi05_policy_once`). `tune` runs with torch.compile off, and has trained v044 with LoRA on one
+GPU; the tuned policy converted to both formats and verified offline (MEASUREMENTS.md, *A π0.5
+tuned by litetune from `lerobot/pi05_libero_finetuned_v044`*).
 
 The LoRA schedule is PI05Config's, 1,000 warmup steps and the cosine decay over the whole run, not
 the checkpoint's own `scheduler_decay_steps` 6,000: LeRobot's
@@ -805,14 +784,10 @@ The rate, 2.5e-5 to 2.5e-6, is openpi's for its LoRA config `pi0_libero_low_mem_
 `215abfb2`, `src/openpi/training/config.py` and `optimizer.py`, `CosineDecaySchedule`).
 
 `tune` merges a π0.5 adapter into a float32 build of the base and writes the policy in the base's
-own file layout (`vla_tune.write_in_base_layout`): every tensor the adapter left alone is the
+own file layout (`vla_tune.write_in_base_layout`), each of the base file's names matched to the
+policy's as LeRobot loads it (`pi05_state_name`): every tensor the adapter left alone is the
 base's `model.safetensors` tensor byte for byte, each adapted one float32. LeRobot builds v044 in
 bfloat16 and PEFT adds the update in the weight's dtype (peft 0.22.0 `tuners/lora/layer.py`,
-`merge`), and on the 401-step adapter (rank 16, alpha 8) that merge rounded away between 33% and
-83% of each of the 40 updates (the relative error of the update written, median 0.57), against at
-most 3.4e-5 in float32. For v044 that file is the base's 7.47 GB and 85 MB more for the 36 adapted
-expert projections the base holds in bfloat16, 7.56 GB, as counted from the base's and the
-adapter's headers (no tune has written one yet). LeRobot's own save of the 401-step policy wrote
-9.35 GB, adding the lm_head again as the language embedding and the vision path in float32.
-The written config.json asks for float32: LeRobot's `from_pretrained` builds the policy in its
+`merge`); in float32 the 401-step adapter's 40 updates are kept within float32's rounding
+(`merge_change`). For v044 that file is 7.56 GB. The written config.json asks for float32: LeRobot's `from_pretrained` builds the policy in its
 config's dtype, and in v044's bfloat16 it would round the update away again on load.

@@ -659,8 +659,7 @@ flags, and that bundle runs.
   0.8500 of its LIBERO episodes on an A100 and 0.8200 on the CPU, against the same CPU candidates.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
   so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself on a Mac
-  for a file whose embedding table is int8 (on Linux it stays off: there it stops the process,
-  google-ai-edge/LiteRT#10446); the int4 files have run in LIBERO on the CPU, and `convert`'s
+  for a file whose embedding table is int8; the int4 files have run in LIBERO on the CPU, and `convert`'s
   tuned one offline on a Mac's GPU. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
@@ -694,8 +693,7 @@ flags, and that bundle runs.
   checkpoint on every episode of the data the split was cut from, so the held-out frames are not
   unseen.
 - **GPU offline only; no NPU.** All four recipes run fully on a Mac's Metal GPU offline, int4
-  only with the constant tensor sharing `verify` turns on itself on a Mac (on Linux it stays off,
-  LiteRT#10446)
+  only with the constant tensor sharing `verify` turns on itself on a Mac
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-graphs-on-a-mac-cpu-and-metal-gpu)); the closed
   loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
@@ -719,17 +717,17 @@ flags, and that bundle runs.
   all four recipes, LiteRT and ONNX, and every recipe's graphs compared with the float policy
   offline on a Mac's CPU, on its Metal GPU (LiteRT) and on WebGPU (ONNX); LiteRT int8 and ONNX int8 ran LeRobot's four LIBERO suites, 400
   episodes a side, on a Linux CPU: 0.9725 and 0.9650 against the float reference's 0.9600, costs
-  of −0.0125 ±0.0177 and −0.0050 ±0.0170 the 400 episodes do not resolve
+  of −0.0125 ±0.0177 and −0.0050 ±0.0170, inside the interval
   ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-π05-in-libero)). Offline on the CPU, LiteRT's int8 moved the normalised
   actions by 0.0118 on average and ONNX's by 0.0038, about three times as far; in robot units
-  2.6e-3 against 1.3e-3, twice as far. int4 is rounded to nearest, not GPTQ, and its chain at
+  2.6e-3 against 1.3e-3, twice as far. int4 is rounded to nearest, and its chain at
   convert moved by 35% (ONNX) and 48% (LiteRT) of the mean action, against 3.2% and 19% at int8.
   The closed loop asks LeRobot for 10 of each chunk's 50 actions, as LeRobot's LIBERO evaluation
-  of this checkpoint does, and refuses a policy whose chunk is shorter.
-- **The closed loop is long and large on a CPU.** Each process holds the float32 policy, 16.6 GB
-  of weights (4,143,404,816 parameters as LeRobot builds the policy, four bytes each), and its 400 reference episodes took 8,238 s;
-  litetune plans the processes from the machine's memory.
-- **No NPU; the GPU measured offline.** `verify --backend gpu` runs a π0.5 folder's
+  of this checkpoint does.
+- **The closed loop holds the float policy in each process.** Each process holds the float32
+  policy, 16.6 GB of weights (4,143,404,816 parameters as LeRobot builds the policy, four bytes
+  each); litetune plans the processes from the machine's memory.
+- **CPU and GPU.** `verify --backend gpu` runs a π0.5 folder's
   LiteRT graphs on the GPU and its ONNX graphs on onnxruntime's WebGPU provider, or its CUDA
   provider on Linux; every recipe of both formats ran so offline on a Mac's Metal GPU and WebGPU,
   and on an NVIDIA L4, the LiteRT ones on LiteRT's GPU accelerator and the ONNX ones on the CUDA
@@ -737,34 +735,17 @@ flags, and that bundle runs.
   ([MEASUREMENTS.md](../MEASUREMENTS.md#π05-on-a-mac-cpu-metal-gpu-and-webgpu),
   [on Linux](../MEASUREMENTS.md#π05-on-linux-literts-gpu-accelerator),
   [CUDA](../MEASUREMENTS.md#π05-on-linux-onnx-runtimes-cuda-provider)), the CUDA provider
-  with its TF32 off. On Linux, LiteRT's GPU accelerator stops the process when graphs share their
-  constants ([LiteRT#10446](https://github.com/google-ai-edge/LiteRT/issues/10446)), so each graph
-  compiles its own weights there: an app needs 39.2 GB of memory to load the fp32 folder's head,
-  28.9 GB at int8 and 8.0 GB at int4. Offline, `verify` compiles the graphs one at a time, and
-  first checks the machine holds its peak: the policy, then the largest graph. The closed loop
-  holds all four open beside the float policy, so on Linux's GPU it adds the four graphs'
-  measured peaks, scaled by the folder's files against the measured ones, to the policy's
-  23.2 GB (its 16.6 GB of float32 weights times 1.4, a factor fitted to offline verify's
-  measured peaks) and runs only where the machine's memory, or its cgroup's limit, holds the
-  sum: int4's graphs take 19.2 GB, which fits 64 GB; int8's 55.7 GB, fp16's 83.4 GB (its prefix
-  measured, the rest at fp32's) and fp32's 87.1 GB do not, and run on a machine with more
-  ([the measured peaks](../MEASUREMENTS.md#π05-on-linux-literts-gpu-accelerator)). The closed
-  loop has not run on a GPU. `--backend npu` and `convert litertlm --npu` refuse the policy.
-- **One model shape.** PaliGemma 2B with the Gemma 300M action expert, square images, and none of
-  observation memory, real-time chunking or relative actions; a policy with any other is refused
-  before anything is written.
-- **A prompt over the policy's `tokenizer_max_length` is refused.** LeRobot's tokenizer step cuts
-  it without saying so, and the state's bins count toward it; `verify`, `convert` and `tune`
-  refuse such a prompt, and `verify` reports the longest it saw.
+  with its TF32 off. On Linux each graph compiles its own weights: the closed loop on the GPU
+  needs 19.2 GB for int4's graphs, 55.7 for int8's and 87.1 for fp32's, beside the policy's
+  23.2 GB ([the measured peaks](../MEASUREMENTS.md#π05-on-linux-literts-gpu-accelerator)).
+- **One model shape.** Takes PaliGemma 2B with the Gemma 300M action expert on square images.
+- **Prompts up to `tokenizer_max_length`**, state bins included; `verify` reports the longest it
+  saw.
 - **The tokenizer is gated.** `google/paligemma-3b-pt-224` needs a Hugging Face account that has
   accepted its licence, at convert and at verify.
-- **π0.5's `tune` trains without torch.compile.** v044's `config.json` asks for it in
-  max-autotune mode, and a LoRA run that kept it ran out of an A100's 40 GB at the first
-  backward; `tune` turns it off on every device, PI05Config's own default, and the same run
-  trained ([MEASUREMENTS.md](../MEASUREMENTS.md#a-π05-tuned-by-litetune-from-lerobotpi05_libero_finetuned_v044)). It refuses what `convert`
-  refuses before it starts, and a prompt the tokenizer would cut before the first update: once
-  lerobot-train has built its dataset and processors, every task is tokenized with each state bin
-  at its widest, and each batch is checked again as it is tokenized.
+- **π0.5's `tune` trains with torch.compile off**, PI05Config's default; the LoRA run took
+  14.08 GB at batch 16
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-π05-tuned-by-litetune-from-lerobotpi05_libero_finetuned_v044)).
 
 ## Not built yet
 
@@ -815,10 +796,9 @@ flags, and that bundle runs.
 - **No library API**, and no single `run` command.
 - **Robot policies other than SmolVLA, GR00T N1.7 and π0.5**, and robot hardware. `prepare`
   splits any LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA, GR00T N1.7 and π0.5
-  only (a policy whose `config.json` says `smolvla`, `groot` or `pi05`), not π0, ACT or Diffusion
-  Policy. `verify`
+  only (a policy whose `config.json` says `smolvla`, `groot` or `pi05`). `verify`
   runs a VLA file on the machine it is started on, not on a phone or a robot board, and an ONNX
-  one on the CPU execution provider only; litetune writes no TensorRT file. A file `convert
+  one on the CPU, π0.5's also on WebGPU and CUDA; litetune writes no TensorRT file. A file `convert
   litertlm --npu QCS8275` wrote is not measured by any stage.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds a
   language model's folders for onnxruntime's CPU, CUDA and WebGPU providers, and

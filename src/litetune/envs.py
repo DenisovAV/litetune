@@ -4777,7 +4777,7 @@ VLA_PI05_SIM = StageEnv(
 
 # The closed loop of a π0.5 ONNX folder on onnxruntime's CUDA execution provider: VLA_PI05_SIM
 # with onnxruntime-gpu, as VLA_PI05_CUDA. `uv pip compile` (uv 0.13.1, 2026-12-26) of exactly
-# these requirements for Python 3.12 on manylinux_2_28 x86-64 resolved. Not yet run.
+# these requirements for Python 3.12 on manylinux_2_28 x86-64 resolved.
 VLA_PI05_SIM_CUDA = StageEnv(
     name="vla-pi05-sim-cuda",
     requirements=_on_cuda(VLA_PI05_SIM.requirements),

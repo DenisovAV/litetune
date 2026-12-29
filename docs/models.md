@@ -337,9 +337,8 @@ chunk of 50 actions by ten flow-matching steps of its action expert.
 - **tune** runs LeRobot's `lerobot-train` with LeRobot's π0.5 LIBERO recipe (batch 64, 30,000
   steps) and PI05Config's learning rate and schedule (2.5e-5 after 1,000 warmup steps, to
   2.5e-6), full (`--method full`, the default) or LoRA with LeRobot's own targets for π0.5: the
-  action expert's query and value projections and the action and time projections. Of the two,
-  LoRA has run, on CUDA. LeRobot sizes that recipe
-  for a single 80 GB GPU (its `pi05.mdx`); on a 40 GB A100 the LoRA run was made at
+  action expert's query and value projections and the action and time projections. LeRobot
+  sizes that recipe for a single 80 GB GPU (its `pi05.mdx`); on a 40 GB A100 the LoRA run was made at
   `--batch-size 16`, where LeRobot reported 14.08 GB of GPU memory. A LoRA run on CUDA trained
   `lerobot/pi05_libero_finetuned_v044`, and its output converted to LiteRT and ONNX and was
   verified offline against the tuned policy
@@ -353,7 +352,6 @@ chunk of 50 actions by ten flow-matching steps of its action expert.
   ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
 - **verify** runs the graphs in place of the policy's action call, offline and, on LIBERO, in
   its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
-- **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
 
 Measured: `lerobot/pi05_libero_finetuned_v044` converted on a Mac's CPU in all four recipes, each
 compared with the float policy offline on that Mac's CPU, its Metal GPU (LiteRT) and WebGPU (ONNX),

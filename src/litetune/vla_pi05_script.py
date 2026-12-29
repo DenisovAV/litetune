@@ -229,14 +229,41 @@ def pi05_refuse_every_truncation(refuse=pi05_truncated):
 def pi05_prompt_tokens(pre, config, language):
     """The prompt length an instruction gets before the run: the policy's preprocessor's own
     template (lerobot 0.7.1 policies/pi05/processor_pi05.py,
-    Pi05PrepareStateTokenizerProcessorStep) with every state bin written as 255, the widest bin,
-    tokenized with no truncation. The state is the run's, so each run refuses a longer prompt as
-    it meets one (`pi05_refuse_truncation`)."""
+    Pi05PrepareStateTokenizerProcessorStep) with every state bin written as each value it can
+    take, the longest of them, tokenized with no truncation. A bin is np.digitize over 256 edges
+    from -1, less one: -1 for a state below -1, up to 255. The state is the run's, so each run
+    refuses a longer prompt as it meets one (`pi05_refuse_truncation`)."""
     step = next(s for s in pre.steps if type(s).__name__ == "TokenizerProcessorStep")
     dims = int(config.robot_state_feature.shape[0])
     cleaned = language.strip().replace("_", " ").replace("\n", " ")
-    text = f"Task: {cleaned}, State: {' '.join(['255'] * dims)};\nAction: "
-    return len(step.input_tokenizer(text, truncation=False, padding=False)["input_ids"])
+    longest = 0
+    for value in range(-1, 256):
+        text = f"Task: {cleaned}, State: {' '.join([str(value)] * dims)};\nAction: "
+        ids = step.input_tokenizer(text, truncation=False, padding=False)["input_ids"]
+        longest = max(longest, len(ids))
+    return longest
+
+
+def pi05_trained_tasks(dataset):
+    """The instructions of the episodes `dataset` trains on, in order, each once, or None if it
+    lists none. lerobot-train is given the run's episodes (`--dataset.episodes`), which the
+    dataset keeps as `episodes`; each episode's row of its metadata holds that episode's own
+    "tasks" (lerobot 0.7.1 datasets/dataset_metadata.py). With every episode (`episodes` None),
+    the dataset's task table (`meta.tasks`), indexed by instruction."""
+    meta = dataset.meta
+    selected = getattr(dataset, "episodes", None)
+    if selected is None:
+        table = getattr(meta, "tasks", None)
+        return None if table is None else [str(t) for t in table.index]
+    rows = getattr(meta, "episodes", None)
+    if rows is None:
+        return None
+    out = []
+    for episode in selected:
+        for task in rows[int(episode)]["tasks"]:
+            if str(task) not in out:
+                out.append(str(task))
+    return out
 
 
 def pi05_preflight_prompts(refuse=pi05_truncated):
@@ -264,11 +291,11 @@ def pi05_preflight_prompts(refuse=pi05_truncated):
         config = kwargs["policy_cfg"] if "policy_cfg" in kwargs else args[0]
         if "dataset" not in seen:
             raise RuntimeError("lerobot-train built its processors before its dataset")
-        tasks = getattr(seen["dataset"].meta, "tasks", None)
+        tasks = pi05_trained_tasks(seen["dataset"])
         if tasks is None:
             raise RuntimeError("the training dataset lists no tasks to check the prompts of")
         step = next(s for s in pre.steps if type(s).__name__ == "TokenizerProcessorStep")
-        for task in tasks.index:
+        for task in tasks:
             n = pi05_prompt_tokens(pre, config, str(task))
             if n > step.max_length:
                 refuse(n, step.max_length)

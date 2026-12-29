@@ -853,6 +853,10 @@ def test_litert_holds_fp32_to_its_mean_alone_and_onnx_to_a_finite_cosine():
         assert "not a finite number" in (problem or ""), cosine
     assert vla_pi05.fp32_problem("fp32", {**block, "cosine": 1.0}, cosine_required=True) is None
     assert vla_pi05.fp32_problem("int8", block, cosine_required=True) is None
+    # "none" is fp32 by another name, and held to the same bound.
+    far = {"mean_abs": 0.3 * 2e-3, "reference_mean_abs": 0.3}
+    assert "not the policy's function" in (vla_pi05.fp32_problem("none", far) or "")
+    assert "not the policy's function" in (vla_pi05.fp32_problem("fp32", far) or "")
 
 
 def _layout_record(cams: int, masks: list[bool]) -> dict[str, Any]:
@@ -1095,6 +1099,23 @@ def test_the_onnx_candidate_runs_lerobots_euler_loop_on_the_host():
     assert times == pytest.approx([1.0 - k / 10 for k in range(10)])
     # x + dt * v with v = 1 ten times from 0: -1.
     assert pred == pytest.approx(np.full((1, 50, 32), -1.0))
+
+
+class _NarrowStep(FakeGraphs):
+    """A step graph whose velocity is one action wide: it would broadcast over the chunk."""
+
+    def __call__(self, g: str, *arrays: Any) -> list[np.ndarray]:
+        if g == "step":
+            super().__call__(g, *arrays)
+            return [np.ones((1, 1, 32), np.float32)]
+        return super().__call__(g, *arrays)
+
+
+def test_the_onnx_candidate_refuses_a_velocity_narrower_than_the_chunk():
+    cand, _ = candidate(_NarrowStep(), kind="onnx")
+    images, keeps, tokens, masks = observation(10)
+    with pytest.raises(ValueError, match=r"velocity of shape \(1, 1, 32\)"):
+        cand.run(images, keeps, tokens, masks, np.zeros((1, 50, 32), np.float32))
 
 
 def test_the_candidate_refuses_an_observation_missing_a_camera_the_export_takes():
@@ -1515,6 +1536,24 @@ def test_the_listing_counts_every_state_bin_at_its_widest():
     assert got == len(widest.replace(" ", ""))
 
 
+class _MinusTokenizer(_CharTokenizer):
+    """`_CharTokenizer`, with a minus sign worth five tokens: -1 is the widest bin."""
+
+    def __call__(self, text, truncation=None, padding=None, **kw):
+        ids = super().__call__(text, truncation, padding)["input_ids"]
+        return {"input_ids": ids + ["-"] * 4 * text.count("-")}
+
+
+def test_a_state_below_minus_one_counts_as_the_bin_it_takes():
+    # LeRobot writes a state below -1 as the bin -1 (np.digitize's 0, less one).
+    ns = _namespace(_REFUSED + PI05_CANDIDATE_SOURCE)
+    tokenizer_step = type("TokenizerProcessorStep", (), {"input_tokenizer": _MinusTokenizer()})()
+    pre = type("Pre", (), {"steps": [tokenizer_step]})()
+    config = type("Config", (), {"robot_state_feature": type("F", (), {"shape": (8,)})()})()
+    widest = "Task: go, State: " + " ".join(["-1"] * 8) + ";\nAction: "
+    assert ns["pi05_prompt_tokens"](pre, config, "go") == len(widest.replace(" ", "")) + 4 * 8
+
+
 def test_lerobot_train_runs_with_the_strict_loader_and_the_truncation_guard(monkeypatch):
     import runpy
 
@@ -1557,6 +1596,47 @@ def _train_with_tasks(monkeypatch, tasks: list[str]) -> tuple[dict[str, Any], li
     sys.modules["lerobot.policies"].make_pre_post_processors(policy_cfg=config)
     updates.extend(f"step {i}" for i in range(3))
     return ns, updates
+
+
+def test_the_preflight_reads_the_tasks_of_the_episodes_it_trains_on(monkeypatch):
+    import types
+
+    tokenizer_step = type("TokenizerProcessorStep", (), {"input_tokenizer": _CharTokenizer()})()
+    tokenizer_step.max_length = 60
+    pre = types.SimpleNamespace(steps=[tokenizer_step])
+    config = types.SimpleNamespace(robot_state_feature=types.SimpleNamespace(shape=(4,)))
+    rows = [{"tasks": ["pick it up"]}, {"tasks": ["x" * 40]}, {"tasks": ["pick it up", "put"]}]
+    # The dataset-wide table lists the long task too; only the episodes trained on count.
+    meta = types.SimpleNamespace(
+        tasks=types.SimpleNamespace(index=["pick it up", "x" * 40, "put"]), episodes=rows
+    )
+
+    def run(episodes):
+        datasets = types.ModuleType("lerobot.datasets")
+        policies = types.ModuleType("lerobot.policies")
+        datasets.make_train_eval_datasets = lambda cfg: (
+            types.SimpleNamespace(meta=meta, episodes=episodes),
+            None,
+        )
+        policies.make_pre_post_processors = lambda **k: (pre, None)
+        monkeypatch.setitem(sys.modules, "lerobot", types.ModuleType("lerobot"))
+        monkeypatch.setitem(sys.modules, "lerobot.datasets", datasets)
+        monkeypatch.setitem(sys.modules, "lerobot.policies", policies)
+        ns = _namespace(vla_tune._VLA_TRAIN_SCRIPT)
+        ns["pi05_preflight_prompts"]()
+        sys.modules["lerobot.datasets"].make_train_eval_datasets(object())
+        sys.modules["lerobot.policies"].make_pre_post_processors(policy_cfg=config)
+        return ns
+
+    ns = run([0, 2])
+    assert ns["pi05_trained_tasks"](types.SimpleNamespace(meta=meta, episodes=[0, 2])) == [
+        "pick it up",
+        "put",
+    ]
+    with pytest.raises(Exception, match="keeps 60"):
+        run([0, 1])
+    with pytest.raises(Exception, match="keeps 60"):
+        run(None)
 
 
 def test_tune_refuses_a_task_too_long_for_the_tokenizer_before_the_first_update(monkeypatch):
@@ -2159,12 +2239,26 @@ def test_a_gpu_candidate_plans_its_graphs_on_the_gpu(tmp_path, monkeypatch):
     _sparse(sizes, folder / "head.tflite", 1_000_000_000)
     on_cpu = vla_pi05_verify.pi05_memory(weights, folder)
     assert "candidate_gpu" not in on_cpu
-    on_gpu = vla_pi05_verify.pi05_memory(weights, folder, on_gpu=True)
     factor = vla_pi05_verify.GPU_GRAPH_FACTOR
-    assert on_gpu["candidate_gpu"] == int(6e9 * factor["onnx"] + 1e9 * factor["litert"])
-    # The L4's measured peak over its folder, fp16's (16,744 MiB of GPU memory for 6.0 GiB of
-    # graphs), is within the factor.
-    assert factor["onnx"] * 6_340_760 * 1024 >= 16_744 * 2**20
+    for recipe in ("fp32", "fp16", "int8", "int4"):
+        on_gpu = vla_pi05_verify.pi05_memory(weights, folder, on_gpu=True, recipe=recipe)
+        assert on_gpu["candidate_gpu"] == int(7e9 * factor[recipe])
+    # A recipe with no measured factor is planned at the largest.
+    unknown = vla_pi05_verify.pi05_memory(weights, folder, on_gpu=True)
+    assert unknown["candidate_gpu"] == int(7e9 * max(factor.values()))
+
+
+@pytest.mark.parametrize(
+    ("recipe", "peak_mib", "graphs_gib"),
+    # The L4's measured GPU peaks over each ONNX folder of v044 (2026-12-27).
+    [("fp32", 16_742, 12.1), ("fp16", 16_744, 6.0), ("int8", 6_444, 3.3), ("int4", 4_378, 2.1)],
+)
+def test_each_recipes_gpu_factor_covers_its_measured_peak(recipe, peak_mib, graphs_gib):
+    factor = vla_pi05_verify.GPU_GRAPH_FACTOR[recipe]
+    assert factor * graphs_gib * 2**30 >= peak_mib * 2**20
+    # fp32's folder (12.98 GB of graphs) fits a 24 GiB GPU, as it ran on the L4.
+    if recipe == "fp32":
+        assert factor * 12_978_469_452 < 24 * 2**30
 
 
 def test_the_closed_loop_bounds_gpu_candidate_children_by_the_gpus_memory(monkeypatch):
@@ -2288,12 +2382,12 @@ def _linux_gpu_run(
 def test_the_closed_loop_refuses_a_linux_gpu_folder_its_graphs_do_not_fit(
     tmp_path, monkeypatch, recipe
 ):
-    # Without constant tensor sharing (LiteRT#10446) each graph compiles its own weights: the
+    # Without constant tensor sharing (LiteRT#13533) each graph compiles its own weights: the
     # four held open beside the float policy outgrow a 64 GB machine.
     result, sim, offline = _linux_gpu_run(tmp_path, monkeypatch, recipe, 64 * GB)
     closed = result.manifest["closed_loop"]
     assert closed["status"] == "not_run" and sim.specs == []
-    assert "LiteRT#10446" in closed["reason"]
+    assert "LiteRT#13533" in closed["reason"]
     plan = closed["memory_plan"]
     assert plan["recipe"] == recipe and plan["fits"] is False and plan["memory"] == 64 * GB
     assert plan["policy"] == V044_HELD
@@ -2364,20 +2458,20 @@ def test_a_config_without_chunk_size_runs_at_lerobots_default():
 # (`reference_key_fields`' closed_loop_script_sha256), and the whole key test_vla_reference_cache's
 # `_fields` gives each of them. π0.5 runs its own script; a change here is a change to those
 # policies' keys and must be one on purpose. The last one: their candidates' constant tensor
-# sharing, off on Linux (`vla_litert.gpu_sharing`, LiteRT#10446); at origin/main 85a253a0 they
+# sharing, off on Linux (`vla_litert.gpu_sharing`, LiteRT#13533); at origin/main 85a253a0 they
 # were 3135691a… and fd54f090….
 MAIN_CLOSED_LOOP_SHA256 = {
-    "smolvla": "796a6835e61e59608cd68812b901a87b12cbf2d5b3efe13ea0945d782c32667f",
-    "groot": "dcf9566911d783c44f66311f81cf51a5aaea188cf945236fed58427660b47512",
+    "smolvla": "88256951826db07d952b7d9f3f049078842202c031cf1073f792d449b2dfc2cc",
+    "groot": "02d357048317321aad498a51d3f02af8d52f359c118e5a5046f91e2e97fd77fe",
 }
 MAIN_REFERENCE_KEY = {
-    "smolvla": "701223630bbe55a3c88f294979483fa9b5d73c69fa26f91ae6f77329a277e2b4",
-    "groot": "31b93ad3c2c2d4358d07117fd06d47aa365e52c469611b1e3d039a41fe55715e",
+    "smolvla": "9cc9bf8ad0e4b29fbf10f8225b6794a3a85e8facbfdfed21ee3b9e3709f0c601",
+    "groot": "67138c250f437cf625336e7bb1b90d98f129a7a6c8162dc1881d00313c9b40f2",
 }
 # The key `_closed_loop_run`'s π0.5 run caches its reference under: its script less the
 # candidate's serving code (`vla_verify.PI05_REFERENCE_KEY_SCRIPT`), its horizon and its pinned
 # tokenizer and what that computes. A change to any of them changes it, and must be one on purpose.
-PI05_REFERENCE_KEY = "3be0f866bfef90cea6e7d3bbcca67a81f08d76d889d721a354e0078867b62b51"
+PI05_REFERENCE_KEY = "35de2cb6afe10de1c8b616cf5deacc658eb9098e94f5a24ab1a476b7089beade"
 
 
 # litetune's version is in every key; the tests that compare the keys above pin it to 0.13.1.
@@ -3302,19 +3396,41 @@ def test_a_folder_with_larger_graphs_than_v044s_is_planned_larger():
     assert bigger["gpu_graphs"] == 2 * same["gpu_graphs"]
 
 
+# Offline verify's share of v044's policy (`OFFLINE_POLICY_OVERHEAD`): 28.2 GB.
+V044_OFFLINE = int(4_143_404_816 * 4 * vla_pi05_verify.OFFLINE_POLICY_OVERHEAD)
+
+
 @pytest.mark.parametrize(
-    ("memory", "fits"), [(23 * GB, False), (24 * GB, True), (None, True)], ids=str
+    ("memory", "fits"), [(28 * GB, False), (29 * GB, True), (None, True)], ids=str
 )
 def test_offline_verify_is_planned_before_it_starts(tmp_path, monkeypatch, memory, fits):
-    # Its peak is the policy's 23.2 GB while the references are computed (int4's largest graph
-    # alone, 8.05 GB, is under it).
+    # Its peak is the policy's 28.2 GB while the references are computed (int4's largest graph
+    # alone, 8.05 GB, and the process's own, are under it).
     result, _, offline = _linux_gpu_run(tmp_path, monkeypatch, "int4", memory)
     plan = result.manifest["offline_memory_plan"]
-    assert plan["need"] == V044_HELD and plan["memory"] == memory and plan["fits"] is fits
+    assert plan["need"] == V044_OFFLINE and plan["memory"] == memory and plan["fits"] is fits
     assert bool(offline.specs) is fits
     if not fits:
         failed = [c for c in result.manifest["checks"] if c["outcome"] != "passed"]
-        assert any("23.2 GB at its peak" in c["detail"] for c in failed)
+        assert any("28.2 GB at its peak" in c["detail"] for c in failed)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "peak"),
+    # Offline verify's peak RSS of v044 on Linux's GPU accelerator (MEASUREMENTS.md, π0.5 on
+    # Linux: LiteRT's GPU accelerator).
+    [("fp32", 40.5e9), ("fp16", 39.9e9), ("int8", 30.2e9), ("int4", 26.2e9)],
+)
+def test_the_offline_plan_covers_linuxs_measured_peaks(tmp_path, recipe, peak):
+    measured = vla_pi05_verify.linux_litert_gpu_plan(recipe, V044_OFFLINE, None)
+    plan = vla_pi05_verify.offline_plan(V044_OFFLINE, tmp_path, measured, None)
+    assert plan["need"] >= peak
+
+
+def test_the_offline_policy_share_covers_the_measured_peaks():
+    # 25.70 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4, Linux GPU),
+    # 27.92 GB (LiteRT int8, CPU).
+    assert V044_OFFLINE >= 27.92e9
 
 
 def test_the_docs_sums_are_the_tables():
@@ -3322,15 +3438,14 @@ def test_the_docs_sums_are_the_tables():
     limitations = " ".join((ROOT / "docs" / "limitations.md").read_text(encoding="utf-8").split())
     measurements = (ROOT / "MEASUREMENTS.md").read_text(encoding="utf-8")
     assert f"the policy's {V044_HELD / GB:.1f} GB" in limitations
-    for recipe in ("int4", "int8", "fp16", "fp32"):
-        total = sum(peaks[recipe].values()) / GB
-        assert f"{recipe}'s {total:.1f} GB" in limitations or (
-            recipe == "int4" and f"int4's graphs take {total:.1f} GB" in limitations
-        ), recipe
+    totals = {r: sum(peaks[r].values()) / GB for r in ("int4", "int8", "fp32")}
+    assert (
+        f"needs {totals['int4']:.1f} GB for int4's graphs, {totals['int8']:.1f} for int8's and "
+        f"{totals['fp32']:.1f} for fp32's" in limitations
+    )
     for recipe in ("int4", "int8", "fp32"):
         row = " | ".join(f"{peaks[recipe][g] / GB:.2f}" for g in GRAPHS)
         assert f"| {recipe} | {row} | {sum(peaks[recipe].values()) / GB:.2f} |" in measurements
-    assert f"| fp16 | | | {peaks['fp16']['prefix'] / GB:.2f} | | |" in measurements
 
 
 @pytest.mark.parametrize(
@@ -3437,7 +3552,8 @@ def test_an_offline_plan_off_linuxs_gpu_says_its_graphs_are_estimated(tmp_path):
     (tmp_path / "head.tflite").write_bytes(b"x" * 1000)
     plan = vla_pi05_verify.offline_plan(10, tmp_path, None, 1)
     # The graphs outweigh the policy here: the peak is theirs.
-    assert plan["graphs_estimated"] is True and plan["graphs"] == plan["need"] == 2500
+    assert plan["graphs_estimated"] is True and plan["graphs"] == 2500
+    assert plan["need"] == 2500 + vla_pi05_verify.OFFLINE_HOST
     assert not plan["fits"]
     measured = vla_pi05_verify.linux_litert_gpu_plan("int4", V044_HELD, None)
     assert vla_pi05_verify.offline_plan(10, tmp_path, measured, None)["graphs_estimated"] is False

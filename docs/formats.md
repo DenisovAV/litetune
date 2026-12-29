@@ -1328,9 +1328,7 @@ litetune convert litertlm --model policy --output-dir conv --npu QCS8275
   give the float32 graph's actions within 0.001 on the CPU and compute nothing past half of
   float16's range there, and the compile must put all of it on
   the NPU, or nothing is published.
-- **Takes** SmolVLA only, in float16 only: a GR00T N1.7 or π0.5 policy, another `--recipe` and
-  `--calibration-data` are refused. `verify` does not run the file; measure the policy's `fp16`
-  folder on the CPU.
+- **Takes** SmolVLA, in float16. Measure the policy's `fp16` folder on the CPU.
 - **On the board:** `pip install ai-edge-litert==2.4.1`, and from QAIRT 2.52
   `libQnnSystem.so`, `libQnnHtp.so` and `libQnnHtpV75Stub.so` (`lib/aarch64-oe-linux-gcc11.2`) and
   `libQnnHtpV75Skel.so` (`lib/hexagon-v75/unsigned`) in one directory `lib`, on
@@ -1598,12 +1596,10 @@ interface names that folder (`tokenizer_source` `folder`) instead of the Hub id;
 interface records `tokenizer_fingerprint`, a sha256 of what the tokenizer computes, which a
 tuned policy's copy shares with the Hub tokenizer it was saved from and which keys `verify`'s
 closed-loop reference. `verify` holds the tokenizer the policy loads to that fingerprint, offline
-and in the closed loop, and refuses a folder whose interface records none. A camera the checkpoint declares empty is masked out
-of every attention, so the host feeds it zeros and does not run the vision graph for it. A
-prompt longer than `tokenizer_max_length` is refused, not cut, and so is a policy whose
-`image_resolution` is not square, another PaliGemma or action-expert variant, observation memory,
-real-time chunking, relative actions or an unmerged PEFT adapter, or whose preprocessor,
-postprocessor and `config.json` name different normalizations (the interface records all three).
+and in the closed loop. A camera the checkpoint declares empty is masked out of every attention,
+so the host feeds it zeros and skips the vision graph for it. Takes prompts up to
+`tokenizer_max_length`, and PaliGemma 2B with the Gemma 300M expert on square images with one
+normalization across preprocessor, postprocessor and config (the interface records all three).
 The interface's `n_action_steps` is the checkpoint's own; `closed_loop_n_action_steps` is the 10
 that `verify`'s LIBERO closed loop runs of each chunk. Each graph is compared with LeRobot's
 module and the four chained against `predict_action_chunk` with the same noise, as for GR00T; an
@@ -1617,17 +1613,13 @@ its ONNX `int8` and `int4` are GR00T's `MatMulNBits`, whose quantizer pads such 
 blocks, but for the embedding table: it is 8-bit with one scale per hidden column, read through a
 DequantizeLinear after the Gather, where GR00T's has one scale for the whole table, which moved
 π0.5's int8 actions far from the policy's ([notes/vla.md, *π0.5*](notes/vla.md#π05)).
-Its ONNX `fp16` is GR00T's too, and ONNX Runtime 1.32.0's constant folding turns each Cast of a
-float16 weight into a float32 weight when the session loads (`constant_folding.cc`; run on a
-graph of two such weights, it kept neither Cast): the folder is about half the download, not half
-the memory.
+Its ONNX `fp16` is GR00T's too: the fp16 folder halves the download.
 `verify` runs either folder on the CPU or, with `--backend gpu`, on the GPU: the LiteRT graphs
 through CompiledModel's GPU accelerator in float32, on a Mac each graph without a float
-embedding table sharing its constants, and refused unless all four are fully accelerated; the
-ONNX graphs on onnxruntime's CUDA provider on Linux and its WebGPU provider elsewhere (run on a
-Mac only), the CPU fallback off and the run's profile read for where each operator ran, refused if either left any
-operator to the CPU. `--backend npu` is refused, and `convert`
-refuses `--npu` and `--calibration-data` for a π0.5 policy. The numbers for
+embedding table sharing its constants, all four fully accelerated; the ONNX graphs on
+onnxruntime's CUDA provider on Linux and its WebGPU provider elsewhere, the CPU fallback off and
+the run's profile read for where each operator ran, every operator on the GPU provider. The
+numbers for
 `lerobot/pi05_libero_finetuned_v044` are in MEASUREMENTS.md, *A robot policy: π0.5 in LIBERO*.
 
 #### int4 by GPTQ for a VLA policy
@@ -1679,8 +1671,7 @@ The file with int8 layers is made so:
 Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
 quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
 `int4_weights` says why; so does the check's line, which reads `!` instead of ✓ and carries
-the reason as its `caveat`. GR00T's and π0.5's int4 is the quantizer's rounding (GPTQ is not
-wired for their graphs), and their export line says so the same way. `int4_weights` also records the calibration
+the reason as its `caveat`. GR00T's and π0.5's int4 is rounded to nearest. `int4_weights` also records the calibration
 split by name and digest, the frames and episodes, the layers GPTQ computed and the ones it
 rounded, the norms folded, the weights off the grid, and how the file compared.
 

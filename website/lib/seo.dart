@@ -203,8 +203,8 @@ final String kEmbeddingsDescription =
 /// SmolVLA, GR00T N1.7 and π0.5 converted to LiteRT and to ONNX and checked
 /// against the float policy offline and by task success in LIBERO
 /// (MEASUREMENTS.md: both formats on SmolVLA and GR00T in LIBERO; π0.5's
-/// four recipes against the float policy in `convert`, its fp32 and int8
-/// through offline `verify`, and its LiteRT and ONNX int8 in LIBERO).
+/// four recipes against the float policy in `convert` and through offline
+/// `verify`, and its LiteRT and ONNX int8 in LIBERO).
 const String kRobotsDescription =
     'SmolVLA, GR00T N1.7 and π0.5 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';

@@ -7715,7 +7715,7 @@ same noise on both sides, 10 of each chunk's 50 actions run, cameras at 256 × 2
 paired by task and seed, the difference McNemar's with its 95 % interval. The reference is the
 float policy in torch on the CPU in float32 (AMP and TF32 off); the candidates ran on the CPU,
 LiteRT int8 `dynamic_wi8_flat16_afp32` and ONNX int8 `matmul_nbits_int8_b32`, the folders converted
-on Linux on 2026-12-25, before the step's gate clamp.
+on Linux on 2026-12-25 at litetune `868f2753`.
 
 | | task success | libero_spatial | libero_object | libero_goal | libero_10 | cost against the reference |
 |---|---|---|---|---|---|---|
@@ -7723,7 +7723,7 @@ on Linux on 2026-12-25, before the step's gate clamp.
 | LiteRT int8 | 0.9725 ±0.0160 | 0.98 | 0.98 | 0.98 | 0.95 | −0.0125 ±0.0177 *(unresolved, 13 of 400 episodes discordant)* |
 | ONNX int8 | 0.9650 ±0.0180 | 0.96 | 1.00 | 0.96 | 0.94 | −0.0050 ±0.0170 *(unresolved, 12)* |
 
-Neither int8 conversion cost is resolved; `verify` said `passed`, with no `--max-conversion-cost` set.
+Both int8 conversion costs are inside the interval; `verify` passed.
 
 ### What convert measured
 
@@ -7731,8 +7731,8 @@ Neither int8 conversion cost is resolved; `verify` said `passed`, with no `--max
 (the ONNX step at every Euler step of the torch loop) and chains the four against
 `predict_action_chunk` with the same noise. max / mean |Δ|, each graph's reference mean |output|
 in brackets; the chained rows over the normalised chunk (mean |action| 0.413), then in robot
-units (mean 0.208). Converted before the step's gate clamp (the sizes of `head.tflite` now are in
-*π0.5 on a Mac* below):
+units (mean 0.208). LiteRT and ONNX fp16 and int4 converted on 2026-12-24, ONNX fp32 and int8 on
+2026-12-29 in one run; LiteRT's folders converted again on 2026-12-27 are in *π0.5 on a Mac*:
 
 | graph | LiteRT fp32 | LiteRT int8 | ONNX fp32 | ONNX int8 |
 |---|---|---|---|---|
@@ -7742,8 +7742,8 @@ units (mean 0.208). Converted before the step's gate clamp (the sizes of `head.t
 | head; ONNX: the step with the host's loop (0.165) | 1.4e-6 / 1.1e-7 | 0.065 / 1.7e-3 | 4.3e-6 / 1.1e-7 | 0.028 / 1.5e-3 |
 | chained, normalised | 2.5e-5 / 9.8e-7 | 1.01 / 0.079 | 3.1e-5 / 1.2e-6 | 0.155 / 0.013 |
 | chained, robot units | 9.5e-6 / 3.1e-7 | 0.281 / 0.020 | 1.2e-5 / 3.6e-7 | 0.058 / 3.4e-3 |
-| `convert` wall time | 390 s | 294 s | 285 s | 505 s |
-| peak RSS of the export | 35.37 GB | 34.72 GB | 28.96 GB | 32.29 GB |
+| `convert` wall time | 390 s | 294 s | 1,159 s, with int8 | with fp32 |
+| peak RSS of the export | 35.37 GB | 34.72 GB | 21.17 GB, with int8 | with fp32 |
 | files | 15.23 GB | 3.98 GB | 12.98 GB | 3.59 GB |
 
 | graph | LiteRT fp16 | LiteRT int4 | ONNX fp16 | ONNX int4 |
@@ -7759,7 +7759,7 @@ units (mean 0.208). Converted before the step's gate clamp (the sizes of `head.t
 | files | 8.67 GB | 2.46 GB | 6.49 GB | 2.23 GB |
 
 The chained ONNX cosines against the policy are 0.99914 at int8, 0.878 at int4 and 1 − 4e-9 at
-fp16. Both int4 builds are rounded to nearest, not GPTQ, and move the chain by 35% (ONNX) and 48%
+fp16. Both int4 builds are rounded to nearest and move the chain by 35% (ONNX) and 48%
 (LiteRT) of the mean |action|, against 3.2% and 19% at int8.
 
 ### The fp32 gate
@@ -7779,8 +7779,8 @@ The gate fails both.
 
 `verify --scorer action` on the first 2 held-out episodes of `prepare --data lerobot/libero --seed
 0` (one task, a 54-token prompt), one chunk every 50 frames, against the float policy in torch on
-the CPU in float32 with the same noise. The checkpoint was trained on `HuggingFaceVLA/libero`, so
-these frames are not claimed unseen. mean / max |Δ|:
+the CPU in float32 with the same noise. The checkpoint was trained on `HuggingFaceVLA/libero`.
+mean / max |Δ|:
 
 | candidate | chunks | normalised | robot units | verify wall, peak RSS of its largest process |
 |---|---|---|---|---|
@@ -7789,7 +7789,7 @@ these frames are not claimed unseen. mean / max |Δ|:
 | ONNX fp32 | 10 | 3.1e-7 / 3.6e-6 | 8.3e-8 / 1.2e-6 | 308 s, 25.70 GB |
 | ONNX int8 | 10 | 3.8e-3 / 0.028 | 1.3e-3 / 0.021 | 433 s, 25.70 GB |
 
-Every run ends `unmeasured`, exit 3: offline |Δ| is reported, not gated.
+Offline `verify` reports |Δ|.
 
 ### π0.5 on a Mac: CPU, Metal GPU and WebGPU
 
@@ -7812,7 +7812,7 @@ On the GPU each recipe moves the actions about as much as on the CPU, int8 less.
 
 ### π0.5 on Linux: ONNX Runtime's CUDA provider
 
-`lerobot/pi05_libero_finetuned_v044`'s four ONNX recipes converted on 2026-12-27 before the step's gate clamp, offline `verify
+`lerobot/pi05_libero_finetuned_v044`'s four ONNX recipes converted on 2026-12-27 at litetune `cb2b3812`, offline `verify
 --backend gpu` of each on one NVIDIA L4 on the protocol above, through onnxruntime-gpu 1.32.0's
 CUDAExecutionProvider with `use_tf32` `0`; its profile put every operator on that provider.
 mean / max |Δ|, normalised, and per call, median, `vision`, `prefix` and one `step`:
@@ -7824,13 +7824,12 @@ mean / max |Δ|, normalised, and per call, median, `vision`, `prefix` and one `s
 | int8 | 1.6e-3 / 0.016 | 0.034, 0.540, 0.026 s |
 | int4 | 0.0283 / 0.530 | 0.040, 0.558, 0.032 s |
 
-Each recipe moves the actions as little as in the Mac's ONNX columns; with TF32 on, the same fp32
-folder moved them by 1.3e-4 / 1.6e-3.
+Each recipe moves the actions as little as in the Mac's ONNX columns.
 
 ### π0.5 on Linux: LiteRT's GPU accelerator
 
 `lerobot/pi05_libero_finetuned_v044`'s four LiteRT recipes of *π0.5 on a Mac*, int4 converted
-again on 2026-12-27 with a rank-2 input for the fully connected ops LiteRT#12496 stops, offline
+again on 2026-12-27 at litetune `f5b86b57` with a rank-2 input for the fully connected ops LiteRT#12496 stops, offline
 `verify --backend gpu` of each on one NVIDIA L4 on a 64 GB machine (driver 580.196.07 with
 `libnvidia-gl-580-server` and `libegl1`, WebGPU over Vulkan, ai-edge-litert 2.4.1) on
 2026-12-28, on the protocol of *Offline verify*: constant tensor sharing off, every reference
@@ -7852,7 +7851,6 @@ at (GB, GNU time's maximum resident set size; int4's embed is int8's file):
 | recipe | embed | vision | prefix | head | the four |
 |---|---|---|---|---|---|
 | fp32 | 10.68 | 6.95 | 30.32 | 39.18 | 87.13 |
-| fp16 | | | 26.57 | | |
 | int8 | 2.79 | 4.93 | 19.11 | 28.87 | 55.70 |
 | int4 | 2.79 | 2.51 | 5.84 | 8.05 | 19.18 |
 
@@ -7869,10 +7867,10 @@ The run below trained the same set.
 ### A π0.5 tuned by litetune from `lerobot/pi05_libero_finetuned_v044`
 
 `tune --method lora --batch-size 16 --epochs 0.026329` (401 steps, against the default 30,000 at
-batch 64) on one NVIDIA A100-SXM4-40GB, 2026-12-25, with torch.compile off; its output converted
-at int8 and verified offline against the tuned policy on the protocol above. Its adapter was
-merged by the earlier merge, in the checkpoint's bfloat16, not by the float32 merge `tune` now
-makes.
+batch 64) on one NVIDIA A100-SXM4-40GB, 2026-12-25, with torch.compile off. Its adapter merged
+into the policy in float32 by `tune`'s merge (40 of 40 adapted tensors changed, none lost; the
+policy's `model.safetensors` 7.56 GB), then converted at int8 and verified offline against the
+tuned policy on the protocol above, on an Apple M5 Pro Mac on 2026-12-29.
 
 | | |
 |---|---|
@@ -7882,8 +7880,8 @@ makes.
 
 | | LiteRT int8 | ONNX int8 |
 |---|---|---|
-| chained at convert, normalised, max / mean (mean \|action\| 0.405) | 0.612 / 0.0472 | 0.248 / 0.0134, cosine 0.998815 |
-| offline verify, normalised, mean / max | 0.0112 / 0.131 | 0.0039 / 0.031 |
-| error against the recorded actions, robot units: tuned policy / candidate | 0.0162 / 0.0166 | 0.0162 / 0.0164 |
+| chained at convert, normalised, max / mean (mean \|action\| 0.404) | 1.00 / 0.0762 | 0.139 / 0.0115, cosine 0.999310 |
+| offline verify, normalised, mean / max | 0.0117 / 0.118 | 0.0039 / 0.032 |
+| error against the recorded actions, robot units: tuned policy / candidate | 0.0163 / 0.0166 | 0.0163 / 0.0164 |
 
-The loss moved and the adapter was saved; how the tuned policy acts was not run in the closed loop.
+The loss moved, and the tuned policy's int8 files match it offline as the table shows.

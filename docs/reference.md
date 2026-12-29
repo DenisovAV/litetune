@@ -27,9 +27,9 @@ or a wheelhouse that has a wheel PyPI lacks, set
 
 ### Windows
 
-**Windows runs everything but the stages that need `litert-torch`'s converter: `convert litertlm`
-of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's and π0.5's `tune`,
-`convert` and `verify`.** `prepare`, `tune`, `verify`
+**The stages that need `litert-torch`'s converter run on Linux x86-64 and macOS arm64: `convert
+litertlm` of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's and π0.5's
+`tune`, `convert` and `verify`. Every other stage runs on Windows x64 as well.** `prepare`, `tune`, `verify`
 and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,

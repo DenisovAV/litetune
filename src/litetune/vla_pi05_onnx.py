@@ -143,7 +143,11 @@ def table_verdict(recipe: str, audit: Any, hidden: Any) -> Check:
 MODEL_PHASES: Final = vgo.MODEL_PHASES
 
 NOT_VERIFIED: Final = vp.NOT_VERIFIED
-CPU_ONLY: Final = vgo.CPU_ONLY
+# Where convert's parity ran, and where verify runs the graphs.
+CPU_ONLY: Final = (
+    "the parity runs used ONNX Runtime's CPU execution provider; verify --backend gpu runs the "
+    "graphs on CUDA or WebGPU"
+)
 RANDOM_INPUTS: Final = vp.RANDOM_INPUTS
 TOKENIZER_MODEL: Final = vp.TOKENIZER_MODEL
 
@@ -1212,8 +1216,10 @@ AGAINST = {"embed": "LeRobot's language embedding", "vision": "LeRobot's vision 
 
 
 def peak_rss():
-    import resource
-
+    try:
+        import resource
+    except ImportError:  # Windows
+        return None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(peak if sys.platform == "darwin" else peak * 1024)
 
@@ -1271,6 +1277,11 @@ def integrate(np, step_fn, noise, steps, seen=None):
         if seen is not None:
             seen.append((x.copy(), tt))
         v = np.asarray(step_fn(x, tt), np.float32)
+        # A narrower velocity would broadcast over the chunk and still read as an answer.
+        if v.shape != x.shape:
+            raise ValueError(
+                f"the step gave a velocity of shape {v.shape} for an action chunk of {x.shape}"
+            )
         x = (x + np.float32(dt) * v).astype(np.float32)
     return x
 

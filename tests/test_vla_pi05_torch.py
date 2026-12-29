@@ -517,7 +517,7 @@ def test_the_attention_output_and_its_gate_meet_at_one_rank(tmp_path: Path, resh
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_a_merge_keeps_the_adapters_update_in_float32_and_loses_it_in_bfloat16(dtype):
     # `save_policy` merges π0.5 in float32: in LeRobot's bfloat16 a small LoRA update on a weight
-    # of ordinary size is rounded away, and `merge_change` says so.
+    # of ordinary size is rounded away.
     torch = pytest.importorskip("torch")
     peft = pytest.importorskip("peft")
     from litetune.vla_tune import _VLA_TRAIN_SCRIPT
@@ -540,12 +540,13 @@ def test_a_merge_keeps_the_adapters_update_in_float32_and_loses_it_in_bfloat16(d
     before, expected = ns["expected_deltas"](model)
     assert set(expected) == {"proj.weight"}
     merged = model.merge_and_unload()
-    got = ns["merge_change"](before, merged.state_dict(), expected)
-    assert got["changed_tensors"] == 1
-    if dtype == "float32":
-        assert got["lost_tensors"] == 0
-    else:
-        assert got["lost_tensors"] == 1 and got["worst_relative_error"] > ns["MERGE_TOLERANCE"]
+    after = merged.state_dict()
+    got = ns["merge_change"](before, after, expected)
+    assert got["changed_tensors"] == 1 and got["lost_tensors"] == 0
+    # Each merge is base + update within its dtype's rounding; only float32 holds the update.
+    kept = after["proj.weight"].float() - before["proj.weight"].float() - expected["proj.weight"]
+    kept = (kept.abs().max() / expected["proj.weight"].abs().max()).item()
+    assert (kept < 1e-3) if dtype == "float32" else (kept > 0.1)
 
 
 def _pi05_lora_checkpoint(tmp_path: Path) -> tuple[Any, Path, Path, Any]:

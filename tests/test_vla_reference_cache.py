@@ -845,4 +845,8 @@ def test_the_lowest_limit_from_the_processs_own_cgroup_up_is_the_memory(
     (own / name).write_text(f"{24 * 2**30}\n", encoding="ascii")
     assert ns["memory_bytes"](str(proc), str(root)) == 24 * 2**30
     files = ns["cgroup_limit_files"](str(proc), str(root))
-    assert files[:2] == [str(own / name), str(base / "system.slice" / name)]
+    # The script joins with "/", as /sys/fs/cgroup's paths are; Windows' tmp_path joins with "\\".
+    assert [os.path.normpath(f) for f in files[:2]] == [
+        str(own / name),
+        str(base / "system.slice" / name),
+    ]

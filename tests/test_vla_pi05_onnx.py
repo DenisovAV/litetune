@@ -396,6 +396,13 @@ def test_the_host_loop_is_lerobots_euler_loop():
     assert got == pytest.approx(np.full((1, 2, 3), -2.0)) and got.dtype == np.float32
 
 
+def test_the_host_loop_refuses_a_velocity_narrower_than_the_chunk():
+    # (1, 1, 3) would broadcast over (1, 2, 3) and still give a chunk.
+    ns = _namespace(PI05_ONNX_EXPORT_SCRIPT)
+    with pytest.raises(ValueError, match=r"velocity of shape \(1, 1, 3\)"):
+        ns["integrate"](np, lambda x, t: np.ones((1, 1, 3)), np.zeros((1, 2, 3)), 10)
+
+
 def test_the_embedding_table_has_one_scale_per_hidden_column():
     # Column 0 is small and column 1 large: one scale for the table would round column 0 to a
     # few levels, one per column keeps it within half its own step.
