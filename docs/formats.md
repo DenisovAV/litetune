@@ -1456,18 +1456,26 @@ each precision stores (`convert.json` names it under `storage`):
 | `fp32` | float32 | the export as it is |
 | `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
 | `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
-| `int4` | the decoder's weights and the embedding table int4 in blocks of 32, the table one tensor with the output projection; the encoder's weights and its convolutions int8 | GPTQ's weights, tuned, checked value for value in the file; the embedding table is half of an int8 tiny, and one int4 copy serves the lookup and the projection |
+| `int4` | the decoder's weights and the embedding table int4 in blocks of 32, the table one tensor with the output projection; the encoder's weights and its convolutions int8 | trained on the int4 grid (QAT), then tuned, checked value for value in the file; the embedding table is half of an int8 tiny, and one int4 copy serves the lookup and the projection |
 
-int4's GPTQ statistics come from 128 training clips of the split `tune` recorded, or
-`--calibration-data`; each LayerNorm's scale and shift is moved into the weights it feeds
-first, so the converter cannot take GPTQ's weights off the int4 grid. Then the tuning keeps
-GPTQ's integers and trains one gain on every block's scale and the int4 layers' biases toward
-the float model's next-token distributions, on up to 768 other training clips, choosing the step
-by 96 more it never fits; it runs on the CPU inside `convert`, and is kept only where it brings
-that held-back KL at least 10% nearer. `convert.json` records it under `int4.tuning`, and the
-int4 check carries a caveat with the reason when the file holds GPTQ's weights untuned (fewer
-than 64 and 8 such clips, or too small a gain). Without calibration clips the weights are rounded
-to nearest on the same grid, and the check says so. The export runs in
+int4 is trained on its grid (quantization-aware training) on the training clips of the split
+`tune` recorded, or `--calibration-data`, all but 96 that choose the step. The decoder's
+weights, the embedding table and their biases train as float weights seen through the grid the
+file holds them on (blocks of 32, the scale the block's largest value over 7 as the file stores
+it) and with every fully connected input rounded to int8 as the runtime's dynamic kernels round
+it, toward the float model's next-token distributions (KL, plus 0.2 times the transcript's
+cross-entropy); the encoder computes at int8, fixed. Every 100 steps the KL on the 96 clips is
+measured, the weights kept are those of the lowest, the untrained ones included, and training
+stops after three measurements without a lower one or after six passes over the clips. Each
+LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
+take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
+every block's scale and the int4 layers' biases, on up to 768 of the training clips, choosing its
+step by the same 96, and is kept only where it brings that KL at least 10% nearer. Both run on a
+CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise. `convert.json` records them
+under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
+with the reason for one that left the weights as they were (too few clips, no lower KL, too
+small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and
+the check says so. The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
 and `--no-provision`; every other `convert litertlm` flag is refused by name.
@@ -1480,7 +1488,7 @@ decodes with the app's policy. The builder writes the token table twice, for the
 lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
 makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
 one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
-int4 holds the LiteRT int4 file's weights: GPTQ's, tuned the same way on the same clips (above),
+int4 holds the LiteRT int4 file's weights: trained and tuned the same way on the same clips (above),
 written over the builder's `MatMulNBits` nodes of the decoder, of the cross-attention keys and
 values and of the output projection, int4 in blocks of 32, over the encoder of the builder's int8
 build; the LayerNorms moved into those weights are set to identity. `convert.json` records each
