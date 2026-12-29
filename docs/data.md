@@ -96,6 +96,33 @@ and a held-out prompt given different answers caps every model's score on it; th
 says how many held-out rows that is. EmbeddingGemma 2's image rows are the exception: one
 picture under two labels is refused, naming both lines.
 
+Rows with a video are the picture rows' shape with a clip in place of the picture, for
+`--base-model HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (and `tune --model` of it):
+`{"prompt": "What color is the cube?", "completion": "red", "video": "clips/0001.mp4"}`, the
+path read as an `image` is, absolute or relative to the JSONL file. `prepare` decodes each
+distinct clip once, in the `video-frames` environment (`train-vision` plus `torchcodec==0.17.0`,
+which loads the FFmpeg already installed on the machine,
+[Stage environments](reference.md#stage-environments)): the frames are the ones the
+checkpoint's own video processor samples at its pinned revision (about one a second, at most 64),
+and the text between them is the one its processor writes (each frame's time, the frame count and
+the clip's length). It proves, per clip, that those frames given as pictures with that text
+between them give the input ids of the checkpoint's own video path, and refuses the clip when
+they do not. The split holds no copy of the clip: `video/<sha256>.json` is the clip's
+manifest — its sha256, the decoder's versions, the sampled indices, the text parts and the proof —
+and `video/frames/<sha256>.png` its frames, lossless at the size they were decoded, shared by
+every row and clip that gives the same frame; a row names its manifest and the manifest's
+sha256. Only MP4, MOV, Matroska, WebM and AVI files are decoded, each checked to be a
+well-formed container of that kind: FFmpeg reads a playlist, a list of files or a stream
+description by opening what it names, so such a file given as a video would read other files
+into frames. Refused, naming the row: a `video` that is a list (several clips in one turn), a
+row with both an `image` and a `video`, a file that mixes rows with and without a video, a
+target that is a tool call, rows read as decisions or given `--declarations`, rows with a video
+for a model litetune does not train on video (for Qwen 3.5 with why,
+[Video](models.md#video)), and a row longer with its video than the 8192 tokens a SmolVLM2
+bundle holds. CLEVRER's descriptive questions (`ghomasHudson/clevrer` on the Hugging Face Hub,
+config `descriptive`) are the rows litetune's video measurement uses
+([MEASUREMENTS.md](../MEASUREMENTS.md#smolvlm2-500m-on-video-clevrer)).
+
 Speech rows for a Whisper are JSONL with a clip in place of a prompt:
 `{"audio": "clips/0001.wav", "completion": "what the clip says"}`, with an optional
 `"language"` (a Whisper language code such as `"sw"`) and an optional `"group"`. A clip is a

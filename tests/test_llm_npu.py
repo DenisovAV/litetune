@@ -2301,3 +2301,20 @@ def test_a_blocked_family_is_refused_for_what_it_is_before_its_towers():
         takes=(inputs.TEXT, inputs.IMAGES, inputs.AUDIO),
     )
     assert said is not None and llm_npu.BLOCKED["gemma-4-e2b"] in said
+
+
+def test_calibration_rows_with_a_video_are_refused_not_read_as_text(
+    monkeypatch, tmp_path, ready_env
+):
+    data = _rows(tmp_path / "rows.jsonl", n=9)
+    lines = data.read_text(encoding="utf-8").splitlines()
+    lines[3] = json.dumps({**json.loads(lines[3]), "video": "clips/a.mp4"})
+    data.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    fake = FakeRun()
+    result = _run(tmp_path, _checkpoint(tmp_path), fake=fake, monkeypatch=monkeypatch, data=data)
+    assert result.outcome is Outcome.FAILED
+    check = _check(result, llm_npu.NPU_DATA_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "1 of the rows carry a video" in check.detail
+    assert "would calibrate it on answers to videos the model never sees" in check.detail
+    assert not (tmp_path / "out").exists()

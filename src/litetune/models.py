@@ -1988,6 +1988,22 @@ _SMOLVLM2_NO_TOOL_PATH_REASON = (
     "train or for the runtime to read"
 )
 
+# The cache every SmolVLM2-500M bundle is exported with, text-only ones too: the checkpoint
+# takes video, and a bundle is given whatever the application sends it.
+SMOLVLM2_CACHE_LENGTH = "8192"
+
+# Sourced: tests/fixtures/hf_configs/HuggingFaceTB--SmolVLM2-500M-Video-Instruct.json, the
+# checkpoint's config.json at 4cde9d20 (`text_config.max_position_embeddings` 8192), and
+# `llm_video.SMOLVLM2_500M_VIDEO` (64 frames, 64 soft tokens and 3 markers each).
+_SMOLVLM2_CACHE_REASON = (
+    "the checkpoint takes video, and its own recipe gives up to 64 frames of 64 soft tokens and "
+    "three markers each: 4,288 tokens before the timestamps and the question between them, "
+    "already more than the 4096 litetune otherwise exports (EXPORTER_SETTINGS). "
+    "8192 is the checkpoint's text_config.max_position_embeddings (config.json at 4cde9d20). "
+    "Every bundle gets it, text-only ones too, because an application can send a bundle any "
+    "input its checkpoint takes"
+)
+
 # Sourced: HuggingFaceTB/SmolVLM2-500M-Video-Instruct's int8 export for text alone through
 # `fast_vlm_export.SMOLVLM2_SOURCE` on 2026-12-23.
 _SMOLVLM2_TEXT_EXTENSION_REASON = (
@@ -3043,6 +3059,9 @@ RULES: tuple[ModelRules, ...] = (
                 name=TEMPLATE_FLAG,
                 value=packaged_template(SMOLVLM2_TEMPLATE_FILE),
                 reason=_SMOLVLM2_TEMPLATE_REASON,
+            ),
+            RequiredFlag(
+                name="--cache_length", value=SMOLVLM2_CACHE_LENGTH, reason=_SMOLVLM2_CACHE_REASON
             ),
         ),
         lora_container="text_model",

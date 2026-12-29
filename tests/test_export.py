@@ -121,6 +121,26 @@ ONNX_SCRIPTS = (
 )
 
 
+def max_num_tokens_written(flags: dict[str, str]) -> int:
+    """The LlmMetadata `max_num_tokens` litert-torch 0.11.1 writes for an export of `flags`:
+    the override where one is given, the cache length for an override of 0, 4096 unset
+    (`EXPORTER_SETTINGS`' description of both flags)."""
+    override = flags.get("llm_metadata_max_num_tokens_override")
+    if override is None:
+        return 4096
+    return int(flags.get("cache_length", "32771")) if int(override) == 0 else int(override)
+
+
+def kv_cache_lengths_built(flags: dict[str, str]) -> list[int]:
+    """The cache lengths litert-torch 0.11.1 builds a bundle's graphs for: `--cache_lengths`
+    where it is set, one KV cache per length, else `--cache_length`
+    (`exportable_module_config.py:484-490`, `export_lib.py:1091-1093`)."""
+    many = flags.get("cache_lengths")
+    if many:
+        return [int(x) for x in many.split(",") if x]
+    return [int(flags.get("cache_length", "32771"))]
+
+
 @dataclass
 class FakeToolchain:
     """Stands in for `envs.StageEnv.run`.
@@ -191,6 +211,17 @@ class FakeToolchain:
     # What the exporter embeds as the bundle's template, and how a test changes it.
     embedded: dict[str, str | None] = field(default_factory=dict)
     template_embedded: Callable[[str | None], str | None] | None = None
+    # The `max_num_tokens` the exporter writes into each bundle's LlmMetadata, by artifact, as
+    # litert-torch 0.11.1 decides it from the argv (`max_num_tokens_written`).
+    max_num_tokens: dict[str, int] = field(default_factory=dict)
+    # The cache lengths the exporter builds each bundle's graphs for, by artifact
+    # (`kv_cache_lengths_built`): the fake builder's prefill_decode graph takes a KV cache of each.
+    kv_cache_lengths: dict[str, list[int]] = field(default_factory=dict)
+    # The cache lengths a bundle the repack rebuilt unpacks to, where a test makes the rebuild
+    # change its graphs; the exporter's otherwise.
+    kv_cache_rebuilt: list[int] | None = None
+    # Each spec `_REPACK_SCRIPT` was handed, in order: the script's input, which it deletes.
+    repack_specs: list = field(default_factory=list)
     # The start token the exporter writes into each bundle's LlmMetadata, and the
     # special tokens the checkpoint's tokenizer declares to the compose script.
     start_token_embedded: str | None = None
@@ -260,6 +291,8 @@ class FakeToolchain:
                 body[24:32] = self.bundle_header_end.to_bytes(8, "little")
             (out_dir / name).write_bytes(bytes(body))
             self.embedded[str((out_dir / name).absolute())] = template
+            self.max_num_tokens[str((out_dir / name).absolute())] = max_num_tokens_written(flags)
+            self.kv_cache_lengths[str((out_dir / name).absolute())] = kv_cache_lengths_built(flags)
         if run.raises is not None:
             raise run.raises
         return subprocess.CompletedProcess(args, run.returncode, run.stdout, run.stderr)
@@ -336,6 +369,7 @@ class FakeToolchain:
                 args, self.repack_script_returncode, "", "Traceback: boom"
             )
         script, spec, result = str(args[1]), str(args[2]), str(args[3])
+        self.repack_specs.append(json.loads(Path(spec).read_text(encoding="utf-8")))
         shim = Path(spec).parent / "shim" / "litert_lm_builder"
         shim.mkdir(parents=True, exist_ok=True)
         (shim / "__init__.py").write_text("")
@@ -351,6 +385,9 @@ class FakeToolchain:
                 pack_rewrites_template=self.repack_pack_rewrites_template,
                 start_token=self.start_token_embedded,
                 metadata_extra=self.metadata_extra,
+                max_num_tokens=self.max_num_tokens,
+                kv_cache_lengths=self.kv_cache_lengths,
+                kv_cache_rebuilt=self.kv_cache_rebuilt,
                 embedded_path=str(embedded),
                 pack_drops_binary=self.repack_pack_drops_binary,
                 graphs=self.repack_graphs,
@@ -416,6 +453,9 @@ PACK_MISPLACES = {pack_misplaces}
 PACK_REWRITES_TEMPLATE = {pack_rewrites_template}
 START_TOKEN = {start_token!r}
 METADATA_EXTRA = {metadata_extra!r}
+MAX_NUM_TOKENS = {max_num_tokens!r}
+KV_CACHE_LENGTHS = {kv_cache_lengths!r}
+KV_CACHE_REBUILT = {kv_cache_rebuilt!r}
 PACK_DROPS_BINARY = {pack_drops_binary}
 GRAPHS = {graphs!r}
 EMBEDDED = json.loads(Path({embedded_path!r}).read_text(encoding="utf-8"))
@@ -433,11 +473,13 @@ def _packed():
     return json.loads(Path(PACKED).read_text(encoding="utf-8"))
 
 
-def _metadata_text(template):
+def _metadata_text(template, most=None):
     start = "" if START_TOKEN is None else (
         "start_token: " + json.dumps({{"token_str": START_TOKEN}}) + "\\n"
     )
     start += METADATA_EXTRA
+    if most:
+        start += "max_num_tokens: " + json.dumps(most) + "\\n"
     if template is None:
         return start
     return start + "jinja_prompt_template: " + json.dumps(template) + "\\n"
@@ -449,7 +491,8 @@ def _contents_of(bundle_path):
     if not raw.startswith(MAGIC):
         # A pristine artifact from the export fake: its template is the one the
         # exporter fake embedded.
-        return DEFAULT_TOML, _metadata_text(EMBEDDED.get(os.path.abspath(bundle_path)))
+        path = os.path.abspath(bundle_path)
+        return DEFAULT_TOML, _metadata_text(EMBEDDED.get(path), MAX_NUM_TOKENS.get(path))
     toml = raw[len(MAGIC):].split(b"\\0", 1)[0].decode("utf-8")
     return toml, _packed().get(os.path.abspath(bundle_path), "")
 
@@ -464,6 +507,22 @@ def _text_of(raw):
     return text_format.MessageToString(message)
 
 
+def _kv_graph(lengths):
+    # A prefill_decode graph as litert-torch 0.11.1 names its signatures and KV cache inputs:
+    # a prefill and a decode per cache length, suffixed by it where there are more than one;
+    # a key's sequence axis 2, a value's 3 (`core/cache.py`).
+    signatures = {{}}
+    for length in lengths:
+        suffix = "_" + str(length) if len(lengths) > 1 else ""
+        for key, rows in (("prefill_128", 128), ("decode", 1)):
+            inputs = {{"embeddings": [1, rows, 960], "input_pos": [rows]}}
+            for layer in range(2):
+                inputs["kv_cache_k_" + str(layer)] = [1, 5, length, 64]
+                inputs["kv_cache_v_" + str(layer)] = [1, 5, 64, length]
+            signatures[key + suffix] = {{"inputs": inputs, "outputs": {{"logits": [1, rows, 8]}}}}
+    return {{"signatures": signatures}}
+
+
 def unpack(litertlm_path, output_dir, jinja_prompt_template_path=None):
     if UNPACK_FAILS:
         raise RuntimeError("unpack: boom")
@@ -471,12 +530,23 @@ def unpack(litertlm_path, output_dir, jinja_prompt_template_path=None):
     out.mkdir(parents=True, exist_ok=True)
     toml, metadata = _contents_of(litertlm_path)
     (out / "model.toml").write_text(toml, encoding="utf-8")
+    # The exporter's artifact this file is, or was rebuilt from (`pack`'s `original`).
+    path = Path(os.path.abspath(litertlm_path))
+    lengths = KV_CACHE_LENGTHS.get(str(path)) or KV_CACHE_LENGTHS.get(
+        str(path.parent.parent / path.name)
+    )
+    if KV_CACHE_REBUILT is not None and path.read_bytes().startswith(MAGIC):
+        lengths = KV_CACHE_REBUILT
     for m in re.finditer(r'data_path\\s*=\\s*"([^"]+)"', toml):
         name = os.path.basename(m.group(1))
         if name == METADATA:
             (out / name).write_text(metadata, encoding="utf-8")
+        elif name in GRAPHS:
+            (out / name).write_bytes(json.dumps(GRAPHS[name]).encode())
+        elif name.endswith("prefill_decode.tflite") and lengths:
+            (out / name).write_bytes(json.dumps(_kv_graph(lengths)).encode())
         else:
-            (out / name).write_bytes(json.dumps(GRAPHS[name]).encode() if name in GRAPHS else b"x")
+            (out / name).write_bytes(b"x")
     return str(out / "model.toml")
 
 
@@ -649,9 +719,9 @@ def read_litertlm_header(path, output_stream):
 # (the real layout constant), and the name of the one section type this fake's header
 # gives a number (`FAKE_PEEK_HEADER`); any other number is one it does not name.
 # A stand-in for `litert_lm_builder.tflite_schema_py_generated`: the calls the repack's
-# `tensor_shapes` makes, over a section file holding `{"inputs": {name: shape},
-# "outputs": {name: shape}}` as JSON (`FakeToolchain.repack_graphs`). One signature over
-# subgraph 0, its tensors numbered inputs first.
+# `tensor_shapes` and `kv_caches` make, over a section file holding `{"inputs": {name: shape},
+# "outputs": {name: shape}}` as JSON (`FakeToolchain.repack_graphs`), one signature, or
+# `{"signatures": {key: that}}`, one each over its own subgraph; tensors numbered inputs first.
 FAKE_TFLITE_SCHEMA = """
 import json
 
@@ -679,15 +749,19 @@ class _Item:
 
 
 class _Signature:
-    def __init__(self, graph):
+    def __init__(self, graph, key="serving_default"):
+        self._key = key
         names = list(graph["inputs"]) + list(graph["outputs"])
         self._inputs = [_Item(n, i) for i, n in enumerate(graph["inputs"])]
         self._outputs = [_Item(n, len(self._inputs) + i) for i, n in enumerate(graph["outputs"])]
         self.tensors = [_Tensor(s) for s in [*graph["inputs"].values(), *graph["outputs"].values()]]
         assert len(names) == len(self.tensors)
 
+    def SignatureKey(self):
+        return self._key.encode("utf-8")
+
     def SubgraphIndex(self):
-        return 0
+        return self._index
 
     def InputsLength(self):
         return len(self._inputs)
@@ -712,20 +786,23 @@ class _Subgraph:
 
 class Model:
     def __init__(self, graph):
-        self._signature = _Signature(graph)
+        named = graph.get("signatures") or {"serving_default": graph}
+        self._signatures = [_Signature(g, key) for key, g in named.items()]
+        for index, signature in enumerate(self._signatures):
+            signature._index = index
 
     @classmethod
     def GetRootAs(cls, buf, offset=0):
         return cls(json.loads(bytes(buf).decode("utf-8")))
 
     def SignatureDefsLength(self):
-        return 1
+        return len(self._signatures)
 
     def SignatureDefs(self, i):
-        return self._signature
+        return self._signatures[i]
 
     def Subgraphs(self, i):
-        return _Subgraph(self._signature.tensors)
+        return _Subgraph(self._signatures[i].tensors)
 """
 
 FAKE_CORE = """
@@ -751,6 +828,7 @@ _ZERO = {
     "token_str": "",
     "ids": [],
     "max_num_patches": 0,
+    "max_num_tokens": 0,
     "k": 0,
     "p": 0.0,
     "temperature": 0.0,
@@ -760,7 +838,7 @@ _ZERO = {
 
 # Scalars without presence in litert-lm-builder 0.18.0's proto: `HasField` raises
 # ValueError for them there, and so here.
-_NO_PRESENCE = {"max_num_patches", "k", "p", "temperature", "type"}
+_NO_PRESENCE = {"max_num_patches", "max_num_tokens", "k", "p", "temperature", "type"}
 
 
 class _Enum:
@@ -4293,6 +4371,16 @@ def test_a_repack_that_fails_after_reading_keeps_the_reading(toolchain, qwen_req
     assert export.check.outcome is Outcome.PASSED
     assert export.gpu_activation is None
     assert "pack: boom" in (export.gpu_activation_note or "")
+
+
+def test_a_text_bundle_of_a_family_without_video_has_no_kv_cache_read(toolchain, qwen_request):
+    """The graphs' KV cache is read for a family held to a video's cache only
+    (`export._cache_carried`): every other spec is what it was."""
+    (export,) = run_export(qwen_request(recipes=("dynamic_wi8_afp32",))).exports
+    assert export.check.outcome is Outcome.PASSED, export.check.detail
+    (spec,) = toolchain.repack_specs
+    assert "kv_cache" not in spec
+    assert "kv_cache_signatures" not in export.check.observed
 
 
 def test_a_rebuild_that_would_change_the_template_is_refused(toolchain, qwen_request):

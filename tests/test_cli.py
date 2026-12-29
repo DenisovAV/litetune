@@ -966,12 +966,13 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     --recipe's naming int4-tuned among the precision names and saying what it is, its biases
     too, --timeout-s's that it bounds int4-tuned's tuning too, and --calibration-data's that an
     LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
-    pictures is never calibrated on rows it writes itself, and --recipe's that a
-    bge-small-en-v1.5 fine-tune builds all four precisions when none is given, and --npu's that a
-    SmolVLA policy also compiles on a Mac in a Linux x86-64 container where Docker runs."""
-    expected = json.loads(
-        (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
-    )
+    pictures is never calibrated on rows it writes itself, --recipe's that a
+    bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
+    --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
+    policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
+    x86-64 container where Docker runs."""
+    fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
     got = sorted(
         (_action_spec(a) for a in parser._actions if a.dest != "help"), key=lambda s: s["dest"]

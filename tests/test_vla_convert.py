@@ -598,9 +598,9 @@ def test_a_checkpoint_that_is_not_a_vla_policy_is_refused(run, provisions, tmp_p
 def test_another_lerobot_policy_type_is_refused(run, provisions, tmp_path):
     root = _tune_output(tmp_path)
     (root / "policy" / "config.json").write_text(
-        json.dumps({**CONFIG, "type": "pi05"}), encoding="utf-8"
+        json.dumps({**CONFIG, "type": "pi0"}), encoding="utf-8"
     )
-    _refused(run, provisions, tmp_path, root, "type 'pi05'")
+    _refused(run, provisions, tmp_path, root, "type 'pi0'")
 
 
 def test_a_tune_output_without_its_policy_folder_is_refused(run, provisions, tmp_path):

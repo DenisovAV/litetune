@@ -64,6 +64,7 @@ void main() {
           'InternVL',
           'SmolVLA',
           'GR00T',
+          'π0.5',
           'BGE',
           'Whisper',
         ],
@@ -107,7 +108,7 @@ void main() {
           card.group(1),
           matches(
             RegExp(
-              r'<span class="family family-[a-z]+" aria-hidden="true">[A-Za-z0-9]+</span>',
+              r'<span class="family family-[a-z0-9]+" aria-hidden="true">[A-Za-z0-9.π]+</span>',
             ),
           ),
         );

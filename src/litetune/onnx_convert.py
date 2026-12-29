@@ -97,10 +97,12 @@ from litetune.onnx_own_layout import (
     PARTS_SCRIPT_NAME,
     PARTS_SOURCE,
     TEXT_DIR,
+    VISION_BATCH,
     VISION_GRAPH,
     OwnLayout,
     finish_folder,
     layout_for,
+    max_frames_of,
 )
 from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -749,6 +751,26 @@ MEDIA_CHECK: Final = "onnx media {recipe}"
 GRAPH_NAMES_CHECK: Final = "onnx graph names {recipe}"
 PARTS_CHECK: Final = "onnx own layout"
 PUBLISH_CHECK: Final = "onnx publish {recipe}"
+ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
+# The WebGPU execution provider's option that makes MatMul, Gemm and MatMulNBits add up their
+# products in float32. Off by default, they add up in the output's type, float16 for a folder
+# whose activations are float16 (onnxruntime 1.32.0 `webgpu_provider_options.h:71`,
+# `webgpu_execution_provider.h:69-72`, `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes
+# provider_options through as written and turns it on itself only for a batch above 1 and for
+# dflash2 (`src/ep/webgpu/session_options.cpp:18-31`). It acts only where a MatMul's input is
+# float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it, and so is an int4
+# or int4-tuned one. On five checkpoints (2026-12-29, an Apple GPU, 1,000 emotion rows each)
+# fp16 and int8 came closer to the float model on all five; int4's rows that differed from it
+# went 175/58/158/49/284 -> 177/55/147/46/283, small against int4's own distance from the float
+# model, no interval measured. Prefill on Qwen2.5-0.5B-Instruct alone: int4 3,694 -> 3,452
+# tokens/s, fp16 4,348 -> 3,875; int8's speed was not measured. On an Apple GPU it
+# also turns off the subgroup-matrix MatMul (`math/matmul.cc:515`), whose Metal kernels cannot
+# yet take float16 inputs to float32 results (microsoft/onnxruntime#34028): measure its price
+# there again when the pin moves. microsoft/onnxruntime#34521 makes the 8x8x8 MatMulNBits tile
+# add up in float32 by itself. Measured on Qwen2.5-0.5B-Instruct's webgpu-fp16 folder, an Apple
+# Silicon Mac's GPU, 1000 emotion rows against the float32 model: 17 rows answered differently
+# without it, 2 with it.
+WEBGPU_FP32_ACCUMULATION: Final = ("enableMatmulFp32Accumulation", "1")
 
 NOT_VERIFIED: Final = (
     "not verified: a folder the builder wrote and the runtime loaded is not a measured model. "
@@ -1969,9 +1991,76 @@ def _run_parts_script(
     return got, said
 
 
-# The parts' three comparisons with the checkpoint, each a difference relative to the larger
-# output (`onnx_own_layout.PARTS_SOURCE`).
-PARITY_GAPS: Final = ("wrapper_vs_transformers", "graph_vs_wrapper", "text_decoder_vs_checkpoint")
+# The parts' comparisons, each a difference relative to the larger output
+# (`onnx_own_layout.PARTS_SOURCE`): three with the checkpoint, and the vision graph's rows for
+# two pictures in one batch against each alone.
+PARITY_GAPS: Final = (
+    "wrapper_vs_transformers",
+    "graph_vs_wrapper",
+    "text_decoder_vs_checkpoint",
+    "batch_vs_alone",
+)
+# What the parts' answer says of the vision graph's batch (`onnx_own_layout.PARTS_SOURCE`).
+BATCH_FACTS: Final = (
+    "vision_batch",
+    "max_frames",
+    "vision_rows_at_max_frames",
+    "peak_rss_mb_before_max_frames",
+    "vision_peak_rss_mb_at_max_frames",
+)
+
+
+# What the parts' answer says of the vision graph's attention (`onnx_own_layout.attention_held`):
+# onnxruntime's MultiHeadAttention, which the CPU provider runs without a score matrix where it
+# takes its flash path (`onnx_own_layout.MHA_IMPLEMENTATION`'s note).
+VISION_ATTENTION_OP: Final = "com.microsoft.MultiHeadAttention"
+
+
+def attention_problem(got: Mapping[str, Any]) -> str | None:
+    """Why the parts' answer does not show `vision.onnx`'s attention as `VISION_ATTENTION_OP`
+    nodes, or None. Eager attention holds every layer's scores for all the pictures of a run,
+    and onnxruntime-genai runs the graph once over a video's frames."""
+    told = got.get("vision_attention")
+    nodes = told.get("nodes") if isinstance(told, Mapping) else None
+    if (
+        not isinstance(told, Mapping)
+        or told.get("op") != VISION_ATTENTION_OP
+        or not isinstance(nodes, int)
+        or isinstance(nodes, bool)
+        or nodes < 1
+    ):
+        return (
+            f"{VISION_GRAPH}'s attention is said to be {told!r}, not {VISION_ATTENTION_OP} "
+            "nodes: attention written eager holds every layer's scores for all the pictures "
+            "of a run"
+        )
+    return None
+
+
+def batch_problem(got: Mapping[str, Any], layout: OwnLayout) -> str | None:
+    """Why the parts' answer does not show `vision.onnx` taking what the layout needs in one run,
+    or None: the bound it was exported for is not `VISION_BATCH`'s for the family, and for a
+    layout a video spec names (`max_frames_of`), the frames it was run on are not `max_frames`
+    or did not give `tokens_per_picture` rows each."""
+    bound = VISION_BATCH[layout.family]
+    if got.get("vision_batch") != bound:
+        return (
+            f"{VISION_GRAPH} was exported for {got.get('vision_batch')!r} pictures in one run, "
+            f"where {layout.family} takes {bound}"
+        )
+    frames = max_frames_of(layout)
+    if got.get("max_frames") != frames:
+        return (
+            f"{VISION_GRAPH} was run on {got.get('max_frames')!r} pictures in one batch, where "
+            f"a {layout.family} video gives up to {frames} frames"
+        )
+    rows = got.get("vision_rows_at_max_frames")
+    if frames is not None and rows != frames * layout.tokens_per_picture:
+        return (
+            f"{VISION_GRAPH} gives {rows!r} rows for {frames} pictures in one batch, not "
+            f"{frames} x {layout.tokens_per_picture}"
+        )
+    return None
 
 
 def _own_parts(
@@ -1991,6 +2080,8 @@ def _own_parts(
         "family": layout.family,
         "model": str(Path(request.model).absolute()),
         "out": str(parts),
+        "vision_batch": VISION_BATCH[layout.family],
+        "max_frames": max_frames_of(layout),
     }
     got, said = _run_parts_script(request, parts, spec, "parts")
     if got is None:
@@ -2040,6 +2131,33 @@ def _own_parts(
             ),
         )
         return False
+    facts = {k: got.get(k) for k in BATCH_FACTS}
+    problem = attention_problem(got) or batch_problem(got, layout)
+    if problem is not None:
+        _add(
+            result.checks,
+            events,
+            Check.failed(PARTS_CHECK, problem, observed={**gaps, **facts}),
+        )
+        return False
+    frames = facts["max_frames"]
+    # A measurement, not a cap (`onnx_own_layout.max_frames_run`); the peak is the script's
+    # whole process, the checkpoint's load included.
+    after, before = (
+        facts["vision_peak_rss_mb_at_max_frames"],
+        facts["peak_rss_mb_before_max_frames"],
+    )
+    peak = (
+        f"the script's peak RSS {after} MiB after that run and {before} MiB before it"
+        if after is not None and before is not None
+        else "the script's peak RSS could not be read on this platform"
+    )
+    at_frames = (
+        f"; {frames} pictures in one batch, as a video's frames are sent, gave "
+        f"{facts['vision_rows_at_max_frames']} rows, {peak}"
+        if frames is not None
+        else ""
+    )
     _add(
         result.checks,
         events,
@@ -2048,10 +2166,14 @@ def _own_parts(
             f"{VISION_GRAPH} (fp32 at every recipe) gives {rows} rows for a picture, at most "
             f"{got['wrapper_vs_transformers']:.2g} of their largest value from transformers' "
             f"get_image_features and {got['graph_vs_wrapper']:.2g} from the module it was "
-            "exported from, on one random picture; the text decoder saved for the builder "
-            f"gives logits {got['text_decoder_vs_checkpoint']:.2g} of their largest from the "
-            "checkpoint's on one prompt",
-            observed=gaps,
+            "exported from, on one random picture, and two pictures in one batch give each "
+            f"one's rows alone, in order, to {got['batch_vs_alone']:.2g}; it is exported for up "
+            f"to {facts['vision_batch']} pictures in one run, its attention "
+            f"{got['vision_attention']['nodes']} {VISION_ATTENTION_OP} nodes{at_frames}; the "
+            "text decoder saved "
+            f"for the builder gives logits {got['text_decoder_vs_checkpoint']:.2g} of their "
+            "largest from the checkpoint's on one prompt",
+            observed={**gaps, **facts, "vision_attention": got["vision_attention"]},
         ),
     )
     return True
@@ -2144,6 +2266,7 @@ def _build_one(
             _picture_folder(export, events, staging, result.family)
         if export.recipe == TUNED_RECIPE:
             _write_tuned(request, result, export, events, staging)
+        _webgpu_accumulation(export, events, staging)
         scrubbed = _scrub(export, events, staging)
         _rewrite_tokenizer(export, events, staging, result.family)
         _unwrap_decoder(export, events, staging)
@@ -3107,6 +3230,80 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+# The precisions whose WebGPU folders get `WEBGPU_FP32_ACCUMULATION` (see there for why).
+ACCUMULATED_PRECISIONS: Final = ("fp16", "int8")
+
+
+def accumulates_in_float32(provider: str, precision: str) -> bool:
+    """Whether litetune sets `WEBGPU_FP32_ACCUMULATION` on a folder: a WebGPU fp16 or int8
+    folder (`ACCUMULATED_PRECISIONS`)."""
+    return provider.lower() == "webgpu" and precision in ACCUMULATED_PRECISIONS
+
+
+def _sessions(node: Any, path: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every dict under `node` with a `session_options` -- a model section and the sessions
+    nested in it, such as a decoder's `pipeline` list -- with where it is."""
+    if isinstance(node, dict):
+        if isinstance(node.get("session_options"), dict):
+            yield path, node
+        for key, value in node.items():
+            if key != "session_options":
+                yield from _sessions(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _sessions(value, path)
+
+
+def add_webgpu_fp32_accumulation(config_path: Path) -> list[str]:
+    """Set `WEBGPU_FP32_ACCUMULATION` in every session of the genai_config.json at
+    `config_path` that opens on WebGPU, for every path that builds a folder (the builder's,
+    mobius', litetune's own layout and Whisper's in `stt_onnx`). The provider's name is matched
+    without case, as onnxruntime-genai does (`config.cpp:238-239`), and a value the builder
+    wrote is replaced. Returns the sessions edited; raises ValueError when none opens on WebGPU,
+    and OSError or ValueError when the file cannot be read."""
+    key, value = WEBGPU_FP32_ACCUMULATION
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(model, dict):
+        raise ValueError("it has no model block")
+    written = []
+    for where, section in _sessions(model, ""):
+        for entry in _section_options(section) or []:
+            for provider, options in entry.items():
+                if provider.lower() == "webgpu" and isinstance(options, dict):
+                    options[key] = value
+                    written.append(where)
+    if not written:
+        raise ValueError("no session opens on the webgpu provider")
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    return written
+
+
+def accumulation_detail(written: list[str]) -> str:
+    key, value = WEBGPU_FP32_ACCUMULATION
+    return (
+        f"{key}={value} in the webgpu provider_options of {', '.join(written)}: MatMul adds "
+        "up its float16 inputs in float32, not in float16"
+    )
+
+
+def _webgpu_accumulation(export: OnnxExport, events: EventStream, staging: _Staging) -> None:
+    """For a WebGPU folder, the builder's, mobius' or litetune's own layout:
+    `add_webgpu_fp32_accumulation`, where `accumulates_in_float32`."""
+    if not accumulates_in_float32(export.execution_provider, export.recipe):
+        return
+    name = ACCUMULATION_CHECK.format(recipe=export.variant)
+    try:
+        written = add_webgpu_fp32_accumulation(staging.out / GENAI_CONFIG)
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        _stop(
+            export.checks,
+            events,
+            Check.failed(name, f"{GENAI_CONFIG} could not be edited: {exc}"),
+        )
+    _add(export.checks, events, Check.passed(name, accumulation_detail(written)))
+
+
 def _picture_folder(
     export: OnnxExport, events: EventStream, staging: _Staging, family: str | None
 ) -> None:
@@ -3639,6 +3836,59 @@ class OnnxFolder:
     @property
     def convert_json_matches(self) -> bool:
         return self.report is not None
+
+
+def folder_frames_problem(folder: OnnxFolder, max_frames: int) -> str | None:
+    """Why the folder is not shown to take `max_frames` pictures in one run of its vision graph,
+    or None: its convert.json's parts check (`PARTS_CHECK`, `batch_problem`) passed and records
+    the graph exported for at least that many and run on that many. An ONNX graph's symbolic
+    dimension carries no range, so the folder's own record is what says the bound; a folder
+    without one, or built before the bound followed the video specs (16 pictures), is not taken
+    for a video of more frames than it records."""
+    report = folder.report
+    if report is None:
+        return (
+            f"the folder has no convert.json of this litetune ({folder.report_problem}), so "
+            f"nothing records that its {VISION_GRAPH} takes {max_frames} pictures in one run"
+        )
+    found = [c for c in report.checks if c.get("name") == PARTS_CHECK]
+    if len(found) != 1 or found[0].get("outcome") != Outcome.PASSED.value:
+        return (
+            f"the folder's convert.json records no passed {PARTS_CHECK!r} check, so nothing says "
+            f"its {VISION_GRAPH} takes {max_frames} pictures in one run"
+        )
+    bound, ran = _recorded_frames(found[0])
+    counts = [n for n in (bound, ran) if isinstance(n, int) and not isinstance(n, bool)]
+    if len(counts) != 2 or min(counts) < max_frames:
+        return (
+            f"the folder's {VISION_GRAPH} is recorded exported for {bound!r} pictures in one run "
+            f"and run on {ran!r}, where a video here gives up to {max_frames} frames; convert "
+            "the checkpoint again with this litetune"
+        )
+    return None
+
+
+def _recorded_frames(check: Mapping[str, Any]) -> tuple[Any, Any]:
+    """The bound and the frames a parts check records its vision graph exported for and run
+    on (`vision_batch`, `max_frames` of its observed)."""
+    observed = check.get("observed")
+    observed = observed if isinstance(observed, Mapping) else {}
+    return observed.get("vision_batch"), observed.get("max_frames")
+
+
+def folder_vision_batch(folder: OnnxFolder, max_frames: int) -> int:
+    """The most pictures the folder's convert.json records its vision graph exported for in one
+    run, for a folder `folder_frames_problem` takes for `max_frames` frames; `ValueError` for one
+    it does not, with its reason."""
+    problem = folder_frames_problem(folder, max_frames)
+    if problem is not None:
+        raise ValueError(problem)
+    checks = folder.report.checks if folder.report is not None else ()
+    found = [c for c in checks if c.get("name") == PARTS_CHECK]
+    bound = _recorded_frames(found[0])[0] if len(found) == 1 else None
+    if not isinstance(bound, int) or isinstance(bound, bool):
+        raise ValueError(f"the folder's convert.json records no bound of its {VISION_GRAPH}")
+    return bound
 
 
 # The models of a folder besides its decoder, each with a session of its own where the folder

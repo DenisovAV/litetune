@@ -71,18 +71,23 @@ enum ModelFormat {
 ///
 /// For a language model and an embedding model, read from the checkpoint's
 /// `config.json` at the card's revision: [images] where `vision_config` is
-/// set, [audio] where `audio_config` is, and [text] always. The fields are
+/// set, [audio] where `audio_config` is, and [text] always; [video] where it
+/// has a vision tower and its `config.json`'s `video_token_id`, its
+/// processor's files or its chat template say it takes video (litetune's
+/// `inputs.video_evidence`). The fields are
 /// pinned in `test/fixtures/model_configs.json`, which
 /// `model_inputs_test.dart` checks every card against. For a robot policy,
 /// read from the converted graph's inputs (`vla_convert.interface_block`,
-/// `vla_groot._ROLES`): [text] for the instruction's token ids, [images] for
-/// camera images, [robotState] for the robot's state. For a Whisper, [audio]
-/// alone: its converted file's `encode` signature takes the clip's mel
-/// spectrogram (`stt_litert`).
+/// `vla_groot._ROLES`, `vla_pi05.ROLES`): [text] for the instruction's token
+/// ids, [images] for camera images, [robotState] for the robot's state, which
+/// π0.5 takes as bins written into its prompt. For a Whisper, [audio] alone:
+/// its converted file's `encode` signature takes the clip's mel spectrogram
+/// (`stt_litert`).
 enum ModelInput {
   text('Text'),
   images('Images'),
   audio('Audio'),
+  video('Video'),
   robotState('Robot state');
 
   const ModelInput(this.label);
@@ -137,6 +142,9 @@ enum ModelType {
   /// The kind a model that takes [inputs] and gives [output] is, exactly as
   /// the switch below reads it:
   ///
+  /// A video counts as pictures here: a checkpoint takes it through its
+  /// vision tower, as frames.
+  ///
   /// - text: refused with [ModelInput.robotState]; [stt] from sound alone;
   ///   [multimodal] from sound with text or pictures; [vlm] from pictures,
   ///   with text or without; [llm] from text alone; refused from nothing;
@@ -152,7 +160,8 @@ enum ModelType {
   static ModelType of(List<ModelInput> inputs, ModelOutput output) {
     final takes = inputs.toSet();
     final text = takes.contains(ModelInput.text);
-    final images = takes.contains(ModelInput.images);
+    final images =
+        takes.contains(ModelInput.images) || takes.contains(ModelInput.video);
     final audio = takes.contains(ModelInput.audio);
     final state = takes.contains(ModelInput.robotState);
     final kind = switch (output) {
@@ -335,6 +344,7 @@ enum ModelFamily {
   internvl('InternVL'),
   smolvla('SmolVLA'),
   groot('GR00T'),
+  pi05('π0.5'),
   bge('BGE'),
   whisper('Whisper');
 
@@ -360,6 +370,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('π0.5', pi05),
       ('bge', bge),
       ('Whisper', whisper),
     ]) {

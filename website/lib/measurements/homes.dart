@@ -150,7 +150,8 @@ class MeasurementsHomes {
   String relink(String link, String Function(String id) resolve) {
     const prefix = '/measurements#';
     if (!link.startsWith(prefix)) return link;
-    final id = link.substring(prefix.length);
+    // `repoHref` percent-encodes a fragment: π0.5's ids arrive as `%CF%80…`.
+    final id = Uri.decodeComponent(link.substring(prefix.length));
     if (!sectionOf.containsKey(id)) return link;
     return resolve(id);
   }

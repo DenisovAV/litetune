@@ -32,9 +32,11 @@ import '../../theme/brand.dart';
 /// in the language-model rows. The graph counts are the code's:
 /// `vla_groot.GRAPHS` is four (embed, vision, llm, head) and
 /// `vla_groot_onnx.GRAPHS` five (the head split into head_prefix and
-/// head_step). A bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX
-/// Runtime too (docs/formats.md, *An embedding model exported*), so the
-/// ONNX Runtime row names it.
+/// head_step); `vla_pi05.GRAPHS` four (embed, vision, prefix, head) and
+/// `vla_pi05_onnx.GRAPHS` four (embed, vision, prefix, step). A
+/// bge-small-en-v1.5 fine-tune is a `model.onnx` for ONNX Runtime too
+/// (docs/formats.md, *An embedding model exported*), so the ONNX Runtime row
+/// names it.
 ///
 /// The models row is cut to what was actually run, where cutting is what it
 /// takes. The
@@ -78,7 +80,7 @@ import '../../theme/brand.dart';
 /// *A generation bundle for a Qualcomm NPU*). It also compiles for two Intel
 /// NPUs (`PTL`, `LNL`) on Windows x86-64: an EmbeddingGemma 2 graft's encoder.
 /// A SmolVLA policy compiles for QCS8275 on Linux x86-64, and on a Mac in a Linux x86-64
-/// container where Docker runs; `verify` does not run that file.
+/// container where Docker runs.
 /// Any other family or size is refused. `verify --backend npu` runs a Qualcomm
 /// file on the phone adb reaches and an Intel one on a Windows machine with the
 /// NPU it was compiled for; LiteRT-LM's CPU and GPU cannot run either. Keeping
@@ -180,7 +182,7 @@ class Formats extends StatelessComponent {
       'EmbeddingGemma 2 and bge-small-en-v1.5 as a '
       "decider, Whisper tiny, base and small as a LiteRT file in the layout "
       "flutter_edge_ai_speech's Whisper profile calls, SmolVLA as a LiteRT file for LiteRT's "
-      'CompiledModel, and GR00T N1.7 as four LiteRT graphs';
+      'CompiledModel, and GR00T N1.7 and π0.5 as four LiteRT graphs each';
 
   @override
   Component build(BuildContext context) {
@@ -199,7 +201,7 @@ class Formats extends StatelessComponent {
           Component.text(
             " — a Whisper, one file per precision with the two signatures "
             "flutter_edge_ai_speech's Whisper profile calls; a robot policy for LiteRT's "
-            'CompiledModel: SmolVLA, one file per recipe; GR00T N1.7, four '
+            'CompiledModel: SmolVLA, one file per recipe; GR00T N1.7 and π0.5, four '
             'graphs per recipe',
           ),
         ]),
@@ -207,7 +209,7 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('model.onnx')]),
           Component.text(
             ' — a robot policy for ONNX Runtime: SmolVLA, one graph per '
-            'recipe; GR00T N1.7, five graphs per recipe; and a '
+            'recipe; GR00T N1.7, five graphs per recipe; π0.5, four; and a '
             'bge-small-en-v1.5 fine-tune, one graph per precision',
           ),
         ]),

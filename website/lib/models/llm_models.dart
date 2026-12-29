@@ -342,7 +342,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 0.8B',
       slug: 'qwen3-5-0-8b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
@@ -369,7 +369,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 2B',
       slug: 'qwen3-5-2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
       how:
           'exact-text scoring, 600 held-out rows on LiteRT-LM, 300 as ONNX folders',
@@ -394,7 +394,7 @@ class LlmModels extends StatelessComponent {
       name: 'Qwen3.5 4B',
       slug: 'qwen3-5-4b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
       how: 'exact-text scoring, 300 held-out rows',
       what:
@@ -545,7 +545,12 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 E2B',
       slug: 'gemma-4-e2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
+      inputs: [
+        ModelInput.text,
+        ModelInput.images,
+        ModelInput.audio,
+        ModelInput.video,
+      ],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
@@ -575,7 +580,12 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 E4B',
       slug: 'gemma-4-e4b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
+      inputs: [
+        ModelInput.text,
+        ModelInput.images,
+        ModelInput.audio,
+        ModelInput.video,
+      ],
       output: ModelOutput.text,
       how:
           'exact-text scoring, 600 held-out rows of text and 300 each of '
@@ -598,7 +608,7 @@ class LlmModels extends StatelessComponent {
       name: 'Gemma 4 31B',
       slug: 'gemma-4-31b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
       how: 'exact-text scoring, 50 held-out rows',
       what:
@@ -614,7 +624,12 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E2B',
       slug: 'nemotron-3-5-bolt-e2b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
+      inputs: [
+        ModelInput.text,
+        ModelInput.images,
+        ModelInput.audio,
+        ModelInput.video,
+      ],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
@@ -637,7 +652,12 @@ class LlmModels extends StatelessComponent {
       name: 'Nemotron 3.5 Bolt E4B',
       slug: 'nemotron-3-5-bolt-e4b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images, ModelInput.audio],
+      inputs: [
+        ModelInput.text,
+        ModelInput.images,
+        ModelInput.audio,
+        ModelInput.video,
+      ],
       output: ModelOutput.text,
       how: 'exact-text scoring, the same 600 held-out rows',
       what:
@@ -682,15 +702,19 @@ class LlmModels extends StatelessComponent {
       name: 'SmolVLM2 500M',
       slug: 'smolvlm2-500m',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
-      how: 'exact-text scoring of pictures, 300 held-out rows',
+      how:
+          'exact-text scoring of pictures (300 held-out rows) and of video '
+          'clips (307 held-out rows)',
       what:
           '500M parameters, from Hugging Face: a SigLIP vision tower and a '
           'connector in front of a Llama text decoder. litetune fine-tunes it '
-          'on rows with a picture, LoRA on the text decoder, and converts it to '
-          'a fast_vlm bundle and to an ONNX folder in its own layout; every '
-          'picture is resized to 512 x 512 and read as 64 soft tokens.',
+          'on rows with a picture or a video clip, LoRA on the text decoder, '
+          'and converts it to a fast_vlm bundle and to an ONNX folder in its '
+          'own layout; every picture, and every frame a clip is sampled to at '
+          '1 fps (up to 64), is resized to 512 x 512 and read as 64 soft '
+          'tokens.',
       hubId: 'HuggingFaceTB/SmolVLM2-500M-Video-Instruct',
       revision: '4cde9d20',
       anchor: _smolVlm,
@@ -698,13 +722,14 @@ class LlmModels extends StatelessComponent {
         (target: RunTarget.cpu, anchor: _smolVlm),
         (target: RunTarget.macGpu, anchor: _smolVlm),
         (target: RunTarget.onnxCpu, anchor: _smolVlm),
+        (target: RunTarget.onnxMacGpu, anchor: _smolVideo),
       ],
     ),
     (
       name: 'InternVL3 1B',
       slug: 'internvl3-1b',
       formats: [ModelFormat.litertLm, ModelFormat.onnx],
-      inputs: [ModelInput.text, ModelInput.images],
+      inputs: [ModelInput.text, ModelInput.images, ModelInput.video],
       output: ModelOutput.text,
       how: 'exact-text scoring of pictures, 300 held-out rows',
       what:
@@ -730,5 +755,9 @@ class LlmModels extends StatelessComponent {
   /// ONNX folders on its CPU.
   static const _lfmVl = 'lfm25-vl-450m-on-beans-pictures';
   static const _smolVlm = 'smolvlm2-500m-on-beans-pictures';
+
+  /// SmolVLM2's video run, under *SmolVLM2-500M on video: CLEVRER*: every
+  /// precision on a Mac's CPU and GPU and as ONNX folders on its CPU and WebGPU.
+  static const _smolVideo = 'smolvlm2-500m-on-video-clevrer';
   static const _internVl = 'internvl3-1b-on-beans-pictures';
 }

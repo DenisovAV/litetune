@@ -1656,6 +1656,7 @@ def test_each_graph_shares_constants_on_the_gpu_unless_it_holds_a_float_table(
     tmp_path, monkeypatch, accelerator, table_int8
 ):
     seen = _groot_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     folder, _, _ = groot_tree(tmp_path)
     record = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
     served = groot_graphs(folder, record["interface"], accelerator)
@@ -2000,5 +2001,5 @@ def test_a_groot_closed_loop_is_not_put_in_a_container_even_on_an_x86_docker(tmp
     result = vla_verify.run_vla_verify(req)
     closed = result.manifest["closed_loop"]
     assert closed["status"] == "not_run"
-    assert "not yet a GR00T policy's" in closed["reason"]
+    assert closed["reason"].endswith(vla_verify.SMOLVLA_CONTAINER)
     assert not [c for c in fake.calls if c[1] in ("create", "build")]

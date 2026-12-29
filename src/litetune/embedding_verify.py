@@ -140,6 +140,7 @@ from litetune.embedding_tune import (
     processor_digests,
     read_image_split,
     refuse_audio_rows,
+    refuse_video_rows,
     states_of,
     texts_in_both,
 )
@@ -170,6 +171,7 @@ from litetune.metrics import (
     rows_to_resolve,
     warning_lines,
 )
+from litetune.ort_gpu import ORT_GPU_SOURCE
 from litetune.prepare import (
     PrepareError,
     read_objects,
@@ -872,17 +874,9 @@ def session_for(ort, spec, options=None):
     if spec["backend"] != "gpu":
         options.intra_op_num_threads = spec["threads"]
         return ort.InferenceSession(spec["model"], options, providers=["CPUExecutionProvider"])
-    import onnxruntime_ep_webgpu
-
-    name = onnxruntime_ep_webgpu.get_ep_name()
-    # Once per process: onnxruntime refuses a library registered already (the placement
-    # session and the measured one both come here).
-    if not any(d.ep_name == name for d in ort.get_ep_devices()):
-        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
-    devices = [d for d in ort.get_ep_devices() if d.ep_name == name]
-    if not devices:
-        raise RuntimeError(f"onnxruntime lists no device for {name}")
-    options.add_provider_for_devices(devices, {})
+    # Registered once per process (`webgpu_devices`): the placement session and the measured
+    # one both come here.
+    options.add_provider_for_devices(webgpu_devices(ort), {})
     session = ort.InferenceSession(spec["model"], options)
     session.disable_fallback()
     return session
@@ -896,20 +890,6 @@ def feeds_of(row):
 
 # The operators that hold the graph's weights: on the GPU, every one must run on WebGPU.
 WEIGHT_OPS = ("MatMul", "MatMulNBits")
-
-
-def placement_of(events):
-    """Per provider, the operators onnxruntime's profiler saw it run, counted: its "Node" events
-    whose name ends in "_kernel_time", by their `provider` and `op_name`."""
-    by = {}
-    for event in events:
-        args = event.get("args") or {}
-        if event.get("cat") != "Node" or not str(event.get("name", "")).endswith("_kernel_time"):
-            continue
-        ops = by.setdefault(str(args.get("provider")), {})
-        op = str(args.get("op_name"))
-        ops[op] = ops.get(op, 0) + 1
-    return {k: dict(sorted(v.items())) for k, v in sorted(by.items())}
 
 
 def off_gpu(placed):
@@ -953,6 +933,7 @@ def placement(ort, spec, row):
     return placement_of(json.loads(path.read_text(encoding="utf-8")))
 
 '''
+    + ORT_GPU_SOURCE
     + RUNTIME_ENGINE_SOURCE
     + r"""
 
@@ -1766,11 +1747,11 @@ SHADOWABLE_MODULES = frozenset(sys.stdlib_module_names) | frozenset(
         "flatbuffers", "google",
         "huggingface_hub", "jinja2", "litert_lm", "litert_lm_builder", "litert_quantizer",
         "litert_torch",
-        "lerobot", "libero", "litetune", "mujoco", "numpy", "onnx", "onnxruntime",
-        "onnxruntime_ep_webgpu", "onnxruntime_genai", "openvino",
+        "lerobot", "libero", "litetune", "mujoco", "num2words", "numpy", "onnx", "onnxruntime",
+        "onnxruntime_ep_webgpu", "onnxruntime_genai", "onnxscript", "openvino",
         "packaging", "peft", "psutil", "pyarrow", "safetensors",
         "sentence_transformers", "tokenizers",
-        "torch",
+        "torch", "torchcodec",
         "transformers", "yaml",
     }
 )  # fmt: skip
@@ -2372,6 +2353,7 @@ def _read_states(path: Path, decision: Decision, what: str) -> list[LabelledText
     except PrepareError as exc:
         raise EmbeddingTuneError(str(exc)) from exc
     refuse_audio_rows(Path(path), what)
+    refuse_video_rows(Path(path), what)
     states = states_of(rows, decision, Path(path))
     if not states:
         raise EmbeddingTuneError(f"the {what} split {path} has no rows")

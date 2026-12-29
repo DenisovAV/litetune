@@ -1,10 +1,12 @@
 """What litetune does with one checkpoint, asked of the tables that decide it.
 
 Every answer here comes from a module that a command consults for the same decision:
-`models.identify` and a family's `ModelRules`, the picture and audio specs
-(`llm_images.picture_spec_for`, `llm_audio.audio_spec_for`), `onnx_convert.family_refusal` and
-its exporters, `llm_npu.family_problem`, `embedding_models.family_of`, `stt_dataset.MODELS`,
-`vla_dataset.POLICY_TYPES` and `vla_npu.request_problem`, and `prepare.DECISION_MEASURED_ONCE`.
+`models.identify` and a family's `ModelRules`, the picture, audio and video specs
+(`llm_images.picture_spec_for`, `llm_audio.audio_spec_for`, `llm_video.video_spec_for` and
+`llm_video.VIDEO_NOT_BUILT`), `onnx_convert.family_refusal` and its exporters,
+`onnx_own_layout.frames_problem`, `llm_npu.family_problem`, `embedding_models.family_of`,
+`stt_dataset.MODELS`, `vla_dataset.POLICY_TYPES` and `vla_npu.request_problem`, and
+`prepare.DECISION_MEASURED_ONCE`.
 This module holds no table of its own: a fact it reported that no command decides would be one
 more copy to drift.
 
@@ -16,8 +18,9 @@ the owner's rule requires and the grid does not accept: a model is supported on 
 takes, on every conversion path, ONNX included (AGENTS.md). An NPU is not a required stage
 (owner, 2026-12-26), but where one is built it takes every input the model does.
 
-A checkpoint is named by its Hub id, and `takes` reads its `config.json`: what the checkpoint
-takes is the checkpoint's own fact, not a rule's.
+A checkpoint is named by its Hub id, and `takes` reads its files (`inputs.CheckpointFiles`: its
+`config.json`, and for one with a vision tower its processor's files and chat template): what the
+checkpoint takes is the checkpoint's own fact, not a rule's.
 """
 
 from __future__ import annotations
@@ -33,9 +36,11 @@ from litetune import (
     llm_audio,
     llm_images,
     llm_npu,
+    llm_video,
     models,
     onnx_convert,
     onnx_mobius,
+    onnx_own_layout,
     prepare,
     recipes,
     stt_dataset,
@@ -47,6 +52,8 @@ from litetune import (
     vla_groot_onnx,
     vla_litert,
     vla_npu,
+    vla_pi05,
+    vla_pi05_onnx,
 )
 from litetune.inputs import (
     AUDIO,
@@ -54,6 +61,8 @@ from litetune.inputs import (
     INPUTS,
     ROBOT_STATE,
     TEXT,
+    VIDEO,
+    CheckpointFiles,
     Input,
     UnknownArchitecture,
     takes,
@@ -67,13 +76,17 @@ __all__ = [
     "INPUTS",
     "ROBOT_STATE",
     "TEXT",
+    "VIDEO",
+    "CheckpointFiles",
     "Input",
     "UnknownArchitecture",
     "takes",
 ]
 
-# The schema `as_dict` writes; the site reads the generated JSON by it.
-SCHEMA: Final = "litetune.capabilities/1"
+# The schema `as_dict` writes; the site reads the generated JSON by it. /2: `takes` reads the
+# processor's files and the chat template besides config.json, so a /1 and a /2 grid of one id
+# may differ (video).
+SCHEMA: Final = "litetune.capabilities/2"
 
 Stage = Literal[
     "tune",
@@ -302,9 +315,10 @@ def kind_of(hub_id: str, config: Mapping[str, Any]) -> Kind:
     return "llm"
 
 
-def of(hub_id: str, config: Mapping[str, Any]) -> Capabilities:
-    """The grid for the checkpoint `hub_id`, whose `config.json` is `config`."""
-    inputs = takes(config)
+def of(hub_id: str, files: CheckpointFiles) -> Capabilities:
+    """The grid for the checkpoint `hub_id`, whose files are `files`."""
+    inputs = takes(files)
+    config = files.config
     kind = kind_of(hub_id, config)
     if kind == "robot":
         return _robot(hub_id, str(config["type"]), inputs)
@@ -370,6 +384,7 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
         TEXT: _accepted(),
         IMAGES: media(picture, "pictures"),
         AUDIO: media(audio, "audio clips"),
+        VIDEO: _video_tune(hub_id, family),
     }
 
     def exported(input: Input) -> Cell:
@@ -380,12 +395,32 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
         assert picture is not None  # a tuned picture or audio input has a spec
         return _not_built(f"{picture.model}'s export_flags carry no {input} tower")
 
+    video = llm_video.video_spec_named(hub_id)
+
+    def exported_video() -> Cell:
+        # A video is its frames as pictures of the spec's picture, so its bundle needs that
+        # picture's vision tower and a cache that holds the spec's longest video: the family's
+        # `--cache_length` (`export._cache_carried` refuses a bundle that carries less).
+        if video is None:
+            return tune[VIDEO]
+        if _TOWER_FLAGS[IMAGES] not in video.picture.export_flags:
+            return _not_built(f"{video.picture.model}'s export_flags carry no {IMAGES} tower")
+        cache = _cache_length(rules)
+        if cache is None or cache < video.cache_length:
+            given = "the default cache" if cache is None else f"a cache of {cache} tokens"
+            return _not_built(
+                f"the {family} rule exports {given} (its --cache_length RequiredFlag), and a "
+                f"{video.model} video needs {video.cache_length} (llm_video.VideoSpec)"
+            )
+        return _accepted(litertlm_precisions, conditions=litertlm_conditions)
+
     litertlm: dict[Input, Cell] = {
         TEXT: _accepted(litertlm_precisions, conditions=litertlm_conditions),
         IMAGES: exported(IMAGES),
         AUDIO: exported(AUDIO),
+        VIDEO: exported_video(),
     }
-    onnx = _llm_onnx(hub_id, family, picture, audio, config)
+    onnx = _llm_onnx(hub_id, family, picture, audio, config, video, tune[VIDEO])
     npu = _llm_npu(hub_id, family, inputs)
     grid: dict[Input, dict[Stage, Cell]] = {
         input: {
@@ -411,19 +446,58 @@ def _llm(hub_id: str, inputs: tuple[Input, ...], config: Mapping[str, Any]) -> C
     )
 
 
+def _video_tune(hub_id: str, family: str) -> Cell:
+    """The video cell of `tune`: accepted where a video spec names the checkpoint (`tune` reads
+    its split's video rows by `llm_video.split_media_for`), and why not otherwise."""
+    if llm_video.video_spec_named(hub_id) is not None:
+        return _accepted()
+    if family in llm_video.VIDEO_NOT_BUILT:
+        return _not_built(llm_video.VIDEO_NOT_BUILT[family])
+    return _not_built(f"llm_video.VIDEO_SPECS has no entry for {hub_id}")
+
+
+def _cache_length(rules: models.ModelRules) -> int | None:
+    """The cache length the family's rule requires of its export (a `--cache_length`
+    `RequiredFlag`), or None where it requires none."""
+    for required in rules.required_flags:
+        if required.name == "--cache_length" and required.value is not None:
+            return int(required.value)
+    return None
+
+
 def _spec_table(what: str) -> str:
     # Where `tune` looks for the checkpoint's picture or audio spec (`picture_spec_for`,
     # `audio_spec_for`, both by exact id).
     return "llm_audio.AUDIO_SPECS" if what == "audio clips" else "llm_images.PICTURE_SPECS"
 
 
+def _every(cell: Cell) -> dict[Input, Cell]:
+    """The same cell for every input a language model may take."""
+    return {TEXT: cell, IMAGES: cell, AUDIO: cell, VIDEO: cell}
+
+
 def _llm_onnx(
-    hub_id: str, family: str, picture: Any, audio: Any, config: Mapping[str, Any]
+    hub_id: str,
+    family: str,
+    picture: Any,
+    audio: Any,
+    config: Mapping[str, Any],
+    video_spec: llm_video.VideoSpec | None,
+    video_tune: Cell,
 ) -> dict[Input, Cell]:
+    def onnx_video(images: Cell) -> Cell:
+        # A video's frames go through the folder's vision graph as pictures, all in one run
+        # (`onnx_own_layout.frames_problem`).
+        if video_spec is None:
+            return video_tune
+        if not images.accepted:
+            return images
+        problem = onnx_own_layout.frames_problem(video_spec)
+        return images if problem is None else _not_built(problem)
+
     verdict = onnx_convert.family_verdict(family, hub_id)
     if verdict is not None:
-        cell = _from(verdict)
-        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+        return _every(_from(verdict))
     # What `convert onnx` holds the checkpoint's own config.json to before it builds: its
     # shape (`config_refusal`), and for a mobius folder its towers (`_mobius_refusal`).
     size = onnx_convert.size_of(hub_id)
@@ -433,8 +507,7 @@ def _llm_onnx(
     if wrong is None and isinstance(exporter, onnx_mobius.MobiusPath):
         wrong = onnx_mobius.config_refusal(config, exporter)
     if wrong is not None:
-        cell = _refused(wrong)
-        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+        return _every(_refused(wrong))
     text = _accepted(tuple(onnx_convert.RECIPES))
     if isinstance(exporter, onnx_mobius.MobiusPath):
         images = (
@@ -447,7 +520,7 @@ def _llm_onnx(
             sound = _not_built(f"{_spec_table('audio clips')} has no entry for {hub_id}")
         else:
             sound = text
-        return {TEXT: text, IMAGES: images, AUDIO: sound}
+        return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: onnx_video(images)}
     if family not in onnx_convert.PICTURE_SIZES:
         images = _not_built(f"onnx_convert.PICTURE_SIZES has no entry for {family}")
     elif picture is None:
@@ -455,20 +528,18 @@ def _llm_onnx(
     else:
         images = text
     sound = _not_built(f"the {family} builder path is not a MobiusPath; only one takes audio")
-    return {TEXT: text, IMAGES: images, AUDIO: sound}
+    return {TEXT: text, IMAGES: images, AUDIO: sound, VIDEO: onnx_video(images)}
 
 
 def _llm_npu(hub_id: str, family: str, inputs: tuple[Input, ...]) -> dict[Input, Cell]:
     verdict = llm_npu.family_verdict(family, hub_id)
     if verdict is not None:
-        cell = _from(verdict)
-        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+        return _every(_from(verdict))
     # The whole checkpoint, as `convert --npu` asks it: a model that takes more than text is
     # turned away on every input (`llm_npu.media_problem`).
     media = llm_npu.media_problem(hub_id, inputs)
     if media is not None:
-        cell = _not_built(media)
-        return {TEXT: cell, IMAGES: cell, AUDIO: cell}
+        return _every(_not_built(media))
     # Judged by name here (`MEASURED_SIZES`); a run holds the checkpoint's own parameter
     # count to `MEASURED_PARAMETERS` (`family_problem`'s `parameters`).
     counted = Condition(
@@ -478,7 +549,7 @@ def _llm_npu(hub_id: str, family: str, inputs: tuple[Input, ...]) -> dict[Input,
         "llm_npu.MEASURED_PARAMETERS",
     )
     text = _npu(tuple(llm_npu.NPU_SOCS), conditions=(counted,))
-    return {TEXT: text, IMAGES: text, AUDIO: text}
+    return _every(text)
 
 
 def _lora_file(rules: models.ModelRules) -> Cell:
@@ -560,8 +631,14 @@ def _embedding(
 
 def _robot(hub_id: str, policy: str, inputs: tuple[Input, ...]) -> Capabilities:
     groot = policy == vla_groot.POLICY_TYPE
-    onnx_recipes = vla_groot_onnx.RECIPES if groot else vla_convert.RECIPES
-    problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot)
+    pi05 = policy == vla_pi05.POLICY_TYPE
+    if groot:
+        onnx_recipes = vla_groot_onnx.RECIPES
+    elif pi05:
+        onnx_recipes = vla_pi05_onnx.RECIPES
+    else:
+        onnx_recipes = vla_convert.RECIPES
+    problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot, pi05)
     npu = (
         _npu(tuple(vla_npu.NPU_SOCS), (vla_npu.PRECISION,))
         if problem is None

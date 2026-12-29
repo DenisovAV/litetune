@@ -53,7 +53,8 @@ String llmsTxt({
         "writes a LiteRT file for LiteRT's CompiledModel and `convert onnx` "
         'an ONNX graph, one per recipe; for a GR00T N1.7 policy, `convert '
         'litertlm` writes four LiteRT graphs per recipe and `convert onnx` '
-        'five ONNX graphs per recipe. For a Whisper (tiny, base or small), '
+        'five ONNX graphs per recipe; for a π0.5 policy, four of each per '
+        'recipe. For a Whisper (tiny, base or small), '
         '`convert litertlm` writes a LiteRT file in the two-signature layout '
         "flutter_edge_ai_speech's Whisper profile runs, one per precision, and "
         '`convert onnx` an onnxruntime-genai folder per execution provider and '
@@ -72,9 +73,9 @@ String llmsTxt({
     // recipe refuses `--method` (`cli._LLM_ONLY_TUNE_FLAGS`).
     '- Fine-tuning: a language model takes ${Tasks.tuning} '
         '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 and bge-small-en-v1.5 are '
-        'full fine-tunes with a fixed recipe; a SmolVLA or GR00T N1.7 policy trains through '
-        'LeRobot, `--method full` (the default) or `--method lora`, merged; a Whisper '
-        'trains LoRA on its encoder and decoder, merged.',
+        'full fine-tunes with a fixed recipe; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
+        'through LeRobot, `--method full` (the default) or `--method lora`, merged; a '
+        'Whisper trains LoRA on its encoder and decoder, merged.',
     '- Precisions (`--recipe`): ${Formats.precisions}.',
     '',
     'Converted and compared with their float references end to end, each '

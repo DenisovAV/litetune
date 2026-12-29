@@ -37,7 +37,14 @@ def test_verdict(pinned, listed, kind):
 def test_it_reads_every_stage_environments_pins():
     found = outdated.pins()
     assert {"vla", "vla-sim"} <= set(found[("lerobot", "0.7.1")])
-    assert found[("hf-libero", "0.1.6")] == ["vla-sim", "vla-groot-sim"]
+    assert found[("hf-libero", "0.1.6")] == [
+        "vla-sim",
+        "vla-groot-sim",
+        "vla-pi05-sim",
+        "vla-pi05-sim-cuda",
+    ]
+    # The CUDA sets swap onnxruntime for onnxruntime-gpu at the same version.
+    assert set(found[("onnxruntime-gpu", "1.32.0")]) >= {"vla-pi05-cuda", "vla-pi05-sim-cuda"}
 
 
 def test_a_yanked_release_is_not_listed(monkeypatch):

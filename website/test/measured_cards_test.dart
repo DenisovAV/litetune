@@ -332,7 +332,10 @@ void main() {
     // *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips* four
     // Gemma 4 and Bolt checkpoints, each in its own subsection; docs/formats.md
     // says the other sizes `convert onnx` takes were not
-    // measured on that path, so no other card may claim it.
+    // measured on that path, so no other card may claim it. The robot
+    // policies' ONNX graphs ran in ONNX Runtime on a CPU in their own
+    // sections, which the cards link (SmolVLA's *ONNX: fp16*, *GR00T N1.7 as
+    // ONNX*, π0.5's LIBERO run of its ONNX int8).
     final withOnnx = [
       for (final model in allCards)
         if (model.runtimes.any((run) => run.target == RunTarget.onnxCpu))
@@ -362,6 +365,7 @@ void main() {
       'BAAI/bge-small-en-v1.5',
       'lerobot/smolvla_libero',
       'nvidia/gr00t17-lerobot-libero_spatial-640',
+      'lerobot/pi05_libero_finetuned_v044',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -397,14 +401,17 @@ void main() {
             'OpenGVLab/InternVL3-1B-hf' => anchorFor(
               'InternVL3-1B on beans pictures',
             ),
-            'BAAI/bge-small-en-v1.5' => anchorFor(
-              'bge-small-en-v1.5: a decider fine-tuned and exported',
-            ),
             'lerobot/smolvla_libero' => anchorFor(
               'A robot policy: SmolVLA in LIBERO',
             ),
             'nvidia/gr00t17-lerobot-libero_spatial-640' => anchorFor(
               'A robot policy: GR00T N1.7 in LIBERO',
+            ),
+            'lerobot/pi05_libero_finetuned_v044' => anchorFor(
+              'A robot policy: π0.5 in LIBERO',
+            ),
+            'BAAI/bge-small-en-v1.5' => anchorFor(
+              'bge-small-en-v1.5: a decider fine-tuned and exported',
             ),
             'google/gemma-4-E2B-it' => anchorFor(
               'Gemma 4 E2B on beans and Speech Commands',
@@ -448,7 +455,12 @@ void main() {
               '${model.name}: ${run.target.label} links to #${run.anchor}, '
               'which never names ${model.hubId}',
         );
-        for (final word in _runtimeWords[run.target]!) {
+        // A robot policy's ONNX graphs run in ONNX Runtime itself, not GenAI.
+        final policy = model.formats.contains(ModelFormat.litert);
+        final words = policy && run.target == RunTarget.onnxCpu
+            ? const ['ONNX Runtime', 'CPU']
+            : _runtimeWords[run.target]!;
+        for (final word in words) {
           expect(
             word.split('|').any(section.contains),
             isTrue,

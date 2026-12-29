@@ -71,6 +71,34 @@ and host reuses it rather than generating it again
 `verify` measured is `bundle`'s job:
 [A tool-calling model, and the bundle step](formats.md#a-tool-calling-model-and-the-bundle-step).
 
+## Rows with a video
+
+For a checkpoint `tune` trained on rows with a video (SmolVLM2-500M, [Video](models.md#video)),
+`verify` takes held-out rows with a video, each the frames and the text between them that
+`prepare` wrote, and refuses them for a reference whose record says it was trained on no video
+or by another recipe. Both sides get the frames as pictures of one user turn, as `tune` trained
+them: the float reference through the checkpoint's own processor, 64 soft tokens a frame, with
+the recipe's text between the frames; a `.litertlm` on LiteRT-LM as one image part a frame, the
+PNG's bytes, with text parts between them, never a video part, and with `max_num_tokens` 8192,
+the bundle's own, which LiteRT-LM on the GPU outside Apple platforms does not take from the bundle
+([A `.litertlm` bundle](formats.md#a-litertlm-bundle-for-litert-lm-convert-litertlm)); an ONNX
+folder on onnxruntime-genai as the images of one prompt, one placeholder a frame. `--backend npu`
+refuses them: `convert litertlm --npu` compiles no vision encoder. Rows with a video are refused
+for a reference with no video spec (Gemma 4, Qwen 3.5, a text model), whose split is read without
+them, rather than scored as their text. A row whose turn on LiteRT-LM fills the engine's
+`max_num_tokens` is that row's error, naming the tokens and the limit: LiteRT-LM ends a decode at
+a full cache as at a stop token (`runtime/core/tasks.cc:155-157` at v0.21.0), and its Python
+binding ends the stream on the engine's "Max number of tokens reached" without raising it
+(`python/litert_lm/conversation.py:646-653`), so the answer would be cut where the reference's is
+not.
+
+That is the runtime's message shape, not what an application can send through flutter_edge_ai
+today. flutter_edge_ai puts a message's images before or after its text and none between them
+(`multimodal_order.dart:5-21`), and its `videoFrames` send LiteRT-LM a video item, which
+LiteRT-LM 0.21.0 expands only for a Qwen4 bundle and refuses for SmolVLM2's `fast_vlm`. So a
+video number from `verify` says what the converted model does with the turn it was trained on,
+sent as the runtime takes it; an application gets it once it can send text between pictures.
+
 ## Which rows were wrong
 
 The manifest carries scores, never your rows. Add `--dump-rows rows.jsonl` to
@@ -153,7 +181,7 @@ Each of these was paid for once, by an artifact that looked fine and was not.
 | `lfm2` (LFM2 700M, 2.6B and 2.6B Exp, LFM2.5 1.2B JP-202606) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with the list of tools between LFM2's markers if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-2.6b` (LFM2.5 2.6B) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with a generation prompt that opens a think block if it renders single turns as the checkpoint's own does, else the checkpoint's own behind litetune's text-parts block>` |
 | `lfm2.5-vl` (LFM2.5-VL 450M) | `--jinja_chat_template_override=<LiteRT-LM's LFM2 template with litetune's edits for LFM2.5-VL-450M; for a checkpoint tuned on pictures, the same file as `tune` kept it>`, `--extension_modules=<litetune's litert-torch module>`; for a checkpoint tuned on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
-| `smolvlm2` (SmolVLM2 500M) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
+| `smolvlm2` (SmolVLM2 500M) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`, `--cache_length=8192`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
 | `internvl3` (InternVL3 1B) | `--jinja_chat_template_override=<the checkpoint's own template with its image part as LiteRT-LM's FastVLM processor reads it>`, `--extension_modules=<litetune's litert-torch module>`; on pictures also `--task=image_text_to_text`, `--export_vision_encoder=True` |
 
 A checkpoint `tune` trained with tool declarations, of a family with the runtime's tool path,

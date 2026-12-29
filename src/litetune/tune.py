@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from litetune import devices, envs, jsonfile, models, owned, structured
+from litetune import devices, envs, jsonfile, llm_video, models, owned, structured
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
 from litetune.decisions import Decision, DecisionError, read_questions
@@ -75,7 +75,6 @@ from litetune.llm_audio import (
     audio_models,
     audio_rows_in,
     audio_spec_for,
-    split_media_for,
 )
 from litetune.llm_audio import record_problem as audio_record_problem
 from litetune.llm_images import (
@@ -87,6 +86,7 @@ from litetune.llm_images import (
     TEMPLATE_REVISION,
     TEMPLATE_SHA256,
     ImageRowError,
+    MediaRef,
     PictureSpec,
     checkpoint_spec,
     frozen_problem,
@@ -94,6 +94,7 @@ from litetune.llm_images import (
     picture_spec_for,
     split_media,
 )
+from litetune.llm_video import VIDEO_TURN_SOURCE, split_media_for
 from litetune.lora import ADAPTER_RECORD
 from litetune.metrics import (
     START_CALL,
@@ -111,6 +112,8 @@ from litetune.models import (
 from litetune.owned import OWNED as _OWNED
 from litetune.owned import OWNED_PATHS_SOURCE, output_root
 from litetune.prepare import (
+    VIDEO_NOT_BUILT_FOR,
+    VIDEO_NOT_READ,
     PrepareError,
     Row,
     control_text,
@@ -170,6 +173,8 @@ AUDIO_CHECK = "rows with an audio clip"
 DELIVERY_CHECK = "the adapter can be delivered at session level"
 FROZEN_CHECK = "the towers and embeddings are the base's after the merge"
 AUDIO_RECORD_CHECK = "the checkpoint records how its audio tower was trained"
+VIDEO_CHECK = "rows with a video"
+VIDEO_RECORD_CHECK = "the checkpoint records the video recipe it was trained by"
 
 # A name no declaration could plausibly use, rendered only to ask the template how a call ends.
 CALL_PROBE_NAME = "litetune_probe"
@@ -498,8 +503,66 @@ def bundle_template_repo(model: str) -> str | None:
     return None
 
 
-def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | None:
-    """Why rows with a picture cannot be trained by this request, or `None`."""
+def _video_not_read(model: str, count: int) -> str:
+    """Why `count` rows with a video are refused for `model`, which has no video spec: the
+    reason `llm_video.VIDEO_NOT_BUILT` gives its family, or that litetune reads no videos for
+    it, in `prepare`'s words."""
+    rules = models.identify(model)
+    family = rules.family if rules is not None else None
+    if family is not None and family in llm_video.VIDEO_NOT_BUILT:
+        return VIDEO_NOT_BUILT_FOR.format(
+            count=count, model=model, reason=llm_video.VIDEO_NOT_BUILT[family]
+        )
+    return VIDEO_NOT_READ.format(count=count, model=model)
+
+
+def _videos_check(request: TuneRequest, videos: Sequence[MediaRef]) -> Check:
+    """Whether every row's video is one the training script will read: each distinct manifest
+    read as the script reads it (`llm_video.read_manifest`), its frames' bytes included, before
+    the environment is provisioned."""
+    spec = llm_video.video_spec_for(request.model)
+    if spec is None:
+        return Check.failed(VIDEO_CHECK, _video_not_read(request.model, len(videos)))
+    frames: dict[str, int] = {}
+    for ref in videos:
+        if ref.sha256 in frames:
+            continue
+        try:
+            manifest = llm_video.read_manifest(ref.file, ref.sha256, spec)
+        except (ValueError, OSError) as exc:
+            return Check.failed(
+                VIDEO_CHECK,
+                f"the video {ref.relative!r}: {exc}",
+                observed={"data": str(request.data), "video": ref.relative},
+            )
+        frames[ref.sha256] = len(manifest["frame_paths"])
+    length = replace(request, trains_video=True)
+    return Check.passed(
+        VIDEO_CHECK,
+        f"{len(videos)} rows, {len(frames)} videos of {min(frames.values())} to "
+        f"{max(frames.values())} frames, each frame the bytes `prepare` wrote; trained as "
+        f"pictures at {spec.picture.vision_tokens} soft tokens a frame by recipe {spec.recipe}, "
+        f"on the bundle's template, rows up to max_seq_length {length.seq_length} "
+        f"({length.seq_length_source})",
+        observed={
+            "rows": len(videos),
+            "videos": len(frames),
+            "frames": {"min": min(frames.values()), "max": max(frames.values())},
+            "recipe": spec.recipe,
+            "frame_tokens": spec.picture.vision_tokens,
+            "max_seq_length": length.seq_length,
+            "max_seq_length_source": length.seq_length_source,
+            "environment": request.vision_env.name,
+        },
+    )
+
+
+def _refuse_pictures_here(
+    request: TuneRequest, mode: PromptMode, noun: str = "a picture", check: str = IMAGES_CHECK
+) -> Check | None:
+    """Why rows with a picture cannot be trained by this request, or `None`. `noun` is what
+    the rows carry, a picture or a video, whose frames train as pictures, and `check` the check
+    the refusal is recorded under."""
     observed = {"model": request.model, "method": request.method, "prompt_mode": mode.value}
     reason = None
     spec = picture_spec_for(request.model)
@@ -513,7 +576,7 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
             else ""
         )
         reason = (
-            f"the split's rows carry a picture, and {request.model} is not "
+            f"the split's rows carry {noun}, and {request.model} is not "
             f"{_picture_models()}, the "
             f"{'one model' if len(PICTURE_SPECS) == 1 else 'models'} litetune trains on "
             f"pictures with text answers.{family}"
@@ -527,32 +590,32 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
         # record would not pass. Gemma 4 E2B, the spec a record without a model is read
         # against, trains from its own checkpoints as it did.
         reason = (
-            f"the split's rows carry a picture, and {request.model} is a checkpoint trained from "
+            f"the split's rows carry {noun}, and {request.model} is a checkpoint trained from "
             f"{spec.model}, not {spec.model} itself. litetune trains {spec.name} on pictures "
             f"from the base only, as the checkpoint it writes then records the base it was "
             f"trained from; train again from --model {spec.model}"
         )
     elif request.method != "lora":
         reason = (
-            f"the split's rows carry a picture, and --method {request.method} was asked. litetune "
+            f"the split's rows carry {noun}, and --method {request.method} was asked. litetune "
             "trains pictures with LoRA on the text tower, the vision tower and embeddings left as "
             "the base's (the converted bundle's vision encoder is exported from them); pass "
             "--method lora"
         )
     elif mode is not PromptMode.RUNTIME_RENDERED:
         reason = (
-            f"the split's rows carry a picture, and the prompt mode is {mode.value}. A picture "
+            f"the split's rows carry {noun}, and the prompt mode is {mode.value}. A picture "
             "reaches the model through the template the runtime renders, so these rows train "
             f"{PromptMode.RUNTIME_RENDERED.value} only"
         )
     elif request.declarations is not None:
         reason = (
-            "the split's rows carry a picture, and declarations were given. litetune trains "
+            f"the split's rows carry {noun}, and declarations were given. litetune trains "
             f"{spec.name} on pictures with text answers only, never with a tool list"
         )
     elif request.decision is not None:
         reason = (
-            "the split's rows carry a picture, and a decision was given. Decisions on pictures are "
+            f"the split's rows carry {noun}, and a decision was given. Decisions on pictures are "
             "EmbeddingGemma 2's (`tune --model google/embeddinggemma-2`)"
         )
     elif bundle_template_repo(request.model) is None:
@@ -562,7 +625,7 @@ def _refuse_pictures_here(request: TuneRequest, mode: PromptMode) -> Check | Non
         )
     if reason is None:
         return None
-    return Check.failed(IMAGES_CHECK, reason, observed=observed)
+    return Check.failed(check, reason, observed=observed)
 
 
 def picture_skip_modules(model: str) -> tuple[str, ...]:
@@ -600,6 +663,13 @@ def _media_check_name(path: Path, media: tuple[str, ...]) -> str:
     decided here: the refusal itself is `split_media`'s, so a line that cannot
     be read as an object names nothing and is passed over.
     """
+    if "video" in media:
+        # A split for a model with a video spec: a row's video names its refusal, as an audio
+        # clip does below.
+        try:
+            return VIDEO_CHECK if llm_video.video_rows_in(path) else IMAGES_CHECK
+        except (OSError, UnicodeDecodeError):
+            return IMAGES_CHECK
     if "audio" not in media:
         return IMAGES_CHECK
     try:
@@ -876,6 +946,40 @@ def _audio_record_check(metrics: TrainingMetrics | None, spec: PictureSpec = GEM
     )
 
 
+def _video_record_check(metrics: TrainingMetrics | None, spec: llm_video.VideoSpec) -> Check:
+    """Whether the run's `video` record is one `verify`, the GPTQ of `--recipe int4` and `bundle`
+    read as a run on `spec`'s video (`llm_video.record_problem`). A run that reported metrics
+    without it is failed: its checkpoint would read as one trained on pictures alone."""
+    if metrics is None:
+        return Check.unchecked(
+            VIDEO_RECORD_CHECK,
+            "the run reported no metrics, so whether its checkpoint records the video recipe it "
+            "was trained by is unknown",
+        )
+    record = metrics.video
+    problem = (
+        "the run wrote no video record beside its picture record, so its checkpoint reads as "
+        "one trained on pictures alone"
+        if record is None
+        else llm_video.record_problem(record, spec)
+    )
+    observed = {"video": dict(record) if isinstance(record, Mapping) else record}
+    if problem is not None:
+        return Check.failed(
+            VIDEO_RECORD_CHECK,
+            "the checkpoint's video record is not one `verify`, the GPTQ of --recipe int4 and "
+            f"`bundle` read: {problem}",
+            observed=observed,
+        )
+    return Check.passed(
+        VIDEO_RECORD_CHECK,
+        f"the checkpoint records recipe {spec.recipe} at {spec.revision[:12]}, at most "
+        f"{spec.max_frames} frames of {spec.picture.vision_tokens} soft tokens, for a cache of "
+        f"{spec.cache_length}",
+        observed=observed,
+    )
+
+
 STRUCTURED_CHECK = "structured-output rows"
 
 
@@ -948,6 +1052,13 @@ EXPECTED_SUPERVISED_FRACTION = 0.07
 # exporter at all.
 DEFAULT_DTYPE = "bfloat16"
 DEFAULT_ATTN_IMPLEMENTATION = "eager"
+
+# The longest row a run trains when no --max-seq-length is given (`TuneRequest.seq_length`).
+# A split whose rows carry a video trains up to its video spec's `cache_length` instead: the
+# bundle's cache, which `prepare` already holds every such row to
+# (`llm_video.VideoSpec.cache_length`), as a video of the checkpoint's own recipe is longer
+# than this default.
+DEFAULT_MAX_SEQ_LENGTH = 1024
 
 # The projection set LoRA is applied to on Gemma-family checkpoints. Named
 # rather than "all linear layers" so that two runs recorded as `lora` are
@@ -1688,8 +1799,13 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
 
 
 # Rendering a row with a picture as training does (`build_image_examples`), shared with the
-# GPTQ step (`int4_gptq.gptq_script`), which calibrates on the rows `tune` trained on.
-PICTURE_EXAMPLES_SOURCE = r'''
+# GPTQ step (`int4_gptq.gptq_script`), which calibrates on the rows `tune` trained on. A row
+# with a video is a row of pictures, its frames, read by `llm_video.VIDEO_TURN_SOURCE`, which
+# goes first so that every script that renders pictures reads a video's manifest as `prepare`
+# wrote it.
+PICTURE_EXAMPLES_SOURCE = (
+    VIDEO_TURN_SOURCE
+    + r'''
 
 # The processor's outputs that run along the token sequence, padded with zeros
 # (a text token) over the completion and the batch's padding.
@@ -1780,8 +1896,16 @@ def build_image_examples(
     decoded from the bytes `prepare` copied, checked against the row's digest,
     and resized to the spec's `picture_size` where `images` names one
     (`picture_image`).
+
+    A row with a video, for a spec whose `images` names its `video`, is its
+    frames as pictures: the turn is `video_turn`'s, the manifest's text with
+    each frame an image part and then the text, read by `video_manifest`
+    against the row's digest; each frame is decoded and resized as a picture,
+    and the processor is given them all for the one turn. Its frames must
+    become exactly `vision_tokens` soft tokens each.
     """
     images = images or {}
+    video = images.get("video")
     terminator, terminator_source = picture_terminator(tok, template)
     prefix = picture_answer_prefix(tok, template, images.get("answer_prefix", ""))
     image_id = tok.convert_tokens_to_ids(images.get("image_token", "<|image|>"))
@@ -1791,23 +1915,55 @@ def build_image_examples(
     total = 0
     for row in rows:
         line = row.get("source_line", "?")
-        data = (Path(data_dir) / row["image"]).read_bytes()
-        if sha256_of(data) != row["image_sha256"]:
-            raise RunRefused(
-                "the picture of the row on source line %s hashes to %s, not the %s the row "
-                "names; it changed after prepare wrote the split" % (
-                    line, sha256_of(data), row["image_sha256"])
-            )
-        picture = picture_image(data, images.get("picture_size"))
-        messages = [{"role": "user", "content": [
-            {"type": "image"}, {"type": "text", "text": row["prompt"]}]}]
+        if row.get("video") is not None:
+            if not video:
+                raise RunRefused(
+                    "the row on source line %s gives a video, and the spec these rows are "
+                    "rendered with trains no video" % line
+                )
+            try:
+                # Held to the spec's checkpoint, revision, recipe, sampling and most frames
+                # (`llm_video.script_spec`, which carries `manifest_terms`' keys).
+                manifest = video_manifest(
+                    str(Path(data_dir) / row["video"]), row["video_sha256"], video
+                )
+                content, files = video_turn(row["prompt"], manifest, video["order"])
+            except ValueError as exc:
+                raise RunRefused("the row on source line %s: %s" % (line, exc)) from exc
+            # `video_manifest` checked each frame's bytes against the manifest's digest.
+            pictures = [
+                picture_image(Path(file).read_bytes(), images.get("picture_size"))
+                for file in files
+            ]
+            given = [pictures]
+            noun = "its video of %d frames" % len(pictures)
+        else:
+            data = (Path(data_dir) / row["image"]).read_bytes()
+            if sha256_of(data) != row["image_sha256"]:
+                raise RunRefused(
+                    "the picture of the row on source line %s hashes to %s, not the %s the row "
+                    "names; it changed after prepare wrote the split" % (
+                        line, sha256_of(data), row["image_sha256"])
+                )
+            pictures = [picture_image(data, images.get("picture_size"))]
+            content = [{"type": "image"}, {"type": "text", "text": row["prompt"]}]
+            given = pictures
+            noun = "its picture"
+        messages = [{"role": "user", "content": content}]
         text = processor_text(tok.apply_chat_template(
             messages, chat_template=template, tokenize=False, add_generation_prompt=True
-        ), images)
-        enc = processor(text=text, images=[picture], return_tensors="pt", add_special_tokens=False)
+        ), images, len(pictures))
+        enc = processor(text=text, images=given, return_tensors="pt", add_special_tokens=False)
         prompt_ids = [int(i) for i in enc["input_ids"][0].tolist()]
         count = prompt_ids.count(image_id)
-        if not 0 < count <= vision_tokens:
+        if row.get("video") is not None:
+            if count != len(pictures) * vision_tokens:
+                raise RunRefused(
+                    "the row on source line %s became %d image tokens, where its %d frames are "
+                    "%d each, %d" % (line, count, len(pictures), vision_tokens,
+                                     len(pictures) * vision_tokens)
+                )
+        elif not 0 < count <= vision_tokens:
             raise RunRefused(
                 "the row on source line %s became %d image tokens, where a picture is between "
                 "one and %d" % (line, count, vision_tokens)
@@ -1820,9 +1976,9 @@ def build_image_examples(
         input_ids = prompt_ids + completion_ids
         if len(input_ids) > max_seq_length:
             raise RunRefused(
-                "row on source line %s is %d tokens with its picture, over max_seq_length %d. "
+                "row on source line %s is %d tokens with %s, over max_seq_length %d. "
                 "Truncating it would drop the supervised span; fix the row or raise the limit"
-                % (line, len(input_ids), max_seq_length)
+                % (line, len(input_ids), noun, max_seq_length)
             )
         inputs = {}
         for key, value in enc.items():
@@ -1845,18 +2001,20 @@ def build_image_examples(
     }, soft
 
 
-def processor_text(text, images):
+def processor_text(text, images, pictures=1):
     """The template's rendering as the processor is given it: where the spec names the text
     the template writes for an image part (`template_image`), that text replaced by the
     processor's placeholder, which it expands into the same markers around the soft tokens
-    (`llm_images.SMOLVLM2_500M`). Refused unless the rendering holds it exactly once."""
+    (`llm_images.SMOLVLM2_500M`). Refused unless the rendering holds it exactly once for each
+    of the turn's `pictures`: one, or a video's frames."""
     written = images.get("template_image")
     if not written:
         return text
-    if text.count(written) != 1:
+    if text.count(written) != pictures:
         raise RunRefused(
-            "the bundle template wrote an image part %d times as %r, where one picture was "
-            "given" % (text.count(written), written)
+            "the bundle template wrote an image part %d times as %r, where %d %s given"
+            % (text.count(written), written, pictures,
+               "picture was" if pictures == 1 else "pictures were")
         )
     return text.replace(written, images["image_token"])
 
@@ -1936,6 +2094,7 @@ def image_inputs(chunk, width, torch, dtype):
             out[key] = value.to(dtype) if value.is_floating_point() else value
     return out
 '''
+)
 
 
 _TRAIN_SCRIPT = (
@@ -3211,6 +3370,15 @@ def main() -> int:
             "soft_tokens": {"min": min(soft), "max": max(soft), "rows": len(soft)},
             "frozen": frozen,
         }
+    video_record = None
+    if images and images.get("video"):
+        # Rows with a video (`llm_video.RECORD_KEY`): the recipe the frames were sampled and
+        # written by, as the spec gives it, and how many frames the rows' videos were, each
+        # exactly `vision_tokens` soft tokens a frame (`build_image_examples`); a split's rows
+        # are all of one kind (`split_media`), so every row's are a video's.
+        frames = [count // images["vision_tokens"] for count in soft]
+        video_record = dict(images["video"])
+        video_record["frames"] = {"min": min(frames), "max": max(frames), "rows": len(frames)}
     audio_checkpoint_record = None
     if audio:
         # As for pictures: the template kept beside the checkpoint for
@@ -3290,6 +3458,8 @@ def main() -> int:
                 # Rows with a picture only: the budget, the bundle template and
                 # the processor `convert` and `verify` must use (`llm_images`).
                 **({"images": image_record} if image_record is not None else {}),
+                # Rows with a video only, beside `images` (`llm_video.video_record` reads it).
+                **({"video": video_record} if video_record is not None else {}),
                 # Rows with an audio clip only (`llm_audio.audio_record` reads it).
                 **(
                     {"audio": audio_checkpoint_record}
@@ -3458,6 +3628,9 @@ def main() -> int:
                 # Rows with a picture: what `litetune.json` records, the frozen
                 # tensors' comparison included. `None` for text.
                 "images": image_record,
+                # Rows with a video: what `litetune.json` records. Absent for
+                # every other run.
+                **({"video": video_record} if video_record is not None else {}),
                 # Rows with an audio clip: what `litetune.json` records. Absent
                 # for text and pictures.
                 **(
@@ -3661,7 +3834,9 @@ class TuneRequest:
     # forward per batch on CPU/CUDA and selects the bounded default of
     # one example per forward on MPS; see `decide_micro_batch_size`.
     micro_batch_size: int | None = None
-    max_seq_length: int = 1024
+    # `None` is "not declared": the length is then `seq_length`'s, decided once the split's
+    # media are known.
+    max_seq_length: int | None = None
     seed: int = 0
     lora_rank: int = 16
     lora_alpha: int = 32
@@ -3713,6 +3888,9 @@ class TuneRequest:
     # set by `run_tune` in the same way.
     audio_env: envs.StageEnv = field(default=envs.TRAIN_AUDIO, kw_only=True)
     trains_audio: bool = field(default=False, kw_only=True)
+    # A split whose rows carry a video, set by `run_tune` beside `trains_pictures`: its rows
+    # train as their frames' pictures (`llm_video`), in the pictures' environment.
+    trains_video: bool = field(default=False, kw_only=True)
     # See `DELIVERIES`. `adapter` sets the projection set from `adapter_targets`
     # (`ADAPTER_LORA_TARGETS`, or all seven) and writes the float reference
     # `verify` needs: the base in float32 with the adapter merged in float32,
@@ -3858,11 +4036,29 @@ class TuneRequest:
                     f"micro_batch_size {self.micro_batch_size} exceeds optimiser batch_size "
                     f"{self.batch_size}; it cannot split that batch"
                 )
-        if self.max_seq_length < 1:
+        if self.max_seq_length is not None and self.max_seq_length < 1:
             raise TuneError(f"max_seq_length must be at least 1, got {self.max_seq_length}")
         object.__setattr__(self, "data", Path(self.data))
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
         object.__setattr__(self, "lora_targets", tuple(self.lora_targets))
+
+    @property
+    def seq_length(self) -> int:
+        """The longest row this run trains: the declared one; for a run on rows with a video,
+        the video spec's `cache_length`; otherwise `DEFAULT_MAX_SEQ_LENGTH`."""
+        if self.max_seq_length is not None:
+            return self.max_seq_length
+        spec = llm_video.video_spec_for(self.model) if self.trains_video else None
+        return spec.cache_length if spec is not None else DEFAULT_MAX_SEQ_LENGTH
+
+    @property
+    def seq_length_source(self) -> str:
+        """Where `seq_length` came from, as the record says it."""
+        if self.max_seq_length is not None:
+            return "declared"
+        if self.trains_video and llm_video.video_spec_for(self.model) is not None:
+            return "the video spec's cache_length"
+        return "default"
 
     @property
     def rate(self) -> float:
@@ -3951,7 +4147,7 @@ class TuneRequest:
             "micro_batch_size": micro_batch.size,
             "micro_batch_size_source": micro_batch.source,
             "gradient_accumulation_steps": -(-self.batch_size // micro_batch.size),
-            "max_seq_length": self.max_seq_length,
+            "max_seq_length": self.seq_length,
             "seed": self.seed,
             "lora_rank": self.lora_rank,
             "lora_alpha": self.lora_alpha,
@@ -4097,7 +4293,20 @@ class TuneRequest:
             "processor_files": list(PROCESSOR_FILES),
             "frozen_prefixes": list(spec.frozen_prefixes),
             **{key: value for key, value in spec.script.items()},
+            # Rows with a video: how `video_manifest` and `video_turn` read them, and the
+            # record the script writes (`llm_video.script_spec`). Absent for pictures.
+            **({"video": video} if (video := self.video_spec()) is not None else {}),
         }
+
+    def video_spec(self) -> dict[str, Any] | None:
+        """What the script needs of the model's `llm_video.VideoSpec` to train rows with a
+        video; `None` for any other run."""
+        if not self.trains_video:
+            return None
+        spec = llm_video.video_spec_for(self.model)
+        if spec is None:
+            raise TuneError(f"{self.model} trains on video and has no llm_video.VideoSpec")
+        return llm_video.script_spec(spec)
 
     def audio_spec(self) -> dict[str, Any] | None:
         """What the script needs to train rows with an audio clip; `None` for any other run.
@@ -4137,6 +4346,9 @@ class TuneRequest:
         record["dtype"] = dtype.dtype if dtype is not None else None
         record["dtype_source"] = dtype.source if dtype is not None else dtype_undecided
         record["micro_batch_size_declared"] = self.micro_batch_size
+        # What the caller asked, `None` for not declared; `max_seq_length` is what trains.
+        record["max_seq_length_declared"] = self.max_seq_length
+        record["max_seq_length_source"] = self.seq_length_source
         # What the caller asked; what was decided is `quantized_base_decision`.
         record["quantized_base_asked"] = self.quantized_base
         # The mode decision is the result's too, and is reported at the top
@@ -4274,6 +4486,9 @@ class TrainingMetrics:
     # attention fix and the frozen tensors' comparison included. `None` for
     # text and pictures and from a script that predates the field.
     audio: Mapping[str, Any] | None = None
+    # Rows with a video: what `litetune.json` records under `video` beside `images`
+    # (`llm_video.RECORD_KEY`). `None` for every other run.
+    video: Mapping[str, Any] | None = None
     # The optimiser step each `--resume` of this run started after: empty for
     # a run that went through in one go, `None` from a script that kept no
     # checkpoints or predates the field.
@@ -4341,6 +4556,7 @@ class TrainingMetrics:
             mps_environment=data.get("mps_environment"),
             images=data.get("images"),
             audio=data.get("audio"),
+            video=data.get("video"),
             resumed_at_steps=(
                 None
                 if data.get("resumed_at_steps") is None
@@ -4397,6 +4613,8 @@ class TrainingMetrics:
             # Only for rows with an audio clip, so a text or picture run's
             # metrics read as they always did.
             **({"audio": dict(self.audio)} if self.audio is not None else {}),
+            # Only for rows with a video, likewise.
+            **({"video": dict(self.video)} if self.video is not None else {}),
             "resumed_at_steps": (
                 None if self.resumed_at_steps is None else list(self.resumed_at_steps)
             ),
@@ -4817,7 +5035,7 @@ def _cuda_oom_advice(
     smaller = " or a smaller --micro-batch-size" if micro_batch_size > 1 else ""
     four_bits = out_of_memory_advice(quantized_base)
     return (
-        f" (micro-batch {micro_batch_size}, max_seq_length {request.max_seq_length}: the longest "
+        f" (micro-batch {micro_batch_size}, max_seq_length {request.seq_length}: the longest "
         f"training row needs more memory than this GPU has; shorter rows{smaller} or a GPU with "
         f"more memory. Shorter rows{smaller} make a different run, which cannot continue this "
         f"one's checkpoint: remove {request.checkpoint_dir} before training again{four_bits})"
@@ -5781,12 +5999,34 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
                     observed={"data": str(request.data), "rows": unheard},
                 ),
             )
+    if "video" not in readable:
+        # As for an audio clip: a row's video this model does not see is refused, not trained
+        # as the row's text.
+        try:
+            unseen = llm_video.video_rows_in(request.data)
+        except (OSError, UnicodeDecodeError) as exc:
+            return _refused(
+                result,
+                events,
+                Check.failed(VIDEO_CHECK, str(exc), observed={"data": str(request.data)}),
+            )
+        if unseen:
+            return _refused(
+                result,
+                events,
+                Check.failed(
+                    VIDEO_CHECK,
+                    _video_not_read(request.model, unseen),
+                    observed={"data": str(request.data), "rows": unseen},
+                ),
+            )
     pictures = media if media is not None and media[0].kind == "image" else None
     clips = media if media is not None and media[0].kind == "audio" else None
-    if (refusal := _structured_refusal(request, result, pictures, clips)) is not None:
+    videos = media if media is not None and media[0].kind == "video" else None
+    if (refusal := _structured_refusal(request, result, pictures or videos, clips)) is not None:
         return _refused(result, events, refusal)
     delivery_refusal = _refuse_adapter_delivery(
-        request, rules, pictures is not None, clips is not None
+        request, rules, pictures is not None or videos is not None, clips is not None
     )
     if delivery_refusal is not None:
         return _refused(result, events, delivery_refusal)
@@ -5851,6 +6091,17 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
         )
         result.checks.add(seen)
         events.check(seen)
+    if videos is not None:
+        refusal = _refuse_pictures_here(request, decision.mode, "a video", VIDEO_CHECK)
+        if refusal is not None:
+            return _refused(result, events, refusal)
+        checked = _videos_check(request, videos)
+        if checked.outcome is not Outcome.PASSED:
+            return _refused(result, events, checked)
+        request = replace(request, env=request.vision_env, trains_pictures=True, trains_video=True)
+        result.request = request
+        result.checks.add(checked)
+        events.check(checked)
 
     # A decision split is checked first: its refusals name the decision, where
     # the generic ones below would name a tool channel it never had.
@@ -5954,7 +6205,11 @@ def _run_tune(request: TuneRequest, events: EventStream | None = None) -> TuneRe
     # also answers everything asked before the run; `auto` finds out below.
     # The environment a 4-bit base trains in: the picture one with bitsandbytes for a run on
     # pictures, `qlora_env` for text.
-    qlora_env = request.vision_qlora_env if pictures is not None else request.qlora_env
+    qlora_env = (
+        request.vision_qlora_env
+        if pictures is not None or videos is not None
+        else request.qlora_env
+    )
     if request.quantized_base == NF4:
         if clips is not None:
             return _refused(
@@ -7042,6 +7297,13 @@ def _train(
         frozen = result.checks.add(_frozen_check(result.metrics, audio=True, spec=audio_spec))
         events.check(frozen)
         recorded = result.checks.add(_audio_record_check(result.metrics, audio_spec))
+        events.check(recorded)
+    if (
+        request.trains_video
+        and result.model_dir is not None
+        and (video_spec := llm_video.video_spec_for(request.model)) is not None
+    ):
+        recorded = result.checks.add(_video_record_check(result.metrics, video_spec))
         events.check(recorded)
 
     if metrics_error and result.metrics is None:

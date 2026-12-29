@@ -127,11 +127,13 @@
   `Qwen/Qwen2.5-0.5B-Instruct`, `LiquidAI/LFM2.5-350M` and `LiquidAI/LFM2-700M`, FunctionGemma's
   also on WebGPU and CUDA
   ([MEASUREMENTS.md](../MEASUREMENTS.md#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders)).
-  Beside them, two robot policies, `lerobot/smolvla_libero` and
-  `nvidia/gr00t17-lerobot-libero_spatial-640`, converted rather than tuned here and measured by
-  the tasks they complete in LIBERO ([SmolVLA](#smolvla), [GR00T N1.7](#gr00t-n17)), and three
-  Whispers, `openai/whisper-tiny`, `-base` and `-small`, tuned on FLEURS Swahili and measured by
-  word error rate ([Whisper](#whisper)). `json-schema`, structured output, is measured on
+  Beside them, three robot policies, `lerobot/smolvla_libero`,
+  `nvidia/gr00t17-lerobot-libero_spatial-640` and `lerobot/pi05_libero_finetuned_v044`, converted
+  as published and measured by the tasks they complete in LIBERO ([SmolVLA](#smolvla),
+  [GR00T N1.7](#gr00t-n17), [π0.5](#π05)); a SmolVLA tuned here was measured there too, and a
+  π0.5 tuned here was verified offline. Beside those, three Whispers, `openai/whisper-tiny`, `-base`
+  and `-small`, tuned on FLEURS Swahili and measured by word error rate ([Whisper](#whisper)).
+  `json-schema`, structured output, is measured on
   `google/gemma-3-270m-it` and `Qwen/Qwen2.5-0.5B-Instruct` alone, on one dataset
   ([Structured output](../MEASUREMENTS.md#structured-output-json-by-a-schema)). On banking77 only FunctionGemma has a training gain:
   no other banking77 run has an untuned base figure to subtract — Gemma 3 270M's base
@@ -621,8 +623,8 @@ flags, and that bundle runs.
   `--calibration-data`, so its `int4` is computed by GPTQ only for a `tune` output whose split is
   on the machine; a Hub policy converted as it is gets rounded int4, with `!`. The tuned int4
   needs a GPU with 14 GB free besides; without it more layers are int8 and the file is larger
-  ([int4 by GPTQ for a VLA policy](formats.md#int4-by-gptq-for-a-vla-policy)). GR00T's int4 is
-  rounded to nearest, and says so the same way. `verify`
+  ([int4 by GPTQ for a VLA policy](formats.md#int4-by-gptq-for-a-vla-policy)). GR00T's and
+  π0.5's int4 is rounded to nearest, and says so the same way. `verify`
   prints a resolved cost under the status and, without `--max-conversion-cost`, still says
   `passed`.
 - **Task success is measured in LIBERO only, on Linux x86-64.** The closed loop runs LeRobot's
@@ -631,15 +633,13 @@ flags, and that bundle runs.
   Offline |Δ| has no threshold, so on your own LeRobot dataset that is always the outcome. On a
   Mac where Docker runs, a SmolVLA policy's closed loop runs as a smoke run in a Linux container:
   task 0 of each suite the run covers, one episode per side, which shows the policy runs in the
-  simulator and gates nothing; it also ends `unmeasured`, and `--max-conversion-cost` makes it
-  `failed_harness`. A GR00T policy's closed loop does not run in a container.
-- **A container sees only folders Docker shares.** On a Mac, litetune mounts what a step reads
+  simulator; it also ends `unmeasured`, and with `--max-conversion-cost` `failed_harness`.
+- **A container sees the folders Docker shares.** On a Mac, litetune mounts what a step reads
   (the model and the reference policy for the closed loop) read-only and what it writes (a
   folder of its own under litetune's cache; the output folder for `--npu`) at its own path, from
   where a link points, and checks that a container sees them before the long half of the run.
-  Colima shares the home folder by default; a folder elsewhere, or a cache linked to another
-  disk, stops the step with the folder named until it is shared in Docker's settings (Colima:
-  `mounts` in its `colima.yaml`).
+  Colima shares the home folder by default; litetune names any other folder a step needs, which
+  is then shared in Docker's settings (Colima: `mounts` in its `colima.yaml`).
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
@@ -667,8 +667,8 @@ flags, and that bundle runs.
   cached reference from the other class is not reused. On SmolVLA the float policy succeeded in
   0.8500 of its LIBERO episodes on an A100 and 0.8200 on the CPU, against the same CPU candidates.
 - **Where each file runs.** fp32, fp16 and int8 run fully on a Mac's Metal GPU and on the CPU;
-  so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself for a file
-  whose embedding table is int8; the int4 files have run in LIBERO on the CPU, and `convert`'s
+  so does int4, on the GPU with constant tensor sharing, which `verify` turns on itself on a Mac
+  for a file whose embedding table is int8; the int4 files have run in LIBERO on the CPU, and `convert`'s
   tuned one offline on a Mac's GPU. `--backend npu` on a Mac was
   refused by the runtime for an int8 file of the LLM path's recipe; the VLA recipes' files were
   not tried there. An ONNX folder runs on ONNX Runtime's CPU execution provider
@@ -702,7 +702,7 @@ flags, and that bundle runs.
   checkpoint on every episode of the data the split was cut from, so the held-out frames are not
   unseen.
 - **GPU offline only; no NPU.** All four recipes run fully on a Mac's Metal GPU offline, int4
-  only with the constant tensor sharing `verify` turns on itself
+  only with the constant tensor sharing `verify` turns on itself on a Mac
   ([MEASUREMENTS.md](../MEASUREMENTS.md#the-same-graphs-on-a-mac-cpu-and-metal-gpu)); the closed
   loop has run its candidates on the CPU only, and `--backend npu` has not run a GR00T folder.
 - **One embodiment per file.** The action head is cut to the embodiment the policy was trained
@@ -719,6 +719,42 @@ flags, and that bundle runs.
   `nvidia/Cosmos-Reason2-2B`, is fetched from the Hub rather than shipped in the folder. The closed loop resolves it to one
   commit, builds both sides from that commit and keys the cached reference on it; the offline
   run and `convert` take whatever the Hub's `main` is at the time.
+
+## π0.5
+
+- **Two recipes measured in LIBERO.** `lerobot/pi05_libero_finetuned_v044` has been converted in
+  all four recipes, LiteRT and ONNX, and every recipe's graphs compared with the float policy
+  offline on a Mac's CPU, on its Metal GPU (LiteRT) and on WebGPU (ONNX); LiteRT int8 and ONNX int8 ran LeRobot's four LIBERO suites, 400
+  episodes a side, on a Linux CPU: 0.9725 and 0.9650 against the float reference's 0.9600, costs
+  of −0.0125 ±0.0177 and −0.0050 ±0.0170, inside the interval
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-π05-in-libero)). Offline on the CPU, LiteRT's int8 moved the normalised
+  actions by 0.0118 on average and ONNX's by 0.0038, about three times as far; in robot units
+  2.6e-3 against 1.3e-3, twice as far. int4 is rounded to nearest, and its chain at
+  convert moved by 35% (ONNX) and 48% (LiteRT) of the mean action, against 3.2% and 19% at int8.
+  The closed loop asks LeRobot for 10 of each chunk's 50 actions, as LeRobot's LIBERO evaluation
+  of this checkpoint does.
+- **The closed loop holds the float policy in each process.** Each process holds the float32
+  policy, 16.6 GB of weights (4,143,404,816 parameters as LeRobot builds the policy, four bytes
+  each); litetune plans the processes from the machine's memory.
+- **CPU and GPU.** `verify --backend gpu` runs a π0.5 folder's
+  LiteRT graphs on the GPU and its ONNX graphs on onnxruntime's WebGPU provider, or its CUDA
+  provider on Linux; every recipe of both formats ran so offline on a Mac's Metal GPU and WebGPU,
+  and on an NVIDIA L4, the LiteRT ones on LiteRT's GPU accelerator and the ONNX ones on the CUDA
+  provider, wholly on the GPU
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#π05-on-a-mac-cpu-metal-gpu-and-webgpu),
+  [on Linux](../MEASUREMENTS.md#π05-on-linux-literts-gpu-accelerator),
+  [CUDA](../MEASUREMENTS.md#π05-on-linux-onnx-runtimes-cuda-provider)), the CUDA provider
+  with its TF32 off. On Linux each graph compiles its own weights: the closed loop on the GPU
+  needs 19.2 GB for int4's graphs, 55.7 for int8's and 87.1 for fp32's, beside the policy's
+  23.2 GB ([the measured peaks](../MEASUREMENTS.md#π05-on-linux-literts-gpu-accelerator)).
+- **One model shape.** Takes PaliGemma 2B with the Gemma 300M action expert on square images.
+- **Prompts up to `tokenizer_max_length`**, state bins included; `verify` reports the longest it
+  saw.
+- **The tokenizer is gated.** `google/paligemma-3b-pt-224` needs a Hugging Face account that has
+  accepted its licence, at convert and at verify.
+- **π0.5's `tune` trains with torch.compile off**, PI05Config's default; the LoRA run took
+  14.08 GB at batch 16
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#a-π05-tuned-by-litetune-from-lerobotpi05_libero_finetuned_v044)).
 
 ## Not built yet
 
@@ -758,12 +794,20 @@ flags, and that bundle runs.
   float bundle of `gemma-3-270m-it` loads on the HTP and is garbage on every
   row, single-chunk included. For a tool-calling model, "NPU" here means the
   four NPU bullets under *Known to be broken*, not a flag.
+- **Video on every checkpoint that takes it.** litetune tunes, converts and verifies
+  SmolVLM2-500M on video; Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B and
+  InternVL3-1B take video and are not built for it yet, Qwen 3.5 is not built for it for the
+  reason under [Video](models.md#video), and EmbeddingGemma 2 is tuned on text and pictures
+  only. For SmolVLM2, a row is one clip, never several; each
+  frame is resized as a picture is, not as the checkpoint's video path resizes it; and
+  flutter_edge_ai cannot send the turn `verify` measures, since it puts no text between a
+  message's pictures ([Rows with a video](verify.md#rows-with-a-video)).
 - **No library API**, and no single `run` command.
-- **Robot policies other than SmolVLA and GR00T N1.7**, and robot hardware. `prepare` splits any
-  LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA and GR00T N1.7 only (a policy
-  whose `config.json` says `smolvla` or `groot`), not π0, π0.5, ACT or Diffusion Policy. `verify`
+- **Robot policies other than SmolVLA, GR00T N1.7 and π0.5**, and robot hardware. `prepare`
+  splits any LeRobot dataset, but `tune`, `convert` and `verify` take SmolVLA, GR00T N1.7 and π0.5
+  only (a policy whose `config.json` says `smolvla`, `groot` or `pi05`). `verify`
   runs a VLA file on the machine it is started on, not on a phone or a robot board, and an ONNX
-  one on the CPU execution provider only; litetune writes no TensorRT file. A file `convert
+  one on the CPU, π0.5's also on WebGPU and CUDA; litetune writes no TensorRT file. A file `convert
   litertlm --npu QCS8275` wrote is not measured by any stage.
 - **ONNX on other execution providers, and two provider–recipe pairs.** `convert onnx` builds a
   language model's folders for onnxruntime's CPU, CUDA and WebGPU providers, and
