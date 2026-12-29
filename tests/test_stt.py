@@ -600,6 +600,7 @@ SIGNATURES = {
 
 SHARED_TABLE: dict[str, Any] = {"tensor": "embed", "int4_block32": True, "shared": True}
 TUNED: dict[str, Any] = {"tuned": True, "kl_before": 0.02, "kl_kept": 0.015, "step_kept": 400}
+TRAINED: dict[str, Any] = {"trained": True, "kl_before": 0.05, "kl_kept": 0.0125, "step_kept": 700}
 
 
 def exported(
@@ -631,9 +632,9 @@ def exported(
         if any(e["precision"] == "fp16" for e in spec["precisions"]):
             result["fp16_table"] = {"table": fp16_table, "bytes": 1, "fp32_bytes": 2}
         if any(e["precision"] == "int4" for e in spec["precisions"]):
-            gptq = bool(spec["calibration"])
+            trained = bool(spec["calibration"])
             result["int4"] = {
-                "method": "gptq" if gptq else "round_to_nearest",
+                "method": "qat" if trained else "round_to_nearest",
                 "clips": len(spec["calibration"]),
                 # Whisper tiny: 24 encoder weights at int8; 40 decoder weights and the output
                 # projection at int4, its weight the embedding table.
@@ -646,7 +647,8 @@ def exported(
                 if tables is not None
                 else [{"tensor": "embed", "int4_block32": True, "shared": True}],
             }
-            if gptq:
+            if trained:
+                result["int4"]["qat"] = TRAINED
                 result["int4"]["tuning"] = (
                     tuning
                     if tuning is not None
@@ -690,7 +692,7 @@ def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
     assert "model.safetensors" in record["checkpoint_sha256"]
 
 
-def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
+def test_int4_is_trained_on_the_split_tune_recorded(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = exported()
@@ -698,12 +700,13 @@ def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
     spec = toolchain.specs[-1][1]
-    assert len(spec["calibration"]) == 32  # every training clip: fewer than CALIBRATION_CLIPS
+    # Every training clip but the ones QAT and the tuning choose their step by.
+    assert len(spec["calibration"]) + len(spec["tuning"]["choose"]) == 32
     int4 = next(e for e in spec["precisions"] if e["precision"] == "int4")
     assert any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in int4["rules"])
 
 
-def test_int4_weights_that_are_not_gptqs_fail(toolchain, tmp_path):
+def test_int4_weights_that_are_not_the_scripts_fail(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = exported(match={"pairs": 64, "unmatched": ["proj_out"], "absent": []})
@@ -850,7 +853,11 @@ def built(
             "probe": {"reference": [1, 2], "folders": folders},
         }
         if tuned:
-            out["int4"] = {"weights": ONNX_TUNED_WEIGHTS, "tuning": TUNED} if int4 is None else int4
+            out["int4"] = (
+                {"weights": ONNX_TUNED_WEIGHTS, "qat": TRAINED, "tuning": TUNED}
+                if int4 is None
+                else int4
+            )
         return out
 
     return answer
@@ -1265,7 +1272,7 @@ def test_verify_takes_wer_as_its_scorer():
 
 
 def test_fp16_rules_leave_the_table_float32_or_make_it_int8() -> None:
-    rules = stt_litert.precision_rules("fp16", gptq=False)
+    rules = stt_litert.precision_rules("fp16", tuned=False)
     assert set(rules) == set(stt_litert.FP16_TABLES)
     assert not any(r["operation"] == "EMBEDDING_LOOKUP" for r in rules["float32"])
     emb = [r for r in rules["int8"] if r["operation"] == "EMBEDDING_LOOKUP"]
@@ -1280,7 +1287,7 @@ def test_fp16_rules_leave_the_table_float32_or_make_it_int8() -> None:
         ("FULLY_CONNECTED", stt_litert.HEAD_SCOPE)
     ]
     assert not any(r["algorithm_key"] == "no_quantize" for r in rules["int8"])
-    assert stt_litert.precision_rules("int8", gptq=False) == "dynamic_wi8_afp32"
+    assert stt_litert.precision_rules("int8", tuned=False) == "dynamic_wi8_afp32"
 
 
 def test_every_precision_names_what_its_file_stores() -> None:
@@ -1459,40 +1466,29 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
 @pytest.mark.parametrize(
     ("info", "outcome"),
     [
-        ({"method": "gptq", "clips": 4, "match": {"pairs": 0}}, Outcome.UNCHECKED),
-        ({"method": "gptq", "clips": 4, "match": {}}, Outcome.UNCHECKED),
+        ({"method": "qat", "clips": 4, "match": {"pairs": 0}}, Outcome.UNCHECKED),
+        ({"method": "qat", "clips": 4, "match": {}}, Outcome.UNCHECKED),
         (
             {
-                "method": "gptq",
+                "method": "qat",
                 "clips": 4,
-                "unreached": ["decoder.layers.0.fc1"],
-                "match": {"pairs": 65},
-            },
-            Outcome.FAILED,
-        ),
-        (
-            {
-                "method": "gptq",
-                "clips": 4,
-                "unreached": [],
                 "match": {"pairs": 41},
                 "int8_expected": 24,
                 "int8_found": 24,
                 "tables": [SHARED_TABLE],
+                "qat": TRAINED,
                 "tuning": TUNED,
             },
             Outcome.PASSED,
         ),
     ],
 )
-def test_an_int4_check_passes_only_on_weights_every_clip_reached_and_paired(info, outcome):
+def test_an_int4_check_passes_only_on_weights_paired(info, outcome):
     check = stt_litert._int4_check(info)
     assert check.outcome is outcome, check.detail
-    if info.get("unreached"):
-        assert "decoder.layers.0.fc1" in check.detail
 
 
-def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolchain, tmp_path):
+def test_an_int4_file_is_named_trained_only_when_calibration_clips_were_read(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = exported()
@@ -1500,7 +1496,7 @@ def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolch
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
-    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=True)
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", tuned=True)
     toolchain.answer = exported()
     stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(
@@ -1508,7 +1504,7 @@ def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolch
         )
     )
     record = json.loads((tmp_path / "rtn" / "convert.json").read_text())
-    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=False)
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", tuned=False)
 
 
 def test_a_cpu_folder_the_probe_says_nothing_about_is_not_installed(toolchain, tmp_path):
@@ -1690,7 +1686,7 @@ def test_wrong_signatures_on_one_precision_fail_the_whole_conversion(toolchain, 
     assert not any((tmp_path / "lit" / p).exists() for p in stt_litert.PRECISIONS)
 
 
-def int4_info(method: str = "gptq", **kw: Any) -> dict[str, Any]:
+def int4_info(method: str = "qat", **kw: Any) -> dict[str, Any]:
     """What the script records for a whisper-tiny int4 file that is right."""
     info: dict[str, Any] = {
         "method": method,
@@ -1700,7 +1696,8 @@ def int4_info(method: str = "gptq", **kw: Any) -> dict[str, Any]:
         "int8_found": 24,
         "tables": [SHARED_TABLE],
     }
-    if method == "gptq":
+    if method == "qat":
+        info["qat"] = TRAINED
         info["tuning"] = TUNED
     info.update(kw)
     return info
@@ -1713,7 +1710,7 @@ def test_each_int4_mismatch_fails(key):
     assert check.outcome is Outcome.FAILED and key in check.detail
 
 
-@pytest.mark.parametrize("method", ["gptq", "round_to_nearest"])
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
 @pytest.mark.parametrize("found", [23, 25, None])
 def test_an_int4_file_without_the_int8_encoder_fails(method, found):
     info = int4_info(method, int8_found=found)
@@ -1724,14 +1721,14 @@ def test_an_int4_file_without_the_int8_encoder_fails(method, found):
     assert f"{found} int8 fully connected weights" in check.detail
 
 
-@pytest.mark.parametrize("method", ["gptq", "round_to_nearest"])
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
 def test_an_int4_file_with_the_int8_encoder_and_the_shared_table_passes(method):
     check = stt_litert._int4_check(int4_info(method))
     assert check.outcome is Outcome.PASSED, check.detail
-    assert "output projection's int4 tensor" in check.detail or method != "gptq"
+    assert "output projection's int4 tensor" in check.detail or method != "qat"
 
 
-@pytest.mark.parametrize("method", ["gptq", "round_to_nearest"])
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
 @pytest.mark.parametrize(
     "tables",
     [
@@ -1774,9 +1771,39 @@ def test_an_int4_file_the_tuning_did_not_change_passes_with_the_reason(tuning):
     assert (tuning or {}).get("reason", "the tuning did not run") in check.caveat
 
 
-@pytest.mark.parametrize("gptq", [True, False])
-def test_int4_rules_put_the_encoder_and_convolutions_at_int8_after_the_int4_rules(gptq):
-    rules = stt_litert.precision_rules("int4", gptq=gptq)
+def test_a_trained_int4_file_names_qats_clips_and_kl():
+    check = stt_litert._int4_check(int4_info())
+    assert "QAT trained on 4 clips (held-back KL 0.05 -> 0.0125)" in check.detail
+    assert "the tuning moved (held-back KL 0.02 -> 0.015)" in check.detail
+
+
+@pytest.mark.parametrize(
+    "qat",
+    [
+        {
+            "trained": False,
+            "reason": "no check brought the held-back KL below the untrained grid's",
+        },
+        None,
+    ],
+)
+def test_an_int4_file_qat_did_not_change_passes_with_the_reason(qat):
+    info = int4_info(qat=qat, tuning={"tuned": False, "reason": "under the 10% it takes"})
+    if qat is None:
+        del info["qat"]
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.PASSED
+    assert "the float weights rounded to the grid gave" in check.detail
+    assert check.caveat == (
+        "int4 not trained by QAT: "
+        + (qat or {}).get("reason", "QAT did not run")
+        + "; int4 not tuned: under the 10% it takes"
+    )
+
+
+@pytest.mark.parametrize("tuned", [True, False])
+def test_int4_rules_put_the_encoder_and_convolutions_at_int8_after_the_int4_rules(tuned):
+    rules = stt_litert.precision_rules("int4", tuned=tuned)
     ops = [(r["operation"], r["regex"]) for r in rules]
     assert ops[:2] == [("FULLY_CONNECTED", ".*"), ("EMBEDDING_LOOKUP", ".*")]
     assert ops[2:] == [
@@ -1790,7 +1817,7 @@ def test_int4_rules_put_the_encoder_and_convolutions_at_int8_after_the_int4_rule
     assert (
         rules[0]["algorithm_key"]
         == rules[1]["algorithm_key"]
-        == ("dequantized_weight_recovery" if gptq else "min_max_uniform_quantize")
+        == ("dequantized_weight_recovery" if tuned else "min_max_uniform_quantize")
     )
     for rule in rules[2:]:
         assert rule["op_config"]["weight_tensor_config"]["num_bits"] == 8

@@ -15,7 +15,7 @@ WebGPU targets; `PRECISIONS` its `-p` (int4 is built at the builder's block-32 i
 
 **After the build** (`stt_onnx_graph`): every decoder is made to hold the token table once
 (`share_table`, `TABLE_CHECK`), and, with calibration clips from the split `tune` recorded, an
-int4 folder gets the weights `stt_litert`'s int4 tuning makes (`TUNE_SOURCE`'s `tuned_grids`,
+int4 folder gets the weights `stt_litert`'s QAT and int4 tuning make (`TUNE_SOURCE`'s `tuned_grids`,
 run once for all providers) over the encoder of this provider's int8 build (`write_int4`,
 `INT4_CHECK`).
 
@@ -48,13 +48,12 @@ from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
 from litetune.stt_dataset import SttError
 from litetune.stt_litert import (
     TUNE_SOURCE,
-    TUNING,
     _clip_spec,
     _filled,
-    calibration_clips,
     environment_check,
     tune_record,
     tuning_clips,
+    tuning_spec,
 )
 from litetune.stt_onnx_graph import ATTENTION_TOLERANCE, GRAPH_FILLED, GRAPH_SOURCE
 from litetune.tune import _tail
@@ -234,8 +233,8 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
     info = {}
     out["int4"] = info
 
-    def progress(report):
-        info["tuning"] = report
+    def progress(key, report):
+        info[key] = report
         write(result_path, out)
 
     linears, int4, grids, found = tuned_grids(
@@ -498,8 +497,7 @@ def _run(
     if any(r == "int4" for _, r in request.variants):
         if isinstance(recorded, str):
             try:
-                calibration = calibration_clips(Path(recorded))
-                fit, choose = tuning_clips(Path(recorded), calibration)
+                calibration, fit, choose = tuning_clips(Path(recorded))
             except (OSError, SttError) as exc:
                 raise SttError(f"calibration clips from {recorded}: {exc}") from exc
             result.calibration = {
@@ -510,7 +508,7 @@ def _run(
         else:
             result.limitations.append(
                 "int4: no calibration clips (no split recorded by tune): the int4 folders keep "
-                "the builder's own rounding, not GPTQ's tuned weights"
+                "the builder's own rounding"
             )
     if isinstance(recorded, str):
         try:
@@ -549,11 +547,7 @@ def _run(
         "save_checkpoint": str(staging / "_checkpoint"),
         "result_out": str(staging / RESULT_NAME),
         "calibration": [_clip_spec(c) for c in calibration],
-        "tuning": {
-            **{k: v for k, v in TUNING.items() if k not in ("fit_rows", "choose_rows")},
-            "fit": [_clip_spec(c) for c in fit],
-            "choose": [_clip_spec(c) for c in choose],
-        },
+        "tuning": tuning_spec(fit, choose),
     }
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
     (staging / SCRIPT_NAME).write_text(_ONNX_SCRIPT, encoding="utf-8")
@@ -807,19 +801,26 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
             f"the written weights read back {worst} from their grids, over "
             f"{READ_BACK_TOLERANCE}",
         )
+    qat = info.get("qat") or {}
     tuning = info.get("tuning") or {}
     detail = f"{count} weights at int4 blocks of 32, read back within {worst:.2g}"
+    if qat.get("trained"):
+        detail += (
+            f"; QAT, held-back KL {qat.get('kl_before', float('nan')):.4g} -> "
+            f"{qat.get('kl_kept', float('nan')):.4g}"
+        )
     if tuning.get("tuned"):
         detail += (
             f"; tuned, held-back KL {tuning.get('kl_before', float('nan')):.4g} -> "
             f"{tuning.get('kl_kept', float('nan')):.4g}"
         )
     passed = Check.passed(check, detail, observed=dict(written))
-    if tuning.get("tuned"):
-        return passed
-    return dataclasses.replace(
-        passed, caveat=f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}"
-    )
+    caveats = []
+    if not qat.get("trained"):
+        caveats.append(f"int4 not trained by QAT: {qat.get('reason') or 'QAT did not run'}")
+    if not tuning.get("tuned"):
+        caveats.append(f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}")
+    return dataclasses.replace(passed, caveat="; ".join(caveats)) if caveats else passed
 
 
 def _drained(exc: subprocess.TimeoutExpired) -> str:

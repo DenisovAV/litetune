@@ -303,7 +303,7 @@ def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
     assert check.detail == (
         f"{test_stt.ONNX_TUNED_WEIGHTS} weights at int4 blocks of 32, read back within 0; "
-        "tuned, held-back KL 0.02 -> 0.015"
+        "QAT, held-back KL 0.05 -> 0.0125; tuned, held-back KL 0.02 -> 0.015"
     )
     assert check.caveat is None
     assert not any(
@@ -313,15 +313,9 @@ def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     # The clips and settings stt_litert's convert hands its tuning (`test_stt_litert` checks
     # which clips those are).
     assert spec["calibration"]
-    split = stt_dataset.read_split(tmp_path / "prep" / "split.json")
-    calibration = stt_litert.calibration_clips(tmp_path / "prep" / "split.json")
-    assert len(spec["calibration"]) == len(calibration) <= len(split.train)
-    fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json", calibration)
-    assert [c["audio"] for c in spec["tuning"]["fit"]] == [str(c.audio) for c in fit]
-    assert [c["audio"] for c in spec["tuning"]["choose"]] == [str(c.audio) for c in choose]
-    assert {k: v for k, v in spec["tuning"].items() if k not in ("fit", "choose")} == {
-        k: v for k, v in stt_onnx.TUNING.items() if k not in ("fit_rows", "choose_rows")
-    }
+    train, fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json")
+    assert [c["audio"] for c in spec["calibration"]] == [str(c.audio) for c in train]
+    assert spec["tuning"] == stt_litert.tuning_spec(fit, choose)
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["calibration"]["clips"] == len(spec["calibration"])
     assert record["int4"]["weights"] == test_stt.ONNX_TUNED_WEIGHTS
@@ -390,12 +384,31 @@ def test_an_int4_folder_without_the_tuned_weights_fails(toolchain, tmp_path, gra
 
 
 def test_an_int4_the_tuning_declined_passes_with_its_reason(toolchain, tmp_path):
-    info = {"weights": test_stt.ONNX_TUNED_WEIGHTS, "tuning": {"tuned": False, "reason": "1.9%"}}
+    info = {
+        "weights": test_stt.ONNX_TUNED_WEIGHTS,
+        "qat": test_stt.TRAINED,
+        "tuning": {"tuned": False, "reason": "1.9%"},
+    }
     result = _tuned_cpu(toolchain, tmp_path, int4=info)
     check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
     assert check.outcome is Outcome.PASSED
     assert check.caveat == "int4 not tuned: 1.9%"
     assert "tuned, held-back" not in check.detail
+    assert "QAT, held-back KL 0.05 -> 0.0125" in check.detail
+
+
+@pytest.mark.parametrize("qat", [{"trained": False, "reason": "no lower KL"}, None])
+def test_an_int4_qat_did_not_train_passes_with_its_reason(toolchain, tmp_path, qat):
+    info: dict[str, Any] = {"weights": test_stt.ONNX_TUNED_WEIGHTS, "tuning": test_stt.TUNED}
+    if qat is not None:
+        info["qat"] = qat
+    result = _tuned_cpu(toolchain, tmp_path, int4=info)
+    check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.PASSED
+    assert check.caveat == "int4 not trained by QAT: " + (
+        "no lower KL" if qat else "QAT did not run"
+    )
+    assert "QAT, held-back" not in check.detail
 
 
 def test_int4_without_a_split_keeps_the_builders_rounding_and_says_so(toolchain, tmp_path):
@@ -404,7 +417,7 @@ def test_int4_without_a_split_keeps_the_builders_rounding_and_says_so(toolchain,
     assert result.outcome is Outcome.PASSED, result.as_dict()
     assert toolchain.specs[-1][1]["calibration"] == []
     assert result.calibration is None
-    assert any("not GPTQ's tuned weights" in t for t in result.limitations)
+    assert any("keep the builder's own rounding" in t for t in result.limitations)
     assert not any(c.name.startswith("stt onnx int4") for c in result.checks.checks)
 
 
@@ -414,13 +427,12 @@ def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
     monkeypatch.setattr(
         stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 2, "choose_rows": 2}
     )
-    monkeypatch.setattr(stt_onnx, "calibration_clips", lambda path: [])
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = built()
     _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int4",))
     tuning = toolchain.specs[-1][1]["tuning"]
-    fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json", [])
+    _, fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json")
     assert len(fit) == len(choose) == 2
     assert [c["audio"] for c in tuning["fit"]] == [str(c.audio) for c in fit]
     assert [c["audio"] for c in tuning["choose"]] == [str(c.audio) for c in choose]
