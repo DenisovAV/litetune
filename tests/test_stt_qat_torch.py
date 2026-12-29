@@ -308,6 +308,13 @@ def test_the_teacher_hears_the_float_encoder_and_the_student_the_int8_one(script
     assert none == pytest.approx(0.0, abs=1e-9)
 
 
+def test_qat_checks_once_more_after_a_last_step_that_was_not_a_check(script, core, tmp_path):
+    # Two epochs of two batches, a check every third step: checks at 0 and 3, then after step 4.
+    report = _qat(script, core, tmp_path, 8, 2, lr=1e-4, ce=0.0, check_every=3)[1]
+    assert [s for s, _ in report["history"]] == [0, 3, 4]
+    assert report["kl_kept"] == min(k for _, k in report["history"])
+
+
 def test_qat_trains_the_biases_and_its_loss_takes_the_cross_entropy(script, core, tmp_path):
     model = _whisper(script)
     biases = {n: m.bias.detach().clone() for n, m in model[4].items() if m.bias is not None}

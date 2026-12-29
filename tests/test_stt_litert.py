@@ -336,6 +336,21 @@ def test_a_group_is_chosen_by_or_trained_on_never_both(tmp_path, monkeypatch):
     assert len(train) == len(fit) == 16
 
 
+def test_clips_of_the_same_bytes_are_one_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 100, "choose_rows": 3}
+    )
+    path = _split(tmp_path, 12)
+    split = json.loads(path.read_text())
+    for row in split["train"]:  # six recordings, each in the split twice
+        row["sha256"] = f"{int(row['id'][1:]) // 2:064x}"
+    path.write_text(json.dumps(split))
+    train, fit, choose = stt_litert.tuning_clips(path)
+    pairs = lambda cs: {int(c.id[1:]) // 2 for c in cs}  # noqa: E731
+    assert len(choose) == 2 and len(pairs(choose)) == 1
+    assert not pairs(choose) & pairs(train + fit)
+
+
 def test_qat_trains_on_at_most_its_count_of_clips_drawn_by_its_seed(tmp_path, monkeypatch):
     monkeypatch.setattr(stt_litert, "QAT", {**stt_litert.QAT, "max_train_rows": 5})
     monkeypatch.setattr(
