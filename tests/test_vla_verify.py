@@ -3699,6 +3699,10 @@ def _in_container(tmp_path: Path, monkeypatch, handler, **overrides: Any):
     return request(tree, ok_offline(), **fields), inside, mounts, fake
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, monkeypatch):
     req, inside, mounts, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
     result = run_vla_verify(req)
@@ -3733,6 +3737,10 @@ def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, 
         assert not any(f == str(Path.home()) for f, _ in one)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_relative_paths_reach_the_container_as_absolute_ones(tmp_path, monkeypatch):
     # The container starts in its own working folder: a relative path names nothing there.
     req, inside, mounts, _ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
@@ -3751,6 +3759,10 @@ def test_relative_paths_reach_the_container_as_absolute_ones(tmp_path, monkeypat
                 assert Path(spec[key]).is_absolute(), (key, spec[key])
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_path, monkeypatch):
     monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 32)
     req, inside, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
@@ -3760,6 +3772,10 @@ def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_pat
     assert result.manifest["threads"]["closed_loop"] == {"count": 6, "from": "docker info"}
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_threshold_cannot_be_applied_to_a_smoke_run(tmp_path, monkeypatch):
     req, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()), max_conversion_cost=0.1)
     result = run_vla_verify(req)
@@ -3805,6 +3821,10 @@ def test_no_docker_keeps_the_linux_only_reason_and_says_why_there_is_no_containe
     assert "Linux only" in reason and "there is no docker command" in reason
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
     tmp_path, monkeypatch
 ):
@@ -3831,6 +3851,10 @@ def test_the_smoke_protocol_counts_its_own_episodes():
     assert "not 400" in str(vla_verify.protocol_problem(report, "reference", keys))
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tmp_path):
     victim = tmp_path / "victim.py"
     victim.write_text("host's own")
@@ -3844,6 +3868,10 @@ def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tm
     assert not (work / "side.py").is_symlink() and (work / "side.py").read_text() == "print('x')"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_report_the_container_left_as_a_link_is_not_read(tmp_path):
     secret = tmp_path / "secret.json"
     secret.write_text('{"ok": true, "planted": true}')

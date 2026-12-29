@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -22,6 +23,11 @@ import pytest
 
 from litetune import container, envs
 from litetune.container import ContainerError, Docker, Plan, Runtime
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 
 ARM = Runtime("29.5.2", "arm64", 6, 16 << 30, "unix:///var/run/docker.sock")
 

@@ -1988,6 +1988,10 @@ def test_a_tune_output_whose_base_was_a_local_directory_is_published(
     assert "/litetune-test-home" not in text
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_groot_closed_loop_is_not_put_in_a_container_even_on_an_x86_docker(tmp_path, monkeypatch):
     # An Intel Mac's Docker runs linux/amd64, where GR00T's simulator would build: the container
     # path has run SmolVLA's closed loop only.

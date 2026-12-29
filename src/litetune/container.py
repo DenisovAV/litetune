@@ -410,7 +410,9 @@ class Plan:
 
     @property
     def user(self) -> str | None:
-        return f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else None
+        if sys.platform == "win32":
+            return None
+        return f"{os.getuid()}:{os.getgid()}"
 
     def record(self) -> dict[str, Any]:
         """What a stage's record says about where the step ran."""

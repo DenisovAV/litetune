@@ -244,6 +244,10 @@ def _container_bench(
     return fake, compiles
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_on_a_mac_with_docker_the_compile_runs_in_an_amd64_container(bench, monkeypatch):
     fake, compiles = _container_bench(bench, monkeypatch)
     result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
@@ -265,6 +269,10 @@ def test_on_a_mac_with_docker_the_compile_runs_in_an_amd64_container(bench, monk
     assert not [c for c in fake.calls if c[1] == "build"], "without provisioning, no build"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_relative_output_dir_reaches_the_container_as_absolute_paths(bench, monkeypatch):
     # The container starts in its own working folder: a relative path names nothing there.
     fake, compiles = _container_bench(bench, monkeypatch)
@@ -278,6 +286,10 @@ def test_a_relative_output_dir_reaches_the_container_as_absolute_paths(bench, mo
     assert spec["threads"] == 6, "docker's machine's CPUs"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_with_pi_futexes_the_compile_gets_no_preload(bench, monkeypatch):
     fake, compiles = _container_bench(bench, monkeypatch, pi="ok")
     result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
@@ -287,6 +299,10 @@ def test_with_pi_futexes_the_compile_gets_no_preload(bench, monkeypatch):
     assert record["container"]["workarounds"] == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_container_that_cannot_be_made_stops_before_the_export(bench, monkeypatch):
     fake, _ = _container_bench(bench, monkeypatch)
     fake.create_fails = "Cannot connect to the Docker daemon"
@@ -296,6 +312,10 @@ def test_a_container_that_cannot_be_made_stops_before_the_export(bench, monkeypa
     assert bench.exports == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_an_output_folder_docker_cannot_see_stops_before_the_export(bench, monkeypatch):
     fake, compiles = _container_bench(bench, monkeypatch)
     staging = bench.tmp / "out" / f".vla-npu.partial-{os.getpid()}"
@@ -307,6 +327,10 @@ def test_an_output_folder_docker_cannot_see_stops_before_the_export(bench, monke
     assert not staging.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_compiled_file_left_as_a_link_is_never_published(bench, monkeypatch):
     fake, _ = _container_bench(bench, monkeypatch)
     original = fake.entry
@@ -328,6 +352,10 @@ def test_a_compiled_file_left_as_a_link_is_never_published(bench, monkeypatch):
     assert victim.read_bytes() == b"host's own"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_futex_probe_out_of_time_is_unchecked_not_a_crash(bench, monkeypatch):
     fake, _ = _container_bench(bench, monkeypatch)
     original = fake.entry
@@ -344,6 +372,10 @@ def test_a_futex_probe_out_of_time_is_unchecked_not_a_crash(bench, monkeypatch):
     assert bench.exports == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_compile_the_container_failed_is_unchecked_with_its_words(bench, monkeypatch):
     fake, _ = _container_bench(bench, monkeypatch)
     original = fake.entry
@@ -981,6 +1013,10 @@ def test_the_packages_folder_leaves_the_compilers_path_only_where_its_gpu_librar
         assert got == path and space["WORKAROUNDS"] == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
 def test_a_compile_workaround_reaches_the_record(bench, monkeypatch):
     fake, compiles = _container_bench(bench, monkeypatch, workarounds=["gpu-accelerator-hidden"])
     result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
