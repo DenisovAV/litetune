@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import test_stt
 from test_stt import FakeSttToolchain, exported, toolchain, trained, tune, write_wav
 
 from litetune import envs, recipes, stt_dataset, stt_litert
@@ -233,12 +234,12 @@ def test_the_record_gives_the_run_time_to_a_tenth_of_a_second(tmp_path):
 
 def test_the_summary_gives_each_file_in_mb_and_every_check_that_did_not_pass(tmp_path):
     result = _result(tmp_path, limitations=["a note"])
-    result.files["int8"] = {"path": "lit/int8/model.tflite", "bytes": 150_050_100}
+    result.files["int8"] = {"path": "lit/int8/model.litertlm", "bytes": 150_050_100}
     result.checks.add(Check.passed("fine", "all good"))
     result.checks.add(Check.failed("broken", "off by 0.5"))
     lines = stt_litert.summarise(result)
     assert lines[0] == "outcome: failed"
-    assert lines[1] == (f"  int8: lit/int8/model.tflite (150.1 MB; {stt_litert.STORAGE['int8']})")
+    assert lines[1] == (f"  int8: lit/int8/model.litertlm (150.1 MB; {stt_litert.STORAGE['int8']})")
     assert "  failed: broken: off by 0.5" in lines
     assert not any("fine" in line for line in lines)
     assert lines[-1] == "  note: a note"
@@ -514,11 +515,11 @@ def test_a_local_checkpoint_is_not_saved_again(toolchain, tmp_path):
 def test_converting_again_at_fewer_precisions_removes_the_others(toolchain, tmp_path):
     toolchain.answer = exported()
     assert _base_convert(tmp_path, recipes=("fp32", "int8")).outcome is Outcome.PASSED
-    assert (tmp_path / "lit" / "fp32" / "model.tflite").is_file()
+    assert (tmp_path / "lit" / "fp32" / stt_litert.FILE_NAME).is_file()
     result = _base_convert(tmp_path, recipes=("int8",))
     assert result.outcome is Outcome.PASSED, result.as_dict()
-    assert not (tmp_path / "lit" / "fp32" / "model.tflite").exists()
-    assert (tmp_path / "lit" / "int8" / "model.tflite").read_bytes() == b"tflite int8"
+    assert not (tmp_path / "lit" / "fp32" / stt_litert.FILE_NAME).exists()
+    assert (tmp_path / "lit" / "int8" / stt_litert.FILE_NAME).read_bytes() == b"litertlm int8"
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
     assert list(record["files"]) == ["int8"]
 
@@ -726,3 +727,114 @@ def test_the_script_names_its_int4_method_as_the_check_reads_it():
         in stt_litert._EXPORT_SCRIPT
     )
     assert stt_litert._int4_check({"method": "qat", "match": {}}).outcome is Outcome.UNCHECKED
+
+
+# --- the .litertlm container ---------------------------------------------------------------------
+
+
+def test_a_container_the_app_reads_passes():
+    check = stt_litert._container_check("int8", test_stt.container_report("int8"))
+    assert check.outcome is Outcome.PASSED
+    assert "stop token 50257" in check.detail
+
+
+def _with_section(kind: str, **items: Any) -> list[dict[str, Any]]:
+    sections = test_stt.container_report("int8")["sections"]
+    return [*sections, {"type": kind, "items": items, "bytes": 1}]
+
+
+def _replaced(kind: str, **change: Any) -> list[dict[str, Any]]:
+    return [
+        {**x, **change} if x["type"] == kind else x
+        for x in test_stt.container_report("int8")["sections"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"sections": _with_section("TFLiteWeights")}, "sections the app does not read"),
+        ({"sections": _with_section("TFLiteModel")}, "2 TFLiteModel sections"),
+        (
+            {
+                "sections": [
+                    x
+                    for x in test_stt.container_report("int8")["sections"]
+                    if x["type"] != "HF_Tokenizer_Zlib"
+                ]
+            },
+            "0 HF_Tokenizer_Zlib sections",
+        ),
+        (
+            {"sections": _replaced("TFLiteModel", items={"model_type": "tf_lite_audio_encoder"})},
+            "model type is 'tf_lite_audio_encoder'",
+        ),
+        (
+            {
+                "sections": _replaced(
+                    "TFLiteModel",
+                    items={"model_type": "tf_lite_encoder_decoder", "backend_constraint": "npu"},
+                )
+            },
+            "bound to 'npu'",
+        ),
+        (
+            {"sections": _replaced("Speech2TextMetadataProto", bytes=64 * 1024 + 1)},
+            "over 65536",
+        ),
+        ({"graph_same": False}, "not the file the export wrote"),
+        # Read back without the graph to compare with: not compared is not the same.
+        ({"graph_same": None}, "not the file the export wrote"),
+        ({"tokenizer_same": False}, "not the folder's tokenizer.json"),
+        ({"tokenizer_size_matches": False}, "not the folder's tokenizer.json"),
+        (
+            {"metadata": {"asr_model_type": "moonshine", "decode_stop_token_id": 50257}},
+            "does not name Whisper",
+        ),
+        (
+            {"metadata": {"asr_model_type": "whisper", "decode_stop_token_id": 1}},
+            "stops at 1, the tokenizer at 50257",
+        ),
+        (
+            {
+                "metadata": {
+                    "asr_model_type": "whisper",
+                    "decode_stop_token_id": 50257,
+                    "decode_start_token_ids": [50258, 50318],
+                }
+            },
+            "the metadata sets decode_start_token_ids",
+        ),
+        (
+            {
+                "metadata": {
+                    "asr_model_type": "whisper",
+                    "decode_stop_token_id": 50257,
+                    "decode_statefully_after": 1,
+                }
+            },
+            "the metadata sets decode_statefully_after",
+        ),
+    ],
+)
+def test_a_container_the_app_would_refuse_fails(change, said):
+    check = stt_litert._container_check("int8", test_stt.container_report("int8", **change))
+    assert check.outcome is Outcome.FAILED
+    assert said in check.detail
+
+
+def test_no_container_reported_fails():
+    check = stt_litert._container_check("int8", None)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "the script reports no container for this precision"
+
+
+def test_a_failed_container_fails_the_convert(toolchain, tmp_path):
+    toolchain.answer = test_stt.exported(
+        containers={"int8": test_stt.container_report("int8", graph_same=False)}
+    )
+    result = _base_convert(tmp_path, recipes=("int8",))
+    assert result.outcome is Outcome.FAILED
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_litert.CONTAINER_CHECK.format(precision="int8")]
+    assert not (tmp_path / "lit" / "int8").exists()

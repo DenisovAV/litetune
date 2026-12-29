@@ -1439,11 +1439,19 @@ litetune convert litertlm --model tuned --output-dir conv     # fp32, fp16, int8
 litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgpu × the same four
 ```
 
-**LiteRT.** Each precision becomes `conv/<precision>/`: `model.tflite` beside the checkpoint's
+**LiteRT.** Each precision becomes `conv/<precision>/`: `model.litertlm` beside the checkpoint's
 tokenizer and processor files, the folder
-[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The file
-has the layout of Google's `litert-community/whisper-*` files, which the app's Whisper profile
-runs: one stateless graph with two signatures,
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The
+container holds three sections, the ones the app's Whisper container check reads: the graph
+(`TFLiteModel`, type `tf_lite_encoder_decoder`, its weights in it), its speech-to-text metadata
+(`asr_model_type` Whisper and `decode_stop_token_id`, the tokenizer's `<|endoftext|>`), and the
+checkpoint's `tokenizer.json`. The language is the app's to choose and is not written in the
+file. `convert` reads each container back and requires those sections and fields, the graph
+section to be the graph it exported byte for byte, and the tokenizer to be the checkpoint's
+(`stt litertlm container <precision>` in `convert.json`); `verify` copies the graph out of the
+container, as the app does, and runs it. The graph has the layout of Google's
+`litert-community/whisper-*` files, which the app's Whisper profile runs: one stateless graph
+with two signatures,
 `encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
 `decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128]) -> output_0 f32[1, 128, vocab]`,
 the decoder taking the caller's additive mask. Before export the encoder and decoder are checked

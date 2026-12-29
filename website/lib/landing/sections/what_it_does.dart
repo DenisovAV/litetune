@@ -21,7 +21,8 @@ class WhatItDoes extends StatelessComponent {
   static const convertDescription =
       'convert litertlm turns the result into a file LiteRT-LM loads, '
       'convert onnx into folders ONNX Runtime GenAI loads, one per execution '
-      'provider; a Whisper or a robot policy into LiteRT or ONNX files';
+      'provider; a Whisper into a .litertlm or ONNX folders, a robot policy '
+      'into LiteRT or ONNX files';
 
   static const verifyDescription =
       'compares that file or folder with the model it came from';

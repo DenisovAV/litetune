@@ -70,8 +70,7 @@ class WhereToRun extends StatelessComponent {
               'Formerly flutter_gemma. A Flutter plugin that runs a .litertlm '
               'through LiteRT-LM on five native platforms, and an ONNX folder '
               'through ONNX Runtime GenAI on the CPU. Its speech package\'s '
-              "Whisper profile calls the two signatures a Whisper's LiteRT "
-              'file has.',
+              "Whisper profile loads a Whisper's .litertlm.",
           links: [
             ('flutter_edge_ai', flutterEdgeAiUrl),
             ('ONNX engine', 'https://pub.dev/packages/flutter_edge_ai_onnx'),

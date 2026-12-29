@@ -19,11 +19,11 @@ import '../../theme/brand.dart';
 /// `/docs/limitations` and the first on `/docs/apps`; a compatibility table that quietly
 /// drops any of them would be the exact failure the tool was built to catch.
 ///
-/// The LiteRT row is also a Whisper's output (docs/formats.md, *A Whisper*):
-/// one `model.tflite` per precision with two signatures, `encode` and
-/// `decode`, the layout `flutter_edge_ai_speech`'s Whisper profile runs. Its
-/// `convert onnx` writes onnxruntime-genai folders, so a Whisper sits in the
-/// ONNX Runtime GenAI row rather than the ONNX Runtime one.
+/// The LiteRT-LM row is also a Whisper's output (docs/formats.md, *A Whisper*):
+/// one `model.litertlm` per precision holding a graph with two signatures,
+/// `encode` and `decode`, the container `flutter_edge_ai_speech`'s Whisper
+/// profile loads. Its `convert onnx` writes onnxruntime-genai folders, so a
+/// Whisper sits in the ONNX Runtime GenAI row rather than the ONNX Runtime one.
 ///
 /// The LiteRT and ONNX Runtime rows are a robot policy's output
 /// (docs/formats.md, *A VLA policy*): `model.tflite` for LiteRT's
@@ -195,14 +195,14 @@ class Formats extends StatelessComponent {
           span(classes: 'mono', [Component.text('.litertlm')]),
           Component.text(
             ' file — a whole model, or a LoRA file (.lora.tflite, an adapter) '
-            'on one shared .litertlm base',
+            "on one shared .litertlm base; a Whisper, one file per precision, "
+            "the container flutter_edge_ai_speech's Whisper profile loads",
           ),
         ]),
         _row('LiteRT', [
           span(classes: 'mono', [Component.text('model.tflite')]),
           Component.text(
-            " — a Whisper, one file per precision with the two signatures "
-            "flutter_edge_ai_speech's Whisper profile calls; a robot policy for LiteRT's "
+            " — a robot policy for LiteRT's "
             'CompiledModel: SmolVLA, one file per recipe; GR00T N1.7 and π0.5, four '
             'graphs per recipe',
           ),

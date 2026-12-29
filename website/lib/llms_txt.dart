@@ -55,8 +55,8 @@ String llmsTxt({
         'litertlm` writes four LiteRT graphs per recipe and `convert onnx` '
         'five ONNX graphs per recipe; for a π0.5 policy, four of each per '
         'recipe. For a Whisper (tiny, base or small), '
-        '`convert litertlm` writes a LiteRT file in the two-signature layout '
-        "flutter_edge_ai_speech's Whisper profile runs, one per precision, and "
+        '`convert litertlm` writes a `.litertlm` per precision, the container '
+        "flutter_edge_ai_speech's Whisper profile loads, and "
         '`convert onnx` an onnxruntime-genai folder per execution provider and '
         'precision.',
     '',

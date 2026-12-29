@@ -603,6 +603,30 @@ TUNED: dict[str, Any] = {"tuned": True, "kl_before": 0.02, "kl_kept": 0.015, "st
 TRAINED: dict[str, Any] = {"trained": True, "kl_before": 0.05, "kl_kept": 0.0125, "step_kept": 700}
 
 
+def container_report(precision: str, **change: Any) -> dict[str, Any]:
+    """What the script reads back from a precision's `.litertlm` (`read_container`) when it is
+    the container the app reads."""
+    return {
+        "bytes": 100,
+        "sections": [
+            {"type": "Speech2TextMetadataProto", "items": {"sha256": "m"}, "bytes": 8},
+            {"type": "HF_Tokenizer_Zlib", "items": {"sha256": "t"}, "bytes": 40},
+            {
+                "type": "TFLiteModel",
+                "items": {"model_type": "tf_lite_encoder_decoder", "sha256": "g"},
+                "bytes": 50,
+            },
+        ],
+        "graph_sha256": "graph-" + precision,
+        "graph_same": True,
+        "tokenizer_same": True,
+        "tokenizer_size_matches": True,
+        "metadata": {"asr_model_type": "whisper", "decode_stop_token_id": 50257},
+        "stop_token_id": 50257,
+        **change,
+    }
+
+
 def exported(
     match: dict[str, Any] | None = None,
     fp32_diff: float = 1e-5,
@@ -610,6 +634,7 @@ def exported(
     fp16_table: str = "float32",
     tables: list[dict[str, Any]] | None = None,
     tuning: dict[str, Any] | None = None,
+    containers: dict[str, dict[str, Any]] | None = None,
 ):
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_litert.SCRIPT_NAME:
@@ -618,11 +643,15 @@ def exported(
         for entry in spec["precisions"]:
             Path(entry["path"]).parent.mkdir(parents=True, exist_ok=True)
             Path(entry["path"]).write_bytes(b"tflite " + entry["precision"].encode())
+            Path(entry["container"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(entry["container"]).write_bytes(b"litertlm " + entry["precision"].encode())
             files[entry["precision"]] = {
                 "signatures": SIGNATURES,
                 "logits_max_abs": fp32_diff if entry["precision"] == "fp32" else 0.3,
                 "prompt_argmax_same": True,
                 "seconds": 1.0,
+                "container": (containers or {}).get(entry["precision"])
+                or container_report(entry["precision"]),
             }
         result: dict[str, Any] = {
             "stage": "done",
@@ -679,7 +708,7 @@ def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
     assert result.outcome is Outcome.PASSED, result.as_dict()
     for precision in stt_litert.PRECISIONS:
         folder = tmp_path / "lit" / precision
-        assert (folder / "model.tflite").is_file() and (folder / "tokenizer.json").is_file()
+        assert (folder / stt_litert.FILE_NAME).is_file() and (folder / "tokenizer.json").is_file()
         assert not (folder / "config.json").exists()
         assert stt_dataset.is_stt_litert_folder(folder)
         assert not stt_dataset.is_stt_model(folder)
@@ -997,16 +1026,16 @@ TOKENIZER = {
 def converted_folder(tmp_path: Path, tuned: Path) -> Path:
     root = tmp_path / "lit"
     (root / "int8").mkdir(parents=True)
-    (root / "int8" / "model.tflite").write_bytes(b"x")
+    (root / "int8" / stt_litert.FILE_NAME).write_bytes(b"x")
     (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
-    digest = stt_dataset.sha256_file(root / "int8" / "model.tflite")
+    digest = stt_dataset.sha256_file(root / "int8" / stt_litert.FILE_NAME)
     record = {
         "direction": "stt",
         "format": "litertlm",
         "outcome": "passed",
         "language": "sw",
         "model": str(tuned),
-        "files": {"int8": {"sha256": digest}},
+        "files": {"int8": {"sha256": digest, "graph_sha256": "graph-int8"}},
     }
     (root / "convert.json").write_text(json.dumps(record))
     return root / "int8"
@@ -1020,7 +1049,10 @@ def decoded(candidate_ids: Callable[[int], list[int]], text: Callable[[list[int]
                 for i, r in enumerate(spec["rows"])
             }
             runtime = {"accelerator": spec.get("backend"), "fully_accelerated": True}
-            return {"stage": "done", "rows": rows, "runtime": runtime}
+            out = {"stage": "done", "rows": rows, "runtime": runtime}
+            if "container" in spec:
+                out["container"] = container_report("int8")
+            return out
         if script == "reference.py":
             sides = {}
             for side in spec["sides"]:

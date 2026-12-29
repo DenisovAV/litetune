@@ -373,14 +373,15 @@ Capabilities _speech(MeasuredRun run) => (
     (
       label: 'Converts to',
       value:
-          "a two-signature LiteRT file (`encode`, `decode`), the layout "
-          "flutter_edge_ai_speech's Whisper profile runs, and "
+          "a .litertlm holding a two-signature LiteRT graph (`encode`, "
+          "`decode`), the container flutter_edge_ai_speech's Whisper profile "
+          'loads, and '
           'onnxruntime-genai folders for the CPU, CUDA and WebGPU',
       link: _speechFiles,
     ),
     (
       label: 'Precisions',
-      value: 'fp32 · fp16 (fp16 weights, int8 embedding table) · int8 · int4',
+      value: 'fp32 · fp16 · int8 · int4',
       link: _speechFiles,
     ),
     (label: 'Qualcomm NPU', value: 'not for this model', link: _speechTask),

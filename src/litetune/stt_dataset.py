@@ -115,9 +115,9 @@ def is_stt_split(path: str | Path | None) -> bool:
     return record is not None and record.get("kind") == SPLIT_KIND
 
 
-# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.tflite`,
+# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.litertlm`,
 # `stt_onnx` `<C>/<provider>-<precision>/genai_config.json`, each run's convert.json in `<C>`.
-FOLDER_FILES: Final[Mapping[str, str]] = {"litertlm": "model.tflite", "onnx": "genai_config.json"}
+FOLDER_FILES: Final[Mapping[str, str]] = {"litertlm": "model.litertlm", "onnx": "genai_config.json"}
 
 
 def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:

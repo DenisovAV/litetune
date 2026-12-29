@@ -239,8 +239,11 @@ void main() {
           final kind => throw StateError('${run.hubId}: convert=$kind'),
         }, reason: run.hubId);
       }
-      for (final run in [...RobotModels.measured, ...SpeechModels.measured]) {
+      for (final run in RobotModels.measured) {
         expect(run.formats, [ModelFormat.litert, ModelFormat.onnx]);
+      }
+      for (final run in SpeechModels.measured) {
+        expect(run.formats, [ModelFormat.litertLm, ModelFormat.onnx]);
       }
     });
 
@@ -249,10 +252,10 @@ void main() {
         final description = modelPageDescription(entry);
         expect(description, contains('485 held-out clips'));
         expect(description, contains('word error rate'));
-        expect(description, contains('LiteRT and ONNX'));
+        expect(description, contains('LiteRT-LM and ONNX'));
         expect(
           modelPageHeading(entry),
-          '${entry.run.name} fine-tuned for LiteRT and ONNX: conversion cost',
+          '${entry.run.name} fine-tuned for LiteRT-LM and ONNX: conversion cost',
         );
       }
     });

@@ -43,7 +43,14 @@ from litetune.checks import Check, Outcome
 from litetune.events import EventStream
 from litetune.metrics import COST_RESOLVED
 from litetune.stt_dataset import SttError
-from litetune.stt_litert import _filled, environment_check, tune_record
+from litetune.stt_litert import (
+    CONTAINER_SOURCE,
+    FILE_NAME,
+    _container_check,
+    _filled,
+    environment_check,
+    tune_record,
+)
 from litetune.tune import _tail
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
 
@@ -169,6 +176,7 @@ def decode_loop(np, logits_of, ids):
 _LITERT_SOURCE: Final = (
     _COMMON
     + EMBEDDING_TABLES_SOURCE
+    + CONTAINER_SOURCE
     + r"""
 
 def main():
@@ -180,6 +188,14 @@ def main():
     from ai_edge_litert.options import CpuOptions, GpuOptions, Options
 
     out = {"stage": "load", "rows": {}}
+    # The container read back, and its graph section copied out to run, as the app does.
+    tokenizer_json = os.path.join(spec["folder"], "tokenizer.json")
+    out["container"] = read_container(spec["container"], None, tokenizer_json)
+    out["container"]["stop_token_id"] = transformers.AutoTokenizer.from_pretrained(
+        spec["folder"]).convert_tokens_to_ids("<|endoftext|>")
+    spec["file"] = graph_of(spec["container"],
+                            os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite"))
+    write(spec["result_out"], out)
     accelerator = spec["backend"]
     chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU}[accelerator]
     sharing = gpu_sharing(spec["file"], accelerator == "gpu")
@@ -384,7 +400,7 @@ def _record(folder: Path) -> dict[str, Any]:
         if record is not None:
             return record
     raise SttVerifyError(
-        f"{folder} is not a precision folder of a Whisper conversion (a model.tflite or "
+        f"{folder} is not a precision folder of a Whisper conversion (a {FILE_NAME} or "
         "genai_config.json, with the run's convert.json in the folder above)"
     )
 
@@ -536,10 +552,10 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     elif not isinstance(entry, dict):
         problem = f"its convert.json does not list {folder.name!r} among the files it wrote"
     elif fmt == "litertlm":
-        digest = stt_dataset.sha256_file(folder / "model.tflite")
+        digest = stt_dataset.sha256_file(folder / FILE_NAME)
         manifest["candidate_sha256"] = digest
         if entry.get("sha256") != digest:
-            problem = "its model.tflite is not the file convert.json records (sha256 differs)"
+            problem = f"its {FILE_NAME} is not the file convert.json records (sha256 differs)"
     if problem is not None:
         add(
             Check.failed(
@@ -639,7 +655,7 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         env = envs.EXPORT
         source = LITERT_SCRIPT
         spec: dict[str, Any] = {
-            "file": str(folder / "model.tflite"),
+            "container": str(folder / FILE_NAME),
             "folder": str(folder),
             "backend": request.backend,
             "threads": request.threads or 4,
@@ -714,6 +730,17 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             return finish("failed_harness")
         manifest["runtime"] = cand.get("runtime")
         runtime = cand.get("runtime") or {}
+        if fmt == "litertlm":
+            # The container itself, under convert's rules; its graph is the one convert wrote.
+            found = dict(cand.get("container") or {})
+            found["graph_same"] = bool(found.get("graph_sha256")) and found.get("graph_sha256") == (
+                entry or {}
+            ).get("graph_sha256")
+            manifest["container"] = found
+            container = _container_check(folder.name, found)
+            add(container)
+            if container.outcome != Outcome.PASSED:
+                return finish("failed_harness")
         if (
             fmt == "litertlm"
             and request.backend != "cpu"

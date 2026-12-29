@@ -1321,11 +1321,11 @@ def _add_convert(sub) -> None:
             "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
             "llm.tflite and head.tflite; a π0.5 policy's as embed.tflite, vision.tflite, "
             "prefix.tflite and head.tflite. "
-            "A Whisper's (tiny, base or small) is exported as one LiteRT file with two "
-            "signatures, encode and decode, the layout flutter_edge_ai_speech's Whisper profile "
-            "runs, per precision, fp32, fp16 (fp16 weights, int8 embedding table), int8 or int4, "
-            "as <output-dir>/<precision>/"
-            "model.tflite with the checkpoint's tokenizer. "
+            "A Whisper's (tiny, base or small) is exported per precision, fp32, fp16, int8 or "
+            "int4, as <output-dir>/<precision>/model.litertlm, the container "
+            "flutter_edge_ai_speech's Whisper profile loads: one LiteRT graph with two "
+            "signatures, encode and decode, its speech-to-text metadata and the checkpoint's "
+            "tokenizer, with the tokenizer and processor files beside it. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )

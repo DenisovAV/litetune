@@ -29,7 +29,7 @@ from test_stt import (
     tune,
 )
 
-from litetune import envs, stt_dataset, stt_verify
+from litetune import envs, stt_dataset, stt_litert, stt_verify
 from litetune.checks import Outcome
 
 __all__ = ["toolchain"]  # the fixture, imported so that pytest finds it here
@@ -145,7 +145,7 @@ def test_a_tokenizer_without_the_end_token_or_the_space_is_refused(tmp_path, dro
 
 
 def test_a_folder_no_conversion_wrote_is_refused(tmp_path):
-    (tmp_path / "model.tflite").write_bytes(b"x")
+    (tmp_path / "model.litertlm").write_bytes(b"x")
     with pytest.raises(stt_verify.SttVerifyError, match="is not a precision folder of a Whisper"):
         _run(tmp_path, None)
 
@@ -614,7 +614,7 @@ def test_the_candidates_digest_is_recorded(staged, tmp_path):
     folder = converted_folder(tmp_path, tuned)
     staged.answer = decoded(lambda i: [7], lambda ids: "habari")
     run = _run(folder, tuned)
-    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.litertlm")
 
 
 def test_an_onnx_folder_convert_json_does_not_list_is_could_not_check(staged, tmp_path):
@@ -774,3 +774,29 @@ def test_the_few_clips_note_starts_below_the_floor(staged, tmp_path, monkeypatch
     staged.answer = decoded(lambda i: [7], lambda ids: "habari")
     notes = _run(folder, tuned).manifest["limitations"]
     assert any(n.startswith("8 held-out clips, below") for n in notes) is noted
+
+
+def test_the_container_is_read_from_the_folder_and_its_graph_run(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest
+    spec = _spec(staged, "candidate.py")
+    # The script is given the container; it copies the graph section out itself.
+    assert spec["container"] == str(folder / stt_litert.FILE_NAME) and "file" not in spec
+    assert run.manifest["container"]["graph_same"] is True
+    check = stt_litert.CONTAINER_CHECK.format(precision="int8")
+    assert any(c["name"] == check and c["outcome"] == "passed" for c in run.manifest["checks"])
+
+
+def test_a_container_whose_graph_convert_json_does_not_record_fails_the_harness(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _edit_record(folder, lambda r: r["files"]["int8"].update(graph_sha256="another"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    detail = _detail(run, stt_litert.CONTAINER_CHECK.format(precision="int8"))
+    assert "the graph section is not the file the export wrote" in detail
+    assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared

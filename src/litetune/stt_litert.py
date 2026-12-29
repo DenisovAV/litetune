@@ -1,4 +1,4 @@
-"""`convert litertlm` for a Whisper checkpoint: the `.tflite` flutter_edge_ai_speech runs.
+"""`convert litertlm` for a Whisper checkpoint: the `.litertlm` flutter_edge_ai_speech runs.
 
 `litetune convert litertlm --model T --output-dir C` lands here when `--model` is a Whisper
 (`stt_dataset.is_stt_model`: a `tune` output, a folder of one, or one of `stt_dataset.MODELS`).
@@ -13,8 +13,15 @@ flutter_edge_ai's catalog names), which the app's Whisper profile runs:
 
 The decoder takes the caller's additive mask and derives none itself; it is written over the
 checkpoint's own modules (`ENCODER`, `DECODER` in the script), and checked against transformers
-before export (`WRAPPER_CHECK`). `C/<precision>/model.tflite` sits beside the checkpoint's
-tokenizer and processor files, so each precision's folder is what the app is given.
+before export (`WRAPPER_CHECK`).
+
+**The container.** `C/<precision>/model.litertlm` (`FILE_NAME`, packed by `pack_container` in the
+script with litert-lm-builder) holds three sections, the ones the app's container check reads: the
+graph as a `TFLiteModel` of type `tf_lite_encoder_decoder` with its weights in it, a
+`Speech2TextMetadataProto` naming Whisper and the tokenizer's stop token, and the checkpoint's
+`tokenizer.json` (`HF_Tokenizer_Zlib`). The language is the app's to set and is not in the file.
+Each container is read back and judged (`CONTAINER_CHECK`), and its folder holds the checkpoint's
+tokenizer and processor files beside it.
 
 **Precisions** (`PRECISIONS`), each a set of litert-quantizer 0.12.0 rules:
 
@@ -77,7 +84,11 @@ logger = logging.getLogger(__name__)
 
 SCHEMA: Final = "litetune.convert-stt/1"
 FORMAT: Final = "litertlm"
-FILE_NAME: Final = "model.tflite"
+# Each precision folder's model: the `.litertlm` container (`CONTAINER_SOURCE`) holding the
+# graph, its `Speech2TextMetadata` and the tokenizer; the graph itself, the bare `.tflite`, is
+# made in the work folder and packed as it is.
+FILE_NAME: Final = "model.litertlm"
+GRAPH_NAME: Final = "model.tflite"
 OWNER_MARKER: Final = ".litetune-convert-stt-run"
 SCRIPT_NAME: Final = "stt_export_script.py"
 SPEC_NAME: Final = "stt_export_spec.json"
@@ -209,6 +220,10 @@ SIGNATURE_CHECK: Final = "stt litert signatures {precision}"
 PARITY_CHECK: Final = "stt litert fp32 parity"
 INT4_CHECK: Final = "stt litert int4 weights"
 FOLDER_CHECK: Final = "stt litert folders"
+CONTAINER_CHECK: Final = "stt litertlm container {precision}"
+# The largest metadata section the app reads (`stt_litertlm_container.dart` in
+# flutter_edge_ai_speech).
+METADATA_LIMIT: Final = 64 * 1024
 
 REFUSED_EXIT: Final = 3
 
@@ -1073,6 +1088,107 @@ def write_int4_cache(folder, grids, biases, found):
 
 '''
 
+# What the export script and verify's LiteRT script share: the Whisper `.litertlm` container
+# litert-torch's own ASR export writes (`package_speech2text_model` in litert_torch 0.11.1's
+# export_hf/core/litert_lm_builder.py): one `TFLiteModel` section of type
+# `tf_lite_encoder_decoder`, the graph with its weights in it; a `Speech2TextMetadata` section;
+# the tokenizer as `HF_Tokenizer_Zlib`. The metadata names the model type and the stop token and
+# no start tokens, as Google's published Whisper container: the app starts a transcription in
+# the language its recognizer is given, and refuses a container whose start tokens name any
+# language but English.
+CONTAINER_SOURCE: Final = r'''
+
+def container_sections(data):
+    """[{"type": its data type's name, "items": its string items, "begin", "end"}] of a
+    `.litertlm` file's sections, from its header."""
+    from litert_lm_builder import litertlm_header_schema_py_generated as hs
+    names = {v: k for k, v in vars(hs.AnySectionDataType).items() if not k.startswith("_")}
+    end = int.from_bytes(data[24:32], "little")
+    objs = hs.LiteRTLMMetaData.GetRootAs(data[32:end], 0).SectionMetadata()
+    out = []
+    for i in range(objs.ObjectsLength()):
+        o = objs.Objects(i)
+        items = {}
+        for j in range(o.ItemsLength()):
+            kv = o.Items(j)
+            if kv.ValueType() == hs.VData.StringValue:
+                v = hs.StringValue()
+                v.Init(kv.Value().Bytes, kv.Value().Pos)
+                items[kv.Key().decode()] = v.Value().decode()
+            else:
+                items[kv.Key().decode()] = None
+        out.append({"type": names.get(o.DataType(), str(o.DataType())), "items": items,
+                    "begin": o.BeginOffset(), "end": o.EndOffset()})
+    return out
+
+
+def pack_container(graph, tokenizer_json, stop_id, dest, work):
+    """`graph` (a Whisper `.tflite`), its metadata and `tokenizer_json` into `dest`."""
+    from litert_lm_builder import litertlm_builder as lb
+    from litert_lm_builder.runtime.proto import speech2text_metadata_pb2 as pb
+    metadata = pb.Speech2TextMetadata()
+    metadata.asr_model_type.whisper.SetInParent()
+    metadata.decode_stop_token_id = int(stop_id)
+    os.makedirs(work, exist_ok=True)
+    path = os.path.join(work, "speech2text_metadata.pb")
+    with open(path, "wb") as f:
+        f.write(metadata.SerializeToString())
+    builder = lb.LitertLmFileBuilder()
+    builder.add_speech2text_metadata(path)
+    builder.add_hf_tokenizer(tokenizer_json)
+    builder.add_tflite_model(graph, pb.Speech2TextMetadata.TF_LITE_ENCODER_DECODER)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as f:
+        builder.build(f, weights_in_model_graph=True)
+
+
+def read_container(dest, graph=None, tokenizer_json=None):
+    """What `dest` holds, read back: its sections, its metadata's fields, and whether its graph
+    and tokenizer are `graph`'s and `tokenizer_json`'s bytes."""
+    import hashlib, zlib
+    from litert_lm_builder.runtime.proto import speech2text_metadata_pb2 as pb
+    data = open(dest, "rb").read()
+    secs = container_sections(data)
+    out = {"bytes": len(data), "sections": [{"type": x["type"], "items": x["items"],
+                                             "bytes": x["end"] - x["begin"]} for x in secs]}
+    for x in secs:
+        body = data[x["begin"]:x["end"]]
+        if x["type"] == "TFLiteModel":
+            out["graph_sha256"] = hashlib.sha256(body).hexdigest()
+            if graph is not None:
+                out["graph_same"] = body == open(graph, "rb").read()
+        elif x["type"] == "HF_Tokenizer_Zlib":
+            raw = zlib.decompress(body[8:])
+            out["tokenizer_size_matches"] = int.from_bytes(body[:8], "little") == len(raw)
+            if tokenizer_json is not None:
+                out["tokenizer_same"] = raw == open(tokenizer_json, "rb").read()
+        elif x["type"] == "Speech2TextMetadataProto":
+            m = pb.Speech2TextMetadata.FromString(body)
+            fields = {}
+            for field, value in m.ListFields():
+                if field.name == "asr_model_type":
+                    fields[field.name] = value.WhichOneof("model_type")
+                elif (field.is_repeated if hasattr(field, "is_repeated")
+                      else field.label == field.LABEL_REPEATED):
+                    fields[field.name] = list(value)
+                elif field.message_type is not None:
+                    fields[field.name] = sorted(f.name for f, _ in value.ListFields())
+                else:
+                    fields[field.name] = value
+            out["metadata"] = fields
+    return out
+
+
+def graph_of(dest, path):
+    """The container's graph section written to `path`, as the app copies it out to run."""
+    data = open(dest, "rb").read()
+    (x,) = [s for s in container_sections(data) if s["type"] == "TFLiteModel"]
+    with open(path, "wb") as f:
+        f.write(data[x["begin"]:x["end"]])
+    return path
+'''
+
+
 _EXPORT_SOURCE: Final = (
     r"""
 import json, os, shutil, sys, time
@@ -1096,6 +1212,7 @@ NEG = -1e9
 """
     + stt_dataset.CLIP_SOURCE
     + TUNE_SOURCE
+    + CONTAINER_SOURCE
     + r'''
 
 def write(path, record):
@@ -1344,6 +1461,13 @@ def main():
             "prompt_argmax_same": bool((file_logits[0, : len(prompt)].argmax(-1)
                                         == probe["logits"].argmax(-1)).all()),
         }
+        out["stage"] = "pack %s" % name
+        write(result_path, out)
+        pack_container(dest, spec["tokenizer_json"], tok.convert_tokens_to_ids(END_TOKEN),
+                       entry["container"], str(work / name))
+        files[name]["container"] = read_container(entry["container"], dest,
+                                                  spec["tokenizer_json"])
+        files[name]["container"]["stop_token_id"] = tok.convert_tokens_to_ids(END_TOKEN)
         out["files"] = files
         write(result_path, out)
     out["stage"] = "done"
@@ -1512,7 +1636,8 @@ def _run(
         {
             "precision": p,
             "rules": precision_rules(p, tuned=bool(calibration)),
-            "path": str(staging / p / FILE_NAME),
+            "path": str(work / p / GRAPH_NAME),
+            "container": str(staging / p / FILE_NAME),
         }
         for p in request.precisions
     ]
@@ -1526,6 +1651,11 @@ def _run(
         "tuning": tuning,
         "work_dir": str(work),
         "save_checkpoint": str(work / "checkpoint") if not Path(checkpoint).is_dir() else None,
+        # The tokenizer the folder carries (`CARRIED`) is the one the container packs.
+        "tokenizer_json": str(
+            (Path(checkpoint) if Path(checkpoint).is_dir() else work / "checkpoint")
+            / "tokenizer.json"
+        ),
         "result_out": str(staging / RESULT_NAME),
     }
     cache = int4_cache(result.checkpoint_sha256, calibration, tuning, result.language)
@@ -1625,6 +1755,7 @@ def _run(
     for precision in request.precisions:
         entry = written.get(precision) or {}
         _add(result, events, _signature_check(precision, entry))
+        _add(result, events, _container_check(precision, entry.get("container")))
     fp32 = written.get("fp32")
     if fp32 is not None:
         diff = float(fp32.get("logits_max_abs", float("inf")))
@@ -1698,6 +1829,63 @@ def tuning_spec(
         "choose": [_clip_spec(c) for c in choose],
         "qat": dict(QAT),
     }
+
+
+def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
+    """The precision's `.litertlm`, read back by the script (`read_container`), against what it
+    must hold and what the app's container check refuses: one graph section of type
+    `tf_lite_encoder_decoder` with its weights in it and no NPU target, holding the bare
+    file's bytes; one metadata section of at most `METADATA_LIMIT` bytes, naming Whisper and the
+    tokenizer's stop token and nothing the app computes itself; the folder's tokenizer."""
+    name = CONTAINER_CHECK.format(precision=precision)
+    if not found:
+        return Check.failed(name, "the script reports no container for this precision")
+    secs = found.get("sections") or []
+    kinds = [x.get("type") for x in secs]
+    problems = []
+    for kind in ("TFLiteModel", "Speech2TextMetadataProto", "HF_Tokenizer_Zlib"):
+        if kinds.count(kind) != 1:
+            problems.append(f"{kinds.count(kind)} {kind} sections, where it takes one")
+    others = sorted(
+        {k for k in kinds} - {"TFLiteModel", "Speech2TextMetadataProto", "HF_Tokenizer_Zlib"}
+    )
+    if others:
+        problems.append("sections the app does not read: " + ", ".join(str(k) for k in others))
+    for x in secs:
+        items = x.get("items") or {}
+        if x.get("type") == "TFLiteModel":
+            if items.get("model_type") != "tf_lite_encoder_decoder":
+                problems.append(f"the graph section's model type is {items.get('model_type')!r}")
+            if items.get("backend_constraint"):
+                problems.append(f"the graph is bound to {items.get('backend_constraint')!r}")
+        if x.get("type") == "Speech2TextMetadataProto" and (x.get("bytes") or 0) > METADATA_LIMIT:
+            problems.append(f"the metadata is {x.get('bytes')} bytes, over {METADATA_LIMIT}")
+    if found.get("graph_same") is not True:
+        problems.append("the graph section is not the file the export wrote")
+    if found.get("tokenizer_same") is not True or found.get("tokenizer_size_matches") is not True:
+        problems.append("the tokenizer section is not the folder's tokenizer.json")
+    metadata = dict(found.get("metadata") or {})
+    if metadata.pop("asr_model_type", None) != "whisper":
+        problems.append("the metadata does not name Whisper")
+    stop = metadata.pop("decode_stop_token_id", None)
+    if stop != found.get("stop_token_id"):
+        problems.append(
+            f"the metadata stops at {stop}, the tokenizer at " f"{found.get('stop_token_id')}"
+        )
+    if metadata:
+        problems.append("the metadata sets " + ", ".join(sorted(metadata)))
+    if problems:
+        return Check.failed(
+            name,
+            "the container is not the one the app reads: " + "; ".join(problems),
+            observed=dict(found),
+        )
+    return Check.passed(
+        name,
+        f"one graph section ({found.get('graph_sha256', '')[:12]}, the file the export wrote), "
+        f"Whisper metadata with stop token {stop}, the folder's tokenizer",
+        observed=dict(found),
+    )
 
 
 def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
@@ -1879,6 +2067,9 @@ def _install(
             "path": str(path),
             "bytes": path.stat().st_size,
             "sha256": stt_dataset.sha256_file(path),
+            "graph_sha256": ((result.script.get("files") or {}).get(precision) or {})
+            .get("container", {})
+            .get("graph_sha256"),
             "recipe": recipe_name(
                 precision, tuned=bool((result.calibration or {}).get("clips")), fp16_table=table
             ),
@@ -1892,7 +2083,7 @@ def _install(
         events,
         Check.passed(
             FOLDER_CHECK,
-            f"{len(request.precisions)} folders in {request.output_dir}, each a model.tflite with "
-            "the checkpoint's tokenizer",
+            f"{len(request.precisions)} folders in {request.output_dir}, each a {FILE_NAME} "
+            "with the checkpoint's tokenizer beside it",
         ),
     )

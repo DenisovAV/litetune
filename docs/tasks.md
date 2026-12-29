@@ -768,8 +768,9 @@ Before you start:
   moved into place; `tuned/litetune.json` records the run and `tuned/tune.json` is the report.
   `convert` and `verify` take `tuned` itself.
 
-`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.tflite`
-beside the checkpoint's tokenizer and processor files, what the app is given
+`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.litertlm`
+(the graph, its speech-to-text metadata and the tokenizer) beside the checkpoint's tokenizer and
+processor files, what the app is given
 ([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)). `convert onnx` writes
 `onnx/<provider>-<precision>/` for `cpu`, `cuda` and `webgpu`.
 
