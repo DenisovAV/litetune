@@ -1477,7 +1477,10 @@ CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise. `convert.json
 under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
 with the reason for one that left the weights as they were (too few clips, no lower KL, too
 small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and
-the check says so. The export runs in
+the check says so. A local checkpoint is trained once for both formats: the trained integers,
+scales and biases go to `stt-int4/` under `LITETUNE_CACHE_DIR`, keyed by the checkpoint, the
+clips and the settings, and a later `convert litertlm` or `convert onnx` of it reads them, trains
+nothing, and its int4 check says so. The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
 and `--no-provision`; every other `convert litertlm` flag is refused by name.
@@ -1490,9 +1493,9 @@ decodes with the app's policy. The builder writes the token table twice, for the
 lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
 makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
 one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
-int4 is trained and tuned the same way (above), in a run of its own on the clips of the split
-`tune` recorded, and written over the builder's `MatMulNBits` nodes of the decoder, of the cross-attention keys and
-values and of the output projection, int4 in blocks of 32, over the encoder of the builder's int8
+int4 holds the weights QAT and the tuning made (above), the LiteRT int4 file's when that
+convert ran first on the same checkpoint and clips, written over the builder's `MatMulNBits`
+nodes of the decoder, of the cross-attention keys and values and of the output projection, int4 in blocks of 32, over the encoder of the builder's int8
 build; the LayerNorms moved into those weights are set to identity. `convert.json` records each
 folder's rewrite under `graphs` and the tuning under `int4`, and the int4 check reads every
 written weight back from the saved graph. In every int8 and int4 folder the encoder's packed

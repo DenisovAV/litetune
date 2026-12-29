@@ -281,6 +281,67 @@ def test_tuned_grids_runs_qat_then_the_tuning_and_leaves_the_model_on_the_cpu(
     assert dec.d.embed_tokens.weight is dec.proj.weight
 
 
+def test_a_second_convert_reads_the_first_ones_int4_weights_and_trains_nothing(
+    script, core, tmp_path
+):
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[2, 1e-3]],
+        "check_every": 1,
+        "min_gain": 0.0,
+        "fit": clips[:8],
+        "choose": clips[8:],
+        "qat": QAT,
+    }
+    cache = str(tmp_path / "cache" / "key")
+
+    def run(seen):
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        return script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: seen.append(key), cache,
+        )  # fmt: skip
+
+    _, int4, grids, found = run([])
+    assert found["cache"] == {"written": cache}
+    biases = {n: m.bias.detach().clone() for n, m in int4.items() if m.bias is not None}
+
+    def untrained(*args, **kwargs):
+        raise AssertionError("the second convert trained")
+
+    script["qat_int4"] = script["tune_int4"] = untrained
+    seen: list[str] = []
+    _, int4_again, grids_again, found_again = run(seen)
+    assert found_again["cache"] == {"read": cache}
+    assert found_again["qat"] == found["qat"] and found_again["tuning"] == found["tuning"]
+    assert seen == ["qat", "tuning"]
+    assert sorted(grids_again) == sorted(grids)
+    for n, (q, s) in grids.items():
+        np.testing.assert_array_equal(grids_again[n][0], q)
+        np.testing.assert_array_equal(grids_again[n][1], s)
+    # The trained biases are the model's again; the fresh model's own were others.
+    assert biases
+    for n, b in biases.items():
+        torch.testing.assert_close(int4_again[n].bias, b, rtol=0, atol=0)
+
+
+def test_a_cache_another_convert_wrote_first_is_kept(script, tmp_path):
+    folder = tmp_path / "cache" / "key"
+    grid = {"w": (np.zeros((2, 32), np.int8), np.ones((2, 1), np.float32))}
+    script["write_int4_cache"](str(folder), grid, {}, {"qat": {"first": True}})
+    other = {"w": (np.ones((2, 32), np.int8), np.ones((2, 1), np.float32))}
+    script["write_int4_cache"](str(folder), other, {}, {"qat": {"first": False}})
+    grids, biases, found = script["read_int4_cache"](str(folder))
+    assert found == {"qat": {"first": True}} and biases == {}
+    np.testing.assert_array_equal(grids["w"][0], grid["w"][0])
+    assert [p.name for p in folder.parent.iterdir()] == ["key"]  # no half-written folder left
+
+
 @pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "int8_rows"])
 def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_path, identity):
     # QAT's KL is measured through the weights' int4 grid, the int8 inputs and the encoder's int8

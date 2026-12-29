@@ -51,6 +51,7 @@ from litetune.stt_litert import (
     _clip_spec,
     _filled,
     environment_check,
+    int4_cache,
     tune_record,
     tuning_clips,
     tuning_spec,
@@ -240,7 +241,7 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
 
     linears, int4, grids, found = tuned_grids(
         torch, core, enc, dec, processor, processor.tokenizer, spec["calibration"],
-        spec["tuning"], spec["language"], progress)
+        spec["tuning"], spec["language"], progress, spec.get("int4_cache"))
     info.update(found)
     biases = {n: linears[n].bias.detach().float().numpy() for n in int4
               if linears[n].bias is not None}
@@ -538,6 +539,7 @@ def _run(
         }
         for p, r in request.variants
     ]
+    tuning = tuning_spec(fit, choose)
     spec = {
         "model": checkpoint,
         "revision": revision,
@@ -548,8 +550,10 @@ def _run(
         "save_checkpoint": str(staging / "_checkpoint"),
         "result_out": str(staging / RESULT_NAME),
         "calibration": [_clip_spec(c) for c in calibration],
-        "tuning": tuning_spec(fit, choose),
+        "tuning": tuning,
     }
+    cache = int4_cache(result.checkpoint_sha256, calibration, tuning, result.language)
+    spec["int4_cache"] = str(cache) if cache and calibration else None
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
     (staging / SCRIPT_NAME).write_text(_ONNX_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
@@ -815,6 +819,8 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
             f"; tuned, held-back KL {tuning.get('kl_before', float('nan')):.4g} -> "
             f"{tuning.get('kl_kept', float('nan')):.4g}"
         )
+    if (qat.get("trained") or tuning.get("tuned")) and (info.get("cache") or {}).get("read"):
+        detail += "; trained by an earlier convert of this checkpoint and read back here"
     passed = Check.passed(check, detail, observed=dict(written))
     caveats = []
     if not qat.get("trained"):

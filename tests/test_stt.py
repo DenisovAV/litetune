@@ -1775,6 +1775,15 @@ def test_a_trained_int4_file_names_qats_clips_and_kl():
     check = stt_litert._int4_check(int4_info())
     assert "QAT trained on 4 clips (held-back KL 0.05 -> 0.0125)" in check.detail
     assert "the tuning moved (held-back KL 0.02 -> 0.015)" in check.detail
+    assert "earlier convert" not in check.detail
+
+
+def test_an_int4_file_trained_by_an_earlier_convert_says_so():
+    read = stt_litert._int4_check({**int4_info(), "cache": {"read": "/c/k"}})
+    assert read.detail.endswith(
+        "; trained by an earlier convert of this checkpoint and read back here"
+    )
+    assert "QAT trained on 4 clips" in read.detail
 
 
 @pytest.mark.parametrize(

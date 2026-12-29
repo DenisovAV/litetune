@@ -197,6 +197,12 @@ share one.
   script itself, the stage environment's pins, and the host) decodes those ids instead of
   generating again, notes it, and records it as `generations_reused` in the backend's manifest.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
+  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, one folder per key: the first
+  `convert litertlm` or `convert onnx` at int4 writes them, and a later one with the same key
+  (the checkpoint's weights and `config.json`, the training clips' contents and transcripts,
+  the clips that choose the step and fit the tuning, the settings, the language, the training
+  script, litetune's version) reads them and trains nothing; its `int4.cache` in `convert.json`
+  says which. A Hub id is not cached. Delete the folder to train again.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the

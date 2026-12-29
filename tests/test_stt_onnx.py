@@ -297,6 +297,16 @@ def test_a_folder_whose_table_was_not_shared_is_not_kept(toolchain, tmp_path, gr
     )
 
 
+def test_a_folder_trained_by_an_earlier_convert_says_so():
+    graph = {"int4": {"written": [f"w{i}" for i in range(3)], "read_back_max_abs": 0.0}}
+    info = {"weights": 3, "qat": test_stt.TRAINED, "tuning": test_stt.TUNED}
+    fresh = stt_onnx._int4_check("cpu-int4", graph, info)
+    read = stt_onnx._int4_check("cpu-int4", graph, {**info, "cache": {"read": "/c/k"}})
+    assert read.detail == (
+        fresh.detail + "; trained by an earlier convert of this checkpoint and read back here"
+    )
+
+
 def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     result = _tuned_cpu(toolchain, tmp_path)
     assert result.outcome is Outcome.PASSED, result.as_dict()
@@ -316,6 +326,11 @@ def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     train, fit, choose = stt_litert.tuning_clips(tmp_path / "prep" / "split.json")
     assert [c["audio"] for c in spec["calibration"]] == [str(c.audio) for c in train]
     assert spec["tuning"] == stt_litert.tuning_spec(fit, choose)
+    # The folder convert litertlm keys the same checkpoint and clips by: one training for both.
+    assert result.checkpoint_sha256
+    assert spec["int4_cache"] == str(
+        stt_litert.int4_cache(result.checkpoint_sha256, train, spec["tuning"], result.language)
+    )
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["calibration"]["clips"] == len(spec["calibration"])
     assert record["int4"]["weights"] == test_stt.ONNX_TUNED_WEIGHTS

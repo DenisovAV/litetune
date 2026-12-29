@@ -414,6 +414,41 @@ def test_calibration_data_given_is_what_qat_reads(toolchain, tmp_path):
     # One clip: QAT trains on it and the tuning fits on it; none is left to choose by.
     assert [c["completion"] for c in spec["tuning"]["fit"]] == ["habari"]
     assert spec["tuning"]["choose"] == []
+    # A Hub id has no local weights to key a shared training by: this convert trains its own.
+    assert result.checkpoint_sha256 is None and spec["int4_cache"] is None
+
+
+def _key_parts(tmp_path: Path) -> tuple[dict[str, str], list[Any], dict[str, Any]]:
+    train, fit, choose = stt_litert.tuning_clips(_split(tmp_path, 12))
+    return {"model.safetensors": "a" * 64}, train, stt_litert.tuning_spec(fit, choose)
+
+
+def test_the_int4_cache_is_keyed_by_checkpoint_clips_settings_and_version(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    digests, train, tuning = _key_parts(tmp_path)
+    key = stt_litert.int4_cache(digests, train, tuning, "sw")
+    assert key is not None and key.parent == stt_litert.envs.litetune_cache_root() / "stt-int4"
+    # The same inputs, the same folder: the clips' paths are not part of it.
+    moved = [dataclasses.replace(c, audio=Path("elsewhere") / c.audio.name) for c in train]
+    assert stt_litert.int4_cache(digests, moved, tuning, "sw") == key
+    others = [
+        stt_litert.int4_cache({"model.safetensors": "b" * 64}, train, tuning, "sw"),
+        stt_litert.int4_cache(digests, train[1:], tuning, "sw"),
+        stt_litert.int4_cache(digests, train, {**tuning, "qat": {**tuning["qat"], "lr": 1}}, "sw"),
+        stt_litert.int4_cache(digests, train, {**tuning, "choose": tuning["choose"][1:]}, "sw"),
+        stt_litert.int4_cache(digests, train, tuning, "en"),
+    ]
+    monkeypatch.setattr(stt_litert, "__version__", "0.0.0")
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw"))
+    monkeypatch.setattr(stt_litert, "__version__", stt_litert.__version__)
+    monkeypatch.setattr(stt_litert, "TUNE_SOURCE", stt_litert.TUNE_SOURCE + "\n")
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw"))
+    assert key not in others and len(set(others)) == len(others)
+
+
+def test_a_checkpoint_with_no_local_weights_has_no_int4_cache(tmp_path):
+    _, train, tuning = _key_parts(tmp_path)
+    assert stt_litert.int4_cache(None, train, tuning, "sw") is None
 
 
 # --- the environment ----------------------------------------------------------------------------

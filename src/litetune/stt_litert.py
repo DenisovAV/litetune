@@ -51,6 +51,7 @@ for, each file's sha256 and the rules it was quantized with.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import logging
 import math
@@ -181,6 +182,8 @@ TUNING: Final[Mapping[str, Any]] = {
 # training stops after `patience` checks without a lower one, or after `epochs` passes over the
 # clips. At most `max_train_rows` clips are trained on: QAT holds two encoder states of every one in
 # memory (2 x 1500 positions x the model's width at float16, 4.6 MB a clip for small).
+# Under `envs.litetune_cache_root()`: one folder per checkpoint and training (`int4_cache`).
+INT4_CACHE_DIR: Final = "stt-int4"
 QAT: Final[Mapping[str, Any]] = {
     "lr": 1e-5,
     "batch": 8,
@@ -988,18 +991,31 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     return grids_of(), report
 
 
-def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress):
+def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress,
+                cache=None):
     """The int4 grids of the decoder's fully connected weights and the output projection, which
     is the embedding table: the LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on
     `calibration`, the clips to train on, then the tuning (`tune_int4`) on its integers. Returns
     (every linear, the int4 ones, their grids, a report); `progress(key, report)` is called with
-    "qat" and "tuning" as each goes."""
+    "qat" and "tuning" as each goes. With `cache` (`int4_cache`, a folder), an earlier convert's
+    grids, biases and report are read from it when it holds them, and nothing trains; otherwise
+    they are written there."""
     import copy
 
     fold_norms(torch, enc, dec)
-    teacher = copy.deepcopy(dec).eval()
     linears = all_linears(torch, enc, dec)
     int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
+    hit = read_int4_cache(cache) if cache else None
+    if hit is not None:
+        grids, biases, found = hit
+        with torch.no_grad():
+            for n, b in biases.items():
+                int4[n].bias.copy_(torch.from_numpy(b))
+        found["cache"] = {"read": cache}
+        progress("qat", found["qat"])
+        progress("tuning", found["tuning"])
+        return linears, int4, grids, found
+    teacher = copy.deepcopy(dec).eval()
     device = training_device(torch)
     found = {"clips": len(calibration), "device": device}
     for m in (enc, dec, teacher):
@@ -1014,7 +1030,46 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
                                        lambda report: progress("tuning", report))
     for m in (enc, dec):
         m.to("cpu")
+    if cache:
+        biases = {n: m.bias.detach().float().numpy() for n, m in int4.items()
+                  if m.bias is not None}
+        write_int4_cache(cache, grids, biases, found)
+        found["cache"] = {"written": cache}
     return linears, int4, grids, found
+
+
+def read_int4_cache(folder):
+    """(grids, biases, report) an earlier convert wrote (`write_int4_cache`), or None."""
+    import json, os
+    import numpy as np
+    arrays, report = os.path.join(folder, "int4.npz"), os.path.join(folder, "int4.json")
+    if not (os.path.isfile(arrays) and os.path.isfile(report)):
+        return None
+    with open(report) as f:
+        found = json.load(f)
+    with np.load(arrays) as z:
+        grids = {n: (z["q:" + n], z["s:" + n]) for n in found["names"]}
+        biases = {n: z["b:" + n] for n in found["biased"]}
+    return grids, biases, found["report"]
+
+
+def write_int4_cache(folder, grids, biases, found):
+    """The grids, the int4 layers' biases and the report, into `folder`, whole or not at all."""
+    import json, os, shutil, tempfile
+    import numpy as np
+    parent = os.path.dirname(folder)
+    os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=parent, prefix=".writing-")
+    arrays = {**{"q:" + n: q for n, (q, _) in grids.items()},
+              **{"s:" + n: np.asarray(s, np.float32) for n, (_, s) in grids.items()},
+              **{"b:" + n: np.asarray(b, np.float32) for n, b in biases.items()}}
+    np.savez(os.path.join(tmp, "int4.npz"), **arrays)
+    with open(os.path.join(tmp, "int4.json"), "w") as f:
+        json.dump({"names": sorted(grids), "biased": sorted(biases), "report": found}, f)
+    try:
+        os.rename(tmp, folder)
+    except OSError:  # another convert wrote it first: theirs stays
+        shutil.rmtree(tmp, ignore_errors=True)
 
 '''
 
@@ -1243,7 +1298,7 @@ def main():
                 write(result_path, out)
                 linears, int4, grids, found = tuned_grids(
                     torch, core, enc, dec, processor, tok, spec["calibration"], spec["tuning"],
-                    spec["language"], progress)
+                    spec["language"], progress, spec.get("int4_cache"))
                 info.update(found)
                 out["stage"] = "quantize int4"
                 on_grid = write_grids(torch, core, int4, grids)
@@ -1461,17 +1516,20 @@ def _run(
         }
         for p in request.precisions
     ]
+    tuning = tuning_spec(fit, choose)
     spec = {
         "model": checkpoint,
         "revision": revision,
         "language": result.language,
         "precisions": entries,
         "calibration": [_clip_spec(c) for c in calibration],
-        "tuning": tuning_spec(fit, choose),
+        "tuning": tuning,
         "work_dir": str(work),
         "save_checkpoint": str(work / "checkpoint") if not Path(checkpoint).is_dir() else None,
         "result_out": str(staging / RESULT_NAME),
     }
+    cache = int4_cache(result.checkpoint_sha256, calibration, tuning, result.language)
+    spec["int4_cache"] = str(cache) if cache and calibration else None
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
     events.note(f"exporting {checkpoint} at {', '.join(request.precisions)}")
@@ -1598,6 +1656,37 @@ def _clip_spec(clip: stt_dataset.Clip) -> dict[str, Any]:
     }
 
 
+def int4_cache(
+    digests: Mapping[str, str] | None,
+    calibration: Sequence[stt_dataset.Clip],
+    tuning: Mapping[str, Any],
+    language: str,
+) -> Path | None:
+    """The folder of this checkpoint's trained int4 weights (`tuned_grids`), shared by `convert
+    litertlm` and `convert onnx`: whichever runs first trains and writes it, the other reads it
+    and trains nothing, so both formats hold the same int4 weights. Keyed by the checkpoint's
+    digests, the recipe, litetune's version, the training script, the language, the clips (by
+    content) and the settings. None for a checkpoint with no local weights to key by."""
+    if not digests:
+        return None
+    clips = lambda cs: [[c["sha256"], c["completion"], c["language"]] for c in cs]  # noqa: E731
+    key = {
+        "litetune": __version__,
+        "recipe": "int4",
+        "checkpoint": dict(sorted(digests.items())),
+        "script": hashlib.sha256(TUNE_SOURCE.encode()).hexdigest(),
+        "language": language,
+        "train": [[c.sha256, c.text, c.language] for c in calibration],
+        "tuning": {
+            **{k: v for k, v in tuning.items() if k not in ("fit", "choose")},
+            "fit": clips(tuning.get("fit", [])),
+            "choose": clips(tuning.get("choose", [])),
+        },
+    }
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    return envs.litetune_cache_root() / INT4_CACHE_DIR / digest[:40]
+
+
 def tuning_spec(
     fit: Sequence[stt_dataset.Clip], choose: Sequence[stt_dataset.Clip]
 ) -> dict[str, Any]:
@@ -1718,11 +1807,16 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
             f"{tuning.get('kl_kept', float('nan')):.4g})"
         )
     how = " and ".join(steps) if steps else "the float weights rounded to the grid"
+    once = (
+        "; trained by an earlier convert of this checkpoint and read back here"
+        if steps and (info.get("cache") or {}).get("read")
+        else ""
+    )
     check = Check.passed(
         INT4_CHECK,
         f"every one of the {match.get('pairs')} int4 fully connected weights in the file equals "
         f"the one {how} gave; the embedding table is the output projection's int4 tensor, and "
-        f"the {info.get('int8_found')} of the encoder are int8",
+        f"the {info.get('int8_found')} of the encoder are int8{once}",
         observed=dict(info),
     )
     caveats = []
