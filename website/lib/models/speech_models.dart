@@ -63,15 +63,15 @@ class SpeechModels extends StatelessComponent {
 
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =
-      'a speech-to-text model, tuned by litetune with LoRA '
-      'on the Swahili clips of FLEURS (google/fleurs, sw_ke), Google\'s set of '
-      'read speech in 102 languages. It reads a clip of up to 30 '
-      'seconds and writes what it says. litetune converts it into LiteRT '
-      "files in the two-signature layout flutter_edge_ai_speech's Whisper "
-      'profile runs, at fp32, fp16 (fp16 weights, int8 embedding table), int8 and '
-      'int4, and into onnxruntime-genai folders '
-      'for the CPU, CUDA and WebGPU, and compares each with the tuned '
-      'checkpoint on word error rate.';
+      'a speech-to-text model: it reads a clip of up to 30 seconds and writes '
+      'what it says. litetune converts it into LiteRT files in the '
+      "two-signature layout flutter_edge_ai_speech's Whisper profile runs, at "
+      'fp32, fp16 (fp16 weights, int8 embedding table), int8 and int4, and '
+      'into onnxruntime-genai folders for the CPU, CUDA and WebGPU. To measure '
+      'what conversion costs, litetune tuned it with LoRA on the Swahili clips '
+      "of FLEURS (google/fleurs, sw_ke), Google's set of read speech in 102 "
+      'languages, and compares each file with the tuned checkpoint on word '
+      'error rate.';
 
   static const _section = 'speech-to-text-whisper-on-fleurs-swahili';
   static const _cpu = 'whisper-conversion-cost-on-the-cpu';
