@@ -1928,6 +1928,7 @@ def test_the_litert_candidate_on_the_gpu_takes_float32_and_shares_constants_by_i
 
 def test_the_litert_candidate_reports_a_graph_the_gpu_did_not_take(tmp_path, monkeypatch):
     seen = _pi05_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     served = pi05_graphs(tmp_path, interface_block(RAW, SIGNATURES), "gpu")
     assert isinstance(served, dict)
     ns = _namespace(OFFLINE_SCRIPT)
@@ -1960,6 +1961,7 @@ def _observations(n: int) -> list[Any]:
 
 def test_the_litert_graphs_run_stage_by_stage_as_they_run_together(tmp_path, monkeypatch, capsys):
     seen = _pi05_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     served = pi05_graphs(tmp_path, interface_block(RAW, SIGNATURES), "gpu")
     assert isinstance(served, dict)
     ns = _namespace(OFFLINE_SCRIPT)
@@ -2012,6 +2014,7 @@ def test_the_litert_graphs_run_stage_by_stage_as_they_run_together(tmp_path, mon
 
 def test_an_observation_the_export_refuses_is_refused_before_a_graph_opens(tmp_path, monkeypatch):
     seen = _pi05_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     served = pi05_graphs(tmp_path, interface_block(RAW, SIGNATURES), "gpu")
     assert isinstance(served, dict)
     ns = _namespace(OFFLINE_SCRIPT)
@@ -2081,7 +2084,26 @@ def test_the_closed_loop_plans_each_child_from_the_policys_parameters(tmp_path):
     assert sim.specs and all(s["groot_memory"] == want for s in sim.specs)
 
 
-def _sparse_policy(path: Path, shapes: dict[str, list[int]]) -> Path:
+def _sizes(monkeypatch) -> dict[Path, int]:
+    """Sizes `Path.stat` reports for files written without their bytes. A truncated file holds
+    no blocks on macOS and Linux, but NTFS allocates all of it, and these files are the size of
+    π0.5's graphs."""
+    sizes: dict[Path, int] = {}
+    real = Path.stat
+
+    def stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real(self, *args, **kwargs)
+        if self not in sizes:
+            return st
+        fields = list(st)
+        fields[6] = sizes[self]  # st_size
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    return sizes
+
+
+def _sparse_policy(sizes: dict[Path, int], path: Path, shapes: dict[str, list[int]]) -> Path:
     header: dict[str, Any] = {}
     offset = 0
     for name, shape in shapes.items():
@@ -2089,15 +2111,14 @@ def _sparse_policy(path: Path, shapes: dict[str, list[int]]) -> Path:
         header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + size]}
         offset += size
     text = json.dumps(header).encode()
-    with path.open("wb") as f:
-        f.write(len(text).to_bytes(8, "little") + text)
-        f.truncate(8 + len(text) + offset)
+    path.write_bytes(len(text).to_bytes(8, "little") + text)
+    sizes[path] = 8 + len(text) + offset
     return path
 
 
-def _sparse(path: Path, size: int) -> None:
-    with path.open("wb") as f:
-        f.truncate(size)
+def _sparse(sizes: dict[Path, int], path: Path, size: int) -> None:
+    path.write_bytes(b"")
+    sizes[path] = size
 
 
 @pytest.mark.parametrize(
@@ -2113,27 +2134,29 @@ def _sparse(path: Path, size: int) -> None:
         ({"step.onnx": 1_000, "step.onnx.data": 12_978_468_452}, 27.60e9),
     ],
 )
-def test_a_pi05_childs_plan_covers_the_measured_peaks(tmp_path, files, peak):
+def test_a_pi05_childs_plan_covers_the_measured_peaks(tmp_path, monkeypatch, files, peak):
+    sizes = _sizes(monkeypatch)
     rest = 3_616_757_520 - 257_152 * 2_048
     weights = _sparse_policy(
-        tmp_path / "model.safetensors", {"model.rest": [rest], LM_HEAD: [257_152, 2_048]}
+        sizes, tmp_path / "model.safetensors", {"model.rest": [rest], LM_HEAD: [257_152, 2_048]}
     )
     assert vla_pi05_verify.policy_parameters(weights) == 4_143_404_816
     folder = tmp_path / "folder"
     folder.mkdir()
     for name, size in files.items():
-        _sparse(folder / name, size)
+        _sparse(sizes, folder / name, size)
     plan = vla_pi05_verify.pi05_memory(weights, folder)
     assert plan["gpu"] >= 4_143_404_816 * 4
     assert plan["ram"] >= peak
 
 
-def test_a_gpu_candidate_plans_its_graphs_on_the_gpu(tmp_path):
-    weights = _sparse_policy(tmp_path / "model.safetensors", {"model.rest": [1_000]})
+def test_a_gpu_candidate_plans_its_graphs_on_the_gpu(tmp_path, monkeypatch):
+    sizes = _sizes(monkeypatch)
+    weights = _sparse_policy(sizes, tmp_path / "model.safetensors", {"model.rest": [1_000]})
     folder = tmp_path / "folder"
     folder.mkdir()
-    _sparse(folder / "step.onnx.data", 6_000_000_000)
-    _sparse(folder / "head.tflite", 1_000_000_000)
+    _sparse(sizes, folder / "step.onnx.data", 6_000_000_000)
+    _sparse(sizes, folder / "head.tflite", 1_000_000_000)
     on_cpu = vla_pi05_verify.pi05_memory(weights, folder)
     assert "candidate_gpu" not in on_cpu
     on_gpu = vla_pi05_verify.pi05_memory(weights, folder, on_gpu=True)
@@ -3447,6 +3470,7 @@ def test_each_stage_asks_room_for_the_rest_of_its_observations(tmp_path, monkeyp
     # The first observation's bytes times the ones after it: three observations ask twice what
     # two ask.
     _pi05_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     served = pi05_graphs(tmp_path, interface_block(RAW, SIGNATURES), "gpu")
     assert isinstance(served, dict)
 

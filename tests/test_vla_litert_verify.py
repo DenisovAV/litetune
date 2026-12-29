@@ -499,6 +499,7 @@ def _litert_spec(accelerator: str = "cpu", threads: int | None = 2) -> dict[str,
 def test_the_script_compiles_for_that_accelerator_alone(monkeypatch, accelerator, code):
     np = pytest.importorskip("numpy")
     seen = _litert_modules(monkeypatch, np)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     ns = _candidate_namespace()
     asked: list[str] = []
     ns["no_float_embedding_table"] = lambda path: asked.append(path) or True
