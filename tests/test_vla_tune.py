@@ -803,6 +803,24 @@ def test_a_lora_merge_that_changed_nothing_is_a_failure(toolchain, split, tmp_pa
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
+def test_a_merge_that_lost_the_adapters_update_is_a_failure(toolchain, split, tmp_path):
+    toolchain.adapter_overrides = {
+        "merge": {
+            "compared": 24,
+            "changed_tensors": 24,
+            "max_abs_change": 0.01,
+            "nonfinite_tensors": 0,
+            "lost_tensors": 3,
+            "worst_relative_error": 0.9,
+        }
+    }
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, POLICY_CHECK)
+    assert check.outcome is Outcome.FAILED
+    assert "did not apply the update in 3 tensor(s)" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
 def test_a_merge_with_non_finite_tensors_is_a_failure(toolchain, split, tmp_path):
     toolchain.adapter_overrides = {
         "merge": {
@@ -1206,10 +1224,25 @@ class _Tensor:
     """Just what `merge_change` asks of a torch tensor."""
 
     values: tuple[float, ...]
+    dtype: str = "torch.float32"
 
     @property
     def shape(self) -> tuple[int]:
         return (len(self.values),)
+
+    def _other(self, other: _Tensor | float) -> tuple[float, ...]:
+        if isinstance(other, _Tensor):
+            return other.values
+        return (other,) * len(self.values)
+
+    def __add__(self, other: _Tensor | float) -> _Tensor:
+        return _Tensor(tuple(a + b for a, b in zip(self.values, self._other(other), strict=True)))
+
+    def __mul__(self, other: float) -> _Tensor:
+        return _Tensor(tuple(a * other for a in self.values))
+
+    def __truediv__(self, other: _Tensor) -> _Tensor:
+        return _Tensor(tuple(a / b for a, b in zip(self.values, other.values, strict=True)))
 
     def numel(self) -> int:
         return len(self.values)
@@ -1266,6 +1299,64 @@ def test_the_merge_change_counts_a_nan_merge_as_non_finite_not_unchanged(script)
     after = {"q.weight": _Tensor((math.nan, 2.0)), "v.weight": _Tensor((3.5,))}
     got = script["merge_change"](before, after)
     assert got["nonfinite_tensors"] == 1 and got["changed_tensors"] == 1
+
+
+def test_the_merge_change_counts_an_update_the_merge_rounded_away(script):
+    before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0, 4.0))}
+    expected = {"q.weight": _Tensor((0.5, 0.25)), "v.weight": _Tensor((0.002, 0.001))}
+    # q kept its update; v's float32 weight did not take its update.
+    after = {"q.weight": _Tensor((1.5, 2.25)), "v.weight": _Tensor((3.0, 4.0))}
+    got = script["merge_change"](before, after, expected)
+    assert got["changed_tensors"] == 1 and got["lost_tensors"] == 1
+    assert got["worst_relative_error"] > 1.0 and got["unmatched_tensors"] == 0
+    # Within float32's rounding of base + update, an update is kept, however small it is.
+    eps = script["DTYPE_EPS"]["torch.float32"]
+    near = {**after, "v.weight": _Tensor((3.002 * (1 + eps), 4.001))}
+    assert script["merge_change"](before, near, expected)["lost_tensors"] == 0
+    tiny = {"w.weight": _Tensor((1e-6,))}
+    one = {"w.weight": _Tensor((1.0,))}
+    merged = {"w.weight": _Tensor((1.0 + 1e-6 + 0.4 * eps,))}
+    assert script["merge_change"](one, merged, tiny)["lost_tensors"] == 0
+    beyond = {"w.weight": _Tensor((1.0 + 1e-6 + 8 * eps,))}
+    assert script["merge_change"](one, beyond, tiny)["lost_tensors"] == 1
+
+
+@pytest.mark.parametrize(
+    ("in_file", "loaded"),
+    [
+        # lerobot/pi05_libero_finetuned_v044's keys carry the prefix already.
+        ("model.time_mlp_in.weight", "model.time_mlp_in.weight"),
+        # An OpenPI checkpoint's (lerobot/pi05_base): no prefix, and the older MLP name.
+        ("action_time_mlp_in.weight", "model.time_mlp_in.weight"),
+        ("action_time_mlp_out.bias", "model.time_mlp_out.bias"),
+        (
+            "paligemma_with_expert.gemma_expert.model.layers.0.self_attn.q_proj.weight",
+            "model.paligemma_with_expert.gemma_expert.model.layers.0.self_attn.q_proj.weight",
+        ),
+    ],
+)
+def test_a_pi05_files_key_is_the_name_lerobot_loads_it_under(script, in_file, loaded):
+    assert script["pi05_state_name"](in_file) == loaded
+
+
+def test_the_merge_change_matches_a_zero_update_on_an_unchanged_weight(script):
+    before = {"q.weight": _Tensor((1.0,)), "z.weight": _Tensor((5.0, 6.0))}
+    expected = {"q.weight": _Tensor((0.5,)), "z.weight": _Tensor((0.0, 0.0))}
+    after = {"q.weight": _Tensor((1.5,)), "z.weight": _Tensor((5.0, 6.0))}
+    got = script["merge_change"](before, after, expected)
+    assert got["lost_tensors"] == 0 and got["unmatched_tensors"] == 0
+    assert got["changed_tensors"] == 1
+
+
+def test_the_merge_change_checks_a_bfloat16_weight_within_bfloat16s_rounding(script):
+    # An update below what bfloat16 holds at the weight's size leaves the weight as it was.
+    before = {"v.weight": _Tensor((3.0,), "torch.bfloat16")}
+    expected = {"v.weight": _Tensor((0.002,))}
+    after = {"v.weight": _Tensor((3.0,), "torch.bfloat16")}
+    assert script["merge_change"](before, after, expected)["lost_tensors"] == 0
+    # A dtype the check has no epsilon for leaves the tensor unmatched, not passed.
+    odd = {"v.weight": _Tensor((3.002,), "torch.float8_e4m3fn")}
+    assert script["merge_change"](before, odd, expected)["unmatched_tensors"] == 1
 
 
 # -- check_dataset, against stand-ins for the two LeRobot names it imports ----
@@ -1538,6 +1629,12 @@ def test_the_script_compares_the_widths_with_the_policy_s_own_limits(script, wid
     assert (got is None) if said is None else (said in got and "at most 32" in got)
     # A config that does not say its limit is not given one.
     assert script["width_problem"]({"type": "smolvla"}, {"action": 400}) is None
+
+
+def test_a_pi05_state_wider_than_max_state_dim_is_left_to_the_prompt_length(script):
+    config = {"type": "pi05", "max_state_dim": 32, "max_action_dim": 32}
+    assert script["width_problem"](config, {"observation.state": 40, "action": 7}) is None
+    assert "action is 40 wide" in script["width_problem"](config, {"action": 40})
 
 
 # ---------------------------------------------------------------------------

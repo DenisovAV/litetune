@@ -52,6 +52,8 @@ from litetune import (
     vla_groot_onnx,
     vla_litert,
     vla_npu,
+    vla_pi05,
+    vla_pi05_onnx,
 )
 from litetune.inputs import (
     AUDIO,
@@ -629,8 +631,14 @@ def _embedding(
 
 def _robot(hub_id: str, policy: str, inputs: tuple[Input, ...]) -> Capabilities:
     groot = policy == vla_groot.POLICY_TYPE
-    onnx_recipes = vla_groot_onnx.RECIPES if groot else vla_convert.RECIPES
-    problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot)
+    pi05 = policy == vla_pi05.POLICY_TYPE
+    if groot:
+        onnx_recipes = vla_groot_onnx.RECIPES
+    elif pi05:
+        onnx_recipes = vla_pi05_onnx.RECIPES
+    else:
+        onnx_recipes = vla_convert.RECIPES
+    problem = vla_npu.request_problem(vla_npu.NPU_SOCS, (vla_npu.PRECISION,), groot, pi05)
     npu = (
         _npu(tuple(vla_npu.NPU_SOCS), (vla_npu.PRECISION,))
         if problem is None

@@ -197,6 +197,8 @@ from litetune.vla_groot import DEFAULT_TIMEOUT_S as GROOT_TIMEOUT_S
 from litetune.vla_groot_onnx import DEFAULT_TIMEOUT_S as GROOT_ONNX_TIMEOUT_S
 from litetune.vla_npu import DEFAULT_TIMEOUT_S as VLA_NPU_TIMEOUT_S
 from litetune.vla_npu import NPU_SOCS as VLA_NPU_SOCS
+from litetune.vla_pi05 import DEFAULT_TIMEOUT_S as PI05_TIMEOUT_S
+from litetune.vla_pi05_onnx import DEFAULT_TIMEOUT_S as PI05_ONNX_TIMEOUT_S
 from litetune.vla_verify import OFFLINE_THREADS
 from litetune.vla_verify import SCORER as VLA_SCORER
 from litetune.vla_verify import summarise as summarise_vla_verify
@@ -421,7 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Fine-tune a small language or embedding model, convert it for LiteRT-LM on native "
             "devices -- a whole model or a LoRA file on a shared base -- or for onnxruntime-genai "
             "(onnxruntime for an embedding model), and compare it with the model it came from, "
-            "on CPU, GPU or NPU. A SmolVLA or GR00T N1.7 robot "
+            "on CPU, GPU or NPU. A SmolVLA, GR00T N1.7 or π0.5 robot "
             "policy goes the same way, to LiteRT or ONNX, compared on its actions and in a "
             "simulator, and so does a Whisper (tiny, base or small), compared on word error rate."
         ),
@@ -492,7 +494,8 @@ def _add_verify(sub) -> None:
             "genai_config.json, as `convert onnx` writes): measured through onnxruntime-genai on "
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
-            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA or GR00T N1.7), "
+            "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, GR00T N1.7 or "
+            "π0.5), "
             "scored by action"
         ),
     )
@@ -607,11 +610,13 @@ def _add_verify(sub) -> None:
         help=(
             "backend for the converted model (default cpu). A robot policy's LiteRT file runs "
             "through LiteRT's CompiledModel on the accelerator named, with no CPU fallback, gpu "
-            "in float32; its ONNX folder on the CPU. A folder `convert onnx` wrote runs on "
-            "the provider it was built for: cpu for a cpu-* folder, gpu for a cuda-* or webgpu-* "
-            "one; litetune reads its GPU work from the kernel on macOS and from nvidia-smi on "
-            "Linux, and refuses a WebGPU folder on a Linux host whose Vulkan lists no GPU. The "
-            "rest is about a .litertlm. On gpu litetune passes "
+            "in float32 (a π0.5 policy's on cpu or gpu); its ONNX folder on the "
+            "CPU, a π0.5 one also on gpu, through ONNX Runtime's CUDA provider on Linux and its "
+            "WebGPU plugin elsewhere, with no CPU fallback. A folder `convert onnx` wrote for a "
+            "language model runs on the provider it was built for: cpu for a cpu-* folder, gpu "
+            "for a cuda-* or webgpu-* one; litetune reads its GPU work from the kernel on macOS "
+            "and from nvidia-smi on Linux, and runs a WebGPU folder on Linux where Vulkan lists "
+            "a GPU. The rest is about a .litertlm. On gpu litetune passes "
             "--activation-data-type=fp32 itself (an option upstream calls experimental) and "
             "records what the bundle alone declares, since an app that passes no override gets "
             "that instead. litert-lm reports no device back; litetune reads whether its process "
@@ -900,7 +905,7 @@ def _add_tune(sub) -> None:
             "one dataset; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
-            "or a local GR00T N1.7 policy directory given as --model, with LeRobot's "
+            "or a local GR00T N1.7 or π0.5 policy directory given as --model, with LeRobot's "
             "lerobot-train, full or LoRA (merged). "
             "--data a split.json prepare wrote with a Whisper as --base-model trains that "
             "Whisper on the speech rows, LoRA merged by default. "
@@ -1003,15 +1008,17 @@ def _add_tune(sub) -> None:
         "--learning-rate",
         type=float,
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
-        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7)",
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both)",
     )
     tune.add_argument(
         "--epochs",
         type=float,
         help="default 1; a part of an epoch is rounded up to whole optimiser steps "
-        "(VLA: 20,000 steps; GR00T N1.7: 10,000)",
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000)",
     )
-    tune.add_argument("--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32)")
+    tune.add_argument(
+        "--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64)"
+    )
     tune.add_argument(
         "--micro-batch-size",
         type=int,
@@ -1022,8 +1029,8 @@ def _add_tune(sub) -> None:
     )
     tune.add_argument("--max-seq-length", type=int, help="default 1024")
     tune.add_argument("--seed", type=int, help="default 0")
-    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64)")
-    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64)")
+    tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64; π0.5: 16)")
+    tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64; π0.5: 8)")
     tune.add_argument("--lora-dropout", type=float, help="default 0.05")
     tune.add_argument(
         "--quantized-base",
@@ -1167,12 +1174,14 @@ def _add_convert_onnx(formats) -> None:
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
                 f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
-                f"{GROOT_ONNX_TIMEOUT_S}). When given, it also bounds int4-tuned's GPTQ step and "
-                "its tuning, each; without it they have no time limit. Provisioning an "
+                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}). When given, it "
+                "also bounds int4-tuned's GPTQ step and its tuning, each; without it they have no "
+                "time limit. Provisioning an "
                 f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
                 "do not build the pinned onnx-export environment (vla for a SmolVLA policy, "
-                "vla-groot for a GR00T N1.7 one); use it as it is. Without it the "
-                "first run installs the toolchain, which takes minutes and needs the network",
+                "vla-groot for a GR00T N1.7 one, vla-pi05 for a π0.5 one); use it as it is. "
+                "Without it the first run installs the toolchain, which takes minutes and needs "
+                "the network",
                 "the `metrics.json` a `tune` run wrote: the base model it names is the "
                 "checkpoint's identity, checked against its config.json. Pass `--base-model` "
                 "instead if you did not train here",
@@ -1196,7 +1205,9 @@ def _add_convert_onnx(formats) -> None:
             "ONNX graph per recipe -- fp32, fp16 (float16 weights), int8 (8-bit MatMulNBits "
             "weights, computed in int8 at accuracy_level 4) or int4 (MatMulNBits, by GPTQ on the "
             "split a tune output records) -- into <output-dir>/<recipe>/; a GR00T N1.7 "
-            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step. "
+            "policy's as five graphs per recipe, embed, vision, llm, head_prefix and head_step; a "
+            "π0.5 policy's as four, embed, vision, prefix and step, the denoising loop run by "
+            "the host, its int4 rounded to nearest rather than by GPTQ. "
             "A Whisper's (tiny, base or small) is exported as an encoder and a decoder per "
             "provider and precision, fp32, fp16, int8 or int4, into <output-dir>/<provider>-"
             "<precision>/. "
@@ -1233,9 +1244,9 @@ def _add_convert(sub) -> None:
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
-            "graphs or five ONNX graphs per recipe. So does a Whisper: one LiteRT file with "
-            "two signatures, encode and decode, per precision, or an onnxruntime-genai folder per "
-            "provider and precision."
+            "graphs or five ONNX graphs per recipe, π0.5 as four of either. So does a Whisper: "
+            "one LiteRT file with two signatures, encode and decode, per precision, or an "
+            "onnxruntime-genai folder per provider and precision."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
     no_provision = (
@@ -1255,7 +1266,8 @@ def _add_convert(sub) -> None:
         f"each SoC's compile (default {NPU_TIMEOUT_S}); for an LLM checkpoint it bounds the whole "
         f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
         f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
-        f"policy's export: default {GROOT_TIMEOUT_S}. Provisioning an "
+        f"policy's export: default {GROOT_TIMEOUT_S}; a π0.5 policy's: default "
+        f"{PI05_TIMEOUT_S}. Provisioning an "
         f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1288,7 +1300,8 @@ def _add_convert(sub) -> None:
             "recipe for LiteRT's CompiledModel, model.tflite in <output-dir>/<recipe>/, where "
             "fp16, int8 and int4 stand for the policy path's own recipes (docs/formats.md); a "
             "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
-            "llm.tflite and head.tflite. "
+            "llm.tflite and head.tflite; a π0.5 policy's as embed.tflite, vision.tflite, "
+            "prefix.tflite and head.tflite. "
             "A Whisper's (tiny, base or small) is exported as one LiteRT file with two "
             "signatures, encode and decode, the layout flutter_edge_ai_speech's Whisper profile "
             "runs, per precision, fp32, fp16 (fp16 weights, int8 embedding table), int8 or int4, "
@@ -1426,7 +1439,7 @@ def _add_convert(sub) -> None:
             "nothing, and with fewer than 16 its int4 is rounded to nearest and int4-tuned is "
             "not made. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
-            "adapters are for; without it, rows the model writes itself. VLA policies, for "
+            "adapters are for; without it, rows the model writes itself. A SmolVLA policy, for "
             "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
             "GPTQ calibrates on; by default the split `tune` recorded"
         ),
@@ -3091,6 +3104,26 @@ def _convert_vla_onnx(args: argparse.Namespace) -> int:
         if not _report(grooted.as_dict(), lambda: vla_groot_onnx.summarise(grooted), args.json):
             return EXIT_CODES[Status.ERROR]
         return OUTCOME_EXIT_CODES[grooted.outcome]
+    from litetune import vla_pi05
+
+    if vla_pi05.is_pi05_policy(Path(args.model)):
+        # π0.5: four graphs, the denoising loop on the host, its own environment and report
+        # (`vla_pi05_onnx`).
+        from litetune import vla_pi05_onnx
+
+        prequest = vla_pi05_onnx.Pi05OnnxExportRequest(
+            model=args.model,
+            output_dir=args.output_dir,
+            recipes=tuple(args.recipe or ()),
+            timeout_s=(
+                args.timeout_s if args.timeout_s is not None else vla_pi05_onnx.DEFAULT_TIMEOUT_S
+            ),
+            auto_provision=not args.no_provision,
+        )
+        pied = vla_pi05_onnx.run_pi05_onnx_export(prequest, events=_stream())
+        if not _report(pied.as_dict(), lambda: vla_pi05_onnx.summarise(pied), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[pied.outcome]
     request = vla_convert.VlaOnnxExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -3140,18 +3173,31 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
             "--recipe, --output-dir, --npu, --calibration-data, --timeout-s and --no-provision; "
             "these flags apply to LLM and embedding checkpoints"
         )
-    from litetune import vla_groot
+    from litetune import vla_groot, vla_pi05
 
     groot = vla_groot.is_groot_policy(Path(args.model))
+    pi05 = vla_pi05.is_pi05_policy(Path(args.model))
     if args.npu:
-        return _convert_vla_npu(args, groot)
+        return _convert_vla_npu(args, groot, pi05)
+    if pi05 and args.calibration_data is not None:
+        # Refused rather than ignored: π0.5's int4 is rounded to nearest, GPTQ runs for SmolVLA.
+        raise vla_litert.VlaLitertConvertError(
+            f"--calibration-data: {args.model} is a π0.5 policy, whose int4 weights are rounded "
+            "to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
+        )
     if groot and args.calibration_data is not None:
         # Refused rather than ignored: GR00T's int4 is rounded to nearest, GPTQ runs for SmolVLA.
         raise vla_litert.VlaLitertConvertError(
             f"--calibration-data: {args.model} is a GR00T N1.7 policy, whose int4 weights are "
             "rounded to nearest; GPTQ, which reads it, runs for a SmolVLA policy's int4"
         )
-    default_timeout = vla_groot.DEFAULT_TIMEOUT_S if groot else vla_litert.DEFAULT_TIMEOUT_S
+    default_timeout = (
+        vla_pi05.DEFAULT_TIMEOUT_S
+        if pi05
+        else vla_groot.DEFAULT_TIMEOUT_S
+        if groot
+        else vla_litert.DEFAULT_TIMEOUT_S
+    )
     request = vla_litert.VlaLitertExportRequest(
         model=args.model,
         output_dir=args.output_dir,
@@ -3166,6 +3212,12 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
         if not _report(grooted.as_dict(), lambda: vla_groot.summarise(grooted), args.json):
             return EXIT_CODES[Status.ERROR]
         return OUTCOME_EXIT_CODES[grooted.outcome]
+    if pi05:
+        # π0.5: four graphs, its own environment and report (`vla_pi05`).
+        pied = vla_pi05.run_pi05_litert_export(request, events=_stream())
+        if not _report(pied.as_dict(), lambda: vla_pi05.summarise(pied), args.json):
+            return EXIT_CODES[Status.ERROR]
+        return OUTCOME_EXIT_CODES[pied.outcome]
     result = vla_litert.run_vla_litert_export(request, events=_stream())
     if not _report(result.as_dict(), lambda: vla_litert.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
@@ -3201,7 +3253,7 @@ def _convert_stt_litert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
+def _convert_vla_npu(args: argparse.Namespace, groot: bool, pi05: bool = False) -> int:
     """`convert litertlm --npu` of a VLA policy: the policy compiled per SoC, nothing else."""
     from litetune import vla_npu
 
@@ -3218,6 +3270,7 @@ def _convert_vla_npu(args: argparse.Namespace, groot: bool) -> int:
             timeout_s=args.timeout_s if args.timeout_s is not None else vla_npu.DEFAULT_TIMEOUT_S,
             auto_provision=not args.no_provision,
             groot=groot,
+            pi05=pi05,
         ),
         events=_stream(),
     )

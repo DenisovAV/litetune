@@ -167,7 +167,7 @@ void main() {
       expect(WhyItExists.teaser, contains('25 language models'));
       expect(WhyItExists.teaser, contains('2 embedding models,'));
       expect(WhyItExists.teaser, contains('3 speech-to-text models and'));
-      expect(WhyItExists.teaser, contains('2 robot policies,'));
+      expect(WhyItExists.teaser, contains('3 robot policies,'));
       for (final model in LlmModels.measured) {
         expect(WhyItExists.teaser, isNot(contains(model.name)));
       }

@@ -16,7 +16,7 @@ conversion cost, with an interval, before you ship it.
 | **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a Whisper or a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
 | **Checked on** | CPU, GPU and NPU, against the float model it came from |
 | **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) audio (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B) and video (SmolVLM2-500M), speech to text (Whisper), robot actions |
-| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; Whisper tiny, base and small; robot policies SmolVLA and GR00T N1.7 ([full list][models]) |
+| **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; Whisper tiny, base and small; robot policies SmolVLA, GR00T N1.7 and π0.5 ([full list][models]) |
 | **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
 | **License** | Apache-2.0 |
 
@@ -67,6 +67,7 @@ Where each stage runs:
 | a Whisper: `convert litertlm` | x86_64 only | yes | no | 3.12–3.14; run on 3.12 and 3.13 |
 | a robot policy (SmolVLA): `convert litertlm` | x86_64 only | yes; `--npu QCS8275` no | no | 3.12–3.14 (`--npu QCS8275`: 3.12–3.13); run on 3.12 |
 | a robot policy (GR00T N1.7): `convert litertlm`, `verify` offline | x86_64 only | yes | no | 3.12–3.14; run on 3.12 |
+| a robot policy (π0.5): `tune`, `convert litertlm`, `convert onnx`, `verify` offline | x86_64 (`tune` on CUDA) | `convert`, `verify` | — | 3.12–3.14; run on 3.12 |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline | x86_64; ARM not run (GR00T's `tune`: x86_64 only) | yes; `tune` not run there | not run (GR00T's `tune`: no) | 3.12–3.14; run on 3.12 |
 | a robot policy: `verify` in LIBERO's simulator | x86_64 only | no | no | 3.12–3.13; run on 3.12 |
 
@@ -82,7 +83,7 @@ On Linux some stages need system packages pip cannot install (Debian/Ubuntu name
 | `convert litertlm` or `verify` of a language model's `.litertlm` | `libvulkan1`: `litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and without it every `litert-lm` invocation, `--help` included, dies in under a second |
 | `convert litertlm --npu` for a Qualcomm SoC | `libc++1`, `libatomic1`, and `libvulkan1` for a language model |
 | `prepare` of rows with a video | `ffmpeg` |
-| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's `convert litertlm` | `ffmpeg` |
+| a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's and π0.5's `convert litertlm` | `ffmpeg` |
 | a robot policy: `verify` in LIBERO's simulator | `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0`, `ffmpeg` |
 
 ```bash
@@ -221,23 +222,24 @@ format: [Tool calling through the runtime][tasks/tool-calling-through-the-runtim
 A Whisper writes down speech: what each path takes is under
 [Speech to text: Whisper][models/speech-to-text-whisper]. A robot policy is not a language
 model: what each path takes is under
-[Robot policies: SmolVLA][models/robot-policies-smolvla] and
-[Robot policies: GR00T N1.7][models/robot-policies-gr00t-n17].
+[Robot policies: SmolVLA][models/robot-policies-smolvla],
+[Robot policies: GR00T N1.7][models/robot-policies-gr00t-n17] and
+[Robot policies: π0.5][models/robot-policies-π05].
 
 ## Docs
 
 - [Your data][data]: the row format, what `prepare` checks, and the held-out split
-- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, Whisper, SmolVLA, GR00T N1.7, pictures, audio clips, video
+- [What you start from: models and inputs][models]: language models and what each path accepts, EmbeddingGemma 2, bge-small-en-v1.5, Whisper, SmolVLA, GR00T N1.7, π0.5, pictures, audio clips, video
 - [What the model does][tasks]: how to tune (full, LoRA, QLoRA, a LoRA file), text, structured output (JSON by a schema), tool calling, decisions, speech to text, robot actions
 - [What you ship: formats, delivery, NPU targets][formats]: `.litertlm` and its recipes, the `bundle` step, ONNX folders, LoRA files, NPU files, a SmolVLA policy for a robot board's NPU, Gemma 4 towers, a Whisper's and a robot policy's LiteRT and ONNX files
 - [Load it in your app][apps]: which runtime to choose, a Flutter loading example, Google's LiteRT-LM APIs and the Flutter packages, what the app has to do itself, holding a reply to a schema, decision models, serving a tool-calling model
 - [What verify checks, and what litetune checks for you][verify]: the float model it compares with, which rows were wrong, and what litetune knows that a shell script does not
-- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, Whisper, SmolVLA and GR00T N1.7, what is not built yet
+- [Limitations][limitations]: what is broken, the limits on the numbers, the conditions on a LoRA on a 4-bit base, int4 by GPTQ, Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2, LFM2.5, Whisper, SmolVLA, GR00T N1.7 and π0.5, what is not built yet
 - [Reference][reference]: install in detail, stage environments, where litetune keeps things, runtime versions, device selection, a base held in 4 bits (QLoRA), `--resume`, flags, exit codes
 
 ## Status
 
-> Measured end to end on twenty-five language models and on two embedding models, EmbeddingGemma 2 and bge-small-en-v1.5; three Whispers, tiny, base and small, tuned on FLEURS Swahili and measured by word error rate; two robot policies, SmolVLA and GR00T N1.7, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
+> Measured end to end on twenty-five language models and on two embedding models, EmbeddingGemma 2 and bge-small-en-v1.5; three Whispers, tiny, base and small, tuned on FLEURS Swahili and measured by word error rate; three robot policies, SmolVLA, GR00T N1.7 and π0.5, converted and measured in LIBERO's simulator; all in [MEASUREMENTS.md][measurements];
 > which ones, and the conditions Qwen 3.5, Gemma 4, Nemotron 3.5 Bolt, LFM2 and LFM2.5 carry: [Limitations][limitations/limits-on-the-numbers].
 
 ## Contributing
@@ -285,6 +287,7 @@ Apache 2.0.
 [models/robot-policies-smolvla]: https://litetune.dev/docs/models#robot-policies-smolvla
 [models/speech-to-text-whisper]: https://litetune.dev/docs/models#speech-to-text-whisper
 [models/robot-policies-gr00t-n17]: https://litetune.dev/docs/models#robot-policies-gr00t-n17
+[models/robot-policies-π05]: https://litetune.dev/docs/models#robot-policies-π05
 [reference]: https://litetune.dev/docs/reference
 [reference/exit-codes]: https://litetune.dev/docs/reference#exit-codes
 [reference/install-in-detail]: https://litetune.dev/docs/reference#install-in-detail

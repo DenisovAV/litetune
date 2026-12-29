@@ -7,7 +7,7 @@ calibration and `verify` reports it ungated. Text, structured output and decisio
 calls and Gemma 4 E2B's pictures and audio clips can also ship as a [LoRA file on a
 shared base](formats.md#lora-files-on-one-base). The last two sections are not chat models:
 [speech to text](#speech-to-text-a-whisper), a Whisper that writes down what a clip says, and
-[robot actions](#robot-actions-a-vla-policy), a SmolVLA or GR00T N1.7 policy that turns camera
+[robot actions](#robot-actions-a-vla-policy), a SmolVLA, GR00T N1.7 or π0.5 policy that turns camera
 images, the robot's state and an instruction into actions.
 
 ## How to tune: full, LoRA, QLoRA or a LoRA file
@@ -785,8 +785,9 @@ in every file ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fl
 
 A vision-language-action policy turns camera images, the robot's state and a language
 instruction into a chunk of actions. litetune takes LeRobot's SmolVLA (`lerobot/smolvla_base`,
-or a policy fine-tuned from it such as `lerobot/smolvla_libero`) and LeRobot's GR00T N1.7
-(a local policy directory such as `nvidia/gr00t17-lerobot-libero_spatial-640`) through the same
+or a policy fine-tuned from it such as `lerobot/smolvla_libero`), LeRobot's GR00T N1.7
+(a local policy directory such as `nvidia/gr00t17-lerobot-libero_spatial-640`) and LeRobot's π0.5
+(a local policy directory such as `lerobot/pi05_libero_finetuned_v044`) through the same
 four commands, with no flag of its own: each stage recognises a VLA input, and which policy it
 is, by what it is given.
 
@@ -844,8 +845,8 @@ Before you start:
   and LeRobot trains from that snapshot's folder; `litetune.json` records the Hub id as
   `base_model`, the snapshot's commit as `base_revision` and where it came from as
   `base_revision_source`. The dataset is fetched as on any run.
-- **How long `tune` runs.** By default 20,000 steps at batch 64; `--epochs` sets the steps
-  instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
+- **How long `tune` runs.** A SmolVLA policy by default for 20,000 steps at batch 64;
+  `--epochs` sets the steps instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
 - **What `tune` writes.** `tuned/policy/` is a plain LeRobot policy directory (`config.json`,
   `model.safetensors` and the pre- and post-processor files), loaded back with
@@ -894,3 +895,16 @@ use and the reference key records. What was measured, on
 `nvidia/gr00t17-lerobot-libero_spatial-640`:
 [A robot policy: GR00T N1.7 in LIBERO](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero);
 its conditions are under [GR00T N1.7](limitations.md#gr00t-n17).
+
+A π0.5 policy goes the GR00T way: `convert litertlm` writes four graphs per recipe (`embed`,
+`vision`, `prefix`, `head`) and `convert onnx` four (`embed`, `vision`, `prefix`, `step`), and
+`verify` chains them in place of the policy's `sample_actions`, both sides loading the policy
+from its own weights in float32. The closed loop asks for 10 of each chunk's 50 actions, as
+LeRobot's LIBERO evaluation of π0.5 does. `tune` uses LeRobot's π0.5 LIBERO recipe (batch 64,
+30,000 steps) with PI05Config's schedule (learning rate 2.5e-5 after 1,000 warmup steps,
+decaying to 2.5e-6 over the whole run rather than over the checkpoint's own decay steps), with LoRA on LeRobot's own targets for π0.5:
+the action expert's query and value projections and the action and time projections, rank 16.
+The policy's tokenizer, `google/paligemma-3b-pt-224`, is gated on the Hub. What was measured,
+on `lerobot/pi05_libero_finetuned_v044`:
+[A robot policy: π0.5 in LIBERO](../MEASUREMENTS.md#a-robot-policy-π05-in-libero); its conditions
+are under [π0.5](limitations.md#π05).

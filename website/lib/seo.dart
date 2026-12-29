@@ -66,6 +66,7 @@ const List<String> kKeywords = [
   'VLA',
   'SmolVLA',
   'GR00T',
+  'π0.5',
   'LeRobot',
   'Whisper',
   'speech to text',
@@ -82,7 +83,8 @@ const String kSummary =
     'runtimes — LiteRT-LM, as a whole model or a small LoRA file on a shared '
     'base, ONNX Runtime GenAI, or ONNX Runtime for an embedding model — '
     'and checks the converted file against the model it came from, on CPU, GPU '
-    'and NPU. A SmolVLA or GR00T N1.7 robot policy goes the same way, to LiteRT '
+    'and NPU. A SmolVLA, GR00T N1.7 or π0.5 robot policy goes the same way, to '
+    'LiteRT '
     'or ONNX, checked on its actions and on the tasks it completes in a '
     'simulator, and so does a Whisper speech-to-text model, checked on word '
     'error rate.';
@@ -100,7 +102,7 @@ const String kSummary =
 /// 155. It names
 /// the three runtimes `convert` writes for: LiteRT-LM and ONNX Runtime GenAI
 /// for a language model (`convert litertlm`, `convert onnx`), LiteRT for a
-/// robot policy (`convert litertlm` of SmolVLA or GR00T N1.7). It is the
+/// robot policy (`convert litertlm` of SmolVLA, GR00T N1.7 or π0.5). It is the
 /// page's `og:description` and `twitter:description` too ([seoHead] passes
 /// one string to all three), so a link preview and a results page say the
 /// same thing. It is not [kSummary]: that sentence describes the application
@@ -204,11 +206,13 @@ final String kEmbeddingsDescription =
     'deciders, as a .litertlm or an ONNX graph, and checked against float on '
     'CPU and GPU.';
 
-/// SmolVLA and GR00T N1.7 converted to LiteRT and to ONNX and checked against
-/// the float policy offline and by task success in LIBERO (MEASUREMENTS.md
-/// measures both formats on both policies).
+/// SmolVLA, GR00T N1.7 and π0.5 converted to LiteRT and to ONNX and checked
+/// against the float policy offline and by task success in LIBERO
+/// (MEASUREMENTS.md: both formats on SmolVLA and GR00T in LIBERO; π0.5's
+/// four recipes against the float policy in `convert` and through offline
+/// `verify`, and its LiteRT and ONNX int8 in LIBERO).
 const String kRobotsDescription =
-    'SmolVLA and GR00T N1.7 robot policies, converted to LiteRT and ONNX, '
+    'SmolVLA, GR00T N1.7 and π0.5 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
 
 /// Whisper tiny, base and small tuned with LoRA, converted to LiteRT and to
@@ -348,8 +352,8 @@ const Map<String, String> kDocsDescriptions = {
       'episode.',
   'models':
       'Which language models each litetune path accepts, the embedding '
-      'models, Whisper, the SmolVLA and GR00T N1.7 policies, and rows with '
-      'images, audio or video.',
+      'models, Whisper, SmolVLA, GR00T N1.7 and π0.5, and rows with images, '
+      'audio or video.',
   'tasks':
       'How to tune (full, LoRA, QLoRA, a LoRA file) and what a model does: '
       'completion, JSON by a schema, tool calls, decisions, speech to text, '

@@ -171,6 +171,7 @@ from litetune.metrics import (
     rows_to_resolve,
     warning_lines,
 )
+from litetune.ort_gpu import ORT_GPU_SOURCE
 from litetune.prepare import (
     PrepareError,
     read_objects,
@@ -873,17 +874,9 @@ def session_for(ort, spec, options=None):
     if spec["backend"] != "gpu":
         options.intra_op_num_threads = spec["threads"]
         return ort.InferenceSession(spec["model"], options, providers=["CPUExecutionProvider"])
-    import onnxruntime_ep_webgpu
-
-    name = onnxruntime_ep_webgpu.get_ep_name()
-    # Once per process: onnxruntime refuses a library registered already (the placement
-    # session and the measured one both come here).
-    if not any(d.ep_name == name for d in ort.get_ep_devices()):
-        ort.register_execution_provider_library(name, onnxruntime_ep_webgpu.get_library_path())
-    devices = [d for d in ort.get_ep_devices() if d.ep_name == name]
-    if not devices:
-        raise RuntimeError(f"onnxruntime lists no device for {name}")
-    options.add_provider_for_devices(devices, {})
+    # Registered once per process (`webgpu_devices`): the placement session and the measured
+    # one both come here.
+    options.add_provider_for_devices(webgpu_devices(ort), {})
     session = ort.InferenceSession(spec["model"], options)
     session.disable_fallback()
     return session
@@ -897,20 +890,6 @@ def feeds_of(row):
 
 # The operators that hold the graph's weights: on the GPU, every one must run on WebGPU.
 WEIGHT_OPS = ("MatMul", "MatMulNBits")
-
-
-def placement_of(events):
-    """Per provider, the operators onnxruntime's profiler saw it run, counted: its "Node" events
-    whose name ends in "_kernel_time", by their `provider` and `op_name`."""
-    by = {}
-    for event in events:
-        args = event.get("args") or {}
-        if event.get("cat") != "Node" or not str(event.get("name", "")).endswith("_kernel_time"):
-            continue
-        ops = by.setdefault(str(args.get("provider")), {})
-        op = str(args.get("op_name"))
-        ops[op] = ops.get(op, 0) + 1
-    return {k: dict(sorted(v.items())) for k, v in sorted(by.items())}
 
 
 def off_gpu(placed):
@@ -954,6 +933,7 @@ def placement(ort, spec, row):
     return placement_of(json.loads(path.read_text(encoding="utf-8")))
 
 '''
+    + ORT_GPU_SOURCE
     + RUNTIME_ENGINE_SOURCE
     + r"""
 

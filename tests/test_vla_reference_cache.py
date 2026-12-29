@@ -814,3 +814,39 @@ def test_a_link_at_the_entry_name_is_left_and_nothing_written_through_it(tmp_pat
     assert written is None and "already holds" in (why or "")
     assert path.is_symlink() and not target.exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+
+
+@pytest.mark.parametrize("version", ["v2", "v1"])
+def test_the_lowest_limit_from_the_processs_own_cgroup_up_is_the_memory(
+    tmp_path, monkeypatch, version
+):
+    from test_vla_verify import _script_namespace
+
+    ns = _script_namespace(CLOSED_LOOP_SCRIPT)
+    physical = 256 * 2**30
+    monkeypatch.setattr(
+        ns["os"], "sysconf", lambda name: 1 if name == "SC_PAGE_SIZE" else physical, raising=False
+    )
+    ns["CGROUP_MEMORY_LIMITS"] = (str(tmp_path / "none-a"), str(tmp_path / "none-b"))
+    root = tmp_path / "cgroup"
+    proc = tmp_path / "cgroup.txt"
+    if version == "v2":
+        proc.write_text("0::/system.slice/job.scope\n", encoding="ascii")
+        base, name = root, "memory.max"
+    else:
+        proc.write_text("12:cpu,cpuacct:/x\n4:memory:/system.slice/job.scope\n", encoding="ascii")
+        base, name = root / "memory", "memory.limit_in_bytes"
+    own = base / "system.slice" / "job.scope"
+    own.mkdir(parents=True)
+    (own / name).write_text("max\n" if version == "v2" else "9223372036854771712\n")
+    # The parent's limit, not the process's own (no limit) nor the root's, bounds it.
+    (base / "system.slice" / name).write_text(f"{40 * 2**30}\n", encoding="ascii")
+    assert ns["memory_bytes"](str(proc), str(root)) == 40 * 2**30
+    (own / name).write_text(f"{24 * 2**30}\n", encoding="ascii")
+    assert ns["memory_bytes"](str(proc), str(root)) == 24 * 2**30
+    files = ns["cgroup_limit_files"](str(proc), str(root))
+    # The script joins with "/", as /sys/fs/cgroup's paths are; Windows' tmp_path joins with "\\".
+    assert [os.path.normpath(f) for f in files[:2]] == [
+        str(own / name),
+        str(base / "system.slice" / name),
+    ]

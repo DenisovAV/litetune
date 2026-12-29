@@ -45,7 +45,7 @@ class Hero extends StatelessComponent {
   /// bge-small-en-v1.5 or of a Whisper needs Linux x86_64 or an Apple Silicon
   /// Mac and does not run on Windows, since litert-converter 0.6.0 has no
   /// Windows wheel. Nor does a robot policy's `convert litertlm`, any GR00T N1.7
-  /// stage but `prepare`, or `verify` in LIBERO, and SmolVLA's other stages have
+  /// or π0.5 stage but `prepare`, or `verify` in LIBERO, and SmolVLA's other stages have
   /// not been run there (README, *Install*; docs/reference.md, *Windows*).
   static const compatibility =
       'Apache-2.0 · Python 3.12–3.14 (LIBERO and --npu QCS8275: 3.12–3.13) · '

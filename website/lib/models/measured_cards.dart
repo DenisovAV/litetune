@@ -77,10 +77,11 @@ enum ModelFormat {
 /// pinned in `test/fixtures/model_configs.json`, which
 /// `model_inputs_test.dart` checks every card against. For a robot policy,
 /// read from the converted graph's inputs (`vla_convert.interface_block`,
-/// `vla_groot._ROLES`): [text] for the instruction's token ids, [images] for
-/// camera images, [robotState] for the robot's state. For a Whisper, [audio]
-/// alone: its converted file's `encode` signature takes the clip's mel
-/// spectrogram (`stt_litert`).
+/// `vla_groot._ROLES`, `vla_pi05.ROLES`): [text] for the instruction's token
+/// ids, [images] for camera images, [robotState] for the robot's state, which
+/// π0.5 takes as bins written into its prompt. For a Whisper, [audio] alone:
+/// its converted file's `encode` signature takes the clip's mel spectrogram
+/// (`stt_litert`).
 enum ModelInput {
   text('Text'),
   images('Images'),
@@ -342,6 +343,7 @@ enum ModelFamily {
   internvl('InternVL'),
   smolvla('SmolVLA'),
   groot('GR00T'),
+  pi05('π0.5'),
   bge('BGE'),
   whisper('Whisper');
 
@@ -367,6 +369,7 @@ enum ModelFamily {
       ('InternVL', internvl),
       ('SmolVLA', smolvla),
       ('GR00T', groot),
+      ('π0.5', pi05),
       ('bge', bge),
       ('Whisper', whisper),
     ]) {

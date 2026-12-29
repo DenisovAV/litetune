@@ -239,6 +239,15 @@ Set<String> _policyInputs(MeasuredRun run) => switch (run) {
     for (final role in ['embed', 'vision', 'head'])
       ..._roleNames(_source('vla_groot.py'), '_ROLES: Final', role),
   },
+  _ when identical(run, RobotModels.pi05) => {
+    // `vla_pi05.ROLES`: the prompt's ids and the camera images. The robot's
+    // state reaches the policy inside the prompt, as bins LeRobot's
+    // preprocessor writes after "State: " (`pi05_prompt_tokens` rebuilds that
+    // template in `vla_pi05_script.py`), so it is read from there.
+    for (final role in ['embed', 'vision'])
+      ..._roleNames(_source('vla_pi05.py'), 'ROLES: Final', role),
+    if (_source('vla_pi05_script.py').contains(r'State: {')) 'state',
+  },
   _ => throw StateError(
     '${run.name} is a robot card this test does not read the tensors of: '
     'teach _policyInputs and _policyOutputs where its converter declares them',
@@ -262,6 +271,10 @@ Set<String> _policyOutputs(MeasuredRun run) => switch (run) {
   _ when identical(run, RobotModels.groot) => {
     // `vla_groot._OUT_ROLES`: the one graph that gives the actions.
     ..._roleNames(_source('vla_groot.py'), '_OUT_ROLES: Final', 'head'),
+  },
+  _ when identical(run, RobotModels.pi05) => {
+    // `vla_pi05.OUT_ROLES`: the head gives the chunk of actions.
+    ..._roleNames(_source('vla_pi05.py'), 'OUT_ROLES: Final', 'head'),
   },
   _ => throw StateError(
     '${run.name} is a robot card this test does not read the tensors of: '
@@ -561,6 +574,7 @@ void main() {
       'Whisper tiny': ModelType.stt,
       'Whisper base': ModelType.stt,
       'Whisper small': ModelType.stt,
+      'π0.5': ModelType.vla,
     });
     // Every other card is a language model of text alone.
     for (final MapEntry(:key, :value) in kinds.entries) {

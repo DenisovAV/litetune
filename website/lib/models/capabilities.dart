@@ -407,6 +407,44 @@ Capabilities _speech(MeasuredRun run) => (
       'four precisions.',
 );
 
+/// Where `verify` runs each robot policy's files, by card slug: a LiteRT
+/// folder on the accelerators `vla_verify.ACCELERATORS` names, π0.5's on the
+/// CPU and the GPU (`vla_pi05.pi05_graphs`); an ONNX folder on ONNX
+/// Runtime's CPU, π0.5's also on a GPU provider (`vla_verify.run_vla_verify`,
+/// `groot_onnx_graphs`, `pi05_onnx_graphs`). A Mac's Metal GPU is where the
+/// LiteRT files were measured on a GPU, and WebGPU on a Mac where π0.5's ONNX
+/// graphs were, and CUDA on Linux (MEASUREMENTS.md, each one's *in LIBERO*
+/// section and π0.5's GPU sections); SmolVLA
+/// alone compiles for a robot board's NPU (`docs/models.md`, *Robot policies:
+/// SmolVLA*).
+const Map<String, String> kPolicyRunsOn = {
+  'smolvla':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU), ONNX Runtime's "
+      'CPU; `convert litertlm --npu QCS8275` compiles one fp16 file for that '
+      "robot board's NPU",
+  'gr00t-n1-7':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU), ONNX Runtime's "
+      'CPU',
+  'pi05':
+      "LiteRT's CPU and GPU (measured on a Mac's Metal GPU and an NVIDIA L4), "
+      "ONNX Runtime's CPU, WebGPU (measured on a Mac) and CUDA (measured on "
+      'Linux)',
+};
+
+/// What `<policy>` is in each robot policy's commands, as `docs/models.md`
+/// writes it: SmolVLA a LeRobot checkpoint, GR00T N1.7 and π0.5 a local
+/// directory.
+const Map<String, String> kPolicyGiven = {
+  'smolvla':
+      '`<policy>` is a LeRobot checkpoint such as `lerobot/smolvla_base`.',
+  'gr00t-n1-7':
+      '`<policy>` is a local directory, such as a download of '
+      '`nvidia/gr00t17-lerobot-libero_spatial-640`.',
+  'pi05':
+      '`<policy>` is a local directory, such as a download of '
+      '`lerobot/pi05_libero_finetuned_v044`.',
+};
+
 /// A robot policy's block, from `docs/models.md`'s section on it and
 /// `docs/tasks.md`'s *Robot actions*.
 Capabilities _policy(MeasuredRun run) => (
@@ -431,6 +469,16 @@ Capabilities _policy(MeasuredRun run) => (
       link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
     ),
     (
+      label: 'Runs on',
+      value: kPolicyRunsOn[run.slug] ?? _noPolicy(run),
+      link: '/docs/formats#a-vla-policy-convert-litertlm-and-convert-onnx',
+    ),
+    (
+      label: 'Tunes on',
+      value: [for (final input in run.inputs) input.label].join(', '),
+      link: '/docs/tasks#robot-actions-a-vla-policy',
+    ),
+    (
       label: 'Checked',
       value:
           "offline against the float policy, then by the tasks it completes "
@@ -447,7 +495,11 @@ Capabilities _policy(MeasuredRun run) => (
       'litetune convert onnx --model tuned --output-dir onnx \\\n'
       '    --recipe fp32 --recipe int8',
   commandsNote:
-      'On a LeRobot dataset, as `docs/tasks.md` writes it. `<policy>` is a '
-      'LeRobot checkpoint such as `lerobot/smolvla_base`, or for GR00T N1.7 '
-      'a local directory.',
+      'On a LeRobot dataset, as `docs/tasks.md` writes it. '
+      '${kPolicyGiven[run.slug] ?? _noPolicy(run)}',
+);
+
+Never _noPolicy(MeasuredRun run) => throw StateError(
+  'no accelerators or checkpoint recorded for the robot policy ${run.slug}; '
+  'add it to kPolicyRunsOn and kPolicyGiven',
 );

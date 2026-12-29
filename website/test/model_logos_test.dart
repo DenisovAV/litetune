@@ -70,5 +70,9 @@ void main() {
     for (final size in ['tiny', 'base', 'small']) {
       expect(nameOf('openai/whisper-$size'), 'OpenAI');
     }
+    expect(
+      nameOf('lerobot/pi05_libero_finetuned_v044'),
+      'Physical Intelligence',
+    );
   });
 }
