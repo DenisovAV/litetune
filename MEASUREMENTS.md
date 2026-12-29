@@ -35,7 +35,7 @@ Every paired interval here follows litetune 0.12.3's rule, recomputed from its n
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
 two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
 averages over seeds in "Training on torch 2.15.0 and transformers 5.27.1" and "A LoRA on a 4-bit
-base (QLoRA)" have intervals of their own, named there. litetune after 0.13.2 reports Tango's
+base (QLoRA)" have intervals of their own, named there. litetune 0.13.3 and later reports Tango's
 score interval instead ([docs/verify.md](docs/verify.md)); the intervals here are not
 recomputed, and whether each one resolves is the same under both.
 
@@ -147,6 +147,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.12.3 – 0.12.4 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
 | 0.13.0 | `litert-lm==0.21.0`; ONNX folders on `onnxruntime-genai==0.20.0` (`-cuda` for a `cuda-*` folder), `onnxruntime==1.32.0` (`onnxruntime-gpu==1.32.0` for CUDA, plus `onnxruntime-ep-webgpu==0.6.0` for WebGPU) and `numpy==2.5.5`; a phone's NPU on LiteRT-LM 0.21.0 with QNN 2.53.0, an Intel NPU on `native-v0.21.0` | `litert-torch==0.11.1`, `litert-lm-builder==0.21.0`, `ai-edge-litert==2.4.1`, `litert-quantizer==0.12.0`, `litert-converter==0.6.0`, `transformers==5.27.1`, `numpy==2.5.5`; `convert onnx` on `torch==2.16.0`, `onnx==1.24.0`, `onnx-ir==1.2.0`; `--npu` on QAIRT 2.53.0.261127 for a phone (SDK 2.5.0 for an EmbeddingGemma 2 encoder, `litert-torch-nightly==0.12.0.dev20261221` with SDK nightly 2.6.0.dev20261221 for a language model), QAIRT 2.52 for QCS8275 (SDK 2.4.1), `ai-edge-litert==2.5.0` with `openvino==2026.5.0` for Intel; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for a SmolVLA policy's ONNX export and `torch==2.14.1` for its LiteRT export and a GR00T N1.7 policy's | `torch==2.15.0`, `transformers==5.27.1`, `peft==0.22.0`, plus `bitsandbytes==0.51.0` for a base held in 4 bits; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for SmolVLA and `torch==2.14.1` for GR00T N1.7, LIBERO on `hf-libero==0.1.6` and `mujoco==3.3.7`; Python 3.12 or newer |
 | 0.13.1 – 0.13.2 | unchanged | unchanged, except that `envs.EXPORT_VISION`, which exports a checkpoint tuned on pictures or sound clips, adds `num2words==0.5.14` | unchanged, except that `envs.TRAIN_VISION` and `envs.TRAIN_AUDIO` add `num2words==0.5.14` |
+| 0.13.3 | unchanged | unchanged, except that `convert onnx` of Gemma 4 and Nemotron 3.5 Bolt runs in `envs.ONNX_MOBIUS` (`mobius-onnx==0.2.0` with `torch==2.15.0`, `transformers==5.27.1`, `onnx==1.24.0` and the versions it pins beside them), and a video's frames are read in `envs.VIDEO_FRAMES` (`torchcodec==0.17.0` and the system's `ffmpeg`) | unchanged, except that a picture model held in 4 bits trains in `envs.TRAIN_VISION_QLORA`, which adds `bitsandbytes==0.51.0` and `accelerate==1.16.0` |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -2744,8 +2745,8 @@ verifies ran on LiteRT-LM 0.21.0's CPU backend.
 Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
 [Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
 GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrated on the
-text of its rows, and the tuning fit on the same text, without the pictures; from the release
-after 0.13.2 its GPTQ calibrates on the pictures
+text of its rows, and the tuning fit on the same text, without the pictures; from 0.13.3
+its GPTQ calibrates on the pictures
 ([Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips](#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)):
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |

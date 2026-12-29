@@ -3,7 +3,7 @@
 Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
-## Unreleased
+## 0.13.3 — 2026-12-29
 - Convert a `webgpu-fp16` or `webgpu-int8` folder again: `convert onnx` now has WebGPU add up their MatMuls in float32 (`enableMatmulFp32Accumulation`) (#253).
 - `prepare`, `tune`, `convert litertlm`, `convert onnx`, `verify` and `bundle` take rows with a video for SmolVLM2-500M, its frames as pictures with the checkpoint's own text between them; every SmolVLM2 bundle is now built for 8192 tokens, so convert an earlier one again to send it a video (#252).
 - `convert onnx` writes the vision graph of SmolVLM2 and InternVL3 folders with onnxruntime's MultiHeadAttention, which onnxruntime's CPU provider runs in fp32 without a score matrix where the CPU reports the size of its L2 cache and `ORT_DISABLE_FLASH_ATTENTION` is not set, and refuses one whose attention came out as Softmax; convert an earlier folder again for it (#252).
