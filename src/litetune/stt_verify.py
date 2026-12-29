@@ -182,7 +182,7 @@ def main():
     out = {"stage": "load", "rows": {}}
     accelerator = spec["backend"]
     chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU}[accelerator]
-    sharing = accelerator == "gpu" and no_float_embedding_table(spec["file"])
+    sharing = gpu_sharing(spec["file"], accelerator == "gpu")
     options = Options(hardware_accelerators=chosen,
                       cpu_options=CpuOptions(num_threads=spec["threads"]),
                       gpu_options=GpuOptions(enforce_f32=True, constant_tensor_sharing=sharing))

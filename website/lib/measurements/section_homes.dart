@@ -370,6 +370,11 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-12-13',
   ),
+  'a-robot-policy-π05-in-libero': (
+    models: ['pi05'],
+    docs: null,
+    date: '2026-12-25',
+  ),
 };
 
 /// The sections [slug]'s page shows, newest first; two of one day in file

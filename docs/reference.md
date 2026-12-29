@@ -28,8 +28,8 @@ or a wheelhouse that has a wheel PyPI lacks, set
 ### Windows
 
 **Windows runs everything but the stages that need `litert-torch`'s converter: `convert litertlm`
-of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's `tune`, `convert`
-and `verify`.** `prepare`, `tune`, `verify`
+of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's and π0.5's `tune`,
+`convert` and `verify`.** `prepare`, `tune`, `verify`
 and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
@@ -41,7 +41,7 @@ wrote a text checkpoint's file
 ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
 Those stages cannot: their environments (`export`, which bge-small-en-v1.5's `convert litertlm` uses too,
-`vla-litert-export` and `vla-groot`) install `litert-torch`'s converter,
+`vla-litert-export`, `vla-groot` and `vla-pi05`) install `litert-torch`'s converter,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
 or a source distribution, so `convert litertlm` refuses there before installing anything
@@ -78,24 +78,25 @@ reused in silence. Either way the run records what it got: `device` and
 
 litetune needs Python 3.12 or newer, and every stage runs on 3.12. Each stage builds its
 environment from the interpreter you launched, and every stage's environment installs on 3.13
-as well. On 3.14 all of them install but three: LIBERO's simulator (`vla-sim` and
-`vla-groot-sim`), whose `mujoco==3.3.7` publishes no wheel past 3.13, and `npu-vla`
+as well. On 3.14 all of them install but four: LIBERO's simulator (`vla-sim`,
+`vla-groot-sim` and `vla-pi05-sim`), whose `mujoco==3.3.7` publishes no wheel past 3.13, and `npu-vla`
 (`convert litertlm --npu QCS8275` of a SmolVLA policy), whose `numpy==2.2.6` publishes none
 either. Past a ceiling the command refuses and names the pin that set it. `convert onnx`
 installs on Python 3.12 to 3.14, by the wheels `onnxruntime==1.32.0`, `onnxruntime-genai==0.20.0`
 and `numpy==2.5.5` publish. `verify` of its folder needs that runtime and `tune`'s environment
 for the float reference, and runs on 3.12 to 3.14 too.
 
-A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, and GR00T N1.7's
-`vla-groot` and `vla-groot-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
+A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, GR00T N1.7's
+`vla-groot` and `vla-groot-sim`, and π0.5's `vla-pi05` and `vla-pi05-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
 simulator ones stop at 3.13, for `mujoco`. They have
-been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64; `vla-sim` and
-`vla-groot-sim`, LIBERO's simulator, are built on Linux x86-64 only.
+been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64;
+`vla-sim`, `vla-groot-sim` and `vla-pi05-sim`, LIBERO's simulator, are built on Linux x86-64
+only.
 
-On Linux they also need system packages pip cannot install: `ffmpeg` for `vla` and `vla-groot`
-(LeRobot decodes the dataset's video through torchcodec, which loads the system FFmpeg), and
-`libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim` and
-`vla-groot-sim`.
+On Linux they also need system packages pip cannot install: `ffmpeg` for `vla`, `vla-groot` and
+`vla-pi05` (LeRobot decodes the dataset's video through torchcodec, which loads the system
+FFmpeg), and `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0` and `ffmpeg` for `vla-sim`,
+`vla-groot-sim` and `vla-pi05-sim`.
 
 `prepare` of rows with a video decodes them in `video-frames` (`train-vision` plus
 `torchcodec==0.17.0`), which needs an FFmpeg torchcodec can load: on Linux the `ffmpeg`
@@ -140,7 +141,9 @@ LeRobot dataset, `tune`, `convert onnx` and the offline half of `verify`), `vla-
 loop of `verify`); for GR00T N1.7, `vla-groot` (LeRobot with its `groot` extra, diffusers,
 ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and the offline half of
 `verify`) and `vla-groot-sim`
-(`vla-groot`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
+(`vla-groot`'s pins with LIBERO and MuJoCo); for π0.5, `vla-pi05` (LeRobot with its `pi`, `peft`
+and `dataset` extras, ai-edge-litert and ONNX Runtime: the same four uses) and `vla-pi05-sim`
+(`vla-pi05`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
 reference use `tune`'s environment, `convert litertlm` and `verify` of its LiteRT file the
 export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
 nothing.
@@ -302,7 +305,10 @@ above; `verify`'s offline half runs the float policy on the CPU in float32, and 
 runs it on the candidate's device class, CUDA for `--backend gpu` and the CPU otherwise, in
 float32 with AMP and TF32 off; the
 converted policy runs where `--backend` says, a LiteRT file through CompiledModel on `cpu`,
-`gpu` or `npu`, an ONNX folder on the CPU. CPU alone is workable at 270M and the first thing you will want to change
+`gpu` or `npu`, an ONNX folder on the CPU; a π0.5 policy's LiteRT graphs run on `cpu` or `gpu`,
+its ONNX graphs on `cpu` or, for `gpu`, on onnxruntime's CUDA provider on Linux and its WebGPU
+provider elsewhere, with no operator left to the CPU on either and CUDA's TF32 off.
+CPU alone is workable at 270M and the first thing you will want to change
 above about 1B.
 
 Before a training or reference run starts on `mps`, litetune sets torch's MPS

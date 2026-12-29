@@ -323,6 +323,25 @@ def test_a_groot_policy_is_refused_on_the_npu_in_vla_npus_words():
     assert built_holes(cap) == []
 
 
+def test_a_pi05_policy_is_converted_in_its_own_recipes_and_refused_on_the_npu():
+    from litetune import vla_pi05_onnx
+
+    cap = c.of(
+        "lerobot/pi05_libero_finetuned_v044", only(config_of("lerobot/pi05_libero_finetuned_v044"))
+    )
+    assert cap.takes == (c.TEXT, c.IMAGES, c.ROBOT_STATE)
+    assert cap.kind == "robot" and cap.family == "pi05"
+    for input in cap.takes:
+        npu = cap.grid[input][c.NPU_QUALCOMM]
+        assert npu.status == "refused"
+        assert npu.reason == vla_npu.request_problem(
+            vla_npu.NPU_SOCS, (vla_npu.PRECISION,), False, pi05=True
+        )
+        assert cap.grid[input][c.ONNX].precisions == tuple(vla_pi05_onnx.RECIPES)
+        assert cap.grid[input][c.LITERTLM].precisions == ("fp32", "fp16", "int8", "int4")
+    assert built_holes(cap) == []
+
+
 @pytest.mark.parametrize(
     "hub_id", ["openai/whisper-tiny", "openai/whisper-base", "openai/whisper-small"]
 )

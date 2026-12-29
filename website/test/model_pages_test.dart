@@ -112,13 +112,19 @@ void main() {
       }
     });
 
-    test('the robot policies are where the owner named them', () {
+    // The owner named the first two addresses; π0.5's follows them, its card's slug under
+    // /models/robots.
+    test('the robot policies keep their addresses', () {
       expect(
         [
           for (final run in RobotModels.measured)
             MeasuredCards.pagePath(ModelsTab.robots.path, run),
         ],
-        ['/models/robots/smolvla', '/models/robots/gr00t-n1-7'],
+        [
+          '/models/robots/smolvla',
+          '/models/robots/gr00t-n1-7',
+          '/models/robots/pi05',
+        ],
       );
     });
 

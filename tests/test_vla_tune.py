@@ -803,6 +803,23 @@ def test_a_lora_merge_that_changed_nothing_is_a_failure(toolchain, split, tmp_pa
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
+def test_a_merge_that_lost_the_adapters_update_is_a_failure(toolchain, split, tmp_path):
+    toolchain.adapter_overrides = {
+        "merge": {
+            "compared": 24,
+            "changed_tensors": 24,
+            "max_abs_change": 0.01,
+            "nonfinite_tensors": 0,
+            "lost_tensors": 3,
+            "worst_relative_error": 0.9,
+        }
+    }
+    result = run_vla_tune(_request(split, tmp_path, method="lora"))
+    check = _check(result, POLICY_CHECK)
+    assert check.outcome is Outcome.FAILED and "lost its update in 3 tensor(s)" in check.detail
+    assert _no_record(tmp_path) and _no_policy(tmp_path)
+
+
 def test_a_merge_with_non_finite_tensors_is_a_failure(toolchain, split, tmp_path):
     toolchain.adapter_overrides = {
         "merge": {
@@ -1268,6 +1285,20 @@ def test_the_merge_change_counts_a_nan_merge_as_non_finite_not_unchanged(script)
     assert got["nonfinite_tensors"] == 1 and got["changed_tensors"] == 1
 
 
+def test_the_merge_change_counts_an_update_the_merge_rounded_away(script):
+    before = {"q.weight": _Tensor((1.0, 2.0)), "v.weight": _Tensor((3.0, 4.0))}
+    expected = {"q.weight": _Tensor((0.5, 0.25)), "v.weight": _Tensor((0.002, 0.001))}
+    # q kept its update; v's was rounded to nothing, as a bfloat16 merge does to a small one.
+    after = {"q.weight": _Tensor((1.5, 2.25)), "v.weight": _Tensor((3.0, 4.0))}
+    got = script["merge_change"](before, after, expected)
+    assert got["changed_tensors"] == 1 and got["lost_tensors"] == 1
+    assert got["worst_relative_error"] == 1.0 and got["unmatched_tensors"] == 0
+    # Within the tolerance of the update's largest element, an update is kept.
+    tol = script["MERGE_TOLERANCE"]
+    near = {**after, "v.weight": _Tensor((3.002 - 0.5 * tol * 0.002, 4.001))}
+    assert script["merge_change"](before, near, expected)["lost_tensors"] == 0
+
+
 # -- check_dataset, against stand-ins for the two LeRobot names it imports ----
 
 
@@ -1538,6 +1569,12 @@ def test_the_script_compares_the_widths_with_the_policy_s_own_limits(script, wid
     assert (got is None) if said is None else (said in got and "at most 32" in got)
     # A config that does not say its limit is not given one.
     assert script["width_problem"]({"type": "smolvla"}, {"action": 400}) is None
+
+
+def test_a_pi05_state_wider_than_max_state_dim_is_left_to_the_prompt_length(script):
+    config = {"type": "pi05", "max_state_dim": 32, "max_action_dim": 32}
+    assert script["width_problem"](config, {"observation.state": 40, "action": 7}) is None
+    assert "action is 40 wide" in script["width_problem"](config, {"action": 40})
 
 
 # ---------------------------------------------------------------------------

@@ -100,6 +100,8 @@ from litetune.vla_dataset import (
     read_split,
 )
 from litetune.vla_groot import GROOT_LOADER_SOURCE
+from litetune.vla_pi05 import config_refusal as pi05_config_refusal
+from litetune.vla_pi05_script import LOADER_SOURCE as PI05_LOADER_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,34 @@ GROOT_DEFAULT_STEPS = 10_000
 GROOT_LORA_TARGETS = (
     r".*\.action_head\.(model|vl_self_attention)\.transformer_blocks\.\d+\.attn1\."
     r"(to_q|to_k|to_v|to_out\.0)"
+)
+# π0.5 (LeRobot `pi05`), trained by the same lerobot-train run in envs.VLA_PI05, from a local
+# policy directory. Its defaults are PI05Config's own (lerobot 0.7.1
+# `policies/pi05/configuration_pi05.py:111-123`): learning rate 2.5e-5, cosine to 2.5e-6 after a
+# warmup of 1,000 steps over 30,000 decay steps (which LeRobot scales down when --steps is fewer),
+# and LeRobot's π0.5 LIBERO recipe's batch 64 and 30,000 steps (docs pi05.mdx:77-104, "Sized for a
+# single 80 GB GPU"). LoRA is LeRobot's PEFT with LeRobot's own defaults for π0.5: rank 16
+# (`configs/default.py` PeftConfig.r), alpha left to PEFT's LoraConfig default, 8, as LeRobot
+# leaves it (PeftConfig.lora_alpha None), and the targets PI05Policy names
+# (`modeling_pi05.py:1621-1636`, `PI05_LORA_TARGETS`): the action expert's q and v projections and
+# the action and time projections; the vision tower and Gemma 2B are not adapted. The LoRA rate is
+# PI05Config's, and Physical Intelligence's own LoRA recipe on LIBERO uses the same peak:
+# `pi0_libero_low_mem_finetune` (gemma_2b_lora and gemma_300m_lora) keeps TrainConfig's default
+# CosineDecaySchedule, peak_lr 2.5e-5 over 1,000 warmup and 30,000 decay steps to 2.5e-6
+# (openpi 215abfb2, src/openpi/training/config.py:488,678-697 and optimizer.py:16-22).
+PI05 = "pi05"
+PI05_DEFAULT_BATCH_SIZE = 64
+PI05_DEFAULT_STEPS = 30_000
+PI05_DEFAULT_LEARNING_RATE = {"full": 2.5e-5, "lora": 2.5e-5}
+PI05_DECAY_FRACTION = 2.5e-6 / 2.5e-5
+# PI05Config.scheduler_warmup_steps and scheduler_decay_steps (configuration_pi05.py:121-122).
+PI05_WARMUP_STEPS = 1_000
+PI05_DECAY_STEPS = 30_000
+PI05_LORA_RANK = 16
+PI05_LORA_ALPHA = 8
+PI05_LORA_TARGETS = (
+    r"(.*\.gemma_expert\..*\.self_attn\.(q|v)_proj|model\.(action_in_proj|action_out_proj|"
+    r"time_mlp_in|time_mlp_out))"
 )
 
 DEFAULT_MODEL = "lerobot/smolvla_base"
@@ -306,13 +336,16 @@ class VlaTuneRequest:
             )
         if self.policy_type == GROOT and self.env is envs.VLA:
             object.__setattr__(self, "env", envs.VLA_GROOT)
+        if self.policy_type == PI05 and self.env is envs.VLA:
+            object.__setattr__(self, "env", envs.VLA_PI05)
 
     @property
     def policy_type(self) -> str:
-        """`groot` for a local GR00T policy directory; `smolvla` otherwise (a Hub id is read as
-        SmolVLA here, and the script refuses one of another type)."""
-        if self.model_is_local and _config_type(Path(self.model)) == GROOT:
-            return GROOT
+        """`groot` or `pi05` for a local GR00T or π0.5 policy directory; `smolvla` otherwise (a
+        Hub id is read as SmolVLA here, and the script refuses one of another type)."""
+        kind = _config_type(Path(self.model)) if self.model_is_local else None
+        if kind in (GROOT, PI05):
+            return kind
         return POLICY_TYPE
 
     # -- what the run uses -------------------------------------------------
@@ -326,9 +359,10 @@ class VlaTuneRequest:
         return (
             self.learning_rate
             if self.learning_rate is not None
-            else (
-                GROOT_DEFAULT_LEARNING_RATE if self.policy_type == GROOT else DEFAULT_LEARNING_RATE
-            )[self.method]
+            else {
+                GROOT: GROOT_DEFAULT_LEARNING_RATE,
+                PI05: PI05_DEFAULT_LEARNING_RATE,
+            }.get(self.policy_type, DEFAULT_LEARNING_RATE)[self.method]
         )
 
     @property
@@ -337,13 +371,17 @@ class VlaTuneRequest:
 
     @property
     def decay_rate(self) -> float:
+        if self.policy_type == PI05:
+            return self.rate * PI05_DECAY_FRACTION
         return self.rate * DECAY_FRACTION[self.method]
 
     @property
     def batch(self) -> int:
         if self.batch_size is not None:
             return self.batch_size
-        return GROOT_DEFAULT_BATCH_SIZE if self.policy_type == GROOT else DEFAULT_BATCH_SIZE
+        return {GROOT: GROOT_DEFAULT_BATCH_SIZE, PI05: PI05_DEFAULT_BATCH_SIZE}.get(
+            self.policy_type, DEFAULT_BATCH_SIZE
+        )
 
     @property
     def steps_from(self) -> str:
@@ -357,13 +395,17 @@ class VlaTuneRequest:
     def rank(self) -> int | None:
         if self.method != "lora":
             return None
-        return self.lora_rank if self.lora_rank is not None else DEFAULT_LORA_RANK
+        if self.lora_rank is not None:
+            return self.lora_rank
+        return PI05_LORA_RANK if self.policy_type == PI05 else DEFAULT_LORA_RANK
 
     @property
     def alpha(self) -> int | None:
         if self.method != "lora":
             return None
-        return self.lora_alpha if self.lora_alpha is not None else DEFAULT_LORA_ALPHA
+        if self.lora_alpha is not None:
+            return self.lora_alpha
+        return PI05_LORA_ALPHA if self.policy_type == PI05 else DEFAULT_LORA_ALPHA
 
     @property
     def run_dir(self) -> Path:
@@ -406,6 +448,9 @@ class VlaTuneRequest:
             out["policy"] = GROOT
             out["scheduler_decay_lr"] = None
             out["lora_targets"] = GROOT_LORA_TARGETS if self.method == "lora" else None
+        if self.policy_type == PI05:
+            out["policy"] = PI05
+            out["lora_targets"] = PI05_LORA_TARGETS if self.method == "lora" else None
         return out
 
 
@@ -442,7 +487,9 @@ def plan_run(request: VlaTuneRequest, frames: int) -> StepPlan:
         return StepPlan(steps=steps, epochs=request.epochs, steps_from="epochs")
     if frames < 1:
         raise VlaTuneError(f"cannot plan a run over {frames} training frames")
-    default = GROOT_DEFAULT_STEPS if request.policy_type == GROOT else DEFAULT_STEPS
+    default = {GROOT: GROOT_DEFAULT_STEPS, PI05: PI05_DEFAULT_STEPS}.get(
+        request.policy_type, DEFAULT_STEPS
+    )
     return StepPlan(
         steps=default,
         epochs=default * request.batch / frames,
@@ -526,6 +573,29 @@ def train_argv(
         argv.append(f"--policy.max_steps={steps}")
     else:
         argv.append(f"--policy.scheduler_decay_lr={_float_arg(request.decay_rate)}")
+    if request.policy_type == PI05:
+        # A checkpoint's own config.json carries the schedule it was trained with (v044: decay
+        # over 6,000 steps), which lerobot-train would reuse: over this run's 30,000 steps the
+        # rate would sit at its floor for the last 24,000. PI05Config's warmup and decay steps
+        # instead, the decay at least the run's steps: LeRobot scales both down to a shorter run
+        # (CosineDecayWithWarmupSchedulerConfig.build, lerobot 0.7.1 optim/schedulers.py:145-162)
+        # and a longer one decays to its last step.
+        argv += [
+            f"--policy.scheduler_warmup_steps={PI05_WARMUP_STEPS}",
+            f"--policy.scheduler_decay_steps={max(steps, PI05_DECAY_STEPS)}",
+        ]
+        if request.method == "full":
+            # A full tune trains every weight, PI05Config's default (configuration_pi05.py:
+            # 107-108); a checkpoint trained with its VLM frozen would pass both on from its
+            # config.json. A LoRA run's scope is its targets, so it leaves them as they are.
+            argv += ["--policy.train_expert_only=false", "--policy.freeze_vision_encoder=false"]
+        # v044's config.json asks for torch.compile in max-autotune mode; PI05Config's default
+        # is off (configuration_pi05.py:102), and so is this run's, on every device. With it,
+        # a LoRA run of v044 failed on both devices it was tried on: on mps inductor's generated
+        # Metal kernel did not compile at the first training step (2026-12-25, Apple M5 Pro), and
+        # on CUDA at batch 16 the first backward ran out of an A100's 40 GB (37.5 GiB allocated);
+        # without it the same run took 14.08 GB by LeRobot's mem_gb (2026-12-25).
+        argv.append("--policy.compile_model=false")
     if device is not None:
         argv.append(f"--policy.device={device}")
     argv += [
@@ -545,6 +615,9 @@ def train_argv(
         ]
         if request.policy_type == GROOT:
             argv.append(f"--peft.target_modules={GROOT_LORA_TARGETS}")
+        if request.policy_type == PI05:
+            # PI05Policy's own default targets, named so the run does not depend on them.
+            argv.append(f"--peft.target_modules={PI05_LORA_TARGETS}")
     return argv
 
 
@@ -620,12 +693,43 @@ def digest(path):
     # `groot_load` and `groot_base_from_defaults`: how a GR00T policy is loaded without the base
     # its config names (`vla_groot.PATCHES`), the export's and verify's own code.
     + GROOT_LOADER_SOURCE
+    # `pi05_strict_from_pretrained`: π0.5 loaded strictly (`vla_pi05.PATCHES` pi05_strict_load),
+    # the export's and verify's own code.
+    + PI05_LOADER_SOURCE
     + r'''
 
-def merge_change(before, after):
+# How far a merged weight's change may sit from the adapter's own update (`expected_deltas`),
+# relative to the largest element of that update, before the update counts as lost: a merge in
+# bfloat16 rounds most of a small update away (8 bits of mantissa), a float32 one keeps it.
+MERGE_TOLERANCE = 0.01
+
+
+def expected_deltas(peft_model):
+    """Each LoRA layer's base weight as it is before the merge (a copy) and the update the layer
+    adds to it (PEFT's `get_delta_weight`, summed over the active adapters), both on the CPU,
+    keyed by the merged policy's state-dict name: ({name: base}, {name: update in float32})."""
+    bases, deltas = {}, {}
+    for name, module in peft_model.named_modules():
+        if not hasattr(module, "get_delta_weight") or not hasattr(module, "base_layer"):
+            continue
+        delta = None
+        for adapter in module.active_adapters:
+            if adapter in getattr(module, "lora_A", {}):
+                d = module.get_delta_weight(adapter).detach().float().cpu()
+                delta = d if delta is None else delta + d
+        if delta is not None:
+            key = name.removeprefix("base_model.model.") + ".weight"
+            bases[key] = module.base_layer.weight.detach().clone().cpu()
+            deltas[key] = delta
+    return bases, deltas
+
+
+def merge_change(before, after, expected=None):
     """How many tensors the merge changed, of those both state dicts hold, and how many of the
     merged ones hold a value that is not finite (a diverged adapter: its nan would otherwise
-    compare as no change)."""
+    compare as no change). With `expected` (`expected_deltas`), also how far each adapted
+    weight's change is from the adapter's update, relative to that update's largest element,
+    and how many lost it (`MERGE_TOLERANCE`)."""
     shared = sorted(set(before) & set(after))
     changed = nonfinite = 0
     worst = 0.0
@@ -641,8 +745,25 @@ def merge_change(before, after):
         if delta > 0:
             changed += 1
             worst = max(worst, delta)
-    return {"compared": len(shared), "changed_tensors": changed, "max_abs_change": worst,
-            "nonfinite_tensors": nonfinite}
+    out = {"compared": len(shared), "changed_tensors": changed, "max_abs_change": worst,
+           "nonfinite_tensors": nonfinite}
+    if expected is not None:
+        lost, relative, missing = 0, 0.0, 0
+        for key, want in expected.items():
+            if key not in before or key not in after:
+                missing += 1
+                continue
+            got = after[key].detach().float().cpu() - before[key].float()
+            scale = want.abs().max().item()
+            if got.shape != want.shape or scale == 0.0:
+                missing += 1
+                continue
+            error = (got - want).abs().max().item() / scale
+            relative = max(relative, error)
+            lost += error > MERGE_TOLERANCE
+        out.update({"expected_tensors": len(expected), "unmatched_tensors": missing,
+                    "worst_relative_error": relative, "lost_tensors": lost})
+    return out
 
 
 def versions():
@@ -722,8 +843,15 @@ def width_problem(config, widths):
     """Why the dataset's state or action is wider than the policy takes (`max_state_dim`,
     `max_action_dim` in its config.json), or None. SmolVLA pads a narrower vector to those widths
     and passes a wider one through unpadded (`pad_vector`, lerobot/policies/common/
-    vla_utils.py:116-127); GR00T refuses a wider one (groot/configuration_groot.py:482-500)."""
-    for key, limit_name in (("observation.state", "max_state_dim"), ("action", "max_action_dim")):
+    vla_utils.py:116-127); GR00T refuses a wider one (groot/configuration_groot.py:482-500).
+    π0.5 writes the state into the prompt as one bin per value (lerobot 0.7.1
+    policies/pi05/processor_pi05.py:73-88) and no layer reads it (it has no state_proj,
+    modeling_pi05.py:1286-1288; the proprioceptive memory that would is refused): its state's
+    limit is the prompt's length, which `pi05_preflight_prompts` holds it to."""
+    limits = (("observation.state", "max_state_dim"), ("action", "max_action_dim"))
+    if config.get("type") == "pi05":
+        limits = limits[1:]
+    for key, limit_name in limits:
         width, limit = (widths or {}).get(key), config.get(limit_name)
         if isinstance(width, int) and isinstance(limit, int) and width > limit:
             return (f"the dataset's {key} is {width} wide, and the policy takes at most {limit} "
@@ -738,17 +866,30 @@ def policy_class(kind):
 
         groot_base_from_defaults()
         return GrootPolicy
+    if kind == "pi05":
+        from lerobot.policies.pi05 import PI05Policy
+
+        pi05_strict_from_pretrained()
+        return PI05Policy
     from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
     return SmolVLAPolicy
 
 
-def lerobot_train():
-    """`python <this script> --lerobot-train <args>`: lerobot-train in this process, GR00T's
-    loader in place first (lerobot-train builds the policy with GrootPolicy.from_pretrained)."""
+def lerobot_train(kind="groot"):
+    """`python <this script> --lerobot-train[-pi05] <args>`: lerobot-train in this process, the
+    policy's loader in place first (lerobot-train builds the policy with its from_pretrained):
+    GR00T's, or π0.5's strict one."""
     import runpy
 
-    groot_base_from_defaults()
+    if kind == "pi05":
+        pi05_strict_from_pretrained()
+        # LeRobot's tokenizer step would train on a cut prompt without saying so: every task
+        # checked before the first update, and every batch as it is tokenized.
+        pi05_preflight_prompts()
+        pi05_refuse_every_truncation()
+    else:
+        groot_base_from_defaults()
     sys.argv = [TRAIN_MODULE, *sys.argv[2:]]
     runpy.run_module(TRAIN_MODULE, run_name="__main__", alter_sys=True)
 
@@ -765,19 +906,43 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
         from peft import PeftConfig, PeftModel
 
         config = PreTrainedConfig.from_pretrained(checkpoint)
+        if kind == "pi05":
+            import torch
+
+            # LeRobot builds π0.5 in its config's dtype, the checkpoint's bfloat16, with only the
+            # vision path and the norms kept in float32 (lerobot 0.7.1 modeling_pi05.py:426-447),
+            # and PEFT adds the update in the weight's own dtype (peft 0.22.0
+            # tuners/lora/layer.py:1474,1486): there the merge rounds most of it away. Merged in
+            # float32; written by `write_in_base_layout`.
+            config.dtype = torch.float32
         peft_config = PeftConfig.from_pretrained(str(checkpoint))
         base = cls.from_pretrained(
             peft_config.base_model_name_or_path, config=config, revision=peft_config.revision
         )
-        # A copy of the base: the merge writes into these tensors. If PEFT loads no adapter
-        # weights the merge changes nothing, and the "merged" policy is the base.
-        before = {k: v.detach().clone().cpu() for k, v in base.state_dict().items()}
         merged = PeftModel.from_pretrained(base, str(checkpoint), config=peft_config)
+        # A copy of each adapted base weight, which the merge writes into, and the update it
+        # should add: if PEFT loads no adapter weights the merge changes nothing and the
+        # "merged" policy is the base; a merge that rounds the update away is caught too.
+        before, expected = expected_deltas(merged)
         policy = merged.merge_and_unload()
-        merge = merge_change(before, policy.state_dict())
-        del before
+        merge = merge_change(before, policy.state_dict(), expected)
+        adapted = sorted(expected)
+        del expected, before
         policy.config.use_peft = False
-        policy.save_pretrained(policy_dir)
+        if kind == "pi05":
+            from transformers.utils import cached_file
+
+            base_weights = cached_file(
+                str(peft_config.base_model_name_or_path), "model.safetensors",
+                revision=peft_config.revision,
+            )
+            # The config says float32: LeRobot builds the policy in its config's dtype, and in the
+            # checkpoint's bfloat16 it would round the adapted weights' update away again, so the
+            # policy a LeRobot app loads would not be the one convert and verify read. The file
+            # keeps the base's layout either way.
+            write_in_base_layout(policy, base_weights, policy_dir, adapted)
+        else:
+            policy.save_pretrained(policy_dir)
         raw = json.loads((checkpoint / ADAPTER_CONFIG).read_text(encoding="utf-8"))
         targets = raw.get("target_modules")
         adapter = {
@@ -786,6 +951,9 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
             "targets": sorted(targets) if isinstance(targets, list) else targets,
             "base_model_name_or_path": raw.get("base_model_name_or_path"),
             "revision": raw.get("revision"),
+            # Modules PEFT trains whole: π0.5's file is written from the base's tensors and the
+            # adapted ones only (`write_in_base_layout`), so these would be dropped. Refused.
+            "modules_to_save": raw.get("modules_to_save"),
             "merge": merge,
             "files": {
                 name: {
@@ -804,6 +972,43 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
         shutil.copy2(checkpoint / "train_config.json", policy_dir / "train_config.json")
     copy_processors(checkpoint, policy_dir)
     return policy, adapter
+
+
+def write_in_base_layout(policy, base_weights, policy_dir, adapted):
+    """The merged π0.5 policy as its base's `model.safetensors` holds it: every tensor the adapter
+    left alone byte for byte the base's, in its dtype, and each adapted one (`adapted`, names
+    `expected_deltas` gives) in float32, which keeps its update (`merge_change`). LeRobot's own
+    save writes its in-memory state instead: the lm_head again as the language embedding and the
+    vision path in float32, a file larger than the base's. Raises ValueError if an adapted
+    weight is not in the base's file under its name and shape."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    state = policy.state_dict()
+    out = {}
+    with safe_open(str(base_weights), "pt") as base:
+        names = set(base.keys())
+        missing = [name for name in adapted if name not in names]
+        if missing:
+            raise ValueError(
+                f"the base's model.safetensors has no {', '.join(missing[:5])}: the merged "
+                "weights cannot be written in its layout"
+            )
+        metadata = base.metadata()
+        for name in base.keys():
+            tensor = base.get_tensor(name)
+            if name in adapted:
+                merged = state[name].detach().to("cpu", torch.float32).contiguous()
+                if tuple(merged.shape) != tuple(tensor.shape):
+                    raise ValueError(
+                        f"{name} is {tuple(merged.shape)} merged and {tuple(tensor.shape)} in "
+                        "the base's model.safetensors"
+                    )
+                tensor = merged
+            out[name] = tensor
+    policy.config._save_pretrained(policy_dir)
+    save_file(out, str(policy_dir / "model.safetensors"), metadata=metadata)
 
 
 def copy_processors(checkpoint, policy_dir):
@@ -865,6 +1070,11 @@ def main():
                 ": a GR00T policy is trained from a local directory (download it first and "
                 "give the directory as --model)"
             )
+        if config.get("type") == "pi05" and not spec["model_is_local"]:
+            problem += (
+                ": a π0.5 policy is trained from a local directory (download it first and "
+                "give the directory as --model)"
+            )
     if problem is None:
         problem = width_problem(config, spec.get("widths"))
         refused_check = "features"
@@ -889,6 +1099,8 @@ def main():
     policy_args = base_argv(spec["train_argv"], sha, how, snapshot)
     if kind == "groot":
         argv = [sys.executable, __file__, "--lerobot-train", *policy_args]
+    elif kind == "pi05":
+        argv = [sys.executable, __file__, "--lerobot-train-pi05", *policy_args]
     else:
         argv = [sys.executable, "-m", spec["train_module"], *policy_args]
     result.update(stage="train", argv=argv[3:])
@@ -929,6 +1141,9 @@ def main():
     if kind == "groot":
         keys = ("type", "tune_llm", "tune_visual", "tune_projector", "tune_diffusion_model",
                 "tune_vlln", "use_peft", "device")
+    if kind == "pi05":
+        keys = ("type", "train_expert_only", "freeze_vision_encoder", "use_peft", "dtype",
+                "device")
     result["saved_config"] = {key: saved.get(key) for key in keys}
     result["stage"] = "done"
     write(out, result)
@@ -937,6 +1152,8 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--lerobot-train":
         lerobot_train()
+    elif len(sys.argv) > 1 and sys.argv[1] == "--lerobot-train-pi05":
+        lerobot_train("pi05")
     else:
         main()
 '''
@@ -1037,19 +1254,21 @@ def write_report(result: VlaTuneResult, path: Path | None = None) -> Path:
     return owned.write_report(result.request.output_dir, WRITTEN_NAMES, result.run_id, text, path)
 
 
+POLICY_LABELS = {POLICY_TYPE: "SmolVLA", GROOT: "GR00T N1.7", PI05: "π0.5"}
+
+
 def summarise(result: VlaTuneResult) -> list[str]:
     request = result.request
-    groot = request.policy_type == GROOT
-    full = (
-        "full (GrootConfig's default: projector, DiT and vlln)"
-        if groot
-        else "full (LeRobot's SmolVLA default: expert and state projection)"
-    )
+    full = {
+        GROOT: "full (GrootConfig's default: projector, DiT and vlln)",
+        # PI05Config freezes nothing by default (configuration_pi05.py:107-108).
+        PI05: "full (PI05Config's default: every weight)",
+    }.get(request.policy_type, "full (LeRobot's SmolVLA default: expert and state projection)")
     method = f"LoRA r {request.rank} alpha {request.alpha}" if request.method == "lora" else full
     source = "default for the method" if request.rate_is_default else "given"
     lines = [
         f"outcome: {result.outcome.value}",
-        f"  {'GR00T N1.7' if groot else 'SmolVLA'} fine-tune of {request.model}, {method}, "
+        f"  {POLICY_LABELS[request.policy_type]} fine-tune of {request.model}, {method}, "
         f"learning rate {request.rate:g} "
         f"({source}), batch {request.batch}",
     ]
@@ -1147,11 +1366,18 @@ def _read_request(request: VlaTuneRequest) -> tuple[VlaSplit, int]:
                 "LeRobot policy directory"
             ) from exc
         kind = config.get("type") if isinstance(config, dict) else None
-        if kind not in (POLICY_TYPE, GROOT):
+        if kind not in (POLICY_TYPE, GROOT, PI05):
             raise VlaTuneError(
                 f"--model {request.model} is a {kind!r} policy (config.json 'type'); the VLA path "
-                f"trains {POLICY_TYPE!r} and {GROOT!r}"
+                f"trains {POLICY_TYPE!r}, {GROOT!r} and {PI05!r}"
             )
+        if kind == PI05:
+            # What convert refuses, tune refuses: a policy it trains it could not export. MEM's
+            # proprio_history_proj is also kept from a no_init_weights model on load
+            # (modeling_pi05.py:1233-1243), so the strict load would pass with it uninitialised.
+            refusal = pi05_config_refusal(config)
+            if refusal is not None:
+                raise VlaTuneError(f"--model {request.model}: {refusal}")
     # `read_split` has refused a split without the digests tune re-checks (`_check_digests`).
     # An earlier run's run directory and policy, which the record vouches for
     # (`owned.claim`), are replaced before this run writes (`_run`).
@@ -1209,12 +1435,35 @@ def _policy_problem(
                 f"r {request.rank} alpha {request.alpha} asked for",
                 dict(adapter),
             )
+        saved = adapter.get("modules_to_save")
+        if saved and kind == PI05:
+            return (
+                f"the adapter trains {saved!r} whole (modules_to_save), which the merged policy "
+                "does not carry: only the LoRA-adapted weights are written into the base's layout",
+                dict(adapter),
+            )
         merge = adapter.get("merge")
         bad = merge.get("nonfinite_tensors") if isinstance(merge, Mapping) else None
         if isinstance(bad, int) and not isinstance(bad, bool) and bad > 0:
             return (
                 f"the merged policy holds non-finite values in {bad} tensor(s): the adapter "
                 "diverged, so nothing was written",
+                merge,
+            )
+        lost = merge.get("lost_tensors") if isinstance(merge, Mapping) else None
+        if isinstance(merge, Mapping) and isinstance(lost, int) and not isinstance(lost, bool):
+            if lost > 0:
+                return (
+                    f"merging the adapter lost its update in {lost} tensor(s) (worst relative "
+                    f"error {merge.get('worst_relative_error')!r}): the policy written is not "
+                    "the tuned one",
+                    merge,
+                )
+        unmatched = merge.get("unmatched_tensors") if isinstance(merge, Mapping) else None
+        if isinstance(unmatched, int) and not isinstance(unmatched, bool) and unmatched > 0:
+            return (
+                f"{unmatched} adapted tensor(s) could not be compared with the adapter's update "
+                "(absent from the merged policy or of another shape): the merge is unchecked",
                 merge,
             )
         changed = merge.get("changed_tensors") if isinstance(merge, Mapping) else None
@@ -1343,6 +1592,12 @@ def _run(
     if plan.steps_from == "default" and request.policy_type == GROOT:
         result.limitation(
             f"no --epochs: {plan.steps} steps, GrootConfig's max_steps, which is "
+            f"{plan.epochs:.2f} epochs of this split; a choice, not a value measured on this "
+            "dataset"
+        )
+    elif plan.steps_from == "default" and request.policy_type == PI05:
+        result.limitation(
+            f"no --epochs: {plan.steps} steps, LeRobot's π0.5 LIBERO recipe, which is "
             f"{plan.epochs:.2f} epochs of this split; a choice, not a value measured on this "
             "dataset"
         )

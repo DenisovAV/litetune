@@ -432,6 +432,11 @@ def config_refusal(config: Mapping[str, Any], command: str = "convert onnx") -> 
         from litetune import vla_groot
 
         return vla_groot.config_refusal(config)
+    if kind == "pi05":
+        # π0.5 likewise (`vla_pi05`, `vla_pi05_onnx`).
+        from litetune import vla_pi05
+
+        return vla_pi05.config_refusal(config)
     if kind not in POLICY_TYPES:
         return f"the policy's config.json says type {kind!r}; {command} exports {POLICY_TYPES}"
     width = config.get("tokenizer_max_length")

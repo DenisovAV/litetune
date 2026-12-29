@@ -2597,7 +2597,8 @@ class GrootCandidate:
             # graph holds no float embedding table (`no_float_embedding_table`, SmolVLA's rule):
             # vision, llm and head have no table and hold the blockwise int4 weights the Metal
             # delegate builds correctly only with sharing; embed shares only when its table is int8.
-            sharing[g] = accelerator == "gpu" and no_float_embedding_table(groot["paths"][g])
+            # Never on Linux (`gpu_sharing`).
+            sharing[g] = gpu_sharing(groot["paths"][g], accelerator == "gpu")
             options = Options(hardware_accelerators=chosen,
                               cpu_options=CpuOptions(num_threads=threads),
                               gpu_options=GpuOptions(enforce_f32=True,

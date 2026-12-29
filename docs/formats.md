@@ -19,7 +19,8 @@ In reading order:
 - a speech-to-text model: a Whisper as one two-signature LiteRT file per precision, or as one
   onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
-  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe.
+  one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe;
+  π0.5 as four LiteRT graphs, or four ONNX graphs, per recipe.
 
 ## A `.litertlm` bundle for LiteRT-LM: `convert litertlm`
 
@@ -1327,7 +1328,7 @@ litetune convert litertlm --model policy --output-dir conv --npu QCS8275
   give the float32 graph's actions within 0.001 on the CPU and compute nothing past half of
   float16's range there, and the compile must put all of it on
   the NPU, or nothing is published.
-- **Takes** SmolVLA only, in float16 only: a GR00T N1.7 policy, another `--recipe` and
+- **Takes** SmolVLA only, in float16 only: a GR00T N1.7 or π0.5 policy, another `--recipe` and
   `--calibration-data` are refused. `verify` does not run the file; measure the policy's `fp16`
   folder on the CPU.
 - **On the board:** `pip install ai-edge-litert==2.4.1`, and from QAIRT 2.52
@@ -1578,6 +1579,57 @@ runs such a folder on ONNX Runtime's CPU execution provider, offline and in LIBE
 LiteRT folder. The numbers for `nvidia/gr00t17-lerobot-libero_spatial-640` are in
 MEASUREMENTS.md, *GR00T N1.7 as ONNX*.
 
+A π0.5 policy (`pi05` in its `config.json`) takes the same two commands and the same four
+recipes, in its own environment, `vla-pi05` (lerobot 0.7.1 with its `pi`, `peft` and `dataset`
+extras, `vla-litert-export`'s pins, and the ONNX exporter and runtime). `convert litertlm` writes four graphs per recipe, each
+with the signature `serving_default`: `embed.tflite` (the token embedding), `vision.tflite`
+(SigLIP and the projector on one camera's 224×224 image, run once per camera), `prefix.tflite`
+(Gemma 2B on every camera's image tokens and the prompt, to each layer's keys and values) and
+`head.tflite` (the action expert on those keys and values, the ten Euler steps unrolled, to the
+chunk of 50 actions). `convert onnx` writes the same first three and `step.onnx` in place of the
+head, one denoising step, the host running LeRobot's Euler loop as `convert.json`'s
+`interface.host.denoising` writes it. The host's part, recorded in the interface, is LeRobot's:
+the preprocessor, which writes the robot's state into the prompt as 256 bins and tokenizes with
+`google/paligemma-3b-pt-224` (a gated repository whose licence your Hugging Face account must
+have accepted), the prompt padded to the policy's `tokenizer_max_length` (200), the prefix's pad
+mask and positions, and the postprocessor. A folder converted from a `tune` output carries the
+tokenizer LeRobot saved into the tuned policy, as `tokenizer/` with the processor files, and its
+interface names that folder (`tokenizer_source` `folder`) instead of the Hub id; either way the
+interface records `tokenizer_fingerprint`, a sha256 of what the tokenizer computes, which a
+tuned policy's copy shares with the Hub tokenizer it was saved from and which keys `verify`'s
+closed-loop reference. `verify` holds the tokenizer the policy loads to that fingerprint, offline
+and in the closed loop, and refuses a folder whose interface records none. A camera the checkpoint declares empty is masked out
+of every attention, so the host feeds it zeros and does not run the vision graph for it. A
+prompt longer than `tokenizer_max_length` is refused, not cut, and so is a policy whose
+`image_resolution` is not square, another PaliGemma or action-expert variant, observation memory,
+real-time chunking, relative actions or an unmerged PEFT adapter, or whose preprocessor,
+postprocessor and `config.json` name different normalizations (the interface records all three).
+The interface's `n_action_steps` is the checkpoint's own; `closed_loop_n_action_steps` is the 10
+that `verify`'s LIBERO closed loop runs of each chunk. Each graph is compared with LeRobot's
+module and the four chained against `predict_action_chunk` with the same noise, as for GR00T; an
+fp32 whose chain is off by more than a thousandth of the mean |action|, or, for ONNX, whose
+cosine with the policy is under 0.9999, fails. Its LiteRT `int4` is GR00T's: rounded
+to nearest, with int8 channelwise for every fully connected weight whose input a block of 32 does
+not divide (SigLIP's MLP down projections, 4,304 wide) and every one with a block whose int4 scale
+would be 0 in float16, int4 with one scale per channel for a weight one block wide, and the
+weights each rule chose recorded in `convert.json`;
+its ONNX `int8` and `int4` are GR00T's `MatMulNBits`, whose quantizer pads such an input to whole
+blocks, but for the embedding table: it is 8-bit with one scale per hidden column, read through a
+DequantizeLinear after the Gather, where GR00T's has one scale for the whole table, which moved
+π0.5's int8 actions far from the policy's ([notes/vla.md, *π0.5*](notes/vla.md#π05)).
+Its ONNX `fp16` is GR00T's too, and ONNX Runtime 1.32.0's constant folding turns each Cast of a
+float16 weight into a float32 weight when the session loads (`constant_folding.cc`; run on a
+graph of two such weights, it kept neither Cast): the folder is about half the download, not half
+the memory.
+`verify` runs either folder on the CPU or, with `--backend gpu`, on the GPU: the LiteRT graphs
+through CompiledModel's GPU accelerator in float32, on a Mac each graph without a float
+embedding table sharing its constants, and refused unless all four are fully accelerated; the
+ONNX graphs on onnxruntime's CUDA provider on Linux and its WebGPU provider elsewhere (run on a
+Mac only), the CPU fallback off and the run's profile read for where each operator ran, refused if either left any
+operator to the CPU. `--backend npu` is refused, and `convert`
+refuses `--npu` and `--calibration-data` for a π0.5 policy. The numbers for
+`lerobot/pi05_libero_finetuned_v044` are in MEASUREMENTS.md, *A robot policy: π0.5 in LIBERO*.
+
 #### int4 by GPTQ for a VLA policy
 
 A SmolVLA policy's `int4` is computed by GPTQ, as on the LLM path ([int4 by GPTQ](#int4-by-gptq)),
@@ -1627,8 +1679,8 @@ The file with int8 layers is made so:
 Where GPTQ cannot run -- no split, too few frames, no layer reached, a step that fails, or the
 quantizer refusing the weights -- `int4` is rounded to nearest, as before, and `convert.json`'s
 `int4_weights` says why; so does the check's line, which reads `!` instead of ✓ and carries
-the reason as its `caveat`. GR00T's int4 is the quantizer's rounding (GPTQ is not wired for
-its graphs), and its export line says so the same way. `int4_weights` also records the calibration
+the reason as its `caveat`. GR00T's and π0.5's int4 is the quantizer's rounding (GPTQ is not
+wired for their graphs), and their export line says so the same way. `int4_weights` also records the calibration
 split by name and digest, the frames and episodes, the layers GPTQ computed and the ones it
 rounded, the norms folded, the weights off the grid, and how the file compared.
 

@@ -5,16 +5,17 @@ starts from text and a language model. Below: which models
 litetune takes, then the three kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M,
 InternVL3-1B and EmbeddingGemma 2, an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
-Bolt E2B and E4B, and a video, for SmolVLM2-500M. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
+Bolt E2B and E4B, and a video, for SmolVLM2-500M. Whisper is a [speech-to-text model](#speech-to-text-whisper). Five of the
 models are not language models: two embedding models,
 [EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
-[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
-robot policies, [SmolVLA](#robot-policies-smolvla) and
-[GR00T N1.7](#robot-policies-gr00t-n17). The
+[bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and three
+robot policies, [SmolVLA](#robot-policies-smolvla),
+[GR00T N1.7](#robot-policies-gr00t-n17) and [π0.5](#robot-policies-π05). The
 conditions some families carry are under [Qwen 3.5 and Gemma 4](limitations.md#qwen-35-and-gemma-4)
 and [LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25), Whisper's under
 [Whisper](limitations.md#whisper), the robot policies' under
-[SmolVLA](limitations.md#smolvla) and [GR00T N1.7](limitations.md#gr00t-n17);
+[SmolVLA](limitations.md#smolvla), [GR00T N1.7](limitations.md#gr00t-n17) and
+[π0.5](limitations.md#π05);
 what was measured is in [MEASUREMENTS.md](../MEASUREMENTS.md) and on
 [litetune.dev/models](https://litetune.dev/models).
 
@@ -324,6 +325,41 @@ int4 with no resolved cost on 100 LIBERO-Spatial episodes, as LiteRT graphs and 
 and the four LiteRT recipes offline on a Mac's CPU and Metal GPU
 ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-gr00t-n17-in-libero),
 [GR00T N1.7](limitations.md#gr00t-n17)).
+
+### Robot policies: π0.5
+
+LeRobot's π0.5 policy (`pi05` in its `config.json`), such as
+`lerobot/pi05_libero_finetuned_v044`, given as a local directory. It reads camera images, the
+robot's state (written into the prompt as discretized bins) and an instruction, and writes a
+chunk of 50 actions by ten flow-matching steps of its action expert.
+
+- **prepare** splits a LeRobot dataset by episode, as for SmolVLA.
+- **tune** runs LeRobot's `lerobot-train` with LeRobot's π0.5 LIBERO recipe (batch 64, 30,000
+  steps) and PI05Config's learning rate and schedule (2.5e-5 after 1,000 warmup steps, to
+  2.5e-6), full (`--method full`, the default) or LoRA with LeRobot's own targets for π0.5: the
+  action expert's query and value projections and the action and time projections. Of the two,
+  LoRA has run, on CUDA. LeRobot sizes that recipe
+  for a single 80 GB GPU (its `pi05.mdx`); on a 40 GB A100 the LoRA run was made at
+  `--batch-size 16`, where LeRobot reported 14.08 GB of GPU memory. A LoRA run on CUDA trained
+  `lerobot/pi05_libero_finetuned_v044`, and its output converted to LiteRT and ONNX and was
+  verified offline against the tuned policy
+  ([A π0.5 tuned by litetune](../MEASUREMENTS.md#a-π05-tuned-by-litetune-from-lerobotpi05_libero_finetuned_v044)).
+- **convert litertlm** writes four LiteRT graphs per recipe, fp32, fp16, int8 and int4: the
+  token embedding, the vision tower (one call per camera), the prefix (the language model over
+  the cameras and the prompt, to its keys and values) and the action head (the ten steps through
+  the action expert), each compared with LeRobot's own module and the four chained against the
+  policy. **convert onnx** writes four ONNX graphs per recipe, the same four recipes: the three
+  before the head, then one denoising step, the host running the ten
+  ([A VLA policy](formats.md#a-vla-policy-convert-litertlm-and-convert-onnx)).
+- **verify** runs the graphs in place of the policy's action call, offline and, on LIBERO, in
+  its simulator ([Robot actions](tasks.md#robot-actions-a-vla-policy)).
+- **bundle** does not apply, and neither do LoRA files on a shared base or the NPU compile.
+
+Measured: `lerobot/pi05_libero_finetuned_v044` converted on a Mac's CPU in all four recipes, each
+compared with the float policy offline on that Mac's CPU, its Metal GPU (LiteRT) and WebGPU (ONNX),
+and on an NVIDIA L4, through LiteRT's GPU accelerator and ONNX Runtime's CUDA provider, on Linux,
+and its LiteRT and ONNX int8 run in LIBERO's four suites on a Linux CPU ([MEASUREMENTS.md](../MEASUREMENTS.md#a-robot-policy-π05-in-libero),
+[π0.5](limitations.md#π05)).
 
 ## Pictures
 

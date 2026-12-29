@@ -64,6 +64,16 @@ enum ModelLogo {
         'the avatar of the HuggingFaceTB (Smol Models Research) organization '
         'on Hugging Face, https://huggingface.co/HuggingFaceTB',
   ),
+  physicalIntelligence(
+    name: 'Physical Intelligence',
+    file: 'physical-intelligence.png',
+    width: 64,
+    height: 64,
+    source:
+        'the avatar of the Physical-Intelligence organization on GitHub, '
+        'https://github.com/Physical-Intelligence, which publishes π0.5 in '
+        'openpi',
+  ),
   lerobot(
     name: 'LeRobot',
     file: 'lerobot.png',
@@ -166,6 +176,7 @@ enum ModelLogo {
       'nvidia' when name.contains('gr00t') => gr00t,
       'nvidia' => nvidia,
       'huggingfacetb' => smol,
+      'lerobot' when name.startsWith('pi05') => physicalIntelligence,
       'lerobot' => lerobot,
       'opengvlab' => internVl,
       'ibm-granite' => granite,

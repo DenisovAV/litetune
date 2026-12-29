@@ -230,8 +230,10 @@ _CONVERTER_UNAVAILABLE = (
     "it: it is the MLIR converter that turns a checkpoint into a `.tflite`. Its releases carry "
     "wheels for manylinux x86_64 and macOS on Apple Silicon and no source distribution, so "
     "Windows, ARM Linux and Intel macOS have nothing to install -- upstream tracks it as "
-    "google-ai-edge/litert-torch#968. Nothing else in litetune needs it: `prepare`, `tune`, "
-    "`verify`, `bundle` and `convert onnx` install everywhere their own pins do. Convert on a "
+    "google-ai-edge/litert-torch#968. Besides `convert litertlm`, the environments of GR00T "
+    "N1.7 and π0.5 pin it, so their `tune`, `convert` and `verify` need it too; `prepare`, "
+    "`tune`, `verify`, `bundle` and `convert onnx` of every other model install everywhere "
+    "their own pins do. Convert on a "
     "machine that has it (a Linux box, WSL2, Colab) and bring the `.litertlm` back -- `verify` "
     "takes it with the float checkpoint it came from and asks nothing of this environment"
 )
@@ -2975,6 +2977,10 @@ def cached_environments() -> list[CachedEnv]:
             VLA_LITERT_EXPORT,
             VLA_GROOT,
             VLA_GROOT_SIM,
+            VLA_PI05,
+            VLA_PI05_SIM,
+            VLA_PI05_CUDA,
+            VLA_PI05_SIM_CUDA,
         )
     }
     out = [
@@ -4692,6 +4698,90 @@ VLA_GROOT_SIM = StageEnv(
         "scipy==1.18.1",
     ),
     system_requirements=VLA_SIM.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# π0.5 (LeRobot policy `pi05`, docs/notes/vla.md "π0.5"): `convert litertlm` (`vla_pi05`),
+# `convert onnx` (`vla_pi05_onnx`), offline `verify` of either folder and `tune`. One environment
+# for all of them, as VLA_GROOT is, because the export needs litert-torch (torch 2.14.1,
+# VLA_LITERT_EXPORT says why) and the reference `verify` compares against must be the same
+# LeRobot code. LeRobot 0.7.1's `pi` extra adds transformers, scipy and sentencepiece (its wheel's
+# METADATA). Resolved with `uv pip compile` (uv 0.13.1, 2026-12-24) of `lerobot[pi,peft,dataset]
+# ==0.7.1`, VLA_LITERT_EXPORT's pins, peft and VLA's ONNX exporter and runtime, for Python 3.12
+# on macOS 14 arm64 and on manylinux_2_28 x86-64: the two agree on every package they share
+# (Linux adds torch's CUDA wheels and triton), and chose scipy 1.18.1 and sentencepiece 0.2.3,
+# pinned here with the rest.
+VLA_PI05 = StageEnv(
+    name="vla-pi05",
+    requirements=(
+        "lerobot[pi,peft,dataset]==0.7.1",
+        *VLA_LITERT_EXPORT.requirements[1:],
+        "peft==0.22.0",
+        "scipy==1.18.1",
+        "sentencepiece==0.2.3",
+        "onnx==1.24.0",
+        "onnx-ir==1.2.0",
+        "onnxscript==0.7.2",
+        "onnxruntime==1.32.0",
+        # `verify --backend gpu` of an ONNX folder off Linux: the WebGPU execution provider as
+        # a plugin library (ONNX_RUNTIME_WEBGPU), registered by the candidate at run time.
+        "onnxruntime-ep-webgpu==0.6.0",
+    ),
+    system_requirements=("ffmpeg",),
+    python_floor=(3, 12),
+)
+
+
+def _on_cuda(requirements: tuple[str, ...]) -> tuple[str, ...]:
+    """`requirements` with onnxruntime's CPU wheel swapped for onnxruntime-gpu at the same
+    version: the two install the same `onnxruntime` package and cannot share an environment."""
+    swapped = tuple(
+        "onnxruntime-gpu==1.32.0" if r == "onnxruntime==1.32.0" else r for r in requirements
+    )
+    if swapped == requirements:
+        raise ValueError("no onnxruntime==1.32.0 among the requirements to swap")
+    return swapped
+
+
+# `verify --backend gpu` of a π0.5 ONNX folder on Linux, on onnxruntime's CUDA execution
+# provider: VLA_PI05 with onnxruntime-gpu. No nvidia-* pins of its own: torch 2.14.1 pins the
+# CUDA 13 and cuDNN 9 wheels (nvidia-cudnn-cu13 9.24.0.43), and ONNX_RUNTIME_CUDA's cuDNN pin
+# conflicts with it. `uv pip compile` (uv 0.13.1, 2026-12-26) of exactly these requirements for
+# Python 3.12 on manylinux_2_28 x86-64 resolved, and it ran the four recipes on an NVIDIA L4
+# (MEASUREMENTS.md, *π0.5 on Linux*).
+VLA_PI05_CUDA = StageEnv(
+    name="vla-pi05-cuda",
+    requirements=_on_cuda(VLA_PI05.requirements),
+    system_requirements=VLA_PI05.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# Closed-loop `verify` of a π0.5 folder in LIBERO: VLA_PI05's pins with LeRobot's `libero` extra
+# and VLA_SIM's simulator pins. `uv pip compile` (uv 0.13.1, 2026-12-24) of these requirements
+# for Python 3.12 on manylinux_2_28 x86-64 resolved (robosuite 1.4.0, bddl 1.0.1), and again with
+# onnxruntime-ep-webgpu 0.6.0 among them (2026-12-26).
+VLA_PI05_SIM = StageEnv(
+    name="vla-pi05-sim",
+    requirements=(
+        "lerobot[pi,peft,dataset,libero]==0.7.1",
+        *VLA_PI05.requirements[1:],
+        "hf-libero==0.1.6",
+        "mujoco==3.3.7",
+    ),
+    system_requirements=VLA_SIM.system_requirements,
+    python_floor=(3, 12),
+    only_on=(wheels.linux_x86_64, "Linux x86-64"),
+)
+
+# The closed loop of a π0.5 ONNX folder on onnxruntime's CUDA execution provider: VLA_PI05_SIM
+# with onnxruntime-gpu, as VLA_PI05_CUDA. `uv pip compile` (uv 0.13.1, 2026-12-26) of exactly
+# these requirements for Python 3.12 on manylinux_2_28 x86-64 resolved. Not yet run.
+VLA_PI05_SIM_CUDA = StageEnv(
+    name="vla-pi05-sim-cuda",
+    requirements=_on_cuda(VLA_PI05_SIM.requirements),
+    system_requirements=VLA_PI05_SIM.system_requirements,
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
 )

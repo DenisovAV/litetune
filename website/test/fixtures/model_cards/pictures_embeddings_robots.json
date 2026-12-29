@@ -150,6 +150,32 @@
         "\"max_position_embeddings\": 512"
       ],
       "licence_link": "https://github.com/FlagOpen/FlagEmbedding/blob/master/LICENSE"
+    },
+    "lerobot/pi05_libero_finetuned_v044": {
+      "revision": "7152f13e",
+      "license": "gemma",
+      "licence": "Gemma Terms of Use",
+      "card": [
+        "datasets: - HuggingFaceVLA/libero",
+        "base_model: lerobot/pi05_libero_base",
+        "is a Vision-Language-Action (VLA) model with open-world generalization from Physical Intelligence, co-trained on robot demonstrations and large-scale multimodal data to execute long-horizon tasks in unseen real-world environments.",
+        "**Original paper:** [π0.5: A Vision-Language-Action Model with Open-World Generalization]",
+        "Checkpoint trained and evaluated on LIBERO tasks",
+        "**Inputs:** images (multi-view), proprio/state, optional language instruction",
+        "**Outputs:** continuous actions",
+        "**Training objective:** flow matching",
+        "# π₀.₅ (Pi05 Libero) (LeRobot)"
+      ],
+      "config": [
+        "\"observation.images.image\": { \"type\": \"VISUAL\", \"shape\": [ 3, 256, 256 ] }",
+        "\"observation.images.image2\": { \"type\": \"VISUAL\", \"shape\": [ 3, 256, 256 ] }",
+        "\"observation.state\": { \"type\": \"STATE\", \"shape\": [ 8 ] }",
+        "\"action\": { \"type\": \"ACTION\", \"shape\": [ 7 ] }",
+        "\"paligemma_variant\": \"gemma_2b\"",
+        "\"action_expert_variant\": \"gemma_300m\"",
+        "\"chunk_size\": 50"
+      ],
+      "licence_link": "https://ai.google.dev/gemma/terms"
     }
   }
 }
