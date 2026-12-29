@@ -200,9 +200,19 @@ def test_a_trained_projection_is_looked_up_however_far_it_moved(g):
 
     inits = {t.name: t for t in model.graph.initializer}
     inits[TABLE].CopyFrom(numpy_helper.from_array(_table(np)[::-1].copy(), TABLE))
-    report = g["share_table"](np, model, written=True)
+    # The builder's table is the checkpoint's weight; the trained projection is far from both.
+    report = g["share_table"](np, model, written=_table(np)[::-1].copy())
     assert report["moved"] > g["TIED_TOLERANCE"]
     assert [n.op_type for n in model.graph.node].count("GatherBlockQuantized") == 1
+
+
+def test_a_trained_projection_beside_a_table_that_is_not_the_checkpoints_is_refused(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits")
+    with pytest.raises(ValueError, match="embedding table differs from the checkpoint"):
+        g["share_table"](np, model, written=table[::-1].copy())
 
 
 def test_a_second_reader_of_the_table_is_refused(g):
@@ -331,7 +341,15 @@ def test_the_tuned_int4_weights_and_biases_are_what_the_graph_computes(g):
     assert sorted(report["written"]) == sorted(grids)
     assert report["biases"] == ["decoder.layers.0.self_attn.q_proj"]
     assert report["dropped_biases"] == ["decoder.layers.0.self_attn.k_proj"]
-    assert g["read_back"](np, {"decoder": model}, grids) < 1e-6
+    assert g["read_back"](np, {"decoder": model}, grids) == 0.0
+    # A scale that is not a number is refused, not dropped by the maximum.
+    q, s = grids["decoder.layers.0.self_attn.q_proj"]
+    nan = s.copy()
+    nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="not finite"):
+        g["read_back"](
+            np, {"decoder": model}, {**grids, "decoder.layers.0.self_attn.q_proj": (q, nan)}
+        )
     # A grid the graph does not hold reads back by as much as it differs.
     name = "decoder.layers.0.self_attn.q_proj"
     q, s = grids[name]

@@ -158,13 +158,14 @@ def head_of(graph):
     return node
 
 
-def share_table(np, model, written=False):
+def share_table(np, model, written=None):
     """The embedding lookup made to read the output projection's weight, and the table removed
-    (module docstring). `written`: the projection holds litetune's trained int4 grid of the one
-    tensor the table and the projection are, its node matched to the checkpoint's weight by
-    `write_int4` before it was written; its distance from the builder's table is then recorded,
-    not held to `TIED_TOLERANCE`. Returns a report; raises ValueError where the graph is not the
-    one this expects."""
+    (module docstring). `written`, the checkpoint's float weight of the one tensor the table and
+    the projection are, when the projection holds litetune's trained int4 grid of it (its node
+    matched to that weight by `write_int4` before it was written): the builder's table is then
+    held to `TIED_TOLERANCE` from that weight, and the trained projection's distance from the
+    table is recorded, not held to it. Returns a report; raises ValueError where the graph is not
+    the one this expects."""
     import onnx
     from onnx import helper, numpy_helper
     g = model.graph
@@ -200,7 +201,12 @@ def share_table(np, model, written=False):
             raise ValueError("the output projection is %sx%s, the table %sx%s"
                              % (attr(head, "N"), attr(head, "K"), vocab, width))
         moved = relative(np, dequantized(np, head, inits), table)
-        if moved > TIED_TOLERANCE and not written:
+        if written is not None:
+            off = relative(np, table, written)
+            if off > TIED_TOLERANCE:
+                raise ValueError("the embedding table differs from the checkpoint's by %.3g, "
+                                 "over %g" % (off, TIED_TOLERANCE))
+        elif moved > TIED_TOLERANCE:
             raise ValueError("the output projection differs from the embedding table by %.3g, "
                              "over %g" % (moved, TIED_TOLERANCE))
         blocks = -(-width // block)
@@ -359,10 +365,15 @@ def read_back(np, models, grids):
         inits = graph_inits(g)
         node = next(n for n in g.node if n.op_type == "MatMulNBits"
                     and n.input[1] == prefix + ".MatMul.weight_Q4G32")
-        want = np.asarray(q, np.float32) * np.repeat(
+        # In float64, as `dequantized` computes: a code times a float16 or float32 scale is
+        # exact there, so a grid written as it is reads back with no difference at all.
+        want = np.asarray(q, np.float64) * np.repeat(
             np.asarray(s, np.float32).astype(np.float16 if inits[node.input[2]].data_type == 10
-                                             else np.float32).astype(np.float32), 32, axis=1)
-        worst = max(worst, float(np.abs(dequantized(np, node, inits) - want).max()))
+                                             else np.float32).astype(np.float64), 32, axis=1)
+        off = float(np.abs(dequantized(np, node, inits) - want).max())
+        if not np.isfinite(off):
+            raise ValueError("%s reads back a value that is not finite" % name)
+        worst = max(worst, off)
     return worst
 
 
