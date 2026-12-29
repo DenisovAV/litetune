@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2417,6 +2418,27 @@ def test_the_closed_loop_runs_an_int8_folder_where_the_memory_holds_it(tmp_path,
     assert closed["protocol"]["memory_plan"]["fits"] is True
 
 
+@pytest.mark.parametrize(("gpu_gb", "children"), [(24, None), (64, 1)], ids=str)
+def test_an_int8_candidate_on_linuxs_gpu_is_bounded_by_the_gpus_memory(
+    tmp_path, monkeypatch, gpu_gb, children
+):
+    # The RAM plan passes at 96 GB; each child's graphs on the GPU are what bounds the children:
+    # on a 24 GB GPU, as an L4 has, not even one fits, and the run stops before it starts one.
+    _, sim, _ = _linux_gpu_run(tmp_path, monkeypatch, "int8", 96 * GB)
+    spec = next(s for s in sim.specs if s.get("side") == "candidate")
+    per_child = spec["groot_memory"]["candidate_gpu"]
+    gpu = types.SimpleNamespace(total_memory=gpu_gb * GB)
+    cuda = types.SimpleNamespace(is_available=lambda: True, get_device_properties=lambda i: gpu)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    ns = _namespace(vla_verify.PI05_CLOSED_LOOP_SCRIPT)
+    if children is None:
+        assert per_child > 24 * GB
+        with pytest.raises(ns["Stopped"]):
+            ns["memory_children"](spec, 96 * GB)
+    else:
+        assert ns["memory_children"](spec, 96 * GB) == children
+
+
 def test_the_closed_loop_on_a_mac_gpu_is_refused_for_the_platform(tmp_path):
     tree = pi05_tree(tmp_path)
     gpu = {**pi05_runtime(), "accelerator": "gpu"}
@@ -2462,17 +2484,17 @@ def test_a_config_without_chunk_size_runs_at_lerobots_default():
 # sharing, off on Linux (`vla_litert.gpu_sharing`, LiteRT#13533); at origin/main 85a253a0 they
 # were 3135691a… and fd54f090….
 MAIN_CLOSED_LOOP_SHA256 = {
-    "smolvla": "88256951826db07d952b7d9f3f049078842202c031cf1073f792d449b2dfc2cc",
-    "groot": "02d357048317321aad498a51d3f02af8d52f359c118e5a5046f91e2e97fd77fe",
+    "smolvla": "88a68e44c940e5a82981174a01cbec34402a6d095ff0f5993c0f42e00b7425f6",
+    "groot": "ed80b9ecdd09d5e6b8063ca0cb27cb13c65e2472c99d7744fbec7cfcbfc301df",
 }
 MAIN_REFERENCE_KEY = {
-    "smolvla": "9cc9bf8ad0e4b29fbf10f8225b6794a3a85e8facbfdfed21ee3b9e3709f0c601",
-    "groot": "67138c250f437cf625336e7bb1b90d98f129a7a6c8162dc1881d00313c9b40f2",
+    "smolvla": "61008ead31597f009d68b1487120a334d71f6db8aca8d3290a5dbe98e76a3e14",
+    "groot": "2c1da6f80bbfd004f62677dddec49d834f6ac6d1f39904db0a7f3b6f40d22cca",
 }
 # The key `_closed_loop_run`'s π0.5 run caches its reference under: its script less the
 # candidate's serving code (`vla_verify.PI05_REFERENCE_KEY_SCRIPT`), its horizon and its pinned
 # tokenizer and what that computes. A change to any of them changes it, and must be one on purpose.
-PI05_REFERENCE_KEY = "35de2cb6afe10de1c8b616cf5deacc658eb9098e94f5a24ab1a476b7089beade"
+PI05_REFERENCE_KEY = "47344231c2754d3e87e5d908ab4e1ee404dac0c4f361bba6579655367c6cf4b0"
 
 
 # litetune's version is in every key; the tests that compare the keys above pin it to 0.13.1.
@@ -3632,3 +3654,32 @@ def test_a_folder_converted_with_a_full_recipe_name_gets_its_precisions_linux_pl
     assert vla_pi05_verify.linux_litert_gpu_plan("none", 10**9, 10**12) == (
         vla_pi05_verify.linux_litert_gpu_plan("fp32", 10**9, 10**12)
     )
+
+
+def test_offline_verify_keeps_what_the_graphs_are_given_on_disk(tmp_path):
+    # The references for every sample come first; their feeds wait on disk, not beside the policy.
+    ns: dict[str, Any] = {"__name__": "pi05_offline_test"}
+    exec(compile(vla_pi05_verify.OFFLINE_SCRIPT, "<pi05-offline>", "exec"), ns)
+    feeds = ns["DiskFeeds"](tmp_path, np)
+    rng = np.random.default_rng(0)
+    given = []
+    for _ in range(3):
+        one = (
+            [rng.random((1, 3, 8, 8), dtype=np.float32) for _ in range(3)],
+            [True, True, False],
+            rng.integers(0, 9, (1, 5)),
+            np.ones((1, 5), bool),
+            rng.random((1, 4, 6), dtype=np.float32),
+        )
+        feeds.append(one)
+        given.append(one)
+    assert len(feeds) == 3 and len(list(tmp_path.iterdir())) == 3
+    for want, got in zip(given, feeds, strict=False):
+        assert got[1] == want[1]
+        for a, b in zip(want[0], got[0], strict=False):
+            assert np.array_equal(a, b) and a.dtype == b.dtype
+        for k in (2, 3, 4):
+            assert np.array_equal(want[k], got[k]) and want[k].dtype == got[k].dtype
+    assert feeds[-1][4].shape == (1, 4, 6)
+    with pytest.raises(IndexError):
+        feeds[3]

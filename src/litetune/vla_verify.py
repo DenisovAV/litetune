@@ -1676,6 +1676,35 @@ def cgroup_limit_files(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
     return files
 
 
+def windows_memory_bytes():
+    """The machine's physical memory on Windows, where os.sysconf is missing (kernel32
+    GlobalMemoryStatusEx, ullTotalPhys); None elsewhere or where the call fails."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(MemoryStatusEx)
+    try:
+        ok = getattr(ctypes, "windll").kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    except (AttributeError, OSError):
+        return None
+    return int(status.ullTotalPhys) if ok and status.ullTotalPhys > 0 else None
+
+
 def memory_bytes(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
     """The memory this process's children may use: the machine's physical memory, or the lowest
     cgroup limit from this process's cgroup up to the root where one is set and lower (a
@@ -1685,7 +1714,9 @@ def memory_bytes(proc="/proc/self/cgroup", root="/sys/fs/cgroup"):
     try:
         known.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
     except (AttributeError, ValueError, OSError):
-        pass
+        windows = windows_memory_bytes()
+        if windows:
+            known.append(windows)
     for path in cgroup_limit_files(proc, root):
         try:
             with open(path, encoding="ascii") as f:

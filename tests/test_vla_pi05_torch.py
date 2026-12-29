@@ -572,9 +572,16 @@ def _pi05_lora_checkpoint(tmp_path: Path, layout: str = "lerobot") -> tuple[Any,
     configuration = pytest.importorskip("lerobot.policies.pi05.configuration_pi05")
     from safetensors.torch import save_file
 
-    from litetune.vla_tune import _VLA_TRAIN_SCRIPT
+    modeling = pytest.importorskip("lerobot.policies.pi05.modeling_pi05")
+    policy_class = modeling.PI05Policy
 
-    pi05_state_name = _namespace(_VLA_TRAIN_SCRIPT)["pi05_state_name"]
+    class LeRobotKeys:
+        # PI05Policy's own load-time key conversion, run on a policy-less stand-in: litetune's
+        # names are checked against LeRobot's code, not against litetune's own rule.
+        config = configuration.PI05Config()
+        _convert_openpi_state_dict = policy_class._convert_openpi_state_dict
+        _fix_pytorch_state_dict_keys = policy_class._fix_pytorch_state_dict_keys
+        _prepare_pretrained_state_dict = policy_class._prepare_pretrained_state_dict
 
     module: Any = torch.nn.Module
     base_dir = tmp_path / "base"
@@ -605,7 +612,7 @@ def _pi05_lora_checkpoint(tmp_path: Path, layout: str = "lerobot") -> tuple[Any,
             policy = cls(config).to(getattr(torch, dtype) if isinstance(dtype, str) else dtype)
             # LeRobot's load renames OpenPI's keys and adds the prefix (modeling_pi05.py).
             state = load_file(str(Path(name) / "model.safetensors"))
-            policy.load_state_dict({pi05_state_name(k): v for k, v in state.items()})
+            policy.load_state_dict(LeRobotKeys()._convert_openpi_state_dict(state))
             return policy
 
     base = Tiny(configuration.PI05Config()).to(torch.bfloat16)

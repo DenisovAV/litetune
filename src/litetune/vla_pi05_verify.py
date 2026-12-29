@@ -113,7 +113,13 @@ def policy_parameters(weights: Path) -> int:
         header = json.loads(f.read(size))
     if not isinstance(header, dict):
         raise ValueError(f"{weights}: its header is not a JSON object")
-    shapes = {k: v["shape"] for k, v in header.items() if k != "__metadata__"}
+    # LeRobot copies the lm_head under either name, with or without the `model.` prefix an OpenPI
+    # checkpoint's keys lack (modeling_pi05.py:1296-1302).
+    shapes = {
+        k if k.startswith("model.") else "model." + k: v["shape"]
+        for k, v in header.items()
+        if k != "__metadata__"
+    }
     count = sum(math.prod(s) for s in shapes.values())
     if _LM_HEAD in shapes and _EMBED not in shapes:
         count += math.prod(shapes[_LM_HEAD])
@@ -1095,6 +1101,39 @@ def versions():
     return out
 
 
+class DiskFeeds:
+    """What the graphs are given for each sample (`pi05_feeds`), kept in `at` (a directory) as
+    each is recorded rather than in memory: the references for every sample are computed before
+    the graphs run, and a held-out set of a thousand chunks would otherwise hold their images,
+    about 1.8 MB a chunk, beside the float policy. A sequence of the same tuples, read back."""
+
+    def __init__(self, at, np):
+        self.at, self.np, self.count = Path(at), np, 0
+
+    def append(self, feeds):
+        images, keeps, tokens, masks, noise = feeds
+        arrays = {f"image{k}": image for k, image in enumerate(images)}
+        self.np.savez(self.at / f"{self.count}.npz", keeps=self.np.asarray(keeps, bool),
+                      tokens=tokens, masks=masks, noise=noise, **arrays)
+        self.count += 1
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, i):
+        if i < 0:
+            i += self.count
+        if not 0 <= i < self.count:
+            raise IndexError(i)
+        with self.np.load(self.at / f"{i}.npz", allow_pickle=False) as f:
+            keeps = [bool(k) for k in f["keeps"]]
+            images = [f[f"image{k}"] for k in range(len(keeps))]
+            return images, keeps, f["tokens"], f["masks"], f["noise"]
+
+    def __iter__(self):
+        return (self[i] for i in range(self.count))
+
+
 def noise_seed(seed, episode, frame):
     """One seed per sample, from the split's seed and the frame's place in the dataset (the
     SmolVLA runner's own rule)."""
@@ -1163,7 +1202,9 @@ def run(spec):
 
     action_dim = config.action_feature.shape[0]
     original = modeling_pi05.PI05Pytorch.sample_actions
-    feeds = []
+    # In the host's work directory for this run (`stage_dir`), which it removes on every exit.
+    kept = Path(tempfile.mkdtemp(prefix="pi05-feeds-", dir=spec["stage_dir"]))
+    feeds = DiskFeeds(kept, np)
     record = pi05_record(candidate, feeds)
     modeling_pi05.PI05Pytorch.sample_actions = original
     tokens = {}
@@ -1210,8 +1251,10 @@ def run(spec):
         preds = candidate.run_all(feeds, work)
     except BaseException:
         pi05_remove_dir(work, failing=True)
+        pi05_remove_dir(kept, failing=True)
         raise
     pi05_remove_dir(work, failing=False)
+    pi05_remove_dir(kept, failing=False)
     samples, skipped, nonfinite = [], 0, {"reference": [], "candidate": []}
     for h, pred in zip(held, preds):
         episode, frame, ref = h["episode"], h["frame"], h["ref"]

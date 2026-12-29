@@ -705,10 +705,9 @@ that reads the prefix's cached keys and values (lerobot 0.7.1 `policies/pi05/mod
 - `head` (LiteRT): the action expert on those keys and values, the ten Euler steps unrolled, to the
   (1, 50, 32) chunk; `step` (ONNX): one denoising step, the host running the ten.
 
-The rewrites (`vla_pi05.PATCHES`, in the export process only): a strict load (LeRobot's
-`PI05Policy.from_pretrained` catches a failed state-dict load and returns the policy with random
-weights; litetune converts the checkpoint's keys with LeRobot's own function and loads them with
-`strict=True` under transformers' `no_init_weights`), the cache as tensors, the 4-D masks from the
+The rewrites (`vla_pi05.PATCHES`, in the export process only): a strict load (litetune
+converts the checkpoint's keys with LeRobot's own function and loads them with `strict=True` under
+transformers' `no_init_weights`, so every weight is the checkpoint's), the cache as tensors, the 4-D masks from the
 pad mask, attention without a 5-D expand, the time embedding's frequencies as constants (LeRobot
 computes them in float64), the Euler loop unrolled, and the empty camera not encoded. LeRobot runs
 the vision tower on a -1 image for each empty camera and then masks its tokens out of every
@@ -724,8 +723,7 @@ int4 with one scale per channel for a weight one block wide. ONNX's int8 and int
 `MatMulNBits` recipes; ONNX Runtime 1.32.0's quantizer pads the 4,304 input to whole blocks of 32
 (`matmul_nbits_quantizer.py`). The embedding table is int8 with one scale per hidden column
 (`vla_pi05_onnx.table_int8`), where GR00T's `quantize_dynamic` of the Gather gives the whole table
-one scale, and the int8 chain's cosine with the policy is 0.99914 (MEASUREMENTS.md, *A robot
-policy: π0.5 in LIBERO*).
+one scale (the chained results in MEASUREMENTS.md, *A robot policy: π0.5 in LIBERO*).
 
 `verify --backend gpu` runs the LiteRT graphs as GR00T's run (`vla_pi05_verify.Pi05Candidate`):
 CompiledModel's GPU accelerator alone, float32 activations (`enforce_f32`), on a Mac constant
@@ -750,8 +748,8 @@ attention output and its gate two-dimensional, the same values element by elemen
 LeRobot's bias by a torch test; the ONNX step shares the code. With the ten steps unrolled each
 step's gate is a constant, and the converter's FuseFullyConnectedAndMul (TensorFlow's
 `optimize_pass.cc`) would fold a constant multiply of the same rank into the fully connected
-weight before it, one copy per step; `_gated` clamps the projection to ±3e38 first, which changes
-only a value beyond float32's largest, so the multiply stays apart. The ONNX
+weight before it, one copy per step; `_gated` clamps the projection to ±3e38 first (`GATE_CLAMP`), which changes
+only a value beyond 3e38, so the multiply stays apart. The ONNX
 graphs run on onnxruntime's WebGPU plugin provider (onnxruntime-ep-webgpu 0.6.0, in `vla-pi05`)
 off Linux, and on its CUDA provider on Linux (`vla-pi05-cuda`, which swaps onnxruntime for
 onnxruntime-gpu 1.32.0) with its TF32 off (`PI05_PROVIDER_OPTIONS`, read back from each session and
@@ -766,7 +764,7 @@ What was measured on `lerobot/pi05_libero_finetuned_v044` is in MEASUREMENTS.md,
 π0.5 in LIBERO*: each graph against what LeRobot computed on the same seeded observations and the
 four chained against `predict_action_chunk` with the same noise, for every recipe of both
 formats; offline `verify` of every recipe on held-out LIBERO episodes; two changes to the expert
-step that the fp32 gate fails; the LoRA plan built as `lerobot-train` builds it; and LiteRT and
+step that the fp32 gate catches; the LoRA plan built as `lerobot-train` builds it; and LiteRT and
 ONNX int8 in LIBERO's closed loop, both sides taking 10 of each chunk's 50 actions (LeRobot's
 LIBERO setting for π0.5).
 

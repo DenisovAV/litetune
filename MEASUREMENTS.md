@@ -7701,8 +7701,9 @@ fp32 0.95, int8 0.97, int4 0.91, no cost resolved.
 ## A robot policy: π0.5 in LIBERO
 
 `lerobot/pi05_libero_finetuned_v044` at `7152f13e` (`model.safetensors` sha256 `877b3ec1…`),
-LeRobot's π0.5 fine-tuned on LIBERO, converted in all four recipes on an Apple M5 Pro Mac on
-2026-12-24, its LiteRT and ONNX int8 also on Linux x86-64 for LIBERO's closed loop on 2026-12-25.
+LeRobot's π0.5 fine-tuned on LIBERO, converted in all four recipes on an Apple M5 Pro Mac from
+2026-12-24 (each section gives its folders' dates), its LiteRT and ONNX int8 also on Linux x86-64
+for LIBERO's closed loop on 2026-12-25.
 Environment `vla-pi05` (lerobot 0.7.1, torch 2.14.1, transformers 5.22.2, litert-torch 0.11.1,
 ai-edge-litert 2.4.1, ONNX Runtime 1.32.0), the tokenizer `google/paligemma-3b-pt-224` at
 `35e4f464`.
@@ -7758,22 +7759,21 @@ units (mean 0.208). LiteRT and ONNX fp16 and int4 converted on 2026-12-24, ONNX 
 | peak RSS of the export | 34.74 GB | 34.77 GB | 39.06 GB | 46.53 GB |
 | files | 8.67 GB | 2.46 GB | 6.49 GB | 2.23 GB |
 
-The chained ONNX cosines against the policy are 0.99914 at int8, 0.878 at int4 and 1 − 4e-9 at
-fp16. Both int4 builds are rounded to nearest and move the chain by 35% (ONNX) and 48%
+Both int4 builds are rounded to nearest and move the chain by 35% (ONNX) and 48%
 (LiteRT) of the mean |action|, against 3.2% and 19% at int8.
 
 ### The fp32 gate
 
-fp32 fails its convert when the chain is off by more than 1e-3 of the mean |action| or, for ONNX,
-its cosine with the policy is under 0.9999. Two changes to the action expert's step, each built
+fp32 passes its convert when the chain is within 1e-3 of the mean |action| and, for ONNX, its
+cosine with the policy is at least 0.9999. Two changes to the action expert's step, each built
 from a copy of the source and converted at fp32:
 
 | change | LiteRT fp32 chain, mean / max | ONNX fp32 chain, mean / max, cosine | both |
 |---|---|---|---|
-| the prefix mask inverted: the expert reads the prompt's padding and none of the prefix | 0.440 / 3.02 (1.07 of the mean) | 0.440 / 3.02, 0.042 | failed |
-| the action tokens masked from each other | 0.355 / 2.88 (0.86 of the mean) | 0.355 / 2.88, 0.186 | failed |
+| the prefix mask inverted: the expert reads the prompt's padding and none of the prefix | 0.440 / 3.02 (1.07 of the mean) | 0.440 / 3.02, 0.042 | caught |
+| the action tokens masked from each other | 0.355 / 2.88 (0.86 of the mean) | 0.355 / 2.88, 0.186 | caught |
 
-The gate fails both.
+The gate catches both.
 
 ### Offline verify
 
@@ -7786,8 +7786,8 @@ mean / max |Δ|:
 |---|---|---|---|---|
 | LiteRT fp32 | 10 | 3.2e-7 / 3.9e-6 | 8.2e-8 / 1.3e-6 | 958 s, 35.11 GB |
 | LiteRT int8 | 10 | 0.0118 / 0.127 | 2.6e-3 / 0.029 | 128 s, 27.92 GB |
-| ONNX fp32 | 10 | 3.1e-7 / 3.6e-6 | 8.3e-8 / 1.2e-6 | 308 s, 25.70 GB |
-| ONNX int8 | 10 | 3.8e-3 / 0.028 | 1.3e-3 / 0.021 | 433 s, 25.70 GB |
+| ONNX fp32 | 10 | 3.1e-7 / 3.6e-6 | 8.3e-8 / 1.2e-6 | 284 s, 25.71 GB |
+| ONNX int8 | 10 | 3.8e-3 / 0.028 | 1.3e-3 / 0.021 | 323 s, 25.71 GB |
 
 Offline `verify` reports |Δ|.
 
@@ -7796,9 +7796,9 @@ Offline `verify` reports |Δ|.
 `lerobot/pi05_libero_finetuned_v044`'s four recipes, offline `verify` on an Apple M5 Pro Mac on the protocol of *Offline verify*:
 LiteRT through CompiledModel on the CPU and on the Metal GPU alone with float32 activations,
 converted on 2026-12-27, int4 the folder converted again that day with a rank-2 input for the
-fully connected ops LiteRT#12496 stops and verified on 2026-12-28; ONNX through ONNX Runtime 1.32.0's CPU provider and
-onnxruntime-ep-webgpu 0.6.0's WebGPU provider, converted on 2026-12-26 before the step's gate
-clamp. Every LiteRT graph was fully accelerated on the Metal GPU and WebGPU's profile put every
+quantized fully connected ops (LiteRT#12496) and verified on 2026-12-28; ONNX through ONNX Runtime 1.32.0's CPU provider and
+onnxruntime-ep-webgpu 0.6.0's WebGPU provider, fp16 and int4 converted on 2026-12-26, fp32 and
+int8 on 2026-12-29. Every LiteRT graph was fully accelerated on the Metal GPU and WebGPU's profile put every
 operator on the GPU. mean / max |Δ|, normalised, and the size of `head.tflite`:
 
 | recipe | LiteRT, CPU | LiteRT, Metal GPU | ONNX, CPU | ONNX, WebGPU | `head.tflite` |
@@ -7829,9 +7829,9 @@ Each recipe moves the actions as little as in the Mac's ONNX columns.
 ### π0.5 on Linux: LiteRT's GPU accelerator
 
 `lerobot/pi05_libero_finetuned_v044`'s four LiteRT recipes of *π0.5 on a Mac*, int4 converted
-again on 2026-12-27 at litetune `f5b86b57` with a rank-2 input for the fully connected ops LiteRT#12496 stops, offline
-`verify --backend gpu` of each on one NVIDIA L4 on a 64 GB machine (driver 580.196.07 with
-`libnvidia-gl-580-server` and `libegl1`, WebGPU over Vulkan, ai-edge-litert 2.4.1) on
+again on 2026-12-27 at litetune `f5b86b57` with a rank-2 input for the quantized fully connected ops (LiteRT#12496), offline
+`verify --backend gpu` of each on one NVIDIA L4 on a 64 GB machine (WebGPU over Vulkan,
+ai-edge-litert 2.4.1) on
 2026-12-28, on the protocol of *Offline verify*: constant tensor sharing off, every reference
 computed and the policy freed before the graphs compile, one graph at a time. Every graph was
 fully accelerated. mean / max |Δ|, normalised, per call, median, and the peak RSS of verify's
