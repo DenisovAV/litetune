@@ -800,9 +800,12 @@ def test_a_whisper_webgpu_folder_adds_up_its_matmuls_in_float32(toolchain, tmp_p
         stt_onnx.SttOnnxRequest(model="openai/whisper-tiny", output_dir=tmp_path / "onnx")
     )
     assert result.outcome is Outcome.PASSED, result.as_dict()
-    fp32 = json.loads((tmp_path / "onnx" / "webgpu-fp32" / "genai_config.json").read_text())
-    assert fp32["model"]["encoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
-    for name in ("webgpu-fp16", "webgpu-int8", "webgpu-int4"):
+    for name in ("webgpu-fp32", "webgpu-int4"):
+        left = json.loads((tmp_path / "onnx" / name / "genai_config.json").read_text())
+        assert left["model"]["encoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
+        check = stt_onnx.ACCUMULATION_CHECK.format(variant=name)
+        assert not any(c.name == check for c in result.checks.checks)
+    for name in ("webgpu-fp16", "webgpu-int8"):
         config = json.loads((tmp_path / "onnx" / name / "genai_config.json").read_text())
         for section in ("encoder", "decoder"):
             options = config["model"][section]["session_options"]["provider_options"]

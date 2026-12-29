@@ -768,8 +768,8 @@ def _options(tmp_path: Path, variant: str) -> Any:
     return config["model"]["decoder"]["session_options"]["provider_options"]
 
 
-@pytest.mark.parametrize("recipe", ["fp16", "int8", "int4"])
-def test_a_webgpu_folder_with_float16_inputs_adds_up_its_matmuls_in_float32(run, tmp_path, recipe):
+@pytest.mark.parametrize("recipe", ["fp16", "int8"])
+def test_a_webgpu_fp16_or_int8_folder_adds_up_its_matmuls_in_float32(run, tmp_path, recipe):
     result = run_onnx_export(
         _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=(recipe,))
     )
@@ -790,11 +790,15 @@ def test_a_webgpu_folder_with_float16_inputs_adds_up_its_matmuls_in_float32(run,
     assert folder is not None and folder.convert_json_matches
 
 
-def test_a_webgpu_fp32_folder_is_left_as_the_builder_wrote_it(run, tmp_path):
-    # MatMul adds up in float32 already where its inputs are float32 (matmul.cc:314-315).
-    result = run_onnx_export(_request(_checkpoint(tmp_path, _record()), tmp_path))
+@pytest.mark.parametrize("recipe", ["fp32", "int4"])
+def test_a_webgpu_fp32_or_int4_folder_is_left_as_the_builder_wrote_it(run, tmp_path, recipe):
+    # fp32's MatMuls add up in float32 already (matmul.cc:314-315); int4's answers did not move
+    # with the option, and its prefill was slower.
+    result = run_onnx_export(
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=(recipe,))
+    )
     assert result.outcome is Outcome.PASSED
-    assert _options(tmp_path, "webgpu-fp32") == [{"webgpu": {}}]
+    assert _options(tmp_path, f"webgpu-{recipe}") == [{"webgpu": {}}]
     assert not any(c.startswith("onnx webgpu accumulation") for c in _checks(result))
 
 
@@ -846,12 +850,12 @@ def test_a_session_nested_in_the_decoder_s_pipeline_adds_up_in_float32_too(run, 
 
     run.on_build = nest
     result = run_onnx_export(
-        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("int4",))
+        _request(_checkpoint(tmp_path, _record()), tmp_path, recipes=("int8",))
     )
-    config = json.loads((tmp_path / "out" / "webgpu-int4" / GENAI_CONFIG).read_text("utf-8"))
+    config = json.loads((tmp_path / "out" / "webgpu-int8" / GENAI_CONFIG).read_text("utf-8"))
     part = config["model"]["decoder"]["pipeline"][0]["part"]
     assert part["session_options"]["provider_options"] == [{"webgpu": ACC}]
-    assert "decoder.pipeline.part" in _detail_of(result, "onnx webgpu accumulation webgpu-int4")
+    assert "decoder.pipeline.part" in _detail_of(result, "onnx webgpu accumulation webgpu-int8")
 
 
 def test_a_config_the_accumulation_cannot_edit_fails_and_publishes_nothing(

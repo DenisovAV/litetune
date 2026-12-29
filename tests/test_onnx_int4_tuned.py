@@ -192,9 +192,8 @@ def test_one_gptq_and_one_tuning_serve_every_provider_and_each_folder_is_written
         # The tuning modelled the CPU provider's arithmetic; a GPU folder's check says so.
         assert ("CPU provider's arithmetic" in detail) is (variant != "cpu-int4-tuned")
     config = json.loads((tmp_path / "out" / "webgpu-int4-tuned" / GENAI_CONFIG).read_text())
-    assert config["model"]["decoder"]["session_options"]["provider_options"] == [
-        {"webgpu": {"enableMatmulFp32Accumulation": "1"}}
-    ]
+    # int4-tuned is int4's graph: no float32 sums on WebGPU (`ACCUMULATED_PRECISIONS`).
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [{"webgpu": {}}]
     assert result.as_dict()["tuning"] == TUNING
     # GPTQ's and the tuning's work does not stay in the output directory.
     assert not (tmp_path / "out" / int4_gptq.WORK_DIR_NAME).exists()

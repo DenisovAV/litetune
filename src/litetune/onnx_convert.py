@@ -756,7 +756,10 @@ ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
 # `webgpu_execution_provider.h:69-72`, `math/matmul.cc:86`); onnxruntime-genai 0.20.0 passes
 # provider_options through as written and turns it on itself only for a batch above 1 and for
 # dflash2 (`src/ep/webgpu/session_options.cpp:18-31`). It acts only where a MatMul's input is
-# float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it. On an Apple GPU it
+# float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it, and so is an int4
+# or int4-tuned one: on five checkpoints it changed none of int4's answers measurably while
+# costing its prefill about 7 % on an Apple GPU, where fp16 and int8 came closer to the float
+# model on all five (2026-12-29, 1,000 emotion rows each). On an Apple GPU it
 # also turns off the subgroup-matrix MatMul (`math/matmul.cc:515`), whose Metal kernels cannot
 # yet take float16 inputs to float32 results (microsoft/onnxruntime#34028): measure its price
 # there again when the pin moves. microsoft/onnxruntime#34521 makes the 8x8x8 MatMulNBits tile
@@ -3123,10 +3126,14 @@ def resize_straight(folder: Path, size: tuple[int, int]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+# The precisions whose WebGPU folders get `WEBGPU_FP32_ACCUMULATION` (see there for why).
+ACCUMULATED_PRECISIONS: Final = ("fp16", "int8")
+
+
 def accumulates_in_float32(provider: str, precision: str) -> bool:
-    """Whether litetune sets `WEBGPU_FP32_ACCUMULATION` on a folder: a WebGPU folder whose
-    MatMuls take float16 inputs, which is every precision but fp32 (`math/matmul.cc:314-315`)."""
-    return provider.lower() == "webgpu" and precision != "fp32"
+    """Whether litetune sets `WEBGPU_FP32_ACCUMULATION` on a folder: a WebGPU fp16 or int8
+    folder (`ACCUMULATED_PRECISIONS`)."""
+    return provider.lower() == "webgpu" and precision in ACCUMULATED_PRECISIONS
 
 
 def _sessions(node: Any, path: str) -> Iterator[tuple[str, dict[str, Any]]]:

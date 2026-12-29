@@ -467,12 +467,15 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   every file's sha256. That folder is what `og.Model(folder)` loads, and the layout
   flutter_edge_ai's ONNX package reads; no folder has been run in flutter_edge_ai. A folder
   that already exists is not written over.
-- **A `webgpu-*` folder adds up in float32.** Its `genai_config.json` sets the WebGPU
-  provider's `enableMatmulFp32Accumulation` to `"1"` in every session, which the builder does
-  not write, for every precision but fp32, whose MatMuls add up in float32 already. Without
-  it, MatMul, Gemm and MatMulNBits add up float16 inputs in float16. On Qwen2.5-0.5B-Instruct's
-  `webgpu-fp16` folder, on an Apple Silicon Mac's GPU against the float32 model on 1,000 rows,
-  17 rows answered differently without the option and 2 with it.
+- **A `webgpu-fp16` or `webgpu-int8` folder adds up in float32.** Its `genai_config.json`
+  sets the WebGPU provider's `enableMatmulFp32Accumulation` to `"1"` in every session, which
+  the builder does not write. Without it, MatMul, Gemm and MatMulNBits add up float16 inputs in
+  float16. Measured on an Apple Silicon Mac's GPU against the float32 model on 1,000 rows,
+  on Qwen2.5-0.5B-Instruct, LFM2.5-350M, LFM2.5-230M, LFM2-700M and Gemma 3 270M: with it,
+  fp16 and int8 folders answered differently from the float model on fewer rows on all five
+  (Qwen2.5-0.5B-Instruct's fp16, 17 rows without it and 2 with it). An fp32 folder adds up in
+  float32 already, and an int4 folder is left without it: its answers did not move measurably,
+  and its prefill was about 7 % slower.
 - **Built by** onnxruntime-genai 0.20.0's model builder, in an environment of its own
   (`onnx-export`: torch 2.16.0, transformers 5.27.1, onnxruntime 1.32.0); Python 3.12–3.14.
   For SmolVLM2-500M and InternVL3-1B, which the builder has no model for, it builds the
