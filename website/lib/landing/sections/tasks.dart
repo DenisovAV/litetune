@@ -53,9 +53,8 @@ class Tasks extends StatelessComponent {
   static const tuning =
       'a full fine-tune, the default, on text rows; LoRA (--method lora), '
       'the one method for rows with images, audio or video; LoRA on a 4-bit '
-      'base (QLoRA, --quantized-base), which tune picks on CUDA for text rows '
-      "when the base's bfloat16 weights do not fit the GPU, and takes on a Mac GPU "
-      'with --quantized-base nf4; or a LoRA file '
+      'base (QLoRA, --quantized-base), which tune picks for text rows on CUDA '
+      "or a Mac GPU when the base's bfloat16 weights do not fit the GPU; or a LoRA file "
       '(.lora.tflite) for one shared base (--delivery adapter)';
 
   /// docs/tasks.md, *How to tune: full, LoRA, QLoRA or a LoRA file*.

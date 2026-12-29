@@ -4,7 +4,7 @@
 
 **Linux, macOS on Apple Silicon or Windows on x64**, Python 3.12 — with
 an LLM's `convert litertlm` needing Linux x86_64 or an Apple Silicon Mac, for the reason below,
-and a robot policy's stages on Linux `ffmpeg`; which stages take a newer Python is below
+and a robot policy's stages on Linux, and `prepare` of rows with a video on Linux and macOS, `ffmpeg`; which stages take a newer Python is below
 ([Python versions](#python-versions)).
 The pinned wheels set the minimums. On Linux: glibc 2.27 for `convert litertlm`
 and `towers` (`litert-lm-api` and `litert-converter` are `manylinux_2_27`), and 2.28 for
