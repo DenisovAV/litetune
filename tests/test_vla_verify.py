@@ -70,9 +70,16 @@ class FakeEnv:
     """A stage environment that runs nothing: `handler` returns what the script would write."""
 
     def __init__(
-        self, name: str, handler: Handler, ready: bool = True, refusal: str | None = None
+        self,
+        name: str,
+        handler: Handler,
+        ready: bool = True,
+        refusal: str | None = None,
+        stderr: str = "",
     ) -> None:
         self.name = name
+        # What the script's runtime writes on stderr, a GPU adapter line among it.
+        self._stderr = stderr
         self._handler = handler
         self._ready = ready
         self._refusal = refusal
@@ -105,7 +112,8 @@ class FakeEnv:
         code, report = self._handler(spec)
         if report is not None:
             Path(spec["report"]).write_text(json.dumps(report), encoding="utf-8")
-        return subprocess.CompletedProcess(args, code, "", "" if code == 0 else "boom")
+        said = self._stderr + ("" if code == 0 else "boom")
+        return subprocess.CompletedProcess(args, code, "", said)
 
 
 def sample(
@@ -179,6 +187,8 @@ STEP_LIMITS = {"libero_spatial": 280, "libero_object": 280, "libero_goal": 300, 
 
 
 PROCESSOR_COMMIT = "5f2b0c1d" * 5
+TOKENIZER_COMMIT = "35e4f464" * 5
+TOKENIZER_FINGERPRINT = "ab" * 32
 
 
 def listing(
@@ -266,6 +276,16 @@ def sim_handler(
                 # A GR00T listing resolves its processor model's commit (`list_tasks`).
                 pinned = {"model": spec["groot_processor_model"], "revision": PROCESSOR_COMMIT}
                 report = {**report, "groot_processor": pinned}
+            if spec.get("pi05_tokenizer_model") and "pi05_tokenizer" not in report:
+                # A π0.5 listing resolves its tokenizer's commit (`list_tasks`).
+                pinned = {
+                    "source": "hub",
+                    "model": spec["pi05_tokenizer_model"],
+                    "requested": None,
+                    "revision": TOKENIZER_COMMIT,
+                    "fingerprint": TOKENIZER_FINGERPRINT,
+                }
+                report = {**report, "pi05_tokenizer": pinned}
             return 0, report
         told = spec.get("reference_device" if spec["side"] == "reference" else "candidate_device")
         ran = device or told or "cpu"

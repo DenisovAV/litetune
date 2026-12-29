@@ -32,7 +32,8 @@ changes, made by hand, ran whole on the NPU in 0.22 s per call (lora_project
 measurements/2026-12-21-smolvla-boards).
 
 float16 only: int4 weights with float activations stay on the CPU, and the int4 file with int16
-activations that did run on that board was not faster. GR00T N1.7 is four graphs and is refused.
+activations that did run on that board was not faster. GR00T N1.7 and π0.5 are four graphs each
+and are refused.
 
 Linux x86-64 only, as every Qualcomm compile here (`embedding_npu.host_problem`). The board needs
 ai-edge-litert 2.4.1 with the QAIRT 2.52 runtime the file was compiled with.
@@ -117,7 +118,9 @@ class VlaNpuError(VlaError):
     """The request cannot be run as given."""
 
 
-def request_problem(socs: Sequence[str], recipes: Sequence[str], groot: bool) -> str | None:
+def request_problem(
+    socs: Sequence[str], recipes: Sequence[str], groot: bool, pi05: bool = False
+) -> str | None:
     """Why `--npu` with these SoCs and recipes is refused for this policy, or None."""
     if not socs:
         return "--npu names no SoC"
@@ -128,6 +131,8 @@ def request_problem(socs: Sequence[str], recipes: Sequence[str], groot: bool) ->
         return f"--npu names a SoC twice: {', '.join(socs)}"
     if groot:
         return "--npu compiles a SmolVLA policy; this is a GR00T N1.7 one. Convert it without --npu"
+    if pi05:
+        return "--npu compiles a SmolVLA policy; this is a π0.5 one. Convert it without --npu"
     other = [r for r in recipes if r.strip() != PRECISION]
     if other:
         return (
@@ -146,10 +151,11 @@ class VlaNpuRequest:
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
     groot: bool = False
+    pi05: bool = False
     env: envs.StageEnv = envs.NPU_VLA
 
     def __post_init__(self) -> None:
-        problem = request_problem(self.socs, self.recipes, self.groot)
+        problem = request_problem(self.socs, self.recipes, self.groot, self.pi05)
         if problem:
             raise VlaNpuError(problem)
         if self.timeout_s <= 0:

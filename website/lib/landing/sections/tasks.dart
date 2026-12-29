@@ -10,7 +10,7 @@ import '../../docs/docs_index.dart';
 /// Each row names only what litetune does and links the docs page that says
 /// how: `/docs/tasks`, *What the model does* (structured output, tool calling, decisions,
 /// EmbeddingGemma 2's and bge-small-en-v1.5's decider, speech to text on a Whisper, robot actions
-/// from a SmolVLA or GR00T policy), and
+/// from a SmolVLA, GR00T or π0.5 policy), and
 /// `/docs/models`, *What you start from: models and inputs* (images for
 /// Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, the three picture
 /// models and EmbeddingGemma 2, 16 kHz WAV clips for the Gemma 4 and Bolt
@@ -36,7 +36,8 @@ class Tasks extends StatelessComponent {
       'proposal) or on EmbeddingGemma 2 and bge-small-en-v1.5; speech to text, '
       'a clip of up to 30 seconds written down, on Whisper tiny, base and small; '
       'robot actions from camera images, '
-      "the robot's state and an instruction, on a SmolVLA or GR00T policy";
+      "the robot's state and an instruction, on a SmolVLA, GR00T or π0.5 "
+      'policy';
 
   static const inputs =
       'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, '
@@ -44,7 +45,7 @@ class Tasks extends StatelessComponent {
       'clips, as the checkpoint samples their frames, for SmolVLM2 500M; 16 kHz '
       'WAV audio clips, for Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B '
       'and Whisper; a LeRobot dataset of robot episodes, for '
-      'SmolVLA and GR00T';
+      'SmolVLA, GR00T and π0.5';
 
   /// How `tune` trains a language model (`tune.METHODS`, `tune.DELIVERIES`,
   /// `cli` `--quantized-base`), as docs/tasks.md, *How to tune*, sets out.

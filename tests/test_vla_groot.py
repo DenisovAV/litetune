@@ -1656,6 +1656,7 @@ def test_each_graph_shares_constants_on_the_gpu_unless_it_holds_a_float_table(
     tmp_path, monkeypatch, accelerator, table_int8
 ):
     seen = _groot_litert_modules(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")  # the GPU rules off Linux
     folder, _, _ = groot_tree(tmp_path)
     record = json.loads((folder / CONVERT_RECORD_NAME).read_text(encoding="utf-8"))
     served = groot_graphs(folder, record["interface"], accelerator)

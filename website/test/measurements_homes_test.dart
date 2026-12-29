@@ -372,4 +372,40 @@ void main() {
       'ONNX Runtime GenAI',
     );
   });
+
+  test('each robot policy says where it runs and what it is given', () {
+    String row(String slug, String label) => capabilitiesOf(
+      kModelPages.firstWhere((e) => e.run.slug == slug).run,
+      readmeMarkdown,
+    ).rows.firstWhere((row) => row.label == label).value;
+    String note(String slug) => capabilitiesOf(
+      kModelPages.firstWhere((e) => e.run.slug == slug).run,
+      readmeMarkdown,
+    ).commandsNote;
+    // π0.5's LiteRT graphs ran on a Mac's Metal GPU and its ONNX graphs on
+    // WebGPU there and on CUDA on Linux; SmolVLA alone compiles for a robot
+    // board's NPU.
+    expect(row('pi05', 'Runs on'), contains('Metal GPU'));
+    expect(row('pi05', 'Runs on'), contains('WebGPU'));
+    expect(row('pi05', 'Runs on'), contains('CUDA'));
+    expect(row('pi05', 'Runs on'), isNot(contains('NPU')));
+    expect(row('smolvla', 'Runs on'), contains('--npu QCS8275'));
+    expect(row('gr00t-n1-7', 'Runs on'), isNot(contains('NPU')));
+    for (final slug in ['smolvla', 'gr00t-n1-7', 'pi05']) {
+      expect(row(slug, 'Tunes on'), 'Text, Images, Robot state');
+      expect(row(slug, 'How it tunes'), isNot(contains('QLoRA')));
+    }
+    expect(note('pi05'), contains('lerobot/pi05_libero_finetuned_v044'));
+    expect(note('pi05'), isNot(contains('smolvla')));
+  });
+
+  test('a link to a section whose id is not ASCII reaches its home', () {
+    // `repoHref` writes `#π05` as `#%CF%8005`; the table holds it as written.
+    const id = 'a-π05-tuned-by-litetune-from-lerobotpi05_libero_finetuned_v044';
+    final encoded = '/measurements#${Uri.encodeComponent(id)}';
+    expect(
+      siteHomes.relink(encoded, siteHomes.href),
+      '/models/robots/pi05#$id',
+    );
+  });
 }

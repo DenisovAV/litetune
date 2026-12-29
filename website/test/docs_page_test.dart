@@ -305,7 +305,11 @@ void main() {
           if (target == null) {
             broken.add('$from: $href (no such page)');
           } else if (rest.isNotEmpty &&
-              !_ids(target).contains(Uri.decodeComponent(rest.join('#')))) {
+              // Parsed first: an id may be written raw, as π0.5's are
+              // (`#robot-policies-π05`), which decodeComponent alone refuses.
+              !_ids(target).contains(
+                Uri.decodeComponent(Uri.parse('#${rest.join('#')}').fragment),
+              )) {
             broken.add('$from: $href (no such id)');
           }
         }

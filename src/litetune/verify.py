@@ -4889,8 +4889,9 @@ def _verify_vla(request: VerifyRequest, events: EventStream) -> VerifyResult:
             ("--train-data", request.train_data is not None),
             ("--base-litertlm", request.base_litertlm is not None),
             ("--with-base", request.with_base),
-            # A LiteRT folder runs on the accelerator --backend names; an ONNX one on the CPU.
-            ("--backend", request.backend != "cpu" and not litert),
+            # --backend always reaches the VLA path: a LiteRT folder runs on the accelerator it
+            # names, a π0.5 ONNX folder on the CPU or a GPU provider, and `run_vla_verify`
+            # refuses any other ONNX folder off the CPU, saying why.
         )
         if given
     )

@@ -691,4 +691,38 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
     ],
     headline: "int4 (LiteRT): −0.0100 ±0.0519",
   ),
+  "pi05": (
+    about:
+        "π0.5 is a Vision-Language-Action (VLA) model with open-world generalization from Physical Intelligence, co-trained on robot demonstrations and large-scale multimodal data, and this checkpoint, trained and evaluated on LIBERO tasks, is a LeRobot fine-tune of lerobot/pi05_libero_base on HuggingFaceVLA/libero. It takes camera images of 256×256 pixels, a robot state of 8 values and a language instruction, and returns a chunk of 50 actions of 7 values each by flow matching; its config builds it on PaliGemma's gemma_2b with a gemma_300m action expert.",
+    licence: (
+      name: "Gemma Terms of Use",
+      link: "https://ai.google.dev/gemma/terms",
+    ),
+    tasks: [
+      (
+        text:
+            "LeRobot's own fine-tune, converted in four recipes and measured by task success in LIBERO's four suites, 400 episodes a side, its LiteRT and ONNX int8 on an x86-64 CPU. The float policy, in torch on the CPU, succeeded in 0.9600 of its episodes.",
+        sources: ["a-robot-policy-π05-in-libero"],
+        rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
+            precision: "int8, `dynamic_wi8_flat16_afp32`",
+            float: "0.9600",
+            cost: "−0.0125 ±0.0177",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-π05-in-libero",
+          ),
+          (
+            runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
+            precision: "int8, `matmul_nbits_int8_b32`",
+            float: "0.9600",
+            cost: "−0.0050 ±0.0170",
+            verdict: CostVerdict.noise,
+            source: "a-robot-policy-π05-in-libero",
+          ),
+        ],
+      ),
+    ],
+    headline: "int8 (LiteRT): −0.0125 ±0.0177",
+  ),
 };

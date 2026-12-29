@@ -1973,9 +1973,9 @@ __all__ = [
 ]
 
 
-# Whether a LiteRT file holds no embedding table other than an int8 one: the verify scripts' rule
-# for constant_tensor_sharing on the GPU (`vla_verify.CANDIDATE_SOURCE` and GR00T's candidate,
-# which applies it to each of its graphs). Script source; it imports what it uses.
+# Whether a LiteRT file holds no embedding table other than an int8 one, and `gpu_sharing`, the
+# rule for constant_tensor_sharing on the GPU built on it, which every LiteRT verify script
+# follows (SmolVLA's, GR00T's, π0.5's and Whisper's). Script source; it imports what it uses.
 EMBEDDING_TABLES_SOURCE: Final = r'''
 def no_float_embedding_table(path):
     """Whether every embedding table of the file is INT8 quantized (read through a DEQUANTIZE, as a
@@ -2018,6 +2018,17 @@ def no_float_embedding_table(path):
                 tables.append(table.Type() == schema.TensorType.INT8 and q is not None
                               and (q.ScaleLength() > 0 or q.DetailsType() != 0))
     return all(tables)
+
+
+def gpu_sharing(path, gpu):
+    """Whether the LiteRT file at `path` is compiled with constant_tensor_sharing, the one rule
+    every verify script follows: never off the GPU, and never on Linux, where a graph compiled
+    with sharing stops the process (signal 11, google-ai-edge/LiteRT#13533: every wheel from
+    2.1.6, add_simple.tflite included); elsewhere exactly when the file holds no float embedding
+    table (`no_float_embedding_table`)."""
+    import sys
+
+    return gpu and not sys.platform.startswith("linux") and no_float_embedding_table(path)
 '''
 
 # The measuring and quantizing half of the VLA export scripts, shared by SmolVLA's (`EXPORT_SCRIPT`)

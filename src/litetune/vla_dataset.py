@@ -20,8 +20,11 @@ SPLIT_KIND = "lerobot-episodes"
 SPLIT_SCHEMA = 1
 DIRECTION = "vla"
 # SmolVLA is the whole VLA path; GR00T N1.7 has `convert litertlm` and `verify` of its LiteRT
-# folder (`vla_groot`), and `tune` (`vla_tune`).
-POLICY_TYPES = ("smolvla", "groot")
+# folder (`vla_groot`), and `tune` (`vla_tune`); π0.5 (`pi05`) has `convert litertlm`
+# (`vla_pi05`), `convert onnx` (`vla_pi05_onnx`), `verify` of both folders and `tune`.
+POLICY_TYPES = ("smolvla", "groot", "pi05")
+# The policies whose converted folder is several graphs named in its convert.json interface.
+GRAPH_POLICIES = ("groot", "pi05")
 RECORD_NAME = "litetune.json"
 CONVERT_RECORD_NAME = "convert.json"
 
@@ -241,8 +244,8 @@ def is_vla_policy(path: Path) -> bool:
 
 def is_vla_onnx_folder(path: Path) -> bool:
     """A folder `convert onnx` wrote for a VLA checkpoint: SmolVLA's one `model.onnx`
-    (`vla_convert`), or GR00T's graphs, each named in its convert.json interface
-    (`vla_groot_onnx`)."""
+    (`vla_convert`), or GR00T's or π0.5's graphs, each named in its convert.json interface
+    (`vla_groot_onnx`, `vla_pi05_onnx`)."""
     if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
@@ -252,7 +255,7 @@ def is_vla_onnx_folder(path: Path) -> bool:
         return True
     files = groot_graph_files(record)
     return (
-        record.get("policy") == "groot"
+        record.get("policy") in GRAPH_POLICIES
         and record.get("format") == "onnx"
         and bool(files)
         and all((path / name).is_file() for name in files)
@@ -261,7 +264,8 @@ def is_vla_onnx_folder(path: Path) -> bool:
 
 def is_vla_litert_folder(path: Path) -> bool:
     """A folder `convert litertlm` wrote for a VLA checkpoint: SmolVLA's one `model.tflite`
-    (`vla_litert`), or GR00T's graphs, each named in its convert.json interface (`vla_groot`)."""
+    (`vla_litert`), or GR00T's or π0.5's graphs, each named in its convert.json interface
+    (`vla_groot`, `vla_pi05`)."""
     if not path.is_dir():
         return False
     record = _json_object(path / CONVERT_RECORD_NAME)
@@ -270,15 +274,15 @@ def is_vla_litert_folder(path: Path) -> bool:
     if (path / "model.tflite").is_file():
         return True
     return (
-        record.get("policy") == "groot"
+        record.get("policy") in GRAPH_POLICIES
         and bool(groot_graph_files(record))
         and all((path / name).is_file() for name in groot_graph_files(record))
     )
 
 
 def groot_graph_files(record: dict[str, Any]) -> list[str]:
-    """The graph files a GR00T convert.json's interface names, in its order; [] when it names
-    none or names one that is not a plain file name."""
+    """The graph files a GR00T or π0.5 convert.json's interface names, in its order; [] when it
+    names none or names one that is not a plain file name."""
     interface = record.get("interface")
     graphs = interface.get("graphs") if isinstance(interface, dict) else None
     order = interface.get("order") if isinstance(interface, dict) else None
