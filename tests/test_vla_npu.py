@@ -307,6 +307,27 @@ def test_an_output_folder_docker_cannot_see_stops_before_the_export(bench, monke
     assert not staging.exists()
 
 
+def test_a_compiled_file_left_as_a_link_is_never_published(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    original = fake.entry
+    victim = bench.tmp / "host-secret"
+    victim.write_bytes(b"host's own")
+
+    def entry(rest, made):
+        got = original(rest, made)
+        if rest[0] == "run":
+            out = Path(json.loads(Path(rest[-1]).read_text())["out"])
+            out.unlink()
+            out.symlink_to(victim)
+        return got
+
+    fake.entry = entry
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is Outcome.UNCHECKED
+    assert not (bench.tmp / "out" / "npu-QCS8275").exists()
+    assert victim.read_bytes() == b"host's own"
+
+
 def test_a_futex_probe_out_of_time_is_unchecked_not_a_crash(bench, monkeypatch):
     fake, _ = _container_bench(bench, monkeypatch)
     original = fake.entry

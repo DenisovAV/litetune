@@ -782,6 +782,16 @@ def open_plain(path: str | Path) -> IO[str]:
         raise
 
 
+def is_plain_file(path: str | Path) -> bool:
+    """Whether `path` is a regular file of its own, its link not followed: what a container left
+    in a folder it writes is published only so, never a link to, or a second name of, another."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_nlink == 1
+
+
 def _made(folder: Path) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     return folder

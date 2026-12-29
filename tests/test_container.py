@@ -830,3 +830,16 @@ def test_a_planted_link_or_pipe_is_never_read_through(tmp_path):
     plain.write_text("ok")
     with container.open_plain(plain) as handle:
         assert handle.read() == "ok"
+
+
+def test_only_a_regular_file_of_its_own_is_plain(tmp_path):
+    own = tmp_path / "model.tflite"
+    own.write_bytes(b"m")
+    assert container.is_plain_file(own)
+    link = tmp_path / "link.tflite"
+    link.symlink_to(own)
+    assert not container.is_plain_file(link)
+    second = tmp_path / "second.tflite"
+    os.link(own, second)
+    assert not container.is_plain_file(own) and not container.is_plain_file(second)
+    assert not container.is_plain_file(tmp_path) and not container.is_plain_file(tmp_path / "none")

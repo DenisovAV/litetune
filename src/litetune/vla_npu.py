@@ -512,7 +512,8 @@ def _one(
         # What the compile itself had to work round in the container (`GPU_WORKAROUND`).
         plan.workarounds.extend(w for w in got.get("workarounds", ()) if w not in plan.workarounds)
     missing = [k for k in ANSWER_KEYS if k not in got]
-    if proc.returncode != 0 or missing or not (work / MODEL_FILE).is_file():
+    # A regular file of its own (`is_plain_file`): the container wrote this folder.
+    if proc.returncode != 0 or missing or not container.is_plain_file(work / MODEL_FILE):
         _add(
             result.checks,
             events,
