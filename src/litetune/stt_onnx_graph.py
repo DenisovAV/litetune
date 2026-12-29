@@ -13,7 +13,7 @@ moves it.
 **Tuned int4.** `write_int4` writes the int4 weights `stt_litert`'s tuning made
 (`TUNE_SOURCE`'s `tuned_grids`) over the builder's `MatMulNBits` nodes of the decoder's layers,
 over the cross-attention keys and values (in `encoder.onnx`, which computes them once per clip)
-and over the output projection: GPTQ's integers at the tuned scales, block 32, symmetric (the
+and over the output projection: QAT's integers at the tuned scales, block 32, symmetric (the
 `MatMulNBits` default zero point, 8), and the tuned biases. The grids are of weights with the
 LayerNorms folded in (`fold` in `TUNE_SOURCE`), so the LayerNorms whose scale and shift were moved
 into them are set to 1 and 0 in the graph; a fold onto a projection the graph has no bias for is
@@ -46,7 +46,7 @@ from typing import Final
 
 # A quantized projection is taken for the table when the two differ by no more than this,
 # relative to the table (Frobenius). whisper-tiny's builder int8 projection is 0.006 from its
-# table and its GPTQ int4 one 0.136; two independent matrices of one scale are about 1.4 (the
+# table; two independent matrices of one scale are about 1.4 (the
 # square root of 2) from it.
 TIED_TOLERANCE: Final = 0.2
 # A builder node is taken for the checkpoint weight its name says when its values are within
@@ -158,10 +158,13 @@ def head_of(graph):
     return node
 
 
-def share_table(np, model):
+def share_table(np, model, written=False):
     """The embedding lookup made to read the output projection's weight, and the table removed
-    (module docstring). Returns a report; raises ValueError where the graph is not the one this
-    expects."""
+    (module docstring). `written`: the projection holds litetune's trained int4 grid of the one
+    tensor the table and the projection are, its node matched to the checkpoint's weight by
+    `write_int4` before it was written; its distance from the builder's table is then recorded,
+    not held to `TIED_TOLERANCE`. Returns a report; raises ValueError where the graph is not the
+    one this expects."""
     import onnx
     from onnx import helper, numpy_helper
     g = model.graph
@@ -197,7 +200,7 @@ def share_table(np, model):
             raise ValueError("the output projection is %sx%s, the table %sx%s"
                              % (attr(head, "N"), attr(head, "K"), vocab, width))
         moved = relative(np, dequantized(np, head, inits), table)
-        if moved > TIED_TOLERANCE:
+        if moved > TIED_TOLERANCE and not written:
             raise ValueError("the output projection differs from the embedding table by %.3g, "
                              "over %g" % (moved, TIED_TOLERANCE))
         blocks = -(-width // block)

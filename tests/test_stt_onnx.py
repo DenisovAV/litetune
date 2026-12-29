@@ -358,6 +358,14 @@ def test_the_script_is_staged_beside_gptq_core(toolchain, tmp_path):
             "read back 0.5 from their grids",
         ),
         (
+            {
+                "written": [f"w{i}" for i in range(test_stt.ONNX_TUNED_WEIGHTS)],
+                "read_back_max_abs": 1e-7,
+            },
+            None,
+            "read back 1e-07 from their grids",
+        ),
+        (
             {"written": [f"w{i}" for i in range(test_stt.ONNX_TUNED_WEIGHTS)]},
             None,
             "read back None from their grids",

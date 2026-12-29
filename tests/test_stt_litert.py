@@ -278,9 +278,16 @@ def test_a_record_that_is_not_tunes_is_not_a_tune_record(tmp_path):
         assert stt_litert.tune_record(str(folder)) is None
 
 
-def _split(tmp_path: Path, count: int) -> Path:
+def _split(tmp_path: Path, count: int, groups: dict[int, str] | None = None) -> Path:
     rows = [
-        {"id": f"r{i}", "audio": f"audio/{i}.wav", "sha256": "0", "samples": 1, "completion": "x"}
+        {
+            "id": f"r{i}",
+            "audio": f"audio/{i}.wav",
+            "sha256": f"{i:064x}",
+            "samples": 1,
+            "completion": "x",
+            "group": (groups or {}).get(i),
+        }
         for i in range(count)
     ]
     path = tmp_path / "split.json"
@@ -292,7 +299,7 @@ def test_qat_trains_on_every_training_clip_but_the_ones_it_chooses_its_step_by(t
     count = stt_litert.TUNING["fit_rows"] + stt_litert.TUNING["choose_rows"] + 40
     path = _split(tmp_path, count)
     train, fit, choose = stt_litert.tuning_clips(path)
-    order = list(range(count))
+    order = list(range(count))  # every clip its own group
     random.Random(stt_litert.TUNING["seed"]).shuffle(order)
     held = order[-stt_litert.TUNING["choose_rows"] :]
     # The clips to choose by: the shuffle's last ones, in the split's order.
@@ -313,6 +320,32 @@ def test_the_clips_to_choose_by_are_at_most_half_the_split(tmp_path, monkeypatch
     assert len(choose) == held and len(train) == count - held
     assert len(fit) == min(3, count - held)
     assert not {c.id for c in choose} & ({c.id for c in train} | {c.id for c in fit})
+
+
+def test_a_group_is_chosen_by_or_trained_on_never_both(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 100, "choose_rows": 6}
+    )
+    # Twenty clips in groups of four, the same sentence read by four speakers.
+    groups = {i: f"s{i // 4}" for i in range(20)}
+    train, fit, choose = stt_litert.tuning_clips(_split(tmp_path, 20, groups))
+    chosen = {groups[int(c.id[1:])] for c in choose}
+    # Whole groups only: one of four, a second would pass the six asked for.
+    assert len(choose) == 4 and len(chosen) == 1
+    assert not chosen & {groups[int(c.id[1:])] for c in train + fit}
+    assert len(train) == len(fit) == 16
+
+
+def test_qat_trains_on_at_most_its_count_of_clips_drawn_by_its_seed(tmp_path, monkeypatch):
+    monkeypatch.setattr(stt_litert, "QAT", {**stt_litert.QAT, "max_train_rows": 5})
+    monkeypatch.setattr(
+        stt_litert, "TUNING", {**stt_litert.TUNING, "fit_rows": 3, "choose_rows": 2}
+    )
+    train, fit, choose = stt_litert.tuning_clips(_split(tmp_path, 12))
+    held = {c.id for c in choose}
+    rest = sorted(i for i in range(12) if f"r{i}" not in held)
+    drawn = random.Random(stt_litert.QAT["seed"]).sample(rest, 5)
+    assert [c.id for c in train] == [f"r{i}" for i in sorted(drawn)]
 
 
 def test_a_hub_checkpoint_is_noted_as_decoding_in_the_default_language(toolchain, tmp_path):

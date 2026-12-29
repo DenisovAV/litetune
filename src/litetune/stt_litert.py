@@ -168,17 +168,19 @@ TUNING: Final[Mapping[str, Any]] = {
     "min_gain": 0.1,
     "seed": 1,
 }
-# Quantization-aware training before the tuning (`qat_int4` in the script), on every training clip
-# but the tuning's `choose` ones. The decoder's fully connected weights, the embedding table (one
-# tensor with the output projection) and those layers' biases are trained as float weights seen
-# through the grid the file holds them on (blocks of 32, scale max |w| / 7 as the file stores it,
-# integers -8..7) and with every fully connected input through int8 rows, as the runtime's dynamic
-# kernels compute them; the gradient passes both roundings unchanged (straight-through). The loss
-# is the KL to the float model's next-token distributions plus `ce` times the transcript's
-# cross-entropy; Adam at `lr`, `batch` clips a step. Every `check_every` steps the KL on the
-# `choose` clips is measured; the weights kept are those of the lowest (step 0, the float weights
-# rounded to the grid, included), and training stops after `patience` checks without a lower one,
-# or after `epochs` passes over the clips.
+# Quantization-aware training before the tuning (`qat_int4` in the script), on the training clips
+# outside the groups the tuning's `choose` ones are in (`tuning_clips`). The decoder's fully
+# connected weights, the embedding table (one tensor with the output projection) and those layers'
+# biases are trained as float weights seen through the grid the file holds them on (blocks of 32,
+# scale max |w| / 7 as the file stores it, integers -8..7) and with every fully connected input
+# through int8 rows, as the runtime's dynamic kernels compute them; the gradient passes both
+# roundings unchanged (straight-through). The loss is the KL to the float model's next-token
+# distributions plus `ce` times the transcript's cross-entropy; Adam at `lr`, `batch` clips a step.
+# Every `check_every` steps, and after the last step, the KL on the `choose` clips is measured; the
+# weights kept are those of the lowest (step 0, the float weights rounded to the grid, included);
+# training stops after `patience` checks without a lower one, or after `epochs` passes over the
+# clips. At most `max_train_rows` clips are trained on: QAT holds two encoder states of every one in
+# memory (2 x 1500 positions x the model's width at float16, 4.6 MB a clip for small).
 QAT: Final[Mapping[str, Any]] = {
     "lr": 1e-5,
     "batch": 8,
@@ -187,6 +189,7 @@ QAT: Final[Mapping[str, Any]] = {
     "patience": 3,
     "epochs": 6,
     "min_train_rows": 64,
+    "max_train_rows": 3000,
     "seed": 3,
 }
 # The largest difference allowed between the wrapper's outputs and transformers' on one input.
@@ -428,22 +431,53 @@ def tune_record(model: str) -> dict[str, Any] | None:
     return None
 
 
+def _clip_groups(clips: Sequence[stt_dataset.Clip]) -> list[list[int]]:
+    """The clips' indices in groups, as `prepare` keeps them together: clips that share a
+    `group` or the same bytes are one group. Groups are in the order of their first clip."""
+    parent: dict[str, str] = {}
+
+    def root(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for c in clips:
+        clip = root(f"clip:{c.sha256}")
+        if c.group is not None:
+            parent[root(f"group:{c.group}")] = clip
+    groups: dict[str, list[int]] = {}
+    for i, c in enumerate(clips):
+        groups.setdefault(root(f"clip:{c.sha256}"), []).append(i)
+    return list(groups.values())
+
+
 def tuning_clips(
     split_path: Path,
 ) -> tuple[list[stt_dataset.Clip], list[stt_dataset.Clip], list[stt_dataset.Clip]]:
-    """(clips QAT trains on, clips the tuning fits on, clips both choose their step by): the
-    split's training clips shuffled by `TUNING["seed"]`, the last `TUNING["choose_rows"]` the ones
-    to choose by, the first `TUNING["fit_rows"]` of the others to fit on, and every one but those
-    to choose by to train on, in the split's order."""
+    """(clips QAT trains on, clips the tuning fits on, clips both choose their step by), from the
+    split's training clips. Their groups (`_clip_groups`) are shuffled by `TUNING["seed"]`; whole
+    groups from the end are the ones to choose by, up to `TUNING["choose_rows"]` clips and at most
+    half of them all, so that no clip to choose by shares a group with one fitted or trained on.
+    The first `TUNING["fit_rows"]` of the others, in that order, are the tuning's to fit on;
+    QAT trains on the others too, at most `QAT["max_train_rows"]` of them, drawn by
+    `QAT["seed"]`. The clips to choose by and to train on keep the split's order."""
     clips = list(stt_dataset.read_split(split_path).train)
-    order = list(range(len(clips)))
-    random.Random(TUNING["seed"]).shuffle(order)
+    groups = _clip_groups(clips)
+    random.Random(TUNING["seed"]).shuffle(groups)
     choose_n = min(int(TUNING["choose_rows"]), len(clips) // 2)
-    chosen = set(order[len(order) - choose_n :]) if choose_n else set()
-    rest = [i for i in order if i not in chosen]
+    chosen: set[int] = set()
+    for g in reversed(groups):
+        if len(chosen) + len(g) > choose_n:
+            continue
+        chosen.update(g)
+    rest = [i for g in groups for i in g if i not in chosen]
     fit = [clips[i] for i in rest[: int(TUNING["fit_rows"])]]
     choose = [c for i, c in enumerate(clips) if i in chosen]
-    train = [c for i, c in enumerate(clips) if i not in chosen]
+    train_n = min(len(rest), int(QAT["max_train_rows"]))
+    taken = set(random.Random(QAT["seed"]).sample(sorted(rest), train_n))
+    train = [c for i, c in enumerate(clips) if i in taken]
     return train, fit, choose
 
 
@@ -820,35 +854,38 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     handles += [m.register_forward_pre_hook(pre(False)) for m in convs]
     end = tok.convert_tokens_to_ids(END_TOKEN)
 
-    def row_of(clip):
+    def mel_of(clip):
         samples = clip_samples(clip["audio"], clip["sha256"])
         window = np.zeros(WINDOW, np.float32)
         window[: len(samples)] = samples
-        mel = torch.from_numpy(processor.feature_extractor(
+        return torch.from_numpy(processor.feature_extractor(
             window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features).to(dev)
+
+    def row_of(clip):
         lang = clip.get("language") or language
         prompt = [tok.convert_tokens_to_ids(t.replace("{language}", lang)) for t in PROMPT_TOKENS]
         y = prompt + tok.encode(" " + clip["completion"].strip(), add_special_tokens=False)
         y = y[: MAX_TOKENS - 1] + [end]
         with torch.no_grad():
-            act["on"] = False
-            float_hidden = enc(mel).half().cpu()
-            act["on"] = True
-            int8_hidden = enc(mel).half().cpu()
-        return {"float": float_hidden, "int8": int8_hidden, "ids": torch.tensor([y[:-1]]),
+            float_hidden = enc(mel_of(clip)).half().cpu()
+        return {"float": float_hidden, "ids": torch.tensor([y[:-1]]),
                 "labels": torch.tensor(y[1:]), "start": len(prompt) - 1}
 
-    # The encoder as the file computes it, fixed: its fully connected weights and its
-    # convolutions int8 channelwise, its inputs int8.
+    # The teacher's encoder states come from the float encoder, the student's from the encoder
+    # as the file computes it, fixed: its fully connected weights and its convolutions int8
+    # channelwise, its inputs int8.
+    act["on"] = False
+    train = [row_of(c) for c in train_clips]
+    choose = [row_of(c) for c in choose_clips]
     quantized = [m for n, m in linears.items() if n not in int4] + convs
     kept = [m.weight.detach().clone() for m in quantized]
     with torch.no_grad():
         for m in quantized:
             w = m.weight.detach().float().cpu().numpy()
             m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
-    train = [row_of(c) for c in train_clips]
-    choose = [row_of(c) for c in choose_clips]
-    with torch.no_grad():
+        act["on"] = True
+        for r, c in zip(train + choose, list(train_clips) + list(choose_clips)):
+            r["int8"] = enc(mel_of(c)).half().cpu()
         for m, w in zip(quantized, kept):
             m.weight.copy_(w)
     report["rows_seconds"] = time.time() - started
@@ -924,6 +961,11 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
                     break
         if report["stopped"] == "patience":
             break
+    if step % qat["check_every"]:
+        k = choose_kl()
+        history.append([step, k])
+        if k < best["kl"]:
+            best = {"kl": k, "step": step, "state": state()}
     act["on"] = False
     for h in handles:
         h.remove()

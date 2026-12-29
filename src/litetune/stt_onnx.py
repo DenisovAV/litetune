@@ -86,9 +86,10 @@ TABLE_CHECK: Final = "stt onnx table {variant}"
 INT4_CHECK: Final = "stt onnx int4 {variant}"
 ATTENTION_CHECK: Final = "stt onnx encoder attention {variant}"
 STORAGE_CHECK: Final = "stt onnx float16 storage {variant}"
-# The largest difference a written int4 weight may read back with from its grid: what float16
-# scales round a code times a scale to.
-READ_BACK_TOLERANCE: Final = 1e-2
+# The largest difference a written int4 weight may read back with from its grid: none. The
+# scales written are the file's stored scales (`gptq_core.stored_scale`), which float16 and
+# float32 hold exactly, so a code times its scale reads back as it was written.
+READ_BACK_TOLERANCE: Final = 0.0
 
 
 class SttOnnxError(SttError):
@@ -287,7 +288,7 @@ def rewrite(np, entry, spec, model_dir, grids, biases, floats, layers):
         record["int4"] = write_int4(np, {"encoder": encoder, "decoder": decoder}, grids, biases,
                                     floats, layers)
         record["int4"]["encoder"] = "int8"
-    record["table"] = share_table(np, decoder)
+    record["table"] = share_table(np, decoder, written=bool(tuned))
     if quantized:
         record["encoder_attention"] = int8_attention(np, encoder)
     if half:

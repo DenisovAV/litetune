@@ -296,6 +296,18 @@ def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_p
     assert other != pytest.approx(real, rel=1e-5)
 
 
+def test_the_teacher_hears_the_float_encoder_and_the_student_the_int8_one(script, core, tmp_path):
+    # Every rounding but the encoder's int8 weights taken away: the decoders are one model, so
+    # what is left of the KL is the encoder's int8 weights, which the teacher does not have.
+    script["fake_int4"] = lambda torch, core, w: w
+    script["int8_input"] = lambda torch, x, per_row=True: x
+    left = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    assert left > 1e-9
+    script["int8_rows"] = lambda w: w
+    none = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+    assert none == pytest.approx(0.0, abs=1e-9)
+
+
 def test_qat_trains_the_biases_and_its_loss_takes_the_cross_entropy(script, core, tmp_path):
     model = _whisper(script)
     biases = {n: m.bias.detach().clone() for n, m in model[4].items() if m.bias is not None}

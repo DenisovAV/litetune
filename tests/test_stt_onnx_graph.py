@@ -191,6 +191,20 @@ def test_a_quantized_projection_far_from_the_table_is_refused(g):
         g["share_table"](np, model)
 
 
+def test_a_trained_projection_is_looked_up_however_far_it_moved(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits")
+    from onnx import numpy_helper
+
+    inits = {t.name: t for t in model.graph.initializer}
+    inits[TABLE].CopyFrom(numpy_helper.from_array(_table(np)[::-1].copy(), TABLE))
+    report = g["share_table"](np, model, written=True)
+    assert report["moved"] > g["TIED_TOLERANCE"]
+    assert [n.op_type for n in model.graph.node].count("GatherBlockQuantized") == 1
+
+
 def test_a_second_reader_of_the_table_is_refused(g):
     import numpy as np
     from onnx import helper
