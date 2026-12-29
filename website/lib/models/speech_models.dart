@@ -18,7 +18,7 @@ class SpeechModels extends StatelessComponent {
   const SpeechModels({super.key});
 
   static const MeasuredRun whisperTiny = (
-    name: 'Whisper tiny FLEURS Swahili',
+    name: 'Whisper tiny',
     slug: 'whisper-tiny',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],
@@ -32,7 +32,7 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const MeasuredRun whisperBase = (
-    name: 'Whisper base FLEURS Swahili',
+    name: 'Whisper base',
     slug: 'whisper-base',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],
@@ -46,7 +46,7 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const MeasuredRun whisperSmall = (
-    name: 'Whisper small FLEURS Swahili',
+    name: 'Whisper small',
     slug: 'whisper-small',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],

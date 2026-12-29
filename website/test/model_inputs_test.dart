@@ -558,9 +558,9 @@ void main() {
       'bge-small-en-v1.5': ModelType.embedding,
       'SmolVLA LIBERO': ModelType.vla,
       'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
-      'Whisper tiny FLEURS Swahili': ModelType.stt,
-      'Whisper base FLEURS Swahili': ModelType.stt,
-      'Whisper small FLEURS Swahili': ModelType.stt,
+      'Whisper tiny': ModelType.stt,
+      'Whisper base': ModelType.stt,
+      'Whisper small': ModelType.stt,
     });
     // Every other card is a language model of text alone.
     for (final MapEntry(:key, :value) in kinds.entries) {
