@@ -1018,7 +1018,12 @@ def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path)
     assert proc.returncode == 0
     assert answer["ok"] is False and answer["phase"] == "import"
     assert set(answer["versions"]) >= {"lerobot", "torch", "litert-torch"}
-    assert answer["peak_rss_bytes"] > 0
+    # The resource module, which reads it, is not on Windows.
+    assert (
+        answer["peak_rss_bytes"] is None
+        if sys.platform == "win32"
+        else answer["peak_rss_bytes"] > 0
+    )
 
 
 def _namespace(source: str) -> dict[str, Any]:

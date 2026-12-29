@@ -970,9 +970,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
     --timeout-s' default for a π0.5 policy's export, and --calibration-data's that a SmolVLA
     policy's int4 reads it."""
-    expected = json.loads(
-        (Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json").read_text()
-    )
+    fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
     got = sorted(
         (_action_spec(a) for a in parser._actions if a.dest != "help"), key=lambda s: s["dest"]
