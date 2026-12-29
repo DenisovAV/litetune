@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from litetune import devices, envs, llm_audio, llm_reference_cache, models, structured
+from litetune import devices, envs, llm_audio, llm_reference_cache, llm_video, models, structured
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.export import GPU_ACTIVATION
@@ -191,6 +191,9 @@ class Example:
     image: ImageRef | None = None
     # The row's audio clip, read the same way; `None` for a text or picture row.
     audio: MediaRef | None = None
+    # The row's video: the manifest `prepare` wrote for it, read the same way; its frames go to
+    # both sides as pictures (`llm_video`). `None` for any other row.
+    video: MediaRef | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +241,12 @@ class Split:
         found = tuple(e.audio for e in self.examples if e.audio is not None)
         return found if found else None
 
+    @property
+    def videos(self) -> tuple[MediaRef, ...] | None:
+        """Each example's video manifest, in order; `None` for a split without them."""
+        found = tuple(e.video for e in self.examples if e.video is not None)
+        return found if found else None
+
     def as_dict(self) -> dict:
         return {
             "id": self.id,
@@ -246,6 +255,17 @@ class Split:
             "n_labelled": len(self.labelled),
             "limit": self.limit,
         }
+
+
+def _with_media(example: Example, ref: MediaRef) -> Example:
+    """`example` with its row's medium, in the field of its kind (`llm_images.MEDIA`)."""
+    if ref.kind == "image":
+        return replace(example, image=ref)
+    if ref.kind == "audio":
+        return replace(example, audio=ref)
+    if ref.kind == "video":
+        return replace(example, video=ref)
+    raise DataError(f"a row's medium is {ref.kind!r}, none of image, audio or video")
 
 
 def load_split(
@@ -311,11 +331,9 @@ def load_split(
     if found is not None:
         # The same rows, the same limit: `split_media` refuses a split where any
         # row lacks the kind of media the first one carries, so the two are one
-        # for one.
-        examples = [
-            replace(example, image=ref) if ref.kind == "image" else replace(example, audio=ref)
-            for example, ref in zip(examples, found, strict=True)
-        ]
+        # for one. A video is read only for a model with a video spec
+        # (`llm_video.split_media_for`).
+        examples = [_with_media(e, ref) for e, ref in zip(examples, found, strict=True)]
 
     payload = json.dumps(
         [
@@ -339,6 +357,7 @@ def load_split(
                 ),
                 **({"image_sha256": e.image.sha256} if e.image is not None else {}),
                 **({"audio_sha256": e.audio.sha256} if e.audio is not None else {}),
+                **({"video_sha256": e.video.sha256} if e.video is not None else {}),
             }
             for e in examples
         ],
@@ -1052,6 +1071,13 @@ class LiteRtLmBackend:
                 if self.images is not None
                 else None
             ),
+            # Rows with a video: the `max_num_tokens` the driver gave the engine, the bundle's
+            # own (`video_tokens`). Absent for every other split, whose description stays.
+            **(
+                {"max_num_tokens_sent": (self.device_report or {}).get("max_num_tokens")}
+                if any(llm_video.is_video_entry(i) for i in self.images or ())
+                else {}
+            ),
             # Rows with an audio clip: how many, and the backend the driver
             # reported giving the audio encoder. Absent for text and pictures,
             # whose description stays what it was.
@@ -1472,11 +1498,12 @@ def lora_spec(lora_file: Path | None, lora_rank: int | None) -> dict[str, Any]:
 def picture_spec(
     images: Sequence[Mapping[str, str]] | None, backend: str = "cpu"
 ) -> dict[str, Any]:
-    """The driver script's spec keys for rows with a picture; nothing for text."""
+    """The driver script's spec keys for rows with a picture, or a video whose frames are sent
+    as pictures (`llm_video.script_entry`); nothing for text."""
     if images is None:
         return {}
     return {
-        "images": [{"path": str(i["path"]), "sha256": str(i["sha256"])} for i in images],
+        "images": [llm_video.script_entry(i) for i in images],
         "vision_backend": backend,
     }
 
@@ -3050,6 +3077,33 @@ if __name__ == "__main__":
 )
 
 
+# The driver's reading of a bundle's LlmMetadata `max_num_tokens`, kept apart so that `bundle`
+# runs the same source on the file it bundles (`bundle.bundle_max_num_tokens`).
+BUNDLE_MAX_NUM_TOKENS_SOURCE = r'''
+def bundle_max_num_tokens(path):
+    """The `max_num_tokens` a bundle's LlmMetadata declares, as `export` reads it back; None
+    where the bundle has no LlmMetadata or declares none."""
+    import io
+
+    from litert_lm_builder import litertlm_peek
+    from litert_lm_builder.runtime.proto import llm_metadata_pb2
+
+    header = litertlm_peek.read_litertlm_header(path, io.StringIO())
+    listed = header.SectionMetadata()
+    for index in range(listed.ObjectsLength() if listed else 0):
+        section = listed.Objects(index)
+        if section.DataType() != litertlm_peek.schema.AnySectionDataType.LlmMetadataProto:
+            continue
+        with open(path, "rb") as handle:
+            handle.seek(section.BeginOffset())
+            data = handle.read(section.EndOffset() - section.BeginOffset())
+        meta = llm_metadata_pb2.LlmMetadata()
+        meta.ParseFromString(data)
+        return int(meta.max_num_tokens) or None
+    return None
+'''
+
+
 _LITERTLM_GENERATE_SCRIPT = (
     r'''
 """Generation for one split through litert-lm's Python API.
@@ -3070,6 +3124,8 @@ from pathlib import Path
     + VISION_BACKEND_SOURCE
     # `audio_message`, the turn a row with an audio clip is sent as.
     + llm_audio.AUDIO_MESSAGE_SOURCE
+    # `video_message`, the turn a row with a video is sent as: its frames as pictures.
+    + llm_video.VIDEO_ENTRY_SOURCE
     + r'''
 
 def text_from_session(session, prompt):
@@ -3221,6 +3277,38 @@ def bundle_sampler(path):
                 "temperature": float(params.temperature)}
     return None
 
+'''
+    + BUNDLE_MAX_NUM_TOKENS_SOURCE
+    + r'''
+
+def video_tokens(spec):
+    """The spec with `max_num_tokens` set to the bundle's own where any row carries a video.
+
+    The engine takes the bundle's `max_num_tokens` when the caller sets none, except on the GPU
+    of a build outside Apple platforms when it is above 4096: there it uses
+    `((prompt + 1023) / 4096 + 1) * 4096` (LiteRT-LM 0.21.0 `engine_settings.cc:477-495`). A
+    video of the checkpoint's own recipe is longer than 4096 tokens (`llm_video.VideoSpec`), so
+    for rows with a video the engine is given the bundle's value, on every backend, and a
+    bundle that declares none is not run. Text and picture rows are given nothing, as always.
+    """
+    if not any(is_video(entry) for entry in spec.get("images") or []):
+        return spec
+    tokens = bundle_max_num_tokens(spec["model"])
+    if not tokens:
+        raise ValueError(
+            "the bundle declares no max_num_tokens in its LlmMetadata, and its rows carry a "
+            "video, which the engine is given the bundle's own cache length for"
+        )
+    return {**spec, "max_num_tokens": tokens}
+
+
+def generation_engine_kwargs(spec):
+    """`engine_kwargs`, and the `max_num_tokens` `video_tokens` set for rows with a video."""
+    kwargs = engine_kwargs(spec)
+    if spec.get("max_num_tokens"):
+        kwargs["max_num_tokens"] = int(spec["max_num_tokens"])
+    return kwargs
+
 
 def sampler_replaced(sampler):
     """`llm_images.sampler_replaced`, which this script cannot import."""
@@ -3272,14 +3360,39 @@ def constrained_conversation(schema):
     return opened, checked, litert_lm.ResponseFormat.json(schema)
 
 
+def cache_filled(runner, index, cache):
+    """Refuse a row's turn that ended with the conversation's cache full: `cache` is the
+    `max_num_tokens` the engine was given (`video_tokens`), and LiteRT-LM 0.21.0 ends a decode
+    there as it ends one at a stop token (`ShouldStop`, runtime/core/tasks.cc:155-157), and the
+    Python binding ends the stream on the engine's "Max number of tokens reached" without raising
+    it (python/litert_lm/conversation.py:646-653). Its answer was cut where the cache ran out,
+    and the reference, which has no such cache, was not; scored, the cut would read as
+    conversion cost. A
+    conversation's `token_count` is the tokens in its KV cache, prefill and decode
+    (python/litert_lm/interfaces.py:908-911)."""
+    if not cache:
+        return
+    used = int(runner.token_count)
+    if used >= int(cache):
+        raise ValueError(
+            "prompt %d with its video filled the bundle's cache: the conversation holds %d "
+            "tokens of the max_num_tokens %d the engine was given, and LiteRT-LM's Python "
+            "binding ends a turn there without raising "
+            "(python/litert_lm/conversation.py:646-653), so its answer was cut and is not scored. "
+            "Ask about a shorter clip, or verify with a smaller --max-tokens"
+            % (index, used, int(cache))
+        )
+
+
 def score_one(
     engine, runtime_rendered, index, prompt, out, picture=None, sampler=None, clip=None, lora=None,
-    schema=None, max_tokens=None, thinking=None,
+    schema=None, max_tokens=None, thinking=None, cache=None,
 ):
     """One prompt on `engine`, its row written and flushed; with its picture or audio clip, when
     it has one, with `lora` (`lora_kwargs`) on its conversation or session, `thinking`
     (`thinking_kwargs`) on its conversation, and constrained to `schema`
-    (`constrained_conversation`) when one is given."""
+    (`constrained_conversation`) when one is given. A row with a video whose turn filled the
+    engine's `cache` is that row's error (`cache_filled`)."""
     lora = lora or {}
     thinking = thinking or {}
     # A runner per prompt, not one per split. A conversation keeps
@@ -3287,6 +3400,13 @@ def score_one(
     # first still in context -- the CLI started a process per
     # prompt and could not get this wrong; this script can, and a
     # split scored with drifting context looks like nothing.
+    if is_video(picture) and not runtime_rendered:
+        # A session takes text alone: the frames would be dropped and the text scored as the
+        # row. The parent never asks this (`verify._picture_inputs`).
+        raise ValueError(
+            "prompt %d carries a video, which reaches the model only through the template the "
+            "runtime renders, and this run is not runtime-rendered" % index
+        )
     if clip is not None and not runtime_rendered:
         # A session renders no template and takes text alone: the clip would
         # be dropped and the text scored as the row. The parent never asks
@@ -3298,7 +3418,11 @@ def score_one(
     try:
         if runtime_rendered:
             message = prompt
-            if picture is not None:
+            if is_video(picture):
+                # Each frame an image part with the manifest's text between them, never a
+                # video part (`llm_video.VIDEO_ENTRY_SOURCE`).
+                message = video_message(prompt, picture)
+            elif picture is not None:
                 message = picture_message(prompt, picture)
             elif clip is not None:
                 message = audio_message(prompt, clip)
@@ -3313,11 +3437,15 @@ def score_one(
                 ) as runner:
                     runner.constrained_decoding_config = checked
                     text = text_from_conversation(runner, message, response_format)
+                    if is_video(picture):
+                        cache_filled(runner, index, cache)
             else:
                 with engine.create_conversation(
                     sampler_config=sampler_for(sampler), **lora, **thinking
                 ) as runner:
                     text = text_from_conversation(runner, message)
+                    if is_video(picture):
+                        cache_filled(runner, index, cache)
         elif schema is not None:
             # The parent never asks this (`LiteRtLmBackend.generate`): a
             # session has no response format to constrain.
@@ -3377,14 +3505,14 @@ def main(spec_path):
 
     import litert_lm
 
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    spec = video_tokens(json.loads(Path(spec_path).read_text(encoding="utf-8")))
     runtime_rendered = bool(spec["runtime_rendered"])
     constraints = bundle_vision_constraints(spec["model"]) if spec.get("images") else {}
     vision_reason = None
     if spec.get("images"):
         requested = spec.get("backend", "cpu")
         spec["vision_backend"], vision_reason = choose_vision_backend(requested, constraints)
-    engine_args = engine_kwargs(spec)
+    engine_args = generation_engine_kwargs(spec)
     lora = lora_kwargs(spec)
     thinking = thinking_kwargs(spec)
     prompts = spec["prompts"]
@@ -3409,6 +3537,8 @@ def main(spec_path):
                 report["vision_backend_constraints"] = constraints
                 if vision_reason is not None:
                     report["vision_backend_reason"] = vision_reason
+            if spec.get("max_num_tokens"):
+                report["max_num_tokens"] = spec["max_num_tokens"]
             if spec.get("audio"):
                 report["audio_backend"] = spec["audio_backend"]
             if spec.get("lora_file"):
@@ -3460,7 +3590,7 @@ def main(spec_path):
                     score_one(
                         engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
                         clips[index], lora, schema, spec.get("max_output_tokens"),
-                        thinking=thinking,
+                        thinking=thinking, cache=spec.get("max_num_tokens"),
                     )
                     if last and spec.get("report"):
                         write_report(at_engine, device_report(), init)
@@ -3481,7 +3611,7 @@ def main(spec_path):
                 score_one(
                     engine, runtime_rendered, index, prompt, out, pictures[index], sampler,
                     clips[index], lora, schema, spec.get("max_output_tokens"),
-                    thinking=thinking,
+                    thinking=thinking, cache=spec.get("max_num_tokens"),
                 )
             # Again after generating, with the engine still alive: a client
             # shows the runtime opened the GPU, and only its GPU time growing
@@ -3531,6 +3661,8 @@ MPS_SAMPLE_POINTS = ("after each generate call",)
     # defined, and not called, for any other.
     + llm_audio.AUDIO_ATTENTION_SOURCE
     + llm_audio.AUDIO_CLIP_SOURCE
+    # `video_entry_turn`, the turn a row with a video is rendered as: its frames as pictures.
+    + llm_video.VIDEO_ENTRY_SOURCE
     + r'''
 
 
@@ -3704,6 +3836,56 @@ def picture_inputs(tok, processor, prompt, picture, template, size=None, script=
     return processor(text=text, images=[image], return_tensors="pt", add_special_tokens=False)
 
 
+def video_inputs(
+    tok, processor, prompt, video, template, size=None, script=None, vision_tokens=None
+):
+    """The processor's inputs for one user turn of a row's video, in `template`.
+
+    The same rendering `tune` trains a row with a video on (`build_image_examples`): the turn
+    `video_entry_turn` builds from the row's manifest, each frame an image part with the
+    manifest's text between them and the question after; each frame decoded from its bytes,
+    held to the manifest's digest, and resized as a picture is (`picture_inputs`); the
+    template's image part given as the processor's placeholder once per frame; and every
+    frame given to the processor for the one turn. Where `vision_tokens` is given, the frames
+    must become exactly that many soft tokens each, as `tune` requires.
+    """
+    import io
+
+    from PIL import Image
+
+    content, frames = video_entry_turn(prompt, video)
+    pictures = []
+    for frame in frames:
+        image = Image.open(io.BytesIO(video_frame_bytes(frame)))
+        image.load()
+        image = image.convert("RGB")
+        if size:
+            image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
+        pictures.append(image)
+    text = tok.apply_chat_template(
+        [{"role": "user", "content": content}], chat_template=template, tokenize=False,
+        add_generation_prompt=True,
+    )
+    written = (script or {}).get("template_image")
+    if written:
+        if text.count(written) != len(frames):
+            raise ValueError(
+                "the bundle template wrote an image part %d times as %r, where %d frames were "
+                "given" % (text.count(written), written, len(frames))
+            )
+        text = text.replace(written, script["image_token"])
+    enc = processor(text=text, images=[pictures], return_tensors="pt", add_special_tokens=False)
+    if vision_tokens and (script or {}).get("image_token"):
+        image_id = tok.convert_tokens_to_ids(script["image_token"])
+        count = sum(1 for token in enc["input_ids"][0].tolist() if token == image_id)
+        if count != len(frames) * int(vision_tokens):
+            raise ValueError(
+                "the row's video became %d image tokens, where its %d frames are %d each, %d"
+                % (count, len(frames), int(vision_tokens), len(frames) * int(vision_tokens))
+            )
+    return enc
+
+
 def audio_inputs(tok, processor, prompt, clip, template):
     """The processor's inputs for one user turn: the text, then the clip, in `template`.
 
@@ -3849,7 +4031,14 @@ def main() -> int:
 
     with Path(spec["out"]).open("w", encoding="utf-8") as sink:
         for i, prompt in enumerate(spec["prompts"]):
-            if pictures:
+            if pictures and is_video(pictures[i]):
+                enc = video_inputs(
+                    tok, processor, prompt, pictures[i], spec["template"],
+                    picture.get("picture_size"), picture, spec.get("vision_tokens"),
+                )
+                enc = enc.to(device)
+                enc["pixel_values"] = enc["pixel_values"].to(torch.float32)
+            elif pictures:
                 enc = picture_inputs(
                     tok, processor, prompt, pictures[i], spec["template"],
                     picture.get("picture_size"), picture,
@@ -4324,9 +4513,7 @@ class HuggingFaceBackend:
             "attn_implementation": self.attn_implementation,
             **(
                 {
-                    "images": [
-                        {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
-                    ],
+                    "images": [llm_video.script_entry(i) for i in self.images],
                     "template": self.template,
                     "vision_tokens": self.vision_tokens,
                     # Only where the spec has any, so a Gemma 4 E2B spec is what it was.

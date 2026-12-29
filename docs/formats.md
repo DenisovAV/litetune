@@ -81,7 +81,25 @@ explained under [What it knows](verify.md#what-it-knows-that-a-shell-script-does
   E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B), its vision encoder, and for a Gemma 4 or
   Bolt checkpoint whose `config.json` has an `audio_config`, its audio encoder too, whichever of
   the two it was tuned on; a SmolVLM2 or InternVL3 bundle is typed `fast_vlm`, through litetune's own
-  litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips)).
+  litert-torch extension ([Pictures](models.md#pictures), [Audio clips](models.md#audio-clips));
+- for every SmolVLM2-500M checkpoint, text-only ones too, a cache of 8192 tokens
+  (`--cache_length=8192`) where litetune's export otherwise gives 4096, read back from the bundle's
+  metadata (`max_num_tokens`) and from every signature's KV cache in its graph, and refused when
+  either differs; a `--cache_length`, `--cache_lengths` or
+  `--llm_metadata_max_num_tokens_override` of the caller's own is refused before the export,
+  since the graphs are built for `--cache_lengths` where it is set and the metadata says
+  `--cache_length` or the override. The checkpoint takes video, an
+  application can send a bundle anything its checkpoint takes, and its own recipe gives up to
+  64 frames of 64 soft tokens and three markers each, 4,288 tokens before any text; 8192 is
+  its `text_config.max_position_embeddings`. The KV cache doubles with it: 2 × 32 layers × 5
+  key-value heads × 64 dimensions is 20,480 values a token (`config.json`), 167,772,160 at 8192
+  tokens against 83,886,080 at 4096; how many bytes a value takes is the bundle's own KV type,
+  which litetune does not read. An application that runs such a bundle on a GPU that is not
+  Apple's must pass `max_num_tokens` (8192) itself: without it LiteRT-LM 0.21.0 takes a
+  bundle's `max_num_tokens` there only up to 4096, and above that sizes the session from the
+  prompt the engine was created with, 4096 for none (`runtime/engine/engine_settings.cc:477-495`
+  at v0.21.0). `verify` passes it for rows with a video
+  ([Video](models.md#video)).
 
 **What travels beside it.** A bundle is model, contract and report, and for a
 tool-calling model its declarations, because none of them can be recovered from
@@ -98,6 +116,15 @@ was inconclusive ([Decisions](tasks.md#decisions-a-model-that-chooses-among-opti
 For a structured-output model the contract carries the schema, its digest and
 what `verify` measured with the reply constrained to it
 ([Structured output](tasks.md#structured-output-json-by-a-schema)).
+For a model trained on rows with a video, given its `--train-metrics`, the contract's `video`
+says how to send it one: the recipe and the checkpoint revision it is of, the sampling, the most
+frames and where the question goes, the text the recipe writes around the frames, each frame
+as an image part (the bundle's `fast_vlm` processor has no video type), and for a `.litertlm`
+its tokens and the `max_num_tokens` an application must pass at least, read
+from the file's own LlmMetadata; for an ONNX folder, the most pictures its `convert.json` records
+`vision.onnx` taking in one run. A record of another recipe than the checkpoint's video spec is
+refused, and so is a `.litertlm` not built for 8192 tokens and a folder not recorded taking 64
+pictures in one run ([Video](models.md#video)).
 
 **What `verify` checks.** It runs the file on LiteRT-LM, on this machine's CPU or,
 with `--backend gpu`, its GPU, against the float model on the held-out rows. In
@@ -521,7 +548,20 @@ litetune verify --model ./onnx/webgpu-fp16 --reference ./tuned/model \
   ([the note](notes/vlm-pictures.md#onnx)). A SmolVLM2-500M folder holds the same, built in
   litetune's own layout and typed `lfm2_vl`, since the builder has no SmolVLM2 model
   ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)), and an InternVL3-1B
-  folder likewise, with a processor at 448 x 448. Refused with the reason: a checkpoint trained
+  folder likewise, with a processor at 448 x 448. A SmolVLM2-500M folder's `vision.onnx` is
+  exported for up to 64 pictures in one run, where InternVL3-1B's takes 16, since
+  onnxruntime-genai runs every picture of a prompt through it at once and a video of the
+  checkpoint's recipe gives up to 64 frames. Its attention is onnxruntime's
+  `com.microsoft.MultiHeadAttention`, one node a layer, which the WebGPU plugin runs on the GPU
+  and onnxruntime 1.32.0's CPU provider in fp32, as a CPU folder's is, in blocks, without a
+  score matrix for each picture, where the CPU reports the size of its L2 cache and
+  `ORT_DISABLE_FLASH_ATTENTION` is not set (`multihead_attention.cc:206-221`); otherwise it
+  holds one, pictures × 12 heads × 1024 × 1024 in fp32 for SmolVLM2, for each layer as it runs
+  (`attention_cpu_base.h:144-145`). A graph whose
+  attention came out as Softmax is refused, since it holds every layer's scores for all the
+  pictures of a run. `convert onnx` checks two different pictures in one batch against each
+  alone, runs it once on 64, and records the rows and the script's peak memory in its report
+  ([Video](models.md#video)); InternVL3-1B's parts run the batch check too. Refused with the reason: a checkpoint trained
   with tool declarations of a model litetune records no tool path for ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime) lists those it does),
   Qwen3-8B and Qwen3.5-9B, -27B and -35B-A3B (not built at those sizes), Gemma 4 26B-A4B and 12B
   (not built through mobius here), EmbeddingGemma 2 (a bge-small-en-v1.5 fine-tune is exported as

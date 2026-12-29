@@ -129,13 +129,20 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
   final npu = row['NPU (Qualcomm)']!;
   final images = _yes(row['images']!);
   final audio = _yes(row['audio']!);
-  // `prepare` refuses a row with a picture or a clip that carries
-  // declarations or reads as a decision (`prepare.py`, the `llm_images` and
-  // `llm_audio` refusals), so on such a model both work on text rows.
-  final onText = images || audio ? ', on text rows' : '';
-  // `tune` refuses a picture or a clip under any `--method` but lora
-  // (`tune.py`, the picture and audio checks).
-  final media = [if (images) 'images', if (audio) 'audio'].join(' or ');
+  final video = _yes(row['video']!);
+  // `prepare` refuses a row with a picture, a clip or a video that carries
+  // declarations or reads as a decision (`prepare.py`, the `llm_images`,
+  // `llm_audio` and `llm_video` refusals), so on such a model they work on
+  // text rows.
+  final onText = images || audio || video ? ', on text rows' : '';
+  // `tune` refuses a picture, a clip or a video under any `--method` but
+  // lora (`tune.py`, the picture and audio checks; a video's frames train
+  // as pictures).
+  final media = [
+    if (images) 'images',
+    if (audio) 'audio',
+    if (video) 'video',
+  ].join(' or ');
   return (
     rows: [
       (
@@ -182,7 +189,12 @@ Capabilities capabilitiesOf(MeasuredRun run, String readme) {
       ),
       (
         label: 'Tunes on',
-        value: ['Text', if (images) 'Images', if (audio) 'Audio'].join(', '),
+        value: [
+          'Text',
+          if (images) 'Images',
+          if (audio) 'Audio',
+          if (video) 'Video',
+        ].join(', '),
         link: _models,
       ),
       (

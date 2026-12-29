@@ -36,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from packaging.requirements import InvalidRequirement, Requirement
 
@@ -50,6 +50,7 @@ from litetune import (
     litertlm_source,
     llm_audio,
     llm_images,
+    llm_video,
     metrics,
     models,
     owned,
@@ -842,6 +843,35 @@ class ExportRequest:
             )
             text_extension = (path, source)
         object.__setattr__(self, "_text_extension", text_extension)
+        # Every bundle of a family whose checkpoint takes video is held to its spec's cache
+        # after the export (`_cache_carried`), and `convert litertlm` sets that cache itself
+        # (the rule's `--cache_length`). A caller's own setting of any flag that decides it is
+        # refused here, before anything runs (`CACHE_FLAGS`): one of another value Fire reads
+        # as a string ('4096') wins over the rule's (`models.RequiredFlag.satisfied_by`) and was
+        # refused only after the whole export.
+        cache_rules = models.identify(self.base_model or self.model)
+        video_spec = (
+            llm_video.video_spec_of_family(cache_rules.family) if cache_rules is not None else None
+        )
+        if cache_rules is not None and video_spec is not None:
+            try:
+                caller_set = models.parse_exporter_flags(self.model, requested)
+            except models.FlagRefused:
+                caller_set = {}
+            setting = next(
+                (caller_set[key] for key in map(models.flag_key, CACHE_FLAGS) if key in caller_set),
+                None,
+            )
+            if setting is not None:
+                raise models.FlagRefused(
+                    f"{self.model}: litetune refuses {setting.token}: `convert litertlm` sets "
+                    f"the cache for {cache_rules.family} itself ({CACHE_LENGTH_FLAG}, which "
+                    "its graphs and its metadata's max_num_tokens are built for), and every "
+                    f"bundle of it is built for {video_spec.cache_length} tokens, since a "
+                    f"video of {video_spec.model}'s recipe {video_spec.recipe} (up to "
+                    f"{video_spec.max_frames} frames) needs that cache and an application can "
+                    f"send any bundle of the family one. Leave {', '.join(CACHE_FLAGS)} out"
+                )
         # `convert`'s own option is the caller's setting, so it enters the table
         # the plan reads like any `--flag=`: an opt-out a family cannot export
         # without is then refused by the plan, not overridden by its rule.
@@ -2585,7 +2615,7 @@ says why the bundle itself is unsound, found before anything was unpacked.
 With `template_out` set, the bundle's LlmMetadata `jinja_prompt_template` is
 written there as JSON as soon as the first unpack has it --
   {"sections": <int>, "present": <bool>, "template": <str|null>,
-   "start_token": <str|[int]|null>}
+   "start_token": <str|[int]|null>, "max_num_tokens": <int|null>}
 -- and a rebuild that would change it is refused, so it describes the file
 that is left at `artifact` whatever happens after.
 
@@ -2615,11 +2645,15 @@ byte, and a rebuild whose bytes are not is refused. The report's `call_config`
 says whether the file left at `artifact` carries exactly that message as its one
 field 15. This is the last rebuild of a bundle `convert` makes; `decision_section`'s,
 which `bundle` makes later, carries the field through as bytes too.
+
+With `kv_cache` set, the template's reading carries the prefill_decode graph's KV cache
+inputs too, by signature (`kv_caches`), or why they could not be read.
 """
 import copy
 import inspect
 import io
 import json
+import mmap
 import os
 import struct
 import sys
@@ -2736,10 +2770,11 @@ def pack(toml_path, out):
     lb.pack(str(toml_path), str(out), **placement)
 
 
-def chat_template_in(directory, doc, graphs=False):
+def chat_template_in(directory, doc, graphs=False, kv=False):
     """The LlmMetadata section's `jinja_prompt_template`, as `unpack` wrote it:
     text, through the builder's own proto (`litertlm_peek` `_dump_llm_metadata_proto`).
-    With `graphs`, the vision sections' input and output shapes too (`vision_graphs`)."""
+    With `graphs`, the vision sections' input and output shapes too (`vision_graphs`); with
+    `kv`, the prefill_decode graph's KV cache inputs (`kv_caches`), or why they were not read."""
     from google.protobuf import text_format
     from litert_lm_builder.runtime.proto import llm_metadata_pb2
 
@@ -2755,14 +2790,24 @@ def chat_template_in(directory, doc, graphs=False):
     if meta.HasField("start_token"):
         token = meta.start_token
         start = token.token_str if token.HasField("token_str") else list(token.token_ids.ids)
-    return {
+    found = {
         "sections": 1,
         "present": present,
         "template": meta.jinja_prompt_template if present else None,
         "start_token": start,
+        # The most tokens the runtime holds a session to, which the exporter writes as the cache
+        # length under `--llm_metadata_max_num_tokens_override=0`; `None` where it is not set.
+        "max_num_tokens": int(meta.max_num_tokens) if has(meta, "max_num_tokens") else None,
         "vision": vision_in(doc, meta, directory if graphs else None),
         "audio": audio_in(doc, meta),
     }
+    # Only where asked, so that every other reading is what it was.
+    if kv:
+        try:
+            found["kv_cache"] = kv_caches(directory, doc)
+        except Exception as exc:  # noqa: BLE001 - said as the reading's, not the repack's end
+            found["kv_cache_unread"] = f"{type(exc).__name__}: {exc}"
+    return found
 
 
 def readable(reading, dropped):
@@ -2830,6 +2875,43 @@ def vision_graphs(directory, doc):
         if kind not in ("vision_encoder", "vision_adapter") or "data_path" not in section:
             continue
         out[kind] = tensor_shapes(Path(directory) / os.path.basename(section["data_path"]))
+    return out
+
+
+# litert-torch 0.11.1's names for a graph's KV cache inputs, `kv_cache_k_<n>` and
+# `kv_cache_v_<n>` (`export_hf/export.py:935`).
+KV_CACHE_PREFIX = "kv_cache_"
+
+
+def kv_caches(directory, doc):
+    """Each prefill_decode graph's KV cache inputs, by signature and name, as their shapes.
+
+    Every signature, not only the first: one is exported per cache length
+    (`export_lib.py:1091-1093`). The file is mapped, not read: the graph holds the weights.
+    """
+    from litert_lm_builder import tflite_schema_py_generated as schema
+
+    out = {}
+    for section in prefill_sections(doc):
+        if "data_path" not in section:
+            continue
+        with open(Path(directory) / os.path.basename(section["data_path"]), "rb") as handle:
+            buf = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        model = schema.Model.GetRootAs(buf, 0)
+        for index in range(model.SignatureDefsLength()):
+            signature = model.SignatureDefs(index)
+            graph = model.Subgraphs(signature.SubgraphIndex())
+            caches = {}
+            for at in range(signature.InputsLength()):
+                item = signature.Inputs(at)
+                name = item.Name().decode("utf-8")
+                if not name.startswith(KV_CACHE_PREFIX):
+                    continue
+                tensor = graph.Tensors(item.TensorIndex())
+                caches[name] = (
+                    [int(d) for d in tensor.ShapeAsNumpy()] if tensor.ShapeLength() else []
+                )
+            out[signature.SignatureKey().decode("utf-8")] = caches
     return out
 
 
@@ -3110,8 +3192,9 @@ def main(spec):
     before = load(before_dir / "model.toml")
     template_out = spec.get("template_out")
     graphs = bool(spec.get("vision_graphs"))
+    kv = bool(spec.get("kv_cache"))
     if template_out:
-        template = chat_template_in(before_dir, before, graphs)
+        template = chat_template_in(before_dir, before, graphs, kv)
         Path(template_out).write_text(json.dumps(template), encoding="utf-8")
     # The model type, where one is asked for, read before anything can fail:
     # every report then says what the file left at `artifact` is typed.
@@ -3281,7 +3364,7 @@ def main(spec):
                 "tool_call_config",
                 model_type=case,
             )
-    rebuilt_reading = chat_template_in(after_dir, after, graphs) if template_out else None
+    rebuilt_reading = chat_template_in(after_dir, after, graphs, kv) if template_out else None
     dropped = sampler is not None
     if template_out and readable(rebuilt_reading, dropped) != readable(template, dropped):
         return report(reason="the rebuild changed the bundle's chat template", model_type=case)
@@ -3357,6 +3440,8 @@ class BundleTemplate:
     empty: bool = False
     # The section's `start_token`: its `token_str`, its ids, or None for none.
     start_token: str | list[int] | None = None
+    # The section's `max_num_tokens`, or None where it is not set.
+    max_num_tokens: int | None = None
     # What the bundle carries for pictures, as `_REPACK_SCRIPT`'s `vision_in`
     # read it: section types, Gemma 4's media fields, the sampler. `None` when
     # the reading did not say.
@@ -3364,6 +3449,11 @@ class BundleTemplate:
     # What it carries for audio, as `_REPACK_SCRIPT`'s `audio_in` read it:
     # section types, Gemma 4's audio markers, the sampler.
     audio: dict[str, Any] | None = None
+    # The prefill_decode graph's KV cache inputs' shapes, by signature and input name, as
+    # `_REPACK_SCRIPT`'s `kv_caches` read them where they were asked for; `None` otherwise.
+    kv_cache: dict[str, dict[str, list[int]]] | None = None
+    # Why they were asked for and not read, as the script said it.
+    kv_cache_unread: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3407,6 +3497,7 @@ def repack_bundle(
     stop_tokens: Sequence[str] = (),
     drop_sampler: bool = False,
     vision_graphs: bool = False,
+    kv_cache: bool = False,
 ) -> Repack:
     """`set_gpu_activation`, and with `read_template` the bundle's chat template too.
 
@@ -3423,7 +3514,8 @@ def repack_bundle(
     a bundle carrying none gets it as its LlmMetadata's `tool_call_config` in the
     same rebuild; `Repack.call_config` says whether the file carries it afterwards.
     With `vision_graphs` the template's reading carries the vision sections' graph
-    shapes and the `lfm2` image fields (`_vision_carried`).
+    shapes and the `lfm2` image fields (`_vision_carried`); with `kv_cache`, the
+    prefill_decode graph's KV cache inputs (`_cache_carried`).
     """
     # Absolute before anything is derived from it: the script writes `data_path`s
     # into a TOML, and the builder resolves a relative one against the TOML's own
@@ -3458,6 +3550,7 @@ def repack_bundle(
                 stop_tokens,
                 drop_sampler,
                 vision_graphs,
+                kv_cache,
             )
         except subprocess.TimeoutExpired:
             ran = Repack(
@@ -3499,6 +3592,7 @@ def _run_repack(
     stop_tokens: Sequence[str] = (),
     drop_sampler: bool = False,
     vision_graphs: bool = False,
+    kv_cache: bool = False,
 ) -> Repack:
     """Run `_REPACK_SCRIPT` on `artifact` in `work`: everything `Repack` says but the
     template, which the caller reads off `template_out`."""
@@ -3521,6 +3615,7 @@ def _run_repack(
                 "drop_sampler": drop_sampler,
                 # Only where asked, so that every other spec is what it was.
                 **({"vision_graphs": True} if vision_graphs else {}),
+                **({"kv_cache": True} if kv_cache else {}),
             }
         ),
         encoding="utf-8",
@@ -3599,14 +3694,22 @@ def _bundle_template(path: Path | None, note: str | None) -> BundleTemplate:
     start = data.get("start_token")
     if not (start is None or isinstance(start, str) or isinstance(start, list)):
         return BundleTemplate(unread=f"the repack script's reading is not one this reads: {data!r}")
+    most = data.get("max_num_tokens")
+    if not (most is None or (isinstance(most, int) and not isinstance(most, bool))):
+        return BundleTemplate(unread=f"the repack script's reading is not one this reads: {data!r}")
     vision = data.get("vision")
     audio = data.get("audio")
+    kv = data.get("kv_cache")
+    kv_unread = data.get("kv_cache_unread")
     return BundleTemplate(
         text=text if data.get("present") else None,
         sections=sections,
         start_token=start,
+        max_num_tokens=most,
         vision=vision if isinstance(vision, dict) else None,
         audio=audio if isinstance(audio, dict) else None,
+        kv_cache=kv if isinstance(kv, dict) else None,
+        kv_cache_unread=str(kv_unread) if kv_unread is not None else None,
     )
 
 
@@ -3706,6 +3809,108 @@ def _template_carried(
             | {"start_token": carried.start_token, "start_token_checked": composed.start_token},
         )
     return None
+
+
+# The exporter's cache length (`models.SMOLVLM2_CACHE_LENGTH` for SmolVLM2's rule).
+CACHE_LENGTH_FLAG: Final = "--cache_length"
+# Every flag of litert-torch 0.11.1's that decides a bundle's cache, which a caller may not set
+# for a family whose checkpoint takes video. `--cache_lengths`, where set, is what the graphs
+# are built for, one KV cache per length, whatever `--cache_length` says
+# (`exportable_module_config.py:484-490`, `export_lib.py:1091-1093`); the metadata's
+# `max_num_tokens` is the override where it is not 0, and `--cache_length` where it is
+# (`litert_lm_builder.py:427` and `:546-550`).
+CACHE_FLAGS: Final = (
+    CACHE_LENGTH_FLAG,
+    "--cache_lengths",
+    "--llm_metadata_max_num_tokens_override",
+)
+
+
+def _cache_carried(
+    name: str, artifact: Path, carried: BundleTemplate | None, spec: llm_video.VideoSpec
+) -> Check | None:
+    """Refuse a bundle of a family whose checkpoint takes video (`spec`) whose LlmMetadata
+    `max_num_tokens`, or whose prefill_decode graph's KV cache in any signature, is not the
+    spec's `cache_length`; None when both are.
+
+    Every bundle of the family, text-only too: an application can send a bundle any input its
+    checkpoint takes, and a session the runtime holds to fewer tokens than a video of the
+    checkpoint's own recipe needs cannot be given one. The exporter writes the metadata from
+    `--cache_length` (`--llm_metadata_max_num_tokens_override=0`, `EXPORTER_SETTINGS`) but
+    builds the graphs for `--cache_lengths` where that is set (`CACHE_FLAGS`), so the two are
+    read apart: a metadata of 8192 over graphs of 4096 is a bundle this refuses too. A KV
+    cache input holds the length at its sequence axis, 2 for a key and 3 for a value in
+    litert-torch 0.11.1's layout (`core/cache.py`, `k_ts_idx` and `v_ts_idx`), so a shape
+    holds it where either of its last two dimensions is the length.
+    """
+    observed: dict[str, Any] = {"artifact": str(artifact), "cache_length": spec.cache_length}
+    if carried is None or carried.unread is not None:
+        why = carried.unread if carried is not None else "it was not read"
+        return Check.unchecked(
+            name,
+            f"{artifact.name}: its LlmMetadata's max_num_tokens could not be read back ({why}), "
+            f"so nothing shows it holds the {spec.cache_length} tokens a video of "
+            f"{spec.model}'s recipe {spec.recipe} needs",
+            observed=observed,
+        )
+    if carried.max_num_tokens != spec.cache_length:
+        return Check.failed(
+            name,
+            f"{artifact.name} holds a session to max_num_tokens {carried.max_num_tokens}, where "
+            f"{spec.model}'s bundles are built for {spec.cache_length}: a video of its recipe "
+            f"{spec.recipe} (up to {spec.max_frames} frames) needs that cache, and an "
+            "application can send the bundle one",
+            observed=observed | {"max_num_tokens": carried.max_num_tokens},
+        )
+    caches = carried.kv_cache
+    if caches is None or carried.kv_cache_unread is not None:
+        return Check.unchecked(
+            name,
+            f"{artifact.name}: its prefill_decode graph's KV cache could not be read back "
+            f"({carried.kv_cache_unread or 'it was not read'}), so nothing shows its graphs "
+            f"hold the {spec.cache_length} tokens its metadata says",
+            observed=observed | {"max_num_tokens": carried.max_num_tokens},
+        )
+    inputs = [
+        (signature, tensor, shape)
+        for signature, named in sorted(caches.items())
+        if isinstance(named, Mapping)
+        for tensor, shape in sorted(named.items())
+    ]
+    if not inputs:
+        return Check.unchecked(
+            name,
+            f"{artifact.name}: no signature of its prefill_decode graph "
+            f"({', '.join(sorted(caches)) or 'none'}) takes a {KV_CACHE_PREFIX}<k|v>_<n> input, "
+            f"so nothing shows its graphs hold the {spec.cache_length} tokens its metadata says",
+            observed=observed | {"max_num_tokens": carried.max_num_tokens},
+        )
+    other = [
+        (signature, tensor, shape)
+        for signature, tensor, shape in inputs
+        if not (isinstance(shape, list) and len(shape) == 4 and spec.cache_length in shape[2:])
+    ]
+    if other:
+        said = "; ".join(f"{sig}'s {tensor} is {shape}" for sig, tensor, shape in other[:3])
+        more = f", and {len(other) - 3} more" if len(other) > 3 else ""
+        return Check.failed(
+            name,
+            f"{artifact.name}'s graphs hold a KV cache of other than {spec.cache_length} tokens "
+            f"({said}{more}) where its metadata says {spec.cache_length}: a video of "
+            f"{spec.model}'s recipe {spec.recipe} (up to {spec.max_frames} frames) needs that "
+            "cache, and an application can send the bundle one",
+            observed=observed
+            | {
+                "max_num_tokens": carried.max_num_tokens,
+                "kv_cache_other": [[sig, tensor, shape] for sig, tensor, shape in other],
+            },
+        )
+    return None
+
+
+# litert-torch 0.11.1's prefix for a graph's KV cache inputs (`_REPACK_SCRIPT`'s
+# `KV_CACHE_PREFIX`).
+KV_CACHE_PREFIX: Final = "kv_cache_"
 
 
 def _graph_rows(graphs: Any) -> dict[str, Any]:
@@ -4750,6 +4955,7 @@ def _export_recipe_staged(
     # And stop tokens by their text, where the exporter's are not the ones the family's
     # turns end at (`ModelRules.bundle_stop_tokens`).
     wanted_stops = rules.bundle_stop_tokens if rules is not None else ()
+    video_spec = llm_video.video_spec_of_family(rules.family) if rules is not None else None
     repack = repack_bundle(
         artifact,
         request.env,
@@ -4771,6 +4977,8 @@ def _export_recipe_staged(
         drop_sampler=request.drops_sampler,
         # The graphs' shapes and the image fields, for a spec that holds a bundle to them.
         vision_graphs=request.picture is not None and request.picture.encoder_rows is not None,
+        # The KV cache the graphs were built for, for a family held to a video's cache.
+        kv_cache=video_spec is not None,
     )
     gpu_activation, gpu_note = repack.declared, repack.note
     if gpu_activation is None:
@@ -4834,6 +5042,8 @@ def _export_recipe_staged(
         )
     if refused is None and composed is not None:
         refused = _template_carried(name, artifact, composed, repack.template)
+    if refused is None and video_spec is not None:
+        refused = _cache_carried(name, artifact, repack.template, video_spec)
     # The spec of the model a checkpoint trained on pictures or on audio clips is of: a bundle
     # of one that takes both must carry both towers (`llm_images.MULTIMODAL_EXPORT_FLAGS`),
     # whichever it was trained on, and is read back for both.
@@ -5018,6 +5228,15 @@ def _export_recipe_staged(
                 if mended is not None and (mended.blocks or mended.observed.get("unread"))
                 else ""
             )
+            + (
+                f"; read back, it holds a session to max_num_tokens "
+                f"{repack.template.max_num_tokens} and its graphs a KV cache of as many tokens "
+                f"in each signature ({', '.join(sorted(repack.template.kv_cache or {}))}), "
+                f"what a video of {video_spec.model}'s recipe "
+                f"{video_spec.recipe} (up to {video_spec.max_frames} frames) needs"
+                if video_spec is not None and repack.template is not None
+                else ""
+            )
             + " — produced, not verified",
             observed=observed
             | {
@@ -5030,7 +5249,15 @@ def _export_recipe_staged(
                 "vision": vision,
                 "verified": False,
             }
-            | ({"audio": audio} if audio is not None else {}),
+            | ({"audio": audio} if audio is not None else {})
+            | (
+                {
+                    "max_num_tokens": repack.template.max_num_tokens,
+                    "kv_cache_signatures": sorted(repack.template.kv_cache or {}),
+                }
+                if video_spec is not None and repack.template is not None
+                else {}
+            ),
         ),
     )
 

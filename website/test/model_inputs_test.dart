@@ -5,15 +5,18 @@
 //
 // - A language model or an embedding model: Text always; Images where the
 //   checkpoint's `config.json` sets `vision_config`; Audio where it sets
-//   `audio_config`. The two fields, read 2026-12-24 from the Hub at each
-//   card's revision, are pinned in `test/fixtures/model_configs.json`, so this
-//   runs offline; a card added without an entry there fails.
+//   `audio_config`; Video where it has a vision tower and its processor's
+//   files or chat template say it takes video (`inputs.video_evidence`). The
+//   fields, read from the Hub at each card's revision, are pinned in
+//   `test/fixtures/model_configs.json` with the evidence for each video, so
+//   this runs offline; a card added without an entry there fails.
 // - A robot policy: read from the converted graph's inputs -- Text for the
 //   instruction's token ids, Images for camera images, Robot state for the
 //   robot's state.
 //
 // As a cross-check against litetune's own code, a model litetune trains on
-// pictures (`llm_images.PICTURE_SPECS`) or sound (`llm_audio.AUDIO_MODEL`),
+// pictures (`llm_images.PICTURE_SPECS`), sound (`llm_audio.AUDIO_MODEL`) or
+// video (`llm_video.VIDEO_SPECS`),
 // and what each embedding family is tuned on (its `modalities` in
 // `embedding_models.py`), must be among what the card says the model takes.
 //
@@ -157,6 +160,31 @@ bool _specTakesAudio(String images, String name) {
   }
   final block = _between(images, '\n$name = PictureSpec(', '\n)');
   return RegExp(r'^\s+takes_audio=True,', multiLine: true).hasMatch(block);
+}
+
+/// The models of `llm_video.VIDEO_SPECS`: each `VideoSpec`'s `picture=` is a
+/// `PictureSpec` of `llm_images.py` ([specs]), whose model the video's is.
+Set<String> _videoModels(String video, Map<String, String> specs) {
+  final listed = RegExp(
+    r'^VIDEO_SPECS: Final\[[^\]]*\]\] = \(([^)]*)\)',
+    multiLine: true,
+  ).firstMatch(video);
+  _require(listed != null, 'llm_video.py has no VIDEO_SPECS');
+  final models = <String>{};
+  for (final name in listed!.group(1)!.split(',')) {
+    if (name.trim().isEmpty) continue;
+    final block = _between(video, '\n${name.trim()} = VideoSpec(', '\n)');
+    final picture = RegExp(
+      r'^\s+picture=llm_images\.(\w+),',
+      multiLine: true,
+    ).firstMatch(block)?.group(1);
+    _require(
+      picture != null && specs.containsKey(picture),
+      '${name.trim()} names no PictureSpec of llm_images.py',
+    );
+    models.add(specs[picture]!.toLowerCase());
+  }
+  return models;
 }
 
 /// Each embedding family's `modalities` in `embedding_models.py`, by its
@@ -308,11 +336,24 @@ List<ModelInput> _fromModel(
       _require(
         config != null,
         '${run.hubId} has no entry in test/fixtures/model_configs.json: '
-        "read its config.json's vision_config and audio_config and pin them",
+        "read its config.json's vision_config and audio_config, and its "
+        'video evidence, and pin them',
       );
       found.add(ModelInput.text);
       if (config!['vision_config'] == true) found.add(ModelInput.images);
       if (config['audio_config'] == true) found.add(ModelInput.audio);
+      final evidence = config['video_evidence'];
+      _require(
+        config['video'] is bool && evidence is List,
+        '${run.hubId} pins no video and video_evidence',
+      );
+      // Video counts only with a vision tower, and only on evidence.
+      _require(
+        config['video'] ==
+            (config['vision_config'] == true && (evidence as List).isNotEmpty),
+        '${run.hubId} pins video ${config['video']} against its evidence',
+      );
+      if (config['video'] == true) found.add(ModelInput.video);
     case ModelsTab.robots:
       final tensors = _policyInputs(run);
       if (tensors.contains('lang_tokens') || tensors.contains('input_ids')) {
@@ -391,6 +432,7 @@ void main() {
       : _constant(images, audioName);
   final modalities = _embeddingModalities();
   final configs = _configs();
+  final videoModels = _videoModels(_source('llm_video.py'), specs);
 
   final tabs = {
     ModelsTab.llm: LlmModels.measured,
@@ -402,6 +444,7 @@ void main() {
   test('the code is read', () {
     expect(specs, isNotEmpty);
     expect(specs.values, contains('google/gemma-4-E2B-it'));
+    expect(videoModels, contains('huggingfacetb/smolvlm2-500m-video-instruct'));
     expect(audioModels, contains(audioModel!.toLowerCase()));
     expect(audioModel, isNotNull, reason: 'llm_audio.py has no AUDIO_MODEL');
     for (final run in EmbeddingModels.measured) {
@@ -475,6 +518,9 @@ void main() {
       if (audioModels.contains(id)) {
         expect(run.inputs, contains(ModelInput.audio), reason: run.name);
       }
+      if (videoModels.contains(id)) {
+        expect(run.inputs, contains(ModelInput.video), reason: run.name);
+      }
     }
     for (final run in EmbeddingModels.measured) {
       final tuned = modalities[run.hubId] ?? const <String>[];
@@ -529,8 +575,17 @@ void main() {
     const i = ModelInput.images;
     const a = ModelInput.audio;
     const s = ModelInput.robotState;
+    const v = ModelInput.video;
     expect(ModelType.of([t], ModelOutput.text), ModelType.llm);
     expect(ModelType.of([t, i], ModelOutput.text), ModelType.vlm);
+    // A video is taken through the vision tower: pictures, for the badge.
+    expect(ModelType.of([t, i, v], ModelOutput.text), ModelType.vlm);
+    expect(ModelType.of([t, v], ModelOutput.text), ModelType.vlm);
+    expect(ModelType.of([t, i, a, v], ModelOutput.text), ModelType.multimodal);
+    expect(
+      ModelType.of([t, i, a, v], ModelOutput.vector),
+      ModelType.multimodalEmbedding,
+    );
     expect(ModelType.of([t, a], ModelOutput.text), ModelType.multimodal);
     expect(ModelType.of([t, i, a], ModelOutput.text), ModelType.multimodal);
     expect(ModelType.of([a], ModelOutput.text), ModelType.stt);
@@ -553,6 +608,7 @@ void main() {
       ([t, s], ModelOutput.vector),
       ([t, s], ModelOutput.text),
       ([t, i], ModelOutput.speech),
+      ([t, v], ModelOutput.speech),
       (<ModelInput>[], ModelOutput.text),
     ]) {
       expect(
@@ -605,7 +661,7 @@ void main() {
   test('the inputs are Text, Images, Audio and Robot state', () {
     expect(
       [for (final input in ModelInput.values) input.label],
-      ['Text', 'Images', 'Audio', 'Robot state'],
+      ['Text', 'Images', 'Audio', 'Video', 'Robot state'],
     );
   });
 

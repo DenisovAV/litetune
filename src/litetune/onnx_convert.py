@@ -97,10 +97,12 @@ from litetune.onnx_own_layout import (
     PARTS_SCRIPT_NAME,
     PARTS_SOURCE,
     TEXT_DIR,
+    VISION_BATCH,
     VISION_GRAPH,
     OwnLayout,
     finish_folder,
     layout_for,
+    max_frames_of,
 )
 from litetune.owned import output_root
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -1969,9 +1971,76 @@ def _run_parts_script(
     return got, said
 
 
-# The parts' three comparisons with the checkpoint, each a difference relative to the larger
-# output (`onnx_own_layout.PARTS_SOURCE`).
-PARITY_GAPS: Final = ("wrapper_vs_transformers", "graph_vs_wrapper", "text_decoder_vs_checkpoint")
+# The parts' comparisons, each a difference relative to the larger output
+# (`onnx_own_layout.PARTS_SOURCE`): three with the checkpoint, and the vision graph's rows for
+# two pictures in one batch against each alone.
+PARITY_GAPS: Final = (
+    "wrapper_vs_transformers",
+    "graph_vs_wrapper",
+    "text_decoder_vs_checkpoint",
+    "batch_vs_alone",
+)
+# What the parts' answer says of the vision graph's batch (`onnx_own_layout.PARTS_SOURCE`).
+BATCH_FACTS: Final = (
+    "vision_batch",
+    "max_frames",
+    "vision_rows_at_max_frames",
+    "peak_rss_mb_before_max_frames",
+    "vision_peak_rss_mb_at_max_frames",
+)
+
+
+# What the parts' answer says of the vision graph's attention (`onnx_own_layout.attention_held`):
+# onnxruntime's MultiHeadAttention, which the CPU provider runs without a score matrix where it
+# takes its flash path (`onnx_own_layout.MHA_IMPLEMENTATION`'s note).
+VISION_ATTENTION_OP: Final = "com.microsoft.MultiHeadAttention"
+
+
+def attention_problem(got: Mapping[str, Any]) -> str | None:
+    """Why the parts' answer does not show `vision.onnx`'s attention as `VISION_ATTENTION_OP`
+    nodes, or None. Eager attention holds every layer's scores for all the pictures of a run,
+    and onnxruntime-genai runs the graph once over a video's frames."""
+    told = got.get("vision_attention")
+    nodes = told.get("nodes") if isinstance(told, Mapping) else None
+    if (
+        not isinstance(told, Mapping)
+        or told.get("op") != VISION_ATTENTION_OP
+        or not isinstance(nodes, int)
+        or isinstance(nodes, bool)
+        or nodes < 1
+    ):
+        return (
+            f"{VISION_GRAPH}'s attention is said to be {told!r}, not {VISION_ATTENTION_OP} "
+            "nodes: attention written eager holds every layer's scores for all the pictures "
+            "of a run"
+        )
+    return None
+
+
+def batch_problem(got: Mapping[str, Any], layout: OwnLayout) -> str | None:
+    """Why the parts' answer does not show `vision.onnx` taking what the layout needs in one run,
+    or None: the bound it was exported for is not `VISION_BATCH`'s for the family, and for a
+    layout a video spec names (`max_frames_of`), the frames it was run on are not `max_frames`
+    or did not give `tokens_per_picture` rows each."""
+    bound = VISION_BATCH[layout.family]
+    if got.get("vision_batch") != bound:
+        return (
+            f"{VISION_GRAPH} was exported for {got.get('vision_batch')!r} pictures in one run, "
+            f"where {layout.family} takes {bound}"
+        )
+    frames = max_frames_of(layout)
+    if got.get("max_frames") != frames:
+        return (
+            f"{VISION_GRAPH} was run on {got.get('max_frames')!r} pictures in one batch, where "
+            f"a {layout.family} video gives up to {frames} frames"
+        )
+    rows = got.get("vision_rows_at_max_frames")
+    if frames is not None and rows != frames * layout.tokens_per_picture:
+        return (
+            f"{VISION_GRAPH} gives {rows!r} rows for {frames} pictures in one batch, not "
+            f"{frames} x {layout.tokens_per_picture}"
+        )
+    return None
 
 
 def _own_parts(
@@ -1991,6 +2060,8 @@ def _own_parts(
         "family": layout.family,
         "model": str(Path(request.model).absolute()),
         "out": str(parts),
+        "vision_batch": VISION_BATCH[layout.family],
+        "max_frames": max_frames_of(layout),
     }
     got, said = _run_parts_script(request, parts, spec, "parts")
     if got is None:
@@ -2040,6 +2111,33 @@ def _own_parts(
             ),
         )
         return False
+    facts = {k: got.get(k) for k in BATCH_FACTS}
+    problem = attention_problem(got) or batch_problem(got, layout)
+    if problem is not None:
+        _add(
+            result.checks,
+            events,
+            Check.failed(PARTS_CHECK, problem, observed={**gaps, **facts}),
+        )
+        return False
+    frames = facts["max_frames"]
+    # A measurement, not a cap (`onnx_own_layout.max_frames_run`); the peak is the script's
+    # whole process, the checkpoint's load included.
+    after, before = (
+        facts["vision_peak_rss_mb_at_max_frames"],
+        facts["peak_rss_mb_before_max_frames"],
+    )
+    peak = (
+        f"the script's peak RSS {after} MiB after that run and {before} MiB before it"
+        if after is not None and before is not None
+        else "the script's peak RSS could not be read on this platform"
+    )
+    at_frames = (
+        f"; {frames} pictures in one batch, as a video's frames are sent, gave "
+        f"{facts['vision_rows_at_max_frames']} rows, {peak}"
+        if frames is not None
+        else ""
+    )
     _add(
         result.checks,
         events,
@@ -2048,10 +2146,14 @@ def _own_parts(
             f"{VISION_GRAPH} (fp32 at every recipe) gives {rows} rows for a picture, at most "
             f"{got['wrapper_vs_transformers']:.2g} of their largest value from transformers' "
             f"get_image_features and {got['graph_vs_wrapper']:.2g} from the module it was "
-            "exported from, on one random picture; the text decoder saved for the builder "
-            f"gives logits {got['text_decoder_vs_checkpoint']:.2g} of their largest from the "
-            "checkpoint's on one prompt",
-            observed=gaps,
+            "exported from, on one random picture, and two pictures in one batch give each "
+            f"one's rows alone, in order, to {got['batch_vs_alone']:.2g}; it is exported for up "
+            f"to {facts['vision_batch']} pictures in one run, its attention "
+            f"{got['vision_attention']['nodes']} {VISION_ATTENTION_OP} nodes{at_frames}; the "
+            "text decoder saved "
+            f"for the builder gives logits {got['text_decoder_vs_checkpoint']:.2g} of their "
+            "largest from the checkpoint's on one prompt",
+            observed={**gaps, **facts, "vision_attention": got["vision_attention"]},
         ),
     )
     return True
@@ -3639,6 +3741,59 @@ class OnnxFolder:
     @property
     def convert_json_matches(self) -> bool:
         return self.report is not None
+
+
+def folder_frames_problem(folder: OnnxFolder, max_frames: int) -> str | None:
+    """Why the folder is not shown to take `max_frames` pictures in one run of its vision graph,
+    or None: its convert.json's parts check (`PARTS_CHECK`, `batch_problem`) passed and records
+    the graph exported for at least that many and run on that many. An ONNX graph's symbolic
+    dimension carries no range, so the folder's own record is what says the bound; a folder
+    without one, or built before the bound followed the video specs (16 pictures), is not taken
+    for a video of more frames than it records."""
+    report = folder.report
+    if report is None:
+        return (
+            f"the folder has no convert.json of this litetune ({folder.report_problem}), so "
+            f"nothing records that its {VISION_GRAPH} takes {max_frames} pictures in one run"
+        )
+    found = [c for c in report.checks if c.get("name") == PARTS_CHECK]
+    if len(found) != 1 or found[0].get("outcome") != Outcome.PASSED.value:
+        return (
+            f"the folder's convert.json records no passed {PARTS_CHECK!r} check, so nothing says "
+            f"its {VISION_GRAPH} takes {max_frames} pictures in one run"
+        )
+    bound, ran = _recorded_frames(found[0])
+    counts = [n for n in (bound, ran) if isinstance(n, int) and not isinstance(n, bool)]
+    if len(counts) != 2 or min(counts) < max_frames:
+        return (
+            f"the folder's {VISION_GRAPH} is recorded exported for {bound!r} pictures in one run "
+            f"and run on {ran!r}, where a video here gives up to {max_frames} frames; convert "
+            "the checkpoint again with this litetune"
+        )
+    return None
+
+
+def _recorded_frames(check: Mapping[str, Any]) -> tuple[Any, Any]:
+    """The bound and the frames a parts check records its vision graph exported for and run
+    on (`vision_batch`, `max_frames` of its observed)."""
+    observed = check.get("observed")
+    observed = observed if isinstance(observed, Mapping) else {}
+    return observed.get("vision_batch"), observed.get("max_frames")
+
+
+def folder_vision_batch(folder: OnnxFolder, max_frames: int) -> int:
+    """The most pictures the folder's convert.json records its vision graph exported for in one
+    run, for a folder `folder_frames_problem` takes for `max_frames` frames; `ValueError` for one
+    it does not, with its reason."""
+    problem = folder_frames_problem(folder, max_frames)
+    if problem is not None:
+        raise ValueError(problem)
+    checks = folder.report.checks if folder.report is not None else ()
+    found = [c for c in checks if c.get("name") == PARTS_CHECK]
+    bound = _recorded_frames(found[0])[0] if len(found) == 1 else None
+    if not isinstance(bound, int) or isinstance(bound, bool):
+        raise ValueError(f"the folder's convert.json records no bound of its {VISION_GRAPH}")
+    return bound
 
 
 # The models of a folder besides its decoder, each with a session of its own where the folder

@@ -53,7 +53,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, get_args
 
-from litetune import envs, onnx_mobius
+from litetune import envs, llm_video, onnx_mobius
 from litetune._version import __version__
 from litetune.evaluate import (
     BACKEND_OBSERVED,
@@ -92,6 +92,7 @@ from litetune.rendering import (
     RenderingComparison,
     RenderingProbe,
     compare_renderings,
+    video_spec,
 )
 from litetune.toolpath import (
     NotMeasured,
@@ -326,8 +327,8 @@ class RenderSpec(TypedDict):
     prompts: list[str]
     out: str
     # Rows with a picture: each prompt's `{"path", "sha256"}`, rendered as one image part
-    # and then the text.
-    images: NotRequired[list[dict[str, str]]]
+    # and then the text; a row with a video its manifest's (`llm_video.script_entry`).
+    images: NotRequired[list[dict[str, Any]]]
     # The declarations every prompt is rendered with, as an app hands them to
     # `apply_chat_template`; absent for none.
     tools: NotRequired[list[Any]]
@@ -345,9 +346,9 @@ class GenerateSpec(TypedDict):
     search: dict[str, Any]
     out: str
     report: str
-    # Rows with a picture: each prompt's `{"path", "sha256"}`, and the placeholder whose ids
-    # the processor's are counted by.
-    images: NotRequired[list[dict[str, str]]]
+    # Rows with a picture: each prompt's `{"path", "sha256"}` (a video's manifest,
+    # `llm_video.script_entry`), and the placeholder whose ids the processor's are counted by.
+    images: NotRequired[list[dict[str, Any]]]
     image_token: NotRequired[str]
     # The reference's ids for what the folder's processor must give in place of the placeholder,
     # the soft token standing for its run (`reference_picture_ids`): a picture's opening marker,
@@ -401,6 +402,9 @@ class GeneratedRow:
     image_tokens: int | None = None
     # A row with an audio clip, likewise.
     audio_tokens: int | None = None
+    # A row with a video: how many frames the generator was given, each as a picture; `None`
+    # for any other row.
+    frames: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -411,6 +415,7 @@ class GeneratedRow:
             "ids": list(self.ids),
             **({"image_tokens": self.image_tokens} if self.image_tokens is not None else {}),
             **({"audio_tokens": self.audio_tokens} if self.audio_tokens is not None else {}),
+            **({"frames": self.frames} if self.frames is not None else {}),
         }
 
 
@@ -468,6 +473,10 @@ def parse_rows(path: Path) -> tuple[dict[int, GeneratedRow], dict[int, str]]:
         if heard is not None and not _count(heard):
             faults[index] = "the runtime's row for this prompt counts its clip's ids unreadably"
             continue
+        frames = raw.get("frames")
+        if frames is not None and not (_count(frames) and frames > 0):
+            faults[index] = "the runtime's row for this prompt counts its video's frames unreadably"
+            continue
         rows[index] = GeneratedRow(
             index,
             tuple(ids),
@@ -475,6 +484,7 @@ def parse_rows(path: Path) -> tuple[dict[int, GeneratedRow], dict[int, str]]:
             prompt if isinstance(prompt, int) else 0,
             pictured if isinstance(pictured, int) else None,
             heard if isinstance(heard, int) else None,
+            frames if isinstance(frames, int) else None,
         )
     return rows, faults
 
@@ -692,15 +702,19 @@ class OnnxTextBackend:
         if self.audios is not None and self.images is not None:
             raise ValueError("a split's rows carry pictures or audio clips, not both")
 
-    def unlike_training(self, image_tokens: int | None) -> bool:
-        """Whether a picture's soft tokens are not what `tune` trained with: another number than
-        `vision_tokens`, or for a folder mobius built (`trained_ids`) more than it. Gemma 4's
-        processor gives a picture at most that many, fewer by its aspect and size
-        (`max_soft_tokens` in transformers' Gemma4ImageProcessor and in the folder's
-        Gemma4ImageTransform, `onnx_mobius.image_processor_problem`)."""
+    def unlike_training(self, image_tokens: int | None, frames: int | None = None) -> bool:
+        """Whether a row's soft tokens are not what `tune` trained with: another number than
+        `vision_tokens` for each of its pictures -- one, or a video's `frames` -- or for a folder
+        mobius built (`trained_ids`) more than that. Gemma 4's processor gives a picture at most
+        that many, fewer by its aspect and size (`max_soft_tokens` in transformers'
+        Gemma4ImageProcessor and in the folder's Gemma4ImageTransform,
+        `onnx_mobius.image_processor_problem`)."""
+        if self.vision_tokens is None:
+            return image_tokens is not None
+        expected = self.vision_tokens * (1 if frames is None else frames)
         if self.trained_ids is not None and image_tokens is not None:
-            return self.vision_tokens is not None and image_tokens > self.vision_tokens
-        return image_tokens != self.vision_tokens
+            return image_tokens > expected
+        return image_tokens != expected
 
     @property
     def prompt_mode(self) -> PromptMode:
@@ -767,7 +781,7 @@ class OnnxTextBackend:
                     ),
                     "vision_tokens": self.vision_tokens,
                     "image_tokens_unlike_training": [
-                        r.index for r in rows if self.unlike_training(r.image_tokens)
+                        r.index for r in rows if self.unlike_training(r.image_tokens, r.frames)
                     ],
                 }
                 if self.images is not None
@@ -828,9 +842,7 @@ class OnnxTextBackend:
                 "report": str(report),
             }
             if self.images is not None:
-                spec["images"] = [
-                    {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
-                ]
+                spec["images"] = [llm_video.script_entry(i) for i in self.images]
                 spec["image_token"] = str(self.image_token)
                 assert self.reference_around is not None
                 spec["reference_around"] = [int(i) for i in self.reference_around]
@@ -1187,9 +1199,7 @@ class OnnxRenderingProbe(RenderingProbe):
             "out": "",
         }
         if self.images is not None:
-            spec["images"] = [
-                {"path": str(i["path"]), "sha256": str(i["sha256"])} for i in self.images
-            ]
+            spec["images"] = [llm_video.script_entry(i) for i in self.images]
         if self.declarations is not None:
             spec["tools"] = list(self.declarations)
         if self.audio is not None:
@@ -1208,6 +1218,7 @@ class OnnxRenderingProbe(RenderingProbe):
                 **({"template": self.template} if self.template is not None else {}),
                 **({"media": "audio"} if self.audio is not None else {}),
                 **({"image_form": list(self.image_form)} if self.image_form is not None else {}),
+                **video_spec(self.images),
             },
             events,
         )
@@ -1463,10 +1474,16 @@ def limitations(backend: OnnxTextBackend) -> list[str]:
     out: list[str] = []
     rows = sorted((backend.rows or {}).values(), key=lambda r: r.index)
     unlike = [
-        r for r in rows if backend.images is not None and backend.unlike_training(r.image_tokens)
+        r
+        for r in rows
+        if backend.images is not None and backend.unlike_training(r.image_tokens, r.frames)
     ]
     if unlike:
-        shown = ", ".join(f"row {r.index}: {r.image_tokens}" for r in unlike[:5])
+        shown = ", ".join(
+            f"row {r.index}: {r.image_tokens}"
+            + (f" for {r.frames} frames" if r.frames is not None else "")
+            for r in unlike[:5]
+        )
         budget = (
             f"more soft tokens than the {backend.vision_tokens} at most"
             if backend.trained_ids is not None
@@ -1573,6 +1590,8 @@ VERSIONED = ("onnxruntime-genai", "onnxruntime-genai-cuda", "onnxruntime", "onnx
              "onnxruntime-ep-webgpu", "numpy")
 '''
     + RUNTIME_ENGINE_SOURCE
+    # `video_entry_turn`, a row's video as `tune` rendered it: its frames as pictures.
+    + llm_video.VIDEO_ENTRY_SOURCE
     + r'''
 
 
@@ -1588,11 +1607,14 @@ def versions():
 
 def render(tok, prompt, picture=None, clip=None, tools=None):
     """The app's path: one user message through the folder's template, then encode. A row with
-    a picture is one image part and then the text, as `tune` rendered it; a row with an audio
-    clip the text and then one audio part (`llm_audio.AUDIO_ORDER`); declarations are handed to
-    the template as an app hands them."""
+    a picture is one image part and then the text, as `tune` rendered it; a row with a video its
+    turn (`video_entry_turn`), an image part for each frame with the manifest's text between
+    them and then the text; a row with an audio clip the text and then one audio part
+    (`llm_audio.AUDIO_ORDER`); declarations are handed to the template as an app hands them."""
     content = prompt
-    if picture is not None:
+    if is_video(picture):
+        content, _ = video_entry_turn(prompt, picture)
+    elif picture is not None:
         content = [{"type": "image"}, {"type": "text", "text": prompt}]
     elif clip is not None:
         content = [{"type": "text", "text": prompt}, {"type": "audio"}]
@@ -1817,7 +1839,13 @@ def run_generate(spec, og):
                 if picture is not None or clip is not None:
                     # The processor expands the placeholder into the picture's soft tokens
                     # and markers; those ids, not the rendering's, are what the model is given.
-                    if picture is not None:
+                    if is_video(picture):
+                        # Each frame a picture, in the order of the turn's image parts, all in
+                        # one processor call: the i-th frame for the turn's i-th placeholder.
+                        frames = video_entry_turn(prompt, picture)[1]
+                        inputs = processor(
+                            text, images=og.Images.open(*[checked_picture(f) for f in frames]))
+                    elif picture is not None:
                         inputs = processor(text, images=og.Images.open(checked_picture(picture)))
                     else:
                         inputs = processor(text, audios=og.Audios.open(checked_picture(clip)))
@@ -1855,6 +1883,8 @@ def run_generate(spec, og):
                        "prompt_tokens": len(ids)}
                 if picture is not None:
                     row["image_tokens"] = ids.count(placeholder[0])
+                if is_video(picture):
+                    row["frames"] = len(frames)
                 if clip is not None:
                     row["audio_tokens"] = ids.count(placeholder[0])
             except Exception as exc:

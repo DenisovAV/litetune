@@ -40,18 +40,19 @@ class Tasks extends StatelessComponent {
 
   static const inputs =
       'text; images, for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, '
-      'LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B and EmbeddingGemma 2; 16 kHz '
+      'LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B and EmbeddingGemma 2; video '
+      'clips, as the checkpoint samples their frames, for SmolVLM2 500M; 16 kHz '
       'WAV audio clips, for Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B '
       'and Whisper; a LeRobot dataset of robot episodes, for '
       'SmolVLA and GR00T';
 
   /// How `tune` trains a language model (`tune.METHODS`, `tune.DELIVERIES`,
   /// `cli` `--quantized-base`), as docs/tasks.md, *How to tune*, sets out.
-  /// `/llms.txt` says the same. Rows with images or audio train with LoRA
-  /// only: `tune` refuses them under any other `--method` (`tune.py`).
+  /// `/llms.txt` says the same. Rows with images, audio or video train with
+  /// LoRA only: `tune` refuses them under any other `--method` (`tune.py`).
   static const tuning =
       'a full fine-tune, the default, on text rows; LoRA (--method lora), '
-      'the one method for rows with images or audio; LoRA on a 4-bit '
+      'the one method for rows with images, audio or video; LoRA on a 4-bit '
       'base (QLoRA, --quantized-base), which tune picks on CUDA for text rows '
       "when the base's bfloat16 weights do not fit the GPU, and takes on a Mac GPU "
       'with --quantized-base nf4; or a LoRA file '

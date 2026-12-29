@@ -361,10 +361,12 @@ def _folder(
     options: Any = None,
     processor: dict[str, Any] | None = None,
     identity: str | None = None,
+    checks: tuple[dict[str, Any], ...] = (),
 ) -> Path:
     """A folder as `convert onnx` publishes one; genai_config.json names `provider` as the
     builder's `-e` does (none for the CPU), or `options` verbatim. With `processor`, an
-    LFM2.5-VL folder's vision model and that processor_config.json."""
+    LFM2.5-VL folder's vision model and that processor_config.json. `checks`: the ones its
+    convert.json records."""
     folder = tmp_path / "onnx" / "fp32"
     folder.mkdir(parents=True)
     if options is None:
@@ -404,7 +406,7 @@ def _folder(
             identity=identity or FOLDER_IDENTITY.get(family, "gemma-3-270m-it"),
             prompt_mode="runtime_rendered",
             outcome="passed",
-            checks=(),
+            checks=checks,
             request={},
             environment={},
             toolchain=None,
@@ -3669,3 +3671,149 @@ def test_a_miss_says_kept_generations_exist_that_are_not_this_splits(runs, monke
     notes = _Notes()
     onnx_verify.OnnxTextBackend(folder=folder).generate(["other"], notes)
     assert any("none of them this split's" in n for n in notes.notes)
+
+
+# ---------------------------------------------------------------------------
+# Rows with a video: its frames as pictures, through one processor call
+# ---------------------------------------------------------------------------
+
+
+def _videos(tmp_path: Path, counts: tuple[int, ...] = (3, 2)) -> list[dict[str, Any]]:
+    from llm_video_fixtures import write_video
+
+    from litetune import llm_video
+
+    out = []
+    for seed, count in enumerate(counts, start=1):
+        path, sha = write_video(tmp_path / "split", count=count, seed=seed)
+        out.append(llm_video.video_entry(path, sha, llm_video.SMOLVLM2_500M_VIDEO))
+    return out
+
+
+def _frame_paths(entry: dict[str, Any]) -> list[str]:
+    manifest = json.loads(Path(entry["path"]).read_text(encoding="utf-8"))
+    folder = Path(entry["path"]).resolve().parent
+    return [str(folder / f["image"]) for f in manifest["frames"]]
+
+
+def test_a_video_row_goes_through_the_folders_processor_as_its_frames_in_order(runs, tmp_path):
+    videos = _videos(tmp_path)
+    backend = _picture_backend(_vl_folder(tmp_path), videos)
+    out = backend.generate(["what moves first", "what moves last"])
+    assert [g.text for g in out] == ["t10.<end_of_turn>"] * 2, out
+    calls = _calls(tmp_path)
+    # Each row's frames, in the manifest's order, in one call.
+    assert [c["paths"] for c in calls if c["call"] == "Images.open"] == [
+        _frame_paths(v) for v in videos
+    ]
+    rows = backend.describe()["per_row"]
+    assert [r["frames"] for r in rows] == [3, 2]
+    assert [r["image_tokens"] for r in rows] == [3 * 4, 2 * 4]
+    assert backend.describe()["image_tokens_unlike_training"] == []
+    assert not any("soft tokens" in t for t in onnx_verify.limitations(backend))
+
+
+def test_a_video_row_is_rendered_as_its_turn_with_an_image_part_a_frame(runs, tmp_path):
+    from litetune import llm_video
+
+    (video,) = _videos(tmp_path, (3,))
+    probe = onnx_verify.OnnxRenderingProbe(
+        model=_vl_folder(tmp_path),
+        reference=str(_reference(tmp_path)),
+        images=(video,),
+        template="{{ the template tune used }}",
+    )
+    seen: list[dict[str, Any]] = []
+    real_run = probe._run
+
+    def recording(env, source, spec, events, sections=False):
+        rows, found = real_run(env, source, spec, events, sections)
+        seen.append({"spec": spec, "rows": rows})
+        return rows, found
+
+    probe._run = recording
+    comparison = probe.observe(["what moves first"])
+    assert comparison.agrees and comparison.compared == 1, comparison
+    runtime, reference = seen
+    assert runtime["spec"]["images"] == [video]
+    assert reference["spec"]["videos"] == [video]
+    rendered = runtime["rows"][0]["rendered"]
+    assert rendered.split().count("<image>") == 3
+    turn, _ = llm_video.entry_turn("what moves first", video)
+    assert rendered.split()[1:3] == turn[0]["text"].split()[:2]
+
+
+def test_frames_given_other_soft_tokens_than_training_are_said_per_frame(
+    runs, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_OG_IMAGE_TOKENS", "3")
+    backend = _picture_backend(_vl_folder(tmp_path), _videos(tmp_path))
+    backend.generate(["what moves first", "what moves last"])
+    assert backend.describe()["image_tokens_unlike_training"] == [0, 1]
+    said = [t for t in onnx_verify.limitations(backend) if "soft tokens" in t]
+    assert said and "row 0: 9 for 3 frames" in said[0] and "row 1: 6 for 2 frames" in said[0]
+
+
+def test_a_video_whose_frame_changed_is_not_sent(runs, tmp_path):
+    videos = _videos(tmp_path)
+    (Path(_frame_paths(videos[1])[0])).write_bytes(b"other")
+    out = _picture_backend(_vl_folder(tmp_path), videos).generate(["a", "b"])
+    assert out[0].harness_error is None
+    assert out[1].harness_error is not None and "the video manifest" in out[1].harness_error
+    assert len([c for c in _calls(tmp_path) if c["call"] == "Images.open"]) == 1
+
+
+@pytest.mark.parametrize(
+    "tokens, frames, unlike", [(12, 3, False), (4, 3, True), (12, None, True), (4, None, False)]
+)
+def test_a_rows_soft_tokens_are_held_to_its_frames_each(tokens, frames, unlike):
+    backend = _picture_backend(Path("f"), [{"path": "p", "sha256": "s"}])
+    assert backend.unlike_training(tokens, frames) is unlike
+
+
+def test_a_runtime_row_whose_frames_are_unreadable_is_a_fault(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    rows = [
+        {"index": 0, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": 3},
+        {"index": 1, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": 0},
+        {"index": 2, "ids": [10, EOS], "stop": "eos", "prompt_tokens": 9, "frames": "3"},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    parsed, faults = onnx_verify.parse_rows(path)
+    assert parsed[0].frames == 3 and parsed[0].as_dict()["frames"] == 3
+    assert set(faults) == {1, 2} and "frames unreadably" in faults[1]
+
+
+@pytest.mark.parametrize(
+    "observed, refused",
+    [
+        (None, "records no passed 'onnx own layout' check"),
+        ({"vision_batch": 16, "max_frames": None}, "recorded exported for 16 pictures in one run"),
+        ({"vision_batch": 64, "max_frames": 64}, None),
+    ],
+)
+def test_verify_sends_a_folder_a_video_only_where_its_record_takes_the_frames(
+    tmp_path, observed, refused
+):
+    from test_llm_video_verify import _reference as video_reference
+    from test_llm_video_verify import _split as video_split
+
+    checks = (
+        ()
+        if observed is None
+        else ({"name": "onnx own layout", "outcome": "passed", "detail": "", "observed": observed},)
+    )
+    folder = _folder(
+        tmp_path, family="smolvlm2", identity="SmolVLM2-500M", processor=_resize(), checks=checks
+    )
+    request = _request(
+        tmp_path, model=folder, reference=video_reference(tmp_path), data=video_split(tmp_path)
+    )
+    result = run_verify(request, EventStream())
+    candidate = [c for c in result.manifest["checks"] if c["name"] == "candidate"]
+    if refused is None:
+        assert not any("carry videos" in c["detail"] for c in candidate), candidate
+    else:
+        assert result.status is Status.FAILED_HARNESS
+        assert candidate and refused in candidate[-1]["detail"], result.manifest["checks"]
+        assert candidate[-1]["detail"].startswith("the held-out rows carry videos")
