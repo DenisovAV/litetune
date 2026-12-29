@@ -64,7 +64,8 @@ class SpeechModels extends StatelessComponent {
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =
       'a speech-to-text model, tuned by litetune with LoRA '
-      'on FLEURS Swahili (google/fleurs, sw_ke). It reads a clip of up to 30 '
+      'on the Swahili clips of FLEURS (google/fleurs, sw_ke), Google\'s set of '
+      'read speech in 102 languages. It reads a clip of up to 30 '
       'seconds and writes what it says. litetune converts it into LiteRT '
       "files in the two-signature layout flutter_edge_ai_speech's Whisper "
       'profile runs, at fp32, fp16 (fp16 weights, int8 embedding table), int8 and '

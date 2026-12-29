@@ -20,7 +20,7 @@ class RobotModels extends StatelessComponent {
   const RobotModels({super.key});
 
   static const MeasuredRun smolVla = (
-    name: 'SmolVLA LIBERO',
+    name: 'SmolVLA',
     slug: 'smolvla',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.text, ModelInput.images, ModelInput.robotState],
@@ -45,7 +45,7 @@ class RobotModels extends StatelessComponent {
   );
 
   static const MeasuredRun groot = (
-    name: 'GR00T N1.7 LIBERO-Spatial',
+    name: 'GR00T N1.7',
     slug: 'gr00t-n1-7',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.text, ModelInput.images, ModelInput.robotState],

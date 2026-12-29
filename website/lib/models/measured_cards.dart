@@ -7,9 +7,8 @@ import 'model_logos.dart';
 
 /// One end-to-end run, as the card and its panel say it.
 ///
-/// `revision` is null where `MEASUREMENTS.md` pins none -- FunctionGemma's
-/// runs record the dataset and the split but never a base-model commit -- and
-/// the panel omits the line rather than showing an empty one or a revision
+/// `revision` is null where the section a card links pins no base-model
+/// commit, and the panel omits the line rather than showing an empty one or a revision
 /// nobody wrote down. `anchor` is GitHub's own heading anchor for the section
 /// that measured this model; `measured_cards_test.dart` checks that the
 /// section still exists and still names this checkpoint.

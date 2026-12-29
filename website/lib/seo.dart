@@ -263,8 +263,12 @@ String modelPageDescription(ModelPageEntry entry) {
   final clips = heldOutClips == null ? '' : ' on $heldOutClips held-out clips';
   return switch (entry.tab) {
     ModelsTab.llm =>
+      // A run tuned on text, pictures and clips has three held-out counts,
+      // which the card's own line names; the description names none.
       '${run.name} fine-tuned ${modelTask(run)}, converted to $formats: '
-          'conversion cost$measured, with intervals.',
+          'conversion cost'
+          '${run.how.contains('pictures and clips') ? '' : measured}, '
+          'with intervals.',
     // An embedding model with an ONNX file is one litetune exports from the
     // checkpoint itself; one without is grafted into Google's own .litertlm
     // (`embedding_models.py`: `EXPORT` writes both, `GRAFT` refuses ONNX).
@@ -279,7 +283,8 @@ String modelPageDescription(ModelPageEntry entry) {
       '${run.name} converted by litetune to $formats: task success in LIBERO '
           'against the float policy, with intervals.',
     ModelsTab.speech =>
-      '${run.name} fine-tuned with LoRA, converted to $formats: word error '
+      '${run.name} fine-tuned with LoRA on Swahili speech (FLEURS), '
+          'converted to $formats: word error '
           'rate$clips against the tuned model.',
   };
 }
@@ -292,6 +297,8 @@ String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
     ? 'on bean leaves and on video questions'
     : run.how.startsWith('exact-text scoring of pictures')
     ? 'to label images of bean leaves'
+    : run.how.startsWith('exact-text') && run.how.contains('pictures and clips')
+    ? 'on banking77, beans and Speech Commands'
     : run.how.startsWith('exact-text')
     ? 'as a banking77 intent classifier'
     : throw StateError('${run.name}: no task for the scorer "${run.how}"');

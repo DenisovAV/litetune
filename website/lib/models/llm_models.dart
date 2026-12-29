@@ -552,7 +552,9 @@ class LlmModels extends StatelessComponent {
         ModelInput.video,
       ],
       output: ModelOutput.text,
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, the same 600 held-out rows of text and 300 '
+          'each of pictures and clips',
       what:
           'About 5B parameters, and multimodal — a text tower with '
           'vision and audio towers beside it. For an assistant that has '
@@ -631,7 +633,9 @@ class LlmModels extends StatelessComponent {
         ModelInput.video,
       ],
       output: ModelOutput.text,
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, the same 600 held-out rows of text and 300 '
+          'each of pictures and clips',
       what:
           "About 5B parameters: NVIDIA's post-train of Gemma 4 E2B, with the "
           'same architecture, a text tower with vision and audio towers beside '
@@ -659,7 +663,9 @@ class LlmModels extends StatelessComponent {
         ModelInput.video,
       ],
       output: ModelOutput.text,
-      how: 'exact-text scoring, the same 600 held-out rows',
+      how:
+          'exact-text scoring, the same 600 held-out rows of text and 300 '
+          'each of pictures and clips',
       what:
           "About 8B parameters: NVIDIA's post-train of Gemma 4 E4B, with the "
           "same architecture. It takes Gemma 4 E4B's export flags and template "
