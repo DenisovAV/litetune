@@ -59,12 +59,12 @@ def closed_loop_refusal(config: Mapping[str, Any]) -> str | None:
 # parameters at 4 bytes (16.58 GB for v044), times `POLICY_OVERHEAD`. The candidate also holds its
 # graphs, at `GRAPH_FACTOR` times their files. Together they cover each peak offline verify of
 # v044 measured (2026-12-25, MEASUREMENTS.md *A robot policy: π0.5 in LIBERO*): LiteRT fp32 35.11 GB
-# with 15.23 GB of graphs, int8 27.92 GB with 3.98 GB; ONNX fp32 25.70 GB with 12.98 GB, int8
-# 25.70 GB with 3.59 GB. The two ONNX peaks are equal whatever the graphs, so the policy's own
+# with 15.23 GB of graphs, int8 27.92 GB with 3.98 GB; ONNX fp32 25.71 GB with 12.98 GB, int8
+# 25.71 GB with 3.59 GB. The two ONNX peaks are equal whatever the graphs, so the policy's own
 # share is taken from them.
 POLICY_OVERHEAD: Final = 1.4
 # Offline verify holds more beside the policy while it computes the references: its peaks with the
-# policy the larger part were 25.70 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4 on Linux's GPU)
+# policy the larger part were 25.71 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4 on Linux's GPU)
 # and 27.92 GB (LiteRT int8 on the CPU) for v044's 16.58 GB of float32 parameters, 1.69 times
 # them at most. Once the policy is freed, the graphs one at a time beside the process's own
 # `OFFLINE_HOST` bytes: on Linux's GPU 40.5 GB at fp32 and 30.2 GB at int8 where the largest graph

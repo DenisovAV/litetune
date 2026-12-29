@@ -2210,8 +2210,8 @@ def _sparse(sizes: dict[Path, int], path: Path, size: int) -> None:
         # in LIBERO*), each with the graphs' sizes it ran: 2026-12-25, and the earlier build's.
         ({"head.tflite": 15_227_248_779}, 35.11e9),
         ({"head.tflite": 3_975_830_379}, 27.92e9),
-        ({"step.onnx": 1_000, "step.onnx.data": 12_978_468_452}, 25.70e9),
-        ({"step.onnx": 1_000, "step.onnx.data": 3_590_219_889}, 25.70e9),
+        ({"step.onnx": 1_000, "step.onnx.data": 12_978_468_452}, 25.71e9),
+        ({"step.onnx": 1_000, "step.onnx.data": 3_590_219_889}, 25.71e9),
         ({"head.tflite": 15_227_248_779}, 36.00e9),
         ({"step.onnx": 1_000, "step.onnx.data": 12_978_468_452}, 27.60e9),
     ],
@@ -3451,7 +3451,7 @@ def test_the_offline_plan_covers_linuxs_measured_peaks(tmp_path, recipe, peak):
 
 
 def test_the_offline_policy_share_covers_the_measured_peaks():
-    # 25.70 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4, Linux GPU),
+    # 25.71 GB (ONNX fp32 and int8), 26.2 GB (LiteRT int4, Linux GPU),
     # 27.92 GB (LiteRT int8, CPU).
     assert V044_OFFLINE >= 27.92e9
 
@@ -3706,7 +3706,7 @@ def test_offline_verify_checks_the_disk_before_it_keeps_the_feeds(tmp_path, monk
 
 def test_the_hosts_memory_reads_where_os_sysconf_is_missing(monkeypatch):
     # Windows has no os.sysconf: the host's copy of the script's memory_bytes still runs there.
-    monkeypatch.delattr(os, "sysconf")
+    monkeypatch.delattr(os, "sysconf", raising=False)
     found = vla_verify.memory_bytes()
     assert found is None or found > 0
 
