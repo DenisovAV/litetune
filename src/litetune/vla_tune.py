@@ -932,7 +932,8 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
         merged = PeftModel.from_pretrained(base, str(checkpoint), config=peft_config)
         # A copy of each adapted base weight, which the merge writes into, and the update it
         # should add: if PEFT loads no adapter weights the merge changes nothing and the
-        # "merged" policy is the base; a merge that rounds the update away is caught too.
+        # "merged" policy is the base. Each merged element is also checked against base + update
+        # within the weight's own dtype rounding: π0.5 merges in float32, which keeps the update.
         before, expected = expected_deltas(merged)
         policy = merged.merge_and_unload()
         merge = merge_change(before, policy.state_dict(), expected)
@@ -1480,8 +1481,8 @@ def _policy_problem(
         if isinstance(merge, Mapping) and isinstance(lost, int) and not isinstance(lost, bool):
             if lost > 0:
                 return (
-                    f"merging the adapter lost its update in {lost} tensor(s) (worst element "
-                    f"{merge.get('worst_relative_error')!r} times what the weight's dtype "
+                    f"merging the adapter did not apply the update in {lost} tensor(s) (worst "
+                    f"element {merge.get('worst_relative_error')!r} times what the weight's dtype "
                     "rounds from base + update): the policy written is not the tuned one",
                     merge,
                 )

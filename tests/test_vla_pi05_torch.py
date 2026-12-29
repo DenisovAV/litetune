@@ -549,25 +549,49 @@ def test_a_merge_keeps_the_adapters_update_in_float32_and_loses_it_in_bfloat16(d
     assert (kept < 1e-3) if dtype == "float32" else (kept > 0.1)
 
 
-def _pi05_lora_checkpoint(tmp_path: Path) -> tuple[Any, Path, Path, Any]:
-    """A tiny stand-in for PI05Policy, its base written as a bfloat16 model.safetensors, and a
-    LeRobot-shaped LoRA checkpoint of it whose config asks for bfloat16, as v044's does."""
+# The base file's names in v044's layout (every key under `model.`) and in OpenPI's (no prefix,
+# the time MLP as `action_time_mlp_in`), which LeRobot 0.7.1 renames on load (`pi05_state_name`).
+LAYOUTS = {
+    "lerobot": {
+        "model.time_mlp_in.weight": "model.time_mlp_in.weight",
+        "model.kept.weight": "model.kept.weight",
+    },
+    "openpi": {
+        "model.time_mlp_in.weight": "action_time_mlp_in.weight",
+        "model.kept.weight": "kept.weight",
+    },
+}
+
+
+def _pi05_lora_checkpoint(tmp_path: Path, layout: str = "lerobot") -> tuple[Any, Path, Path, Any]:
+    """A tiny stand-in for PI05Policy, its weights under `model.` as PI05Policy's are, its base
+    written as a bfloat16 model.safetensors in `layout`'s names, and a LeRobot-shaped LoRA
+    checkpoint of it on the time MLP whose config asks for bfloat16, as v044's does."""
     torch = pytest.importorskip("torch")
     peft = pytest.importorskip("peft")
     configuration = pytest.importorskip("lerobot.policies.pi05.configuration_pi05")
     from safetensors.torch import save_file
 
+    from litetune.vla_tune import _VLA_TRAIN_SCRIPT
+
+    pi05_state_name = _namespace(_VLA_TRAIN_SCRIPT)["pi05_state_name"]
+
     module: Any = torch.nn.Module
     base_dir = tmp_path / "base"
     base_dir.mkdir()
+
+    class Inner(module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.time_mlp_in = torch.nn.Linear(64, 64, bias=False)
+            self.kept = torch.nn.Linear(64, 64, bias=False)
 
     class Tiny(module):
         def __init__(self, config: Any) -> None:
             super().__init__()
             self.config = config
             torch.manual_seed(0)
-            self.proj = torch.nn.Linear(64, 64, bias=False)
-            self.kept = torch.nn.Linear(64, 64, bias=False)
+            self.model = Inner()
 
         @classmethod
         def from_pretrained(cls, name: Any, *, config: Any = None, revision: Any = None) -> Any:
@@ -579,17 +603,21 @@ def _pi05_lora_checkpoint(tmp_path: Path) -> tuple[Any, Path, Path, Any]:
             )
             dtype = config.dtype
             policy = cls(config).to(getattr(torch, dtype) if isinstance(dtype, str) else dtype)
-            policy.load_state_dict(load_file(str(Path(name) / "model.safetensors")))
+            # LeRobot's load renames OpenPI's keys and adds the prefix (modeling_pi05.py).
+            state = load_file(str(Path(name) / "model.safetensors"))
+            policy.load_state_dict({pi05_state_name(k): v for k, v in state.items()})
             return policy
 
     base = Tiny(configuration.PI05Config()).to(torch.bfloat16)
     save_file(
-        {k: v.contiguous() for k, v in base.state_dict().items()},
+        {LAYOUTS[layout][k]: v.contiguous() for k, v in base.state_dict().items()},
         str(base_dir / "model.safetensors"),
     )
     checkpoint = tmp_path / "checkpoint"
     configuration.PI05Config(dtype=torch.bfloat16).save_pretrained(checkpoint)
-    lora = peft.LoraConfig(r=4, lora_alpha=4, target_modules=["proj"], init_lora_weights=False)
+    lora = peft.LoraConfig(
+        r=4, lora_alpha=4, target_modules=["time_mlp_in"], init_lora_weights=False
+    )
     adapted = peft.get_peft_model(Tiny(configuration.PI05Config()), lora)
     for name, param in adapted.named_parameters():
         if "lora_" in name:
@@ -612,19 +640,22 @@ def test_save_policy_merges_a_pi05_adapter_in_float32(tmp_path: Path):
     policy, adapter = ns["save_policy"](checkpoint, tmp_path / "policy", "pi05")
 
     assert adapter["merge"]["changed_tensors"] == 1 and adapter["merge"]["lost_tensors"] == 0
-    assert policy.proj.weight.dtype == torch.float32
+    assert policy.model.time_mlp_in.weight.dtype == torch.float32
 
 
-def test_a_merged_pi05_is_written_in_its_bases_layout(tmp_path: Path):
-    # Each tensor the adapter left alone is the base's, byte for byte and in its dtype; the
-    # adapted one is float32 and holds the update; the config keeps the checkpoint's dtype.
-    Tiny, base_dir, checkpoint, torch = _pi05_lora_checkpoint(tmp_path)
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_a_merged_pi05_is_written_in_its_bases_layout(tmp_path: Path, layout: str):
+    # Each tensor the adapter left alone is the base's, byte for byte, under its name and in its
+    # dtype; the adapted one is float32 under the base's name and holds the update, whether the
+    # base names it as LeRobot does or as OpenPI does; the config asks for float32.
+    Tiny, base_dir, checkpoint, torch = _pi05_lora_checkpoint(tmp_path, layout)
     from safetensors import safe_open
 
     from litetune.vla_tune import _VLA_TRAIN_SCRIPT
 
     ns = _namespace(_VLA_TRAIN_SCRIPT)
     ns["policy_class"] = lambda kind: Tiny
+    names = LAYOUTS[layout]
 
     policy, _ = ns["save_policy"](checkpoint, tmp_path / "policy", "pi05")
 
@@ -632,14 +663,16 @@ def test_a_merged_pi05_is_written_in_its_bases_layout(tmp_path: Path):
         safe_open(str(base_dir / "model.safetensors"), "pt") as base,
         safe_open(str(tmp_path / "policy" / "model.safetensors"), "pt") as out,
     ):
-        assert set(out.keys()) == set(base.keys()) == {"proj.weight", "kept.weight"}
-        kept = out.get_tensor("kept.weight")
+        assert set(out.keys()) == set(base.keys()) == set(names.values())
+        kept_name = names["model.kept.weight"]
+        kept = out.get_tensor(kept_name)
         assert kept.dtype == torch.bfloat16
-        assert torch.equal(kept.view(torch.int16), base.get_tensor("kept.weight").view(torch.int16))
-        proj = out.get_tensor("proj.weight")
-        assert proj.dtype == torch.float32
-        assert torch.equal(proj, policy.proj.weight.detach().float())
-        assert not torch.equal(proj, base.get_tensor("proj.weight").float())
+        assert torch.equal(kept.view(torch.int16), base.get_tensor(kept_name).view(torch.int16))
+        mlp_name = names["model.time_mlp_in.weight"]
+        mlp = out.get_tensor(mlp_name)
+        assert mlp.dtype == torch.float32
+        assert torch.equal(mlp, policy.model.time_mlp_in.weight.detach().float())
+        assert not torch.equal(mlp, base.get_tensor(mlp_name).float())
     saved = json.loads((tmp_path / "policy" / "config.json").read_text(encoding="utf-8"))
     # LeRobot builds the policy in the config's dtype: in bfloat16 the update would round away.
     assert saved["dtype"] == "float32" and not saved["use_peft"]
@@ -652,16 +685,19 @@ def test_a_merge_whose_base_lacks_an_adapted_weight_is_refused(tmp_path: Path):
     from litetune.vla_tune import _VLA_TRAIN_SCRIPT
 
     save_file(
-        {"kept.weight": torch.zeros(64, 64, dtype=torch.bfloat16)},
+        {"model.kept.weight": torch.zeros(64, 64, dtype=torch.bfloat16)},
         str(base_dir / "elsewhere.safetensors"),
     )
     ns = _namespace(_VLA_TRAIN_SCRIPT)
     ns["policy_class"] = lambda kind: Tiny
     policy = Tiny(types.SimpleNamespace(dtype=torch.float32))
 
-    with pytest.raises(ValueError, match="has no proj.weight"):
+    with pytest.raises(ValueError, match="has no model.time_mlp_in.weight"):
         ns["write_in_base_layout"](
-            policy, base_dir / "elsewhere.safetensors", tmp_path / "out", ["proj.weight"]
+            policy,
+            base_dir / "elsewhere.safetensors",
+            tmp_path / "out",
+            ["model.time_mlp_in.weight"],
         )
 
 
@@ -672,14 +708,19 @@ def test_a_merge_whose_base_holds_an_adapted_weight_at_another_shape_is_refused(
     from litetune.vla_tune import _VLA_TRAIN_SCRIPT
 
     save_file(
-        {"proj.weight": torch.zeros(32, 64, dtype=torch.bfloat16)},
+        {"action_time_mlp_in.weight": torch.zeros(32, 64, dtype=torch.bfloat16)},
         str(base_dir / "narrow.safetensors"),
     )
     ns = _namespace(_VLA_TRAIN_SCRIPT)
     policy = Tiny(types.SimpleNamespace(dtype=torch.float32))
-    with pytest.raises(ValueError, match=r"proj.weight is \(64, 64\) merged and \(32, 64\)"):
+    with pytest.raises(
+        ValueError, match=r"action_time_mlp_in.weight is \(64, 64\) merged and \(32, 64\)"
+    ):
         ns["write_in_base_layout"](
-            policy, base_dir / "narrow.safetensors", tmp_path / "out", ["proj.weight"]
+            policy,
+            base_dir / "narrow.safetensors",
+            tmp_path / "out",
+            ["model.time_mlp_in.weight"],
         )
     assert not (tmp_path / "out").exists()
 
@@ -703,16 +744,20 @@ def test_a_merged_pi05_keeps_its_bases_safetensors_metadata(tmp_path: Path):
     out = tmp_path / "out"
     out.mkdir()
     ns["write_in_base_layout"](
-        Tiny(configuration.PI05Config()), base_dir / "tagged.safetensors", out, ["proj.weight"]
+        Tiny(configuration.PI05Config()),
+        base_dir / "tagged.safetensors",
+        out,
+        ["model.time_mlp_in.weight"],
     )
     with safe_open(str(out / "model.safetensors"), "pt") as written:
         assert written.metadata() == metadata
 
 
-def test_a_merged_pi05_loads_back_unchanged_as_lerobot_loads_it(tmp_path: Path):
+@pytest.mark.parametrize("layout", sorted(LAYOUTS))
+def test_a_merged_pi05_loads_back_unchanged_as_lerobot_loads_it(tmp_path: Path, layout: str):
     # LeRobot's from_pretrained, given no config, builds the policy in the saved config's dtype:
     # the merged weights come back exactly as the merge left them, as convert and verify read it.
-    Tiny, _, checkpoint, torch = _pi05_lora_checkpoint(tmp_path)
+    Tiny, _, checkpoint, torch = _pi05_lora_checkpoint(tmp_path, layout)
     from litetune.vla_tune import _VLA_TRAIN_SCRIPT
 
     ns = _namespace(_VLA_TRAIN_SCRIPT)
@@ -723,8 +768,8 @@ def test_a_merged_pi05_loads_back_unchanged_as_lerobot_loads_it(tmp_path: Path):
     loaded = Tiny.from_pretrained(tmp_path / "policy")
 
     assert reload["max_abs_diff"] == 0.0 and reload["tensors"] == 2
-    assert loaded.proj.weight.dtype == torch.float32
-    assert torch.equal(loaded.proj.weight, policy.proj.weight)
+    assert loaded.model.time_mlp_in.weight.dtype == torch.float32
+    assert torch.equal(loaded.model.time_mlp_in.weight, policy.model.time_mlp_in.weight)
 
 
 # -- the rank-2 rewrite of LiteRT#12496's fully connected ops (`vla_pi05.RANK2_FC_SOURCE`) --------

@@ -37,6 +37,7 @@ from litetune import (
     cli,
     envs,
     vla_convert,
+    vla_litert,
     vla_npu,
     vla_pi05,
     vla_pi05_verify,
@@ -3604,3 +3605,30 @@ def test_each_stage_asks_room_for_the_rest_of_its_observations(tmp_path, monkeyp
     assert [s for _, s in three] == [s for _, s in two] == ["embed", "vision", "prefix"]
     assert all(need > 0 for need, _ in two)
     assert [need for need, _ in three] == [2 * need for need, _ in two]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "precision"),
+    [
+        ("fp32", "fp32"),
+        ("none", "fp32"),
+        ("int8", "int8"),
+        (vla_litert.VLA_INT8, "int8"),
+        (vla_litert.VLA_INT4, "int4"),
+        (vla_litert.VLA_FP16, "fp16"),
+        ("someone_elses_recipe", "someone_elses_recipe"),
+        (None, ""),
+    ],
+)
+def test_the_memory_tables_read_a_recipe_by_the_precision_it_stands_for(recorded, precision):
+    # convert.json keeps the recipe as typed; the measured tables are keyed by precision.
+    assert vla_pi05_verify.precision_of(recorded) == precision
+
+
+def test_a_folder_converted_with_a_full_recipe_name_gets_its_precisions_linux_plan():
+    by_alias = vla_pi05_verify.linux_litert_gpu_plan("int8", 10**9, 10**12)
+    by_name = vla_pi05_verify.linux_litert_gpu_plan(vla_litert.VLA_INT8, 10**9, 10**12)
+    assert by_name == by_alias and by_alias["graphs"] is not None
+    assert vla_pi05_verify.linux_litert_gpu_plan("none", 10**9, 10**12) == (
+        vla_pi05_verify.linux_litert_gpu_plan("fp32", 10**9, 10**12)
+    )

@@ -678,7 +678,7 @@ def e2e_verdict(recipe: str, block: Any) -> Check:
         f"chunk (mean |action| {block['reference_mean_abs']:.3g}); "
         + (
             f"fp32 held to mean |Δ| within {FP32_MAX_RELATIVE_MEAN:g} of it"
-            if recipe == "fp32"
+            if vl.resolve(recipe) == recipes.NO_QUANTIZATION
             else "recorded, no threshold"
         ),
     )

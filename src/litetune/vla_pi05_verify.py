@@ -26,6 +26,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
+from litetune import recipes
+from litetune import vla_litert as vl
 from litetune import vla_pi05_script as ps
 from litetune.ort_gpu import ORT_GPU_SOURCE
 from litetune.vla_dataset import DATASET_CHECK_SOURCE
@@ -124,6 +126,19 @@ def policy_held(weights: Path, overhead: float = POLICY_OVERHEAD) -> int:
     return int(policy_parameters(weights) * 4 * overhead)
 
 
+def precision_of(recipe: str | None) -> str:
+    """The precision a folder's recorded recipe stands for (convert.json keeps the name as typed:
+    `none` or a full recipe name as well as fp32, fp16, int8 and int4), the key of the tables
+    below; a name standing for none of the four is returned as it is."""
+    if not recipe:
+        return ""
+    resolved = vl.resolve(recipe)
+    for precision in ("fp16", "int8", "int4"):
+        if resolved == vl.ALIASES[precision]:
+            return precision
+    return "fp32" if resolved == recipes.NO_QUANTIZATION else recipe
+
+
 def pi05_memory(
     weights: Path,
     folder: Path,
@@ -149,7 +164,7 @@ def pi05_memory(
         graphs = compiled
     need = {"gpu": held, "ram": held + int(graphs)}
     if on_gpu:
-        factor = GPU_GRAPH_FACTOR.get(recipe or "", max(GPU_GRAPH_FACTOR.values()))
+        factor = GPU_GRAPH_FACTOR.get(precision_of(recipe), max(GPU_GRAPH_FACTOR.values()))
         need["candidate_gpu"] = int((tflite + onnx) * factor)
         if compiled_gpu is not None:
             need["candidate_gpu"] = compiled_gpu
@@ -238,15 +253,16 @@ def linux_litert_gpu_plan(
     (`held`, `policy_held`: lerobot-eval builds the policy, and only its sample_actions is served
     by the graphs), against `memory` (`vla_verify.memory_bytes`). It does not fit where the
     recipe has no measured peaks or the machine does not say its memory."""
-    measured = LINUX_LITERT_GPU_PEAKS.get(recipe or "")
+    recipe = precision_of(recipe)
+    measured = LINUX_LITERT_GPU_PEAKS.get(recipe)
     peaks: dict[str, int] | None = None
     scale: dict[str, float] = {}
     if measured is not None:
-        sizes = V044_GRAPH_FILES[recipe or ""]
+        sizes = V044_GRAPH_FILES[recipe]
         scale = {g: (files or sizes).get(g, sizes[g]) / sizes[g] for g in measured}
         peaks = {g: int(measured[g] * scale[g]) for g in measured}
     graphs = sum(peaks.values()) if peaks is not None else None
-    device = LINUX_LITERT_GPU_DEVICE_PEAKS.get(recipe or "")
+    device = LINUX_LITERT_GPU_DEVICE_PEAKS.get(recipe)
     largest = max(scale.values()) if scale else 1.0
     need = held + graphs if graphs is not None else None
     return {

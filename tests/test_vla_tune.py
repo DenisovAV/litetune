@@ -816,7 +816,8 @@ def test_a_merge_that_lost_the_adapters_update_is_a_failure(toolchain, split, tm
     }
     result = run_vla_tune(_request(split, tmp_path, method="lora"))
     check = _check(result, POLICY_CHECK)
-    assert check.outcome is Outcome.FAILED and "lost its update in 3 tensor(s)" in check.detail
+    assert check.outcome is Outcome.FAILED
+    assert "did not apply the update in 3 tensor(s)" in check.detail
     assert _no_record(tmp_path) and _no_policy(tmp_path)
 
 
