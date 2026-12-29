@@ -5,7 +5,7 @@ converted folder are recognised, and how a transcript is scored. Nothing here im
 a runtime: the stages run those in their environments (`stt_tune`, `stt_litert`, `stt_onnx`,
 `stt_verify`), and every one of them is handed these constants.
 
-The decode policy is flutter_edge_ai_speech's Whisper profile, the runtime the LiteRT file is
+The decode policy is flutter_edge_ai_speech's Whisper profile, the runtime the `.litertlm` is
 written for (`packages/flutter_edge_ai_speech/lib/src/model/stt_model_profile.dart`,
 `SttModelProfile.whisper()`, and `lib/src/litert/stt_core.dart` `_decodeLoop`, flutter_edge_ai
 `a72955357`): a 30 s window of 16 kHz mono audio, zero padded or cut; the prompt
@@ -130,8 +130,19 @@ def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:
     return record
 
 
+def stt_litert_folder(path: str | Path | None) -> Path | None:
+    """The precision folder `path` names: the folder itself, or its `model.litertlm`, as every
+    other `.litertlm` is given to verify. None for anything else."""
+    if path is None:
+        return None
+    path = Path(path)
+    if path.name == FOLDER_FILES["litertlm"] and path.is_file():
+        path = path.parent
+    return path if folder_record(path, "litertlm") is not None else None
+
+
 def is_stt_litert_folder(path: str | Path | None) -> bool:
-    return path is not None and folder_record(Path(path), "litertlm") is not None
+    return stt_litert_folder(path) is not None
 
 
 def is_stt_onnx_folder(path: str | Path | None) -> bool:

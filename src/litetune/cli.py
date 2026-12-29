@@ -481,7 +481,7 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            "policy (scored by action), or a Whisper's LiteRT file or ONNX folder against the "
+            "policy (scored by action), or a Whisper's .litertlm or ONNX folder against the "
             f"checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
         ),
     )
@@ -495,8 +495,8 @@ def _add_verify(sub) -> None:
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
             "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, GR00T N1.7 or "
-            "π0.5), "
-            "scored by action"
+            "π0.5), scored by action, or for a Whisper (one precision's folder), scored by "
+            "word error rate"
         ),
     )
     verify.add_argument(
@@ -1258,13 +1258,15 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx); a robot policy to LiteRT or ONNX files",
+        "(convert onnx); a Whisper to .litertlm or onnxruntime-genai folders; a robot policy "
+        "to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
             "graphs or five ONNX graphs per recipe, π0.5 as four of either. So does a Whisper: "
-            "one LiteRT file with two signatures, encode and decode, per precision, or an "
+            "one .litertlm per precision, holding a LiteRT graph with two signatures, encode "
+            "and decode, or an "
             "onnxruntime-genai folder per provider and precision."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
@@ -3280,7 +3282,7 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
 
 
 def _convert_stt_litert(args: argparse.Namespace) -> int:
-    """`convert litertlm --model <Whisper>`: one `.tflite` per precision (`stt_litert`),
+    """`convert litertlm --model <Whisper>`: one `.litertlm` per precision (`stt_litert`),
     chosen by what the checkpoint is, not by a flag."""
     from litetune import stt_litert
 

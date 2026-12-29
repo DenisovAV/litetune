@@ -182,8 +182,8 @@ class Formats extends StatelessComponent {
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, LFM2.5 VL 450M, SmolVLM2 '
       '500M, InternVL3 1B, FunctionGemma, '
       'EmbeddingGemma 2 and bge-small-en-v1.5 as a '
-      "decider, Whisper tiny, base and small as a LiteRT file in the layout "
-      "flutter_edge_ai_speech's Whisper profile calls, SmolVLA as a LiteRT file for LiteRT's "
+      "decider, Whisper tiny, base and small as the .litertlm "
+      "flutter_edge_ai_speech's Whisper profile loads, SmolVLA as a LiteRT file for LiteRT's "
       'CompiledModel, and GR00T N1.7 and π0.5 as four LiteRT graphs each';
 
   @override

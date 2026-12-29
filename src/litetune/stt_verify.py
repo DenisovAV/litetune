@@ -190,11 +190,10 @@ def main():
     out = {"stage": "load", "rows": {}}
     # The container read back, and its graph section copied out to run, as the app does.
     tokenizer_json = os.path.join(spec["folder"], "tokenizer.json")
-    out["container"] = read_container(spec["container"], None, tokenizer_json)
-    out["container"]["stop_token_id"] = transformers.AutoTokenizer.from_pretrained(
-        spec["folder"]).convert_tokens_to_ids("<|endoftext|>")
-    spec["file"] = graph_of(spec["container"],
-                            os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite"))
+    # One read of the file gives the digest and the graph that runs.
+    spec["file"] = os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite")
+    out["container"] = read_container(spec["container"], None, tokenizer_json, spec["file"])
+    out["container"]["stop_token_id"] = stop_token_of(tokenizer_json)
     write(spec["result_out"], out)
     accelerator = spec["backend"]
     chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU}[accelerator]
@@ -539,7 +538,8 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     for flag in request.not_applicable:
         limitations.append(f"{flag} does not apply to a Whisper run and was not used")
 
-    folder = Path(request.model)
+    # A precision folder's model.litertlm names the folder, as every other .litertlm is given.
+    folder = stt_dataset.stt_litert_folder(request.model) or Path(request.model)
     record = _record(folder)
     fmt = record.get("format")
     listed = (record.get("files") if fmt == "litertlm" else record.get("folders")) or {}

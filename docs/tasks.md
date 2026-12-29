@@ -729,8 +729,8 @@ litetune prepare --data rows.jsonl --base-model openai/whisper-tiny --output-dir
 #    Chooses CUDA, then MPS on a Mac, then the CPU.
 litetune tune --model openai/whisper-tiny --data split/split.json --output-dir tuned
 
-# 3. Convert: the app's two-signature LiteRT file (encode, decode) at fp32, fp16 (fp16 weights,
-#    int8 embedding table), int8 and int4,
+# 3. Convert: the .litertlm the app loads (a LiteRT graph with encode and decode, and the
+#    tokenizer) at fp32, fp16, int8 and int4,
 #    or with `convert onnx` onnxruntime-genai folders for the CPU, CUDA and WebGPU.
 litetune convert litertlm --model tuned --output-dir conv
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx

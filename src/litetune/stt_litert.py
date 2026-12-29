@@ -16,10 +16,11 @@ checkpoint's own modules (`ENCODER`, `DECODER` in the script), and checked again
 before export (`WRAPPER_CHECK`).
 
 **The container.** `C/<precision>/model.litertlm` (`FILE_NAME`, packed by `pack_container` in the
-script with litert-lm-builder) holds three sections, the ones the app's container check reads: the
-graph as a `TFLiteModel` of type `tf_lite_encoder_decoder` with its weights in it, a
-`Speech2TextMetadataProto` naming Whisper and the tokenizer's stop token, and the checkpoint's
-`tokenizer.json` (`HF_Tokenizer_Zlib`). The language is the app's to set and is not in the file.
+script with litert-lm-builder) holds three sections: the graph as a `TFLiteModel` of type
+`tf_lite_encoder_decoder` with its weights in it and a `Speech2TextMetadataProto` naming Whisper
+and the tokenizer's stop token, the two the app's container check reads, and the checkpoint's
+`tokenizer.json` (`HF_Tokenizer_Zlib`; the app reads the folder's own `tokenizer.json`). The
+language is the app's to set and is not in the file.
 Each container is read back and judged (`CONTAINER_CHECK`), and its folder holds the checkpoint's
 tokenizer and processor files beside it.
 
@@ -1093,9 +1094,11 @@ def write_int4_cache(folder, grids, biases, found):
 # export_hf/core/litert_lm_builder.py): one `TFLiteModel` section of type
 # `tf_lite_encoder_decoder`, the graph with its weights in it; a `Speech2TextMetadata` section;
 # the tokenizer as `HF_Tokenizer_Zlib`. The metadata names the model type and the stop token and
-# no start tokens, as Google's published Whisper container: the app starts a transcription in
-# the language its recognizer is given, and refuses a container whose start tokens name any
-# language but English.
+# no start tokens, which litert-torch's export adds (`model_ext/whisper/whisper.py`); the
+# metadata of litert-community's whisper_tiny_30s_i8 `.litertlm` names the model type alone
+# (quoted in flutter_edge_ai_speech's test/litert/stt_litertlm_container_test.dart). The app
+# starts a transcription in the language its recognizer is given, and refuses a container whose
+# start tokens name any language but English.
 CONTAINER_SOURCE: Final = r'''
 
 def container_sections(data):
@@ -1142,26 +1145,56 @@ def pack_container(graph, tokenizer_json, stop_id, dest, work):
         builder.build(f, weights_in_model_graph=True)
 
 
-def read_container(dest, graph=None, tokenizer_json=None):
-    """What `dest` holds, read back: its sections, its metadata's fields, and whether its graph
-    and tokenizer are `graph`'s and `tokenizer_json`'s bytes."""
+def tflite_metadata_names(model):
+    """The names of a `.tflite` flatbuffer's `Model.metadata` entries (field 6; each entry's
+    name is its field 0), where LiteRT's AOT compiler writes its `LiteRtStamp`."""
+    import flatbuffers
+    from flatbuffers.table import Table
+    root = Table(model, flatbuffers.encode.Get(flatbuffers.packer.uoffset, model, 0))
+    field = root.Offset(16)
+    if not field:
+        return []
+    names = []
+    start = root.Vector(field)
+    for i in range(root.VectorLen(field)):
+        entry = Table(model, root.Indirect(start + 4 * i))
+        name = entry.Offset(4)
+        names.append(entry.String(name + entry.Pos).decode() if name else "")
+    return names
+
+
+def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
+    """What `dest` holds, read back from one read of the file: its preamble, its sections and
+    whether each lies inside the file, its metadata's fields, its graph's metadata names, and
+    whether its graph and tokenizer are `graph`'s and `tokenizer_json`'s bytes. `graph_out`
+    receives the graph section from that same read, the bytes `graph_sha256` names."""
     import hashlib, zlib
     from litert_lm_builder.runtime.proto import speech2text_metadata_pb2 as pb
-    data = open(dest, "rb").read()
+    with open(dest, "rb") as f:
+        data = f.read()
+    out = {"bytes": len(data), "magic": data[:8].decode("latin-1"),
+           "major_version": int.from_bytes(data[8:12], "little")}
     secs = container_sections(data)
-    out = {"bytes": len(data), "sections": [{"type": x["type"], "items": x["items"],
-                                             "bytes": x["end"] - x["begin"]} for x in secs]}
+    out["sections"] = [{"type": x["type"], "items": x["items"], "bytes": x["end"] - x["begin"]}
+                       for x in secs]
+    out["sections_in_file"] = all(0 <= x["begin"] <= x["end"] <= len(data) for x in secs)
     for x in secs:
         body = data[x["begin"]:x["end"]]
         if x["type"] == "TFLiteModel":
             out["graph_sha256"] = hashlib.sha256(body).hexdigest()
+            out["graph_metadata"] = tflite_metadata_names(body)
             if graph is not None:
-                out["graph_same"] = body == open(graph, "rb").read()
+                with open(graph, "rb") as f:
+                    out["graph_same"] = body == f.read()
+            if graph_out is not None:
+                with open(graph_out, "wb") as f:
+                    f.write(body)
         elif x["type"] == "HF_Tokenizer_Zlib":
             raw = zlib.decompress(body[8:])
             out["tokenizer_size_matches"] = int.from_bytes(body[:8], "little") == len(raw)
             if tokenizer_json is not None:
-                out["tokenizer_same"] = raw == open(tokenizer_json, "rb").read()
+                with open(tokenizer_json, "rb") as f:
+                    out["tokenizer_same"] = raw == f.read()
         elif x["type"] == "Speech2TextMetadataProto":
             m = pb.Speech2TextMetadata.FromString(body)
             fields = {}
@@ -1179,13 +1212,15 @@ def read_container(dest, graph=None, tokenizer_json=None):
     return out
 
 
-def graph_of(dest, path):
-    """The container's graph section written to `path`, as the app copies it out to run."""
-    data = open(dest, "rb").read()
-    (x,) = [s for s in container_sections(data) if s["type"] == "TFLiteModel"]
-    with open(path, "wb") as f:
-        f.write(data[x["begin"]:x["end"]])
-    return path
+def stop_token_of(tokenizer_json):
+    """The id `tokenizer_json` gives `<|endoftext|>`, read from the file as the app reads it."""
+    import json
+    with open(tokenizer_json, encoding="utf-8") as f:
+        tokenizer = json.load(f)
+    for token in tokenizer.get("added_tokens") or []:
+        if token.get("content") == "<|endoftext|>":
+            return token.get("id")
+    return (tokenizer.get("model") or {}).get("vocab", {}).get("<|endoftext|>")
 '''
 
 
@@ -1593,6 +1628,19 @@ def _run(
 ) -> None:
     checkpoint, revision, record = _checkpoint(request)
     result.checkpoint, result.revision = checkpoint, revision
+    if Path(checkpoint).is_dir() and not (Path(checkpoint) / "tokenizer.json").is_file():
+        # Before any export: the container packs the checkpoint's tokenizer.json, and a
+        # checkpoint of vocab.json and merges.txt alone has none. A Hub id's is saved by the
+        # script.
+        _add(
+            result,
+            events,
+            Check.failed(
+                MODEL_CHECK,
+                f"{checkpoint} has no tokenizer.json, which each .litertlm carries",
+            ),
+        )
+        return
     result.checkpoint_sha256 = stt_dataset.checkpoint_digests(Path(checkpoint))
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
     if record is None:
@@ -1832,17 +1880,33 @@ def tuning_spec(
 
 
 def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
-    """The precision's `.litertlm`, read back by the script (`read_container`), against what it
-    must hold and what the app's container check refuses: one graph section of type
-    `tf_lite_encoder_decoder` with its weights in it and no NPU target, holding the bare
-    file's bytes; one metadata section of at most `METADATA_LIMIT` bytes, naming Whisper and the
-    tokenizer's stop token and nothing the app computes itself; the folder's tokenizer."""
+    """The precision's `.litertlm`, read back by the script (`read_container`), against exactly
+    what litetune writes, which is inside what the app's container check accepts: the
+    `LITERTLM` preamble at version 1 and every section inside the file; one graph section of
+    type `tf_lite_encoder_decoder` with its weights in it and no `LiteRtStamp` (the app's NPU
+    test), holding the bare file's bytes; one metadata section of at most `METADATA_LIMIT`
+    bytes, naming Whisper and the tokenizer's stop token and nothing else; the folder's
+    tokenizer. The app accepts more (fields equal to its profile, no tokenizer section)."""
     name = CONTAINER_CHECK.format(precision=precision)
     if not found:
         return Check.failed(name, "the script reports no container for this precision")
     secs = found.get("sections") or []
-    kinds = [x.get("type") for x in secs]
     problems = []
+    if found.get("magic") != "LITERTLM" or found.get("major_version") != 1:
+        problems.append(
+            f"its preamble is {found.get('magic')!r} version {found.get('major_version')}, "
+            "where the app reads LITERTLM version 1"
+        )
+    if found.get("sections_in_file") is not True:
+        problems.append("a section ends past the end of the file")
+    names = found.get("graph_metadata")
+    if names is None:
+        problems.append("the graph's metadata was not read")
+    elif "LiteRtStamp" in names:
+        # The app reads the stamp LiteRT's AOT compiler writes, and loads NPU builds as bare
+        # .tflite files only.
+        problems.append("the graph carries a LiteRtStamp: it is compiled for an NPU")
+    kinds = [x.get("type") for x in secs]
     for kind in ("TFLiteModel", "Speech2TextMetadataProto", "HF_Tokenizer_Zlib"):
         if kinds.count(kind) != 1:
             problems.append(f"{kinds.count(kind)} {kind} sections, where it takes one")
@@ -1850,7 +1914,7 @@ def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
         {k for k in kinds} - {"TFLiteModel", "Speech2TextMetadataProto", "HF_Tokenizer_Zlib"}
     )
     if others:
-        problems.append("sections the app does not read: " + ", ".join(str(k) for k in others))
+        problems.append("sections litetune does not write: " + ", ".join(str(k) for k in others))
     for x in secs:
         items = x.get("items") or {}
         if x.get("type") == "TFLiteModel":

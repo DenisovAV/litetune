@@ -1,6 +1,7 @@
 """The Whisper `.litertlm` container (`stt_litert.CONTAINER_SOURCE`) packed and read back with the
 litert-lm-builder the export environment pins, the way the export script and verify's candidate
-script do, and judged by `_container_check`."""
+script do, and judged by `_container_check`. CI runs it in `int4-tuning-on-small-models`, which
+installs that builder."""
 
 from __future__ import annotations
 
@@ -13,8 +14,32 @@ import pytest
 from litetune import stt_litert
 
 pytest.importorskip("litert_lm_builder")
+flatbuffers = pytest.importorskip("flatbuffers")
 
 STOP = 50257
+
+
+def tflite(metadata: list[str]) -> bytes:
+    """A `.tflite` flatbuffer holding only `Model.version` and `Model.metadata` entries named
+    `metadata` (field 6; an entry's name is its field 0), the part of a graph the read-back
+    looks at; the builder copies the graph's bytes as they are."""
+    b = flatbuffers.Builder(256)
+    entries = []
+    for name in metadata:
+        text = b.CreateString(name)
+        b.StartObject(2)
+        b.PrependUOffsetTRelativeSlot(0, text, 0)
+        b.PrependUint32Slot(1, 0, 0)
+        entries.append(b.EndObject())
+    b.StartVector(4, len(entries), 4)
+    for entry in reversed(entries):
+        b.PrependUOffsetTRelative(entry)
+    vector = b.EndVector()
+    b.StartObject(7)
+    b.PrependUint32Slot(0, 3, 0)
+    b.PrependUOffsetTRelativeSlot(6, vector, 0)
+    b.Finish(b.EndObject(), file_identifier=b"TFL3")
+    return bytes(b.Output())
 
 
 @pytest.fixture
@@ -26,50 +51,92 @@ def source() -> dict[str, Any]:
 
 @pytest.fixture
 def inputs(tmp_path):
-    # The builder copies the graph's bytes as they are; any bytes stand in for a Whisper graph.
     graph = tmp_path / "model.tflite"
-    graph.write_bytes(b"TFL3" + bytes(range(256)) * 64)
+    graph.write_bytes(tflite(["min_runtime_version"]))
     tokenizer = tmp_path / "tokenizer.json"
-    tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": {"a": 0}}}) * 50)
+    tokenizer.write_text(
+        json.dumps(
+            {
+                "added_tokens": [{"id": STOP, "content": "<|endoftext|>", "special": True}],
+                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+            }
+        )
+    )
     return graph, tokenizer
 
 
-def _packed(source, inputs, tmp_path):
-    graph, tokenizer = inputs
+def _packed(source, graph, tokenizer, tmp_path):
     dest = tmp_path / "out" / stt_litert.FILE_NAME
     source["pack_container"](str(graph), str(tokenizer), STOP, str(dest), str(tmp_path / "work"))
     return dest
 
 
+def _judged(source, dest, graph, tokenizer):
+    found = source["read_container"](str(dest), str(graph), str(tokenizer))
+    found["stop_token_id"] = source["stop_token_of"](str(tokenizer))
+    return found, stt_litert._container_check("int4", found)
+
+
 def test_a_packed_container_reads_back_as_the_app_takes_it(source, inputs, tmp_path):
     graph, tokenizer = inputs
-    dest = _packed(source, inputs, tmp_path)
-    found = source["read_container"](str(dest), str(graph), str(tokenizer))
+    dest = _packed(source, graph, tokenizer, tmp_path)
+    found, check = _judged(source, dest, graph, tokenizer)
     assert [s["type"] for s in found["sections"]] == [
         "Speech2TextMetadataProto",
         "HF_Tokenizer_Zlib",
         "TFLiteModel",
     ]
+    assert found["magic"] == "LITERTLM" and found["major_version"] == 1
+    assert found["sections_in_file"] is True
+    assert found["graph_metadata"] == ["min_runtime_version"]
     assert found["metadata"] == {"asr_model_type": "whisper", "decode_stop_token_id": STOP}
     assert found["graph_same"] is True and found["tokenizer_same"] is True
-    assert found["tokenizer_size_matches"] is True
+    assert found["tokenizer_size_matches"] is True and found["stop_token_id"] == STOP
     assert found["bytes"] == dest.stat().st_size
-    found["stop_token_id"] = STOP
-    check = stt_litert._container_check("int4", found)
     assert check.outcome.value == "passed", check.detail
 
 
-def test_the_graph_copied_out_of_the_container_is_the_packed_file(source, inputs, tmp_path):
-    graph, _ = inputs
-    dest = _packed(source, inputs, tmp_path)
-    out = source["graph_of"](str(dest), str(tmp_path / "graph.tflite"))
-    assert open(out, "rb").read() == graph.read_bytes()
+def test_the_graph_written_out_is_the_one_the_digest_names(source, inputs, tmp_path):
+    graph, tokenizer = inputs
+    dest = _packed(source, graph, tokenizer, tmp_path)
+    out = tmp_path / "graph.tflite"
+    found = source["read_container"](str(dest), None, str(tokenizer), str(out))
+    assert out.read_bytes() == graph.read_bytes()
+    import hashlib
+
+    assert found["graph_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
 
 
 def test_a_graph_that_is_not_the_one_packed_reads_back_as_different(source, inputs, tmp_path):
     graph, tokenizer = inputs
-    dest = _packed(source, inputs, tmp_path)
+    dest = _packed(source, graph, tokenizer, tmp_path)
     other = tmp_path / "other.tflite"
-    other.write_bytes(graph.read_bytes()[:-1] + b"\x00")
-    found = source["read_container"](str(dest), str(other), str(tokenizer))
-    assert found["graph_same"] is False
+    other.write_bytes(tflite(["min_runtime_version", "x"]))
+    assert source["read_container"](str(dest), str(other), str(tokenizer))["graph_same"] is False
+
+
+def test_a_graph_compiled_for_an_npu_is_refused(source, inputs, tmp_path):
+    _, tokenizer = inputs
+    stamped = tmp_path / "npu.tflite"
+    stamped.write_bytes(tflite(["min_runtime_version", "LiteRtStamp"]))
+    dest = _packed(source, stamped, tokenizer, tmp_path)
+    _, check = _judged(source, dest, stamped, tokenizer)
+    assert check.outcome.value == "failed"
+    assert "compiled for an NPU" in check.detail
+
+
+@pytest.mark.parametrize(
+    ("edit", "wanted"),
+    [
+        (lambda d: b"LITERTLX" + d[8:], "where the app reads LITERTLM version 1"),
+        (lambda d: d[:8] + (2).to_bytes(4, "little") + d[12:], "'LITERTLM' version 2"),
+        (lambda d: d[:-1], "ends past the end of the file"),
+    ],
+)
+def test_a_damaged_file_is_refused(source, inputs, tmp_path, edit, wanted):
+    graph, tokenizer = inputs
+    dest = _packed(source, graph, tokenizer, tmp_path)
+    dest.write_bytes(edit(dest.read_bytes()))
+    _, check = _judged(source, dest, graph, tokenizer)
+    assert check.outcome.value == "failed"
+    assert wanted in check.detail

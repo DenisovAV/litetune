@@ -261,8 +261,8 @@ and writes what it says. Its data is speech rows, a WAV clip and its transcript
 - **tune** trains LoRA on the encoder and the decoder, merged into a plain Whisper checkpoint in
   `<output-dir>/model/`, beside `litetune.json` and `tune.json`; `convert` and `verify` take
   `<output-dir>` itself.
-- **convert litertlm** writes the app's two-signature LiteRT file per precision, fp32, fp16
-  (fp16 weights, int8 embedding table), int8 and int4; **convert onnx** an onnxruntime-genai folder per provider (CPU, CUDA, WebGPU)
+- **convert litertlm** writes the `.litertlm` the app loads, a two-signature LiteRT graph with
+  its tokenizer, per precision, fp32, fp16, int8 and int4; **convert onnx** an onnxruntime-genai folder per provider (CPU, CUDA, WebGPU)
   and precision, the same four ([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)).
 - **verify** scores word error rate on the held-out clips against the tuned checkpoint.
 - **bundle** does not apply, and neither do LoRA files on a shared base.

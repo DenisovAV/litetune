@@ -753,7 +753,7 @@ def _replaced(kind: str, **change: Any) -> list[dict[str, Any]]:
 @pytest.mark.parametrize(
     ("change", "said"),
     [
-        ({"sections": _with_section("TFLiteWeights")}, "sections the app does not read"),
+        ({"sections": _with_section("TFLiteWeights")}, "sections litetune does not write"),
         ({"sections": _with_section("TFLiteModel")}, "2 TFLiteModel sections"),
         (
             {
@@ -782,6 +782,11 @@ def _replaced(kind: str, **change: Any) -> list[dict[str, Any]]:
             {"sections": _replaced("Speech2TextMetadataProto", bytes=64 * 1024 + 1)},
             "over 65536",
         ),
+        ({"magic": "LITERTLX"}, "where the app reads LITERTLM version 1"),
+        ({"major_version": 2}, "'LITERTLM' version 2"),
+        ({"sections_in_file": False}, "ends past the end of the file"),
+        ({"graph_metadata": ["min_runtime_version", "LiteRtStamp"]}, "compiled for an NPU"),
+        ({"graph_metadata": None}, "metadata was not read"),
         ({"graph_same": False}, "not the file the export wrote"),
         # Read back without the graph to compare with: not compared is not the same.
         ({"graph_same": None}, "not the file the export wrote"),
@@ -838,3 +843,31 @@ def test_a_failed_container_fails_the_convert(toolchain, tmp_path):
     failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
     assert failed == [stt_litert.CONTAINER_CHECK.format(precision="int8")]
     assert not (tmp_path / "lit" / "int8").exists()
+
+
+def test_convert_json_records_the_graph_digest_verify_holds_each_container_to(toolchain, tmp_path):
+    # verify fails the harness unless the container's graph is the one convert.json names.
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(model), output_dir=tmp_path / "lit")
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
+    for precision in stt_litert.PRECISIONS:
+        assert files[precision]["graph_sha256"] == "graph-" + precision
+
+
+def test_a_checkpoint_without_a_tokenizer_json_is_refused_before_any_export(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    (stt_dataset.checkpoint_dir(model) / "tokenizer.json").unlink()
+    before = len(toolchain.specs)
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(model), output_dir=tmp_path / "lit")
+    )
+    assert result.outcome is not Outcome.PASSED
+    failed = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert [c.name for c in failed] == [stt_litert.MODEL_CHECK]
+    assert "no tokenizer.json" in failed[0].detail
+    assert len(toolchain.specs) == before  # no script ran

@@ -16,8 +16,8 @@ In reading order:
   and bge-small-en-v1.5 exported from its checkpoint as a `.litertlm` or an ONNX graph;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
-- a speech-to-text model: a Whisper as one two-signature LiteRT file per precision, or as one
-  onnxruntime-genai folder per provider and precision;
+- a speech-to-text model: a Whisper as one `.litertlm` per precision, holding a two-signature
+  LiteRT graph, or as one onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
   one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe;
   π0.5 as four LiteRT graphs, or four ONNX graphs, per recipe.
@@ -1442,12 +1442,15 @@ litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgp
 **LiteRT.** Each precision becomes `conv/<precision>/`: `model.litertlm` beside the checkpoint's
 tokenizer and processor files, the folder
 [`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The
-container holds three sections, the ones the app's Whisper container check reads: the graph
-(`TFLiteModel`, type `tf_lite_encoder_decoder`, its weights in it), its speech-to-text metadata
-(`asr_model_type` Whisper and `decode_stop_token_id`, the tokenizer's `<|endoftext|>`), and the
-checkpoint's `tokenizer.json`. The language is the app's to choose and is not written in the
-file. `convert` reads each container back and requires those sections and fields, the graph
-section to be the graph it exported byte for byte, and the tokenizer to be the checkpoint's
+container holds three sections: the graph (`TFLiteModel`, type `tf_lite_encoder_decoder`, its
+weights in it) and its speech-to-text metadata (`asr_model_type` Whisper and
+`decode_stop_token_id`, the tokenizer's `<|endoftext|>`), the two the app's Whisper container
+check reads, and the checkpoint's `tokenizer.json`. Loading a `.litertlm` takes
+`flutter_edge_ai_speech` 0.8.2 or later. The language is the app's to choose and is not written in the
+file. `convert` reads each container back and requires exactly what it wrote, within what the app
+accepts: the `LITERTLM` preamble at version 1, those sections and fields and no others, every
+section inside the file, a graph with no NPU stamp that is the graph it exported byte for byte,
+and the tokenizer to be the checkpoint's
 (`stt litertlm container <precision>` in `convert.json`); `verify` copies the graph out of the
 container, as the app does, and runs it. The graph has the layout of Google's
 `litert-community/whisper-*` files, which the app's Whisper profile runs: one stateless graph

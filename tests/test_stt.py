@@ -608,6 +608,10 @@ def container_report(precision: str, **change: Any) -> dict[str, Any]:
     the container the app reads."""
     return {
         "bytes": 100,
+        "magic": "LITERTLM",
+        "major_version": 1,
+        "sections_in_file": True,
+        "graph_metadata": ["min_runtime_version"],
         "sections": [
             {"type": "Speech2TextMetadataProto", "items": {"sha256": "m"}, "bytes": 8},
             {"type": "HF_Tokenizer_Zlib", "items": {"sha256": "t"}, "bytes": 40},
@@ -2191,3 +2195,35 @@ def test_tune_on_a_speech_split_refuses_a_recipe_value_it_does_not_have(
     assert main([*argv, "--output-dir", str(tmp_path / "t"), *extra]) != 0
     err = capsys.readouterr().err
     assert extra[0] in err and said in err
+
+
+def test_a_precision_folders_litertlm_names_the_folder(tmp_path):
+    # verify takes every other .litertlm as the file; a Whisper's names its precision folder.
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAME) == folder
+    assert stt_dataset.stt_litert_folder(folder) == folder
+    assert stt_verify.is_stt_run(folder / stt_litert.FILE_NAME, None)
+    other = tmp_path / "elsewhere" / stt_litert.FILE_NAME
+    other.parent.mkdir()
+    other.write_bytes(b"x")
+    assert stt_dataset.stt_litert_folder(other) is None
+
+
+def test_verify_takes_a_precision_folders_litertlm_as_its_folder(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [9], lambda ids: "habari")
+    by_folder = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"))
+    )
+    by_file = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder / stt_litert.FILE_NAME, reference=str(tmp_path / "tune")
+        )
+    )
+    assert by_folder.status == "passed", [
+        c for c in by_folder.manifest["checks"] if c["outcome"] != "passed"
+    ]
+    assert by_file.status == by_folder.status
+    assert by_file.manifest["reference_twin"] == by_folder.manifest["reference_twin"]
