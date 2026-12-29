@@ -33,6 +33,7 @@ const String kPypiUrl = 'https://pypi.org/project/litetune/';
 const List<String> kKeywords = [
   'fine-tuning',
   'LoRA',
+  'QLoRA',
   'LiteRT-LM',
   '.litertlm',
   'LiteRT',
@@ -42,6 +43,8 @@ const List<String> kKeywords = [
   'Qwen',
   'LFM2',
   'Nemotron',
+  'Granite',
+  'MiniCPM',
   'bge-small-en-v1.5',
   'embeddings',
   'quantization',
@@ -54,6 +57,9 @@ const List<String> kKeywords = [
   'onnxruntime-genai',
   'tool calling',
   'multimodal',
+  'vision-language model',
+  'SmolVLM2',
+  'InternVL3',
   'Android',
   'Flutter',
   'robotics',
@@ -125,9 +131,9 @@ const String kMeasurementsTitle =
 /// bge-small-en-v1.5 are measured too and left out: naming them as well takes
 /// the description past 155 characters.
 const String kMeasurementsDescription =
-    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5 and EmbeddingGemma 2 after '
-    'conversion for LiteRT-LM and ONNX, and VLA task success, with '
-    'intervals.';
+    'Accuracy of fine-tuned Gemma, Qwen, MiniCPM5, EmbeddingGemma 2 and '
+    'Whisper after conversion for LiteRT-LM and ONNX, and VLA task success, '
+    'with intervals.';
 
 const String kModelsTitle =
     'Gemma, Qwen and other LLMs for LiteRT-LM and ONNX — litetune';
@@ -281,6 +287,9 @@ String modelPageDescription(ModelPageEntry entry) {
 /// What a language model's measured run was fine-tuned for, from its scorer.
 String modelTask(MeasuredRun run) => run.how.startsWith('tool-call')
     ? 'for tool calls'
+    : run.how.startsWith('exact-text scoring of pictures') &&
+          run.how.contains('video clips')
+    ? 'on bean leaves and on video questions'
     : run.how.startsWith('exact-text scoring of pictures')
     ? 'to label images of bean leaves'
     : run.how.startsWith('exact-text')
@@ -316,7 +325,7 @@ const String kQuickstartDescription =
 /// own and `/measurements` is where a score is read.
 const Map<String, String> kDocsTitles = {
   'data': 'Training data for litetune: JSONL rows, LeRobot episodes',
-  'models': 'Models: LLMs, embeddings, Whisper, VLAs, images, audio',
+  'models': 'Models: LLMs, embeddings, Whisper, VLAs, image, audio, video',
   'tasks': 'Tuning, JSON, tool calls, decisions, speech, robot actions',
   'formats': 'What litetune ships: .litertlm, ONNX, LoRA, NPU, LiteRT',
   'apps': 'Load a litetune model in your app: runtimes and setup',
@@ -332,8 +341,8 @@ const Map<String, String> kDocsDescriptions = {
       'episode.',
   'models':
       'Which language models each litetune path accepts, the embedding '
-      'models, Whisper, the SmolVLA and GR00T N1.7 policies, and rows with an '
-      'image or a clip.',
+      'models, Whisper, the SmolVLA and GR00T N1.7 policies, and rows with '
+      'images, audio or video.',
   'tasks':
       'How to tune (full, LoRA, QLoRA, a LoRA file) and what a model does: '
       'completion, JSON by a schema, tool calls, decisions, speech to text, '

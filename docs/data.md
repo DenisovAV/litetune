@@ -58,8 +58,10 @@ files beside the folder's first and then moves them into place; when a run write
 split, or the move fails part way, its `prepare.json` says which files are its own;
 each file's sha256 is recorded before it moves, so a run stopped part way can run again
 in the same folder. This guards against mistakes and unrelated files; it does not guard the folder against another process writing into it while `prepare` runs, or against a manifest forged by someone who can write the folder. It refuses
-malformed JSON, rows with no `prompt` or one that is not text, and a key given twice
-in one row. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
+malformed JSON, rows with no `prompt` or one that is not text, a key given twice
+in one row, and, with `--base-model`, a row whose `image` that model is not one litetune
+reads pictures for, or whose `audio` it is not one litetune trains on audio for: trained as
+their text alone, such rows would teach answers to inputs the model never sees. Text rows need `--context-length`. Given `--tokenizer`, or `--base-model`
 alone, whose tokenizer it then uses (another `--tokenizer` beside `--base-model` is
 refused), it measures every text row as the sequence `tune` trains: the prompt through
 the tokenizer's chat template, the completion and the ending `tune` appends. A row
@@ -96,7 +98,7 @@ and a held-out prompt given different answers caps every model's score on it; th
 says how many held-out rows that is. EmbeddingGemma 2's image rows are the exception: one
 picture under two labels is refused, naming both lines.
 
-Rows with a video are the picture rows' shape with a clip in place of the picture, for
+Rows with a video are the [picture rows'](models.md#pictures) shape with a clip in place of the picture, for
 `--base-model HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (and `tune --model` of it):
 `{"prompt": "What color is the cube?", "completion": "red", "video": "clips/0001.mp4"}`, the
 path read as an `image` is, absolute or relative to the JSONL file. `prepare` decodes each

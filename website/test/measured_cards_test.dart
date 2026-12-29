@@ -330,7 +330,8 @@ void main() {
     // and *bge-small-en-v1.5: a decider fine-tuned and exported* its ONNX graph,
     // each robot policy's own section its ONNX graphs in ONNX Runtime, and
     // *Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips* four
-    // Gemma 4 and Bolt checkpoints, each in its own subsection; docs/formats.md
+    // Gemma 4 and Bolt checkpoints, each in its own subsection, and *Speech
+    // to text: Whisper on FLEURS Swahili* three Whispers; docs/formats.md
     // says the other sizes `convert onnx` takes were not
     // measured on that path, so no other card may claim it.
     final withOnnx = [
@@ -362,6 +363,9 @@ void main() {
       'BAAI/bge-small-en-v1.5',
       'lerobot/smolvla_libero',
       'nvidia/gr00t17-lerobot-libero_spatial-640',
+      'openai/whisper-tiny',
+      'openai/whisper-base',
+      'openai/whisper-small',
     ]);
     expect(
       LlmModels.onnxFolders,
@@ -405,6 +409,11 @@ void main() {
             ),
             'nvidia/gr00t17-lerobot-libero_spatial-640' => anchorFor(
               'A robot policy: GR00T N1.7 in LIBERO',
+            ),
+            'openai/whisper-tiny' ||
+            'openai/whisper-base' ||
+            'openai/whisper-small' => anchorFor(
+              'Whisper conversion cost on the CPU',
             ),
             'google/gemma-4-E2B-it' => anchorFor(
               'Gemma 4 E2B on beans and Speech Commands',

@@ -147,11 +147,10 @@ class Formats extends StatelessComponent {
   /// (docs/formats.md, *An ONNX folder for onnxruntime-genai*): the builder's folder,
   /// one per execution provider (`onnx_convert.EXECUTION_PROVIDERS`) and recipe,
   /// fp32, fp16, int8 or int4, every recipe built for each provider it works
-  /// on (`cuda-fp32` and `cpu-fp16` are not); the twenty-five sizes
+  /// on (`cuda-fp32` and `cpu-fp16` are not); the thirty sizes
   /// `onnx_convert.SIZES` takes, every other size and family refused, so every
-  /// size is named (the ten LFM ones by count, the three picture models by
-  /// name); tool calls for the families `models.wire_format_for` names a wire
-  /// format for; the sixteen models MEASUREMENTS.md reports this path on, by
+  /// size is named (the ten LFM ones by count, the others by name); tool calls for the families `models.wire_format_for` names a wire
+  /// format for; the twenty models MEASUREMENTS.md reports this path on, by
   /// name only. A bge-small-en-v1.5 fine-tune is exported as an embedding
   /// graph instead (docs/formats.md, *An embedding model exported*).
   /// `/llms.txt` says the same.
@@ -160,11 +159,14 @@ class Formats extends StatelessComponent {
       'WebGPU), fp32 to int4 where that provider runs it, for Gemma 3 '
       '270M/1B, FunctionGemma, Qwen3 0.6B/1.7B, Qwen2.5 0.5B/1.5B Instruct, '
       'Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, ten LFM2 and LFM2.5 '
-      'checkpoints, and LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B with '
-      'their images, with tool calls for FunctionGemma, Qwen and LFM, '
+      'checkpoints, LFM2.5 VL 450M and InternVL3 1B with their images, '
+      'SmolVLM2 500M with its images and videos, and Gemma 4 E2B/E4B/31B and '
+      'Nemotron 3.5 Bolt E2B/E4B with their images and audio (31B has no '
+      'audio), with tool calls for FunctionGemma, Qwen and LFM, '
       'measured on Gemma 3 270M, FunctionGemma, Qwen3 0.6B, Qwen2.5 0.5B '
       'Instruct, Qwen3.5 0.8B/2B/4B, MiniCPM5 1B, Granite 4.1 3B, LFM2.5 230M/350M/2.6B, LFM2 '
-      '700M, LFM2.5 VL 450M, SmolVLM2 500M and InternVL3 1B; and one '
+      '700M, LFM2.5 VL 450M, SmolVLM2 500M, InternVL3 1B, Gemma 4 E2B/E4B '
+      'and Nemotron 3.5 Bolt E2B/E4B; and one '
       'ONNX graph per precision, fp32 to int4, for a bge-small-en-v1.5 '
       'fine-tune, measured on it';
 

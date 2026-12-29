@@ -73,14 +73,15 @@ class SpeechModels extends StatelessComponent {
       'checkpoint on word error rate.';
 
   static const _section = 'speech-to-text-whisper-on-fleurs-swahili';
+  static const _cpu = 'whisper-conversion-cost-on-the-cpu';
+  static const _macGpu = 'the-same-whisper-files-on-a-mac-metal-gpu';
 
   static const List<RanOn> _runtimes = [
-    (target: RunTarget.cpu, anchor: _section),
-    (
-      target: RunTarget.macGpu,
-      anchor: 'the-same-whisper-files-on-a-mac-metal-gpu',
-    ),
-    (target: RunTarget.linuxGpu, anchor: 'whisper-onnx-folders-on-cuda'),
+    (target: RunTarget.cpu, anchor: _cpu),
+    (target: RunTarget.macGpu, anchor: _macGpu),
+    (target: RunTarget.onnxCpu, anchor: _cpu),
+    (target: RunTarget.onnxMacGpu, anchor: _macGpu),
+    (target: RunTarget.onnxLinuxGpu, anchor: 'whisper-onnx-folders-on-cuda'),
   ];
 
   /// The cards, in order.

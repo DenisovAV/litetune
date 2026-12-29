@@ -28,8 +28,8 @@ or a wheelhouse that has a wheel PyPI lacks, set
 ### Windows
 
 **Windows runs everything but the stages that need `litert-torch`'s converter: `convert litertlm`
-of a language model, of bge-small-en-v1.5 and of SmolVLA, and GR00T N1.7's `tune`, `convert`
-and `verify`.** `prepare`, `tune`, `verify`
+of a language model, of bge-small-en-v1.5, of a Whisper and of SmolVLA, and GR00T N1.7's `tune`,
+`convert` and `verify`.** `prepare`, `tune`, `verify`
 and `bundle` install and run on Windows x64, and so does `convert onnx`
 ([the ONNX section](formats.md#an-onnx-folder-for-onnxruntime-genai-convert-onnx)): every pin in those environments has a
 wheel that installs there — `win_amd64` for the ones with native code,
@@ -40,7 +40,7 @@ Lunar Lake laptop under Windows 11 with Python 3.12, `convert litertlm --weights
 wrote a text checkpoint's file
 ([MEASUREMENTS.md](../MEASUREMENTS.md#embeddinggemma-2-convert---npu-and-verify---backend-npu-with-no-device-flags));
 a run without `--npu`, or of an image checkpoint, has not been made there.
-Those stages cannot: their environments (`export`, which bge-small-en-v1.5's `convert litertlm` uses too,
+Those stages cannot: their environments (`export`, which the `convert litertlm` of bge-small-en-v1.5 and of a Whisper use too,
 `vla-litert-export` and `vla-groot`) install `litert-torch`'s converter,
 because [`litert-converter`](https://pypi.org/project/litert-converter/) — the
 MLIR converter `litert-torch` depends on — has never published a Windows wheel
@@ -342,7 +342,7 @@ does not know with `LITETUNE_DEVICE=cpu`, whoever set the ratios. The level is
 read once, before the run, and not watched while it goes on. The report of
 every run that starts on `mps` records it; at 2 (warn) the run starts, and its
 limitations say so: no run under warn has been measured. On `mps`, `tune` trains in float32
-unless you pass `--dtype`, pads each batch to a multiple of 32 tokens (never
+unless you pass `--dtype`, or the base is held in 4 bits or fits only in bfloat16, pads each batch to a multiple of 32 tokens (never
 past `--max-seq-length`), and defaults to one example per forward pass while
 accumulating the gradients for the `--batch-size` optimiser batch. CPU and
 CUDA keep the previous default of one forward per optimiser batch. Pass
@@ -364,8 +364,8 @@ before and that the attempt changed, which is removed rather than restored.
 Files the attempt did not touch stay. If `model/` or `adapter/` is a symlink or
 holds one, or its files cannot be listed before the run or removed after it, there is no
 retry, and the report says why. The CPU run keeps the attempt's dtype and
-micro-batch — float32 and one example per forward unless you passed
-`--dtype` or `--micro-batch-size` — rather than the CPU's defaults. It gets
+micro-batch — the dtype `--dtype` or the rule for `mps` above chose, and one example per
+forward unless you passed `--micro-batch-size` — rather than the CPU's defaults. It gets
 its own `--timeout-s`, so the two attempts can take up to twice that. Its
 progress line starts with `CPU retry:`, and the report says that MPS ran out
 of memory among its limitations and in `mps_out_of_memory`, which
@@ -514,7 +514,7 @@ An embedding model's runs keep no checkpoint and refuse `--resume`.
 |---|---|
 | `--prompt-mode` | Optional, never defaulted. `prerendered` means the prompt already carries its control tokens — your app renders the tool declarations into it — and the runtime must not template it again; `runtime_rendered` means the prompt is bare text and the runtime applies the model's chat template. Without the flag `tune` reads the mode off the training prompts (a turn opened as the model's chat template writes it — the marker at the start of the prompt or of a line, then a role and the template's separator, such as `<|im_start|>user` and a newline — in every prompt: `prerendered`; in none: `runtime_rendered`) and refuses a split with both, naming a row of each. A declared mode that any prompt contradicts is refused unless you add `--force-prompt-mode`. `verify`, which measures rather than trains, still reads a split by its share: at least 90% `prerendered`, at most 10% `runtime_rendered`. `tune` records the mode beside the checkpoint; `verify` reads it through `--reference` and `bundle` through `--train-metrics`, and each refuses a different value — the wrong mode produces a fluent wrong answer, not an error. |
 | `--adapter` | For a LoRA run, pass `<tune output>/adapter`, from outside `--output-dir`. Without it the bundle carries only the merged weights. |
-| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at; pass `--dtype bfloat16` to train in it there. Only the float32 default has had a guarded MPS training run, reported in #63, and neither dtype has an MPS model-quality result. The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
+| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at, unless the base is held in 4 bits or does not fit in float32 and does in bfloat16, which train in `bfloat16` there too; pass `--dtype bfloat16` to train in it there. A bfloat16 LoRA and a 4-bit one on `mps` are measured in [MEASUREMENTS.md](../MEASUREMENTS.md#on-a-macs-gpu-qwen25-05b). The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
 | `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
 | `--quantized-base` | Whether a LoRA run holds its base in 4 bits. `auto`, the default, does so on CUDA only when the base's bfloat16 weights do not fit the GPU, and on a Mac's GPU applies the same rule against Metal's recommended working set; `nf4` always, on rows with a picture on CUDA only; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |

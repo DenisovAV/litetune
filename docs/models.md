@@ -5,8 +5,8 @@ starts from text and a language model. Below: which models
 litetune takes, then the three kinds of rows that carry more than text — a picture,
 for Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M,
 InternVL3-1B and EmbeddingGemma 2, an audio clip, for Gemma 4 E2B and E4B and Nemotron 3.5
-Bolt E2B and E4B, and a video, for SmolVLM2-500M. Whisper is a [speech-to-text model](#speech-to-text-whisper). Four of the
-models are not language models: two embedding models,
+Bolt E2B and E4B, and a video, for SmolVLM2-500M. Five of the
+models are not language models: a [speech-to-text model](#speech-to-text-whisper), Whisper, two embedding models,
 [EmbeddingGemma 2](#embeddinggemma-2-an-embedding-model) and
 [bge-small-en-v1.5](#bge-small-en-v15-an-embedding-model-exported-from-the-checkpoint), and two
 robot policies, [SmolVLA](#robot-policies-smolvla) and
@@ -464,6 +464,9 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
   vision model, an embeddings model and the builder's decoder, with a processor
   that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
+  The vision model's attention is onnxruntime's MultiHeadAttention; a folder whose attention
+  came out as Softmax is refused, and a folder converted before 0.13.3 has to be converted again
+  for it.
 - **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
   `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
   are quantized by the exporter.
@@ -495,7 +498,8 @@ id as `--base-model` and `--model`. What differs is the model's:
   differs.
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
   processor that resizes every picture to 448 x 448
-  ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)).
+  ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)). Its vision
+  model's attention is onnxruntime's MultiHeadAttention, as for SmolVLM2-500M.
 - **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
   `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
   are quantized by the exporter.

@@ -15,6 +15,7 @@ import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_intros.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/project.dart';
+import 'package:litetune_website/models/speech_models.dart';
 import 'package:litetune_website/repo_markdown.dart';
 import 'package:test/test.dart';
 
@@ -369,6 +370,12 @@ void main() {
     );
     expect(
       RunRuntime.onnx.labelFor(LlmModels.measured.first),
+      'ONNX Runtime GenAI',
+    );
+    // A Whisper's files: plain LiteRT models, and onnxruntime-genai folders.
+    expect(RunRuntime.litert.labelFor(SpeechModels.whisperTiny), 'LiteRT');
+    expect(
+      RunRuntime.onnx.labelFor(SpeechModels.whisperTiny),
       'ONNX Runtime GenAI',
     );
   });

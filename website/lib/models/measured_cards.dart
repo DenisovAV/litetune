@@ -415,11 +415,12 @@ typedef RanOn = ({RunTarget target, String anchor});
 
 /// The runtime a [RunTarget] names, as a page says it: LiteRT-LM runs a
 /// language model's and an embedding model's `.litertlm`, ONNX Runtime GenAI
-/// a language model's ONNX folder. A robot policy's files are a plain LiteRT
-/// model and an ONNX graph, so on its page the same two read as LiteRT and
-/// ONNX Runtime; an embedding model's ONNX file is one graph onnxruntime
-/// itself runs (bge-small-en-v1.5's `verify`), so its ONNX reads as ONNX
-/// Runtime too ([labelFor]).
+/// a language model's and a Whisper's ONNX folder. A robot policy's files are
+/// a plain LiteRT model and an ONNX graph, so on its page the same two read as
+/// LiteRT and ONNX Runtime; a Whisper's LiteRT files are plain LiteRT models
+/// too. An embedding model's ONNX file is one graph onnxruntime itself runs
+/// (bge-small-en-v1.5's `verify`), so its ONNX reads as ONNX Runtime
+/// ([labelFor]).
 enum RunRuntime {
   litert('LiteRT-LM', 'LiteRT'),
   onnx('ONNX Runtime GenAI', 'ONNX Runtime');
@@ -432,13 +433,15 @@ enum RunRuntime {
   /// Its name beside a robot policy, and an embedding model's ONNX graph.
   final String policyLabel;
 
-  /// Its name beside [run]: a robot policy is converted to [ModelFormat.litert],
-  /// an embedding model gives a [ModelOutput.vector].
-  String labelFor(MeasuredRun run) {
-    if (run.formats.contains(ModelFormat.litert)) return policyLabel;
-    if (this == onnx && run.output == ModelOutput.vector) return policyLabel;
-    return label;
-  }
+  /// Its name beside [run]: a robot policy and a Whisper are converted to
+  /// [ModelFormat.litert]; a Whisper's ONNX folders, which give
+  /// [ModelOutput.text], are onnxruntime-genai's, a robot policy's graph and
+  /// an embedding model's, which do not, are onnxruntime's.
+  String labelFor(MeasuredRun run) => switch (this) {
+    litert when run.formats.contains(ModelFormat.litert) => policyLabel,
+    onnx when run.output != ModelOutput.text => policyLabel,
+    _ => label,
+  };
 }
 
 /// Where a panel says a checkpoint has run: a runtime and a device, named

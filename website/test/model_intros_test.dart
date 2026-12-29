@@ -282,8 +282,9 @@ void main() {
           expect(read, run.revision ?? 'main');
         });
 
-        test('takes no video: no badge says it does', () {
+        test('says video only where its badge does', () {
           // The name `SmolVLM2-500M-Video` is a name.
+          if (run.inputs.contains(ModelInput.video)) return;
           expect(
             intro.about,
             isNot(

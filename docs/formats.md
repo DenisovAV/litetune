@@ -203,7 +203,8 @@ size do not change. How:
   InternVL3-1B row with a picture is rendered with its picture, as `tune` trained on it, and
   the language model is calibrated on that input, the picture spliced in by the
   checkpoint's own vision tower; so is a Gemma 4 or Nemotron 3.5 Bolt row with a picture, and
-  one with an audio clip with its clip, by the checkpoint's own audio tower. Without either -- a checkpoint
+  one with an audio clip with its clip, by the checkpoint's own audio tower, and a SmolVLM2-500M
+  row with a video with its frames, read with the recipe `tune` trained with. Without either -- a checkpoint
   `tune` did not write, a split not on this machine -- or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
@@ -783,7 +784,7 @@ On banking77 the files are 135,987,200, 70,200,461, 40,419,328 and 21,807,104 by
 
 Instead of one `.litertlm` per task, a task can ship as a small LoRA file — a
 `.lora.tflite`, the adapter `tune --delivery adapter` trained, written by
-`convert litertlm --for-base` — that LiteRT-LM 0.20.0 attaches per session to one
+`convert litertlm --for-base` — that LiteRT-LM 0.20.0 and 0.21.0 attach per session to one
 shared base: a decision, text in and
 text out, structured output, FunctionGemma's tool calls through the runtime, and on Gemma 4 E2B rows
 with a picture or an audio clip. On Gemma 3 270M
@@ -976,7 +977,8 @@ the same form.
   BA to a quantised W. On Gemma 3 270M, over four int8 comparisons, the
   adapter's accuracy was within 2 points of the merged model's; the largest gap
   on any family was Gemma 4 E2B's on banking77, 3.0 points on 100 rows.
-- **Runtime.** The LoRA works in Google's prebuilt builds, the 0.20.0 PyPI wheel and
+- **Runtime.** The LoRA works in Google's prebuilt builds, the 0.20.0 and 0.21.0 PyPI wheels
+  ([the 0.21.0 probe](../MEASUREMENTS.md#on-litert-lm-0210)) and
   the C API library in LiteRT-LM's v0.20.1 release, and in litertlm_dart
   0.20.1, whose native libraries carry a backport that loads a text LoRA
   (`ConversationConfig.loraConfig`, `EngineConfig.loraRank`). The release's
@@ -1041,7 +1043,9 @@ litetune convert litertlm --model ./tuned/model --output-dir ./out --npu SM8750 
   is refused, as is any other family — Gemma 4 and Qwen 3.5 with the defect that stops
   them, FunctionGemma because tool prompts have not been measured on this toolchain, and so
   is a checkpoint of any family that `tune` trained with tool declarations: a tool-calling
-  bundle has not been measured on this path, and its calibration would not render them.
+  bundle has not been measured on this path, and its calibration would not render them. A
+  language model whose checkpoint takes pictures or audio as well as text is refused too:
+  every bundle this path has compiled is of a text model, with no vision or audio tower.
   **Generation only:** a decision checkpoint is refused —
   option scoring rewinds the session to the prompt once per option, and LiteRT-LM's NPU
   executor rolls back one token only.
@@ -1123,8 +1127,8 @@ API from the same `native-v0.21.0` archive; the float reference runs here, as it
 - **Per row:** the manifest records milliseconds per prompt on the phone, from creating
   its conversation to closing it.
 - **Refused before the phone is used:** a decision checkpoint (option scoring rewinds to
-  the prompt, and the NPU executor rolls back one token only), rows with pictures,
-  pre-rendered prompts and `--lora-file`. Rows that give a schema run unconstrained and
+  the prompt, and the NPU executor rolls back one token only), rows with pictures, audio
+  clips or videos (the NPU file has no vision or audio encoder), pre-rendered prompts and `--lora-file`. Rows that give a schema run unconstrained and
   are scored `json-schema`, the constrained run recorded as not applicable; none has been
   measured on an NPU. A prompt longer than the bundle's longest
   calibration prompt is a limitation of the run.
