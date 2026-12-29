@@ -838,6 +838,35 @@ def test_a_whisper_webgpu_folder_with_no_webgpu_session_fails_and_is_not_kept(to
     assert not (tmp_path / "onnx" / "webgpu-int8").exists()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("gone"),
+        UnicodeDecodeError("utf-8", b"", 0, 1, "bad"),
+        ValueError("x"),
+        KeyError("model"),
+        TypeError("x"),
+    ],
+)
+def test_a_whisper_config_that_cannot_be_edited_fails_its_check(
+    toolchain, tmp_path, monkeypatch, error
+):
+    # As onnx_convert._webgpu_accumulation catches them: a check that fails, not a traceback.
+    def refuse(path: Path) -> list[str]:
+        raise error
+
+    monkeypatch.setattr(stt_onnx.onnx_convert, "add_webgpu_fp32_accumulation", refuse)
+    toolchain.answer = built()
+    result = stt_onnx.run_stt_onnx(
+        stt_onnx.SttOnnxRequest(
+            model="openai/whisper-tiny", output_dir=tmp_path / "onnx", recipes=("fp16",)
+        )
+    )
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_onnx.ACCUMULATION_CHECK.format(variant="webgpu-fp16")]
+    assert not (tmp_path / "onnx" / "webgpu-fp16").exists()
+
+
 def test_an_fp32_folder_that_decodes_otherwise_fails(toolchain, tmp_path):
     toolchain.answer = built(probe_same=False)
     result = stt_onnx.run_stt_onnx(

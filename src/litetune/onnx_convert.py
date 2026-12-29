@@ -759,9 +759,11 @@ ACCUMULATION_CHECK: Final = "onnx webgpu accumulation {recipe}"
 # provider_options through as written and turns it on itself only for a batch above 1 and for
 # dflash2 (`src/ep/webgpu/session_options.cpp:18-31`). It acts only where a MatMul's input is
 # float16 (`math/matmul.cc:314-315`), so an fp32 folder is left without it, and so is an int4
-# or int4-tuned one: on five checkpoints it changed none of int4's answers measurably while
-# costing its prefill about 7 % on an Apple GPU, where fp16 and int8 came closer to the float
-# model on all five (2026-12-29, 1,000 emotion rows each). On an Apple GPU it
+# or int4-tuned one. On five checkpoints (2026-12-29, an Apple GPU, 1,000 emotion rows each)
+# fp16 and int8 came closer to the float model on all five; int4's rows that differed from it
+# went 175/58/158/49/284 -> 177/55/147/46/283, small against int4's own distance from the float
+# model, no interval measured. Prefill on Qwen2.5-0.5B-Instruct alone: int4 3,694 -> 3,452
+# tokens/s, fp16 4,348 -> 3,875; int8's speed was not measured. On an Apple GPU it
 # also turns off the subgroup-matrix MatMul (`math/matmul.cc:515`), whose Metal kernels cannot
 # yet take float16 inputs to float32 results (microsoft/onnxruntime#34028): measure its price
 # there again when the pin moves. microsoft/onnxruntime#34521 makes the 8x8x8 MatMulNBits tile

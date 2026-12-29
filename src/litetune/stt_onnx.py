@@ -533,7 +533,7 @@ def _accumulation(result: SttOnnxResult, events: EventStream, staging: Path, nam
     check = ACCUMULATION_CHECK.format(variant=name)
     try:
         written = onnx_convert.add_webgpu_fp32_accumulation(staging / name / "genai_config.json")
-    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
         _add(result, events, Check.failed(check, f"genai_config.json could not be edited: {exc}"))
         return
     _add(result, events, Check.passed(check, onnx_convert.accumulation_detail(written)))

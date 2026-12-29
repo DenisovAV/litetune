@@ -828,6 +828,16 @@ def test_the_accumulation_reads_the_provider_s_name_without_case(tmp_path):
     assert options == [{"WebGPU": ACC}, {"cuda": {}}]
 
 
+@pytest.mark.parametrize("provider", ["webgpu", "WebGPU", "WEBGPU"])
+def test_which_folders_add_up_in_float32_reads_the_provider_without_case(provider):
+    # Whisper's request takes its providers as given (stt_onnx.SttOnnxRequest.providers).
+    assert onnx_convert.accumulates_in_float32(provider, "fp16")
+    assert onnx_convert.accumulates_in_float32(provider, "int8")
+    assert not onnx_convert.accumulates_in_float32(provider, "int4")
+    assert not onnx_convert.accumulates_in_float32(provider, "fp32")
+    assert not onnx_convert.accumulates_in_float32("cuda", "fp16")
+
+
 def test_a_config_with_no_webgpu_session_is_refused(tmp_path):
     path = tmp_path / GENAI_CONFIG
     path.write_text(
