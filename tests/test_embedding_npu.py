@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -293,6 +294,126 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
     assert not env.ready
     assert "is not ready. pip said:" in str(raised.value), "no reason given, none is invented"
     assert "--no-cache-dir" in seen["cmd"] and seen["overrides"] == {"SKIP_SDK_DOWNLOAD": ""}
+    assert "-v" in seen["cmd"] and "--quiet" not in seen["cmd"], "a build's output is kept"
+
+
+def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    # pip -v sends a build's output to stderr, indented, and builds the package twice
+    # (metadata, then wheel); pip's own ERROR lines start the line.
+    build = ["Building wheel", "  ERROR: Failed to download SDK: HTTP Error 503", "  done"] * 2
+    said = "\n".join(
+        [
+            *build,
+            "  ERROR: fetching with token=hf_secretvalue " + "z" * 400,
+            "ERROR: pip's dependency resolver does not currently take into account ...",
+            "Successfully installed a-1",
+        ]
+    )
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 0, "", said)
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    message = str(raised.value)
+    quoted = message.split("The build said:\n", 1)[1].split("\npip said:\n", 1)[0].splitlines()
+    assert quoted[0] == "ERROR: Failed to download SDK: HTTP Error 503"
+    assert len(quoted) == 2, "each line once, pip's own not among them"
+    assert "hf_secretvalue" not in message and len(quoted[1]) <= 300
+    assert message.rstrip().endswith("Successfully installed a-1"), "pip's own end is kept"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Authorization: Bearer abcdefgh12345678",
+        "HF_TOKEN=abcdefgh12345678",
+        '{"token": "abcdefgh12345678"}',
+        "fetching with hf_abcdefgh12345678 failed",
+        "basic abcdefgh12345678",
+        "api_key: 'abcdefgh12345678'",
+        "fetching https://user:abcdefgh12345678@index.example/simple failed",
+        "token abcdefgh12345678",
+        "password abcdefgh12345678",
+        "password=x,abcdefgh12345678",
+        "password: 'x,y\"abcdefgh12345678'",
+        "authorization: token abcdefgh12345678",
+        '{"token": "x\\"abcdefgh12345678"}',
+        'password="abcdefgh12345678',
+        'password "abcdefgh12345678"',
+    ],
+)
+def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {line}")
+    assert "abcdefgh12345678" not in masked and "***" in masked
+
+
+@pytest.mark.parametrize("name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])
+def test_a_token_variables_value_is_masked_wherever_it_stands(monkeypatch, name):
+    monkeypatch.setenv(name, "Zq9xW7vT3k")
+    assert "Zq9xW7vT3k" not in envs._masked("  ERROR: the value Zq9xW7vT3k alone")
+
+
+def test_masking_a_long_line_stays_linear():
+    line = "  ERROR: " + "a" * 200_000 + ' token: "' + "\\x" * 50_000
+    started = time.monotonic()
+    masked = envs._masked(line)
+    assert time.monotonic() - started < 2 and masked.endswith("token: ***")
+
+
+def test_masking_stops_at_the_end_of_its_line():
+    said = "  ERROR: token abcdefgh12345678\n  ERROR: Failed to download SDK: HTTP Error 503"
+    assert envs._masked(said).splitlines() == [
+        "  ERROR: token ***",
+        "  ERROR: Failed to download SDK: HTTP Error 503",
+    ]
+
+
+def test_masking_leaves_an_ordinary_error_as_it_was():
+    said = "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable"
+    assert envs._masked(said) == said
+
+
+def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="quiet", requirements=("a==1",))
+    seen: dict[str, Any] = {}
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    def fake_run(cmd, timeout, overrides=None):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(envs, "_run_guarded", fake_run)
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    env.provision()
+    assert "--quiet" in seen["cmd"] and "-v" not in seen["cmd"]
 
 
 def test_a_failed_provision_names_the_source_build():

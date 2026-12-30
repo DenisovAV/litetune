@@ -90,8 +90,8 @@ A robot policy's environments (`vla`, `vla-litert-export`, `vla-sim`, GR00T N1.7
 `vla-groot` and `vla-groot-sim`, and π0.5's `vla-pi05` and `vla-pi05-sim`) need Python 3.12 or newer, as LeRobot 0.7.1 does; the two
 simulator ones stop at 3.13, for `mujoco`. They have
 been built and run on Python 3.12, on macOS on Apple Silicon and on Linux x86-64;
-`vla-sim`, `vla-groot-sim` and `vla-pi05-sim`, LIBERO's simulator, are built on Linux x86-64
-only.
+`vla-groot-sim` and `vla-pi05-sim`, LIBERO's simulator, are built on Linux x86-64; `vla-sim` on
+Linux x86-64 and, inside a Linux container litetune starts on a Mac, on arm64.
 
 On Linux they also need system packages pip cannot install: `ffmpeg` for `vla`, `vla-groot` and
 `vla-pi05` (LeRobot decodes the dataset's video through torchcodec, which loads the system

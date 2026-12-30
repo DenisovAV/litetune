@@ -99,6 +99,44 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
+# The rest of a line after a credential's name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
+# `Authorization: Bearer `) or after an auth scheme: quoted, unquoted, cut short or escaped, the
+# value is in it, and an error line loses nothing it needs. Linear: the name's prefix is bounded
+# and nothing after it backtracks. Then a Hugging Face token wherever it is, and the token
+# variables' own values.
+_CREDENTIAL_IN_TEXT = re.compile(
+    r"(?im)([\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)|\b(?:bearer|basic)[ \t]+).*$"
+)
+_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
+_TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
+
+def _masked(text: str) -> str:
+    """`text` with credentials masked (`_CREDENTIAL_IN_TEXT`) and its URLs `redact_text`-ed."""
+    for name in _TOKEN_VARIABLES:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
+
+
+def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
+    """The `ERROR:` lines a build printed (`said`, masked already: `_masked`), each once, in
+    order, at most `width` characters. pip `-v` indents a build's output, and only it:
+    pip's own `ERROR:` lines start the line. It repeats a build's output when it builds the
+    same package for its metadata and its wheel."""
+    seen: list[str] = []
+    for line in said.splitlines():
+        if not line[:1].isspace():
+            continue
+        line = line.strip()[:width]
+        if line.startswith("ERROR:") and line not in seen:
+            seen.append(line)
+    return seen[:limit]
+
+
 def _is_pinned(requirement: str) -> bool:
     if requirement.startswith(("http://", "https://", "file://")):
         return True
@@ -2634,8 +2672,9 @@ def _msvcrt_attempt(handle, locking: Callable[[int, int, int], None], mode: int)
     return True
 
 
-# A URL inside free text: a pip message, an error naming a setting.
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+# A URL inside free text: a pip message, an error naming a setting. Its scheme is bounded: an
+# unbounded one made a long run of letters with no `://` after it quadratic (27 s for 200,000).
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>]+")
 
 
 def redact_url(url: str, *, keep_fragment: bool = False) -> str:
@@ -3054,6 +3093,9 @@ class StageEnv:
     # install. A rule of litetune's own, so `LITETUNE_ALLOW_MISSING_WHEELS` does
     # not lift it. Not part of `identity`.
     only_on: tuple[Callable[[wheels.Host], bool], str] | None = None
+    # The same rule for a Linux container litetune starts (`container.builds_on`), where it is
+    # wider than `only_on`; None where it is `only_on`. Not part of `identity`.
+    container_on: tuple[Callable[[wheels.Host], bool], str] | None = None
 
     def __post_init__(self) -> None:
         unpinned = [r for r in self.requirements if not _is_pinned(r)]
@@ -3348,7 +3390,12 @@ class StageEnv:
                     "-m",
                     "pip",
                     "install",
-                    "--quiet",
+                    # Where the install must leave files (`installed_files`), what a build
+                    # prints is the only word of why it left none: ai-edge-litert-sdk-qualcomm's
+                    # setup.py prints `ERROR: Failed to download SDK: ...` and builds on, and
+                    # pip shows a build's output only from `-v` up. Not a `pip_options` entry, so
+                    # it changes no identity.
+                    "-v" if self.installed_files else "--quiet",
                     *self.pip_options,
                     *self.pip_requirements,
                 ]
@@ -3376,12 +3423,19 @@ class StageEnv:
                     raise RuntimeError(self._provisioning_failed(proc.stderr))
                 missing = self.missing_installed_files()
                 if missing:
-                    said = redact_text((proc.stdout or "") + (proc.stderr or ""))
+                    said = _masked((proc.stdout or "") + (proc.stderr or ""))
+                    build_errors = _build_errors(said)
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
                         f"{', '.join(missing)} matched no non-empty file under {self.path}, so the "
                         f"environment is not ready. {self.installed_files_why}"
-                        f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
+                        f"{' ' if self.installed_files_why else ''}"
+                        + (
+                            "The build said:\n" + "\n".join(build_errors) + "\n"
+                            if build_errors
+                            else ""
+                        )
+                        + f"pip said:\n{said[-2000:]}"
                     )
                 # Written last, and the only thing `ready` consults: an
                 # environment interrupted anywhere above this line has no
@@ -4083,9 +4137,8 @@ NPU_SDK_SDIST_URL = (
 # again there installed it.
 _QAIRT_DOWNLOAD = (
     "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
-    "software center while it builds, and when that download fails it builds without it and "
-    "says so only in output pip keeps quiet. Run the command again; it builds the environment "
-    "anew."
+    "software center while it builds, and when that download fails it builds without it. Run "
+    "the command again; it builds the environment anew."
 )
 _NPU_SDK_PACKAGE = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm"
 _NPU_SDK_LIBS = f"{_NPU_SDK_PACKAGE}/data/lib/x86_64-linux-clang"
@@ -4217,6 +4270,15 @@ NPU_VLA = StageEnv(
     # plugin links was not read here, so only the two QNN libraries are checked.
     installed_files=_NPU_SDK_QNN_FILES,
     installed_files_why=_QAIRT_DOWNLOAD,
+)
+
+# The first half of `--npu` for a VLA policy on a host that cannot compile (`vla_npu`, phase
+# "prepare"): the graph rewrites, the recipes and their CPU checks, which need ai-edge-litert's
+# interpreter and schema and nothing of the Qualcomm SDK. NPU_VLA's pins without the SDK; the
+# compile half runs in NPU_VLA in a Linux x86-64 container (`container`).
+NPU_VLA_HOST = StageEnv(
+    name="npu-vla-host",
+    requirements=tuple(r for r in NPU_VLA.requirements if not r.startswith("ai-edge-litert-sdk")),
 )
 
 # The environment `convert` writes an EmbeddingGemma 2 file in (`embedding_export`): the graft,
@@ -4682,6 +4744,9 @@ VLA_SIM = StageEnv(
     system_requirements=("libegl1", "libgl1", "libosmesa6", "libglib2.0-0", "ffmpeg"),
     python_floor=(3, 12),
     only_on=(wheels.linux_x86_64, "Linux x86-64"),
+    # aarch64 in a container only: built in a linux/arm64 container on a Mac on 2026-12-28 with
+    # these pins, and one LIBERO episode (libero_spatial task 0) ran there to success.
+    container_on=(wheels.linux_x86_64_or_aarch64, "Linux x86-64 or aarch64"),
 )
 
 # Closed-loop `verify` of a GR00T LiteRT folder in LIBERO: VLA_GROOT's pins with LeRobot's `libero`

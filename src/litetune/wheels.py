@@ -354,6 +354,13 @@ def linux_x86_64(host: Host) -> bool:
     return any("linux" in tag.platform and tag.platform.endswith("x86_64") for tag in host.tags)
 
 
+def linux_x86_64_or_aarch64(host: Host) -> bool:
+    """Whether `host` accepts a Linux x86-64 or a Linux aarch64 wheel."""
+    return linux_x86_64(host) or any(
+        "linux" in tag.platform and tag.platform.endswith("aarch64") for tag in host.tags
+    )
+
+
 _RELEASES = (
     # `envs.EXPORT`'s, read 2026-12-20.
     Release(
@@ -2311,7 +2318,7 @@ _RELEASES = (
         "bddl==1.0.1",
         "https://pypi.org/pypi/bddl/1.0.1/json",
         files=("bddl-1.0.1.tar.gz",),
-        source_build_on=linux_x86_64,
+        source_build_on=linux_x86_64_or_aarch64,
         source_build=(
             "it is published as a source distribution only, and hf-libero 0.1.6 requires "
             "exactly this version"

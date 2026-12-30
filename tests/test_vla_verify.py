@@ -15,13 +15,14 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from vla_processors import write_processors
 
+from litetune import container as containers
 from litetune import vla_verify
 from litetune.checks import Outcome
 from litetune.events import Event, EventStream
@@ -3662,3 +3663,266 @@ def test_unmatched_cameras_carry_the_limitations_every_missing_closed_loop_carri
     result = run_vla_verify(request(tree, ok_offline(), sim))
     for text in vla_verify.LIMITATIONS[2:]:
         assert text in result.manifest["limitations"]
+
+
+# -- the closed loop in a container (`litetune.container`) ----------------------------------------
+
+
+def _smoke(reference_finishes: bool = True, candidate_finishes: bool = True):
+    keys = [(s, 0, 0) for s in LIBERO_SUITES]
+    return (
+        episodes({k: reference_finishes for k in keys}),
+        episodes({k: candidate_finishes and k[0] != "libero_10" for k in keys}),
+    )
+
+
+def _in_container(tmp_path: Path, monkeypatch, handler, **overrides: Any):
+    from test_container import FakeDocker
+
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    fake = FakeDocker()
+    inside = FakeEnv("vla-sim", handler)
+    mounts: list[list[tuple[str, bool]]] = []
+
+    def entry(rest, made):
+        if rest[0] == "provision":
+            answer = {"ready": True, "identity": "simid", "machine": "aarch64", "versions": {}}
+            return subprocess.CompletedProcess(rest, 0, json.dumps(answer), "")
+        assert rest[:3] == ["run", "vla-sim", "--"], rest
+        mounts.append(made["mounts"])
+        return inside.run(rest[3:])
+
+    fake.entry = entry
+    fields = {"sim_env": None, "platform": "darwin", "docker": fake.docker, **overrides}
+    tree = make_tree(tmp_path)
+    return request(tree, ok_offline(), **fields), inside, mounts, fake
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_on_a_mac_with_docker_the_closed_loop_runs_the_smoke_protocol(tmp_path, monkeypatch):
+    req, inside, mounts, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "smoke", closed.get("reason")
+    assert closed["protocol"]["protocol"] == "smoke" and closed["episodes"] == 4
+    assert closed["finished"] == {"reference": 4, "candidate": 3}
+    assert "success" not in closed and "success_drop" not in closed
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert {s["side"] for s in rollouts} == {"reference", "candidate"}
+    for spec in rollouts:
+        assert spec["episodes_per_task"] == 1
+        assert set(spec["tasks_per_suite"].values()) == {1}
+    (gate,) = [g for g in result.manifest["gates"] if g["name"] == "conversion_cost"]
+    assert gate["outcome"] == Outcome.UNCHECKED.value and gate["detail"] == vla_verify.SMOKE_GATE
+    assert vla_verify.SMOKE_LIMITATION in result.manifest["limitations"]
+    assert result.status is Status.UNMEASURED
+    container_record = result.manifest["container"]
+    assert container_record["platform"] == "linux/arm64" and container_record["emulated"] is False
+    lines = "\n".join(vla_verify.summarise(result.manifest))
+    assert "smoke protocol in a linux/arm64 container" in lines
+    assert "libero_10 task 0" in lines and "candidate did not finish" in lines
+    assert "success" not in lines.lower().split("smoke")[1], "never a success rate"
+    assert not any(line.rstrip().endswith("—") for line in lines.splitlines())
+    assert "closed loop: smoke" not in lines, "the smoke lines say it, once"
+    work = str(tmp_path / "cache" / "container-work")
+    for one in mounts:
+        # One written folder, the run's own; the reference and hub caches stay the host's.
+        (written,) = [f for f, ro in one if not ro]
+        assert Path(written).parent == Path(work)
+        assert not any(f.startswith(str(tmp_path / "hub")) for f, _ in one)
+        assert not any(f == str(Path.home()) for f, _ in one)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_relative_paths_reach_the_container_as_absolute_ones(tmp_path, monkeypatch):
+    # The container starts in its own working folder: a relative path names nothing there.
+    req, inside, mounts, _ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.chdir(tmp_path)
+    req = replace(
+        req,
+        model=Path(os.path.relpath(req.model, tmp_path)),
+        reference=Path(os.path.relpath(req.reference, tmp_path)),
+    )
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke"
+    for spec in inside.specs:
+        assert Path(spec["policy"]).is_absolute()
+        for key in ("onnx", "litert"):
+            if key in spec:
+                assert Path(spec[key]).is_absolute(), (key, spec[key])
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_the_closed_loop_in_a_container_gets_the_cpus_of_dockers_machine(tmp_path, monkeypatch):
+    monkeypatch.setattr(vla_verify._os, "cpu_count", lambda: 32)
+    req, inside, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    result = run_vla_verify(req)
+    rollouts = [s for s in inside.specs if s["mode"] == "rollouts"]
+    assert rollouts and {s["threads"] for s in rollouts} == {6}
+    assert result.manifest["threads"]["closed_loop"] == {"count": 6, "from": "docker info"}
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_threshold_cannot_be_applied_to_a_smoke_run(tmp_path, monkeypatch):
+    req, *_ = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()), max_conversion_cost=0.1)
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert outcomes(result.manifest)[vla_verify.GATE_CHECK] == Outcome.UNCHECKED.value
+
+
+def test_the_smoke_reference_has_its_own_cache_key(tmp_path, monkeypatch):
+    protocol = {"suites": list(LIBERO_SUITES), "episodes_per_task": 10}
+    listed = vla_verify.LiberoTasks(
+        tasks={s: ((0, "x", 3), (1, "y", 3)) for s in LIBERO_SUITES}, width=48, max_length=48
+    )
+    policy = tmp_path / "policy"
+    policy.mkdir()
+    (policy / vla_verify.POLICY_CONFIG).write_text("{}")
+    (policy / vla_verify.POLICY_WEIGHTS).write_bytes(b"w")
+    common = dict(
+        policy=policy,
+        processors=(),
+        listed=listed,
+        listing_versions={},
+        render={},
+        sim_env=FakeEnv("vla-sim", lambda spec: (0, None)),
+        device="cpu",
+        threads_per_child=4,
+        listing_gl={},
+        assets_sha256=None,
+    )
+    full = vla_verify.reference_key_fields(protocol=protocol, **common)
+    assert "name" not in full["protocol"], "the full protocol's key is what it was"
+    smoke = vla_verify.reference_key_fields(
+        protocol={**protocol, "episodes_per_task": 1, "protocol": "smoke"},
+        **{**common, "listed": listed.first(1)},
+    )
+    assert smoke["protocol"]["name"] == "smoke" and smoke != full
+
+
+def test_no_docker_keeps_the_linux_only_reason_and_says_why_there_is_no_container(tmp_path):
+    tree = make_tree(tmp_path)
+    result = run_vla_verify(request(tree, ok_offline(), sim_env=None, platform="darwin"))
+    reason = result.manifest["closed_loop"]["reason"]
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert "Linux only" in reason and "there is no docker command" in reason
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    fake.unshared.add(os.path.abspath(req.model))
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "failed" and "not shared" in closed["reason"]
+    assert result.status is Status.FAILED_HARNESS
+    # Named before the environment, the long half: nothing was provisioned.
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_work_folder_docker_does_not_share_falls_back_and_the_loop_runs(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fake.unshared.add(str(containers.work_root()))
+    result = run_vla_verify(req)
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    assert result.manifest["container"]["work_folder"] == "user-caches"
+    loops = [c for c in fake.containers.values() if "vla_libero" in " ".join(c["command"])]
+    assert loops, "the closed loop ran"
+    probes = [
+        c
+        for c in fake.containers.values()
+        if c["command"][:2] == ["sh", "-c"] and str(fallback) in c["command"]
+    ]
+    assert len(probes) == 1, "the work folder is probed once a run"
+    for c in loops:
+        (written,) = [f for f, ro in c["mounts"] if not ro]
+        assert Path(written).parent == fallback
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_no_shared_work_folder_is_a_harness_failure_before_provisioning(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    fake.unshared |= {str(containers.work_root()), str(fallback)}
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.FAILED_HARNESS and "LITETUNE_CACHE_DIR" in closed["reason"]
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+def test_the_smoke_protocol_counts_its_own_episodes():
+    keys = {(s, 0, 0, SEED) for s in LIBERO_SUITES}
+    report = {
+        "episodes": [
+            {"suite": s, "task_id": 0, "episode_index": 0, "seed": SEED, "success": True}
+            for s in LIBERO_SUITES
+        ]
+    }
+    per_suite = vla_verify.SMOKE_PROTOCOL.per_suite
+    assert vla_verify.protocol_problem(report, "reference", keys, per_suite) is None
+    assert "not 400" in str(vla_verify.protocol_problem(report, "reference", keys))
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tmp_path):
+    victim = tmp_path / "victim.py"
+    victim.write_text("host's own")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "side.py").symlink_to(victim)
+    (work / "side.json").symlink_to(victim)
+    env = FakeEnv("vla-sim", lambda spec: (0, {"ok": True}))
+    vla_verify.run_script(env, "print('x')", {"mode": "tasks"}, work, "side", 60)
+    assert victim.read_text() == "host's own"
+    assert not (work / "side.py").is_symlink() and (work / "side.py").read_text() == "print('x')"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_report_the_container_left_as_a_link_is_not_read(tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"ok": true, "planted": true}')
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def plant(spec):
+        Path(spec["report"]).symlink_to(secret)
+        return 0, None
+
+    env = FakeEnv("vla-sim", plant)
+    run = vla_verify.run_script(env, "x", {"mode": "tasks"}, work, "side", 60)
+    assert "planted" not in run.report
+    assert run.failure is not None and "could not be read" in run.failure

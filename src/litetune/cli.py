@@ -543,7 +543,8 @@ def _add_verify(sub) -> None:
             "repeats, and any terminator beyond that is ignored — for any task with one right "
             "answer and no structure inside it. action: a robot policy's "
             "LiteRT or ONNX export against the float policy -- action error offline, and task "
-            "success in LIBERO's simulator in closed loop (Linux x86-64)"
+            "success in LIBERO's simulator in closed loop (Linux x86-64; on a Mac with Docker, "
+            "a smoke run of one episode per suite and side in a container)"
         ),
     )
     verify.add_argument(
@@ -1408,7 +1409,8 @@ def _add_convert(sub) -> None:
             "text-vision file for the SoC in place of its text encoder, everything else of "
             "that file kept; no such file has run on a device. "
             f"One of {', '.join(NPU_SOCS)}. {', '.join(VLA_NPU_SOCS)} (a SmolVLA policy, on Linux "
-            "x86-64): the policy compiled in float16 for that robot board's NPU, into "
+            "x86-64, or on a Mac in a Linux x86-64 container where Docker runs): the policy "
+            "compiled in float16 for that robot board's NPU, into "
             "<output-dir>/npu-<SOC>/model.tflite with its own convert.json. PTL or LNL (an "
             "embedding checkpoint, on Windows x86-64 with Python 3.12 to 3.14): the int8 graft's "
             "text encoder compiled for that Intel NPU -- RMSNorm rewritten to stay inside "

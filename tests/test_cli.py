@@ -968,8 +968,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     LFM2.5-VL, SmolVLM2 or InternVL3 row keeps its picture, and that such a checkpoint trained on
     pictures is never calibrated on rows it writes itself, --recipe's that a
     bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
-    --timeout-s' default for a π0.5 policy's export, and --calibration-data's that a SmolVLA
-    policy's int4 reads it."""
+    --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
+    policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
+    x86-64 container where Docker runs."""
     fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
