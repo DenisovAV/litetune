@@ -560,3 +560,36 @@ def test_gptq_start_with_clip_search_moves_some_scales_below_the_largest_value(s
     blocks = w.reshape(w.shape[0], -1, 32)
     peak = np.abs(blocks).max(axis=2)
     assert np.isfinite(w).all() and (peak > 0).all()
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_the_grid_qat_trains_through_is_the_files_grid_code_for_code(script, core, seed):
+    """`fake_int4` gives exactly the values the file holds (`grid_of`, `core.make_recoverable`
+    included): no block changes between the last QAT step and the file."""
+    rng = np.random.default_rng(seed)
+    w = rng.standard_normal((48, 256)).astype(np.float32) * 0.05
+    # Blocks the readback would not give back: levels with no one-step gap, a lone value.
+    w[0, :32] = 0.0
+    w[0, 3] = 0.05
+    w[1, :32] = np.where(np.arange(32) % 2, 0.05, -0.02)
+    w[2, :32] = rng.choice([0.0, 0.02, 0.05], 32)
+    w[3:12] *= rng.random((9, 256)) < 0.1  # sparse rows: mostly zeros, few levels
+    got = script["fake_int4"](torch, core, torch.from_numpy(w)).numpy()
+    q, s, changed = script["grid_of"](core, "decoder.layers.0.fc1", w)
+    assert changed > 0  # the weights do need the repair, so the test is not vacuous
+    want = script["grid_values"](core, "decoder.layers.0.fc1", q, s)
+    np.testing.assert_array_equal(got, want)
+    assert core.readable(*core.readback(got)).all()
+
+
+def test_recoverable_codes_leaves_a_readable_block_alone(script, core):
+    # The last block has no zero and one magnitude: its gap to the 0 the readback adds is the scale.
+    q = torch.tensor(
+        [[[0.0, 1.0, 2.0, -7.0] + [3.0] * 28], [[7.0] + [0.0] * 31], [[3.0, -3.0] * 16]]
+    )
+    s = torch.tensor(core.stored_scale(np.array([0.0123, 0.0371, 0.25], np.float32))).reshape(
+        3, 1, 1
+    )
+    assert core.readable(q.reshape(3, 32).numpy().astype(np.int8), s.reshape(3, 1).numpy()).all()
+    assert script["readable_blocks"](torch, core, q, s).all()
+    assert torch.equal(script["recoverable_codes"](torch, core, q + 0.1, q, s), q)

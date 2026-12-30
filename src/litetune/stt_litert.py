@@ -879,9 +879,45 @@ def fake_int4(torch, core, w):
     amax = b.detach().abs().amax(dim=-1, keepdim=True).clamp(min=float(core.MIN_SCALE))
     s = (amax / core.QMAX).to(torch.bfloat16).to(torch.float16).to(torch.float32)
     safe = torch.where(s > 0, s, torch.ones_like(s))
-    q = torch.where(s > 0, torch.clamp(torch.round(b / safe), core.QMIN, core.QMAX), 0.0) * s
+    q = torch.where(s > 0, torch.clamp(torch.round(b / safe), core.QMIN, core.QMAX), 0.0)
+    q = recoverable_codes(torch, core, b.detach() / safe, q, s) * s
     return (b + (q - b).detach()).reshape(rows, cols)
 
+
+def readable_blocks(torch, core, q, s):
+    """Per block of `q` (..., 32) at scales `s` (..., 1): True where the quantizer's readback
+    (`core.readback`: the scale the least gap above 1e-9 between the sorted absolute values with 0
+    added, the integers the values over it rounded and clipped, the scale stored as
+    `core.stored_scale` does) gives back exactly q * s, as `core.readable` says."""
+    v = q * s
+    a = torch.cat([v.abs(), torch.zeros_like(v[..., :1])], dim=-1).sort(dim=-1).values
+    gaps = a[..., 1:] - a[..., :-1]
+    gaps = torch.where(gaps > 1e-9, gaps, torch.full_like(gaps, float("inf"))).amin(-1, True)
+    r = torch.where(torch.isinf(gaps), torch.full_like(gaps, float(core.MIN_SCALE)),
+                    gaps.clamp(min=float(core.MIN_SCALE)))
+    q2 = torch.clamp(torch.round(v / r), core.QMIN, core.QMAX)
+    s2 = r.to(torch.bfloat16).to(torch.float16).to(torch.float32)
+    return (q2 * s2 == v).all(-1)
+
+
+def recoverable_codes(torch, core, pull, q, s):
+    """The codes `q` (..., 32) with each block the quantizer's readback would not give back
+    (`readable_blocks`) changed as `core.make_recoverable` changes it, pass for pass, so the grid
+    QAT trains through is the file's: the zero whose `pull` (the weight over its scale) lies
+    farthest from 0 becomes +-1 with the pull's sign, or, in a block with no zero, the code of
+    least |q| becomes +-1 with its own sign."""
+    for _ in range(3):
+        bad = ~readable_blocks(torch, core, q, s)
+        if not bool(bad.any()):
+            return q
+        zeros = q == 0
+        has_zero = zeros.any(-1, keepdim=True)
+        away = torch.where(zeros, pull.abs(), torch.full_like(pull, -1.0))
+        k = torch.where(has_zero.squeeze(-1), away.argmax(-1), q.abs().argmin(-1)).unsqueeze(-1)
+        sign_of = torch.where(has_zero, pull, q).gather(-1, k)
+        one = torch.where(sign_of < 0, -1.0, 1.0).to(q.dtype)
+        q = torch.where(bad.unsqueeze(-1), q.scatter(-1, k, one), q)
+    return q
 
 def fake_int8_head(torch, w):
     """`w` (rows, cols) as the file holds the output projection on its int8 grid -- one symmetric
