@@ -594,12 +594,10 @@ flags, and that bundle runs.
 
 ## Whisper
 
-- **One language measured.** The numbers are FLEURS Swahili's, a language the small Whisper
-  checkpoints write poorly before tuning: untuned, their word error rate on the 485 held-out
-  clips was 1.0973 (tiny), 1.1454 (base) and 0.8066 (small), tuned 0.3720, 0.3099 and 0.2298
-  ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Another language, or speech unlike
-  FLEURS' read sentences, is yours to measure: `verify --with-base` reports what tuning gained
-  on your held-out clips.
+- **The measured language.** The numbers are FLEURS Swahili's: untuned, the word error rate on
+  the 485 held-out clips was 1.0973 (tiny), 1.1454 (base) and 0.8066 (small), tuned 0.3720,
+  0.3099 and 0.2298 ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)).
+  `verify --with-base` reports what tuning gains on your own held-out clips.
 - **int4.** It lost more than noise in every file measured, LiteRT and ONNX, all three sizes:
   +0.0073 to +0.0757 word error rate on the CPU, the most on tiny. `verify` prints a resolved cost under the status and, without
   `--max-conversion-cost`, still says `passed`.

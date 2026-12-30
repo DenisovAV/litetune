@@ -287,9 +287,8 @@ String modelPageDescription(ModelPageEntry entry) {
       '${run.name} converted by litetune to $formats: task success in LIBERO '
           'against the float policy, with intervals.',
     ModelsTab.speech =>
-      '${run.name} fine-tuned with LoRA on Swahili speech (FLEURS), '
-          'converted to $formats: word error '
-          'rate$clips against the tuned model.',
+      '${run.name} converted by litetune to $formats: word error '
+          'rate$clips against the checkpoint it came from.',
   };
 }
 
