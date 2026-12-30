@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -352,6 +353,8 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
         "password: 'x,y\"abcdefgh12345678'",
         "authorization: token abcdefgh12345678",
         '{"token": "x\\"abcdefgh12345678"}',
+        'password="abcdefgh12345678',
+        'password "abcdefgh12345678"',
     ],
 )
 def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
@@ -365,6 +368,21 @@ def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
 def test_a_token_variables_value_is_masked_wherever_it_stands(monkeypatch, name):
     monkeypatch.setenv(name, "Zq9xW7vT3k")
     assert "Zq9xW7vT3k" not in envs._masked("  ERROR: the value Zq9xW7vT3k alone")
+
+
+def test_masking_a_long_line_stays_linear():
+    line = "  ERROR: " + "a" * 200_000 + ' token: "' + "\\x" * 50_000
+    started = time.monotonic()
+    masked = envs._masked(line)
+    assert time.monotonic() - started < 2 and masked.endswith("token: ***")
+
+
+def test_masking_stops_at_the_end_of_its_line():
+    said = "  ERROR: token abcdefgh12345678\n  ERROR: Failed to download SDK: HTTP Error 503"
+    assert envs._masked(said).splitlines() == [
+        "  ERROR: token ***",
+        "  ERROR: Failed to download SDK: HTTP Error 503",
+    ]
 
 
 def test_masking_leaves_an_ordinary_error_as_it_was():

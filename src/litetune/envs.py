@@ -99,18 +99,14 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-# A credential's value after its name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
-# `Authorization: Bearer `) or after an auth scheme; a quoted value up to its closing quote,
-# an unquoted one up to the next space. Then a Hugging Face token wherever it is, and the token
+# The rest of a line after a credential's name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
+# `Authorization: Bearer `) or after an auth scheme: quoted, unquoted, cut short or escaped, the
+# value is in it, and an error line loses nothing it needs. Linear: the name's prefix is bounded
+# and nothing after it backtracks. Then a Hugging Face token wherever it is, and the token
 # variables' own values.
-_CREDENTIAL_NAME = r"[\w-]*(?:token|password|secret|api[_-]?key|authorization)[\"']?"
-_CREDENTIAL_SCHEME = r"(?:(?:bearer|basic|token)\s+)?"
-_CREDENTIAL_QUOTED = re.compile(
-    rf"(?i)({_CREDENTIAL_NAME}\s*[:=]\s*)([\"'])({_CREDENTIAL_SCHEME})(?:\\.|(?!\2).)*\2"
-)
 _CREDENTIAL_IN_TEXT = re.compile(
-    rf"(?i)({_CREDENTIAL_NAME}(?:\s*[:=]\s*|\s+){_CREDENTIAL_SCHEME}|\b(?:bearer|basic)\s+)"
-    r"(?![\"']?\*\*\*)[^\s\"']\S*"
+    r"(?im)([\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)|\b(?:bearer|basic)[ \t]+).*$"
 )
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
@@ -123,7 +119,6 @@ def _masked(text: str) -> str:
         if len(value) >= 8:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
-    text = _CREDENTIAL_QUOTED.sub(r"\1\2\3***\2", text)
     return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
 
 
@@ -2677,8 +2672,9 @@ def _msvcrt_attempt(handle, locking: Callable[[int, int, int], None], mode: int)
     return True
 
 
-# A URL inside free text: a pip message, an error naming a setting.
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+# A URL inside free text: a pip message, an error naming a setting. Its scheme is bounded: an
+# unbounded one made a long run of letters with no `://` after it quadratic (27 s for 200,000).
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s'\"<>]+")
 
 
 def redact_url(url: str, *, keep_fragment: bool = False) -> str:
