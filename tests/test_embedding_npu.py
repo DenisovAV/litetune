@@ -336,6 +336,35 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
     assert message.rstrip().endswith("Successfully installed a-1"), "pip's own end is kept"
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Authorization: Bearer abcdefgh12345678",
+        "HF_TOKEN=abcdefgh12345678",
+        '{"token": "abcdefgh12345678"}',
+        "fetching with hf_abcdefgh12345678 failed",
+        "basic abcdefgh12345678",
+        "api_key: 'abcdefgh12345678'",
+        "fetching https://user:abcdefgh12345678@index.example/simple failed",
+    ],
+)
+def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert "abcdefgh12345678" not in envs._masked(f"  ERROR: {line}")
+
+
+@pytest.mark.parametrize("name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])
+def test_a_token_variables_value_is_masked_wherever_it_stands(monkeypatch, name):
+    monkeypatch.setenv(name, "Zq9xW7vT3k")
+    assert "Zq9xW7vT3k" not in envs._masked("  ERROR: the value Zq9xW7vT3k alone")
+
+
+def test_masking_leaves_an_ordinary_error_as_it_was():
+    said = "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable"
+    assert envs._masked(said) == said
+
+
 def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
     env = envs.StageEnv(name="quiet", requirements=("a==1",))

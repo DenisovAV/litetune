@@ -99,19 +99,36 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-_CREDENTIAL_IN_TEXT = re.compile(r"(?i)\b(bearer|token|authorization|password)([\s:=]+)\S+")
+# A credential's value after its name (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `) or
+# after an auth scheme; a Hugging Face token wherever it is; the token variables' own values.
+_CREDENTIAL_IN_TEXT = re.compile(
+    r"(?i)([\w-]*(?:token|password|secret|api[_-]?key|authorization)[\"']?\s*[:=]\s*[\"']?"
+    r"(?:(?:bearer|basic|token)\s+)?|\b(?:bearer|basic)\s+)[^\s\"',]+"
+)
+_HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
+_TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
+
+def _masked(text: str) -> str:
+    """`text` with credentials masked (`_CREDENTIAL_IN_TEXT`) and its URLs `redact_text`-ed."""
+    for name in _TOKEN_VARIABLES:
+        value = os.environ.get(name, "")
+        if len(value) >= 8:
+            text = text.replace(value, "***")
+    text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
 
 
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
-    """The `ERROR:` lines a build printed, each once, in order, at most `width` characters and
-    anything after a credential's name masked. pip `-v` indents a build's output, and only it:
+    """The `ERROR:` lines a build printed (`said`, masked already: `_masked`), each once, in
+    order, at most `width` characters. pip `-v` indents a build's output, and only it:
     pip's own `ERROR:` lines start the line. It repeats a build's output when it builds the
     same package for its metadata and its wheel."""
     seen: list[str] = []
     for line in said.splitlines():
         if not line[:1].isspace():
             continue
-        line = _CREDENTIAL_IN_TEXT.sub(r"\1\2***", line.strip())[:width]
+        line = line.strip()[:width]
         if line.startswith("ERROR:") and line not in seen:
             seen.append(line)
     return seen[:limit]
@@ -3402,9 +3419,7 @@ class StageEnv:
                     raise RuntimeError(self._provisioning_failed(proc.stderr))
                 missing = self.missing_installed_files()
                 if missing:
-                    said = _CREDENTIAL_IN_TEXT.sub(
-                        r"\1\2***", redact_text((proc.stdout or "") + (proc.stderr or ""))
-                    )
+                    said = _masked((proc.stdout or "") + (proc.stderr or ""))
                     build_errors = _build_errors(said)
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
