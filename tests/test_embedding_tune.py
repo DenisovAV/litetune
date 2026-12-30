@@ -9,6 +9,7 @@ refuses, exits non-zero, times out. The script's helpers import nothing and are
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -770,12 +771,7 @@ def test_a_local_embeddinggemma_path_is_not_the_embedding_path(dispatched, split
         ["--lora-rank", "8"],
         ["--lora-alpha", "16"],
         ["--lora-dropout", "0.1"],
-        ["--learning-rate", "1e-4"],
-        ["--epochs", "1"],
-        ["--batch-size", "4"],
         ["--micro-batch-size", "2"],
-        ["--max-seq-length", "256"],
-        ["--seed", "1"],
         ["--attn-implementation", "sdpa"],
         ["--prompt-mode", "runtime_rendered"],
         ["--force-prompt-mode"],
@@ -789,6 +785,65 @@ def test_an_llm_flag_is_refused_by_name_not_ignored(dispatched, split, tmp_path,
     err = capsys.readouterr().err
     assert extra[0] in err
     assert "measured embedding recipe" in err
+
+
+def test_without_a_recipe_flag_the_run_is_the_measured_recipe(dispatched, split, tmp_path):
+    assert main(_argv(split, tmp_path)) == 0
+    request = dispatched["embedding"]
+    assert request.overrides == {}
+    assert request.recipe == RECIPE
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "field", "expected"),
+    [
+        ("--learning-rate", "1e-4", "learning_rate", 1e-4),
+        ("--epochs", "4", "epochs", 4),
+        ("--batch-size", "16", "batch_size", 16),
+        ("--seed", "3", "seed", 3),
+        ("--max-seq-length", "256", "max_seq_length", 256),
+    ],
+)
+def test_a_recipe_flag_sets_that_value_and_nothing_else(
+    dispatched, split, tmp_path, flag, value, field, expected
+):
+    assert main(_argv(split, tmp_path, flag, value)) == 0
+    request = dispatched["embedding"]
+    assert request.overrides == {field: expected}
+    assert request.recipe == dataclasses.replace(RECIPE, **{field: expected})
+    assert type(getattr(request.recipe, field)) is type(getattr(RECIPE, field))
+
+
+def test_a_part_of_an_epoch_is_refused_for_an_embedding_run(dispatched, split, tmp_path, capsys):
+    assert main(_argv(split, tmp_path, "--epochs", "2.5")) == 4
+    assert dispatched == {}
+    assert "whole epochs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"epochs": 0}, "--epochs"),
+        ({"batch_size": 0}, "--batch-size"),
+        ({"max_seq_length": True}, "--max-seq-length"),
+        ({"learning_rate": float("nan")}, "--learning-rate"),
+        ({"learning_rate": 0.0}, "--learning-rate"),
+        ({"seed": -1}, "--seed"),
+    ],
+)
+def test_a_recipe_value_out_of_range_is_refused_by_its_flag(split, tmp_path, kwargs, said):
+    with pytest.raises(EmbeddingTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+def test_four_epochs_reach_the_script_and_the_record(toolchain, split, tmp_path):
+    result = run_embedding_tune(_request(split, tmp_path, epochs=4))
+    assert result.ok
+    (spec,) = toolchain.specs
+    assert spec["recipe"] == {**RECIPE.as_dict(), "epochs": 4}
+    record = json.loads((tmp_path / "tuned" / "model" / "litetune.json").read_text())
+    assert record["recipe"]["epochs"] == 4
+    assert result.as_dict()["request"]["recipe"]["epochs"] == 4
 
 
 def test_resume_is_refused_because_an_embedding_run_keeps_no_checkpoint(
@@ -1268,3 +1323,67 @@ def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path)
     with pytest.raises(OSError, match="is not this run's"):
         write(result, out / "report.json")
     assert list(out.iterdir()) == []
+
+
+# --- review round: bounds, types, the token limit's note, a given 0 -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"seed": 2**32}, "--seed"),
+        ({"seed": 1.5}, "--seed"),
+        ({"seed": "3"}, "--seed"),
+        ({"learning_rate": True}, "--learning-rate"),
+        ({"learning_rate": "1e-4"}, "--learning-rate"),
+        ({"epochs": 2.0}, "--epochs"),
+    ],
+)
+def test_a_recipe_value_of_the_wrong_type_is_refused_by_its_flag(split, tmp_path, kwargs, said):
+    with pytest.raises(EmbeddingTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+def test_the_largest_seed_numpy_takes_is_accepted(split, tmp_path):
+    assert _request(split, tmp_path, seed=2**32 - 1).recipe.seed == 2**32 - 1
+
+
+def test_an_integer_learning_rate_is_given_to_the_script_as_a_float(split, tmp_path):
+    recipe = _request(split, tmp_path, learning_rate=1).recipe
+    assert recipe.learning_rate == 1.0 and type(recipe.learning_rate) is float
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        (None, None),
+        (128, None),
+        (64, "is cut at 64 without a count"),
+        (256, "trains as at 128"),
+    ],
+)
+def test_a_given_token_limit_is_said_against_what_prepare_measured(
+    toolchain, split, tmp_path, given, says
+):
+    result = run_embedding_tune(_request(split, tmp_path, max_seq_length=given))
+    assert result.ok
+    notes = [n for n in result.limitations if "--max-seq-length" in n]
+    if says is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1 and says in notes[0]
+        assert toolchain.specs[0]["recipe"]["max_seq_length"] == given
+
+
+@pytest.mark.parametrize("flag", ["--lora-rank", "--lora-alpha", "--micro-batch-size"])
+def test_a_given_zero_is_refused_by_name_not_read_as_absent(
+    dispatched, split, tmp_path, capsys, flag
+):
+    assert main(_argv(split, tmp_path, flag, "0")) == 4
+    assert dispatched == {}
+    assert flag in capsys.readouterr().err
+
+
+def test_a_given_zero_dropout_is_refused_by_name(dispatched, split, tmp_path, capsys):
+    assert main(_argv(split, tmp_path, "--lora-dropout", "0")) == 4
+    assert "--lora-dropout" in capsys.readouterr().err

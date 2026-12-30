@@ -97,6 +97,12 @@ def _request(tmp_path: Path, **kw: Any) -> stt_tune.SttTuneRequest:
         ({"seed": -1}, "--seed"),
         ({"seed": True}, "--seed"),
         ({"timeout_s": 0}, "--timeout-s"),
+        ({"lora_dropout": 1.0}, "--lora-dropout"),
+        ({"lora_dropout": -0.1}, "--lora-dropout"),
+        ({"lora_dropout": float("nan")}, "--lora-dropout"),
+        ({"lora_dropout": True}, "--lora-dropout"),
+        ({"lora_dropout": False}, "--lora-dropout"),
+        ({"method": "full", "lora_dropout": 0.1}, "--lora-dropout"),
     ],
 )
 def test_a_request_out_of_range_is_refused_by_its_flag(tmp_path, kw, said):
@@ -162,6 +168,14 @@ def test_the_script_gets_the_documented_defaults_and_the_run_its_timeout(rig, tm
     assert spec["lora_targets"] == ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
     assert spec["detect_clips"] == 64
     assert rig.timeouts == [12 * 3600]
+
+
+def test_a_given_lora_dropout_reaches_the_script(rig, tmp_path):
+    rig.answer = trained
+    assert tune(tmp_path, lora_dropout=0.1).outcome is Outcome.PASSED
+    spec = rig.specs[-1][1]
+    assert spec["lora_dropout"] == 0.1
+    assert (spec["lora_rank"], spec["lora_alpha"], spec["seed"]) == (32, 64, 0)
 
 
 def test_a_given_seed_and_timeout_reach_the_script(rig, tmp_path):
@@ -433,3 +447,83 @@ def test_the_tuned_language_is_the_rows_majority_not_the_detected_one():
     assert 'out["language"] = max(sorted(languages), key=lambda k: languages[k])' in script
     assert 'out["language"] = detected["language"] if detected' not in script
     assert 'lang = r.get("language") or detected["language"]' in script
+
+
+# --- the recipe flags of the LLM path: --micro-batch-size, --dtype, --max-seq-length -------------
+
+
+def test_without_a_micro_batch_or_dtype_the_spec_and_settings_are_as_before(rig, tmp_path):
+    rig.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    spec = rig.specs[-1][1]
+    assert "micro_batch_size" not in spec and "dtype" not in spec
+    assert "micro_batch_size" not in _request(tmp_path).settings()
+
+
+def test_a_given_micro_batch_reaches_the_script_and_keeps_the_steps(rig, tmp_path):
+    rig.answer = trained
+    assert tune(tmp_path, micro_batch_size=4).outcome is Outcome.PASSED
+    spec = rig.specs[-1][1]
+    # 32 clips at batch 16 for the default 5 epochs, as without one.
+    assert (spec["micro_batch_size"], spec["batch_size"], spec["steps"]) == (4, 16, 10)
+    assert _request(tmp_path, micro_batch_size=4).settings()["micro_batch_size"] == 4
+
+
+def test_a_dtype_of_float32_is_read_and_another_refused(tmp_path):
+    assert _request(tmp_path, dtype="float32").dtype == "float32"
+    with pytest.raises(stt_tune.SttTuneError, match="trains in float32 on every device"):
+        _request(tmp_path, dtype="bfloat16")
+
+
+@pytest.mark.parametrize(
+    ("kw", "said"),
+    [
+        ({"micro_batch_size": 0}, "--micro-batch-size must be a positive integer"),
+        ({"micro_batch_size": True}, "--micro-batch-size must be a positive integer"),
+        ({"micro_batch_size": 17}, "more than the batch of 16"),
+        ({"batch_size": 4, "micro_batch_size": 5}, "more than the batch of 4"),
+    ],
+)
+def test_a_micro_batch_that_does_not_fit_the_batch_is_refused(tmp_path, kw, said):
+    with pytest.raises(stt_tune.SttTuneError, match=said):
+        _request(tmp_path, **kw)
+
+
+def _row(prompt: int, transcript: int) -> tuple[str, list[int], list[int]]:
+    return ("clip", [1] * prompt, [1] * prompt + [2] * transcript)
+
+
+def test_the_scripts_passes_weigh_each_part_by_its_labelled_tokens():
+    from test_stt import _scope
+
+    passes = _scope(stt_tune._TRAIN_SCRIPT)["passes"]
+    batch = [_row(4, 3), _row(4, 7), _row(4, 1), _row(4, 9), _row(4, 5)]
+    # Without a micro-batch, or one the batch fits in: one pass, its mean as it is.
+    for micro in (None, 5, 8):
+        assert passes(batch, micro) == [(batch, None)]
+    got = passes(batch, 2)
+    assert [part for part, _ in got] == [batch[0:2], batch[2:4], batch[4:5]]
+    # 25 labelled tokens: 3 + 7, 1 + 9 and 5 of them.
+    assert [share for _, share in got] == [10 / 25, 10 / 25, 5 / 25]
+    assert sum(share for _, share in got) == pytest.approx(1.0)
+    # Each pass's mean, weighted by its share, is the mean over the whole batch's tokens.
+    losses = [[0.5] * 3, [1.5] * 7, [2.0] * 1, [0.25] * 9, [3.0] * 5]
+    flat = [v for row in losses for v in row]
+    weighted = 0.0
+    for first, (part, share) in zip((0, 2, 4), got, strict=True):
+        tokens = [v for row in losses[first : first + len(part)] for v in row]
+        weighted += sum(tokens) / len(tokens) * share
+    assert weighted == pytest.approx(sum(flat) / len(flat))
+
+
+def test_the_training_loop_runs_the_micro_batch_passes_and_weighs_each():
+    script = stt_tune._TRAIN_SCRIPT
+    # The loop's own uses of `passes`, which a test cannot run without torch; a run comparing
+    # whole and micro-batched training on whisper-tiny is in the pull request that added them.
+    assert 'for part, share in passes(batch, spec.get("micro_batch_size")):' in script
+    assert "if share is not None:\n                loss = loss * share" in script
+
+
+def test_a_given_dtype_is_recorded_in_the_settings(tmp_path):
+    assert _request(tmp_path, dtype="float32").settings()["dtype"] == "float32"
+    assert "dtype" not in _request(tmp_path).settings()

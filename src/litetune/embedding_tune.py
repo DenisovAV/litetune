@@ -8,15 +8,18 @@ flutter_edge_ai's `EmbeddingModel.createDecider`, which embeds every input with
 SentenceTransformer is kept: `convert` grafts its text tower into Google's
 `.litertlm` (`embedding_convert`).
 
-**The recipe is the measured one, and takes no overrides** (`RECIPE`). It is
+**The recipe is the measured one** (`RECIPE`), and a run without a flag is exactly it.
+`tune`'s `--learning-rate`, `--epochs`, `--batch-size`, `--seed` and (text only)
+`--max-seq-length` set those values of it (`EmbeddingTuneRequest.overrides`), and the
+values a run used are recorded beside the checkpoint. It is
 the one measured (MEASUREMENTS.md, "EmbeddingGemma 2: many labels"), which is
 the graft measurement's (MEASUREMENTS.md, "EmbeddingGemma 2: the graft"): the whole model trained
 with a Linear(768,256)-GELU-Linear(256,K) head on the sentence embedding,
 cross-entropy + Brier, AdamW at 2e-5 (head 1e-3) with no weight decay, batch 8,
 2 epochs, 10% linear warmup then linear decay, seed 0, at most 128 tokens,
 float32, every text prefixed with the sentence-transformers prompt
-`SentenceSimilarity`. The head is discarded. Nothing here is a parameter: this
-is the recipe that was measured, and s2's soft-margin triplet loss
+`SentenceSimilarity`. The head is discarded. The rest of it is not a parameter:
+it is the recipe that was measured, and s2's soft-margin triplet loss
 collapsed (the design, "Training recipe"). float32 on
 every device: float16 is documented to give NaN embeddings (Google's model card
 and Unsloth, as the design cites them), and bfloat16 was not measured.
@@ -65,6 +68,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -316,6 +320,14 @@ class ImageRecipe:
 
 
 IMAGE_RECIPE = ImageRecipe()
+# The largest `--seed`: numpy's RandomState, which the image scripts seed, takes 0 to 2**32 - 1.
+MAX_SEED = 2**32 - 1
+# An image run's tokens are the picture's soft tokens, bounded by --vision-tokens; its recipe has
+# no text token limit for --max-seq-length to set.
+_IMAGE_MAX_SEQ_LENGTH = (
+    "--max-seq-length sets the text recipe's token limit; an image run has none "
+    "(--vision-tokens bounds an image's tokens)"
+)
 # `--tasks`: three epochs. On three questions about one game's frames, two
 # epochs from the base probed below the hand-made fine-tune the recipe comes
 # from, on two of the three, and three epochs matched it (MEASUREMENTS.md,
@@ -637,6 +649,28 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 )
+
+
+def max_seq_length_note(given: int | None) -> str | None:
+    """What a given `--max-seq-length` does to a split `prepare` measured, or None without one.
+
+    `prepare --tokenizer` writes no split holding a row over the recipe's limit
+    (`RECIPE.max_seq_length`), and the training script cuts a longer row at the limit it is
+    given without counting (sentence-transformers' `max_seq_length`), as it does at 128.
+    """
+    if given is None or given == RECIPE.max_seq_length:
+        return None
+    if given < RECIPE.max_seq_length:
+        return (
+            f"--max-seq-length {given} is below the {RECIPE.max_seq_length} tokens prepare "
+            f"measures rows against: a row of {given + 1} to {RECIPE.max_seq_length} tokens, "
+            f"prefix included, is cut at {given} without a count"
+        )
+    return (
+        f"--max-seq-length {given} is above the {RECIPE.max_seq_length} tokens prepare "
+        "measures rows against: a split prepare measured holds no longer row, so it trains as "
+        f"at {RECIPE.max_seq_length}; only rows prepare did not measure can be longer"
+    )
 
 
 def derive_script(source: str, changes: Sequence[tuple[str, str]]) -> str:
@@ -1874,6 +1908,13 @@ class EmbeddingTuneRequest:
     # Image splits only; a text split given it is refused once its rows are read.
     # Mirrored copies are the question's (`Decision.mirror`), not the run's.
     vision_tokens: int | None = None
+    # `tune`'s own flags, each over the recipe's value when given (`overrides`). None is the
+    # recipe's. `max_seq_length` is the text recipe's only: an image run is refused it.
+    learning_rate: float | None = None
+    batch_size: int | None = None
+    epochs: int | None = None
+    seed: int | None = None
+    max_seq_length: int | None = None
 
     def __post_init__(self) -> None:
         # `True == 1` is not in VISION_TOKENS either.
@@ -1882,6 +1923,36 @@ class EmbeddingTuneRequest:
                 f"--vision-tokens {self.vision_tokens}: the image recipe takes one of "
                 f"{', '.join(map(str, VISION_TOKENS))}"
             )
+        for flag, value in (
+            ("--epochs", self.epochs),
+            ("--batch-size", self.batch_size),
+            ("--max-seq-length", self.max_seq_length),
+        ):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise EmbeddingTuneError(f"{flag} must be a positive whole number, got {value!r}")
+        if self.learning_rate is not None:
+            if (
+                isinstance(self.learning_rate, bool)
+                or not isinstance(self.learning_rate, int | float)
+                or not (math.isfinite(self.learning_rate) and self.learning_rate > 0)
+            ):
+                raise EmbeddingTuneError(
+                    f"--learning-rate must be a positive number, got {self.learning_rate!r}"
+                )
+            object.__setattr__(self, "learning_rate", float(self.learning_rate))
+        # numpy's RandomState, which the image scripts seed, takes 0 to 2**32 - 1.
+        if self.seed is not None and (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, int)
+            or not 0 <= self.seed <= MAX_SEED
+        ):
+            raise EmbeddingTuneError(
+                f"--seed must be a whole number from 0 to {MAX_SEED}, got {self.seed!r}"
+            )
+        if self.tasks is not None and self.max_seq_length is not None:
+            raise EmbeddingTuneError(_IMAGE_MAX_SEQ_LENGTH)
         if self.tasks is None and (
             self.data is None or self.heldout is None or self.decision is None
         ):
@@ -1891,6 +1962,12 @@ class EmbeddingTuneRequest:
         ):
             raise EmbeddingTuneError("--tasks cannot be mixed with --data, --heldout or --decision")
         family = family_for(self.model)
+        cap = family.max_input_tokens
+        if self.max_seq_length is not None and cap is not None and self.max_seq_length > cap:
+            raise EmbeddingTuneError(
+                f"--max-seq-length {self.max_seq_length}: {family.model} has positions for "
+                f"{cap} tokens"
+            )
         if self.revision is not None and self.revision != family.revision:
             raise EmbeddingTuneError(
                 f"revision {self.revision!r} is not {family.revision}, the revision the recipe "
@@ -1923,8 +2000,28 @@ class EmbeddingTuneRequest:
 
     @property
     def recipe(self) -> Recipe:
-        """The text recipe this request's model trains with (`recipe_for`)."""
-        return recipe_for(self.family)
+        """The text recipe this request's model trains with (`recipe_for`), with `overrides`."""
+        return replace(recipe_for(self.family), **self.overrides)
+
+    @property
+    def image_recipe(self) -> ImageRecipe:
+        """The image recipe (`MULTITASK_IMAGE_RECIPE` for `--tasks`), with `overrides`."""
+        base = MULTITASK_IMAGE_RECIPE if self.tasks is not None else IMAGE_RECIPE
+        # `max_seq_length` is not the image recipe's: a run given it is refused once its rows
+        # are read, and a report written before that still names the image recipe.
+        return replace(base, **{k: v for k, v in self.overrides.items() if k != "max_seq_length"})
+
+    @property
+    def overrides(self) -> dict[str, Any]:
+        """The recipe values `tune`'s flags gave; nothing when none was given."""
+        given = {
+            "learning_rate": self.learning_rate,
+            "batch_size": self.batch_size,
+            "epochs": self.epochs,
+            "seed": self.seed,
+            "max_seq_length": self.max_seq_length,
+        }
+        return {name: value for name, value in given.items() if value is not None}
 
     @property
     def model_dir(self) -> Path:
@@ -2004,7 +2101,7 @@ class EmbeddingTuneRequest:
             "labels": list(labels),
             "train_rows": str(train_rows),
             "heldout_rows": str(heldout_rows),
-            "recipe": IMAGE_RECIPE.as_dict(),
+            "recipe": self.image_recipe.as_dict(),
             "device": device,
             "model_dir": str(self.model_dir),
             "metrics_out": str(metrics_out),
@@ -2032,7 +2129,7 @@ class EmbeddingTuneRequest:
             "image_text": IMAGE_TOKEN_TEXT,
             "vision_tokens": self.vision_tokens,
             "tasks": [dict(task) for task in tasks],
-            "recipe": MULTITASK_IMAGE_RECIPE.as_dict(),
+            "recipe": self.image_recipe.as_dict(),
             "device": device,
             "model_dir": str(self.model_dir),
             "metrics_out": str(metrics_out),
@@ -2052,11 +2149,7 @@ class EmbeddingTuneRequest:
             "tasks": str(self.tasks) if self.tasks is not None else None,
             "output_dir": str(self.output_dir),
             "timeout_s": self.timeout_s,
-            "recipe": (
-                (MULTITASK_IMAGE_RECIPE if self.tasks is not None else IMAGE_RECIPE)
-                if modality == "image"
-                else self.recipe
-            ).as_dict(),
+            "recipe": (self.image_recipe if modality == "image" else self.recipe).as_dict(),
             "environment": {
                 "name": self.env.name,
                 "identity": self.env.identity,
@@ -2879,6 +2972,8 @@ def _check_request(request: EmbeddingTuneRequest, where: str | None = None) -> _
                 "states the model was trained on. Split them with prepare"
             )
         return _Checked(decision, modality, train, heldout, labels_for(decision, train))
+    if request.max_seq_length is not None:
+        raise EmbeddingTuneError(f"{request.data} is an image split: {_IMAGE_MAX_SEQ_LENGTH}")
     if request.vision_tokens is None:
         raise EmbeddingTuneError(
             f"{request.data} is an image split, and needs --vision-tokens "
@@ -3441,6 +3536,8 @@ def _run_embedding_tune(
     device_reported = result.metrics.get("device")
     if isinstance(device_reported, str):
         _note_unmeasured_device(result, device_reported)
+    if (note := max_seq_length_note(request.max_seq_length)) is not None:
+        result.limitation(note)
     if request.family.exported and not image:
         # sentence-transformers saved the tokenizer cut at the training length; the checkpoint
         # takes the model's own (`embedding_tokenizer`).
@@ -3573,9 +3670,7 @@ def _run_embedding_tune(
         "seconds": record_metrics.get("train_seconds"),
         "device": record_metrics.get("device"),
         "dtype": record_metrics.get("dtype"),
-        "recipe": (
-            (MULTITASK_IMAGE_RECIPE if checked_tasks else IMAGE_RECIPE) if image else request.recipe
-        ).as_dict(),
+        "recipe": (request.image_recipe if image else request.recipe).as_dict(),
     }
     single_record = (
         {}

@@ -70,10 +70,11 @@ String llmsTxt({
     '- Tasks: ${Tasks.tasks}.',
     '- Inputs: ${Tasks.inputs}.',
     // `tune.METHODS`, `tune.DELIVERIES`, `--quantized-base`; the embedding
-    // recipe refuses `--method` (`cli._LLM_ONLY_TUNE_FLAGS`).
+    // recipe refuses `--method` and takes `cli._EMBEDDING_RECIPE_FLAGS`.
     '- Fine-tuning: a language model takes ${Tasks.tuning} '
         '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 and bge-small-en-v1.5 are '
-        'full fine-tunes with a fixed recipe; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
+        'full fine-tunes with a measured recipe whose epochs, learning rate, batch, seed and '
+        '(on text rows) token limit `tune`\'s flags set; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
         'through LeRobot, `--method full` (the default) or `--method lora`, merged; a '
         'Whisper trains LoRA on its encoder and decoder, merged.',
     '- Precisions (`--recipe`): ${Formats.precisions}.',

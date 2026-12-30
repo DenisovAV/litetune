@@ -901,9 +901,11 @@ def _add_tune(sub) -> None:
             f"evidence: a run that scored nine times worse than its base finished cleanly with a "
             f"lower loss. --model {EMBEDDING_MODEL} or {BGE_SMALL_EN_V15.model} trains an "
             "embedding model for a choice "
-            "--decision instead, with none of the LLM flags: on text rows with its measured "
+            "--decision instead: on text rows with its measured "
             f"recipe, on image rows ({EMBEDDING_MODEL}) with a recipe litetune has measured on "
-            "one dataset; "
+            "one dataset; --epochs, --learning-rate, --batch-size, --seed and (text rows "
+            "only) --max-seq-length set those recipes' values, and the other LLM flags are "
+            "refused; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
             "or a local GR00T N1.7 or π0.5 policy directory given as --model, with LeRobot's "
@@ -1009,30 +1011,45 @@ def _add_tune(sub) -> None:
         "--learning-rate",
         type=float,
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
-        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both)",
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both; Whisper: 1e-5 for full, "
+        "1e-3 for lora; an embedding model: 2e-5)",
     )
     tune.add_argument(
         "--epochs",
         type=float,
         help="default 1; a part of an epoch is rounded up to whole optimiser steps "
-        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000)",
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000; Whisper: 5; an embedding model: "
+        "2, whole epochs only, 3 with --tasks)",
     )
     tune.add_argument(
-        "--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64)"
+        "--batch-size",
+        type=int,
+        help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64; Whisper: 16; an embedding model: 8, "
+        "16 on an image split)",
     )
     tune.add_argument(
         "--micro-batch-size",
         type=int,
         help=(
             "examples per forward pass while accumulating one optimiser batch; defaults to "
-            "--batch-size on CPU/CUDA and 1 on MPS"
+            "--batch-size on CPU/CUDA and 1 on MPS (VLA and Whisper: the whole batch; a VLA "
+            "micro-batch divides the batch)"
         ),
     )
-    tune.add_argument("--max-seq-length", type=int, help="default 1024")
+    tune.add_argument(
+        "--max-seq-length",
+        type=int,
+        help=(
+            "default 1024 (an embedding model: 128, text splits only; a VLA or Whisper run "
+            "refuses it and says why)"
+        ),
+    )
     tune.add_argument("--seed", type=int, help="default 0")
     tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64; π0.5: 16)")
     tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64; π0.5: 8)")
-    tune.add_argument("--lora-dropout", type=float, help="default 0.05")
+    tune.add_argument(
+        "--lora-dropout", type=float, help="default 0.05 (a VLA run refuses it and says why)"
+    )
     tune.add_argument(
         "--quantized-base",
         choices=QUANTIZED_BASE_CHOICES,
@@ -1087,7 +1104,8 @@ def _add_tune(sub) -> None:
             "default bfloat16, or float32 when training on Apple's GPU (mps): the dtype the "
             "float reference loads at; only that default has had a guarded MPS training run, "
             "and neither dtype has an MPS quality result. The report records what was declared "
-            "and what the run trained in"
+            "and what the run trained in. GR00T and π0.5: float32 or bfloat16, default the "
+            "policy's; Whisper and an embedding model: float32 only"
         ),
     )
     tune.add_argument("--attn-implementation", help="default eager")
@@ -2416,8 +2434,9 @@ def summarise_prepare(result: PrepareResult) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-# The `tune` flags only the LLM recipe reads, by `argparse` dest, with how they
-# are typed. Each is None (False for the switch) unless it was given.
+# The `tune` flags of the LLM recipe, by `argparse` dest; an embedding run reads
+# `_EMBEDDING_RECIPE_FLAGS` of them and refuses the rest. Each is None (False
+# for the switch) unless it was given.
 _LLM_ONLY_TUNE_FLAGS = (
     ("method", "--method"),
     ("prompt_mode", "--prompt-mode"),
@@ -2437,6 +2456,19 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
 )
+
+
+def _given(value: object) -> bool:
+    """Whether a flag was given: None, or False for a switch, is not; a given 0 is.
+
+    `0 in (None, False)` is true, so that test let `--lora-rank 0` through unread.
+    """
+    return value is not None and value is not False
+
+
+# The flags above that an embedding run reads, over its recipe's values
+# (`EmbeddingTuneRequest.overrides`); the rest of them it refuses by name.
+_EMBEDDING_RECIPE_FLAGS = ("learning_rate", "epochs", "batch_size", "seed", "max_seq_length")
 
 # The flags above that configure a LoRA adapter, which `--method full` refuses.
 _LORA_ONLY_TUNE_FLAGS = (
@@ -2599,11 +2631,14 @@ def summarise_tune(result: TuneResult) -> list[str]:
 
 
 def _tune_embedding(args: argparse.Namespace) -> int:
-    """`tune --model <an embedding model>`: the measured embedding recipe, nothing else.
+    """`tune --model <an embedding model>`: the measured embedding recipe.
 
-    Every LLM flag that was given is refused by name rather than ignored: the
-    recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
-    silently changed nothing reads as one that took effect.
+    Without a flag the run is the recipe as measured (`embedding_tune.RECIPE`,
+    the image ones for an image split). `--learning-rate`, `--epochs`,
+    `--batch-size`, `--seed` and `--max-seq-length` set the recipe's own values
+    (`_EMBEDDING_RECIPE_FLAGS`); every other LLM flag that was given is refused
+    by name rather than ignored, as a flag that silently changed nothing reads
+    as one that took effect.
     """
     if args.resume:
         # Refused by name rather than folded into the list below: it is not a
@@ -2613,13 +2648,19 @@ def _tune_embedding(args: argparse.Namespace) -> int:
             "there is nothing to resume; run it again without the flag to start from the beginning"
         )
     given = [
-        flag for name, flag in _LLM_ONLY_TUNE_FLAGS if getattr(args, name) not in (None, False)
+        flag
+        for name, flag in _LLM_ONLY_TUNE_FLAGS
+        if name not in _EMBEDDING_RECIPE_FLAGS and _given(getattr(args, name))
     ]
     if given:
         raise EmbeddingTuneError(
             f"{', '.join(given)}: --model {args.model} trains with the measured embedding "
-            "recipe (full fine-tune with a classifier head, lr 2e-5, batch 8, 2 epochs, at most "
-            "128 tokens, seed 0, float32), which these flags do not apply to"
+            "recipe (full fine-tune with a classifier head), which these flags do not apply to; "
+            "--learning-rate, --epochs, --batch-size, --seed and --max-seq-length set its values"
+        )
+    if args.epochs is not None and not (math.isfinite(args.epochs) and args.epochs.is_integer()):
+        raise EmbeddingTuneError(
+            f"--epochs {args.epochs:g}: an embedding run trains whole epochs; pass a whole number"
         )
     if args.dtype not in (None, "float32"):
         raise EmbeddingTuneError(
@@ -2666,6 +2707,11 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         timeout_s=args.timeout_s if args.timeout_s is not None else TuneRequest.timeout_s,
         auto_provision=not args.no_provision,
         vision_tokens=args.vision_tokens,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        epochs=int(args.epochs) if args.epochs is not None else None,
+        seed=args.seed,
+        max_seq_length=args.max_seq_length,
     )
     result = run_embedding_tune(request, events=events)
     if result.run_id is not None:
@@ -2682,19 +2728,21 @@ def _tune_embedding(args: argparse.Namespace) -> int:
 def _tune_vla(args: argparse.Namespace) -> int:
     """`tune --data <VLA split.json>`: a LeRobot policy trained with `lerobot-train` (`vla_tune`).
 
-    Chosen by the split prepare wrote, not by a flag. Every LLM flag that was given is
-    refused by name rather than ignored.
+    Chosen by the split prepare wrote, not by a flag. Every LLM flag this path does not read
+    that was given is refused by name rather than ignored; a recipe flag LeRobot gives it no way
+    to set (`vla_tune.UNSET_RECIPE_FLAGS`), with the reason.
     """
     from litetune import vla_tune
 
-    given = [
-        flag for name, flag in vla_tune.LLM_ONLY_FLAGS if getattr(args, name) not in (None, False)
-    ]
+    given = [flag for name, flag in vla_tune.LLM_ONLY_FLAGS if _given(getattr(args, name))]
     if given:
         raise vla_tune.VlaTuneError(
             f"{', '.join(given)}: --data is a VLA split, which trains a LeRobot policy; "
             "these flags apply to the LLM path only"
         )
+    for name, flag, why in vla_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name)):
+            raise vla_tune.VlaTuneError(f"{flag}: a VLA run cannot set it: {why}")
     request = vla_tune.VlaTuneRequest(
         model=args.model,
         data=args.data,
@@ -2704,8 +2752,10 @@ def _tune_vla(args: argparse.Namespace) -> int:
         lora_alpha=args.lora_alpha,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         seed=args.seed,
+        dtype=args.dtype,
         revision=args.revision,
         timeout_s=args.timeout_s if args.timeout_s is not None else vla_tune.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,
@@ -2727,20 +2777,20 @@ def _tune_stt(args: argparse.Namespace) -> int:
     """`tune --data <speech split.json>`: a Whisper checkpoint trained and merged (`stt_tune`).
 
     Chosen by the split prepare wrote, not by a flag. Every flag this path does not read is
-    refused by name rather than ignored.
+    refused by name rather than ignored; `--max-seq-length` with the reason
+    (`stt_tune.UNSET_RECIPE_FLAGS`).
     """
     from litetune import stt_tune
 
-    given = [
-        flag
-        for name, flag in stt_tune.OTHER_FLAGS
-        if getattr(args, name, None) not in (None, False)
-    ]
+    given = [flag for name, flag in stt_tune.OTHER_FLAGS if _given(getattr(args, name, None))]
     if given:
         raise stt_tune.SttTuneError(
             f"{', '.join(given)}: --data is a speech split, which trains a Whisper checkpoint; "
             "these flags apply to the LLM path only"
         )
+    for name, flag, why in stt_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name, None)):
+            raise stt_tune.SttTuneError(f"{flag}: a Whisper run has no value to set: {why}")
     request = stt_tune.SttTuneRequest(
         model=args.model,
         data=args.data,
@@ -2748,10 +2798,13 @@ def _tune_stt(args: argparse.Namespace) -> int:
         method=args.method or stt_tune.DEFAULT_METHOD,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         seed=args.seed,
+        dtype=args.dtype,
         revision=args.revision,
         timeout_s=args.timeout_s if args.timeout_s is not None else stt_tune.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,

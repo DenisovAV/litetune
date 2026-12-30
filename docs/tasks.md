@@ -37,8 +37,11 @@ train, and `--delivery` says what ships.
   `convert litertlm --lora-slots`. Which families take one, with which projections,
   and which tasks: [LoRA files on one base](formats.md#lora-files-on-one-base).
 
-An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, trains with a fixed recipe of its
-own and refuses `--method`
+An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, is a full fine-tune with a measured
+recipe of its own (2 epochs, learning rate 2e-5, batch 8, at most 128 tokens, seed 0; on an image
+split batch 16, and 3 epochs with `--tasks`). `--epochs` (whole epochs), `--learning-rate`,
+`--batch-size`, `--seed` and, on a text split, `--max-seq-length` set those values; it refuses
+`--method`
 ([Decisions on an embedding model](#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 A robot policy trains through LeRobot: full, the default, or `--method lora`, merged
 ([Robot actions](#robot-actions-a-vla-policy)).
@@ -751,10 +754,15 @@ Before you start:
   trained with the language the base checkpoint detects on them (the most common answer). The
   tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
   all training rows; `verify` decodes held-out rows without a language with it.
-- **What `tune` does by default.** LoRA rank 32, alpha 64, on every attention and MLP projection
-  of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0; `--method full`
-  trains every weight at 1e-5. The loss is taken on the transcript and the end token, the
-  prompt being what the app writes. `--batch-size` lowers the memory a run needs.
+- **What `tune` does by default.** LoRA rank 32, alpha 64, dropout 0.05, on every attention and
+  MLP projection of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0;
+  `--method full` trains every weight at 1e-5. `--lora-rank`, `--lora-alpha`, `--lora-dropout`,
+  `--learning-rate`, `--batch-size`, `--epochs` and `--seed` set those values. The loss is taken on the transcript and the end token, the
+  prompt being what the app writes. `--batch-size` lowers the memory a run needs, and so does
+  `--micro-batch-size`, which keeps the batch: each pass of that many clips counts by its share of
+  the batch's transcript tokens, so a step's gradient is the whole batch's. `--dtype float32` is
+  the dtype it trains in; `--max-seq-length` is refused, because the 128 tokens the app decodes
+  bound a transcript.
 - **What `tune` writes.** `tuned/model/` is a plain Hugging Face Whisper checkpoint (weights,
   config, tokenizer, feature extractor), read back and compared tensor by tensor before it is
   moved into place; `tuned/litetune.json` records the run and `tuned/tune.json` is the report.
@@ -849,6 +857,15 @@ Before you start:
 - **How long `tune` runs.** A SmolVLA policy by default for 20,000 steps at batch 64;
   `--epochs` sets the steps instead, as `ceil(epochs × training frames / batch)`. The run stops at `--timeout-s`, 86,400
   seconds (24 h) by default. It chooses CUDA, then MPS, then the CPU.
+- **The recipe flags.** `--learning-rate`, `--batch-size`, `--seed`, and with `--method lora`
+  `--lora-rank` and `--lora-alpha`, set LeRobot's values. `--micro-batch-size`, a divisor of the
+  batch, splits it: LeRobot accumulates the gradient over batch ÷ micro-batch passes, and litetune
+  counts LeRobot's steps, its warmup and its decay in micro-batches, so each update sees a batch
+  of frames on the same schedule. `--dtype float32` or `--dtype bfloat16` sets a GR00T or
+  π0.5 policy's dtype; SmolVLA's modeling reads none. `--max-seq-length` and `--lora-dropout` are
+  refused with the reason: LeRobot 0.7.1 trains SmolVLA and π0.5 at the tokenizer width saved
+  with the base and GR00T has no token limit, and its LoRA settings have no dropout. A LoRA run
+  in bfloat16 is merged in float32.
 - **What `tune` writes.** `tuned/policy/` is a plain LeRobot policy directory (`config.json`,
   `model.safetensors` and the pre- and post-processor files), loaded back with
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
