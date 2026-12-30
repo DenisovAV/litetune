@@ -1032,18 +1032,24 @@ def _add_tune(sub) -> None:
         type=int,
         help=(
             "examples per forward pass while accumulating one optimiser batch; defaults to "
-            "--batch-size on CPU/CUDA and 1 on MPS"
+            "--batch-size on CPU/CUDA and 1 on MPS (VLA and Whisper: the whole batch; a VLA "
+            "micro-batch divides the batch)"
         ),
     )
     tune.add_argument(
         "--max-seq-length",
         type=int,
-        help="default 1024 (an embedding model: 128, text splits only)",
+        help=(
+            "default 1024 (an embedding model: 128, text splits only; a VLA or Whisper run "
+            "refuses it and says why)"
+        ),
     )
     tune.add_argument("--seed", type=int, help="default 0")
     tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64; π0.5: 16)")
     tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64; π0.5: 8)")
-    tune.add_argument("--lora-dropout", type=float, help="default 0.05")
+    tune.add_argument(
+        "--lora-dropout", type=float, help="default 0.05 (a VLA run refuses it and says why)"
+    )
     tune.add_argument(
         "--quantized-base",
         choices=QUANTIZED_BASE_CHOICES,
@@ -1098,7 +1104,8 @@ def _add_tune(sub) -> None:
             "default bfloat16, or float32 when training on Apple's GPU (mps): the dtype the "
             "float reference loads at; only that default has had a guarded MPS training run, "
             "and neither dtype has an MPS quality result. The report records what was declared "
-            "and what the run trained in"
+            "and what the run trained in. GR00T and π0.5: float32 or bfloat16, default the "
+            "policy's; Whisper and an embedding model: float32 only"
         ),
     )
     tune.add_argument("--attn-implementation", help="default eager")
@@ -2721,8 +2728,9 @@ def _tune_embedding(args: argparse.Namespace) -> int:
 def _tune_vla(args: argparse.Namespace) -> int:
     """`tune --data <VLA split.json>`: a LeRobot policy trained with `lerobot-train` (`vla_tune`).
 
-    Chosen by the split prepare wrote, not by a flag. Every LLM flag that was given is
-    refused by name rather than ignored.
+    Chosen by the split prepare wrote, not by a flag. Every LLM flag this path does not read
+    that was given is refused by name rather than ignored; a recipe flag LeRobot gives it no way
+    to set (`vla_tune.UNSET_RECIPE_FLAGS`), with the reason.
     """
     from litetune import vla_tune
 
@@ -2732,6 +2740,9 @@ def _tune_vla(args: argparse.Namespace) -> int:
             f"{', '.join(given)}: --data is a VLA split, which trains a LeRobot policy; "
             "these flags apply to the LLM path only"
         )
+    for name, flag, why in vla_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name)):
+            raise vla_tune.VlaTuneError(f"{flag}: a VLA run cannot set it: {why}")
     request = vla_tune.VlaTuneRequest(
         model=args.model,
         data=args.data,
@@ -2741,8 +2752,10 @@ def _tune_vla(args: argparse.Namespace) -> int:
         lora_alpha=args.lora_alpha,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         seed=args.seed,
+        dtype=args.dtype,
         revision=args.revision,
         timeout_s=args.timeout_s if args.timeout_s is not None else vla_tune.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,
@@ -2764,7 +2777,8 @@ def _tune_stt(args: argparse.Namespace) -> int:
     """`tune --data <speech split.json>`: a Whisper checkpoint trained and merged (`stt_tune`).
 
     Chosen by the split prepare wrote, not by a flag. Every flag this path does not read is
-    refused by name rather than ignored.
+    refused by name rather than ignored; `--max-seq-length` with the reason
+    (`stt_tune.UNSET_RECIPE_FLAGS`).
     """
     from litetune import stt_tune
 
@@ -2774,6 +2788,9 @@ def _tune_stt(args: argparse.Namespace) -> int:
             f"{', '.join(given)}: --data is a speech split, which trains a Whisper checkpoint; "
             "these flags apply to the LLM path only"
         )
+    for name, flag, why in stt_tune.UNSET_RECIPE_FLAGS:
+        if _given(getattr(args, name, None)):
+            raise stt_tune.SttTuneError(f"{flag}: a Whisper run has no value to set: {why}")
     request = stt_tune.SttTuneRequest(
         model=args.model,
         data=args.data,
@@ -2784,8 +2801,10 @@ def _tune_stt(args: argparse.Namespace) -> int:
         lora_dropout=args.lora_dropout,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
+        micro_batch_size=args.micro_batch_size,
         epochs=args.epochs,
         seed=args.seed,
+        dtype=args.dtype,
         revision=args.revision,
         timeout_s=args.timeout_s if args.timeout_s is not None else stt_tune.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,

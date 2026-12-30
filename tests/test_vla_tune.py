@@ -47,6 +47,7 @@ from litetune.vla_tune import (
     NOT_VERIFIED,
     POLICY_CHECK,
     REFUSED_EXIT,
+    UNSET_RECIPE_FLAGS,
     VlaTuneError,
     VlaTuneRequest,
     plan_run,
@@ -1070,8 +1071,10 @@ VLA_FLAGS = {
     "lora_alpha",
     "learning_rate",
     "batch_size",
+    "micro_batch_size",
     "epochs",
     "seed",
+    "dtype",
     "revision",
     "timeout_s",
     "no_provision",
@@ -1087,14 +1090,14 @@ def _tune_dests() -> dict[str, argparse.Action]:
 
 def test_every_tune_flag_is_either_read_or_refused_by_name():
     dests = _tune_dests()
-    refused = {dest for dest, _ in LLM_ONLY_FLAGS}
+    refused = {dest for dest, _ in LLM_ONLY_FLAGS} | {d for d, _, _ in UNSET_RECIPE_FLAGS}
     assert refused.isdisjoint(VLA_FLAGS)
     assert set(dests) == refused | VLA_FLAGS
 
 
 def test_each_refused_flag_is_named_as_typed_and_defaults_to_not_given():
     dests = _tune_dests()
-    for dest, flag in LLM_ONLY_FLAGS:
+    for dest, flag in [*LLM_ONLY_FLAGS, *((d, f) for d, f, _ in UNSET_RECIPE_FLAGS)]:
         assert flag in dests[dest].option_strings, dest
         assert dests[dest].default in (None, False), dest
 
@@ -1768,3 +1771,222 @@ def test_a_relative_local_base_is_recorded_absolute(toolchain, split, tmp_path, 
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
     record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
     assert record["base_model"] == str(base.resolve())
+
+
+# ---------------------------------------------------------------------------
+# The recipe flags LeRobot takes: --micro-batch-size and --dtype, and the two it cannot set
+# ---------------------------------------------------------------------------
+
+
+def _policy(tmp_path: Path, kind: str, **config: Any) -> Path:
+    policy = tmp_path / f"base-{kind}"
+    policy.mkdir(exist_ok=True)
+    (policy / "config.json").write_text(json.dumps({"type": kind, **config}), encoding="utf-8")
+    return policy
+
+
+@pytest.mark.parametrize("kind", ["smolvla", "groot", "pi05"])
+def test_without_the_new_flags_the_request_and_argv_are_unchanged(split, tmp_path, kind):
+    model = "lerobot/smolvla_base" if kind == "smolvla" else str(_policy(tmp_path, kind))
+    request = _request(split, tmp_path, model=model)
+    assert (request.micro_batch_size, request.dtype, request.accumulation) == (None, None, 1)
+    out = request.as_dict()
+    assert not {"micro_batch_size", "gradient_accumulation_steps", "dtype"} & set(out)
+    argv = train_argv(request, read_split(split), steps=40, device="cpu")
+    assert not [a for a in argv if a.startswith(("--accelerator.", "--policy.dtype"))]
+    assert "--batch_size=" + str(request.batch) in argv and "--steps=40" in argv
+
+
+def test_a_micro_batch_accumulates_and_counts_lerobots_steps_in_micro_batches(split, tmp_path):
+    request = _request(split, tmp_path, batch_size=64, micro_batch_size=16)
+    assert request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=1016, device="cuda")
+    plain = train_argv(
+        _request(split, tmp_path, batch_size=64), read_split(split), steps=1016, device="cuda"
+    )
+    changed = {a for a in argv} ^ {a for a in plain}
+    assert changed == {
+        "--accelerator.gradient_accumulation.steps=4",
+        "--batch_size=16",
+        "--batch_size=64",
+        "--steps=4064",
+        "--steps=1016",
+        "--log_freq=800",
+        "--log_freq=200",
+        "--save_freq=4064",
+        "--save_freq=1016",
+    }
+    # The plan is in optimiser steps, as before: the same frames per update.
+    assert (
+        plan_run(request, TRAIN_FRAMES).steps
+        == plan_run(_request(split, tmp_path, batch_size=64), TRAIN_FRAMES).steps
+    )
+    out = request.as_dict()
+    assert (out["batch_size"], out["micro_batch_size"], out["gradient_accumulation_steps"]) == (
+        64,
+        16,
+        4,
+    )
+
+
+def test_a_groot_micro_batch_scales_max_steps(split, tmp_path):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, "groot")), micro_batch_size=8)
+    assert request.batch == 32 and request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=100, device="cuda")
+    assert _flag(argv, "policy.max_steps") == "400"
+    assert _flag(argv, "steps") == "400" and _flag(argv, "batch_size") == "8"
+
+
+def test_a_pi05_micro_batch_scales_its_warmup_and_decay(split, tmp_path):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, "pi05")), micro_batch_size=16)
+    assert request.batch == 64 and request.accumulation == 4
+    argv = train_argv(request, read_split(split), steps=100, device="cuda")
+    assert _flag(argv, "policy.scheduler_warmup_steps") == "4000"
+    assert _flag(argv, "policy.scheduler_decay_steps") == "120000"
+    long = train_argv(request, read_split(split), steps=40000, device="cuda")
+    assert _flag(long, "policy.scheduler_decay_steps") == "160000"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"batch_size": 64, "micro_batch_size": 24}, "a divisor of the batch"),
+        ({"batch_size": 8, "micro_batch_size": 16}, "a divisor of the batch"),
+        ({"micro_batch_size": 0}, "--micro-batch-size must be a positive integer"),
+        ({"micro_batch_size": True}, "--micro-batch-size must be a positive integer"),
+    ],
+)
+def test_a_micro_batch_that_does_not_split_the_batch_is_refused(split, tmp_path, kwargs, said):
+    with pytest.raises(VlaTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+@pytest.mark.parametrize("kind", ["groot", "pi05"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_a_dtype_reaches_lerobot_for_groot_and_pi05(split, tmp_path, kind, dtype):
+    request = _request(split, tmp_path, model=str(_policy(tmp_path, kind)), dtype=dtype)
+    argv = train_argv(request, read_split(split), steps=10, device="cuda")
+    assert _flag(argv, "policy.dtype") == dtype
+    assert request.as_dict()["dtype"] == dtype
+
+
+def test_a_dtype_is_refused_for_smolvla_and_float16_for_every_policy(split, tmp_path):
+    with pytest.raises(VlaTuneError, match="SmolVLAConfig has no dtype field"):
+        _request(split, tmp_path, dtype="float32")
+    with pytest.raises(VlaTuneError, match="one of bfloat16, float32"):
+        _request(split, tmp_path, model=str(_policy(tmp_path, "pi05")), dtype="float16")
+
+
+def test_a_micro_batch_and_dtype_reach_the_spec_and_the_record(toolchain, split, tmp_path):
+    request = _request(
+        split,
+        tmp_path,
+        model=str(_policy(tmp_path, "groot")),
+        micro_batch_size=16,
+        dtype="bfloat16",
+        epochs=2.0,
+    )
+    toolchain.saved_config = toolchain.saved_config | {"type": "groot"}
+    toolchain.result_overrides = {"policy_type": "groot"}
+    result = run_vla_tune(request)
+    spec = toolchain.specs[0]
+    assert spec["accumulation"] == 2
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert "--policy.dtype=bfloat16" in spec["train_argv"]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert (record["micro_batch_size"], record["gradient_accumulation_steps"]) == (16, 2)
+    assert record["dtype"] == "bfloat16"
+    assert result.as_dict()["request"]["micro_batch_size"] == 16
+
+
+def test_the_checkpoint_check_counts_micro_batches(toolchain, split, tmp_path):
+    result = run_vla_tune(_request(split, tmp_path, epochs=2.0, micro_batch_size=32))
+    assert result.outcome is Outcome.PASSED, result.checks.as_dict()
+    assert toolchain.specs[0]["accumulation"] == 2
+    assert "--steps=64" in toolchain.specs[0]["train_argv"]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert (record["steps"], record["batch_size"], record["micro_batch_size"]) == (32, 64, 32)
+    # A checkpoint at the optimiser steps alone is short of the micro-batches planned.
+    toolchain.result_overrides = {"checkpoint_step": 32}
+    again = run_vla_tune(_request(split, tmp_path / "again", epochs=2.0, micro_batch_size=32))
+    assert _check(again, TRAINING_CHECK).outcome is Outcome.FAILED
+
+
+def test_a_run_without_a_micro_batch_gives_the_script_no_accumulation(toolchain, split, tmp_path):
+    assert run_vla_tune(_request(split, tmp_path)).outcome is Outcome.PASSED
+    assert "accumulation" not in toolchain.specs[0]
+    record = json.loads((tmp_path / "tuned" / "litetune.json").read_text(encoding="utf-8"))
+    assert not {"micro_batch_size", "gradient_accumulation_steps", "dtype"} & set(record)
+
+
+def test_smolvlas_schedule_is_scaled_from_the_bases_config(script):
+    scaled = script["scaled_schedule_argv"]
+    assert scaled({"scheduler_warmup_steps": 500, "scheduler_decay_steps": 9000}, 1) == []
+    assert scaled({"scheduler_warmup_steps": 500, "scheduler_decay_steps": 9000}, 3) == [
+        "--policy.scheduler_warmup_steps=1500",
+        "--policy.scheduler_decay_steps=27000",
+    ]
+    # SmolVLAConfig's own values for a config.json naming neither.
+    assert scaled({}, 2) == [
+        "--policy.scheduler_warmup_steps=2000",
+        "--policy.scheduler_decay_steps=60000",
+    ]
+    for bad in (True, "1000", -1, 1.5):
+        with pytest.raises(ValueError, match="not a step count"):
+            scaled({"scheduler_warmup_steps": bad}, 2)
+
+
+def test_the_scripts_smolvla_schedule_is_vla_tunes(script):
+    from litetune.vla_tune import SMOLVLA_DECAY_STEPS, SMOLVLA_WARMUP_STEPS
+
+    assert dict(script["SMOLVLA_SCHEDULE"]) == {
+        "scheduler_warmup_steps": SMOLVLA_WARMUP_STEPS,
+        "scheduler_decay_steps": SMOLVLA_DECAY_STEPS,
+    }
+
+
+@pytest.fixture
+def vla_dispatched(monkeypatch):
+    from litetune import vla_tune
+
+    seen: list[VlaTuneRequest] = []
+
+    def fake(request, events=None):
+        from litetune.checks import CheckSet
+        from litetune.vla_tune import VlaTuneResult
+
+        seen.append(request)
+        return VlaTuneResult(request=request, checks=CheckSet(name="train"))
+
+    monkeypatch.setattr(vla_tune, "run_vla_tune", fake)
+    return seen
+
+
+def _cli(split: Path, tmp_path: Path, *extra: str) -> int:
+    from litetune.cli import main
+
+    return main(["tune", "--data", str(split), "--output-dir", str(tmp_path / "t"), *extra])
+
+
+def test_the_cli_passes_micro_batch_and_dtype_to_the_request(vla_dispatched, split, tmp_path):
+    model = str(_policy(tmp_path, "pi05"))
+    _cli(split, tmp_path, "--model", model, "--micro-batch-size", "8", "--dtype", "bfloat16")
+    (request,) = vla_dispatched
+    assert (request.micro_batch_size, request.dtype, request.accumulation) == (8, "bfloat16", 8)
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "said"),
+    [
+        ("--max-seq-length", "64", "policy_preprocessor.json"),
+        ("--lora-dropout", "0.1", "PeftConfig has no dropout field"),
+        ("--lora-dropout", "0", "PeftConfig has no dropout field"),
+    ],
+)
+def test_the_cli_refuses_a_recipe_flag_lerobot_cannot_set_with_why(
+    vla_dispatched, split, tmp_path, capsys, flag, value, said
+):
+    assert _cli(split, tmp_path, "--model", "lerobot/smolvla_base", flag, value) != 0
+    assert vla_dispatched == []
+    err = capsys.readouterr().err
+    assert flag in err and said in err

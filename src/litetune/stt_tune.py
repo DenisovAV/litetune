@@ -100,15 +100,26 @@ OTHER_FLAGS: Final[tuple[tuple[str, str], ...]] = (
     ("heldout", "--heldout"),
     ("tasks", "--tasks"),
     ("vision_tokens", "--vision-tokens"),
-    ("micro_batch_size", "--micro-batch-size"),
-    ("max_seq_length", "--max-seq-length"),
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
     ("delivery", "--delivery"),
     ("attn_implementation", "--attn-implementation"),
-    ("dtype", "--dtype"),
     ("resume", "--resume"),
 )
+
+# The LLM recipe flag this path has no value for, with why; refused with the reason.
+UNSET_RECIPE_FLAGS: Final[tuple[tuple[str, str, str], ...]] = (
+    (
+        "max_seq_length",
+        "--max-seq-length",
+        f"the app decodes at most {stt_dataset.MAX_TOKENS} tokens, the prompt and the end token "
+        "included, and the run refuses a longer transcript by its row; the recipe has no token "
+        "limit of its own to set",
+    ),
+)
+
+# The one dtype the Whisper script trains in (`torch.float32` where it loads the base).
+TRAIN_DTYPE: Final = "float32"
 
 
 class SttTuneError(SttError):
@@ -132,8 +143,12 @@ class SttTuneRequest:
     lora_dropout: float | None = None
     learning_rate: float | None = None
     batch_size: int | None = None
+    # Clips per forward pass; a batch is accumulated over passes of this many. None: one pass.
+    micro_batch_size: int | None = None
     epochs: float | None = None
     seed: int | None = None
+    # Read to be refused unless it is TRAIN_DTYPE, the only dtype the script trains in.
+    dtype: str | None = None
     revision: str | None = None
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
@@ -164,9 +179,21 @@ class SttTuneRequest:
             ("--lora-rank", self.lora_rank),
             ("--lora-alpha", self.lora_alpha),
             ("--batch-size", self.batch_size),
+            ("--micro-batch-size", self.micro_batch_size),
         ):
             if value is not None and (isinstance(value, bool) or value < 1):
                 raise SttTuneError(f"{flag} must be a positive integer, got {value!r}")
+        batch = self.batch_size or DEFAULT_BATCH_SIZE
+        if self.micro_batch_size is not None and self.micro_batch_size > batch:
+            raise SttTuneError(
+                f"--micro-batch-size {self.micro_batch_size}: more than the batch of {batch} "
+                "clips it splits"
+            )
+        if self.dtype is not None and self.dtype != TRAIN_DTYPE:
+            raise SttTuneError(
+                f"--dtype {self.dtype}: the Whisper recipe trains in {TRAIN_DTYPE} on every "
+                f"device; pass --dtype {TRAIN_DTYPE} or leave it out"
+            )
         for flag, number in (("--learning-rate", self.learning_rate), ("--epochs", self.epochs)):
             if number is not None and not (math.isfinite(number) and number > 0):
                 raise SttTuneError(f"{flag} must be a positive number, got {number!r}")
@@ -228,6 +255,12 @@ class SttTuneRequest:
                 else None
             ),
             "lora_targets": list(LORA_TARGETS) if lora else None,
+            # Only when given, so a run without it records and trains as before.
+            **(
+                {"micro_batch_size": self.micro_batch_size}
+                if self.micro_batch_size is not None
+                else {}
+            ),
         }
 
 
@@ -339,6 +372,19 @@ def label_slice(prompt_len, sequence_len):
     # token i + 1: the transcript and the end token, sequence[prompt_len:], are the labels of
     # positions prompt_len - 1 to sequence_len - 2.
     return slice(prompt_len - 1, sequence_len - 1)
+
+
+def passes(batch, micro):
+    # The batch's forward passes, each with what its mean loss is weighted by. The loss is the
+    # mean over the batch's labelled tokens (the transcript and the end token of each row), so a
+    # pass over part of the batch counts by its share of them, and the gradients the passes add
+    # up are the whole batch's. One pass over the whole batch, without a micro-batch: weight None.
+    if not micro or micro >= len(batch):
+        return [(batch, None)]
+    labelled = sum(len(y) - len(prompt) for _, prompt, y in batch)
+    parts = [batch[first:first + micro] for first in range(0, len(batch), micro)]
+    return [(part, sum(len(y) - len(prompt) for _, prompt, y in part) / labelled)
+            for part in parts]
 
 
 def main():
@@ -460,20 +506,25 @@ def main():
             order = list(range(len(data)))
             shuffler.shuffle(order)
         batch = [data[order.pop()] for _ in range(min(bs, len(order)))]
-        x = features([r for r, _, _ in batch])
-        width = max(len(y) for _, _, y in batch) - 1
-        inp = torch.full((len(batch), width), end, dtype=torch.long)
-        lab = torch.full((len(batch), width), -100, dtype=torch.long)
-        for j, (_, prompt, y) in enumerate(batch):
-            inp[j, : len(y) - 1] = torch.tensor(y[:-1])
-            lab[j, label_slice(len(prompt), len(y))] = torch.tensor(y[len(prompt):])
-        loss = model(input_features=x, decoder_input_ids=inp.to(device), labels=lab.to(device)).loss
-        value = float(loss.item())
-        if not math.isfinite(value):
-            out.update(failed="the loss is %r at step %d" % (value, step + 1))
-            write(result_path, out)
-            sys.exit(1)
-        loss.backward()
+        value = 0.0
+        for part, share in passes(batch, spec.get("micro_batch_size")):
+            x = features([r for r, _, _ in part])
+            width = max(len(y) for _, _, y in part) - 1
+            inp = torch.full((len(part), width), end, dtype=torch.long)
+            lab = torch.full((len(part), width), -100, dtype=torch.long)
+            for j, (_, prompt, y) in enumerate(part):
+                inp[j, : len(y) - 1] = torch.tensor(y[:-1])
+                lab[j, label_slice(len(prompt), len(y))] = torch.tensor(y[len(prompt):])
+            loss = model(input_features=x, decoder_input_ids=inp.to(device),
+                         labels=lab.to(device)).loss
+            if share is not None:
+                loss = loss * share
+            value += float(loss.item())
+            if not math.isfinite(value):
+                out.update(failed="the loss is %r at step %d" % (value, step + 1))
+                write(result_path, out)
+                sys.exit(1)
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step(); sched.step(); opt.zero_grad()
         step += 1
@@ -695,6 +746,11 @@ def _run(
         "learning_rate": settings["learning_rate"],
         "warmup_steps": settings["warmup_steps"],
         "batch_size": settings["batch_size"],
+        **(
+            {"micro_batch_size": settings["micro_batch_size"]}
+            if "micro_batch_size" in settings
+            else {}
+        ),
         "steps": result.steps,
         "detect_clips": DETECT_CLIPS,
         "train": [

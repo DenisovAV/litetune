@@ -1872,3 +1872,44 @@ def test_tune_in_an_environment_that_is_not_ready_trains_nothing(toolchain, tmp_
     check = next(c for c in result.checks.checks if c.name == stt_tune.ENV_CHECK)
     assert check.outcome is Outcome.UNCHECKED
     assert len(toolchain.specs) == before
+
+
+def test_tune_on_a_speech_split_takes_micro_batch_and_dtype_float32(toolchain, tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained
+    argv = [
+        "tune",
+        "--model",
+        "openai/whisper-tiny",
+        "--data",
+        str(tmp_path / "prep" / "split.json"),
+    ]
+    out = ["--output-dir", str(tmp_path / "t")]
+    assert main([*argv, *out, "--micro-batch-size", "4", "--dtype", "float32"]) == 0
+    spec = toolchain.specs[-1][1]
+    assert (spec["micro_batch_size"], spec["steps"]) == (4, 10)
+
+
+@pytest.mark.parametrize(
+    ("extra", "said"),
+    [
+        (["--max-seq-length", "128"], "the app decodes at most 128 tokens"),
+        (["--max-seq-length", "0"], "the app decodes at most 128 tokens"),
+        (["--dtype", "bfloat16"], "trains in float32"),
+    ],
+)
+def test_tune_on_a_speech_split_refuses_a_recipe_value_it_does_not_have(
+    toolchain, tmp_path, capsys, extra, said
+):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained
+    argv = [
+        "tune",
+        "--model",
+        "openai/whisper-tiny",
+        "--data",
+        str(tmp_path / "prep" / "split.json"),
+    ]
+    assert main([*argv, "--output-dir", str(tmp_path / "t"), *extra]) != 0
+    err = capsys.readouterr().err
+    assert extra[0] in err and said in err

@@ -176,6 +176,14 @@ DEFAULT_SEED = 0
 DEFAULT_LORA_RANK = 64
 DEFAULT_LORA_ALPHA = 64
 DEFAULT_LEARNING_RATE = {"full": 1e-4, "lora": 1e-3}
+# SmolVLAConfig's scheduler_warmup_steps and scheduler_decay_steps (lerobot 0.7.1
+# `policies/smolvla/configuration_smolvla.py:81-82`), for a base whose config.json names neither.
+SMOLVLA_WARMUP_STEPS = 1_000
+SMOLVLA_DECAY_STEPS = 30_000
+# The dtypes `--policy.dtype` takes: GrootConfig and PI05Config refuse any other (lerobot 0.7.1
+# `configuration_groot.py:452-453`, `configuration_pi05.py:145-146`). SmolVLAConfig has no dtype
+# field; its VLM is loaded in bfloat16 (`smolvlm_with_expert.py:96`).
+POLICY_DTYPES = ("bfloat16", "float32")
 # GR00T's, LoRA included: GrootConfig's optimizer_lr. SmolVLA's LoRA rate, 1e-3, diverged on GR00T
 # N1.7: `tune --method lora` of nvidia/gr00t17-lerobot-libero_spatial-640 on its LIBERO-Spatial
 # data (batch 32, A100, 2026-12-17) went from loss 0.013 at step 200 to 1.24 by step 800 and nan
@@ -236,8 +244,9 @@ NOT_TRAINED = (
 # The `tune` flags the VLA path does not read, by `argparse` dest, with the flag as typed
 # (`cli._add_tune`). Each is None (False for a switch) unless it was given, so the CLI can refuse
 # one that was given by name rather than ignore it. What the VLA path reads: --model, --data,
-# --output-dir, --method, --lora-rank, --lora-alpha, --learning-rate, --batch-size, --epochs,
-# --seed, --revision, --timeout-s, --no-provision, --json.
+# --output-dir, --method, --lora-rank, --lora-alpha, --learning-rate, --batch-size,
+# --micro-batch-size, --epochs, --seed, --dtype, --revision, --timeout-s, --no-provision, --json.
+# The recipe flags it cannot pass on are `UNSET_RECIPE_FLAGS`, refused with the reason.
 LLM_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("prompt_mode", "--prompt-mode"),
     ("force_prompt_mode", "--force-prompt-mode"),
@@ -246,15 +255,29 @@ LLM_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("heldout", "--heldout"),
     ("tasks", "--tasks"),
     ("vision_tokens", "--vision-tokens"),
-    ("micro_batch_size", "--micro-batch-size"),
-    ("max_seq_length", "--max-seq-length"),
-    ("lora_dropout", "--lora-dropout"),
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
     ("delivery", "--delivery"),
     ("attn_implementation", "--attn-implementation"),
-    ("dtype", "--dtype"),
     ("resume", RESUME_FLAG),
+)
+
+# Recipe flags of the LLM path that LeRobot 0.7.1 gives a VLA run no way to set, each with why.
+UNSET_RECIPE_FLAGS: tuple[tuple[str, str, str], ...] = (
+    (
+        "max_seq_length",
+        "--max-seq-length",
+        "lerobot-train loads the base's saved tokenizer step (policy_preprocessor.json) and "
+        "overrides only its device, normalizer and rename steps (lerobot 0.7.1 "
+        "scripts/lerobot_train.py:659-690), so a new tokenizer_max_length would change the "
+        "policy's config.json and not the width it trains on",
+    ),
+    (
+        "lora_dropout",
+        "--lora-dropout",
+        "LeRobot's PeftConfig has no dropout field (lerobot 0.7.1 configs/default.py:246-275), "
+        "so its LoRA keeps PEFT's own default",
+    ),
 )
 
 
@@ -287,8 +310,13 @@ class VlaTuneRequest:
     lora_alpha: int | None = None
     learning_rate: float | None = None
     batch_size: int | None = None
+    # Frames per forward pass; the rest of `batch` is accumulated (`accumulation`). None: no
+    # accumulation, every frame of the batch in one pass.
+    micro_batch_size: int | None = None
     epochs: float | None = None
     seed: int | None = None
+    # `--policy.dtype`, GR00T and π0.5 only (`POLICY_DTYPES`); None leaves the base config's.
+    dtype: str | None = None
     # The base policy's Hub revision; None is what `main` resolves to when the run starts, and
     # the commit it resolved to is what is recorded.
     revision: str | None = None
@@ -321,6 +349,7 @@ class VlaTuneRequest:
             ("--lora-rank", self.lora_rank),
             ("--lora-alpha", self.lora_alpha),
             ("--batch-size", self.batch_size),
+            ("--micro-batch-size", self.micro_batch_size),
         ):
             if value is not None and (isinstance(value, bool) or value < 1):
                 raise VlaTuneError(f"{flag} must be a positive integer, got {value!r}")
@@ -334,6 +363,22 @@ class VlaTuneRequest:
                 f"--revision {self.revision}: {self.model} is a local directory, which has no "
                 "revision to pin"
             )
+        if self.micro_batch_size is not None and self.batch % self.micro_batch_size:
+            raise VlaTuneError(
+                f"--micro-batch-size {self.micro_batch_size}: the batch of {self.batch} frames "
+                "is accumulated over whole micro-batches; pass a divisor of the batch"
+            )
+        if self.dtype is not None:
+            if self.dtype not in POLICY_DTYPES:
+                raise VlaTuneError(
+                    f"--dtype {self.dtype}: LeRobot builds a GR00T or π0.5 policy in one of "
+                    f"{', '.join(POLICY_DTYPES)}"
+                )
+            if self.policy_type not in (GROOT, PI05):
+                raise VlaTuneError(
+                    f"--dtype {self.dtype}: SmolVLAConfig has no dtype field (lerobot 0.7.1), "
+                    "so a SmolVLA run has none to set; --dtype is read for GR00T and π0.5"
+                )
         if self.policy_type == GROOT and self.env is envs.VLA:
             object.__setattr__(self, "env", envs.VLA_GROOT)
         if self.policy_type == PI05 and self.env is envs.VLA:
@@ -382,6 +427,11 @@ class VlaTuneRequest:
         return {GROOT: GROOT_DEFAULT_BATCH_SIZE, PI05: PI05_DEFAULT_BATCH_SIZE}.get(
             self.policy_type, DEFAULT_BATCH_SIZE
         )
+
+    @property
+    def accumulation(self) -> int:
+        """Micro-batches per optimiser step: `batch` / `micro_batch_size`, 1 without one."""
+        return self.batch // self.micro_batch_size if self.micro_batch_size is not None else 1
 
     @property
     def steps_from(self) -> str:
@@ -444,6 +494,12 @@ class VlaTuneRequest:
                 "requirements": envs.shown_requirements(self.env.requirements),
             },
         }
+        # Only when given, so a run without them records what it recorded before.
+        if self.micro_batch_size is not None:
+            out["micro_batch_size"] = self.micro_batch_size
+            out["gradient_accumulation_steps"] = self.accumulation
+        if self.dtype is not None:
+            out["dtype"] = self.dtype
         if self.policy_type == GROOT:
             out["policy"] = GROOT
             out["scheduler_decay_lr"] = None
@@ -549,7 +605,17 @@ def train_argv(
     features from the dataset (`lerobot/policies/factory.py:338-341`), which is why no camera
     rename map is passed. That is read from the code, not established by a run. `--policy.device`
     is left out when the device probe could not answer; LeRobot then picks one itself.
+
+    `steps` are optimiser steps. With a micro-batch, LeRobot counts its steps, its log and save
+    frequencies and its schedule in micro-batches (one loop step is one micro-batch, and the
+    Accelerator steps the scheduler on every one of them, `step_scheduler_with_optimizer` False:
+    lerobot 0.7.1 scripts/lerobot_train.py:769-773 and :845-872, configs/accelerator.py:416), so
+    each of those is given `accumulation` times over: the same frames per update and the same
+    schedule over the frames seen. SmolVLA's warmup and decay come from the base's config.json,
+    which the script reads, so the script scales those (`scaled_schedule_argv`).
     """
+    k = request.accumulation
+    loop_steps = steps * k
     repo_id, local, revision = dataset_args(split)
     argv = [f"--dataset.repo_id={repo_id}"]
     if local is not None:
@@ -570,7 +636,7 @@ def train_argv(
     if request.policy_type == GROOT:
         # GrootConfig has no decay floor: its cosine runs to zero, warmed up over 5% of
         # max_steps, which is set to this run's steps.
-        argv.append(f"--policy.max_steps={steps}")
+        argv.append(f"--policy.max_steps={loop_steps}")
     else:
         argv.append(f"--policy.scheduler_decay_lr={_float_arg(request.decay_rate)}")
     if request.policy_type == PI05:
@@ -581,8 +647,8 @@ def train_argv(
         # (CosineDecayWithWarmupSchedulerConfig.build, lerobot 0.7.1 optim/schedulers.py:145-162)
         # and a longer one decays to its last step.
         argv += [
-            f"--policy.scheduler_warmup_steps={PI05_WARMUP_STEPS}",
-            f"--policy.scheduler_decay_steps={max(steps, PI05_DECAY_STEPS)}",
+            f"--policy.scheduler_warmup_steps={PI05_WARMUP_STEPS * k}",
+            f"--policy.scheduler_decay_steps={max(steps, PI05_DECAY_STEPS) * k}",
         ]
         if request.method == "full":
             # A full tune trains every weight, PI05Config's default (configuration_pi05.py:
@@ -593,15 +659,19 @@ def train_argv(
         # on every device, PI05Config's default (configuration_pi05.py:102); the LoRA run took
         # 14.08 GB without it, by LeRobot's mem_gb (2026-12-25).
         argv.append("--policy.compile_model=false")
+    if request.dtype is not None:
+        argv.append(f"--policy.dtype={request.dtype}")
     if device is not None:
         argv.append(f"--policy.device={device}")
+    if request.micro_batch_size is not None:
+        argv.append(f"--accelerator.gradient_accumulation.steps={k}")
     argv += [
-        f"--batch_size={request.batch}",
-        f"--steps={steps}",
+        f"--batch_size={request.micro_batch_size or request.batch}",
+        f"--steps={loop_steps}",
         f"--seed={request.run_seed}",
-        f"--log_freq={log_freq_for(steps)}",
+        f"--log_freq={log_freq_for(steps) * k}",
         # One checkpoint, at the last step: LeRobot's default also saves every 20,000 steps.
-        f"--save_freq={steps}",
+        f"--save_freq={loop_steps}",
         f"--output_dir={request.run_dir}",
     ]
     if request.method == "lora":
@@ -651,6 +721,8 @@ VERSIONED = (
 # (lerobot/utils/logging_utils.py, AverageMeter "{name}:{avg:.3f}").
 LOSS_LINE = re.compile(r"\bstep:\S+\s.*?\bloss:(\S+)")
 TAIL = 4000
+# SmolVLAConfig's scheduler_warmup_steps and scheduler_decay_steps (vla_tune.SMOLVLA_*_STEPS).
+SMOLVLA_SCHEDULE = (("scheduler_warmup_steps", 1000), ("scheduler_decay_steps", 30000))
 
 
 def write(path, record):
@@ -847,6 +919,21 @@ def base_argv(train_argv, sha, how, snapshot):
     if sha is not None:
         return [*train_argv, f"--policy.pretrained_revision={sha}"]
     return list(train_argv)
+
+
+def scaled_schedule_argv(config, accumulation):
+    """SmolVLA's warmup and decay steps, the base's config.json values (SmolVLAConfig's when it
+    names none), `accumulation` times over: with gradient accumulation LeRobot counts its schedule
+    in micro-batches (`vla_tune.train_argv`). Nothing for an accumulation of 1."""
+    if accumulation == 1:
+        return []
+    argv = []
+    for name, default in SMOLVLA_SCHEDULE:
+        value = config.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"the base's config.json has {name} {value!r}, not a step count")
+        argv.append(f"--policy.{name}={value * accumulation}")
+    return argv
 
 
 def width_problem(config, widths):
@@ -1124,6 +1211,14 @@ def main():
 
     snapshot = cached_snapshot(spec, sha) if how is not None and how.startswith("cache") else None
     policy_args = base_argv(spec["train_argv"], sha, how, snapshot)
+    if kind == POLICY_TYPE:
+        try:
+            policy_args += scaled_schedule_argv(config, spec.get("accumulation", 1))
+        except ValueError as exc:
+            result.update(refused=str(exc), refused_check="model")
+            write(out, result)
+            print(exc, file=sys.stderr)
+            sys.exit(REFUSED_EXIT)
     if kind == "groot":
         argv = [sys.executable, __file__, "--lerobot-train", *policy_args]
     elif kind == "pi05":
@@ -1792,6 +1887,9 @@ def _run(
             "task_source_sha256": split.dataset["task_source_sha256"],
         },
     }
+    if request.micro_batch_size is not None:
+        # Micro-batches per optimiser step, for SmolVLA's schedule (`scaled_schedule_argv`).
+        spec["accumulation"] = request.accumulation
     OWNED["write_owned"](workspace, spec_path, json.dumps(spec, indent=2).encode("utf-8"))
     # A previous attempt's result, or record, would be read as this one's.
     OWNED["unlink_owned"](workspace, result_out)
@@ -1820,7 +1918,8 @@ def _run(
                 TRAINING_CHECK,
                 f"no result after {request.timeout_s}s (timeout): the run did not finish, which "
                 "says nothing about the policy or the data. "
-                f"{_last_logged_step(workspace / TRAIN_LOG_NAME)} ({steps} steps planned); "
+                f"{_last_logged_step(workspace / TRAIN_LOG_NAME)} "
+                f"({steps * request.accumulation} steps planned); "
                 "LeRobot saves its "
                 "one checkpoint at the last step, so nothing was kept. Remove "
                 f"{request.run_dir} before running again: LeRobot does not train into an "
@@ -2024,15 +2123,20 @@ def _run(
     result.checks.add(dataset_check)
     events.check(dataset_check)
 
-    if script_result.get("checkpoint_step") != steps:
+    # LeRobot counts micro-batches (`train_argv`): `steps` optimiser steps are this many.
+    loop_steps = steps * request.accumulation
+    if script_result.get("checkpoint_step") != loop_steps:
         return _finish(
             result,
             events,
             Check.failed(
                 TRAINING_CHECK,
                 f"LeRobot's last checkpoint is at step {script_result.get('checkpoint_step')!r}, "
-                f"not the {steps} steps planned",
-                observed={"checkpoint_step": script_result.get("checkpoint_step"), "steps": steps},
+                f"not the {loop_steps} steps planned",
+                observed={
+                    "checkpoint_step": script_result.get("checkpoint_step"),
+                    "steps": loop_steps,
+                },
             ),
             attempted=True,
         )
@@ -2137,6 +2241,12 @@ def _run(
         "lerobot_argv": script_result.get("argv"),
         "policy_files": file_digests(partial),
     }
+    # Only when given, so a run without them records what it recorded before.
+    if request.micro_batch_size is not None:
+        record["micro_batch_size"] = request.micro_batch_size
+        record["gradient_accumulation_steps"] = request.accumulation
+    if request.dtype is not None:
+        record["dtype"] = request.dtype
     try:
         OWNED["check_owned"](workspace, request.policy_dir)
         partial.rename(request.policy_dir)
