@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_decisions import ADDED_MARKERS
 
 from litetune import calibration, devices, envs
 from litetune.decision_section import payload_bytes
@@ -518,6 +519,20 @@ def test_a_decision_record_whose_digest_is_not_its_own_is_refused(split, tmp_pat
 
     assert status == "failed_harness"
     assert "not its own" in check(fields, ROWS_CHECK)["detail"]
+
+
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_a_decision_record_holding_a_familys_structural_marker_is_refused(split, tmp_path, marker):
+    s = split()
+    decision = json.loads(json.dumps(s["record"]["decision"]))
+    decision["options"][0]["description"] = f"said {marker} here"
+    record = dict(s["record"], decision=decision)
+
+    status, fields = run(job_for(s, tmp_path), record)
+
+    assert status == "failed_harness"
+    assert "control token" in check(fields, ROWS_CHECK)["detail"]
+    assert repr(marker) in check(fields, ROWS_CHECK)["detail"]
 
 
 @pytest.fixture

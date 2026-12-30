@@ -11,6 +11,7 @@ import pytest
 from litetune.decisions import (
     ANSWER_LINE,
     CONTRACT_VERSION,
+    CONTROL_TEXT,
     GENERIC_QUESTION,
     NOUL_IDS,
     QUESTION_TYPES,
@@ -344,6 +345,121 @@ def test_every_familys_control_text_is_refused_in_a_state_and_an_option(marker):
     with pytest.raises(DecisionError, match="control token"):
         decision_from({"question": "Q?", "options": [{"id": f"a{marker}"}, {"id": "b"}]}, "q")
     assert state_problem(f"before {marker} after") is not None
+
+
+CONTROL_TEXT_FIXTURE = Path(__file__).parent / "fixtures" / "decision-control-text-v1.json"
+
+# The bytes another implementation compares with; a change to them is made on
+# purpose, with this digest in the same commit.
+CONTROL_TEXT_FIXTURE_SHA256 = (
+    "sha256:78654aacc4661a408df2d19529aec059a10f14e526d729856441e5fcd3ba6cf8"
+)
+
+
+def test_the_control_text_fixture_is_the_list_in_its_order():
+    """The fixture is the list another implementation compares with, entry for entry."""
+    digest = hashlib.sha256(CONTROL_TEXT_FIXTURE.read_bytes()).hexdigest()
+    assert f"sha256:{digest}" == CONTROL_TEXT_FIXTURE_SHA256
+    fixture = json.loads(CONTROL_TEXT_FIXTURE.read_text(encoding="utf-8"))
+    assert fixture["version"] == 1
+    assert fixture["control_text"] == list(CONTROL_TEXT)
+
+
+# Each family's structural markers past the turn, role and stop tokens, as the
+# comment above `decisions.CONTROL_TEXT` sources them. Written out here rather
+# than read from the fixture, so that a marker lost from both is still missed.
+ADDED_CONTROL_TEXT = {
+    "llama-3": ("<|eot_id|>", "<|end_header_id|>", "<|begin_of_text|>", "<|eom_id|>"),
+    "tool-pairs": ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"),
+    "qwen": (
+        "<|object_ref_start|>",
+        "<|object_ref_end|>",
+        "<|box_start|>",
+        "<|box_end|>",
+        "<|quad_start|>",
+        "<|quad_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<|fim_prefix|>",
+        "<|fim_middle|>",
+        "<|fim_suffix|>",
+        "<|fim_pad|>",
+        "<|repo_name|>",
+        "<|file_sep|>",
+    ),
+    "minicpm5": (
+        "<|im_sep|>",
+        "<|thought_begin|>",
+        "<|thought_end|>",
+        "<|tool_call|>",
+        "<|execute_start|>",
+        "<|execute_end|>",
+    ),
+    "granite-4.1": (
+        "<|pad|>",
+        "<|unk|>",
+        "<|start_of_plugin|>",
+        "<|end_of_plugin|>",
+        "<|filename|>",
+        "<|reponame|>",
+    ),
+    "lfm2": ("<|fim_pre|>", "<|fim_mid|>", "<|fim_suf|>"),
+    "functiongemma": (
+        "<start_function_declaration>",
+        "<end_function_declaration>",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<start_function_response>",
+        "<end_function_response>",
+        "<start_receiver>",
+        "<end_receiver>",
+    ),
+    "gemma-3": ("<end_of_image>",),
+    "gemma-4": (
+        "<|channel>",
+        "<channel|>",
+        "<|tool_call>",
+        "<tool_call|>",
+        "<|tool_response>",
+        "<tool_response|>",
+        "<|tool>",
+        "<tool|>",
+        "<|think|>",
+        "<|image>",
+        "<image|>",
+        "<|image|>",
+        "<|audio>",
+        "<audio|>",
+        "<|audio|>",
+        "<|video|>",
+        '<|"|>',
+    ),
+}
+
+ADDED_MARKERS = [
+    pytest.param(marker, id=f"{family}-{marker}")
+    for family, markers in ADDED_CONTROL_TEXT.items()
+    for marker in markers
+]
+
+
+def test_the_added_markers_follow_the_first_list_in_order():
+    added = [marker for markers in ADDED_CONTROL_TEXT.values() for marker in markers]
+    assert list(CONTROL_TEXT[-len(added) :]) == added
+
+
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_each_familys_structural_marker_is_refused_and_named(marker):
+    with pytest.raises(DecisionError, match="control token"):
+        decision_from({"question": "Q?", "options": [{"id": f"a{marker}"}, {"id": "b"}]}, "q")
+    with pytest.raises(DecisionError, match="control token"):
+        decision_from({"question": f"Q {marker}?", "options": [{"id": "a"}, {"id": "b"}]}, "q")
+    problem = state_problem(f"before {marker} after")
+    assert problem is not None
+    assert repr(marker) in problem
 
 
 # ---------------------------------------------------------------------------

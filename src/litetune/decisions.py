@@ -118,6 +118,52 @@ GENERIC_QUESTION = "Which option applies?"
 # around the list of tools, and `<|tool_response_start|>` and `<|tool_response_end|>`
 # around a tool's reply (tests/fixtures/lfm2-700m-86f49fc.chat_template.jinja,
 # lfm2.5-1.2b-jp-202606-52b8b44).
+# Llama 3: `<|start_header_id|>` (in `TURN_MARKERS`) opens a role that
+# `<|end_header_id|>` closes (`prompt_mode`'s rule for that marker), and
+# `<|eot_id|>` closes its turn (`metrics.TERMINATORS`); `<|begin_of_text|>` and
+# `<|eom_id|>` follow them as tests/fixtures/decision-control-text-v1.json has them.
+# Qwen 2.5, Qwen 3, Qwen 3.5, MiniCPM5 and Granite 4.1: `<tool_call>` and
+# `</tool_call>` around a call, `<tool_response>` and `</tool_response>` around a
+# tool's reply (tests/fixtures/qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja,
+# qwen3-0.6b-c1899de, granite-4.1-3b-c065040, minicpm5-1b-87179e5; openbmb/MiniCPM5-1B's
+# tokenizer_config.json at 87179e5 holds all four).
+# Qwen 2.5, Qwen 3 and Qwen 3.5: `<|object_ref_start|>`, `<|object_ref_end|>`,
+# `<|box_start|>`, `<|box_end|>`, `<|quad_start|>`, `<|quad_end|>`,
+# `<|vision_start|>`, `<|vision_end|>`, `<|vision_pad|>`, `<|image_pad|>`,
+# `<|video_pad|>`, `<|fim_prefix|>`, `<|fim_middle|>`, `<|fim_suffix|>`,
+# `<|fim_pad|>`, `<|repo_name|>` and `<|file_sep|>`, added tokens in the
+# tokenizer_config.json of Qwen/Qwen2.5-0.5B-Instruct at 7ae5576, Qwen/Qwen3-0.6B
+# at c1899de and Qwen/Qwen3.5-0.8B at 2fc0636; the Qwen 3.5 template prints
+# `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>` and `<|video_pad|>`
+# (tests/fixtures/qwen3.5-0.8b-2fc0636.chat_template.jinja).
+# MiniCPM5: `<|im_sep|>`, `<|thought_begin|>`, `<|thought_end|>`, `<|tool_call|>`,
+# `<|execute_start|>` and `<|execute_end|>`, with `<|fim_prefix|>`,
+# `<|fim_middle|>` and `<|fim_suffix|>` (openbmb/MiniCPM5-1B's
+# tokenizer_config.json at 87179e5).
+# Granite 4.1: `<|pad|>` and `<|unk|>`, its `pad_token` and `unk_token`,
+# `<|start_of_plugin|>`, `<|end_of_plugin|>`, `<|filename|>` and `<|reponame|>`,
+# with the four `<|fim_...|>` tokens Qwen has (ibm-granite/granite-4.1-3b's
+# tokenizer_config.json at c065040).
+# LFM2 and LFM2.5: `<|pad|>`, LFM2-700M's `pad_token`, and `<|fim_pre|>`,
+# `<|fim_mid|>` and `<|fim_suf|>` (the tokenizer_config.json of
+# LiquidAI/LFM2-700M at 86f49fc and LiquidAI/LFM2.5-350M at 9921cd4).
+# FunctionGemma: `<start_function_declaration>`, `<end_function_declaration>`,
+# `<start_function_call>`, `<end_function_call>`, `<start_function_response>` and
+# `<end_function_response>` (src/litetune/templates/functiongemma.jinja), and
+# `<start_receiver>` and `<end_receiver>` (google/functiongemma-270m-it's
+# tokenizer_config.json at 39eccb0).
+# Gemma 3: `<end_of_image>`, its `eoi_token`, closing the picture its `boi_token`
+# `<start_of_image>` opens (google/gemma-3-270m-it's tokenizer_config.json at ac82b4e).
+# Gemma 4: `<|channel>` and `<channel|>`, `<|tool_call>` and `<tool_call|>`,
+# `<|tool_response>` and `<tool_response|>`, `<|tool>` and `<tool|>`, `<|think|>`,
+# `<|image|>`, `<|audio|>`, `<|video|>` and `<|"|>`, which its templates print
+# (tests/fixtures/gemma-4-e2b-it-3e22461.chat_template.jinja, gemma-4-31b-it-842da37);
+# `<|image>` and `<image|>`, `<|audio>` and `<audio|>`, the markers around a
+# picture and a clip (`llm_images.START_OF_IMAGE`, `llm_audio.START_OF_AUDIO`
+# and their ends, from google/gemma-4-E2B-it's tokenizer_config.json at 3e22461f).
+#
+# tests/fixtures/decision-control-text-v1.json holds this list in this order,
+# for an implementation outside litetune to compare with.
 CONTROL_TEXT = tuple(
     dict.fromkeys(
         (
@@ -143,6 +189,72 @@ CONTROL_TEXT = tuple(
             "<|tool_list_end|>",
             "<|tool_response_start|>",
             "<|tool_response_end|>",
+            "<|eot_id|>",
+            "<|end_header_id|>",
+            "<|begin_of_text|>",
+            "<|eom_id|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+            "<|object_ref_start|>",
+            "<|object_ref_end|>",
+            "<|box_start|>",
+            "<|box_end|>",
+            "<|quad_start|>",
+            "<|quad_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|vision_pad|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+            "<|im_sep|>",
+            "<|thought_begin|>",
+            "<|thought_end|>",
+            "<|tool_call|>",
+            "<|execute_start|>",
+            "<|execute_end|>",
+            "<|pad|>",
+            "<|unk|>",
+            "<|start_of_plugin|>",
+            "<|end_of_plugin|>",
+            "<|filename|>",
+            "<|reponame|>",
+            "<|fim_pre|>",
+            "<|fim_mid|>",
+            "<|fim_suf|>",
+            "<start_function_declaration>",
+            "<end_function_declaration>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_response>",
+            "<end_function_response>",
+            "<start_receiver>",
+            "<end_receiver>",
+            "<end_of_image>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+            "<|tool>",
+            "<tool|>",
+            "<|think|>",
+            "<|image>",
+            "<image|>",
+            "<|image|>",
+            "<|audio>",
+            "<audio|>",
+            "<|audio|>",
+            "<|video|>",
+            '<|"|>',
         )
     )
 )
