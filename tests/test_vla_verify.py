@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from vla_processors import write_processors
 
+from litetune import container as containers
 from litetune import vla_verify
 from litetune.checks import Outcome
 from litetune.events import Event, EventStream
@@ -3835,6 +3836,39 @@ def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
     assert closed["status"] == "failed" and "not shared" in closed["reason"]
     assert result.status is Status.FAILED_HARNESS
     # Named before the environment, the long half: nothing was provisioned.
+    assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_work_folder_docker_does_not_share_falls_back_and_the_loop_runs(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fake.unshared.add(str(containers.work_root()))
+    result = run_vla_verify(req)
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    assert result.manifest["container"]["work_folder"] == str(fallback)
+    loops = [c for c in fake.containers.values() if "vla_libero" in " ".join(c["command"])]
+    assert loops, "the closed loop ran"
+    for c in loops:
+        (written,) = [f for f, ro in c["mounts"] if not ro]
+        assert Path(written).parent == fallback
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_no_shared_work_folder_is_a_harness_failure_before_provisioning(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
+    fake.unshared |= {str(containers.work_root()), str(fallback)}
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.FAILED_HARNESS and "LITETUNE_CACHE_DIR" in closed["reason"]
     assert not [c for c in fake.containers.values() if "provision" in c["command"]]
 
 

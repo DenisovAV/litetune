@@ -230,7 +230,18 @@ def _host_system() -> str:
 
 
 def work_root() -> Path:
+    """Where container steps keep their own work first: beside litetune's environments."""
     return envs.litetune_cache_root() / WORK_FOLDER
+
+
+def work_roots() -> list[Path]:
+    """Where a plan looks for a work folder docker shares (`Plan.work_root`), in order. On a
+    Mac, after litetune's cache, the user's own cache folder: Colima shares the home folder
+    and Docker Desktop /Users, as they come, where a cache moved to another disk is not."""
+    found = [work_root()]
+    if _host_system() == "darwin":
+        found.append(Path.home() / "Library" / "Caches" / "litetune" / WORK_FOLDER)
+    return list(dict.fromkeys(found))
 
 
 def _signalled(returncode: int) -> int:
@@ -387,6 +398,8 @@ class Plan:
     inside: dict[str, Any] = field(default_factory=dict)
     workarounds: list[str] = field(default_factory=list)
     preload: str | None = None
+    # The folder of `work_roots` docker shares, once a step asked (`work_root`).
+    work: Path | None = None
 
     @property
     def platform(self) -> str:
@@ -434,7 +447,35 @@ class Plan:
             "volume": self.volume,
             "user": self.user,
             "workarounds": list(self.workarounds),
+            "work_folder": str(self.work) if self.work is not None else None,
         }
+
+    def work_root(self) -> Path:
+        """The first of `work_roots` docker shares, probed once (`_check_shared`) when the first
+        step asks: provisioning, before any of a stage's long work. `ContainerError` when docker
+        shares none of them, naming each."""
+        if self.work is not None:
+            return self.work
+        tried: list[str] = []
+        for folder in work_roots():
+            try:
+                self._check_shared([(str(_made(folder)), False)])
+            except OSError as exc:
+                tried.append(f"{folder} ({exc})")
+                continue
+            except ContainerError as exc:
+                if NOT_SHARED not in str(exc):
+                    raise
+                tried.append(str(folder))
+                continue
+            self.work = folder
+            return folder
+        raise ContainerError(
+            "litetune keeps the work of its container steps in a folder docker shares with its "
+            f"machine, and docker shares none of {', '.join(tried)}. Share one in docker's "
+            "settings (with Colima, `mounts` in its colima.yaml), or set LITETUNE_CACHE_DIR to a "
+            "folder under one that is shared"
+        )
 
     @property
     def volume(self) -> str:
@@ -577,7 +618,7 @@ class Plan:
         exit, a signal's as a negative code (`_signalled`)."""
         written: list[str | Path] = list(writes)
         # A step that writes nothing still has a heartbeat: in a folder of its own.
-        own = None if written else Path(tempfile.mkdtemp(prefix="beat-", dir=_made(work_root())))
+        own = None if written else Path(tempfile.mkdtemp(prefix="beat-", dir=self.work_root()))
         try:
             return self._run(
                 command, timeout, reads, written if own is None else [own], variables, check_shared

@@ -777,6 +777,69 @@ def test_a_step_that_writes_nothing_still_has_a_heartbeat_of_its_own(fake, tmp_p
         assert Path(written).parent == work
 
 
+def _home(monkeypatch, tmp_path) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return tmp_path / "home" / "Library" / "Caches" / "litetune" / container.WORK_FOLDER
+
+
+def _work_probes(fake, folder) -> int:
+    return sum(
+        1
+        for c in fake.containers.values()
+        if c["command"][:2] == ["sh", "-c"] and [f for f, _ in c["mounts"]] == [str(folder)]
+    )
+
+
+def test_a_cache_docker_does_not_share_moves_the_work_to_the_users_own_cache(
+    fake, tmp_path, monkeypatch
+):
+    fallback = _home(monkeypatch, tmp_path)
+    fake.unshared.add(str(container.work_root()))
+    seen = _answers(fake)
+    plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
+    plan.provision()
+    assert seen, "the step ran"
+    steps = [c for c in fake.containers.values() if c["command"][0] == "python"]
+    for c in steps:
+        assert Path(c["env"]["LITETUNE_HEARTBEAT"]).parent.parent == fallback
+    assert plan.work == fallback and plan.record()["work_folder"] == str(fallback)
+    plan.provision()
+    assert _work_probes(fake, fallback) == 1, "the folder is probed once a plan"
+
+
+def test_a_shared_cache_keeps_the_work_beside_the_environments(fake, tmp_path, monkeypatch):
+    fallback = _home(monkeypatch, tmp_path)
+    _answers(fake)
+    plan = _plan(fake)
+    plan.provision()
+    assert plan.work == container.work_root() and not fallback.exists()
+
+
+def test_with_no_shared_work_folder_nothing_runs_and_both_are_named(fake, tmp_path, monkeypatch):
+    fallback = _home(monkeypatch, tmp_path)
+    fake.unshared |= {str(container.work_root()), str(fallback)}
+    seen = _answers(fake)
+    with pytest.raises(ContainerError) as raised:
+        _plan(fake).provision()
+    assert seen == [] and not [c for c in fake.containers.values() if c["command"][0] == "python"]
+    said = str(raised.value)
+    assert str(container.work_root()) in said and str(fallback) in said
+    assert "LITETUNE_CACHE_DIR" in said
+
+
+def test_off_a_mac_the_work_folder_has_no_second_place(monkeypatch):
+    monkeypatch.setattr(container, "_host_system", lambda: "linux")
+    assert container.work_roots() == [container.work_root()]
+
+
+def test_docker_failing_otherwise_is_not_taken_for_an_unshared_folder(fake, tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    fake.create_fails = "Cannot connect to the Docker daemon"
+    with pytest.raises(ContainerError, match="Cannot connect") as raised:
+        _plan(fake).work_root()
+    assert "none of" not in str(raised.value)
+
+
 def test_two_steps_in_one_folder_never_share_a_heartbeat(fake, tmp_path):
     plan, reads, writes = _step(fake, tmp_path)
     for _ in range(2):

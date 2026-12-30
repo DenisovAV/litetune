@@ -5057,25 +5057,24 @@ def _closed_loop(
     if plan is None:
         sim_env = request.resolved_sim_env(groot, pi05, on_cuda(candidate))
     else:
-        # The closed loop's temporary folder is one docker shares (the system's temporary folder
-        # on macOS is not), under litetune's cache, beside and not holding its environments. Each
-        # run mounts its own (below). The reference cache stays the host's; the hub cache is
-        # only read, where a policy is a snapshot in it.
-        work_root = containers.work_root()
-        work_root.mkdir(parents=True, exist_ok=True)
+        # The closed loop's temporary folder is in one docker shares (`Plan.work_root`; the
+        # system's temporary folder on macOS is not), beside and not holding litetune's
+        # environments. Each run mounts its own (below). The reference cache stays the host's;
+        # the hub cache is only read, where a policy is a snapshot in it.
         reads = sorted({policy, model}, key=str)
         hub = Path(_os.path.abspath(hub_cache()))
         if any(p.is_relative_to(hub) for p in reads):
             # A snapshot's files are links into the cache's blobs: the cache is read too.
             reads = [hub, *(p for p in reads if not p.is_relative_to(hub))]
-        in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
         try:
             # Before the environment, the long half: a folder docker cannot see is named now.
+            work_root = plan.work_root()
             plan.mounts(reads, [work_root])
         except containers.ContainerError as exc:
             manifest["closed_loop"] = {"status": "failed", "reason": str(exc)}
             state.add(Check.unchecked(ENV_CHECK, str(exc)))
             return finish(Status.FAILED_HARNESS)
+        in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
         if request.threads is not None and request.threads > plan.runtime.cpus:
             # Every CPU of this machine is not what the container has: its VM's are.
             request = replace(request, threads=plan.runtime.cpus)

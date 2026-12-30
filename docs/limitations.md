@@ -639,10 +639,11 @@ flags, and that bundle runs.
   simulator; it also ends `unmeasured`, and with `--max-conversion-cost` `failed_harness`.
 - **A container sees the folders Docker shares.** On a Mac, litetune mounts what a step reads
   (the model and the reference policy for the closed loop) read-only and what it writes (a
-  folder of its own under litetune's cache; the output folder for `--npu`) at its own path, from
-  where a link points, and checks that a container sees them before the long half of the run.
-  Colima shares the home folder by default; litetune names any other folder a step needs, which
-  is then shared in Docker's settings (Colima: `mounts` in its `colima.yaml`).
+  folder of its own under litetune's cache, or under `~/Library/Caches/litetune` where Docker
+  sees that one and not the cache; the output folder for `--npu`) at its own path, from where a
+  link points, and checks that a container sees them before the long half of the run. Colima
+  shares the home folder by default; litetune names any other folder a step needs, which is
+  then shared in Docker's settings (Colima: `mounts` in its `colima.yaml`).
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from
