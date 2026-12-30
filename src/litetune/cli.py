@@ -32,7 +32,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import IO, Any, NoReturn
+from typing import IO, Any, NamedTuple, NoReturn
 
 from litetune import (
     calibration,
@@ -231,6 +231,10 @@ class BundleInputError(BundleError):
     """
 
 
+class TfliteConvertError(ValueError):
+    """`convert tflite` of a checkpoint whose family has no bare .tflite form."""
+
+
 REFUSALS = (
     models.FlagRefused,
     # A VLA (LeRobot) dataset, split, policy or export litetune cannot use, or an LLM flag
@@ -265,6 +269,8 @@ REFUSALS = (
     # that is not plain LoRA on attention (or on the seven projections, for a
     # base with MLP slots), or that does not fit the base's slots.
     LoraError,
+    # `convert tflite` of a checkpoint whose family writes no bare .tflite folder.
+    TfliteConvertError,
 )
 
 # `verify` can return all five; the stage commands map an outcome through
@@ -329,7 +335,8 @@ def _finite(text: str) -> float:
 CONVERT_FORMATS = (
     "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
     "`litetune convert onnx` writes the folders onnxruntime-genai loads, one per execution "
-    "provider and recipe"
+    "provider and recipe; `litetune convert tflite` writes a bare .tflite folder per precision "
+    "for the families that have one"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
 FORMAT_FLAG_GONE = f"`--format` is not a flag; the format is the subcommand: {CONVERT_FORMATS}"
@@ -1269,7 +1276,7 @@ def _add_convert(sub) -> None:
             "and decode, or an "
             "onnxruntime-genai folder per provider and precision."
         ),
-    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
+    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx,tflite}")
     no_provision = (
         "do not build the pinned export environment (and, with --npu, the NPU compiler's: "
         "npu-llm, npu-qualcomm, npu-intel or npu-vla); use them as they are. Without it the "
@@ -1549,6 +1556,45 @@ def _add_convert(sub) -> None:
         ),
     )
     _add_convert_onnx(formats)
+    _add_convert_tflite(formats)
+
+
+def _add_convert_tflite(formats) -> None:
+    names = _tflite_family_names()
+    convert = formats.add_parser(
+        "tflite",
+        parents=[
+            _convert_shared(
+                "HF id or path of the checkpoint",
+                "seconds the conversion may run (default: the family's own, as for "
+                "`convert litertlm`)",
+                "do not build the pinned export environment; use it as it is. Without it the "
+                "first run installs the toolchain, which takes minutes and needs the network",
+                "the `metrics.json` a `tune` run wrote. Pass `--base-model` instead if you did "
+                "not train here",
+                "one directory per precision, <precision>/model.tflite",
+            )
+        ],
+        help=f"checkpoint to a bare .tflite folder per precision ({names})",
+        description=(
+            "Write a checkpoint as bare LiteRT files, one folder per precision holding "
+            "model.tflite and what the family's runtime reads beside it, for an app that loads "
+            f"a .tflite with LiteRT's CompiledModel rather than a .litertlm. Families: {names}. "
+            "Any other checkpoint is refused before anything runs. `litetune verify --model "
+            f"<folder>` measures what it wrote. {STAGE_EXIT_CODE_HELP}"
+        ),
+    )
+    convert.add_argument(
+        "--recipe",
+        action="append",
+        metavar="NAME",
+        help="a precision to write; repeat it. Which ones a family takes is the family's",
+    )
+    convert.add_argument(
+        "--calibration-data",
+        type=Path,
+        help="the rows a family's int4 calibrates on, where it reads any",
+    )
 
 
 def _add_bundle(sub) -> None:
@@ -3351,9 +3397,47 @@ def _tuned_int4_problem(args: argparse.Namespace) -> str | None:
     return tuned_int4_problem(embedding=_embedding_record(args.model) is not None)
 
 
+class _TfliteFamily(NamedTuple):
+    """A family `convert tflite` writes: what it is called in help and refusals, how its
+    checkpoint is recognised from `--model`, and the handler that writes its folders."""
+
+    name: str
+    accepts: Callable[[str], bool]
+    convert: Callable[[argparse.Namespace], int]
+
+
+# The families with a bare .tflite form, tried in order; the first whose `accepts` takes
+# `--model` writes it. A family adds one row here and its own handler.
+TFLITE_FAMILIES: tuple[_TfliteFamily, ...] = (
+    _TfliteFamily(
+        "a Whisper (tiny, base or small)",
+        stt_dataset.is_stt_model,
+        _convert_stt_litert,
+    ),
+)
+
+
+def _tflite_family_names() -> str:
+    return "; ".join(family.name for family in TFLITE_FAMILIES)
+
+
+def _convert_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite`: the checkpoint's family writes it, or it is refused."""
+    for family in TFLITE_FAMILIES:
+        if family.accepts(args.model):
+            return family.convert(args)
+    raise TfliteConvertError(
+        f"{args.model} is not of a family convert tflite writes ({_tflite_family_names()}); "
+        "`litetune convert litertlm` writes its .litertlm bundles and `litetune convert onnx` "
+        "its ONNX folders"
+    )
+
+
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    if args.format == "tflite":
+        return _convert_tflite(args)
     tuned_problem = _tuned_int4_problem(args)
     if tuned_problem is not None:
         raise EmbeddingExportError(tuned_problem)

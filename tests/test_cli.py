@@ -886,7 +886,7 @@ def test_another_commands_format_flag_gets_no_convert_hint(capsys, argv):
     assert "litetune convert" not in err and "is gone" not in err
 
 
-@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+@pytest.mark.parametrize("fmt", ["litertlm", "onnx", "tflite"])
 def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, fmt):
     assert main(["convert", fmt, "--model", "m"]) == 4
     err = capsys.readouterr().err
@@ -894,8 +894,8 @@ def test_a_usage_error_after_the_format_does_not_ask_for_one(toolchain, capsys, 
     assert "convert needs a format" not in err and "is gone" not in err
 
 
-def test_convert_has_two_subcommands_and_no_third():
-    for value in ("litertlm", "onnx"):
+def test_convert_has_three_subcommands_and_no_fourth():
+    for value in ("litertlm", "onnx", "tflite"):
         args = build_parser().parse_args(["convert", value, "--model", "m", "--output-dir", "o"])
         assert args.format == value
     with pytest.raises(SystemExit):
@@ -915,6 +915,7 @@ def test_the_shared_flags_are_defined_once_for_both_formats():
     shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
     assert shared | {"json", "recipe", "help"} == flags["onnx"]
     assert shared <= flags["litertlm"] and "npu" in flags["litertlm"]
+    assert shared | {"json", "recipe", "calibration_data", "help"} == flags["tflite"]
 
 
 def _convert_format(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser:
@@ -992,15 +993,81 @@ def test_the_shared_flags_come_from_one_definition(monkeypatch):
 
     monkeypatch.setattr(cli, "_convert_shared", counting)
     parser = build_parser()
-    assert len(made) == 2
+    assert len(made) == 3
     shared = {"model", "output_dir", "train_metrics", "base_model", "timeout_s", "no_provision"}
-    for name, parent in zip(("litertlm", "onnx"), made, strict=True):
+    for name, parent in zip(("litertlm", "onnx", "tflite"), made, strict=True):
         sub = _convert_format(parser, name)
         mine = {a.dest: a for a in sub._actions if a.dest in shared | {"json"}}
         theirs = {a.dest: a for a in parent._actions if a.dest in shared | {"json"}}
         assert set(theirs) == shared | {"json"}
         # The very actions the parent defined: a parent's actions are shared, never copied.
         assert all(mine[d] is theirs[d] for d in theirs), name
+
+
+def test_convert_tflite_refuses_a_family_with_no_bare_tflite_form(tmp_path, capsys):
+    from litetune import cli
+
+    checkpoint = tmp_path / "gemma"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"model_type": "gemma3_text"}')
+    out = tmp_path / "out"
+    assert main(["convert", "tflite", "--model", str(checkpoint), "--output-dir", str(out)]) == 4
+    err = capsys.readouterr().err
+    assert "litetune convert did not run" in err
+    assert f"{checkpoint} is not of a family convert tflite writes" in err
+    assert all(family.name in err for family in cli.TFLITE_FAMILIES)
+    assert "convert litertlm" in err and "convert onnx" in err
+    assert not out.exists()
+
+
+def test_convert_tflite_hands_the_checkpoint_to_the_first_family_that_takes_it(
+    tmp_path, monkeypatch
+):
+    from litetune import cli
+
+    calls: list[tuple[str, str]] = []
+
+    def family(name: str, takes: bool, code: int):
+        def accepts(model: str) -> bool:
+            calls.append(("accepts", name))
+            return takes
+
+        def convert(args: argparse.Namespace) -> int:
+            calls.append(("convert", name))
+            assert args.model == "m" and args.recipe == ["int8"]
+            return code
+
+        return cli._TfliteFamily(name, accepts, convert)
+
+    monkeypatch.setattr(
+        cli,
+        "TFLITE_FAMILIES",
+        (family("no", False, 9), family("yes", True, 0), family("later", True, 1)),
+    )
+    argv = ["convert", "tflite", "--model", "m", "--output-dir", str(tmp_path), "--recipe", "int8"]
+    assert main(argv) == 0
+    assert calls == [("accepts", "no"), ("accepts", "yes"), ("convert", "yes")]
+
+
+def test_convert_tflite_writes_a_whisper_through_its_litert_export(tmp_path, monkeypatch, capsys):
+    from litetune import stt_litert
+
+    seen: list[stt_litert.SttConvertRequest] = []
+
+    def fake(request, events=None):
+        seen.append(request)
+        raise stt_litert.SttConvertError("stopped here by the test")
+
+    monkeypatch.setattr(stt_litert, "run_stt_convert", fake)
+    out = tmp_path / "out"
+    argv = ["convert", "tflite", "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    assert main([*argv, "--recipe", "int4", "--calibration-data", str(tmp_path / "c.json")]) == 4
+    assert "stopped here by the test" in capsys.readouterr().err
+    (request,) = seen
+    assert request.model == "openai/whisper-tiny" and request.output_dir == out
+    assert request.recipes == ("int4",)
+    assert request.calibration_data == tmp_path / "c.json"
+    assert request.auto_provision
 
 
 def test_convert_onnx_model_help_says_it_takes_a_local_directory():
