@@ -87,6 +87,18 @@ GENERIC_QUESTION = "Which option applies?"
 # One list for every family: a split is rendered before the model is fixed
 # (`prepare` without --base-model), and a decision moves between models.
 #
+# An entry is a string that is one reserved (added) token in some family's
+# tokenizer, so typed text becomes that token: turn and role markers, BOS, EOS,
+# padding and unknown, thinking, tools, media, code infill and Qwen's grounding
+# markers. Some also occur in plain text or code (`<tools>`, `<img>`), and a
+# state holding one is refused all the same. Not listed: ordinary words; the
+# added tokens InternVL3 and MiniCPM5 share with plain text or code (`<ref>`,
+# `<box>`, `<quad>`, `<function`, `<param`); unused or reserved slots; numbered
+# image-grid tokens (SmolVLM2's `<row_1_col_1>`, LFM2.5-VL's
+# `<|img_row_1_col_1|>`). The Llama 3 entries are kept as
+# tests/fixtures/decision-control-text-v1.json has them; no Llama tokenizer is
+# read here.
+#
 # This is the fallback. Where a tokenizer is in hand, `prepare` asks it for its
 # own special tokens (`prepare.refuse_tokenizer_specials`), which is
 # authoritative: a tokenizer has specials no hand list holds. `tune`'s own check,
@@ -161,6 +173,30 @@ GENERIC_QUESTION = "Which option applies?"
 # `<|image>` and `<image|>`, `<|audio>` and `<audio|>`, the markers around a
 # picture and a clip (`llm_images.START_OF_IMAGE`, `llm_audio.START_OF_AUDIO`
 # and their ends, from google/gemma-4-E2B-it's tokenizer_config.json at 3e22461f).
+# SmolVLM2: `<end_of_utterance>`, its `eos_token`, which closes a turn
+# (tests/fixtures/smolvlm2-500m-4cde9d2.chat_template.jinja); `<image>`, its
+# `image_token`, and `<fake_token_around_image>` and `<global-img>`, its
+# `fake_image_token` and `global_image_token`, around a picture
+# (HuggingFaceTB/SmolVLM2-500M-Video-Instruct's tokenizer_config.json at 4cde9d2;
+# `llm_images`' SmolVLM2 markers).
+# LFM2.5-VL: `<|image_start|>` and `<|image_end|>`, its `image_start_token` and
+# `image_end_token`, around a picture whose `image_token` is `<image>`
+# (LiquidAI/LFM2.5-VL-450M's tokenizer_config.json at fc6221c;
+# tests/fixtures/lfm2.5-vl-450m-fc6221c.chat_template.jinja writes `<image>`).
+# MiniCPM5 and Granite 4.1: `<tools>` and `</tools>` around the list of tools,
+# special tokens in openbmb/MiniCPM5-1B's tokenizer_config.json at 87179e5 and
+# ibm-granite/granite-4.1-3b's at c065040, which their templates write
+# (tests/fixtures/minicpm5-1b-87179e5.chat_template.jinja, granite-4.1-3b-c065040).
+# InternVL3: `<img>` and `</img>`, `<IMG_CONTEXT>` and `<video>`, its
+# `start_image_token`, `end_image_token`, `context_image_token` and
+# `video_token` (OpenGVLab/InternVL3-1B-hf's tokenizer_config.json at 014c058;
+# tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja writes the last two).
+# Llama 3: `<|python_tag|>`, as tests/fixtures/decision-control-text-v1.json has it.
+# FunctionGemma: `<escape>`, an added token its template writes around a string
+# (google/functiongemma-270m-it's tokenizer_config.json and chat_template.jinja
+# at 39eccb0).
+# Gemma 3: `<image_soft_token>`, its `image_token` (google/gemma-3-270m-it's
+# tokenizer_config.json at ac82b4e).
 #
 # tests/fixtures/decision-control-text-v1.json holds this list in this order,
 # for an implementation outside litetune to compare with.
@@ -255,6 +291,21 @@ CONTROL_TEXT = tuple(
             "<|audio|>",
             "<|video|>",
             '<|"|>',
+            "<end_of_utterance>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<tools>",
+            "</tools>",
+            "<img>",
+            "</img>",
+            "<IMG_CONTEXT>",
+            "<|python_tag|>",
+            "<image>",
+            "<video>",
+            "<fake_token_around_image>",
+            "<global-img>",
+            "<escape>",
+            "<image_soft_token>",
         )
     )
 )

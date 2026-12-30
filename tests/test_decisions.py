@@ -352,7 +352,7 @@ CONTROL_TEXT_FIXTURE = Path(__file__).parent / "fixtures" / "decision-control-te
 # The bytes another implementation compares with; a change to them is made on
 # purpose, with this digest in the same commit.
 CONTROL_TEXT_FIXTURE_SHA256 = (
-    "sha256:78654aacc4661a408df2d19529aec059a10f14e526d729856441e5fcd3ba6cf8"
+    "sha256:60343fd2d8b618494e422d124566c1a61b3cc5f7db6a29718a443b19b3058a07"
 )
 
 
@@ -437,6 +437,16 @@ ADDED_CONTROL_TEXT = {
         "<|video|>",
         '<|"|>',
     ),
+    "smolvlm2-turn": ("<end_of_utterance>",),
+    "lfm2.5-vl": ("<|image_start|>", "<|image_end|>"),
+    "tool-lists": ("<tools>", "</tools>"),
+    "internvl3": ("<img>", "</img>", "<IMG_CONTEXT>"),
+    "llama-3.1": ("<|python_tag|>",),
+    "image-placeholder": ("<image>",),
+    "internvl3-video": ("<video>",),
+    "smolvlm2-picture": ("<fake_token_around_image>", "<global-img>"),
+    "functiongemma-string": ("<escape>",),
+    "gemma-3-picture": ("<image_soft_token>",),
 }
 
 ADDED_MARKERS = [
