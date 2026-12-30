@@ -243,7 +243,8 @@ def main():
             m[:, n:] = NEG
             return run("decode", {"args_0": hidden, "args_1": x, "args_2": m[None, None]})[0, n - 1]
 
-        gen, capped = decode_loop(np, logits_of, ids)
+        own = {**ids, "prompt": clip.get("prompt", ids["prompt"])}
+        gen, capped = decode_loop(np, logits_of, own)
         out["rows"][clip["id"]] = {"ids": gen, "capped": capped, "s": time.time() - started}
         if len(out["rows"]) % 25 == 0:
             write(spec["result_out"], out)
@@ -297,11 +298,13 @@ def main():
     for clip in spec["rows"]:
         started = time.time()
         clip_samples(clip["audio"], clip["sha256"])
-        inputs = processor(prompt_text, audios=og.Audios.open(clip["audio"]))
-        gen = start_generator(og, np, model, inputs["audio_features"].as_numpy(), ids["prompt"],
+        prompt = clip.get("prompt", ids["prompt"])
+        inputs = processor(clip.get("prompt_text", prompt_text),
+                           audios=og.Audios.open(clip["audio"]))
+        gen = start_generator(og, np, model, inputs["audio_features"].as_numpy(), prompt,
                               MAX_TOKENS, chosen)
         got = []
-        while len(ids["prompt"]) + len(got) < MAX_TOKENS:
+        while len(prompt) + len(got) < MAX_TOKENS:
             t = step(np, gen.get_logits(), not got, ids)
             got.append(t)
             if t == ids["end"]:
@@ -361,7 +364,8 @@ def main():
                     state["fed"], state["past"] = len(toks), o.past_key_values
                     return o.logits[0, -1].numpy()
 
-                gen, capped = decode_loop(np, logits_of, ids)
+                gen, capped = decode_loop(
+                    np, logits_of, {**ids, "prompt": clip.get("prompt", ids["prompt"])})
             rows[clip["id"]] = {"ids": gen, "capped": capped, "s": time.time() - started}
         out["sides"][side["name"]] = rows
         write(spec["result_out"], out)
@@ -639,12 +643,22 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     # -- the candidate ---------------------------------------------------------------------------
     candidate_dir = folder
     ids = {**special_ids(candidate_dir, language)}
-    clip_rows = [
+    clip_rows: list[dict[str, Any]] = [
         {"id": c.id, "audio": str(c.audio), "sha256": c.sha256, "language": c.language or language}
         for c in rows
     ]
     other_language = sorted({c.language for c in rows if c.language and c.language != language})
-    if other_language:
+    # A reference `tune` wrote is decoded in the language it was tuned for, as an app given it
+    # would be. One with no tune record (the Hub's own checkpoint, say) was tuned for no language:
+    # each row is decoded with its own language's prompt, a row without a language with
+    # `language`'s.
+    if trecord is None:
+        prompts = {lang: special_ids(candidate_dir, lang)["prompt"] for lang in other_language}
+        for row in clip_rows:
+            if row["language"] in prompts:
+                row["prompt"] = prompts[row["language"]]
+        manifest["row_languages"] = sorted({row["language"] for row in clip_rows})
+    elif other_language:
         limitations.append(
             f"held-out rows in {', '.join(other_language)} are decoded with the prompt of "
             f"{language!r}, the language the checkpoint was tuned for, as an app given it would"
@@ -702,6 +716,9 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             "provider": provider,
             "prompt_text": "".join(names[i] for i in ids["prompt"]),
         }
+        for row in clip_rows:
+            if "prompt" in row:
+                row["prompt_text"] = "".join(names[i] for i in row["prompt"])
     else:
         raise SttVerifyError(f"{folder}: convert.json names format {fmt!r}")
     spec.update(rows=clip_rows, ids=ids)

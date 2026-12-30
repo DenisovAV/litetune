@@ -753,7 +753,10 @@ Before you start:
 - **The language.** A row's `"language"` is a Whisper language code. Rows without one are
   trained with the language the base checkpoint detects on them (the most common answer). The
   tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
-  all training rows; `verify` decodes held-out rows without a language with it.
+  all training rows; `verify` decodes every held-out row with it, a row in another language
+  too, as an app given the checkpoint would. A checkpoint `tune` did not make (the Hub's own
+  `openai/whisper-*`, with no `litetune.json`) is decoded in each row's own language, a row
+  without one in English, litetune's default.
 - **What `tune` does by default.** LoRA rank 32, alpha 64, dropout 0.05, on every attention and
   MLP projection of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0;
   `--method full` trains every weight at 1e-5. `--lora-rank`, `--lora-alpha`, `--lora-dropout`,

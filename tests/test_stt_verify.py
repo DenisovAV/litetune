@@ -800,3 +800,99 @@ def test_a_container_whose_graph_convert_json_does_not_record_fails_the_harness(
     detail = _detail(run, stt_litert.CONTAINER_CHECK.format(precision="int8"))
     assert "the graph section is not the file the export wrote" in detail
     assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared
+
+
+# --- an untuned checkpoint: each row in its own language -----------------------------------------
+
+LANGUAGE_TOKENS = [
+    {"id": 50259, "content": "<|en|>"},
+    {"id": 50266, "content": "<|ja|>"},
+]
+
+
+def _untuned(tmp_path: Path, staged: StagedToolchain, folder: Path) -> Path:
+    """`folder`'s checkpoint with its tune record gone, as the Hub's own checkpoint has none,
+    the conversion recorded in litetune's default language, the held-out rows in ja, sw and none."""
+    tuned = tmp_path / "tune"
+    (tuned / stt_dataset.RECORD_NAME).unlink()
+    tokenizer = json.loads(json.dumps(TOKENIZER))
+    tokenizer["added_tokens"] += LANGUAGE_TOKENS
+    (folder / "tokenizer.json").write_text(json.dumps(tokenizer))
+    record_path = folder.parent / "convert.json"
+    record = json.loads(record_path.read_text())
+    record["language"] = stt_dataset.DEFAULT_LANGUAGE
+    record_path.write_text(json.dumps(record))
+    languages = ["ja", "sw", None]
+
+    def relabel(rows):
+        out = []
+        for i, row in enumerate(rows):
+            row = dict(row)
+            row.pop("language", None)
+            if languages[i % 3]:
+                row["language"] = languages[i % 3]
+            out.append(row)
+        return out
+
+    _rewrite_heldout(tmp_path, relabel)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    return tuned
+
+
+def _prompts(spec: dict[str, Any]) -> list[tuple[str, list[int] | None]]:
+    return [(r["language"], r.get("prompt")) for r in spec["rows"]]
+
+
+EN, JA, SW = 50259, 50266, 50318
+
+
+def test_an_untuned_checkpoint_decodes_each_row_with_its_own_language(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _untuned(tmp_path, staged, folder)
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    want = {"ja": [50258, JA, 50359, 50363], "sw": [50258, SW, 50359, 50363], "en": None}
+    for script in ("candidate.py", "reference.py"):
+        rows = _prompts(_spec(staged, script))
+        assert {lang for lang, _ in rows} == {"ja", "sw", "en"}
+        assert all(prompt == want[lang] for lang, prompt in rows), rows
+    # A row without a language keeps the conversion's, decoded with the spec's own prompt.
+    assert _spec(staged, "candidate.py")["ids"]["prompt"] == [50258, EN, 50359, 50363]
+    assert run.manifest["row_languages"] == ["en", "ja", "sw"]
+    assert not any("held-out rows in" in t for t in run.manifest["limitations"])
+
+
+def test_an_untuned_onnx_folder_gives_each_row_its_own_prompt_text(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _untuned(tmp_path, staged, folder)
+    assert _run(folder, tuned, data=tmp_path / "prep" / "split.json").status == "passed"
+    rows = _spec(staged, "candidate.py")["rows"]
+    texts = {r["language"]: r.get("prompt_text") for r in rows}
+    assert texts == {
+        "ja": "<|startoftranscript|><|ja|><|transcribe|><|notimestamps|>",
+        "sw": PROMPT_TEXT,
+        "en": None,
+    }
+
+
+def test_a_tuned_checkpoint_still_decodes_every_row_in_its_language(staged, tmp_path):
+    assert prepare(tmp_path, language="en").outcome is Outcome.PASSED
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    for script in ("candidate.py", "reference.py"):
+        assert all("prompt" not in r for r in _spec(staged, script)["rows"])
+    assert "row_languages" not in run.manifest
+
+
+@pytest.mark.parametrize(
+    "script", [stt_verify.LITERT_SCRIPT, stt_verify.ONNX_SCRIPT, stt_verify.REFERENCE_SCRIPT]
+)
+def test_every_decoder_takes_a_rows_own_prompt_before_the_specs(script):
+    assert script.count('clip.get("prompt", ids["prompt"])') == 1
+    if script is stt_verify.ONNX_SCRIPT:
+        assert 'clip.get("prompt_text", prompt_text)' in script
+        assert 'ids["prompt"]' not in script.split('clip.get("prompt", ids["prompt"])')[1]
