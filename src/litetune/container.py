@@ -447,8 +447,16 @@ class Plan:
             "volume": self.volume,
             "user": self.user,
             "workarounds": list(self.workarounds),
-            "work_folder": str(self.work) if self.work is not None else None,
+            # Which of `work_roots`, never its path: a record is published beside a model.
+            "work_folder": self.work_folder,
         }
+
+    @property
+    def work_folder(self) -> str | None:
+        """`litetune-cache` or `user-caches`: where the work went, without the path."""
+        if self.work is None:
+            return None
+        return "litetune-cache" if self.work == work_root() else "user-caches"
 
     def work_root(self) -> Path:
         """The first of `work_roots` docker shares, probed once (`_check_shared`) when the first

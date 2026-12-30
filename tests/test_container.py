@@ -802,7 +802,8 @@ def test_a_cache_docker_does_not_share_moves_the_work_to_the_users_own_cache(
     steps = [c for c in fake.containers.values() if c["command"][0] == "python"]
     for c in steps:
         assert Path(c["env"]["LITETUNE_HEARTBEAT"]).parent.parent == fallback
-    assert plan.work == fallback and plan.record()["work_folder"] == str(fallback)
+    assert plan.work == fallback and plan.record()["work_folder"] == "user-caches"
+    assert str(tmp_path) not in json.dumps(plan.record()), "a record names no folder of this host"
     plan.provision()
     assert _work_probes(fake, fallback) == 1, "the folder is probed once a plan"
 
@@ -813,6 +814,7 @@ def test_a_shared_cache_keeps_the_work_beside_the_environments(fake, tmp_path, m
     plan = _plan(fake)
     plan.provision()
     assert plan.work == container.work_root() and not fallback.exists()
+    assert plan.record()["work_folder"] == "litetune-cache"
 
 
 def test_with_no_shared_work_folder_nothing_runs_and_both_are_named(fake, tmp_path, monkeypatch):
