@@ -181,8 +181,9 @@ DEFAULT_LEARNING_RATE = {"full": 1e-4, "lora": 1e-3}
 SMOLVLA_WARMUP_STEPS = 1_000
 SMOLVLA_DECAY_STEPS = 30_000
 # The dtypes `--policy.dtype` takes: GrootConfig and PI05Config refuse any other (lerobot 0.7.1
-# `configuration_groot.py:452-453`, `configuration_pi05.py:145-146`). SmolVLAConfig has no dtype
-# field; its VLM is loaded in bfloat16 (`smolvlm_with_expert.py:96`).
+# `configuration_groot.py:452-453`, `configuration_pi05.py:145-146`). SmolVLA's modeling never
+# reads the dtype its config inherits (`configs/policies.py:67`); its VLM is loaded in bfloat16
+# (`smolvlm_with_expert.py:96`).
 POLICY_DTYPES = ("bfloat16", "float32")
 # GR00T's, LoRA included: GrootConfig's optimizer_lr. SmolVLA's LoRA rate, 1e-3, diverged on GR00T
 # N1.7: `tune --method lora` of nvidia/gr00t17-lerobot-libero_spatial-640 on its LIBERO-Spatial
@@ -267,15 +268,16 @@ UNSET_RECIPE_FLAGS: tuple[tuple[str, str, str], ...] = (
     (
         "max_seq_length",
         "--max-seq-length",
-        "lerobot-train loads the base's saved tokenizer step (policy_preprocessor.json) and "
-        "overrides only its device, normalizer and rename steps (lerobot 0.7.1 "
-        "scripts/lerobot_train.py:659-690), so a new tokenizer_max_length would change the "
-        "policy's config.json and not the width it trains on",
+        "SmolVLA and π0.5 train at the width of the tokenizer step saved with the base "
+        "(policy_preprocessor.json), which lerobot-train loads and overrides only the device, "
+        "normalizer and rename steps of (lerobot 0.7.1 scripts/lerobot_train.py:660-689), so a "
+        "new tokenizer_max_length would change the policy's config.json and not the width it "
+        "trains on; GrootConfig has no token limit",
     ),
     (
         "lora_dropout",
         "--lora-dropout",
-        "LeRobot's PeftConfig has no dropout field (lerobot 0.7.1 configs/default.py:246-275), "
+        "LeRobot's PeftConfig has no dropout field (lerobot 0.7.1 configs/default.py:246-276), "
         "so its LoRA keeps PEFT's own default",
     ),
 )
@@ -376,8 +378,9 @@ class VlaTuneRequest:
                 )
             if self.policy_type not in (GROOT, PI05):
                 raise VlaTuneError(
-                    f"--dtype {self.dtype}: SmolVLAConfig has no dtype field (lerobot 0.7.1), "
-                    "so a SmolVLA run has none to set; --dtype is read for GR00T and π0.5"
+                    f"--dtype {self.dtype}: SmolVLA's modeling does not read a dtype (lerobot "
+                    "0.7.1; its VLM loads in bfloat16), so a SmolVLA run has none to set; --dtype "
+                    "is read for GR00T and π0.5"
                 )
         if self.policy_type == GROOT and self.env is envs.VLA:
             object.__setattr__(self, "env", envs.VLA_GROOT)
@@ -610,9 +613,11 @@ def train_argv(
     frequencies and its schedule in micro-batches (one loop step is one micro-batch, and the
     Accelerator steps the scheduler on every one of them, `step_scheduler_with_optimizer` False:
     lerobot 0.7.1 scripts/lerobot_train.py:769-773 and :845-872, configs/accelerator.py:416), so
-    each of those is given `accumulation` times over: the same frames per update and the same
-    schedule over the frames seen. SmolVLA's warmup and decay come from the base's config.json,
-    which the script reads, so the script scales those (`scaled_schedule_argv`).
+    each of those is given `accumulation` times over: a batch of frames per update and the
+    schedule counted over the frames seen. LeRobot cycles a loader that keeps its last, shorter
+    micro-batch (`drop_last=False`), so an epoch's last update can hold fewer frames. SmolVLA's
+    warmup and decay come from the base's config.json, which the script reads, so the script
+    scales those (`scaled_schedule_argv`).
     """
     k = request.accumulation
     loop_steps = steps * k
@@ -1003,14 +1008,17 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
         from peft import PeftConfig, PeftModel
 
         config = PreTrainedConfig.from_pretrained(checkpoint)
-        if kind == "pi05":
+        if kind in ("pi05", "groot"):
             import torch
 
-            # LeRobot builds π0.5 in its config's dtype, the checkpoint's bfloat16, with only the
-            # vision path and the norms kept in float32 (lerobot 0.7.1 modeling_pi05.py:426-447),
+            # GR00T's own default is float32 (GrootConfig.dtype), so this changes a GR00T merge
+            # only after a `--dtype bfloat16` run: GrootPolicy casts to float32 only when its
+            # config says so (lerobot 0.7.1 modeling_groot.py:120-121). LeRobot builds π0.5 in
+            # its config's dtype, the checkpoint's bfloat16, with only the vision path and the
+            # norms kept in float32 (lerobot 0.7.1 modeling_pi05.py:426-447),
             # and PEFT adds the update in the weight's own dtype (peft 0.22.0
-            # tuners/lora/layer.py:1474,1486): there the merge rounds most of it away. Merged in
-            # float32; written by `write_in_base_layout`.
+            # tuners/lora/layer.py:1474,1486): there the merge rounds most of it away. Both merge in
+            # float32; π0.5's file is written by `write_in_base_layout`.
             config.dtype = torch.float32
         peft_config = PeftConfig.from_pretrained(str(checkpoint))
         base = cls.from_pretrained(
@@ -1020,7 +1028,7 @@ def save_policy(checkpoint, policy_dir, kind=POLICY_TYPE):
         # A copy of each adapted base weight, which the merge writes into, and the update it
         # should add: if PEFT loads no adapter weights the merge changes nothing and the
         # "merged" policy is the base. Each merged element is also checked against base + update
-        # within the weight's own dtype rounding: π0.5 merges in float32, which keeps the update.
+        # within the weight's own dtype rounding: π0.5 and GR00T merge in float32, which keeps it.
         before, expected = expected_deltas(merged)
         policy = merged.merge_and_unload()
         merge = merge_change(before, policy.state_dict(), expected)
@@ -1924,7 +1932,7 @@ def _run(
                 "one checkpoint at the last step, so nothing was kept. Remove "
                 f"{request.run_dir} before running again: LeRobot does not train into an "
                 "existing run directory",
-                observed={"timeout_s": request.timeout_s, "steps": steps},
+                observed={"timeout_s": request.timeout_s, "steps": steps * request.accumulation},
             ),
             attempted=True,
         )

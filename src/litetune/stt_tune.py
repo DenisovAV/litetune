@@ -261,6 +261,7 @@ class SttTuneRequest:
                 if self.micro_batch_size is not None
                 else {}
             ),
+            **({"dtype": self.dtype} if self.dtype is not None else {}),
         }
 
 

@@ -514,3 +514,16 @@ def test_the_scripts_passes_weigh_each_part_by_its_labelled_tokens():
         tokens = [v for row in losses[first : first + len(part)] for v in row]
         weighted += sum(tokens) / len(tokens) * share
     assert weighted == pytest.approx(sum(flat) / len(flat))
+
+
+def test_the_training_loop_runs_the_micro_batch_passes_and_weighs_each():
+    script = stt_tune._TRAIN_SCRIPT
+    # The loop's own uses of `passes`, which a test cannot run without torch; a run comparing
+    # whole and micro-batched training on whisper-tiny is in the pull request that added them.
+    assert 'for part, share in passes(batch, spec.get("micro_batch_size")):' in script
+    assert "if share is not None:\n                loss = loss * share" in script
+
+
+def test_a_given_dtype_is_recorded_in_the_settings(tmp_path):
+    assert _request(tmp_path, dtype="float32").settings()["dtype"] == "float32"
+    assert "dtype" not in _request(tmp_path).settings()

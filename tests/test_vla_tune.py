@@ -1871,7 +1871,7 @@ def test_a_dtype_reaches_lerobot_for_groot_and_pi05(split, tmp_path, kind, dtype
 
 
 def test_a_dtype_is_refused_for_smolvla_and_float16_for_every_policy(split, tmp_path):
-    with pytest.raises(VlaTuneError, match="SmolVLAConfig has no dtype field"):
+    with pytest.raises(VlaTuneError, match="SmolVLA's modeling does not read a dtype"):
         _request(split, tmp_path, dtype="float32")
     with pytest.raises(VlaTuneError, match="one of bfloat16, float32"):
         _request(split, tmp_path, model=str(_policy(tmp_path, "pi05")), dtype="float16")
@@ -1990,3 +1990,68 @@ def test_the_cli_refuses_a_recipe_flag_lerobot_cannot_set_with_why(
     assert vla_dispatched == []
     err = capsys.readouterr().err
     assert flag in err and said in err
+
+
+def _run_script_main(script, tmp_path: Path, kind: str, config: dict[str, Any], **spec: Any):
+    """The script's main() up to lerobot-train, which exits 1: what it was given to run."""
+    seen: list[list[str]] = []
+
+    def run(argv, stdout=None, stderr=None):
+        seen.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1)
+
+    script["model_config"] = lambda s: (config, None, None, None)
+    script["check_dataset"] = lambda s: ({}, None)
+    script["versions"] = lambda: {}
+    script["__file__"] = "vla_train_script.py"
+    script["subprocess"] = types.SimpleNamespace(run=run, STDOUT=subprocess.STDOUT)
+    spec_path = tmp_path / "spec.json"
+    full = {
+        "policy_type": kind,
+        "model": "base",
+        "model_is_local": True,
+        "train_module": "lerobot.scripts.lerobot_train",
+        "train_argv": ["--steps=40"],
+        "train_log": str(tmp_path / "train.log"),
+        "run_dir": str(tmp_path / "run"),
+        "policy_dir": str(tmp_path / "policy"),
+        "result_out": str(tmp_path / "result.json"),
+        "widths": {},
+    } | spec
+    spec_path.write_text(json.dumps(full), encoding="utf-8")
+    old = sys.argv
+    sys.argv = ["vla_train_script.py", str(spec_path)]
+    try:
+        with pytest.raises(SystemExit) as stop:
+            script["main"]()
+    finally:
+        sys.argv = old
+    assert stop.value.code in (1, REFUSED_EXIT)
+    return seen, json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+
+
+def test_the_scripts_main_scales_smolvlas_schedule_only_with_accumulation(script, tmp_path):
+    config = {"type": "smolvla", "scheduler_warmup_steps": 100, "scheduler_decay_steps": 900}
+    (a, b) = (tmp_path / "a", tmp_path / "b")
+    a.mkdir()
+    b.mkdir()
+    seen, _ = _run_script_main(script, a, "smolvla", config, accumulation=4)
+    assert seen[0][-2:] == [
+        "--policy.scheduler_warmup_steps=400",
+        "--policy.scheduler_decay_steps=3600",
+    ]
+    plain, _ = _run_script_main(script, b, "smolvla", config)
+    assert plain[0][-1] == "--steps=40"
+
+
+def test_the_scripts_main_refuses_a_schedule_that_is_not_a_step_count(script, tmp_path):
+    config = {"type": "smolvla", "scheduler_warmup_steps": "soon"}
+    seen, result = _run_script_main(script, tmp_path, "smolvla", config, accumulation=2)
+    assert seen == []
+    assert result["refused_check"] == "model" and "not a step count" in result["refused"]
+
+
+def test_the_scripts_main_leaves_groot_and_pi05_schedules_to_train_argv(script, tmp_path):
+    config = {"type": "groot", "scheduler_warmup_steps": 100}
+    seen, _ = _run_script_main(script, tmp_path, "groot", config, accumulation=4)
+    assert not [a for a in seen[0] if "scheduler_" in a]

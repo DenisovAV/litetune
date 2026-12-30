@@ -860,11 +860,12 @@ Before you start:
 - **The recipe flags.** `--learning-rate`, `--batch-size`, `--seed`, and with `--method lora`
   `--lora-rank` and `--lora-alpha`, set LeRobot's values. `--micro-batch-size`, a divisor of the
   batch, splits it: LeRobot accumulates the gradient over batch ÷ micro-batch passes, and litetune
-  counts LeRobot's steps, its warmup and its decay in micro-batches, so each update sees the
-  batch's frames on the same schedule. `--dtype float32` or `--dtype bfloat16` sets a GR00T or
-  π0.5 policy's dtype; SmolVLA's config has none. `--max-seq-length` and `--lora-dropout` are
-  refused with the reason: LeRobot 0.7.1 trains at the tokenizer width saved with the base, and
-  its LoRA settings have no dropout.
+  counts LeRobot's steps, its warmup and its decay in micro-batches, so each update sees a batch
+  of frames on the same schedule. `--dtype float32` or `--dtype bfloat16` sets a GR00T or
+  π0.5 policy's dtype; SmolVLA's modeling reads none. `--max-seq-length` and `--lora-dropout` are
+  refused with the reason: LeRobot 0.7.1 trains SmolVLA and π0.5 at the tokenizer width saved
+  with the base and GR00T has no token limit, and its LoRA settings have no dropout. A LoRA run
+  in bfloat16 is merged in float32.
 - **What `tune` writes.** `tuned/policy/` is a plain LeRobot policy directory (`config.json`,
   `model.safetensors` and the pre- and post-processor files), loaded back with
   `SmolVLAPolicy.from_pretrained` before `tune` finishes; `tuned/litetune.json` records the run
