@@ -382,7 +382,7 @@ base, inspect, or ship on its own.
 `<output-dir>/model`: safetensors, the tokenizer, and a `litetune.json` naming the base model,
 the revision it loaded (the commit a Hub id resolved to, or the one a Hugging Face cache snapshot
 directory names) and the prompt mode. With the default merged delivery it is saved in the dtype it trained in
-(bfloat16 unless `--dtype float32`, or on MPS, where the default is float32), and its
+(bfloat16 unless `--dtype float32`, or on MPS, where the default is float32 but for a base held in 4 bits or one that fits only in bfloat16), and its
 `config.json` carries `use_cache: false`, set for training and not reset. A LoRA run also keeps
 the PEFT adapter in `<output-dir>/adapter`, and the run's record is `<output-dir>/metrics.json`.
 With `--delivery adapter` the adapter also carries `litetune-adapter.json`, the record

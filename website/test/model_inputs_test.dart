@@ -569,11 +569,11 @@ void main() {
       'InternVL3 1B': ModelType.vlm,
       'EmbeddingGemma 2': ModelType.multimodalEmbedding,
       'bge-small-en-v1.5': ModelType.embedding,
-      'SmolVLA LIBERO': ModelType.vla,
-      'GR00T N1.7 LIBERO-Spatial': ModelType.vla,
-      'Whisper tiny FLEURS Swahili': ModelType.stt,
-      'Whisper base FLEURS Swahili': ModelType.stt,
-      'Whisper small FLEURS Swahili': ModelType.stt,
+      'SmolVLA': ModelType.vla,
+      'GR00T N1.7': ModelType.vla,
+      'Whisper tiny': ModelType.stt,
+      'Whisper base': ModelType.stt,
+      'Whisper small': ModelType.stt,
       'π0.5': ModelType.vla,
     });
     // Every other card is a language model of text alone.

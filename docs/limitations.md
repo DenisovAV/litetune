@@ -116,7 +116,8 @@
   `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16` with `exact-text`, and
   `LiquidAI/LFM2.5-VL-450M`, `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` and
   `OpenGVLab/InternVL3-1B-hf` with `exact-text` on pictures, one dataset (beans), each with a
-  conversion cost against its own float model. The tool-call scorer through the runtime's tool path is
+  conversion cost against its own float model, and `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`
+  on video, one dataset (CLEVRER). The tool-call scorer through the runtime's tool path is
   measured on ten of them besides FunctionGemma, each on one task, `google/mobile-actions`:
   `google/gemma-4-E2B-it`, `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16` and `-E4B-BF16`, `Qwen/Qwen3-0.6B`,
   `Qwen/Qwen2.5-0.5B-Instruct`, `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-4B`, `LiquidAI/LFM2.5-350M`,
@@ -308,7 +309,8 @@
 
 - **It scores lower where the base also fits in bfloat16**: 0.0233 on Qwen3-1.7B, on average
   over five seeds, more after int4. `tune` takes it only for a base that does not fit.
-- **Measured on one task with short rows**, on Qwen3 1.7B and 8B and Gemma 4 31B. Tool
+- **Measured on one task with short rows**, on Qwen3 1.7B and 8B and Gemma 4 31B, and on
+  Qwen2.5-0.5B-Instruct on a Mac's GPU. Tool
   declarations, decisions and structured output on a 4-bit base have not been.
 - **CUDA or a Mac's GPU, the merged delivery only**, through bitsandbytes 0.51.0, which
   publishes Linux and Windows wheels and a macOS 14 wheel for Apple silicon. Text rows on
@@ -337,7 +339,8 @@
   ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)), and an
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with
   their pictures ([notes](notes/vlm-pictures.md#int4-on-litert); measured on one checkpoint of each on
-  300 held-out pictures), and never on rows it writes itself: with no rows with their pictures
+  300 held-out pictures), a SmolVLM2 checkpoint trained on videos on its rows with their
+  frames, and never on rows it writes itself: with no rows with their pictures
   its int4 recipes export nothing, and with fewer than 16 its int4 is rounded to nearest and
   `int4-tuned` is not made. Where GPTQ cannot
   apply (a model that does not load as a causal language model, an input width 32 does not
@@ -780,7 +783,8 @@ flags, and that bundle runs.
   EmbeddingGemma 2 encoder, a generation bundle for `gemma-3-text`, `qwen-3`,
   `qwen-2.5` and `minicpm5` and a SmolVLA policy for QCS8275
   ([NPU targets](formats.md#npu-targets)), and
-  refuses FunctionGemma and any checkpoint `tune` trained with tool declarations. The tool-calling NPU bundle described under
+  refuses FunctionGemma, any checkpoint `tune` trained with tool declarations, and a language
+  model whose checkpoint takes pictures or audio as well as text. The tool-calling NPU bundle described under
   *Known to be broken* was built by hand: the four functions in litert-torch's
   `generative/export_hf/experimental/npu_export/stages.py` — `npu_export`,
   `npu_calibrate` on 64 tool prompts disjoint from the scored set,

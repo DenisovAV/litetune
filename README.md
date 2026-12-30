@@ -15,7 +15,7 @@ conversion cost, with an interval, before you ship it.
 | **In** | your rows as JSONL (`prompt` and `target`; a WAV clip and its transcript for speech to text), or a LeRobot dataset for a robot policy, and a Hugging Face checkpoint |
 | **Out** | a `.litertlm` for LiteRT-LM (a whole model, or a LoRA file on a shared base) or a folder for ONNX Runtime GenAI; a Whisper or a robot policy to LiteRT or ONNX; the tuned Hugging Face checkpoint stays in `tuned/model` |
 | **Checked on** | CPU, GPU and NPU, against the float model it came from |
-| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) and audio (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B), speech to text (Whisper), robot actions |
+| **Tasks** | text answers, JSON by a schema, tool calls through the runtime, decisions among options, images (Gemma 4 E2B, E4B and 31B, Nemotron 3.5 Bolt E2B and E4B, LFM2.5-VL-450M, SmolVLM2-500M, InternVL3-1B) audio (Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B and E4B) and video (SmolVLM2-500M), speech to text (Whisper), robot actions |
 | **Models** | Gemma 3 and 4, FunctionGemma, EmbeddingGemma 2, bge-small-en-v1.5, Qwen 2.5, 3 and 3.5, LFM2 and LFM2.5, MiniCPM5, Granite 4.1, Nemotron 3.5 Bolt, SmolVLM2, InternVL3; Whisper tiny, base and small; robot policies SmolVLA, GR00T N1.7 and π0.5 ([full list][models]) |
 | **Install** | `pip install litetune` or `brew install DenisovAV/tap/litetune` ([platforms](#install)) |
 | **License** | Apache-2.0 |
@@ -82,6 +82,7 @@ On Linux some stages need system packages pip cannot install (Debian/Ubuntu name
 |---|---|
 | `convert litertlm` or `verify` of a language model's `.litertlm` | `libvulkan1`: `litert-lm` `dlopen()`s a Vulkan-linked library even for the CPU backend, and without it every `litert-lm` invocation, `--help` included, dies in under a second |
 | `convert litertlm --npu` for a Qualcomm SoC | `libc++1`, `libatomic1`, and `libvulkan1` for a language model |
+| `prepare` of rows with a video | `ffmpeg` |
 | a robot policy: `prepare`, `tune`, `convert onnx`, `verify` offline, and GR00T's and π0.5's `convert litertlm` | `ffmpeg` |
 | a robot policy: `verify` in LIBERO's simulator | `libegl1`, `libgl1`, `libosmesa6`, `libglib2.0-0`, `ffmpeg` |
 
@@ -91,7 +92,7 @@ sudo apt-get install -y libvulkan1     # e.g. for a language model's .litertlm
 
 `tune` and `convert onnx` of a language model need none of these; `verify` of an ONNX folder
 for WebGPU needs a Vulkan driver that lists a GPU ([ONNX folders][formats/an-onnx-folder-for-onnxruntime-genai-convert-onnx]).
-macOS needs nothing extra; Colab works out of the box.
+macOS needs nothing extra but Homebrew's `ffmpeg` for rows with a video ([why][reference/install-in-detail]); Colab works out of the box.
 
 ## From your data to a shippable bundle
 

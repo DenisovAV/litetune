@@ -53,7 +53,7 @@ void main() {
     // formats*.
     final notes = [for (final (_, note) in RuntimesStrip.runtimes) note];
     expect(notes.take(2), everyElement(endsWith('on-device LLM runtime')));
-    expect(notes.skip(2), everyElement(contains('for a robot policy')));
+    expect(notes.skip(2), everyElement(contains('a robot policy')));
     // A folder per execution provider (`onnx_convert.EXECUTION_PROVIDERS`),
     // named as one list.
     expect(Formats.onnx, contains('(CPU, CUDA, WebGPU)'));

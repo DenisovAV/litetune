@@ -18,7 +18,7 @@ class SpeechModels extends StatelessComponent {
   const SpeechModels({super.key});
 
   static const MeasuredRun whisperTiny = (
-    name: 'Whisper tiny FLEURS Swahili',
+    name: 'Whisper tiny',
     slug: 'whisper-tiny',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],
@@ -32,7 +32,7 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const MeasuredRun whisperBase = (
-    name: 'Whisper base FLEURS Swahili',
+    name: 'Whisper base',
     slug: 'whisper-base',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],
@@ -46,7 +46,7 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const MeasuredRun whisperSmall = (
-    name: 'Whisper small FLEURS Swahili',
+    name: 'Whisper small',
     slug: 'whisper-small',
     formats: [ModelFormat.litert, ModelFormat.onnx],
     inputs: [ModelInput.audio],
@@ -63,24 +63,26 @@ class SpeechModels extends StatelessComponent {
 
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =
-      'a speech-to-text model, tuned by litetune with LoRA '
-      'on FLEURS Swahili (google/fleurs, sw_ke). It reads a clip of up to 30 '
-      'seconds and writes what it says. litetune converts it into LiteRT '
-      "files in the two-signature layout flutter_edge_ai_speech's Whisper "
-      'profile runs, at fp32, fp16 (fp16 weights, int8 embedding table), int8 and '
-      'int4, and into onnxruntime-genai folders '
-      'for the CPU, CUDA and WebGPU, and compares each with the tuned '
-      'checkpoint on word error rate.';
+      'a speech-to-text model: it reads a clip of up to 30 seconds and writes '
+      'what it says. litetune converts it into LiteRT files in the '
+      "two-signature layout flutter_edge_ai_speech's Whisper profile runs, at "
+      'fp32, fp16 (fp16 weights, int8 embedding table), int8 and int4, and '
+      'into onnxruntime-genai folders for the CPU, CUDA and WebGPU. To measure '
+      'what conversion costs, litetune tuned it with LoRA on the Swahili clips '
+      "of FLEURS (google/fleurs, sw_ke), Google's set of read speech in 102 "
+      'languages, and compares each file with the tuned checkpoint on word '
+      'error rate.';
 
   static const _section = 'speech-to-text-whisper-on-fleurs-swahili';
+  static const _cpu = 'whisper-conversion-cost-on-the-cpu';
+  static const _macGpu = 'the-same-whisper-files-on-a-mac-metal-gpu';
 
   static const List<RanOn> _runtimes = [
-    (target: RunTarget.cpu, anchor: _section),
-    (
-      target: RunTarget.macGpu,
-      anchor: 'the-same-whisper-files-on-a-mac-metal-gpu',
-    ),
-    (target: RunTarget.linuxGpu, anchor: 'whisper-onnx-folders-on-cuda'),
+    (target: RunTarget.cpu, anchor: _cpu),
+    (target: RunTarget.macGpu, anchor: _macGpu),
+    (target: RunTarget.onnxCpu, anchor: _cpu),
+    (target: RunTarget.onnxMacGpu, anchor: _macGpu),
+    (target: RunTarget.onnxLinuxGpu, anchor: 'whisper-onnx-folders-on-cuda'),
   ];
 
   /// The cards, in order.

@@ -127,7 +127,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
   ),
   "smolvlm2-500m": (
     about:
-        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language.",
+        "SmolVLM2-500M-Video is a multimodal model developed by Hugging Face that takes videos, images and text and generates text, for tasks such as answering questions about media, comparing visual content or transcribing text from images. It is based on Idefics3, with SigLIP as its image encoder and SmolLM2 as its text decoder. Its config gives the text model a context of 8,192 tokens, and the card lists English as its language.",
     licence: (
       name: "Apache License 2.0",
       link: "https://www.apache.org/licenses/LICENSE-2.0",
@@ -184,6 +184,45 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
             verdict: CostVerdict.noise,
             source:
                 "three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b",
+          ),
+        ],
+      ),
+      (
+        text:
+            "Fine-tuned with LoRA on its text decoder on CLEVRER's descriptive questions about 101 clips, split by clip, 797 rows for training and 307 held out, each asked to answer in one word: the float model answered 0.4984 of the 307 held-out rows exactly in transformers.",
+        sources: ["smolvlm2-500m-on-video-clevrer"],
+        rows: [
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int8",
+            float: "0.4984",
+            cost: "−0.0261 [−0.0625, +0.0082]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro CPU",
+            precision: "int4 by GPTQ",
+            float: "0.4984",
+            cost: "+0.0065 [−0.0310, +0.0445]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "LiteRT-LM 0.21.0, Apple M5 Pro GPU",
+            precision: "int8",
+            float: "0.4984",
+            cost: "−0.0098 [−0.0405, +0.0197]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
+          ),
+          (
+            runtime: "ONNX Runtime GenAI, Apple M5 Pro CPU",
+            precision: "int8, `cpu-int8` folder",
+            float: "0.4984",
+            cost: "0.0000 [−0.0235, +0.0235]",
+            verdict: CostVerdict.noise,
+            source: "smolvlm2-500m-on-video-clevrer",
           ),
         ],
       ),

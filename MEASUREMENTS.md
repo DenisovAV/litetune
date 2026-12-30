@@ -21,7 +21,7 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 than to write an answer; the sections after those cover EmbeddingGemma 2 and bge-small-en-v1.5,
 NPUs, GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
 ONNX folders, `.litertlm` files with float32 and float16
-weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then three Whispers, tiny, base and small, tuned to
+weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then SmolVLM2-500M tuned on videos, and Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips; then three Whispers, tiny, base and small, tuned to
 transcribe Swahili speech. The last three are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator,
 and π0.5, converted, compared with its float policy offline and its LiteRT and ONNX int8
@@ -37,7 +37,8 @@ Every paired interval here follows litetune 0.12.3's rule, recomputed from its n
 discordant count: McNemar's, never narrower than the rule of three, 3/n, so a difference with
 two discordant rows or fewer reads ±3/n, not ±0.0000 ([docs/verify.md](docs/verify.md)). The
 averages over seeds in "Training on torch 2.15.0 and transformers 5.27.1" and "A LoRA on a 4-bit
-base (QLoRA)" have intervals of their own, named there. litetune after 0.13.2 reports Tango's
+base (QLoRA)" have intervals of their own, named there, and so do "SmolVLM2-500M on video:
+CLEVRER" (Tango's) and "Speech to text: Whisper on FLEURS Swahili" (a paired bootstrap). litetune 0.13.3 and later reports Tango's
 score interval instead ([docs/verify.md](docs/verify.md)); the intervals here are not
 recomputed, and whether each one resolves is the same under both.
 
@@ -149,6 +150,7 @@ are `verify` numbers taken on 0.16.1, and the phone runs ran on the device.
 | 0.12.3 – 0.12.4 | `litert-lm==0.20.0`; ONNX folders as in 0.11.1; a GR00T ONNX folder is checked offline in `envs.VLA_GROOT`, on `onnxruntime==1.32.0` | unchanged, except that `envs.VLA_GROOT` adds `onnx==1.23.2`, `onnx-ir==1.2.0`, `onnxscript==0.7.2` and `onnxruntime==1.32.0`, for `convert onnx` of a GR00T policy | unchanged |
 | 0.13.0 | `litert-lm==0.21.0`; ONNX folders on `onnxruntime-genai==0.20.0` (`-cuda` for a `cuda-*` folder), `onnxruntime==1.32.0` (`onnxruntime-gpu==1.32.0` for CUDA, plus `onnxruntime-ep-webgpu==0.6.0` for WebGPU) and `numpy==2.5.5`; a phone's NPU on LiteRT-LM 0.21.0 with QNN 2.53.0, an Intel NPU on `native-v0.21.0` | `litert-torch==0.11.1`, `litert-lm-builder==0.21.0`, `ai-edge-litert==2.4.1`, `litert-quantizer==0.12.0`, `litert-converter==0.6.0`, `transformers==5.27.1`, `numpy==2.5.5`; `convert onnx` on `torch==2.16.0`, `onnx==1.24.0`, `onnx-ir==1.2.0`; `--npu` on QAIRT 2.53.0.261127 for a phone (SDK 2.5.0 for an EmbeddingGemma 2 encoder, `litert-torch-nightly==0.12.0.dev20261221` with SDK nightly 2.6.0.dev20261221 for a language model), QAIRT 2.52 for QCS8275 (SDK 2.4.1), `ai-edge-litert==2.5.0` with `openvino==2026.5.0` for Intel; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for a SmolVLA policy's ONNX export and `torch==2.14.1` for its LiteRT export and a GR00T N1.7 policy's | `torch==2.15.0`, `transformers==5.27.1`, `peft==0.22.0`, plus `bitsandbytes==0.51.0` for a base held in 4 bits; robot policies on `lerobot==0.7.1` and `transformers==5.22.2`, with `torch==2.15.0` for SmolVLA and `torch==2.14.1` for GR00T N1.7, LIBERO on `hf-libero==0.1.6` and `mujoco==3.3.7`; Python 3.12 or newer |
 | 0.13.1 – 0.13.2 | unchanged | unchanged, except that `envs.EXPORT_VISION`, which exports a checkpoint tuned on pictures or sound clips, adds `num2words==0.5.14` | unchanged, except that `envs.TRAIN_VISION` and `envs.TRAIN_AUDIO` add `num2words==0.5.14` |
+| 0.13.3 | unchanged | unchanged, except that `convert onnx` of Gemma 4 and Nemotron 3.5 Bolt runs in `envs.ONNX_MOBIUS` (`mobius-onnx==0.2.0` with `torch==2.15.0`, `transformers==5.27.1`, `onnx==1.24.0` and the versions it pins beside them), and a video's frames are read in `envs.VIDEO_FRAMES` (`torchcodec==0.17.0` and the system's `ffmpeg`) | unchanged, except that a picture model held in 4 bits trains in `envs.TRAIN_VISION_QLORA`, which adds `bitsandbytes==0.51.0` and `accelerate==1.16.0` |
 
 To reproduce a published number, install the release that took it: every section
 of this file that `verify` produced on litert-lm 0.16.1 was taken with
@@ -2283,7 +2285,9 @@ in `verify`'s rendering check.
 | Cost of conversion | — | 0.0000 *(0 discordant)* | **+0.0267** ±0.0185 *(resolved, 32 discordant)* | — |
 
 Bundles of 20,134,074,464 (fp32) and 2,840,467,600 bytes (int4) for both E2B checkpoints, and
-32,547,133,536 and 4,588,411,024 for both E4B checkpoints.
+32,547,133,536 and 4,588,411,024 for both E4B checkpoints. The E4B checkpoints' int4 by GPTQ
+was measured later, beside their int4-tuned, in
+[int4-tuned on language models](#int4-tuned-on-language-models).
 
 **int4 was rounded to nearest by default, before #190.** `convert litertlm --recipe int4`, with no other
 flag, wrote every int4 bundle in the table's rounded column: the GPTQ step did not finish inside
@@ -2313,7 +2317,7 @@ adapter run's merged checkpoint: 0.6550 against 0.6717, a cost of +0.0167 ±0.01
 30 discordant)*; the float twin matched to at most 3.97e-06 nats per token on its four rows, and
 the file moved the probe by 21.6 nats.
 
-Not measured: int4 by GPTQ on E4B, merged fp16 and int8 `.litertlm` files, a GPU candidate and a
+Not measured: merged fp16 and int8 `.litertlm` files, a GPU candidate and a
 phone, a LoRA file on E4B (no base with slots is exported for it), and more than one seed. Tool
 calls through the runtime are measured in [Nemotron 3.5 Bolt E2B through the runtime's tool path](#nemotron-35-bolt-e2b-through-the-runtimes-tool-path).
 
@@ -2688,7 +2692,7 @@ Both bundles are 3,013,053,776 bytes.
 
 LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B calibrate with their pictures: GPTQ gives
 their language model the training rows it draws, each with its picture, spliced in by the checkpoint's own
-vision tower and projector, where Gemma 4 E2B's calibration reads the text alone. Their int4,
+vision tower and projector, where Gemma 4 E2B's calibration read the text alone before 0.13.3. Their int4,
 and the int4-tuned of LFM2.5-VL-450M and InternVL3-1B, are measured in
 [Three picture models](#three-picture-models-lfm25-vl-450m-smolvlm2-500m-and-internvl3-1b).
 
@@ -2746,8 +2750,10 @@ verifies ran on LiteRT-LM 0.21.0's CPU backend.
 Gemma 4 E2B tuned on pictures (the seed-1 checkpoint of
 [Gemma 4 E2B tuned on pictures: beans](#gemma-4-e2b-tuned-on-pictures-beans), whose int4 by
 GPTQ is under [int4 by GPTQ](#int4-by-gptq); 300 held-out pictures). Its GPTQ calibrated on the
-text of its rows, and the tuning fit on the same text, without the pictures; from the release
-after 0.13.2 its GPTQ calibrates on the pictures
+text of its rows, and the tuning fit on the same text, without the pictures. Its int4 is a
+GPTQ build of its own, 3,012,972,288 bytes against the 3,013,053,776 of the one under *int4 by
+GPTQ*: both score 0.9467, here with 6 rows discordant, there with 8. From 0.13.3
+its GPTQ calibrates on the pictures
 ([Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips](#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)):
 
 | model | float | int4 | cost | int4-tuned | cost | tuned against int4 | held-back KL |
@@ -2799,7 +2805,7 @@ the tuning wrote. The tuning also trained 61 norms; the step kept was 400.
 
 ### As an ONNX folder
 
-`convert onnx` builds neither Gemma 4 nor Bolt, so its int4-tuned was measured on
+`convert onnx` built neither Gemma 4 nor Bolt before 0.13.3, so its int4-tuned was measured on
 gemma-3-270m-it, Qwen2.5-0.5B-Instruct and Qwen3.5-0.8B. The first two were tuned again here
 on the same rows as *ONNX folders per execution provider* (LoRA, one epoch, float32). One
 `convert onnx --recipe int4 --recipe int4-tuned` each ran on a Mac (Apple M-series, the tuning
@@ -4853,10 +4859,13 @@ gave transformers' token ids on all 300 prompts, the 4B's with thinking off.
 | folder bytes | — | 16,911,309,846 | 5,549,064,276 | 3,126,934,105 | 16,911,245,382 | 8,499,363,543 | 5,236,548,511 | 2,854,149,500 |
 
 Cells are exact match, then the cost of conversion with its paired interval.
+The `webgpu-fp16` and `webgpu-int8` folders here were built before 0.13.3, which sets
+`enableMatmulFp32Accumulation` in such folders (#253); a folder converted since adds up its
+MatMuls in float32 and has not been measured here.
 
 **fp32 gives the float model's text on both providers**: the reference's text on all 300 rows, for each
-size. **No cost resolves**, at any precision, size or provider: the largest is int4's +0.0100 on
-the 0.8B's CPU, with an interval of ±0.0236. int4 changes the text of 10 to 17 rows in 300.
+size. **No cost resolves**, at any precision, size or provider: the largest is +0.0100, the 0.8B's
+`cpu-int4` (±0.0236) and `webgpu-int8` (±0.0146). int4 changes the text of 10 to 17 rows in 300.
 
 ### CUDA on an NVIDIA A100
 
@@ -6212,7 +6221,7 @@ same sha256 on both):
 ([Qwen 3.5 as ONNX folders](#qwen-35-as-onnx-folders)), and MiniCPM5 and FunctionGemma,
 FunctionGemma on the tool path too
 ([MiniCPM5, Granite 4.1, FunctionGemma and the tool path as ONNX folders](#minicpm5-granite-41-functiongemma-and-the-tool-path-as-onnx-folders));
-Gemma 4 is still refused. As observed then:
+Gemma 4 was refused until 0.13.3, and converts since #240. As observed then:
 
 - MiniCPM5 built and generated, but onnxruntime-genai's tokenizer refuses its tokenizer
   (`Invalid regex: \p{N}+`), and an app tokenizes with it.
@@ -6267,6 +6276,9 @@ it generated.
 | folder bytes | — | 1,996,093,848 | 1,003,833,913 | 685,424,398 | 371,737,041 |
 
 Cells are exact match, then the cost of conversion with its paired interval.
+The `webgpu-fp16` and `webgpu-int8` folders here were built before 0.13.3, which sets
+`enableMatmulFp32Accumulation` in such folders (#253); a folder converted since adds up its
+MatMuls in float32 and has not been measured here.
 
 **fp32 on WebGPU is the float model**: the reference's text on every row, for both. **fp16 and
 int8 cost nothing this sample resolves.** **int4 costs, resolved, on both**: 0.3467 on
@@ -6290,6 +6302,10 @@ MiB.
 | same text | — | 599/600 | 586/600 | 240/600 | 600/600 | 595/600 | 586/600 | 239/600 | 237/600 |
 | Qwen2.5-0.5B-Instruct | **0.7333** | 0.7350, −0.0017 ±0.0050 | 0.7333, 0.0000 ±0.0080 | 0.7117, 0.0217 ±0.0199 *(resolved)* | 0.7333, 0.0000 ±0.0050 | 0.7333, 0.0000 ±0.0080 | 0.7317, 0.0017 ±0.0086 | 0.7133, 0.0200 ±0.0207 *(unresolved)* | 0.7033, 0.0300 ±0.0207 *(resolved)* |
 | same text | — | 599/600 | 592/600 | 537/600 | 600/600 | 592/600 | 592/600 | 537/600 | 539/600 |
+
+The `webgpu-fp16` and `webgpu-int8` folders here were built before 0.13.3, which sets
+`enableMatmulFp32Accumulation` in such folders (#253); a folder converted since adds up its
+MatMuls in float32 and has not been measured here.
 
 Folder bytes as on the Mac, for the folders both built: gemma-3-270m-it cuda-fp16 603,402,428,
 cuda-int8 530,396,144, cuda-int4 308,830,525, cpu-int4 359,167,199; Qwen2.5-0.5B-Instruct
@@ -6505,7 +6521,8 @@ the Qwen tool-path sections, and fp16 is not measured on a phone.
 
 `tune --method lora` holds its base in 4 bits when the base's bfloat16 weights do not fit the GPU
 ([docs/reference.md](docs/reference.md#a-base-too-large-for-the-gpu-4-bits-qlora)): NF4 with
-double quantization and bfloat16 compute, bitsandbytes 0.47.0, the adapter merged into those
+double quantization and bfloat16 compute (these runs used bitsandbytes 0.47.0; litetune pins
+0.51.0 since), the adapter merged into those
 weights, dequantized. What that costs where the base fits either way, what it saves, and the base it
 was built for. Runs of 2026-12-18 and 19 on mteb/banking77: the same 3,000 rows split by `prepare`
 into 2,400 to train on and 600 held out (held-out file sha256 `11d96ea6…`), every `tune` default
@@ -6765,7 +6782,7 @@ frames, each one a picture in its turn with the checkpoint's own text around it.
 2,532 s, final loss 0.2895, the 199 frozen tensors unchanged. `convert litertlm` built all four
 recipes with an 8192-token cache, `int4` by GPTQ on 256 training rows. `convert onnx` built the
 CPU and WebGPU folders; their vision graph, its attention onnxruntime's MultiHeadAttention, takes
-a video's 64 frames in one run, giving 4,096 rows for them, and two pictures in one batch give
+up to 64 frames of a video (`max_frames`) in one run, 4,096 rows for 64, and two pictures in one batch give
 each one's rows alone to 2.1e-06.
 
 `verify --scorer exact-text` on all 307 held-out rows, on LiteRT-LM 0.21.0 and onnxruntime-genai
@@ -6791,6 +6808,10 @@ scores below the reference.
 | ONNX `webgpu-fp16` | 1,214,500,573 | onnxruntime-genai WebGPU, Mac GPU | 0.4853 | +0.0130 [−0.0139, +0.0420], 16 discordant, unresolved | 0.9479 |
 | ONNX `webgpu-int8` | 875,283,784 | onnxruntime-genai WebGPU, Mac GPU | 0.4788 | +0.0195 [−0.0008, +0.0449], 10 discordant, unresolved | 0.9674 |
 | ONNX `webgpu-int4` | 724,422,691 | onnxruntime-genai WebGPU, Mac GPU | 0.5016 | −0.0033 [−0.0578, +0.0513], 71 discordant, unresolved | 0.7329 |
+
+The `webgpu-fp16` and `webgpu-int8` folders here were built before 0.13.3, which sets
+`enableMatmulFp32Accumulation` in such folders (#253); a folder converted since adds up its
+MatMuls in float32 and has not been measured here.
 
 No loss in the table is resolved: every interval includes zero. Every bundle
 read back holds a session to `max_num_tokens` 8192, and on the CPU and the Mac's GPU verify sent
@@ -7112,7 +7133,8 @@ the WebGPU runs at `b60d8181`, which registers the WebGPU provider, and base's a
 runs with the review fixes after it, whose decoding scripts and scoring are `b60d8181`'s byte
 for byte: the LiteRT files on ai-edge-litert 2.4.1's GPU accelerator (Metal, `CompiledModel`,
 float32 GPU precision, fully accelerated), the `webgpu-*` ONNX folders on onnxruntime-genai 0.20.0
-with `onnxruntime-ep-webgpu` 0.6.0. The reference is decoded on the Mac's CPU at float32, as on
+with `onnxruntime-ep-webgpu` 0.6.0, its fp16 and int8 folders built before 0.13.3 set
+`enableMatmulFp32Accumulation` in them (#253). The reference is decoded on the Mac's CPU at float32, as on
 the other machines; on tiny's 485 clips its word error rate is theirs, 0.3720. tiny ran all 485 clips; base and small
 ran the first 100 of them (`--limit 100`), since each run decodes its reference again on the
 CPU and a LiteRT file without a key-value cache took about 44 to 76 minutes per tiny run here. The
