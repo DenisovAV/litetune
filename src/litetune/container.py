@@ -146,6 +146,9 @@ while [ $# -gt 1 ]; do
 done"""
 
 
+# What docker says at `create` of a folder it does not share: Colima (its machine has no such
+# path) and Docker Desktop ("Mounts denied: ... is not shared from the host").
+_UNSHARED_SAID = ("does not exist", "mounts denied")
 NOT_SHARED = (
     "a folder of the step is not shared with docker's machine, so a container would not see it "
     "and its output would stay inside docker's VM. Share it in docker's settings (with Colima, "
@@ -241,7 +244,8 @@ def work_roots() -> list[Path]:
     found = [work_root()]
     if _host_system() == "darwin":
         found.append(Path.home() / "Library" / "Caches" / "litetune" / WORK_FOLDER)
-    return list(dict.fromkeys(found))
+    # Absolute: a container's mount destination must be, and a relative LITETUNE_CACHE_DIR is not.
+    return list(dict.fromkeys(Path(os.path.abspath(f)) for f in found))
 
 
 def _signalled(returncode: int) -> int:
@@ -398,8 +402,9 @@ class Plan:
     inside: dict[str, Any] = field(default_factory=dict)
     workarounds: list[str] = field(default_factory=list)
     preload: str | None = None
-    # The folder of `work_roots` docker shares, once a step asked (`work_root`).
+    # The folder of `work_roots` docker shares, once a step asked (`work_root`), and which it is.
     work: Path | None = None
+    work_folder: str | None = None
 
     @property
     def platform(self) -> str:
@@ -451,23 +456,22 @@ class Plan:
             "work_folder": self.work_folder,
         }
 
-    @property
-    def work_folder(self) -> str | None:
-        """`litetune-cache` or `user-caches`: where the work went, without the path."""
-        if self.work is None:
-            return None
-        return "litetune-cache" if self.work == work_root() else "user-caches"
-
-    def work_root(self) -> Path:
+    def work_root(self, events: Any = None) -> Path:
         """The first of `work_roots` docker shares, probed once (`_check_shared`) when the first
-        step asks: provisioning, before any of a stage's long work. `ContainerError` when docker
-        shares none of them, naming each."""
+        step asks: provisioning, before any of a stage's long work. Where it is not the first,
+        `events` hears which it is. `ContainerError` when docker shares none of them, naming
+        each."""
         if self.work is not None:
             return self.work
         tried: list[str] = []
-        for folder in work_roots():
+        for index, folder in enumerate(work_roots()):
             try:
-                self._check_shared([(str(_made(folder)), False)])
+                # Written here first: a folder this host cannot write in is the next one's turn.
+                _made(folder)
+                handle, probe = tempfile.mkstemp(prefix=NONCE_PREFIX, dir=folder)
+                os.close(handle)
+                os.unlink(probe)
+                self._check_shared([(str(folder), False)])
             except OSError as exc:
                 tried.append(f"{folder} ({exc})")
                 continue
@@ -477,6 +481,15 @@ class Plan:
                 tried.append(str(folder))
                 continue
             self.work = folder
+            self.work_folder = "litetune-cache" if index == 0 else "user-caches"
+            if tried:
+                said = (
+                    f"docker does not share {', '.join(tried)}; the container steps keep their "
+                    f"work in {folder}"
+                )
+                logger.info("%s", said)
+                if events:
+                    events.note(said)
             return folder
         raise ContainerError(
             "litetune keeps the work of its container steps in a folder docker shares with its "
@@ -708,7 +721,8 @@ class Plan:
                     ["sh", "-c", SHARED_PROBE, "sh", *args], mounts, {}, pass_tokens=False
                 )
             except ContainerError as exc:
-                if "does not exist" not in str(exc):
+                # Colima: a source its machine does not have; Docker Desktop: one it does not share.
+                if not any(m in str(exc).lower() for m in _UNSHARED_SAID):
                     raise
                 raise ContainerError(f"{NOT_SHARED}: {exc}") from None
             try:
@@ -721,6 +735,11 @@ class Plan:
                     raise ContainerError(f"{folder}: {NOT_SHARED} ({_tail(said, 200)})")
         except OSError as exc:
             raise ContainerError(f"the step's folders could not be probed: {exc}") from None
+        except subprocess.TimeoutExpired as exc:
+            raise ContainerError(
+                f"docker did not answer within {round(exc.timeout)} s while the step's folders "
+                "were probed"
+            ) from None
         finally:
             for folder, _ in mounts:
                 if not Path(folder).is_dir():
@@ -769,6 +788,7 @@ class Plan:
             if events:
                 events.note(said)
         self.ensure_image(events, build=build)
+        self.work_root(events)
         if events and build:
             events.note(
                 f"environment {self.env.name!r} is built in its {self.platform} container"
@@ -786,8 +806,13 @@ class Plan:
                 f"environment {self.env.name!r} is not provisioned in its {self.platform} "
                 "container, and --no-provision does not build it"
             )
-        if proc.returncode != 0 or not isinstance(answer, dict) or answer.get("ready") is not True:
-            error = answer.get("error") if isinstance(answer, dict) else None
+        error = answer.get("error") if isinstance(answer, dict) else None
+        if (
+            proc.returncode != 0
+            or not isinstance(answer, dict)
+            or answer.get("ready") is not True
+            or error
+        ):
             raise ContainerError(
                 f"environment {self.env.name!r} could not be provisioned in its {self.platform} "
                 f"container: {error if isinstance(error, str) and error else _tail(proc, 900)}"
@@ -1069,7 +1094,9 @@ def main(argv: Sequence[str]) -> int:
                 }
             )
         )
-        return 0 if env.ready else 1
+        # An error is a failure even where the environment is ready after it: another
+        # provisioner finished it, or the one there before was put back.
+        return 0 if env.ready and not error else 1
     rest = list(argv[2:])
     if rest[:1] == ["--"]:
         rest = rest[1:]

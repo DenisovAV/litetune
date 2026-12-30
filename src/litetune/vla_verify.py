@@ -5068,8 +5068,8 @@ def _closed_loop(
             reads = [hub, *(p for p in reads if not p.is_relative_to(hub))]
         try:
             # Before the environment, the long half: a folder docker cannot see is named now.
-            work_root = plan.work_root()
-            plan.mounts(reads, [work_root])
+            work_root = plan.work_root(events)
+            plan.mounts(reads, [])
         except containers.ContainerError as exc:
             manifest["closed_loop"] = {"status": "failed", "reason": str(exc)}
             state.add(Check.unchecked(ENV_CHECK, str(exc)))

@@ -3852,6 +3852,12 @@ def test_a_work_folder_docker_does_not_share_falls_back_and_the_loop_runs(tmp_pa
     assert result.manifest["container"]["work_folder"] == "user-caches"
     loops = [c for c in fake.containers.values() if "vla_libero" in " ".join(c["command"])]
     assert loops, "the closed loop ran"
+    probes = [
+        c
+        for c in fake.containers.values()
+        if c["command"][:2] == ["sh", "-c"] and str(fallback) in c["command"]
+    ]
+    assert len(probes) == 1, "the work folder is probed once a run"
     for c in loops:
         (written,) = [f for f, ro in c["mounts"] if not ro]
         assert Path(written).parent == fallback

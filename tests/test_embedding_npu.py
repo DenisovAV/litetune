@@ -308,22 +308,32 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
             env.python.parent.mkdir(parents=True, exist_ok=True)
             env.python.write_text("")
 
-    # pip -v indents a build's output, and builds the package twice (metadata, then wheel).
+    # pip -v sends a build's output to stderr, indented, and builds the package twice
+    # (metadata, then wheel); pip's own ERROR lines start the line.
+    build = ["Building wheel", "  ERROR: Failed to download SDK: HTTP Error 503", "  done"] * 2
     said = "\n".join(
-        ["Building wheel", "  ERROR: Failed to download SDK: HTTP Error 503", "  done"] * 2
+        [
+            *build,
+            "  ERROR: fetching with token=hf_secretvalue " + "z" * 400,
+            "ERROR: pip's dependency resolver does not currently take into account ...",
+            "Successfully installed a-1",
+        ]
     )
     monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
     monkeypatch.setattr(
-        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 0, said, "")
+        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 0, "", said)
     )
     monkeypatch.setattr(
         envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
     )
     with pytest.raises(RuntimeError) as raised:
         env.provision()
-    assert str(raised.value).endswith(
-        "The build said:\nERROR: Failed to download SDK: HTTP Error 503"
-    )
+    message = str(raised.value)
+    quoted = message.split("The build said:\n", 1)[1].split("\npip said:\n", 1)[0].splitlines()
+    assert quoted[0] == "ERROR: Failed to download SDK: HTTP Error 503"
+    assert len(quoted) == 2, "each line once, pip's own not among them"
+    assert "hf_secretvalue" not in message and len(quoted[1]) <= 300
+    assert message.rstrip().endswith("Successfully installed a-1"), "pip's own end is kept"
 
 
 def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +46,9 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.unshared: set[str] = set()
         self.create_fails: str | None = None
+        # Folders Docker Desktop refuses at create: "Mounts denied".
+        self.denied: set[str] = set()
+        self.probe_hangs = False
         self.entry: Callable[[list[str], dict[str, Any]], Any] = lambda rest, c: _done(rest)
         self.attached_raises: BaseException | None = None
         self.ps: str = ""
@@ -72,8 +76,18 @@ class FakeDocker:
         if verb == "create":
             if self.create_fails:
                 return _done(argv, 125, err=self.create_fails)
+            made = _parse_create(argv)
+            for folder, _ in made["mounts"]:
+                assert folder.startswith("/"), f"a relative mount: {folder}"
+                if folder in self.denied:
+                    return _done(
+                        argv,
+                        125,
+                        err=f"docker: Error response from daemon: Mounts denied: \nThe path "
+                        f"{folder} is not shared from the host and is not known to Docker.",
+                    )
             ident = f"c{len(self.containers)}"
-            self.containers[ident] = _parse_create(argv)
+            self.containers[ident] = made
             return _done(argv, 0, ident + "\n")
         if verb == "start":
             return self._start(argv)
@@ -88,6 +102,8 @@ class FakeDocker:
         made = self.containers[argv[-1]]
         command = made["command"]
         if command[:2] == ["sh", "-c"]:
+            if self.probe_hangs:
+                raise subprocess.TimeoutExpired(argv, 120)
             if any(folder in self.unshared for folder, _ in made["mounts"]):
                 return _done(argv, 3, "unshared\n")
             return subprocess.run(command, capture_output=True, text=True, check=False)
@@ -840,6 +856,78 @@ def test_docker_failing_otherwise_is_not_taken_for_an_unshared_folder(fake, tmp_
     with pytest.raises(ContainerError, match="Cannot connect") as raised:
         _plan(fake).work_root()
     assert "none of" not in str(raised.value)
+
+
+def test_docker_desktops_mounts_denied_is_an_unshared_folder_too(fake, tmp_path, monkeypatch):
+    fallback = _home(monkeypatch, tmp_path)
+    fake.denied.add(str(container.work_root()))
+    plan = _plan(fake)
+    assert plan.work_root() == fallback and plan.work_folder == "user-caches"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="root writes in a read-only folder"
+)
+def test_a_cache_folder_this_host_cannot_write_in_is_the_next_ones_turn(
+    fake, tmp_path, monkeypatch
+):
+    fallback = _home(monkeypatch, tmp_path)
+    first = container.work_root()
+    first.mkdir(parents=True)
+    first.chmod(0o500)
+    try:
+        assert _plan(fake).work_root() == fallback
+    finally:
+        first.chmod(0o700)
+
+
+def test_a_relative_cache_folder_is_mounted_as_an_absolute_one(fake, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", "rel-cache")
+    chosen = _plan(fake).work_root()
+    assert chosen == tmp_path / "rel-cache" / container.WORK_FOLDER and chosen.is_absolute()
+
+
+def test_a_probe_docker_never_answers_is_a_container_error(fake, tmp_path, monkeypatch):
+    _home(monkeypatch, tmp_path)
+    fake.probe_hangs = True
+    with pytest.raises(ContainerError, match="did not answer within 120 s while"):
+        _plan(fake).work_root()
+
+
+def test_the_move_to_the_users_cache_is_said(fake, tmp_path, monkeypatch):
+    fallback = _home(monkeypatch, tmp_path)
+    fake.unshared.add(str(container.work_root()))
+    notes: list[str] = []
+    events = types.SimpleNamespace(note=lambda text, **_: notes.append(text))
+    _answers(fake)
+    _plan(fake).provision(events=events)
+    (said,) = [n for n in notes if "keep their work in" in n]
+    assert str(container.work_root()) in said and str(fallback) in said
+
+
+def test_an_answer_with_an_error_is_a_failure_even_when_ready(fake):
+    said = json.dumps({"error": "pip finished, but x matched no file", "ready": True}) + "\n"
+    fake.entry = lambda rest, made: _done(rest, 0, said)
+    plan = _plan(fake)
+    with pytest.raises(ContainerError, match="pip finished, but x matched no file"):
+        plan.provision()
+    assert plan.inside == {}
+
+
+def test_inside_an_error_exits_one_even_when_the_environment_is_ready(monkeypatch, capsys):
+    class Env:
+        name, ready, identity, path, system_requirements = "x", True, "i", Path("/e"), ()
+
+        def provision(self):
+            raise RuntimeError("timed out waiting for another provisioner")
+
+    monkeypatch.setattr(container, "_named", lambda name: Env())
+    monkeypatch.setattr(container, "_packages", lambda names: {})
+    monkeypatch.setattr(container, "_versions", lambda env: {})
+    assert container.main(["provision", "x"]) == 1
+    answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert answer["error"] == "timed out waiting for another provisioner"
 
 
 def test_two_steps_in_one_folder_never_share_a_heartbeat(fake, tmp_path):
