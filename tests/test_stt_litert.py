@@ -128,10 +128,7 @@ def test_int4_without_clips_is_the_int4_recipe_rounded_to_nearest():
     rules = stt_litert.precision_rules("int4", tuned=False)
     assert rules == stt_litert.int4_rules(tuned=False)
     assert not any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in rules)
-    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
-    assert [r["op_config"]["weight_tensor_config"]["num_bits"] for r in fc] == [4] + [8] * len(
-        stt_litert.INT8_SCOPES
-    )
+    assert [r["op_config"]["weight_tensor_config"]["num_bits"] for r in rules] == [4, 4, 4]
 
 
 def test_int4_is_refused_when_the_recipes_no_longer_hold_the_shared_table_rule(monkeypatch):
@@ -158,7 +155,7 @@ def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolc
     assert files["fp16"]["recipe"] == "weight_only_wf16_emb32_afp32"
     assert files["int4"]["recipe"] == (
         f"readback_{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
-        "encoder int8 (QAT, tuned)"
+        "convolutions int4 channelwise (QAT, tuned)"
     )
 
 
@@ -182,7 +179,7 @@ def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_p
     files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
     assert files["int4"]["recipe"] == (
         f"{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
-        "encoder int8"
+        "convolutions int4 channelwise"
     )
     int4 = toolchain.specs[-1][1]["precisions"][0]
     assert int4["rules"] == stt_litert.int4_rules(tuned=False)
@@ -639,16 +636,88 @@ def _script_scope() -> dict[str, Any]:
     return scope
 
 
-def test_the_tuning_student_computes_the_encoder_as_int8_channelwise():
+def test_a_convolution_goes_on_the_quantizers_channelwise_int4_grid():
     import numpy as np
 
-    w = np.array([[0.5, -1.27, 0.0], [0.0, 0.0, 0.0], [2.0, 1.0, -0.013]], np.float32)
-    got = _script_scope()["int8_rows"](w)
-    # One scale per row, max |w| / 127, and a zero row left zero.
-    np.testing.assert_allclose(got[0], np.rint(w[0] / 0.01) * 0.01, rtol=1e-6)
-    np.testing.assert_array_equal(got[1], 0)
-    assert abs(got[2, 1] - round(1.0 / (2 / 127)) * (2 / 127)) < 1e-6
-    assert np.abs(got - w).max() <= np.abs(w).max(axis=1).max() / 254 + 1e-6
+    rng = np.random.default_rng(0)
+    w = rng.standard_normal((6, 4, 3)).astype(np.float32) * 0.05
+    w[2] = 0.0
+    q, s = _script_scope()["conv_grid"](w)
+    assert q.dtype == np.int8 and s.dtype == np.float32 and s.shape == (6,)
+    assert q.min() >= -8 and q.max() <= 7
+    amax = np.abs(w.reshape(6, -1)).max(axis=1)
+    live = [0, 1, 3, 4, 5]
+    # One scale per output channel, max |w| / 7 at float32, and the largest code of each 7.
+    np.testing.assert_array_equal(s[live], (amax[live] / np.float32(7)).astype(np.float32))
+    assert (np.abs(q[live]).reshape(5, -1).max(axis=1) == 7).all()
+    assert (q[2] == 0).all() and s[2] == np.float32(np.float32(1e-9) / np.float32(7))
+    # litert-quantizer's min-max rounding of the values on the grid finds the same scale and codes.
+    values = q.astype(np.float32) * s[:, None, None]
+    bound = np.maximum(np.abs(values.reshape(6, -1)).max(axis=1), np.float32(1e-9))
+    again = (bound / np.float32(7)).astype(np.float32)
+    np.testing.assert_array_equal(again, s)
+    np.testing.assert_array_equal(np.clip(np.rint(values / again[:, None, None]), -8, 7), q)
+
+
+def test_a_convolution_scale_is_moved_to_the_one_the_quantizer_reads_back():
+    import numpy as np
+
+    conv_scale = _script_scope()["conv_scale"]
+    rng = np.random.default_rng(1)
+    for s in (rng.random(4096).astype(np.float32) * 0.1, np.float32([1e-3, 0.0371, 2.5])):
+        got = conv_scale(s)
+        back = np.maximum(np.float32(7) * got, np.float32(1e-9)) / np.float32(7)
+        np.testing.assert_array_equal(back.astype(np.float32), got)
+        assert np.abs(got - s).max() <= np.abs(s).max() * 1e-6
+
+
+def test_a_convolutions_grid_values_are_its_codes_times_its_channels_scale():
+    import numpy as np
+
+    scope = _script_scope()
+    q = np.arange(-8, 16).reshape(2, 4, 3).clip(-8, 7).astype(np.int8)
+    s = np.float32([0.5, 0.25])
+    got = scope["grid_values"](None, "encoder.conv2", q, s)
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got[0], q[0] * np.float32(0.5))
+    np.testing.assert_array_equal(got[1], q[1] * np.float32(0.25))
+
+
+def test_a_convolution_pairs_only_with_the_file_weight_of_exactly_its_values():
+    import numpy as np
+
+    match_convs = _script_scope()["match_convs"]
+    v1 = np.ones((2, 1, 3), np.float32)
+    v2 = np.full((2, 1, 3), 2.0, np.float32)
+    on_grid = {"encoder.conv1": v1, "encoder.conv2": v2, "decoder.fc": v1}
+    off = v2.copy()
+    off[0, 0, 0] = 2.5
+    convs = [
+        {"tensor": "a", "values": v1},
+        {"tensor": "b", "values": off},
+        {"tensor": "c", "values": None},
+    ]
+    assert match_convs(convs, on_grid) == {
+        "paired": ["encoder.conv1"],
+        "absent": ["encoder.conv2"],
+        "unpaired": ["b", "c"],
+    }
+    convs[1]["values"] = v2
+    assert match_convs(convs, on_grid)["paired"] == ["encoder.conv1", "encoder.conv2"]
+
+
+def test_every_weight_of_the_int4_file_is_an_int4_module():
+    scope = _script_scope()
+    enc = SimpleNamespace(e=SimpleNamespace(conv1="c1", conv2="c2"))
+    scope["all_linears"] = lambda torch, e, d: {"encoder.layers.0.fc1": "f", "proj_out": "p"}
+    modules = scope["int4_modules"](None, enc, None)
+    assert modules == {
+        "encoder.layers.0.fc1": "f",
+        "proj_out": "p",
+        "encoder.conv1": "c1",
+        "encoder.conv2": "c2",
+    }
+    assert [n for n in modules if scope["is_conv"](n)] == ["encoder.conv1", "encoder.conv2"]
 
 
 @pytest.mark.parametrize(("fit", "choose"), [(63, 96), (768, 7), (0, 0)])
@@ -661,7 +730,7 @@ def test_the_tuning_declines_too_few_clips_and_keeps_the_grids_given(fit, choose
     }
     torch = SimpleNamespace(nn=SimpleNamespace(functional=None))
     kept, report = _script_scope()["tune_int4"](
-        torch, None, None, None, None, None, None, {}, grids, tuning, "sw", lambda r: None
+        torch, None, None, None, None, None, None, None, {}, grids, tuning, "sw", lambda r: None
     )
     assert kept is grids
     assert report["tuned"] is False
@@ -683,11 +752,6 @@ def test_a_block32_tensor_is_int4_with_blocks_of_32():
     assert not block32(tensor(17, 1, 32))
     assert not block32(tensor(17, 2, 64))
     assert not block32(SimpleNamespace(type=17, quantization=None))
-
-
-def test_the_int4_file_keeps_the_encoders_weights_at_int8_and_no_other():
-    names = ["encoder.layers.0.fc1", "decoder.layers.0.fc1", "proj_out"]
-    assert _script_scope()["int8_names"](dict.fromkeys(names)) == ["encoder.layers.0.fc1"]
 
 
 def test_the_script_is_handed_the_tunings_settings_and_its_clips(toolchain, tmp_path):

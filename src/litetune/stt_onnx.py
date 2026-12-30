@@ -11,13 +11,17 @@ with the app's policy (`stt_dataset`).
 **One folder per provider and precision**, `C/<provider>-<precision>/`, as `onnx_convert` builds
 LLM folders: the builder's `-e` changes the graph. `PROVIDERS` are the builder's CPU, CUDA and
 WebGPU targets; `PRECISIONS` its `-p` (int4 is built at the builder's block-32 int4 with
-`algo_config=k_quant_last`, as `onnx_convert.RECIPE_OPTIONS`).
+`algo_config=k_quant`, which puts every `MatMul` at 4 bits, the output projection included;
+`k_quant_last`, `onnx_convert.RECIPE_OPTIONS`' int4, puts that one at 8 bits,
+`quantization/quant_config.py:352`).
 
 **After the build** (`stt_onnx_graph`): every decoder is made to hold the token table once
-(`share_table`, `TABLE_CHECK`), and, with calibration clips from the split `tune` recorded, an
-int4 folder gets the weights `stt_litert`'s QAT and int4 tuning make (`TUNE_SOURCE`'s `tuned_grids`,
-run once for all providers) over the encoder of this provider's int8 build (`write_int4`,
-`INT4_CHECK`).
+(`share_table`, `TABLE_CHECK`). An int4 folder holds every weight of its encoder and decoder at
+int4 (`WEIGHTS_CHECK`): with calibration clips from the split `tune` recorded, the weights
+`stt_litert`'s QAT and int4 tuning make (`TUNE_SOURCE`'s `tuned_grids`, run once for all
+providers) over the builder's own int4 build (`write_int4`, `INT4_CHECK`); without them, the
+builder's 4-bit `MatMulNBits` and the encoder's attention weights and convolutions rounded to
+nearest on int4 (`nearest_int4`).
 
 **The probe.** Every CPU folder is loaded in onnxruntime-genai and decodes one clip -- a training
 clip of the split `tune` recorded, or one second of silence -- from the mel transformers' feature
@@ -73,7 +77,7 @@ DEFAULT_TIMEOUT_S: Final = 4 * 3600
 PROVIDERS: Final = ("cpu", "cuda", "webgpu")
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 BUILDER_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = {
-    "int4": ("--extra_options", "algo_config=k_quant_last"),
+    "int4": ("--extra_options", "algo_config=k_quant"),
 }
 # Tokens the probe decodes at most.
 PROBE_TOKENS: Final = 24
@@ -86,6 +90,7 @@ ACCUMULATION_CHECK: Final = "stt onnx webgpu accumulation {variant}"
 TABLE_CHECK: Final = "stt onnx table {variant}"
 INT4_CHECK: Final = "stt onnx int4 {variant}"
 ATTENTION_CHECK: Final = "stt onnx encoder attention {variant}"
+WEIGHTS_CHECK: Final = "stt onnx weights {variant}"
 STORAGE_CHECK: Final = "stt onnx float16 storage {variant}"
 # The largest difference a written int4 weight may read back with from its grid: none. The
 # check computes a code times its scale, as written, in float64, where the product is exact
@@ -188,7 +193,7 @@ def summarise(result: SttOnnxResult) -> list[str]:
 
 _ONNX_SOURCE: Final = (
     r"""
-import json, os, shutil, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 NEG = -1e9
@@ -223,7 +228,8 @@ def policy_step(np, logits, first, end, space):
 
 def tune_for_onnx(torch, model_dir, spec, out, result_path):
     # stt_litert's int4 grids for this checkpoint (tuned_grids), with the tuned biases, the
-    # checkpoint's unfolded weights (to check each node by) and the decoder's layer count.
+    # checkpoint's unfolded weights (to check each node by) and the encoder's and the decoder's
+    # layer counts.
     import transformers
     import gptq_core as core
     processor = transformers.WhisperProcessor.from_pretrained(model_dir)
@@ -231,7 +237,7 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
         model_dir, dtype=torch.float32).eval()
     enc, dec = wrappers(model)
     floats = {n: m.weight.detach().float().numpy().copy()
-              for n, m in all_linears(torch, enc, dec).items()}
+              for n, m in int4_modules(torch, enc, dec).items()}
     info = {}
     out["int4"] = info
 
@@ -245,52 +251,35 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
     info.update(found)
     biases = {n: linears[n].bias.detach().float().numpy() for n in int4
               if linears[n].bias is not None}
-    return grids, biases, {n: floats[n] for n in grids}, model.config.decoder_layers
+    layers = {"encoder": model.config.encoder_layers, "decoder": model.config.decoder_layers}
+    return grids, biases, {n: floats[n] for n in grids}, layers
 
 
-def int8_encoder(entry, spec, model_dir):
-    # The folder with this provider's int8 encoder: the int8 variant's, or one built for it.
-    for other in spec["variants"]:
-        if other["provider"] == entry["provider"] and other["precision"] == "int8" and (
-                os.path.exists(os.path.join(other["path"], "encoder.onnx"))):
-            return other["path"]
-    path = os.path.join(spec["cache"], "int8-encoder-" + entry["provider"])
-    if not os.path.exists(os.path.join(path, "encoder.onnx")):
-        argv = [sys.executable, "-m", BUILDER, "-i", model_dir, "-o", path, "-p", "int8",
-                "-e", entry["provider"], "-c", spec["cache"]]
-        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace")
-        if proc.returncode != 0:
-            raise OSError("the int8 encoder build exited %d: %s"
-                          % (proc.returncode, (proc.stdout + proc.stderr)[-500:]))
-    return path
-
-
-def rewrite(np, entry, spec, model_dir, grids, biases, floats, layers):
-    # One built folder made to hold one table (share_table); an int8 or int4 one its encoder's
-    # attention at int8 (int8_attention) and, on the CPU, its other floats stored at float16
-    # (half_floats); an int4 one the tuned weights (write_int4) over this provider's int8 encoder.
+def rewrite(np, entry, grids, biases, floats, layers):
+    # One built folder made to hold one table (share_table); an int8 one its encoder's attention
+    # at int8 (int8_attention); an int4 one every weight at int4: the tuned grids (write_int4)
+    # or, with none, the attention weights and convolutions rounded to nearest (nearest_int4),
+    # over the builder's own int4 build; on the CPU, an int8 or int4 folder's other floats
+    # stored at float16 (half_floats).
     import onnx
     folder = entry["path"]
     sizes = lambda: sum(os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder))
     record = {"bytes_built": sizes()}
     dec_path = os.path.join(folder, "decoder.onnx")
     enc_path = os.path.join(folder, "encoder.onnx")
-    quantized = entry["precision"] in ("int8", "int4")
+    int4 = entry["precision"] == "int4"
+    quantized = int4 or entry["precision"] == "int8"
     half = quantized and entry["provider"] == "cpu"
-    tuned = entry["precision"] == "int4" and grids
+    tuned = int4 and grids
     decoder = load(onnx, dec_path)
-    if tuned:
-        source = int8_encoder(entry, spec, model_dir)
-        if os.path.realpath(source) != os.path.realpath(folder):
-            for name in ("encoder.onnx", "encoder.onnx.data"):
-                shutil.copyfile(os.path.join(source, name), os.path.join(folder, name))
-    encoder = load(onnx, enc_path) if (tuned or quantized) else None
+    encoder = load(onnx, enc_path) if quantized else None
     if tuned:
         record["int4"] = write_int4(np, {"encoder": encoder, "decoder": decoder}, grids, biases,
-                                    floats, layers)
-        record["int4"]["encoder"] = "int8"
+                                    floats, layers["decoder"], layers["encoder"])
+    elif int4:
+        record["nearest_int4"] = nearest_int4(np, encoder)
     record["table"] = share_table(np, decoder, written=floats["proj_out"] if tuned else None)
-    if quantized:
+    if quantized and not int4:
         record["encoder_attention"] = int8_attention(np, encoder)
     if half:
         record["float16_storage"] = {"encoder": half_floats(np, encoder),
@@ -301,6 +290,8 @@ def rewrite(np, entry, spec, model_dir, grids, biases, floats, layers):
     saved = {"encoder": load(onnx, enc_path), "decoder": load(onnx, dec_path)}
     if tuned:
         record["int4"]["read_back_max_abs"] = read_back(np, saved, grids)
+    if int4:
+        record["int4_weights"] = {part: int4_inventory(m) for part, m in saved.items()}
     if half:
         record["float16_storage"]["float32_left"] = [
             "%s:%s" % (part, n) for part, m in saved.items() for n in float32_left(m)]
@@ -355,9 +346,8 @@ def main():
         out["stage"] = "graph %s" % entry["name"]
         write(result_path, out)
         try:
-            out["graphs"][entry["name"]] = rewrite(np, entry, spec, model_dir, grids,
-                                                   grids and biases, grids and floats,
-                                                   grids and layers)
+            out["graphs"][entry["name"]] = rewrite(np, entry, grids, grids and biases,
+                                                   grids and floats, grids and layers)
         except (ValueError, KeyError, OSError) as exc:
             out["graphs"][entry["name"]] = {"error": "%s: %s" % (type(exc).__name__, exc)}
         write(result_path, out)
@@ -510,7 +500,8 @@ def _run(
         else:
             result.limitations.append(
                 "int4: no calibration clips (no split recorded by tune): the int4 folders keep "
-                "the builder's own rounding"
+                "the builder's own rounding of their MatMulNBits and hold the encoder's attention "
+                "weights and convolutions rounded to nearest"
             )
     if isinstance(recorded, str):
         try:
@@ -630,9 +621,12 @@ def _run(
         if graph.outcome != Outcome.PASSED:
             continue
         if entry["precision"] in ("int8", "int4"):
-            checks = [_attention_check(name, graphs.get(name) or {})]
+            graph_record = graphs.get(name) or {}
+            checks = [_attention_check(name, graph_record, entry["precision"])]
+            if entry["precision"] == "int4":
+                checks.append(_weights_check(name, graph_record))
             if entry["provider"] == "cpu":
-                checks.append(_storage_check(name, graphs.get(name) or {}))
+                checks.append(_storage_check(name, graph_record))
             if any(_add(result, events, c).outcome != Outcome.PASSED for c in checks):
                 continue
         if entry["precision"] == "int4" and result.calibration is not None:
@@ -743,9 +737,22 @@ def _table_check(name: str, graph: Mapping[str, Any] | None) -> Check:
     )
 
 
-def _attention_check(name: str, graph: Mapping[str, Any]) -> Check:
-    """Every attention weight of the folder's encoder is int8 (`int8_attention`)."""
+def _attention_check(name: str, graph: Mapping[str, Any], precision: str) -> Check:
+    """Every attention weight of the folder's encoder is at the folder's precision: int8
+    (`int8_attention`) or int4 (`int4_inventory`)."""
     check = ATTENTION_CHECK.format(variant=name)
+    if precision == "int4":
+        encoder = (graph.get("int4_weights") or {}).get("encoder") or {}
+        total, int4 = int(encoder.get("attention") or 0), int(encoder.get("attention_int4") or 0)
+        if total == 0 or int4 != total:
+            return Check.failed(
+                check, f"{int4} of the encoder's {total} attention weights are int4"
+            )
+        return Check.passed(
+            check,
+            f"the encoder's {total} attention weights are int4 in blocks of 32",
+            observed=dict(encoder),
+        )
     att = graph.get("encoder_attention")
     if not att:
         return Check.failed(check, "the script reports no int8 attention for this encoder")
@@ -765,6 +772,48 @@ def _attention_check(name: str, graph: Mapping[str, Any]) -> Check:
         f"{moved:.2g} of the float ones",
         observed=dict(att),
     )
+
+
+# What `int4_inventory` counts, and of those the ones at int4.
+_INT4_KINDS: Final = (
+    ("matmul", "matmul_int4", "MatMulNBits"),
+    ("attention", "attention_int4", "attention"),
+    ("conv", "conv_int4", "convolutions"),
+)
+
+
+def _weights_check(name: str, graph: Mapping[str, Any]) -> Check:
+    """Every weight of an int4 folder's encoder and decoder is int4 (`int4_inventory`): each
+    `MatMulNBits` 4-bit, each attention and convolution weight given by a DequantizeLinear of
+    int4, and no float `MatMul` weight."""
+    check = WEIGHTS_CHECK.format(variant=name)
+    found = graph.get("int4_weights") or {}
+    parts = []
+    for part in ("encoder", "decoder"):
+        counts = found.get(part)
+        if not isinstance(counts, Mapping):
+            return Check.failed(check, f"the script reports no weights of the {part}")
+        other = [
+            f"{int(counts.get(total) or 0) - int(counts.get(int4) or 0)} of {label}"
+            for total, int4, label in _INT4_KINDS
+            if int(counts.get(int4) or 0) != int(counts.get(total) or 0)
+        ]
+        floats = int(counts.get("float_matmul") or 0)
+        if floats:
+            other.append(f"{floats} MatMul with a float weight")
+        if other:
+            return Check.failed(
+                check, f"the {part} holds weights other than int4: {', '.join(other)}"
+            )
+        held = [
+            f"{int(counts.get(total) or 0)} {label}"
+            for total, _, label in _INT4_KINDS
+            if counts.get(total)
+        ]
+        if not held:
+            return Check.failed(check, f"the script reports no weights of the {part}")
+        parts.append(f"the {part}'s {', '.join(held)}")
+    return Check.passed(check, f"every weight int4: {'; '.join(parts)}", observed=dict(found))
 
 
 def _storage_check(name: str, graph: Mapping[str, Any]) -> Check:

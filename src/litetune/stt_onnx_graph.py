@@ -10,32 +10,51 @@ bytes, scales and zero points, at the same bits and block. Before it does, the t
 projection are required to be one matrix: equal, or within what the projection's quantization
 moves it.
 
-**Tuned int4.** `write_int4` writes the int4 weights `stt_litert`'s tuning made
-(`TUNE_SOURCE`'s `tuned_grids`) over the builder's `MatMulNBits` nodes of the decoder's layers,
-over the cross-attention keys and values (in `encoder.onnx`, which computes them once per clip)
-and over the output projection: QAT's integers at the tuned scales, block 32, symmetric (the
-`MatMulNBits` default zero point, 8), and the tuned biases. The grids are of weights with the
-LayerNorms folded in (`fold` in `TUNE_SOURCE`), so the LayerNorms whose scale and shift were moved
-into them are set to 1 and 0 in the graph; a fold onto a projection the graph has no bias for is
-dropped only for an attention key, whose bias moves every score of a query by the same amount and
-so changes no softmax. Which node holds which weight is read from its name and checked by its
-values against the checkpoint's own weight.
+**What the builder leaves at float.** The builder's encoder computes self-attention with the
+packed `Attention` op (com.microsoft), whose query, key and value weights are one initializer,
+[K, 3N], the three `torch.cat` along the output axis and transposed (onnxruntime-genai 0.20.0,
+`builders/base.py:3417`, `5301-5306`), written at the folder's float type and not quantized,
+whatever `-p` says: the builder quantizes `MatMul` ops only (`quantization/quant_config.py:201`).
+The two convolutions are float initializers too (`builders/whisper.py:83`, `97`). Every
+`MatMul` of an int4 build is a 4-bit `MatMulNBits` (`builders/base.py:467`, `1957-1961`) but the
+output projection, which `k_quant_last` puts at 8 bits (`quantization/quant_config.py:352`,
+`builders/base.py:1808-1809`); `stt_onnx` builds int4 at `k_quant`, so it is 4-bit too.
 
-**The encoder's attention at int8.** The builder's encoder computes self-attention with the packed
-`Attention` op (com.microsoft), whose query, key and value weights are one initializer the
-builder writes at the folder's float type and does not quantize, whatever `-p` says
-(onnxruntime-genai 0.20.0, `builders/base.py:5301-5306`; its `main` writes it the same way on
-2026-12-28, and no issue or pull request about it was found). `int8_attention` stores each at
-int8, symmetric blocks of 32 along its input axis, behind a `DequantizeLinear`; the LiteRT file
-holds these weights at int8 too.
+**int4 throughout.** An int4 folder holds every weight of its encoder and decoder at int4: the
+`MatMulNBits` ones at 4 bits in blocks of 32, the packed attention weight as an INT4
+`DequantizeLinear` in blocks of 32 along its input axis, and each convolution's as an INT4
+`DequantizeLinear` with one scale per output channel (`write_int4`, `nearest_int4`);
+`int4_inventory` reads what a saved graph holds.
+
+**Tuned int4.** `write_int4` writes the int4 weights `stt_litert`'s tuning made
+(`TUNE_SOURCE`'s `tuned_grids`) over the builder's own int4 build: its `MatMulNBits` nodes of
+the encoder's and the decoder's layers, of the cross-attention keys and values (in
+`encoder.onnx`, which computes them once per clip) and of the output projection, at QAT's
+integers and the tuned scales, block 32, symmetric (the `MatMulNBits` default zero point, 8);
+the encoder's query, key and value grids as one packed INT4 weight; the convolutions' channelwise
+grids; and the tuned biases. The grids are of weights with the LayerNorms folded in (`fold` in
+`TUNE_SOURCE`), so the LayerNorms whose scale and shift were moved into them are set to 1 and 0
+in the graph; a fold onto a projection the graph has no bias for is dropped only for an
+attention key, whose bias moves every score of a query by the same amount and so changes no
+softmax. The encoder's packed bias has a key slot, which the builder fills with zeros
+(`builders/whisper.py:127`, `builders/base.py:5335-5341`); the fold's key bias is written there.
+Which node holds which weight is read from its name and checked by its values against the
+checkpoint's own weight.
+
+**Rounded to nearest.** Without tuned grids, `nearest_int4` stores the packed attention weights
+and the convolutions on the same int4 grids, each block's or channel's scale its largest value
+over 7; the `MatMulNBits` nodes keep the builder's own 4-bit rounding.
+
+**The encoder's attention at int8.** `int8_attention` stores an int8 folder's packed attention
+weight at int8, symmetric blocks of 32 along its input axis, behind a `DequantizeLinear`.
 
 **Float16 storage on the CPU.** For int8 and int4 on the CPU the builder computes in float32,
 and writes every float it does not quantize at float32 (`quantization/quant_config.py:367-376`):
-the convolutions, the position tables, the attention weights, biases and norms.
+the position tables, biases and norms, and in an int8 folder the convolutions.
 `half_floats` stores those at float16 behind a `Cast` to float32, so the graph still computes in
 float32; the quantized ops' own inputs (`MatMulNBits`' and `GatherBlockQuantized`'s scales,
-`DequantizeLinear`'s) are left as they are, since those ops take them at the float type they
-compute in.
+`DequantizeLinear`'s codes and scales) are left as they are, since those ops take them at the
+float type they compute in.
 
 `GRAPH_SOURCE` runs inside `envs.ONNX_EXPORT` (onnx, numpy), in `stt_onnx`'s script.
 """
@@ -253,19 +272,34 @@ def share_table(np, model, written=None):
     return report
 
 
-# The checkpoint's names (`all_linears` in TUNE_SOURCE) for the builder's, and the file each is in.
+# The encoder's two convolutions, by the checkpoint's name, which is the builder's too
+# (`builders/whisper.py:81`, `95`), and the parts of the encoder's packed attention weight.
+CONVS = ("encoder.conv1", "encoder.conv2")
+QKV = ("q_proj", "k_proj", "v_proj")
+
+
+# The checkpoint's names (`int4_modules` in TUNE_SOURCE) for the builder's, and the file each is
+# in. An encoder layer's q, k and v are one packed weight, `model.layers.N.attn.qkv_proj`.
 def onnx_name(name):
     """(file, the builder's prefix) for one of `tuned_grids`' weights."""
     import re
     if name == "proj_out":
         return "decoder", "lm_head"
-    m = re.fullmatch(r"decoder\.layers\.(\d+)\.(\w+)\.(\w+)", name) or re.fullmatch(
-        r"decoder\.layers\.(\d+)\.(fc[12])()", name)
+    if name in CONVS:
+        return "encoder", name
+    m = re.fullmatch(r"(encoder|decoder)\.layers\.(\d+)\.(\w+)\.(\w+)", name) or re.fullmatch(
+        r"(encoder|decoder)\.layers\.(\d+)\.(fc[12])()", name)
     if not m:
         raise ValueError("no builder name for %s" % name)
-    layer, part, proj = m.groups()
+    where, layer, part, proj = m.groups()
     if part in ("fc1", "fc2"):
-        return "decoder", "model.layers.%s.mlp.%s" % (layer, part)
+        return where, "model.layers.%s.mlp.%s" % (layer, part)
+    if where == "encoder" and part == "self_attn" and proj in QKV:
+        return "encoder", "model.layers.%s.attn.qkv_proj" % layer
+    if where == "encoder" and part == "self_attn" and proj == "out_proj":
+        return "encoder", "model.layers.%s.attn.o_proj" % layer
+    if where == "encoder":
+        raise ValueError("no builder name for %s" % name)
     proj = {"out_proj": "o_proj"}.get(proj, proj)
     if part == "self_attn":
         return "decoder", "model.layers.%s.attn.%s" % (layer, proj)
@@ -276,101 +310,291 @@ def onnx_name(name):
     raise ValueError("no builder name for %s" % name)
 
 
-# The LayerNorms `fold_norms` moved into the weights after them, by the builder's name.
+# The LayerNorms `fold_norms` moved into the weights after them, by the builder's name: each
+# decoder layer's three, and each encoder layer's two (`self_attn_layer_norm` into q, k and v,
+# `final_layer_norm` into fc1). The encoder's last LayerNorm is not folded.
 FOLDED_NORMS = ("self_attn_layernorm", "cross_attn_layernorm", "post_attention_layernorm")
+ENCODER_FOLDED_NORMS = ("input_layernorm", "post_attention_layernorm")
+
+
+def in_int4(np, q, name):
+    """`q` as integers, refused unless every one is in int4's -8..7."""
+    q = np.asarray(q)
+    if q.size and (q.min() < -8 or q.max() > 7):
+        raise ValueError("%s has integers outside int4's -8..7" % name)
+    return q.astype(np.int32)
 
 
 def pack4(np, q):
     """int4 codes in [-8, 7], (rows, cols), as MatMulNBits stores them with the default zero point
     8: (rows, cols / 32, 16) bytes, the even element in the low nibble."""
-    u = (np.asarray(q, np.int32) + 8).astype(np.uint8)
+    u = (in_int4(np, q, "a MatMulNBits weight") + 8).astype(np.uint8)
     rows, cols = u.shape
     packed = (u[:, 0::2] | (u[:, 1::2] << 4)).astype(np.uint8)
     return packed.reshape(rows, cols // 32, 16)
 
 
-def write_int4(np, models, grids, biases, floats, layers):
-    """`grids` ({name: (codes, scales)}) and `biases` ({name: values}) written over the builder's
-    nodes in `models` ({"encoder": ModelProto, "decoder": ModelProto}); `floats` the checkpoint's
-    unfolded weights, to check each node is the one its name says. Returns a report."""
+def int4_tensor(np, q, name):
+    """int4 codes in [-8, 7] as an INT4 initializer: two to a byte, the first in the low nibble,
+    each as its 4-bit two's complement."""
+    from onnx import TensorProto
+    q = in_int4(np, q, name)
+    flat = (q.reshape(-1) & 0x0F).astype(np.uint8)
+    flat = np.concatenate([flat, np.zeros(flat.size % 2, np.uint8)])
+    t = TensorProto()
+    t.name = name
+    t.data_type = TensorProto.INT4
+    t.dims.extend(q.shape)
+    t.raw_data = (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8).tobytes()
+    return t
+
+
+def int4_made(graph, inits, name):
+    """Whether `name` is the output of a DequantizeLinear of an INT4 initializer."""
+    import onnx
+    maker = producer_of(graph, name)
+    return (maker is not None and maker.op_type == "DequantizeLinear"
+            and maker.input[0] in inits
+            and inits[maker.input[0]].data_type == onnx.TensorProto.INT4)
+
+
+def dequantize_int4(np, graph, name, q, scale, block):
+    """The float initializer `name` replaced by int4 codes `q` and `scale` (at the float type the
+    weight was) behind a DequantizeLinear that gives it back under its own name: along axis 0, in
+    blocks of `block` there, or one scale per index of it when `block` is None."""
+    from onnx import helper, numpy_helper
+    drop_init(graph, name)
+    graph.initializer.append(int4_tensor(np, q, name + "/int4"))
+    graph.initializer.append(numpy_helper.from_array(scale, name + "/scale"))
+    blocks = {"block_size": block} if block else {}
+    graph.node.insert(0, helper.make_node("DequantizeLinear", [name + "/int4", name + "/scale"],
+                                          [name], axis=0, name=name + "/dequantize", **blocks))
+
+
+def dequantized_int4(np, graph, inits, name):
+    """The float64 values a DequantizeLinear of INT4 gives `name` as, and its scale's type."""
     from onnx import numpy_helper
-    report = {"written": [], "biases": [], "norms": [], "dropped_biases": []}
-    for name, (q, s) in sorted(grids.items()):
-        where, prefix = onnx_name(name)
-        g = models[where].graph
-        inits = graph_inits(g)
-        nodes = [n for n in g.node if n.op_type == "MatMulNBits"
-                 and n.input[1].startswith(prefix + ".MatMul.weight")]
-        if len(nodes) != 1:
-            raise ValueError("%d MatMulNBits nodes for %s (%s) in %s"
-                             % (len(nodes), name, prefix, where))
-        node = nodes[0]
-        n_out, k = q.shape
-        if (attr(node, "N"), attr(node, "K")) != (n_out, k):
-            raise ValueError("%s is %sx%s in the graph, %sx%s in the grid"
-                             % (prefix, attr(node, "N"), attr(node, "K"), n_out, k))
-        off = relative(np, dequantized(np, node, inits), floats[name])
-        if off > NODE_TOLERANCE:
-            raise ValueError("the node for %s differs from its weight by %.3g, over %g"
-                             % (name, off, NODE_TOLERANCE))
-        old = list(node.input[1:])
-        scale_type = numpy_helper.to_array(inits[node.input[2]]).dtype
-        bname, sname = prefix + ".MatMul.weight_Q4G32", prefix + ".MatMul.weight_scale"
-        for o in old:
-            if o and used(g, o) == 1:
-                drop_init(g, o)
-        g.initializer.append(numpy_helper.from_array(pack4(np, q), bname))
-        g.initializer.append(numpy_helper.from_array(
-            np.asarray(s, np.float32).astype(scale_type).reshape(n_out, k // 32), sname))
-        del node.input[1:]
-        node.input.extend([bname, sname])
-        set_attr(node, "bits", 4)
-        set_attr(node, "block_size", 32)
-        report["written"].append(name)
-    for name, value in sorted(biases.items()):
-        where, prefix = onnx_name(name)
-        g = models[where].graph
-        inits = graph_inits(g)
-        key = prefix + ".Add.bias"
-        if key not in inits:
-            if name.endswith("k_proj"):
-                report["dropped_biases"].append(name)
-                continue
-            raise ValueError("no bias %s in %s for %s" % (key, where, name))
-        dtype = numpy_helper.to_array(inits[key]).dtype
-        inits[key].CopyFrom(numpy_helper.from_array(
-            np.asarray(value, np.float32).astype(dtype), key))
-        report["biases"].append(name)
-    g = models["decoder"].graph
+    if not int4_made(graph, inits, name):
+        raise ValueError("%s is not given by a DequantizeLinear of int4" % name)
+    maker = producer_of(graph, name)
+    if len(maker.input) > 2 and maker.input[2]:
+        raise ValueError("%s has a zero point, where int4 here is symmetric" % name)
+    if attr(maker, "axis", 1) != 0:
+        raise ValueError("%s is dequantized along axis %s, not 0" % (name, attr(maker, "axis", 1)))
+    codes = numpy_helper.to_array(inits[maker.input[0]]).astype(np.float64)
+    stored = numpy_helper.to_array(inits[maker.input[1]])
+    scale = stored.astype(np.float64)
+    block = attr(maker, "block_size", 0)
+    if block:
+        scale = np.repeat(scale, block, axis=0)
+    else:
+        scale = scale.reshape((-1,) + (1,) * (codes.ndim - 1))
+    return codes * scale, stored.dtype
+
+
+def weight_of(np, graph, inits, op, name, what):
+    """The float initializer `name`, which one `op` node reads as its weight."""
+    from onnx import numpy_helper
+    readers = [n for n in graph.node if n.op_type == op and len(n.input) > 1 and n.input[1] == name]
+    if len(readers) != 1:
+        raise ValueError("%d %s nodes read %s" % (len(readers), op, name))
+    if name not in inits:
+        raise ValueError("the %s weight %s is not a float initializer" % (what, name))
+    return numpy_helper.to_array(inits[name])
+
+
+def held(np, name, off):
+    if off > NODE_TOLERANCE:
+        raise ValueError("the node for %s differs from its weight by %.3g, over %g"
+                         % (name, off, NODE_TOLERANCE))
+
+
+def write_matmul(np, model, name, prefix, q, s, w):
+    """One grid over the builder's MatMulNBits node of `prefix`, at 4 bits in blocks of 32."""
+    from onnx import numpy_helper
+    g = model.graph
     inits = graph_inits(g)
+    nodes = [n for n in g.node if n.op_type == "MatMulNBits"
+             and n.input[1].startswith(prefix + ".MatMul.weight")]
+    if len(nodes) != 1:
+        raise ValueError("%d MatMulNBits nodes for %s (%s)" % (len(nodes), name, prefix))
+    node = nodes[0]
+    n_out, k = q.shape
+    if (attr(node, "N"), attr(node, "K")) != (n_out, k):
+        raise ValueError("%s is %sx%s in the graph, %sx%s in the grid"
+                         % (prefix, attr(node, "N"), attr(node, "K"), n_out, k))
+    held(np, name, relative(np, dequantized(np, node, inits), w))
+    packed = pack4(np, q)
+    old = list(node.input[1:])
+    scale_type = numpy_helper.to_array(inits[node.input[2]]).dtype
+    bname, sname = prefix + ".MatMul.weight_Q4G32", prefix + ".MatMul.weight_scale"
+    for o in old:
+        if o and used(g, o) == 1:
+            drop_init(g, o)
+    g.initializer.append(numpy_helper.from_array(packed, bname))
+    g.initializer.append(numpy_helper.from_array(
+        np.asarray(s, np.float32).astype(scale_type).reshape(n_out, k // 32), sname))
+    del node.input[1:]
+    node.input.extend([bname, sname])
+    set_attr(node, "bits", 4)
+    set_attr(node, "block_size", 32)
+
+
+def write_qkv(np, model, prefix, names, grids, floats):
+    """An encoder layer's query, key and value grids as its packed attention weight [K, 3N]: the
+    three side by side, each transposed, as the builder packs the float ones; INT4 in blocks of 32
+    along K behind a DequantizeLinear, the scales at the weight's float type."""
+    g = model.graph
+    inits = graph_inits(g)
+    weight = prefix + ".weight"
+    w = weight_of(np, g, inits, "Attention", weight, "attention")
+    k, n = w.shape[0], w.shape[-1] // 3
+    for name, (c, x) in zip(names, grids):
+        if w.shape != (k, 3 * n) or np.shape(c) != (n, k) or np.shape(x) != (n, k // 32):
+            raise ValueError("%s is %s in the graph, %s's grid %s with scales %s"
+                             % (weight, list(w.shape), name, list(np.shape(c)),
+                                list(np.shape(x))))
+    q = np.concatenate([np.asarray(c).T for c, _ in grids], axis=1)
+    s = np.concatenate([np.asarray(x, np.float32).T for _, x in grids], axis=1)
+    for i, name in enumerate(names):
+        held(np, name, relative(np, w[:, i * n:(i + 1) * n].T, floats[i]))
+    dequantize_int4(np, g, weight, q, s.astype(w.dtype), 32)
+
+
+def write_conv(np, model, name, q, s, f):
+    """A convolution's channelwise grid as its weight: INT4 behind a DequantizeLinear along the
+    output channels, one scale each at the weight's float type."""
+    g = model.graph
+    inits = graph_inits(g)
+    weight = name + ".weight"
+    w = weight_of(np, g, inits, "Conv", weight, "convolution")
+    q = np.asarray(q)
+    s = np.asarray(s, np.float32).reshape(-1)
+    if w.shape != q.shape or s.shape != (w.shape[0],):
+        raise ValueError("%s is %s in the graph, %s with %d scales in the grid"
+                         % (weight, list(w.shape), list(q.shape), s.size))
+    held(np, name, relative(np, w, f))
+    dequantize_int4(np, g, weight, q, s.astype(w.dtype), None)
+
+
+def write_bias(np, models, name, value, report):
+    from onnx import numpy_helper
+    where, prefix = onnx_name(name)
+    g = models[where].graph
+    inits = graph_inits(g)
+    packed = prefix.endswith(".attn.qkv_proj")
+    key = prefix + (".bias" if packed or prefix in CONVS else ".Add.bias")
+    if key not in inits:
+        if name.endswith("k_proj") and not packed:
+            report["dropped_biases"].append(name)
+            return
+        raise ValueError("no bias %s in %s for %s" % (key, where, name))
+    old = numpy_helper.to_array(inits[key])
+    value = np.asarray(value, np.float32).reshape(-1)
+    if packed:
+        # The packed bias is q's, k's and v's side by side (`builders/base.py:3499-3501`, `5341`).
+        n = value.size
+        if old.shape != (3 * n,):
+            raise ValueError("the packed bias %s is %s, where %s takes %d of 3 x %d"
+                             % (key, list(old.shape), name, n, n))
+        i = QKV.index(name.rsplit(".", 1)[1])
+        new = old.copy()
+        new[i * n:(i + 1) * n] = value.astype(old.dtype)
+    elif old.shape != value.shape:
+        raise ValueError("the bias %s is %s, %s's %s" % (key, list(old.shape), name,
+                                                         list(value.shape)))
+    else:
+        new = value.astype(old.dtype)
+    inits[key].CopyFrom(numpy_helper.from_array(new, key))
+    report["biases"].append(name)
+
+
+def reset_norms(np, model, where, layers, norms, report):
+    from onnx import numpy_helper
+    inits = graph_inits(model.graph)
     for layer in range(layers):
-        for norm in FOLDED_NORMS:
+        for norm in norms:
             for part, fill in (("weight", 1.0), ("bias", 0.0)):
                 key = "model.layers.%d.%s.%s" % (layer, norm, part)
                 if key not in inits:
-                    raise ValueError("no %s in the decoder" % key)
+                    raise ValueError("no %s in the %s" % (key, where))
                 t = numpy_helper.to_array(inits[key])
                 inits[key].CopyFrom(numpy_helper.from_array(np.full_like(t, fill), key))
-            report["norms"].append("model.layers.%d.%s" % (layer, norm))
+            report["norms"].append("%s:model.layers.%d.%s" % (where, layer, norm))
+
+
+def write_int4(np, models, grids, biases, floats, layers, encoder_layers=0):
+    """`grids` ({name: (codes, scales)}) and `biases` ({name: values}) written over the builder's
+    nodes in `models` ({"encoder": ModelProto, "decoder": ModelProto}); `floats` the checkpoint's
+    unfolded weights, to check each node is the one its name says; `layers` and `encoder_layers`
+    the decoder's and the encoder's layer counts, whose folded LayerNorms are set to identity.
+    Returns a report."""
+    report = {"written": [], "biases": [], "norms": [], "dropped_biases": []}
+    packed = {}
+    for name, (q, s) in sorted(grids.items()):
+        where, prefix = onnx_name(name)
+        if prefix.endswith(".attn.qkv_proj"):
+            packed.setdefault(prefix, {})[name.rsplit(".", 1)[1]] = name
+            continue
+        if prefix in CONVS:
+            write_conv(np, models[where], name, q, s, floats[name])
+        else:
+            write_matmul(np, models[where], name, prefix, q, s, floats[name])
+        report["written"].append(name)
+    for prefix, parts in sorted(packed.items()):
+        if sorted(parts) != sorted(QKV):
+            raise ValueError("grids for %s of %s, where its packed weight takes %s"
+                             % (", ".join(sorted(parts)), prefix, ", ".join(QKV)))
+        names = [parts[p] for p in QKV]
+        write_qkv(np, models["encoder"], prefix, names, [grids[n] for n in names],
+                  [floats[n] for n in names])
+        report["written"] += names
+    if any(n.startswith("encoder.layers.") for n in grids) and encoder_layers < 1:
+        raise ValueError("encoder layers' grids with no encoder layer count to reset the "
+                         "LayerNorms folded into them by")
+    if packed or any(n in CONVS for n in grids):
+        # DequantizeLinear's INT4 and block_size are opset 21's.
+        default_opset(models["encoder"], 21)
+    for name, value in sorted(biases.items()):
+        write_bias(np, models, name, value, report)
+    reset_norms(np, models["decoder"], "decoder", layers, FOLDED_NORMS, report)
+    if encoder_layers:
+        reset_norms(np, models["encoder"], "encoder", encoder_layers, ENCODER_FOLDED_NORMS,
+                    report)
     return report
 
 
 def read_back(np, models, grids):
-    """Every written node's weight, read again from the saved graphs, against its grid: the
-    largest difference over all of them."""
+    """Every written weight, read again from the saved graphs, against its grid: the largest
+    difference over all of them."""
     worst = 0.0
     for name, (q, s) in grids.items():
         where, prefix = onnx_name(name)
         g = models[where].graph
         inits = graph_inits(g)
-        node = next(n for n in g.node if n.op_type == "MatMulNBits"
-                    and n.input[1] == prefix + ".MatMul.weight_Q4G32")
         # In float64, as `dequantized` computes: a code times a float16 or float32 scale is
         # exact there, so a grid written as it is reads back with no difference at all.
-        want = np.asarray(q, np.float64) * np.repeat(
-            np.asarray(s, np.float32).astype(np.float16 if inits[node.input[2]].data_type == 10
-                                             else np.float32).astype(np.float64), 32, axis=1)
-        off = float(np.abs(dequantized(np, node, inits) - want).max())
+        codes, scales = np.asarray(q, np.float64), np.asarray(s, np.float32)
+        if prefix in CONVS:
+            got, scale_type = dequantized_int4(np, g, inits, prefix + ".weight")
+            want = codes * scales.astype(scale_type).astype(np.float64).reshape(-1, 1, 1)
+        elif prefix.endswith(".attn.qkv_proj"):
+            packed, scale_type = dequantized_int4(np, g, inits, prefix + ".weight")
+            n = packed.shape[1] // 3
+            i = QKV.index(name.rsplit(".", 1)[1])
+            got = packed[:, i * n:(i + 1) * n].T
+            want = codes * np.repeat(scales.astype(scale_type).astype(np.float64), 32, axis=1)
+        else:
+            node = next(n for n in g.node if n.op_type == "MatMulNBits"
+                        and n.input[1] == prefix + ".MatMul.weight_Q4G32")
+            got = dequantized(np, node, inits)
+            want = codes * np.repeat(scales.astype(
+                np.float16 if inits[node.input[2]].data_type == 10 else np.float32).astype(
+                np.float64), 32, axis=1)
+        if got.shape != want.shape:
+            raise ValueError("%s reads back as %s, its grid is %s"
+                             % (name, list(got.shape), list(want.shape)))
+        off = float(np.abs(got - want).max())
         if not np.isfinite(off):
             raise ValueError("%s reads back a value that is not finite" % name)
         worst = max(worst, off)
@@ -440,6 +664,89 @@ def int8_attention(np, model):
     if made:
         # DequantizeLinear's block_size is opset 21's.
         default_opset(model, 21)
+    return report
+
+
+def nearest_int4(np, model):
+    """Each packed `Attention`'s float weight and each `Conv`'s rounded to nearest on int4, behind
+    a DequantizeLinear (`dequantize_int4`): the attention weight in symmetric blocks of 32 along
+    its input axis, a convolution's with one symmetric scale per output channel, each scale its
+    block's or channel's largest value over 7 at the weight's float type. A weight a
+    DequantizeLinear of int4 already gives is left as it is. Returns a report."""
+    from onnx import numpy_helper
+    g = model.graph
+    inits = graph_inits(g)
+    report = {"attention": [], "conv": [], "max_moved": 0.0}
+    found = []
+    for node in g.node:
+        if node.op_type == "Attention" and node.domain == "com.microsoft":
+            found.append(("attention", node.input[1]))
+        elif node.op_type == "Conv":
+            found.append(("conv", node.input[1]))
+    for kind, name in found:
+        if name not in inits:
+            if int4_made(g, inits, name):
+                continue
+            raise ValueError("the %s weight %s is neither an initializer nor int4" % (kind, name))
+        w = numpy_helper.to_array(inits[name])
+        f = w.astype(np.float32)
+        if kind == "attention":
+            if w.ndim != 2 or w.shape[0] % 32:
+                raise ValueError("the attention weight %s is %s, not [K, 3N] with K in blocks "
+                                 "of 32" % (name, list(w.shape)))
+            # (K / 32, 32, 3N): a scale per block of 32 along K, for each column.
+            parts = f.reshape(w.shape[0] // 32, 32, w.shape[1])
+            amax, shape, block = np.abs(parts).max(axis=1), (w.shape[0] // 32, 1, -1), 32
+        else:
+            if w.ndim != 3:
+                raise ValueError("the convolution weight %s is %s, not [O, C, K]"
+                                 % (name, list(w.shape)))
+            parts = f.reshape(w.shape[0], -1)
+            amax, shape, block = np.abs(parts).max(axis=1), (-1, 1), None
+        scale = (amax / np.float32(7)).astype(w.dtype)
+        scale[scale == 0] = 1
+        # Each scale is its largest value over 7, but a float16 scale small enough to be
+        # subnormal rounds by up to half its step, which can put a code past 7.
+        q = np.clip(np.rint(parts / scale.astype(np.float32).reshape(shape)), -8, 7)
+        back = (q * scale.astype(np.float32).reshape(shape)).reshape(w.shape)
+        dequantize_int4(np, g, name, q.reshape(w.shape).astype(np.int8), scale, block)
+        report[kind].append(name)
+        report["max_moved"] = max(report["max_moved"], relative(np, back, f))
+    if report["attention"] or report["conv"]:
+        # DequantizeLinear's INT4 and block_size are opset 21's.
+        default_opset(model, 21)
+    return report
+
+
+def float_weight(graph, inits, name):
+    """Whether `name` is a float initializer, or one `half_floats` casts to float32."""
+    if name in inits:
+        return True
+    maker = producer_of(graph, name)
+    return maker is not None and maker.op_type == "Cast" and maker.input[0] in inits
+
+
+def int4_inventory(model):
+    """What a graph holds its weights as: its `MatMulNBits` nodes and how many are 4-bit; its
+    packed `Attention` and its `Conv` nodes and how many read their weight from a
+    DequantizeLinear of int4; and the `MatMul` and `Gemm` nodes whose weight is a float tensor of
+    the graph's own."""
+    g = model.graph
+    inits = graph_inits(g)
+    report = dict.fromkeys(("matmul", "matmul_int4", "attention", "attention_int4", "conv",
+                            "conv_int4", "float_matmul"), 0)
+    for node in g.node:
+        if node.op_type == "MatMulNBits":
+            report["matmul"] += 1
+            report["matmul_int4"] += int(attr(node, "bits") == 4)
+        elif node.op_type == "Attention" and node.domain == "com.microsoft":
+            report["attention"] += 1
+            report["attention_int4"] += int(int4_made(g, inits, node.input[1]))
+        elif node.op_type == "Conv":
+            report["conv"] += 1
+            report["conv_int4"] += int(int4_made(g, inits, node.input[1]))
+        elif node.op_type in ("MatMul", "Gemm") and float_weight(g, inits, node.input[1]):
+            report["float_matmul"] += 1
     return report
 
 

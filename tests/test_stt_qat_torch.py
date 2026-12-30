@@ -54,6 +54,19 @@ def core(script):
 # -- the grid and the inputs ----------------------------------------------------------------------
 
 
+def test_fake_int4_conv_is_the_files_convolution_grid_and_passes_the_gradient(script, core):
+    torch.manual_seed(0)
+    w = torch.randn(6, 4, 3) * 0.05
+    w[2] = 0.0  # a channel of zeros
+    w.requires_grad_(True)
+    got = script["fake_int4_conv"](torch, w)
+    q, s = script["conv_grid"](w.detach().numpy())
+    want = script["grid_values"](core, "encoder.conv1", q, s)
+    np.testing.assert_allclose(got.detach().numpy(), want, rtol=0, atol=1e-7)
+    got.sum().backward()
+    assert w.grad is not None and torch.equal(w.grad, torch.ones_like(w))
+
+
 def test_fake_int4_is_the_converters_grid_and_passes_the_gradient(script, core):
     torch.manual_seed(0)
     w = torch.randn(6, 96)
@@ -151,9 +164,8 @@ def _whisper(script):
     model = transformers.WhisperForConditionalGeneration(config).eval()
     enc, dec = script["wrappers"](model)
     script["fold_norms"](torch, enc, dec)
-    linears = script["all_linears"](torch, enc, dec)
-    int4 = {n: m for n, m in linears.items() if n not in script["int8_names"](linears)}
-    return enc, dec, copy.deepcopy(dec).eval(), linears, int4
+    int4 = script["int4_modules"](torch, enc, dec)
+    return enc, dec, copy.deepcopy(dec).eval(), copy.deepcopy(enc).eval(), int4
 
 
 QAT = {
@@ -169,13 +181,13 @@ QAT = {
 
 
 def _qat(script, core, tmp_path, train: int, choose: int, model: Any = None, **settings: Any):
-    enc, dec, teacher, linears, int4 = model or _whisper(script)
+    enc, dec, teacher, teacher_enc, int4 = model or _whisper(script)
     floats = {n: m.weight.detach().clone() for n, m in int4.items()}
     clips = _clips(tmp_path, train + choose)
     tuning = {"min_choose_rows": 2, "train": clips[:train], "choose": clips[train:]}
     processor = SimpleProcessor()
     grids, report = script["qat_int4"](
-        torch, core, enc, dec, teacher, processor, _Tokenizer(), linears, int4, tuning,
+        torch, core, enc, dec, teacher_enc, teacher, processor, _Tokenizer(), int4, tuning,
         {**QAT, **settings}, "sw", lambda r: None,
     )  # fmt: skip
     return grids, report, dec, int4, floats
@@ -185,10 +197,15 @@ class SimpleProcessor:
     feature_extractor = transformers.WhisperFeatureExtractor()
 
 
-def _grids_of(core, int4) -> dict[str, Any]:
+def _grids_of(script, core, int4) -> dict[str, Any]:
     out = {}
     for n, m in int4.items():
         w = m.weight.detach().float().numpy()
+        if n.startswith("encoder.conv"):
+            amax = np.abs(w.reshape(w.shape[0], -1)).max(axis=1)
+            s = (amax / np.float32(7)).astype(np.float32)
+            out[n] = (np.clip(np.rint(w / s[:, None, None]), -8, 7), s)
+            continue
         q, s = core.rtn(w, clip=False)
         out[n] = (core.make_recoverable(q, s, w)[0], s)
     return out
@@ -207,7 +224,7 @@ def test_qat_keeps_the_step_of_the_lowest_held_back_kl_and_its_grid(script, core
     assert report["trained"] is True and report["stopped"] == "epochs"
     assert report["steps"] == 2 * (8 // QAT["batch"])  # two epochs of two batches
     # The grids are the converter's rounding of the weights left in the modules, which moved.
-    for n, (q, s) in _grids_of(core, int4).items():
+    for n, (q, s) in _grids_of(script, core, int4).items():
         np.testing.assert_array_equal(grids[n][0], q)
         np.testing.assert_array_equal(grids[n][1], s)
     assert any(not torch.equal(int4[n].weight, floats[n]) for n in int4)
@@ -240,7 +257,7 @@ def test_qat_declines_too_few_clips_and_rounds_the_float_weights(
         f"{train} clips to train on and {choose} to choose the step by; QAT takes at least "
         f"{QAT['min_train_rows']} and 2"
     )
-    for n, (q, s) in _grids_of(core, int4).items():
+    for n, (q, s) in _grids_of(script, core, int4).items():
         torch.testing.assert_close(int4[n].weight, floats[n], rtol=0, atol=0)
         np.testing.assert_array_equal(grids[n][0], q)
         np.testing.assert_array_equal(grids[n][1], s)
@@ -342,31 +359,33 @@ def test_a_cache_another_convert_wrote_first_is_kept(script, tmp_path):
     assert [p.name for p in folder.parent.iterdir()] == ["key"]  # no half-written folder left
 
 
-@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "int8_rows"])
+@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "fake_int4_conv"])
 def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_path, identity):
-    # QAT's KL is measured through the weights' int4 grid, the int8 inputs and the encoder's int8
-    # weights: each taken away gives another KL.
+    # QAT's KL is measured through the fully connected weights' int4 grid, the int8 inputs and the
+    # convolutions' int4 grid: each taken away gives another KL.
     real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     keep = {
         "fake_int4": lambda torch, core, w: w,
         "int8_input": lambda torch, x, per_row=True: x,
-        "int8_rows": lambda w: w,
+        "fake_int4_conv": lambda torch, w: w,
     }[identity]
     script[identity] = keep
     other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     assert other != pytest.approx(real, rel=1e-5)
 
 
-def test_the_teacher_hears_the_float_encoder_and_the_student_the_int8_one(script, core, tmp_path):
-    # Every rounding but the encoder's int8 weights taken away: the decoders are one model, so
-    # what is left of the KL is the encoder's int8 weights, which the teacher does not have.
+def test_the_teacher_hears_the_float_encoder_and_the_student_the_int4_one(script, core, tmp_path):
+    # Every rounding but the convolutions' int4 grid taken away: the decoders are one model, so
+    # what is left of the KL is the int4 encoder's, which the teacher does not have.
     script["fake_int4"] = lambda torch, core, w: w
     script["int8_input"] = lambda torch, x, per_row=True: x
     left = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
-    assert left > 1e-9
-    script["int8_rows"] = lambda w: w
+    script["fake_int4_conv"] = lambda torch, w: w
     none = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
-    assert none == pytest.approx(0.0, abs=1e-9)
+    # What is left with no rounding at all is the teacher's states held at float16.
+    # What is left with no rounding at all is the teacher's states held at float16 (7e-8 on this
+    # model); the convolutions' grid alone gives four times that (2.8e-7).
+    assert none == pytest.approx(0.0, abs=1e-6) and left > 3 * none
 
 
 def test_qat_checks_once_more_after_a_last_step_that_was_not_a_check(script, core, tmp_path):
@@ -414,7 +433,7 @@ def test_a_lower_kl_starts_the_patience_again(script, core, tmp_path):
 
 
 def test_the_encoders_states_qat_trains_on_have_int8_inputs(script, core, tmp_path):
-    # The convolutions' inputs are int8 only in the encoder, whose states are computed once.
+    # The convolutions' inputs, which are in the encoder, go through int8 too.
     real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     rows = script["int8_input"]
     script["int8_input"] = lambda torch, x, per_row=True: rows(torch, x, per_row) if per_row else x

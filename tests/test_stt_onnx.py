@@ -360,7 +360,7 @@ def test_the_script_is_staged_beside_gptq_core(toolchain, tmp_path):
         ),
         ({"written": ["a"], "read_back_max_abs": 0.0}, {"weights": 0}, "where the tuning made 0"),
         (
-            {"written": [], "read_back_max_abs": 0.0, "encoder": "int8"},
+            {"written": [], "read_back_max_abs": 0.0},
             {"weights": 0},
             "0 weights written, where the tuning made 0",
         ),
@@ -440,8 +440,17 @@ def test_int4_without_a_split_keeps_the_builders_rounding_and_says_so(toolchain,
     assert result.outcome is Outcome.PASSED, result.as_dict()
     assert toolchain.specs[-1][1]["calibration"] == []
     assert result.calibration is None
-    assert any("keep the builder's own rounding" in t for t in result.limitations)
-    assert not any(c.name.startswith("stt onnx int4") for c in result.checks.checks)
+    assert (
+        "int4: no calibration clips (no split recorded by tune): the int4 folders keep the "
+        "builder's own rounding of their MatMulNBits and hold the encoder's attention weights and "
+        "convolutions rounded to nearest"
+    ) in result.limitations
+    assert not any(
+        c.name == stt_onnx.INT4_CHECK.format(variant="cpu-int4") for c in result.checks.checks
+    )
+    # Still int4 throughout.
+    check = _check(result, stt_onnx.WEIGHTS_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.PASSED
 
 
 def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
@@ -461,23 +470,30 @@ def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
     assert [c["audio"] for c in tuning["choose"]] == [str(c.audio) for c in choose]
 
 
-# --- the encoder's attention at int8, and float16 storage on the CPU -----------------------------
+# --- the encoder's attention, int4 throughout, and float16 storage on the CPU ---------------------
 
 
-def test_quantized_folders_report_int8_attention_and_cpu_ones_float16_storage(toolchain, tmp_path):
+def test_quantized_folders_report_their_attention_and_cpu_ones_float16_storage(toolchain, tmp_path):
     toolchain.answer = built()
     result = _onnx(tmp_path, providers=("cpu", "webgpu"))
     assert result.outcome is Outcome.PASSED, result.as_dict()
     names = {c.name for c in result.checks.checks}
     for provider in ("cpu", "webgpu"):
-        for precision in ("int8", "int4"):
-            check = _check(
-                result, stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-{precision}")
-            )
-            assert check.detail == (
-                "the encoder's 4 attention weights are int8 in blocks of 32, within 0.004 of the "
-                "float ones"
-            )
+        check = _check(result, stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-int8"))
+        assert check.detail == (
+            "the encoder's 4 attention weights are int8 in blocks of 32, within 0.004 of the "
+            "float ones"
+        )
+        check = _check(result, stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-int4"))
+        assert check.detail == "the encoder's 4 attention weights are int4 in blocks of 32"
+        check = _check(result, stt_onnx.WEIGHTS_CHECK.format(variant=f"{provider}-int4"))
+        assert check.detail == (
+            "every weight int4: the encoder's 20 MatMulNBits, 4 attention, 2 convolutions; "
+            "the decoder's 25 MatMulNBits"
+        )
+        assert check.observed == test_stt.ONNX_INT4_WEIGHTS
+        for precision in ("fp32", "fp16", "int8"):
+            assert stt_onnx.WEIGHTS_CHECK.format(variant=f"{provider}-{precision}") not in names
         for precision in ("fp32", "fp16"):
             assert stt_onnx.ATTENTION_CHECK.format(variant=f"{provider}-{precision}") not in names
     check = _check(result, stt_onnx.STORAGE_CHECK.format(variant="cpu-int8"))
@@ -490,7 +506,8 @@ def test_quantized_folders_report_int8_attention_and_cpu_ones_float16_storage(to
         for v in ("cpu-fp32", "cpu-fp16", "webgpu-int8", "webgpu-int4")
     )
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
-    assert record["graphs"]["webgpu-int4"]["encoder_attention"]["int8"] == 4
+    assert record["graphs"]["webgpu-int8"]["encoder_attention"]["int8"] == 4
+    assert record["graphs"]["webgpu-int4"]["int4_weights"] == test_stt.ONNX_INT4_WEIGHTS
 
 
 def _replaced(name: str, key: str, value: Any) -> Any:
@@ -527,6 +544,89 @@ def test_an_encoder_whose_attention_is_not_int8_is_not_kept(toolchain, tmp_path,
     assert not (tmp_path / "onnx" / "cpu-int8").exists()
     assert not any(
         c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int8") for c in result.checks.checks
+    )
+
+
+def _counts(part: str, **changed: int) -> dict[str, Any]:
+    whole = test_stt.ONNX_INT4_WEIGHTS
+    return {**whole, part: {**whole[part], **changed}}
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        (None, "0 of the encoder's 0 attention weights are int4"),
+        ({}, "0 of the encoder's 0 attention weights are int4"),
+        (_counts("encoder", attention_int4=3), "3 of the encoder's 4 attention weights are int4"),
+        (_counts("encoder", attention=0, attention_int4=0), "0 of the encoder's 0 attention"),
+    ],
+)
+def test_an_int4_encoder_whose_attention_is_not_int4_is_not_kept(toolchain, tmp_path, value, said):
+    toolchain.answer = _replaced("cpu-int4", "int4_weights", value)
+    result = _cpu(tmp_path)
+    check = _check(result, stt_onnx.ATTENTION_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int4").exists()
+    assert not any(
+        c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int4") for c in result.checks.checks
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        (
+            {"encoder": test_stt.ONNX_INT4_WEIGHTS["encoder"]},
+            "the script reports no weights of the decoder",
+        ),
+        (
+            _counts("decoder", matmul_int4=24),
+            "the decoder holds weights other than int4: 1 of MatMulNBits",
+        ),
+        (
+            _counts("encoder", conv_int4=0),
+            "the encoder holds weights other than int4: 2 of convolutions",
+        ),
+        (
+            _counts("encoder", matmul_int4=18, float_matmul=1),
+            "the encoder holds weights other than int4: 2 of MatMulNBits, 1 MatMul with a float "
+            "weight",
+        ),
+        (
+            _counts("decoder", float_matmul=3),
+            "the decoder holds weights other than int4: 3 MatMul with a float weight",
+        ),
+        (
+            _counts("decoder", matmul=0, matmul_int4=0),
+            "the script reports no weights of the decoder",
+        ),
+    ],
+)
+def test_an_int4_folder_with_a_weight_other_than_int4_is_not_kept(toolchain, tmp_path, value, said):
+    toolchain.answer = _replaced("cpu-int4", "int4_weights", value)
+    result = _cpu(tmp_path)
+    check = _check(result, stt_onnx.WEIGHTS_CHECK.format(variant="cpu-int4"))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+    assert not (tmp_path / "onnx" / "cpu-int4").exists()
+    assert not any(
+        c.name == stt_onnx.PROBE_CHECK.format(variant="cpu-int4") for c in result.checks.checks
+    )
+
+
+@pytest.mark.parametrize("graph", [{}, {"int4_weights": None}, {"int4_weights": {"encoder": []}}])
+def test_a_weights_record_without_the_encoder_fails(graph):
+    check = stt_onnx._weights_check("cpu-int4", graph)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "the script reports no weights of the encoder"
+
+
+def test_the_weights_check_names_only_the_kinds_a_part_has():
+    check = stt_onnx._weights_check(
+        "cpu-int4", {"int4_weights": _counts("encoder", conv=0, conv_int4=0)}
+    )
+    assert check.outcome is Outcome.PASSED
+    assert check.detail == (
+        "every weight int4: the encoder's 20 MatMulNBits, 4 attention; the decoder's 25 MatMulNBits"
     )
 
 

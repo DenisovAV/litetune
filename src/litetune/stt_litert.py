@@ -33,19 +33,20 @@ tokenizer and processor files beside it.
   not convert a float16 gather).
 - `int8`: `INT8_RECIPE`, the quantizer's dynamic int8 (its weight-only int8 file is refused by
   the Metal GPU delegate: "Failed to modify graph with delegate", 2026-12-26).
-- `int4`: the decoder's fully connected weights and the embedding table on the int4 grid (block
-  32), the table in one buffer with the output projection, which reads it; the encoder's fully
-  connected weights and its two convolutions int8 channelwise (`int4_rules`). Quantization-aware
-  training (`QAT`, `qat_int4` in the script) trains the decoder's weights, the table and their
-  biases as float weights seen through that grid and through the int8 inputs the runtime's
-  dynamic kernels compute, toward the float model's next-token distributions on the training
-  clips the checkpoint's `litetune.json` records, or `--calibration-data`; it keeps the step whose
-  KL on clips it never trains on is lowest. Then the tuning (`TUNING`, `tune_int4` in the script)
-  keeps those integers and trains one gain on every block's scale and the int4 layers' biases, and
-  is kept only where it brings the held-back KL `TUNING["min_gain"]` nearer. The file is read back
-  from those weights (`recipes.readback_definition`, the shared table's rules), and every int4
-  fully connected weight in it is required to equal one the script wrote, value for value, the
-  table to be the output projection's int4 tensor, and the encoder's weights int8 (`INT4_CHECK`).
+- `int4`: every weight int4 (`int4_rules`): the fully connected weights of the encoder and the
+  decoder and the embedding table on the int4 grid (block 32), the table in one buffer with the
+  output projection, which reads it; the encoder's two convolutions int4 with one scale per
+  output channel. Quantization-aware training (`QAT`, `qat_int4` in the script) trains all of
+  them and their biases as float weights seen through those grids and through the int8 inputs
+  the runtime's dynamic kernels compute, toward the float model's next-token distributions on the
+  training clips the checkpoint's `litetune.json` records, or `--calibration-data`; it keeps the
+  step whose KL on clips it never trains on is lowest. Then the tuning (`TUNING`, `tune_int4` in
+  the script) keeps those integers and trains one gain on every block's scale (every channel's,
+  for a convolution) and the int4 layers' biases, and is kept only where it brings the held-back
+  KL `TUNING["min_gain"]` nearer. The file is read back from those weights
+  (`recipes.readback_definition`, the shared table's rules), and every int4 weight in it is
+  required to equal one the script wrote, value for value, and the table to be the output
+  projection's int4 tensor (`INT4_CHECK`).
   Each LayerNorm's scale and shift is moved into the weights it feeds first (`fold` in the
   script): the converter folds the scale into them itself, column by column, which would take the
   trained weights off the grid; for the same reason QAT and the tuning leave the LayerNorms alone.
@@ -105,20 +106,22 @@ ENCODER_POSITIONS: Final = 1500
 
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 INT8_RECIPE: Final = "dynamic_wi8_afp32"
-# The int4 file is litert-quantizer's block-32 int4 (`dynamic_wi4b32_afp32`) with the embedding
-# table read back by the rule the output projection is, so that the two keep one int4 buffer
-# (`recipes.SHARED_READBACK_RECIPES`), and the encoder's fully connected ops and convolutions at
-# int8 channelwise.
+# The int4 file is int4 in every weight: litert-quantizer's block-32 int4
+# (`dynamic_wi4b32_afp32`) for every fully connected op, the embedding table read back by the rule
+# the output projection is, so that the two keep one int4 buffer
+# (`recipes.SHARED_READBACK_RECIPES`), and the encoder's two convolutions at int4 channelwise
+# (`INT4_CONV_CONFIG`): litert-quantizer 0.12.0 takes CONV_2D at int4 channelwise
+# (`dynamic_wi4_afp32`) and not in blocks (`dynamic_wi4_afp32_blockwise` lists FULLY_CONNECTED and
+# EMBEDDING_LOOKUP alone, `default_policy.py`).
 INT4_RECIPE: Final = "dynamic_wi4b32_afp32"
-# The fully connected ops `int4_rules` keeps at int8 in the int4 file, by the scope name the export
-# gives them: every one of the encoder's. `INT4_CHECK` counts them in the file, so a renamed scope
-# fails convert. litert-quantizer matches a rule against the op's output names joined by ";" (the
-# output projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
+# litert-quantizer matches a rule against the op's output names joined by ";" (the output
+# projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
 HEAD_SCOPE: Final = r"^decode_output_0_output;"
-INT8_SCOPES: Final = (r"wrappers\.<locals>\.Encoder",)
-INT8_FC_CONFIG: Final[Mapping[str, Any]] = {
+# One symmetric scale per output channel, max |w| / 7 at float32
+# (`uniform_quantize_tensor.py` in litert-quantizer 0.12.0), integers -8..7.
+INT4_CONV_CONFIG: Final[Mapping[str, Any]] = {
     "weight_tensor_config": {
-        "num_bits": 8,
+        "num_bits": 4,
         "symmetric": True,
         "granularity": "CHANNELWISE",
         "dtype": "INT",
@@ -160,8 +163,8 @@ STORAGE: Final[Mapping[str, str]] = {
     ),
     "int8": "int8 weights, activations quantized at run time",
     "int4": (
-        "int4 decoder weights and embedding table in blocks of 32, the table shared with the "
-        "output projection; encoder int8"
+        "int4 weights and embedding table in blocks of 32, the table shared with the output "
+        "projection; convolutions int4 channelwise"
     ),
 }
 # The tuning after QAT (`tune_int4` in the script): one gain on every int4 block's scale and the
@@ -182,18 +185,21 @@ TUNING: Final[Mapping[str, Any]] = {
     "seed": 1,
 }
 # Quantization-aware training before the tuning (`qat_int4` in the script), on the training clips
-# outside the groups the tuning's `choose` ones are in (`tuning_clips`). The decoder's fully
-# connected weights, the embedding table (one tensor with the output projection) and those layers'
-# biases are trained as float weights seen through the grid the file holds them on (blocks of 32,
-# scale max |w| / 7 as the file stores it, integers -8..7) and with every fully connected input
-# through int8 rows, as the runtime's dynamic kernels compute them; the gradient passes both
-# roundings unchanged (straight-through). The loss is the KL to the float model's next-token
-# distributions plus `ce` times the transcript's cross-entropy; Adam at `lr`, `batch` clips a step.
+# outside the groups the tuning's `choose` ones are in (`tuning_clips`). Every int4 weight -- the
+# fully connected ones of the encoder and the decoder, the embedding table (one tensor with the
+# output projection) and the encoder's two convolutions -- and those layers' biases are trained as
+# float weights seen through the grid the file holds them on (blocks of 32 with the scale
+# max |w| / 7 as the file stores it, or for a convolution one scale max |w| / 7 per output
+# channel; integers -8..7) and with every input of those weights through int8, as the runtime's
+# dynamic kernels compute them; the gradient passes both roundings unchanged (straight-through).
+# The float model's encoder states are computed once per clip, the int4 encoder's every step. The
+# loss is the KL to the float model's next-token distributions plus `ce` times the transcript's
+# cross-entropy; Adam at `lr`, `batch` clips a step.
 # Every `check_every` steps, and after the last step, the KL on the `choose` clips is measured; the
 # weights kept are those of the lowest (step 0, the float weights rounded to the grid, included);
 # training stops after `patience` checks without a lower one, or after `epochs` passes over the
-# clips. At most `max_train_rows` clips are trained on: QAT holds two encoder states of every one in
-# memory (2 x 1500 positions x the model's width at float16, 4.6 MB a clip for small).
+# clips. At most `max_train_rows` clips are trained on: QAT holds the float encoder's states of
+# every one in memory (1500 positions x the model's width at float16, 2.3 MB a clip for small).
 # Under `envs.litetune_cache_root()`: one folder per checkpoint and training (`int4_cache`).
 INT4_CACHE_DIR: Final = "stt-int4"
 QAT: Final[Mapping[str, Any]] = {
@@ -265,11 +271,11 @@ def precision_rules(precision: str, tuned: bool) -> Any:
 
 
 def int4_rules(tuned: bool) -> list[dict[str, Any]]:
-    """The int4 rules: the fully connected weights and the embedding table at block-32 int4, read
+    """The int4 rules: every fully connected weight and the embedding table at block-32 int4, read
     back from weights QAT and the tuning put on the grid (`recipes.readback_definition`, the
-    shared table's rules) or rounded to nearest without calibration clips; then the fully
-    connected ops of `INT8_SCOPES` and the convolutions at int8 channelwise. litert-quantizer
-    takes the last rule whose scope matches an op."""
+    shared table's rules) or rounded to nearest without calibration clips; the convolutions at
+    int4 channelwise, whose min-max rounding gives back weights already on that grid
+    (`conv_grid` in the script). litert-quantizer takes the last rule whose scope matches an op."""
     shared = recipes.readback_definition(INT4_RECIPE, shared_table=True) or []
     fc = [r for r in shared if r.get("operation") == "FULLY_CONNECTED"]
     table = [r for r in shared if r.get("operation") == "EMBEDDING_LOOKUP"]
@@ -279,16 +285,16 @@ def int4_rules(tuned: bool) -> list[dict[str, Any]]:
         {**r, "algorithm_key": r["algorithm_key"] if tuned else "min_max_uniform_quantize"}
         for r in (*fc, *table)
     ]
-    int8 = [
-        {
-            "regex": scope,
-            "operation": operation,
-            "algorithm_key": "min_max_uniform_quantize",
-            "op_config": dict(INT8_FC_CONFIG),
-        }
-        for scope, operation in (*((s, "FULLY_CONNECTED") for s in INT8_SCOPES), (".*", "CONV_2D"))
-    ]
-    return [*int4, *int8]
+    conv = {
+        "regex": ".*",
+        "operation": "CONV_2D",
+        "algorithm_key": "min_max_uniform_quantize",
+        "op_config": {
+            **INT4_CONV_CONFIG,
+            "weight_tensor_config": dict(INT4_CONV_CONFIG["weight_tensor_config"]),
+        },
+    }
+    return [*int4, conv]
 
 
 def fp16_rules() -> dict[str, list[dict[str, Any]]]:
@@ -330,7 +336,10 @@ def recipe_name(precision: str, tuned: bool, fp16_table: str | None = None) -> s
         return chosen["recipe"] if chosen is not None else None
     if precision == "int8":
         return INT8_RECIPE
-    name = f"{INT4_RECIPE}, embedding table shared with the output projection, encoder int8"
+    name = (
+        f"{INT4_RECIPE}, embedding table shared with the output projection, convolutions int4 "
+        "channelwise"
+    )
     return f"readback_{name} (QAT, tuned)" if tuned else name
 
 
@@ -509,6 +518,10 @@ def tuning_clips(
 TUNE_SOURCE: Final = r'''
 import time
 
+# litert-quantizer 0.12.0's smallest range (`min_bound` in uniform_quantize_tensor.py): a channel
+# whose weights are all 0 gets this over 7 for its scale.
+CONV_MIN_BOUND = 1e-9
+
 
 def attention(m, x, kv, mask, heads):
     import torch
@@ -574,15 +587,6 @@ def app_mask(torch, length):
     return m[None, None]
 
 
-def int8_rows(w):
-    """`w` as an int8 channelwise weight computes: one symmetric scale per row."""
-    import numpy as np
-
-    amax = np.abs(w).max(axis=1, keepdims=True)
-    s = np.where(amax > 0, amax / 127.0, 1.0)
-    return (np.clip(np.rint(w / s), -127, 127) * s).astype(np.float32)
-
-
 def fold(torch, norm, linears):
     """A LayerNorm's scale and shift moved into the fully connected weights it feeds: the
     converter folds the scale into those weights itself, column by column, which takes them off
@@ -620,20 +624,78 @@ def all_linears(torch, enc, dec):
     return linears
 
 
-def int8_names(linears):
-    """The fully connected weights the int4 file keeps at int8 (`INT8_SCOPES`): the encoder's."""
-    return [n for n in linears if n.startswith("encoder.")]
+def int4_modules(torch, enc, dec):
+    """Every module whose weight the int4 file holds at int4: the fully connected ones
+    (`all_linears`) and the encoder's two convolutions (`conv_grid`)."""
+    modules = all_linears(torch, enc, dec)
+    modules["encoder.conv1"] = enc.e.conv1
+    modules["encoder.conv2"] = enc.e.conv2
+    return modules
+
+
+def is_conv(name):
+    return name in ("encoder.conv1", "encoder.conv2")
+
+
+def conv_scale(s):
+    """A channelwise scale the quantizer finds again from the weights on its grid: litert-quantizer
+    takes max |w| / 7 at float32 for each output channel, and the largest code of a channel is 7,
+    so its scale has to be what float32 gives for (7 s) / 7; a scale that is not is moved to the
+    one it gives, which is."""
+    import numpy as np
+
+    s = np.asarray(s, np.float32)
+    for _ in range(4):
+        back = (np.maximum(np.float32(7) * s, np.float32(CONV_MIN_BOUND)) / np.float32(7))
+        back = back.astype(np.float32)
+        if np.array_equal(back, s):
+            return s
+        s = back
+    raise ValueError("a convolution scale does not settle on one the quantizer reads back")
+
+
+def conv_grid(w):
+    """`w` (O, C, K) on the convolutions' int4 grid: one symmetric scale per output channel,
+    max |w| / 7 at float32 (`conv_scale`), integers -8..7. Returns (codes, scales)."""
+    import numpy as np
+
+    w = np.asarray(w, np.float32)
+    amax = np.abs(w.reshape(w.shape[0], -1)).max(axis=1)
+    s = conv_scale(np.maximum(amax, np.float32(CONV_MIN_BOUND)) / np.float32(7))
+    q = np.clip(np.rint(w / s[:, None, None]), -8, 7).astype(np.int8)
+    return q, s
+
+
+def grid_values(core, name, q, s):
+    """A grid's float values: block-32 for a fully connected weight, channelwise for a
+    convolution."""
+    import numpy as np
+
+    if is_conv(name):
+        return (np.asarray(q, np.float32) * np.asarray(s, np.float32)[:, None, None]).astype(
+            np.float32)
+    return core.dequantize(q, s).astype(np.float32)
+
+
+def grid_of(core, name, w):
+    """(codes, scales, blocks repaired) of `w` on its grid, rounded to nearest."""
+    import numpy as np
+
+    if is_conv(name):
+        q, s = conv_grid(w)
+        return q, s, 0
+    q, s = core.rtn(w, clip=False)
+    q, changed = core.make_recoverable(q, s, w)
+    return q, s.astype(np.float32), changed
 
 
 def write_grids(torch, core, linears, grids):
     """Each grid's values written into its module's own weight, in place: the output
     projection's weight is the embedding table's, and stays one tensor. Returns the values."""
-    import numpy as np
-
     on_grid = {}
     with torch.no_grad():
         for name, (q, s) in grids.items():
-            values = core.dequantize(q, s).astype(np.float32)
+            values = grid_values(core, name, q, s)
             linears[name].weight.copy_(torch.from_numpy(values))
             on_grid[name] = values
     return on_grid
@@ -643,12 +705,13 @@ def causal(torch, length):
     return torch.full((length, length), NEG).triu(1)[None, None]
 
 
-def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tuning, language,
-              progress):
-    """The grids' integers kept; one gain on every block's scale and the bias of every int4 layer
-    trained toward the float decoder's (`teacher`) next-token distributions (KL(float || int4)
-    from the last prompt token on), the encoder computing as the file's int8 one does. Returns
-    (grids, report); the grids are the ones given when the tuning is not kept."""
+def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modules, grids, tuning,
+              language, progress):
+    """The grids' integers kept; one gain on every block's scale (every channel's, for a
+    convolution) and the bias of every int4 layer trained toward the float model's next-token
+    distributions (`teacher`, which hears the float encoder `teacher_enc`; KL(float || int4) from
+    the last prompt token on), the int4 encoder computing every step. Returns (grids, report);
+    the grids are the ones given when the tuning is not kept."""
     import random
     import numpy as np
 
@@ -663,7 +726,8 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         return grids, report
     started = time.time()
     dev = dec.proj.weight.device
-    for p in list(teacher.parameters()) + list(dec.parameters()) + list(enc.parameters()):
+    for p in [*teacher.parameters(), *teacher_enc.parameters(), *dec.parameters(),
+              *enc.parameters()]:
         p.requires_grad_(False)
 
     def mel_of(clip):
@@ -671,7 +735,7 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         window = np.zeros(WINDOW, np.float32)
         window[: len(samples)] = samples
         return torch.from_numpy(processor.feature_extractor(
-            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features).to(dev)
+            window, sampling_rate=SAMPLE_RATE, return_tensors="np").input_features)
 
     def ids_of(clip):
         lang = clip.get("language") or language
@@ -681,58 +745,56 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         return torch.tensor([y[:-1]]), len(prompt) - 1
 
     clips = list(fit_clips) + list(choose_clips)
+    rows = []
     with torch.no_grad():
-        float_hidden = [enc(mel_of(c)).half().cpu() for c in clips]
-        # The encoder as the file computes it: its fully connected weights and its convolutions
-        # int8 channelwise.
-        quantized = [m for n, m in linears.items() if n.startswith("encoder.")]
-        quantized += [enc.e.conv1, enc.e.conv2]
-        kept = [m.weight.detach().clone() for m in quantized]
-        for m in quantized:
-            w = m.weight.detach().float().cpu().numpy()
-            m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
-        int8_hidden = [enc(mel_of(c)).half().cpu() for c in clips]
-        for m, w in zip(quantized, kept):
-            m.weight.copy_(w)
-    rows = [{"float": f, "int8": q, "ids": ids_of(c)[0], "start": ids_of(c)[1]}
-            for c, f, q in zip(clips, float_hidden, int8_hidden)]
+        for c in clips:
+            mel = mel_of(c)
+            ids, start = ids_of(c)
+            # The clip is kept, not its mel: the int4 encoder hears the float32 mel the
+            # feature extractor gives, computed again each time.
+            rows.append({"clip": c, "float": teacher_enc(mel.to(dev)).half().cpu(), "ids": ids,
+                         "start": start})
     fit, choose = rows[: len(fit_clips)], rows[len(fit_clips):]
     report["rows_seconds"] = time.time() - started
 
-    integers = {n: torch.from_numpy(q.astype(np.float32)).to(dev) for n, (q, _) in grids.items()}
-    scales = {n: torch.from_numpy(s).to(dev) for n, (_, s) in grids.items()}
+    integers = {n: torch.from_numpy(np.asarray(q, np.float32)).to(dev)
+                for n, (q, _) in grids.items()}
+    scales = {n: torch.from_numpy(np.asarray(s, np.float32)).to(dev)
+              for n, (_, s) in grids.items()}
     gains = {n: torch.nn.Parameter(torch.ones_like(s)) for n, s in scales.items()}
-    biases = [linears[n].bias for n in grids if linears[n].bias is not None]
+    biases = [modules[n].bias for n in grids if modules[n].bias is not None]
     for b in biases:
         b.requires_grad_(True)
     trainable = list(gains.values()) + biases
-    weights = {n: linears[n].weight for n in grids}
+    weights = {n: modules[n].weight for n in grids}
     tied = dec.d.embed_tokens.weight is dec.proj.weight
 
     def place():
         for n in grids:
-            w = integers[n] * (scales[n] * gains[n]).repeat_interleave(core.GROUP, dim=1)
-            for m in [linears[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
+            if is_conv(n):
+                w = integers[n] * (scales[n] * gains[n])[:, None, None]
+            else:
+                w = integers[n] * (scales[n] * gains[n]).repeat_interleave(core.GROUP, dim=1)
+            for m in [modules[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
                 del m.weight
                 m.weight = w
 
-    def kl_of(batch):
-        total, count = 0.0, 0
-        for r in batch:
-            ids = r["ids"].to(dev)
-            mask = causal(torch, ids.shape[1]).to(dev)
-            with torch.no_grad():
-                t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
-            s = dec(r["int8"].to(dev).float(), ids, mask)[0, r["start"]:]
-            total = total + F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1),
-                                     log_target=True, reduction="sum")
-            count += s.shape[0]
-        return total / count
+    def kl_of(r):
+        ids = r["ids"].to(dev)
+        mask = causal(torch, ids.shape[1]).to(dev)
+        with torch.no_grad():
+            t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
+        s = dec(enc(mel_of(r["clip"]).to(dev)), ids, mask)[0, r["start"]:]
+        return F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1), log_target=True,
+                        reduction="sum")
+
+    def kl_of_count(r):
+        return r["ids"].shape[1] - r["start"]
 
     def choose_kl():
         with torch.no_grad():
             place()
-            return float(sum(float(kl_of([r])) for r in choose) / len(choose))
+            return float(sum(float(kl_of(r)) / kl_of_count(r) for r in choose) / len(choose))
 
     def state():
         return [t.detach().clone() for t in trainable]
@@ -750,10 +812,14 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
             group["lr"] = lr
         for _ in range(steps):
             step += 1
-            place()
-            loss = kl_of(rng.sample(fit, tuning["batch"]))
+            batch = rng.sample(fit, tuning["batch"])
+            count = sum(kl_of_count(r) for r in batch)
             opt.zero_grad()
-            loss.backward()
+            # One clip's graph at a time: the int4 encoder's activations of a whole batch do not
+            # fit beside each other; the gradients add up to the batch's mean.
+            for r in batch:
+                place()
+                (kl_of(r) / count).backward()
             opt.step()
             if step % tuning["check_every"] == 0:
                 k = choose_kl()
@@ -771,7 +837,7 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         b.requires_grad_(False)
     # The modules take their own weights back (the table and the projection one tensor again).
     for n, w in weights.items():
-        for m in [linears[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
+        for m in [modules[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
             del m.weight
             m.weight = w
     report.update(kl_kept=best["kl"] if keep else first, step_kept=best["step"] if keep else 0,
@@ -782,7 +848,11 @@ def tune_int4(torch, core, enc, dec, teacher, processor, tok, linears, grids, tu
         return grids, report
     tuned, repaired = {}, 0
     for n, (q, s) in grids.items():
-        s2 = core.stored_scale((scales[n] * gains[n]).detach().cpu().numpy())
+        moved = (scales[n] * gains[n]).detach().cpu().numpy()
+        if is_conv(n):
+            tuned[n] = (q, conv_scale(moved))
+            continue
+        s2 = core.stored_scale(moved)
         q2, changed = core.make_recoverable(q, s2, None)
         repaired += changed
         tuned[n] = (q2, s2.astype(np.float32))
@@ -813,6 +883,14 @@ def fake_int4(torch, core, w):
     return (b + (q - b).detach()).reshape(rows, cols)
 
 
+def fake_int4_conv(torch, w):
+    """`w` (O, C, K) as the file holds it on the convolutions' int4 grid -- one symmetric scale per
+    output channel, max |w| / 7, integers -8..7 -- with the gradient passed to `w` unchanged."""
+    amax = w.detach().abs().reshape(w.shape[0], -1).amax(dim=1).clamp(min=CONV_MIN_BOUND)
+    s = (amax / 7.0)[:, None, None]
+    return w + (torch.clamp(torch.round(w / s), -8.0, 7.0) * s - w).detach()
+
+
 def int8_input(torch, x, per_row=True):
     """`x` through int8 as the runtime's dynamic kernels quantize a fully connected input (per
     row, asymmetric, the range widened to take 0) or a convolution's (one range for the whole
@@ -826,11 +904,12 @@ def int8_input(torch, x, per_row=True):
     return x + ((q - zero) * scale - x).detach()
 
 
-def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuning, qat,
+def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, tuning, qat,
              language, progress):
-    """Quantization-aware training of the int4 weights (`QAT`): returns (grids, report), the
-    grids `core.rtn(w, clip=False)` of the weights kept, which are also left in the modules with
-    their biases. With too few clips the float weights are rounded to the grid untrained."""
+    """Quantization-aware training of every int4 weight (`QAT`), the encoder's and its two
+    convolutions' with the decoder's: returns (grids, report), the grids (`grid_of`) of the
+    weights kept, which are also left in the modules with their biases. With too few clips the
+    float weights are rounded to the grid untrained."""
     import random
     import numpy as np
 
@@ -842,11 +921,9 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
     def grids_of():
         out, repaired = {}, 0
         for n, m in int4.items():
-            w = m.weight.detach().float().cpu().numpy()
-            q, s = core.rtn(w, clip=False)
-            q, changed = core.make_recoverable(q, s, w)
+            q, s, changed = grid_of(core, n, m.weight.detach().float().cpu().numpy())
             repaired += changed
-            out[n] = (q, s.astype(np.float32))
+            out[n] = (q, s)
         report["blocks_made_recoverable"] = repaired
         return out
 
@@ -857,7 +934,8 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
         return grids_of(), report
     started = time.time()
     dev = dec.proj.weight.device
-    for p in list(teacher.parameters()) + list(dec.parameters()) + list(enc.parameters()):
+    for p in [*teacher.parameters(), *teacher_enc.parameters(), *dec.parameters(),
+              *enc.parameters()]:
         p.requires_grad_(False)
     act = {"on": False}
 
@@ -868,9 +946,9 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
             return None
         return hook
 
-    convs = [enc.e.conv1, enc.e.conv2]
-    handles = [m.register_forward_pre_hook(pre(True)) for m in linears.values()]
-    handles += [m.register_forward_pre_hook(pre(False)) for m in convs]
+    # Every input of an int4 weight through int8, as the runtime's dynamic kernels compute it:
+    # the fully connected ones per row, the convolutions' over the whole tensor.
+    handles = [m.register_forward_pre_hook(pre(not is_conv(n))) for n, m in int4.items()]
     end = tok.convert_tokens_to_ids(END_TOKEN)
 
     def mel_of(clip):
@@ -886,27 +964,16 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
         y = prompt + tok.encode(" " + clip["completion"].strip(), add_special_tokens=False)
         y = y[: MAX_TOKENS - 1] + [end]
         with torch.no_grad():
-            float_hidden = enc(mel_of(clip)).half().cpu()
-        return {"float": float_hidden, "ids": torch.tensor([y[:-1]]),
+            float_hidden = teacher_enc(mel_of(clip)).half().cpu()
+        # The clip is kept, not its mel: the int4 encoder hears the float32 mel the feature
+        # extractor gives, computed again each step.
+        return {"clip": clip, "float": float_hidden, "ids": torch.tensor([y[:-1]]),
                 "labels": torch.tensor(y[1:]), "start": len(prompt) - 1}
 
-    # The teacher's encoder states come from the float encoder, the student's from the encoder
-    # as the file computes it, fixed: its fully connected weights and its convolutions int8
-    # channelwise, its inputs int8.
-    act["on"] = False
+    # The teacher hears the float encoder's states, held once per clip; the student, the encoder
+    # as the file computes it, computed every step.
     train = [row_of(c) for c in train_clips]
     choose = [row_of(c) for c in choose_clips]
-    quantized = [m for n, m in linears.items() if n not in int4] + convs
-    kept = [m.weight.detach().clone() for m in quantized]
-    with torch.no_grad():
-        for m in quantized:
-            w = m.weight.detach().float().cpu().numpy()
-            m.weight.copy_(torch.from_numpy(int8_rows(w.reshape(w.shape[0], -1)).reshape(w.shape)))
-        act["on"] = True
-        for r, c in zip(train + choose, list(train_clips) + list(choose_clips)):
-            r["int8"] = enc(mel_of(c)).half().cpu()
-        for m, w in zip(quantized, kept):
-            m.weight.copy_(w)
     report["rows_seconds"] = time.time() - started
 
     masters = {n: torch.nn.Parameter(m.weight.detach().clone()) for n, m in int4.items()}
@@ -917,33 +984,38 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
 
     def place(quantize):
         for n, w in masters.items():
-            v = fake_int4(torch, core, w) if quantize else w
+            if not quantize:
+                v = w
+            elif is_conv(n):
+                v = fake_int4_conv(torch, w)
+            else:
+                v = fake_int4(torch, core, w)
             for m in [int4[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
                 del m.weight
                 m.weight = v
 
-    def loss_of(batch, ce):
-        total, count = 0.0, 0
-        for r in batch:
-            ids = r["ids"].to(dev)
-            mask = causal(torch, ids.shape[1]).to(dev)
-            with torch.no_grad():
-                act["on"] = False
-                t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
-            act["on"] = True
-            s = dec(r["int8"].to(dev).float(), ids, mask)[0, r["start"]:]
-            total = total + F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1),
-                                     log_target=True, reduction="sum")
-            if ce:
-                labels = r["labels"][r["start"]:].to(dev)
-                total = total + ce * F.cross_entropy(s, labels, reduction="sum")
-            count += s.shape[0]
-        return total / count
+    def loss_of(r, ce):
+        ids = r["ids"].to(dev)
+        mask = causal(torch, ids.shape[1]).to(dev)
+        with torch.no_grad():
+            act["on"] = False
+            t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
+        act["on"] = True
+        s = dec(enc(mel_of(r["clip"])), ids, mask)[0, r["start"]:]
+        total = F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1), log_target=True,
+                         reduction="sum")
+        if ce:
+            labels = r["labels"][r["start"]:].to(dev)
+            total = total + ce * F.cross_entropy(s, labels, reduction="sum")
+        return total
+
+    def count_of(r):
+        return r["ids"].shape[1] - r["start"]
 
     def choose_kl():
         with torch.no_grad():
             place(True)
-            return float(sum(float(loss_of([r], 0)) for r in choose) / len(choose))
+            return float(sum(float(loss_of(r, 0)) / count_of(r) for r in choose) / len(choose))
 
     def state():
         return [t.detach().clone() for t in trainable]
@@ -961,10 +1033,14 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
         rng.shuffle(order)
         for i in range(0, len(order) - qat["batch"] + 1, qat["batch"]):
             step += 1
-            place(True)
-            loss = loss_of([train[j] for j in order[i: i + qat["batch"]]], qat["ce"])
+            batch = [train[j] for j in order[i: i + qat["batch"]]]
+            count = sum(count_of(r) for r in batch)
             opt.zero_grad()
-            loss.backward()
+            # One clip's graph at a time: the encoder's activations of a whole batch do not fit
+            # beside each other; the gradients add up to the batch's mean.
+            for r in batch:
+                place(True)
+                (loss_of(r, qat["ce"]) / count).backward()
             opt.step()
             if step % qat["check_every"] == 0:
                 k = choose_kl()
@@ -1009,18 +1085,18 @@ def qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4, tuni
 
 def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress,
                 cache=None):
-    """The int4 grids of the decoder's fully connected weights and the output projection, which
-    is the embedding table: the LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on
+    """The int4 grids of every weight the int4 file holds at int4 (`int4_modules`): the fully
+    connected ones, the output projection, which is the embedding table, and the encoder's two
+    convolutions. The LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on
     `calibration`, the clips to train on, then the tuning (`tune_int4`) on its integers. Returns
-    (every linear, the int4 ones, their grids, a report); `progress(key, report)` is called with
-    "qat" and "tuning" as each goes. With `cache` (`int4_cache`, a folder), an earlier convert's
-    grids, biases and report are read from it when it holds them, and nothing trains; otherwise
-    they are written there."""
+    (the int4 modules, the same by name, their grids, a report); `progress(key, report)` is called
+    with "qat" and "tuning" as each goes. With `cache` (`int4_cache`, a folder), an earlier
+    convert's grids, biases and report are read from it when it holds them, and nothing trains;
+    otherwise they are written there."""
     import copy
 
     fold_norms(torch, enc, dec)
-    linears = all_linears(torch, enc, dec)
-    int4 = {n: m for n, m in linears.items() if n not in int8_names(linears)}
+    int4 = int4_modules(torch, enc, dec)
     hit = read_int4_cache(cache) if cache else None
     if hit is not None:
         grids, biases, found = hit
@@ -1030,19 +1106,22 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
         found["cache"] = {"read": cache}
         progress("qat", found["qat"])
         progress("tuning", found["tuning"])
-        return linears, int4, grids, found
+        return int4, dict(int4), grids, found
+    # The float model the int4 one is trained toward: its encoder and its decoder, copied before
+    # QAT changes either.
+    teacher_enc = copy.deepcopy(enc).eval()
     teacher = copy.deepcopy(dec).eval()
     device = training_device(torch)
     found = {"clips": len(calibration), "device": device}
-    for m in (enc, dec, teacher):
+    for m in (enc, dec, teacher_enc, teacher):
         m.to(device)
-    grids, found["qat"] = qat_int4(torch, core, enc, dec, teacher, processor, tok, linears, int4,
-                                   {**tuning, "train": calibration}, tuning["qat"], language,
-                                   lambda report: progress("qat", report))
+    grids, found["qat"] = qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok,
+                                   int4, {**tuning, "train": calibration}, tuning["qat"],
+                                   language, lambda report: progress("qat", report))
     found["weights"] = len(grids)
     found["blocks_made_recoverable"] = found["qat"].get("blocks_made_recoverable", 0)
-    grids, found["tuning"] = tune_int4(torch, core, enc, dec, teacher, processor, tok, linears,
-                                       grids, tuning, language,
+    grids, found["tuning"] = tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok,
+                                       int4, grids, tuning, language,
                                        lambda report: progress("tuning", report))
     for m in (enc, dec):
         m.to("cpu")
@@ -1051,7 +1130,7 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
                   if m.bias is not None}
         write_int4_cache(cache, grids, biases, found)
         found["cache"] = {"written": cache}
-    return linears, int4, grids, found
+    return int4, dict(int4), grids, found
 
 
 def read_int4_cache(folder):
@@ -1299,19 +1378,22 @@ def tensor_data(model, raw, tensor):
 
 def int4_weights(path, core):
     """Every int4 block-32 fully connected weight in the file, dequantised; every other fully
-    connected weight's name and type; and each embedding table, with whether it is int4 block-32
-    and whether a fully connected op reads the same buffer."""
+    connected weight's name and type; each embedding table, with whether it is int4 block-32
+    and whether a fully connected op reads the same buffer; and every convolution's weight, with
+    its values in torch's (O, C, K) order when it is int4 channelwise."""
     import numpy as np
     from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
 
     model = tfl.read_model(path)
     raw = Path(path).read_bytes()
-    shipped, other, seen, lookups = [], [], set(), []
+    shipped, other, seen, lookups, convs = [], [], set(), [], []
     for graph in model.subgraphs:
         for op in graph.operators:
             kind = tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
             if kind == "EMBEDDING_LOOKUP":
                 lookups.append(graph.tensors[op.inputs[1]])
+            if kind == "CONV_2D":
+                convs.append(conv_weight(model, raw, graph.tensors[op.inputs[1]], core))
             if kind != "FULLY_CONNECTED":
                 continue
             tensor = graph.tensors[op.inputs[1]]
@@ -1332,7 +1414,43 @@ def int4_weights(path, core):
                                                   scales.astype(np.float32).reshape(rows, -1))))
     tables = [{"tensor": t.name.decode("utf-8", "replace"), "int4_block32": block32(t),
                "shared": t.buffer in seen} for t in lookups]
-    return shipped, other, tables
+    return shipped, other, tables, convs
+
+
+def conv_weight(model, raw, tensor, core):
+    """A CONV_2D weight: its name, type, and, when it is int4 with one scale per output channel,
+    its values (O, 1, K, C) in the file given back in torch's (O, C, K) order."""
+    import numpy as np
+
+    out = {"tensor": tensor.name.decode("utf-8", "replace"), "type": int(tensor.type),
+           "values": None}
+    q = tensor.quantization
+    shape = [int(x) for x in tensor.shape]
+    if tensor.type != 17 or q is None or q.scale is None or len(shape) != 4 or shape[1] != 1:
+        return out
+    o, _, k, c = shape
+    scale = np.asarray(q.scale, np.float32)
+    if len(scale) != o or int(q.quantizedDimension) != 0:
+        return out
+    ints = core.unpack_int4(tensor_data(model, raw, tensor), o * k * c).reshape(o, k, c)
+    out["values"] = (ints.astype(np.float32) * scale[:, None, None]).transpose(0, 2, 1)
+    return out
+
+
+def match_convs(convs, on_grid):
+    """Each convolution grid the script wrote paired with the file's int4 weight of exactly its
+    values: the names paired, and those of either side left over."""
+    import numpy as np
+
+    written = {n: v for n, v in on_grid.items() if is_conv(n)}
+    paired, left = [], [c["tensor"] for c in convs]
+    for n, v in sorted(written.items()):
+        hit = next((c for c in convs if c["values"] is not None and c["tensor"] in left
+                    and c["values"].shape == v.shape and np.array_equal(c["values"], v)), None)
+        if hit is not None:
+            paired.append(n)
+            left.remove(hit["tensor"])
+    return {"paired": paired, "absent": sorted(set(written) - set(paired)), "unpaired": left}
 
 
 def block32(tensor):
@@ -1433,12 +1551,11 @@ def main():
             shutil.copyfile(float_file, dest)
         elif name == "int4":
             import gptq_core as core
-            linears = all_linears(torch, enc, dec)
-            # The encoder's weights go to int8 (`INT8_SCOPES`): QAT and the tuning write the
-            # decoder's and the output projection's, which is the embedding table.
-            int8_count = len(int8_names(linears))
+            # Every fully connected weight and both convolutions are int4 (`int4_modules`).
+            expected = int4_modules(torch, enc, dec)
             info = {"method": "round_to_nearest" if not spec.get("calibration") else "qat",
-                    "int8_expected": int8_count}
+                    "fc_expected": sum(1 for n in expected if not is_conv(n)),
+                    "conv_expected": sum(1 for n in expected if is_conv(n))}
             if spec.get("calibration"):
 
                 def progress(key, report):
@@ -1457,22 +1574,26 @@ def main():
                 grid_file = str(work / "int4_grid.tflite")
                 export(litert_torch, torch, enc, dec, config.d_model, grid_file)
                 quantize(grid_file, dest, rules)
-                shipped, other, tables = int4_weights(dest, core)
-                report = core.match_exact(shipped, on_grid)
+                shipped, other, tables, convs = int4_weights(dest, core)
+                report = core.match_exact(
+                    shipped, {n: v for n, v in on_grid.items() if not is_conv(n)})
                 info["match"] = {
                     "pairs": len(report.get("pairs", [])),
                     "unmatched": [u.get("tensor") for u in report.get("unmatched", [])],
                     "absent": report.get("absent", []),
                     "duplicates": len(report.get("duplicates", [])),
                     "fused": len(report.get("fused", [])),
-                    "not_int4_block32": [o for o in other if o["type"] != 9],
+                    "not_int4_block32": other,
+                    "convs": match_convs(convs, on_grid),
                 }
             else:
                 quantize(float_file, dest, rules)
-                shipped, other, tables = int4_weights(dest, core)
-                info["int4_found"] = len(shipped)
-                info["match"] = {"not_int4_block32": [o for o in other if o["type"] != 9]}
-            info["int8_found"] = sum(1 for o in other if o["type"] == 9)
+                shipped, other, tables, convs = int4_weights(dest, core)
+                info["match"] = {"not_int4_block32": other}
+            info["fc_int4_found"] = len(shipped)
+            info["conv_int4_found"] = sum(1 for c in convs if c["values"] is not None)
+            info["conv_other"] = [{k: c[k] for k in ("tensor", "type")} for c in convs
+                                  if c["values"] is None]
             info["tables"] = tables
             out["int4"] = info
         elif name == "fp16":
@@ -1986,14 +2107,20 @@ def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
     return check
 
 
-def _int8_problem(info: Mapping[str, Any]) -> str | None:
-    """Why the file's int8 fully connected weights are not the ones `INT8_SCOPES` names."""
-    expected, found = info.get("int8_expected"), info.get("int8_found")
-    if not isinstance(expected, int) or found != expected:
-        return (
-            f"{found} int8 fully connected weights in the file where the encoder's are {expected}"
-        )
-    return None
+def _coverage_problem(info: Mapping[str, Any]) -> str | None:
+    """Why the file is not int4 in every weight: its int4 block-32 fully connected weights and
+    its int4 channelwise convolutions, counted against the model's (`int4_modules`)."""
+    problems = []
+    for found, expected, what in (
+        ("fc_int4_found", "fc_expected", "int4 block-32 fully connected weights"),
+        ("conv_int4_found", "conv_expected", "int4 channelwise convolutions"),
+    ):
+        want = info.get(expected)
+        if not isinstance(want, int) or info.get(found) != want:
+            problems.append(f"{info.get(found)} {what} in the file where the model has {want}")
+    if info.get("conv_other"):
+        problems.append(f"convolutions not int4 channelwise {info.get('conv_other')}")
+    return "; ".join(problems) or None
 
 
 def _table_problem(info: Mapping[str, Any]) -> str | None:
@@ -2011,19 +2138,23 @@ def _table_problem(info: Mapping[str, Any]) -> str | None:
 
 
 def _int4_check(info: Mapping[str, Any]) -> Check:
-    int8 = _int8_problem(info)
+    coverage = _coverage_problem(info)
     table = _table_problem(info)
     if info.get("method") != "qat":
         other = (info.get("match") or {}).get("not_int4_block32")
-        if int8 or other or table:
-            problems = [p for p in (int8, other and f"not_int4_block32 {other}", table) if p]
+        if coverage or other or table:
+            problems = [p for p in (coverage, other and f"not_int4_block32 {other}", table) if p]
             return Check.failed(
                 INT4_CHECK,
                 "the file's weights are not the int4 recipe's: " + "; ".join(problems),
                 observed=dict(info),
             )
         return dataclasses.replace(
-            Check.passed(INT4_CHECK, "int4 weights rounded to nearest on the block-32 grid"),
+            Check.passed(
+                INT4_CHECK,
+                "int4 weights rounded to nearest: the fully connected ones on the block-32 grid, "
+                "the convolutions channelwise",
+            ),
             caveat="no calibration clips: the int4 weights are not trained on the grid",
         )
     match = info.get("match") or {}
@@ -2038,7 +2169,10 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         for key in ("unmatched", "absent", "not_int4_block32")
         if match.get(key)
     ]
-    problems += [p for p in (int8, table) if p]
+    convs = match.get("convs") or {}
+    if convs.get("absent") or convs.get("unpaired") or not convs.get("paired"):
+        problems.append(f"convolutions {convs!r}")
+    problems += [p for p in (coverage, table) if p]
     if problems:
         return Check.failed(
             INT4_CHECK,
@@ -2066,9 +2200,9 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
     )
     check = Check.passed(
         INT4_CHECK,
-        f"every one of the {match.get('pairs')} int4 fully connected weights in the file equals "
-        f"the one {how} gave; the embedding table is the output projection's int4 tensor, and "
-        f"the {info.get('int8_found')} of the encoder are int8{once}",
+        f"every one of the {match.get('pairs')} int4 fully connected weights and the "
+        f"{len(convs.get('paired') or [])} int4 convolutions in the file equals the one {how} "
+        f"gave; the embedding table is the output projection's int4 tensor{once}",
         observed=dict(info),
     )
     caveats = []
