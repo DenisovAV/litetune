@@ -2306,6 +2306,8 @@ def test_recipe_flags_reach_the_image_spec_and_nothing_else_changes(toolchain, s
     want = {**IMAGE_RECIPE.as_dict(), "epochs": 5, "batch_size": 4, "seed": 2}
     assert spec["recipe"] == want
     assert result.record is not None and result.record.recipe == want
+    report = json.loads(write_report(result).read_text())
+    assert report["request"]["recipe"] == want
 
 
 def test_max_seq_length_is_refused_for_an_image_split(toolchain, split, tmp_path):
@@ -2328,7 +2330,10 @@ def test_given_epochs_replace_the_three_of_a_multitask_run(toolchain, tmp_path):
         EmbeddingTuneRequest(output_dir=tmp_path / "tuned", tasks=tasks, vision_tokens=70, epochs=4)
     )
     assert result.ok, result.checks.as_dict()
-    assert toolchain.specs[0]["recipe"] == {**IMAGE_RECIPE.as_dict(), "epochs": 4}
+    want = {**IMAGE_RECIPE.as_dict(), "epochs": 4}
+    assert toolchain.specs[0]["recipe"] == want
+    assert result.record is not None and result.record.recipe == want
+    assert result.as_dict()["request"]["recipe"] == want
 
 
 def test_max_seq_length_is_refused_for_a_multitask_run(tmp_path):
@@ -2336,3 +2341,20 @@ def test_max_seq_length_is_refused_for_a_multitask_run(tmp_path):
         EmbeddingTuneRequest(
             output_dir=tmp_path / "tuned", tasks=tmp_path / "t.json", max_seq_length=64
         )
+
+
+def test_tune_refuses_max_seq_length_on_an_image_split_from_the_command_line(
+    toolchain, split, tmp_path, capsys
+):
+    argv = ["tune", "--model", EMBEDDING_MODEL, "--data", str(split.train), "--decision"]
+    argv += [str(split.decision), "--output-dir", str(tmp_path / "t"), "--vision-tokens", "70"]
+    assert main([*argv, "--max-seq-length", "256"]) == 4
+    assert "is an image split: --max-seq-length" in capsys.readouterr().err
+    assert toolchain.specs == []
+
+
+def test_tune_refuses_max_seq_length_with_tasks_from_the_command_line(tmp_path, capsys):
+    argv = ["tune", "--model", EMBEDDING_MODEL, "--tasks", str(tmp_path / "t.json")]
+    argv += ["--output-dir", str(tmp_path / "o"), "--vision-tokens", "70", "--max-seq-length", "9"]
+    assert main(argv) == 4
+    assert "--max-seq-length sets the text recipe's token limit" in capsys.readouterr().err

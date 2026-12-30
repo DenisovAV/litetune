@@ -150,8 +150,11 @@ The rows and `questions.json` are the ones in
   training rows, and says `verify` will refuse that split: its gated decider
   is fitted on ten per option.
 - **tune** fine-tunes the whole text tower with a throwaway classification
-  head, in float32, with the one recipe that was measured: there are no
-  training flags, and the LLM ones are refused. It runs in an environment of
+  head, in float32, with the recipe that was measured. `--epochs` (whole
+  epochs), `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length`
+  set its values, and the other LLM flags are refused. `prepare` measures
+  rows against 128 tokens, so a split it measured trains the same at a larger
+  `--max-seq-length`, and a smaller one cuts its longer rows; `tune` says which. It runs in an environment of
   its own: `tune`'s torch and transformers with sentence-transformers 6.3.0.
 - **convert litertlm** checks Google's file and the base checkpoint by their sha256,
   maps every weight and norm of the fine-tune onto Google's graph, writes them

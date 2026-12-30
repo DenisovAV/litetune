@@ -250,8 +250,8 @@ Capabilities _embeddingGemma2(MeasuredRun run) => (
       label: 'How it tunes',
       value:
           'a measured recipe of its own, for decisions among your options; '
-          '`--epochs`, `--learning-rate`, `--batch-size`, `--seed` and '
-          '`--max-seq-length` set its values, `--method` is refused',
+          '`--epochs`, `--learning-rate`, `--batch-size`, `--seed` and, on '
+          'text rows, `--max-seq-length` set its values, `--method` is refused',
       link: _embeddingTunes,
     ),
     (

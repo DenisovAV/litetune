@@ -1323,3 +1323,67 @@ def test_a_report_path_inside_an_unclaimed_directory_is_refused(split, tmp_path)
     with pytest.raises(OSError, match="is not this run's"):
         write(result, out / "report.json")
     assert list(out.iterdir()) == []
+
+
+# --- review round: bounds, types, the token limit's note, a given 0 -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "said"),
+    [
+        ({"seed": 2**32}, "--seed"),
+        ({"seed": 1.5}, "--seed"),
+        ({"seed": "3"}, "--seed"),
+        ({"learning_rate": True}, "--learning-rate"),
+        ({"learning_rate": "1e-4"}, "--learning-rate"),
+        ({"epochs": 2.0}, "--epochs"),
+    ],
+)
+def test_a_recipe_value_of_the_wrong_type_is_refused_by_its_flag(split, tmp_path, kwargs, said):
+    with pytest.raises(EmbeddingTuneError, match=said):
+        _request(split, tmp_path, **kwargs)
+
+
+def test_the_largest_seed_numpy_takes_is_accepted(split, tmp_path):
+    assert _request(split, tmp_path, seed=2**32 - 1).recipe.seed == 2**32 - 1
+
+
+def test_an_integer_learning_rate_is_given_to_the_script_as_a_float(split, tmp_path):
+    recipe = _request(split, tmp_path, learning_rate=1).recipe
+    assert recipe.learning_rate == 1.0 and type(recipe.learning_rate) is float
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        (None, None),
+        (128, None),
+        (64, "is cut at 64 without a count"),
+        (256, "trains as at 128"),
+    ],
+)
+def test_a_given_token_limit_is_said_against_what_prepare_measured(
+    toolchain, split, tmp_path, given, says
+):
+    result = run_embedding_tune(_request(split, tmp_path, max_seq_length=given))
+    assert result.ok
+    notes = [n for n in result.limitations if "--max-seq-length" in n]
+    if says is None:
+        assert notes == []
+    else:
+        assert len(notes) == 1 and says in notes[0]
+        assert toolchain.specs[0]["recipe"]["max_seq_length"] == given
+
+
+@pytest.mark.parametrize("flag", ["--lora-rank", "--lora-alpha", "--micro-batch-size"])
+def test_a_given_zero_is_refused_by_name_not_read_as_absent(
+    dispatched, split, tmp_path, capsys, flag
+):
+    assert main(_argv(split, tmp_path, flag, "0")) == 4
+    assert dispatched == {}
+    assert flag in capsys.readouterr().err
+
+
+def test_a_given_zero_dropout_is_refused_by_name(dispatched, split, tmp_path, capsys):
+    assert main(_argv(split, tmp_path, "--lora-dropout", "0")) == 4
+    assert "--lora-dropout" in capsys.readouterr().err

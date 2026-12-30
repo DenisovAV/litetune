@@ -100,6 +100,8 @@ def _request(tmp_path: Path, **kw: Any) -> stt_tune.SttTuneRequest:
         ({"lora_dropout": 1.0}, "--lora-dropout"),
         ({"lora_dropout": -0.1}, "--lora-dropout"),
         ({"lora_dropout": float("nan")}, "--lora-dropout"),
+        ({"lora_dropout": True}, "--lora-dropout"),
+        ({"lora_dropout": False}, "--lora-dropout"),
         ({"method": "full", "lora_dropout": 0.1}, "--lora-dropout"),
     ],
 )

@@ -74,7 +74,7 @@ String llmsTxt({
     '- Fine-tuning: a language model takes ${Tasks.tuning} '
         '($kSiteOrigin${Tasks.tuningPath}); EmbeddingGemma 2 and bge-small-en-v1.5 are '
         'full fine-tunes with a measured recipe whose epochs, learning rate, batch, seed and '
-        'token limit `tune`\'s flags set; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
+        '(on text rows) token limit `tune`\'s flags set; a SmolVLA, GR00T N1.7 or π0.5 policy trains '
         'through LeRobot, `--method full` (the default) or `--method lora`, merged; a '
         'Whisper trains LoRA on its encoder and decoder, merged.',
     '- Precisions (`--recipe`): ${Formats.precisions}.',

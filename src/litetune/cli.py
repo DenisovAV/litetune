@@ -901,9 +901,11 @@ def _add_tune(sub) -> None:
             f"evidence: a run that scored nine times worse than its base finished cleanly with a "
             f"lower loss. --model {EMBEDDING_MODEL} or {BGE_SMALL_EN_V15.model} trains an "
             "embedding model for a choice "
-            "--decision instead, with none of the LLM flags: on text rows with its measured "
+            "--decision instead: on text rows with its measured "
             f"recipe, on image rows ({EMBEDDING_MODEL}) with a recipe litetune has measured on "
-            "one dataset; "
+            "one dataset; --epochs, --learning-rate, --batch-size, --seed and (text rows "
+            "only) --max-seq-length set those recipes' values, and the other LLM flags are "
+            "refused; "
             "--tasks trains several image decisions into one fine-tune, one head each. "
             "--data a split.json prepare wrote from a LeRobot dataset trains a SmolVLA policy, "
             "or a local GR00T N1.7 or π0.5 policy directory given as --model, with LeRobot's "
@@ -2425,8 +2427,9 @@ def summarise_prepare(result: PrepareResult) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-# The `tune` flags only the LLM recipe reads, by `argparse` dest, with how they
-# are typed. Each is None (False for the switch) unless it was given.
+# The `tune` flags of the LLM recipe, by `argparse` dest; an embedding run reads
+# `_EMBEDDING_RECIPE_FLAGS` of them and refuses the rest. Each is None (False
+# for the switch) unless it was given.
 _LLM_ONLY_TUNE_FLAGS = (
     ("method", "--method"),
     ("prompt_mode", "--prompt-mode"),
@@ -2446,6 +2449,15 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
 )
+
+
+def _given(value: object) -> bool:
+    """Whether a flag was given: None, or False for a switch, is not; a given 0 is.
+
+    `0 in (None, False)` is true, so that test let `--lora-rank 0` through unread.
+    """
+    return value is not None and value is not False
+
 
 # The flags above that an embedding run reads, over its recipe's values
 # (`EmbeddingTuneRequest.overrides`); the rest of them it refuses by name.
@@ -2631,7 +2643,7 @@ def _tune_embedding(args: argparse.Namespace) -> int:
     given = [
         flag
         for name, flag in _LLM_ONLY_TUNE_FLAGS
-        if name not in _EMBEDDING_RECIPE_FLAGS and getattr(args, name) not in (None, False)
+        if name not in _EMBEDDING_RECIPE_FLAGS and _given(getattr(args, name))
     ]
     if given:
         raise EmbeddingTuneError(
@@ -2714,9 +2726,7 @@ def _tune_vla(args: argparse.Namespace) -> int:
     """
     from litetune import vla_tune
 
-    given = [
-        flag for name, flag in vla_tune.LLM_ONLY_FLAGS if getattr(args, name) not in (None, False)
-    ]
+    given = [flag for name, flag in vla_tune.LLM_ONLY_FLAGS if _given(getattr(args, name))]
     if given:
         raise vla_tune.VlaTuneError(
             f"{', '.join(given)}: --data is a VLA split, which trains a LeRobot policy; "
@@ -2758,11 +2768,7 @@ def _tune_stt(args: argparse.Namespace) -> int:
     """
     from litetune import stt_tune
 
-    given = [
-        flag
-        for name, flag in stt_tune.OTHER_FLAGS
-        if getattr(args, name, None) not in (None, False)
-    ]
+    given = [flag for name, flag in stt_tune.OTHER_FLAGS if _given(getattr(args, name, None))]
     if given:
         raise stt_tune.SttTuneError(
             f"{', '.join(given)}: --data is a speech split, which trains a Whisper checkpoint; "

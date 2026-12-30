@@ -320,6 +320,8 @@ class ImageRecipe:
 
 
 IMAGE_RECIPE = ImageRecipe()
+# The largest `--seed`: numpy's RandomState, which the image scripts seed, takes 0 to 2**32 - 1.
+MAX_SEED = 2**32 - 1
 # An image run's tokens are the picture's soft tokens, bounded by --vision-tokens; its recipe has
 # no text token limit for --max-seq-length to set.
 _IMAGE_MAX_SEQ_LENGTH = (
@@ -647,6 +649,28 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 )
+
+
+def max_seq_length_note(given: int | None) -> str | None:
+    """What a given `--max-seq-length` does to a split `prepare` measured, or None without one.
+
+    `prepare --tokenizer` writes no split holding a row over the recipe's limit
+    (`RECIPE.max_seq_length`), and the training script cuts a longer row at the limit it is
+    given without counting (sentence-transformers' `max_seq_length`), as it does at 128.
+    """
+    if given is None or given == RECIPE.max_seq_length:
+        return None
+    if given < RECIPE.max_seq_length:
+        return (
+            f"--max-seq-length {given} is below the {RECIPE.max_seq_length} tokens prepare "
+            f"measures rows against: a row of {given + 1} to {RECIPE.max_seq_length} tokens, "
+            f"prefix included, is cut at {given} without a count"
+        )
+    return (
+        f"--max-seq-length {given} is above the {RECIPE.max_seq_length} tokens prepare "
+        "measures rows against: a split prepare measured holds no longer row, so it trains as "
+        f"at {RECIPE.max_seq_length}; only rows prepare did not measure can be longer"
+    )
 
 
 def derive_script(source: str, changes: Sequence[tuple[str, str]]) -> str:
@@ -1908,14 +1932,25 @@ class EmbeddingTuneRequest:
                 isinstance(value, bool) or not isinstance(value, int) or value < 1
             ):
                 raise EmbeddingTuneError(f"{flag} must be a positive whole number, got {value!r}")
-        if self.learning_rate is not None and not (
-            math.isfinite(self.learning_rate) and self.learning_rate > 0
+        if self.learning_rate is not None:
+            if (
+                isinstance(self.learning_rate, bool)
+                or not isinstance(self.learning_rate, int | float)
+                or not (math.isfinite(self.learning_rate) and self.learning_rate > 0)
+            ):
+                raise EmbeddingTuneError(
+                    f"--learning-rate must be a positive number, got {self.learning_rate!r}"
+                )
+            object.__setattr__(self, "learning_rate", float(self.learning_rate))
+        # numpy's RandomState, which the image scripts seed, takes 0 to 2**32 - 1.
+        if self.seed is not None and (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, int)
+            or not 0 <= self.seed <= MAX_SEED
         ):
             raise EmbeddingTuneError(
-                f"--learning-rate must be a positive number, got {self.learning_rate!r}"
+                f"--seed must be a whole number from 0 to {MAX_SEED}, got {self.seed!r}"
             )
-        if self.seed is not None and (isinstance(self.seed, bool) or self.seed < 0):
-            raise EmbeddingTuneError(f"--seed must be a non-negative integer, got {self.seed!r}")
         if self.tasks is not None and self.max_seq_length is not None:
             raise EmbeddingTuneError(_IMAGE_MAX_SEQ_LENGTH)
         if self.tasks is None and (
@@ -1927,6 +1962,12 @@ class EmbeddingTuneRequest:
         ):
             raise EmbeddingTuneError("--tasks cannot be mixed with --data, --heldout or --decision")
         family = family_for(self.model)
+        cap = family.max_input_tokens
+        if self.max_seq_length is not None and cap is not None and self.max_seq_length > cap:
+            raise EmbeddingTuneError(
+                f"--max-seq-length {self.max_seq_length}: {family.model} has positions for "
+                f"{cap} tokens"
+            )
         if self.revision is not None and self.revision != family.revision:
             raise EmbeddingTuneError(
                 f"revision {self.revision!r} is not {family.revision}, the revision the recipe "
@@ -3495,6 +3536,8 @@ def _run_embedding_tune(
     device_reported = result.metrics.get("device")
     if isinstance(device_reported, str):
         _note_unmeasured_device(result, device_reported)
+    if (note := max_seq_length_note(request.max_seq_length)) is not None:
+        result.limitation(note)
     if request.family.exported and not image:
         # sentence-transformers saved the tokenizer cut at the training length; the checkpoint
         # takes the model's own (`embedding_tokenizer`).

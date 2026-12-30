@@ -2811,3 +2811,33 @@ def test_a_bundle_giving_a_vector_of_another_width_is_refused(monkeypatch, tmp_p
     }
     with pytest.raises(ValueError, match=r"shaped \[1, 2\], not \[1, 3\]"):
         run_bundle(np, tmp_path / "m", ["a"], spec, tmp_path, np.array([0.0, 1.0]), 0.99)
+
+
+def test_a_recipe_flag_on_bge_keeps_its_own_embedding_width():
+    request = EmbeddingTuneRequest(
+        data=Path("/d/train.jsonl"),
+        heldout=Path("/d/heldout.jsonl"),
+        decision=Path("/d/decision.json"),
+        output_dir=Path("/o/tuned"),
+        model=BGE,
+        epochs=3,
+        max_seq_length=512,
+    )
+    assert request.recipe.as_dict() == {
+        **RECIPE.as_dict(),
+        "embedding_dim": 384,
+        "epochs": 3,
+        "max_seq_length": 512,
+    }
+
+
+def test_a_token_limit_past_bges_position_table_is_refused():
+    with pytest.raises(EmbeddingTuneError, match="positions for 512 tokens"):
+        EmbeddingTuneRequest(
+            data=Path("/d/train.jsonl"),
+            heldout=Path("/d/heldout.jsonl"),
+            decision=Path("/d/decision.json"),
+            output_dir=Path("/o/tuned"),
+            model=BGE,
+            max_seq_length=513,
+        )

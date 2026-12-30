@@ -172,8 +172,10 @@ class SttTuneRequest:
                 raise SttTuneError(f"{flag} must be a positive number, got {number!r}")
         if self.seed is not None and (isinstance(self.seed, bool) or self.seed < 0):
             raise SttTuneError(f"--seed must be a non-negative integer, got {self.seed!r}")
-        if self.lora_dropout is not None and not (
-            math.isfinite(self.lora_dropout) and 0 <= self.lora_dropout < 1
+        if self.lora_dropout is not None and (
+            isinstance(self.lora_dropout, bool)
+            or not isinstance(self.lora_dropout, int | float)
+            or not (math.isfinite(self.lora_dropout) and 0 <= self.lora_dropout < 1)
         ):
             raise SttTuneError(
                 f"--lora-dropout must be at least 0 and below 1, got {self.lora_dropout!r}"
