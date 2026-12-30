@@ -33,24 +33,25 @@ tokenizer and processor files beside it.
   not convert a float16 gather).
 - `int8`: `INT8_RECIPE`, the quantizer's dynamic int8 (its weight-only int8 file is refused by
   the Metal GPU delegate: "Failed to modify graph with delegate", 2026-12-26).
-- `int4`: every weight int4 (`int4_rules`): the fully connected weights of the encoder and the
-  decoder and the embedding table on the int4 grid (block 32), the table in one buffer with the
-  output projection, which reads it; the encoder's two convolutions int4 with one scale per
-  output channel. Quantization-aware training (`QAT`, `qat_int4` in the script) trains all of
-  them and their biases as float weights seen through those grids and through the int8 inputs
-  the runtime's dynamic kernels compute, toward the float model's next-token distributions on the
-  training clips the checkpoint's `litetune.json` records, or `--calibration-data`; it keeps the
-  step whose KL on clips it never trains on is lowest. Then the tuning (`TUNING`, `tune_int4` in
-  the script) keeps those integers and trains one gain on every block's scale (every channel's,
-  for a convolution) and the int4 layers' biases, and is kept only where it brings the held-back
-  KL `TUNING["min_gain"]` nearer. The file is read back from those weights
-  (`recipes.readback_definition`, the shared table's rules), and every int4 weight in it is
-  required to equal one the script wrote, value for value, and the table to be the output
-  projection's int4 tensor (`INT4_CHECK`).
+- `int4`: every fully connected weight of the encoder and the decoder int4 in blocks of 32, and
+  the output projection, which is the embedding table, int8 with one scale per row, the table in
+  the same buffer, which the lookup reads (`int4_rules`); the convolutions, the position tables,
+  the norms and the biases float32. Quantization-aware training (`QAT`, `qat_int4` in the
+  script) trains every quantized weight and its bias as float weights seen through the grid the
+  file holds it on and through the int8 inputs the runtime's dynamic kernels compute, toward the
+  float model's next-token distributions on the training clips the checkpoint's
+  `litetune.json` records, or `--calibration-data`; it keeps the step whose KL on clips it never
+  trains on is lowest. Then the tuning (`TUNING`, `tune_int4` in the script) keeps those
+  integers and trains one gain on every block's scale (every row's, for the output projection)
+  and those layers' biases, and is kept only where it brings the held-back KL
+  `TUNING["min_gain"]` nearer. The file is read back from those weights
+  (`recipes.readback_definition`), and every quantized weight in it is required to equal one the
+  script wrote, value for value, the table to be the output projection's int8 tensor, and every
+  other weight float32 (`INT4_CHECK`).
   Each LayerNorm's scale and shift is moved into the weights it feeds first (`fold` in the
   script): the converter folds the scale into them itself, column by column, which would take the
   trained weights off the grid; for the same reason QAT and the tuning leave the LayerNorms alone.
-  Without calibration clips the quantizer rounds the weights to nearest on the same grid, with a
+  Without calibration clips the quantizer rounds the weights to nearest on the same grids, with a
   caveat on the check.
 
 `C/convert.json` records the run: the checkpoint and its digests, the language it was tuned
@@ -106,31 +107,15 @@ ENCODER_POSITIONS: Final = 1500
 
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 INT8_RECIPE: Final = "dynamic_wi8_afp32"
-# The int4 file is int4 in every weight: litert-quantizer's block-32 int4
-# (`dynamic_wi4b32_afp32`) for every fully connected op, the embedding table read back by the rule
-# the output projection is, so that the two keep one int4 buffer
-# (`recipes.SHARED_READBACK_RECIPES`), and the encoder's two convolutions at int4 channelwise
-# (`INT4_CONV_CONFIG`): litert-quantizer 0.12.0 takes CONV_2D at int4 channelwise
-# (`dynamic_wi4_afp32`) and not in blocks (`dynamic_wi4_afp32_blockwise` lists FULLY_CONNECTED and
-# EMBEDDING_LOOKUP alone, `default_policy.py`).
-INT4_RECIPE: Final = "dynamic_wi4b32_afp32"
+# The int4 file (`int4_rules`): every fully connected weight at litert-quantizer's int4 in blocks
+# of 32, the fully connected rule of `_EMB8_RECIPE`, but the output projection, which is the
+# embedding table and is held with it at int8 per row, that recipe's embedding rule: the two ops
+# are given the same int8 parameters, so the quantizer keeps one buffer for both
+# (params_generator.py:414-466, `_compatible_tensor_params` at :532-564). The convolutions, the
+# position tables, the norms and the biases stay float32: no rule names their ops.
 # litert-quantizer matches a rule against the op's output names joined by ";" (the output
 # projection's is "decode_output_0_output;"), so no pattern is anchored at its end.
 HEAD_SCOPE: Final = r"^decode_output_0_output;"
-# One symmetric scale per output channel, max |w| / 7 at float32
-# (`uniform_quantize_tensor.py` in litert-quantizer 0.12.0), integers -8..7.
-INT4_CONV_CONFIG: Final[Mapping[str, Any]] = {
-    "weight_tensor_config": {
-        "num_bits": 4,
-        "symmetric": True,
-        "granularity": "CHANNELWISE",
-        "dtype": "INT",
-    },
-    "compute_precision": "INTEGER",
-    "explicit_dequantize": False,
-    "skip_checks": False,
-    "min_weight_elements": 0,
-}
 # The fp16 file's embedding table. LiteRT 2.4.1's Metal delegate refuses a float16 one
 # ("EMBEDDING_LOOKUP: Empty quantization params"), so the table stays float32, the fully
 # connected rules of litetune's weight_only_wf16_afp32 alone. In the fp32 export the table and the
@@ -163,13 +148,14 @@ STORAGE: Final[Mapping[str, str]] = {
     ),
     "int8": "int8 weights, activations quantized at run time",
     "int4": (
-        "int4 weights and embedding table in blocks of 32, the table shared with the output "
-        "projection; convolutions int4 channelwise"
+        "int4 fully connected weights in blocks of 32; embedding table int8 per row, shared with "
+        "the output projection; convolutions, position tables, norms and biases float32"
     ),
 }
-# The tuning after QAT (`tune_int4` in the script): one gain on every int4 block's scale and the
-# bias of every int4 layer, trained toward the float model's next-token distributions (KL) on
-# training clips, some to fit on and others, never fitted by it or by QAT, to choose the step by.
+# The tuning after QAT (`tune_int4` in the script): one gain on every int4 block's scale and on
+# every row's of the output projection, and the bias of every one of those layers, trained toward
+# the float model's next-token distributions (KL) on training clips, some to fit on and others,
+# never fitted by it or by QAT, to choose the step by.
 # The numbers are `int4_tune.TUNING`'s; each phase is (steps, learning rate) at a constant rate. A
 # tuning that does not bring the held-back KL `min_gain` nearer is not kept, and the file holds
 # QAT's weights.
@@ -185,13 +171,14 @@ TUNING: Final[Mapping[str, Any]] = {
     "seed": 1,
 }
 # Quantization-aware training before the tuning (`qat_int4` in the script), on the training clips
-# outside the groups the tuning's `choose` ones are in (`tuning_clips`). Every int4 weight -- the
-# fully connected ones of the encoder and the decoder, the embedding table (one tensor with the
-# output projection) and the encoder's two convolutions -- and those layers' biases are trained as
-# float weights seen through the grid the file holds them on (blocks of 32 with the scale
-# max |w| / 7 as the file stores it, or for a convolution one scale max |w| / 7 per output
-# channel; integers -8..7) and with every input of those weights through int8, as the runtime's
-# dynamic kernels compute them; the gradient passes both roundings unchanged (straight-through).
+# outside the groups the tuning's `choose` ones are in (`tuning_clips`). Every weight the int4
+# file quantizes -- the fully connected ones of the encoder and the decoder and the output
+# projection, which is one tensor with the embedding table -- and those layers' biases are
+# trained as float weights seen through the grid the file holds them on (blocks of 32 with the
+# scale max |w| / 7 as the file stores it, integers -8..7; for the output projection one scale
+# max |w| / 127 per row, integers -127..127) and with every input of those weights through int8,
+# as the runtime's dynamic kernels compute them; the gradient passes both roundings unchanged
+# (straight-through).
 # The float model's encoder states are computed once per clip, the int4 encoder's every step. The
 # loss is the KL to the float model's next-token distributions plus `ce` times the transcript's
 # cross-entropy; Adam at `lr`, `batch` clips a step.
@@ -283,30 +270,29 @@ def precision_rules(precision: str, tuned: bool) -> Any:
 
 
 def int4_rules(tuned: bool) -> list[dict[str, Any]]:
-    """The int4 rules: every fully connected weight and the embedding table at block-32 int4, read
-    back from weights QAT and the tuning put on the grid (`recipes.readback_definition`, the
-    shared table's rules) or rounded to nearest without calibration clips; the convolutions at
-    int4 channelwise, whose min-max rounding gives back weights already on that grid
-    (`conv_grid` in the script). litert-quantizer takes the last rule whose scope matches an op."""
-    shared = recipes.readback_definition(INT4_RECIPE, shared_table=True) or []
-    fc = [r for r in shared if r.get("operation") == "FULLY_CONNECTED"]
-    table = [r for r in shared if r.get("operation") == "EMBEDDING_LOOKUP"]
+    """The int4 rules, `_EMB8_RECIPE`'s readback rules (`recipes.readback_definition`): every
+    fully connected weight at block-32 int4, read back from weights QAT and the tuning put on the
+    grid, or rounded to nearest without calibration clips; the embedding lookup at int8 per row;
+    and after them the output projection (`HEAD_SCOPE`) at that same int8, whose min-max
+    rounding gives back weights already on its grid (`head_grid` in the script). litert-quantizer
+    takes the last rule whose scope matches an op (`recipe_manager.py:166-183`)."""
+    rules = recipes.readback_definition(_EMB8_RECIPE) or []
+    fc = [r for r in rules if r.get("operation") == "FULLY_CONNECTED"]
+    table = [r for r in rules if r.get("operation") == "EMBEDDING_LOOKUP"]
     if len(fc) != 1 or len(table) != 1:
-        raise SttConvertError(f"litetune's recipes no longer hold the rules of {INT4_RECIPE}")
-    int4 = [
-        {**r, "algorithm_key": r["algorithm_key"] if tuned else "min_max_uniform_quantize"}
-        for r in (*fc, *table)
-    ]
-    conv = {
-        "regex": ".*",
-        "operation": "CONV_2D",
-        "algorithm_key": "min_max_uniform_quantize",
+        raise SttConvertError(f"litetune's recipes no longer hold the rules of {_EMB8_RECIPE}")
+    algorithm = fc[0]["algorithm_key"] if tuned else "min_max_uniform_quantize"
+    int4 = {**fc[0], "algorithm_key": algorithm}
+    head = {
+        **table[0],
+        "regex": HEAD_SCOPE,
+        "operation": "FULLY_CONNECTED",
         "op_config": {
-            **INT4_CONV_CONFIG,
-            "weight_tensor_config": dict(INT4_CONV_CONFIG["weight_tensor_config"]),
+            **table[0]["op_config"],
+            "weight_tensor_config": dict(table[0]["op_config"]["weight_tensor_config"]),
         },
     }
-    return [*int4, conv]
+    return [int4, table[0], head]
 
 
 def fp16_rules() -> dict[str, list[dict[str, Any]]]:
@@ -348,10 +334,7 @@ def recipe_name(precision: str, tuned: bool, fp16_table: str | None = None) -> s
         return chosen["recipe"] if chosen is not None else None
     if precision == "int8":
         return INT8_RECIPE
-    name = (
-        f"{INT4_RECIPE}, embedding table shared with the output projection, convolutions int4 "
-        "channelwise"
-    )
+    name = f"{_EMB8_RECIPE}, output projection int8 per row in the embedding table's buffer"
     return f"readback_{name} (QAT, tuned)" if tuned else name
 
 
@@ -530,9 +513,13 @@ def tuning_clips(
 TUNE_SOURCE: Final = r'''
 import time
 
-# litert-quantizer 0.12.0's smallest range (`min_bound` in uniform_quantize_tensor.py): a channel
-# whose weights are all 0 gets this over 7 for its scale.
-CONV_MIN_BOUND = 1e-9
+# litert-quantizer 0.12.0's smallest range (`min_bound`, uniform_quantize_tensor.py:550): a row
+# of the output projection whose weights are all 0 gets this over HEAD_QMAX for its scale.
+HEAD_MIN_BOUND = 1e-9
+# The output projection's largest int8 code: litert-quantizer's symmetric int8 is narrow range,
+# integers -127..127 (uniform_quantize_tensor.py:325-331, 69-75), the scale max |w| / 127
+# (:37-45, 578-587).
+HEAD_QMAX = 127
 
 
 def attention(m, x, kv, mask, heads):
@@ -637,55 +624,56 @@ def all_linears(torch, enc, dec):
 
 
 def int4_modules(torch, enc, dec):
-    """Every module whose weight the int4 file holds at int4: the fully connected ones
-    (`all_linears`) and the encoder's two convolutions (`conv_grid`)."""
-    modules = all_linears(torch, enc, dec)
-    modules["encoder.conv1"] = enc.e.conv1
-    modules["encoder.conv2"] = enc.e.conv2
-    return modules
+    """Every module whose weight the int4 file quantizes, by name: the fully connected ones
+    (`all_linears`), at int4 in blocks of 32, and among them the output projection
+    (`is_head`), whose weight is the embedding table, at int8 with one scale per row
+    (`head_grid`). The convolutions are not among them: the file keeps them float."""
+    return all_linears(torch, enc, dec)
 
 
-def is_conv(name):
-    return name in ("encoder.conv1", "encoder.conv2")
+def is_head(name):
+    """Whether `name` is the output projection, the one weight the int4 file holds at int8."""
+    return name == "proj_out"
 
 
-def conv_scale(s):
-    """A channelwise scale the quantizer finds again from the weights on its grid: litert-quantizer
-    takes max |w| / 7 at float32 for each output channel, and the largest code of a channel is 7,
-    so its scale has to be what float32 gives for (7 s) / 7; a scale that is not is moved to the
-    one it gives, which is."""
+def head_scale(s):
+    """A per-row scale the quantizer finds again from the weights on its grid: litert-quantizer
+    takes max |w| / 127 at float32 for each row, and a row's largest code is 127, so its scale
+    has to be what float32 gives for (127 s) / 127; a scale that is not is moved to the one it
+    gives, which is."""
     import numpy as np
 
     s = np.asarray(s, np.float32)
     for _ in range(4):
-        back = (np.maximum(np.float32(7) * s, np.float32(CONV_MIN_BOUND)) / np.float32(7))
+        back = (np.maximum(np.float32(HEAD_QMAX) * s, np.float32(HEAD_MIN_BOUND))
+                / np.float32(HEAD_QMAX))
         back = back.astype(np.float32)
         if np.array_equal(back, s):
             return s
         s = back
-    raise ValueError("a convolution scale does not settle on one the quantizer reads back")
+    raise ValueError("an output projection scale does not settle on one the quantizer reads back")
 
 
-def conv_grid(w):
-    """`w` (O, C, K) on the convolutions' int4 grid: one symmetric scale per output channel,
-    max |w| / 7 at float32 (`conv_scale`), integers -8..7. Returns (codes, scales)."""
+def head_grid(w):
+    """`w` (rows, cols) on the output projection's int8 grid, the quantizer's channelwise int8:
+    one symmetric scale per row, max |w| / 127 at float32 (`head_scale`), integers
+    -127..127. Returns (codes, scales)."""
     import numpy as np
 
     w = np.asarray(w, np.float32)
-    amax = np.abs(w.reshape(w.shape[0], -1)).max(axis=1)
-    s = conv_scale(np.maximum(amax, np.float32(CONV_MIN_BOUND)) / np.float32(7))
-    q = np.clip(np.rint(w / s[:, None, None]), -8, 7).astype(np.int8)
+    amax = np.abs(w).max(axis=1)
+    s = head_scale(np.maximum(amax, np.float32(HEAD_MIN_BOUND)) / np.float32(HEAD_QMAX))
+    q = np.clip(np.rint(w / s[:, None]), -HEAD_QMAX, HEAD_QMAX).astype(np.int8)
     return q, s
 
 
 def grid_values(core, name, q, s):
-    """A grid's float values: block-32 for a fully connected weight, channelwise for a
-    convolution."""
+    """A grid's float values: per row for the output projection, block-32 for every other fully
+    connected weight."""
     import numpy as np
 
-    if is_conv(name):
-        return (np.asarray(q, np.float32) * np.asarray(s, np.float32)[:, None, None]).astype(
-            np.float32)
+    if is_head(name):
+        return (np.asarray(q, np.float32) * np.asarray(s, np.float32)[:, None]).astype(np.float32)
     return core.dequantize(q, s).astype(np.float32)
 
 
@@ -693,8 +681,8 @@ def grid_of(core, name, w):
     """(codes, scales, blocks repaired) of `w` on its grid, rounded to nearest."""
     import numpy as np
 
-    if is_conv(name):
-        q, s = conv_grid(w)
+    if is_head(name):
+        q, s = head_grid(w)
         return q, s, 0
     q, s = core.rtn(w, clip=False)
     q, changed = core.make_recoverable(q, s, w)
@@ -719,11 +707,11 @@ def causal(torch, length):
 
 def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modules, grids, tuning,
               language, progress):
-    """The grids' integers kept; one gain on every block's scale (every channel's, for a
-    convolution) and the bias of every int4 layer trained toward the float model's next-token
-    distributions (`teacher`, which hears the float encoder `teacher_enc`; KL(float || int4) from
-    the last prompt token on), the int4 encoder computing every step. Returns (grids, report);
-    the grids are the ones given when the tuning is not kept."""
+    """The grids' integers kept; one gain on every block's scale (every row's, for the output
+    projection) and the bias of every layer with a grid trained toward the float model's
+    next-token distributions (`teacher`, which hears the float encoder `teacher_enc`;
+    KL(float || int4) from the last prompt token on), the int4 encoder computing every step.
+    Returns (grids, report); the grids are the ones given when the tuning is not kept."""
     import random
     import numpy as np
 
@@ -783,8 +771,8 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
 
     def place():
         for n in grids:
-            if is_conv(n):
-                w = integers[n] * (scales[n] * gains[n])[:, None, None]
+            if is_head(n):
+                w = integers[n] * (scales[n] * gains[n])[:, None]
             else:
                 w = integers[n] * (scales[n] * gains[n]).repeat_interleave(core.GROUP, dim=1)
             for m in [modules[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
@@ -861,8 +849,8 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
     tuned, repaired = {}, 0
     for n, (q, s) in grids.items():
         moved = (scales[n] * gains[n]).detach().cpu().numpy()
-        if is_conv(n):
-            tuned[n] = (q, conv_scale(moved))
+        if is_head(n):
+            tuned[n] = (q, head_scale(moved))
             continue
         s2 = core.stored_scale(moved)
         q2, changed = core.make_recoverable(q, s2, None)
@@ -895,43 +883,31 @@ def fake_int4(torch, core, w):
     return (b + (q - b).detach()).reshape(rows, cols)
 
 
-def fake_int4_conv(torch, w):
-    """`w` (O, C, K) as the file holds it on the convolutions' int4 grid -- one symmetric scale per
-    output channel, max |w| / 7, integers -8..7 -- with the gradient passed to `w` unchanged."""
-    amax = w.detach().abs().reshape(w.shape[0], -1).amax(dim=1).clamp(min=CONV_MIN_BOUND)
-    s = (amax / 7.0)[:, None, None]
-    return w + (torch.clamp(torch.round(w / s), -8.0, 7.0) * s - w).detach()
+def fake_int8_head(torch, w):
+    """`w` (rows, cols) as the file holds the output projection on its int8 grid -- one symmetric
+    scale per row, max |w| / 127, integers -127..127 (`head_grid`) -- with the gradient passed
+    to `w` unchanged."""
+    amax = w.detach().abs().amax(dim=1).clamp(min=HEAD_MIN_BOUND)
+    s = (amax / float(HEAD_QMAX))[:, None]
+    q = torch.clamp(torch.round(w / s), -float(HEAD_QMAX), float(HEAD_QMAX)) * s
+    return w + (q - w).detach()
 
 
-def int8_input(torch, x, per_row=True):
+def int8_input(torch, x):
     """`x` through int8 as the runtime's dynamic kernels quantize a fully connected input (per
-    row, asymmetric, the range widened to take 0) or a convolution's (one range for the whole
-    tensor), with the gradient passed unchanged."""
-    dims = -1 if per_row else tuple(range(1, x.dim()))
-    lo = torch.clamp(x.amin(dim=dims, keepdim=True), max=0.0)
-    hi = torch.clamp(x.amax(dim=dims, keepdim=True), min=0.0)
+    row, asymmetric, the range widened to take 0), with the gradient passed unchanged."""
+    lo = torch.clamp(x.amin(dim=-1, keepdim=True), max=0.0)
+    hi = torch.clamp(x.amax(dim=-1, keepdim=True), min=0.0)
     scale = torch.clamp((hi - lo) / 255.0, min=1e-12)
     zero = torch.round(-lo / scale) - 128.0
     q = torch.clamp(torch.round(x / scale) + zero, -128.0, 127.0)
     return x + ((q - zero) * scale - x).detach()
 
 
-def conv_columns(torch, module, x):
-    """A convolution's input `x` (1, C, T) as the rows its weight (O, C, K) multiplies, one per
-    output frame: (frames, C * K), in the order of `weight.reshape(O, C * K)`."""
-    k, = module.kernel_size
-    stride, = module.stride
-    pad, = module.padding
-    x = torch.nn.functional.pad(x, (pad, pad))
-    cols = x.unfold(2, k, stride)  # (1, C, frames, K)
-    return cols.permute(0, 2, 1, 3).reshape(-1, x.shape[1] * k)
-
-
 def gptq_start(torch, core, enc, int4, mels, clip=False):
-    """Every int4 weight of the encoder, its fully connected ones and its two convolutions, set
-    to GPTQ's values on its grid (block-32 for the fully connected ones, `core.gptq`;
-    channelwise for the convolutions, `core.channel_gptq`), each from the Hessian of the inputs
-    it takes in the float encoder on `mels`. Returns how many weights it set."""
+    """Every int4 weight of the encoder, its fully connected ones, set to GPTQ's values on the
+    block-32 grid (`core.gptq`), each from the Hessian of the inputs it takes in the float
+    encoder on `mels`. Returns how many weights it set."""
     import numpy as np
 
     names = [n for n in int4 if n.startswith("encoder.")]
@@ -942,7 +918,7 @@ def gptq_start(torch, core, enc, int4, mels, clip=False):
 
         def pre(m, inputs):
             x = inputs[0].detach().float()
-            rows = conv_columns(torch, m, x) if is_conv(name) else x.reshape(-1, x.shape[-1])
+            rows = x.reshape(-1, x.shape[-1])
             add = (rows.T @ rows).cpu().double().numpy()  # no float64 on MPS
             hessians[name] = hessians.get(name, 0) + add
             return None
@@ -958,12 +934,8 @@ def gptq_start(torch, core, enc, int4, mels, clip=False):
         for n in names:
             m = int4[n]
             w = m.weight.detach().float().cpu().numpy()
-            if is_conv(n):
-                q, sc = core.channel_gptq(w.reshape(w.shape[0], -1), hessians[n])
-                v = core.channel_values(q, sc).reshape(w.shape)
-            else:
-                q, sc = core.gptq(w, hessians[n].astype(np.float32), clip=clip)
-                v = core.dequantize(q, sc).astype(np.float32)
+            q, sc = core.gptq(w, hessians[n].astype(np.float32), clip=clip)
+            v = core.dequantize(q, sc).astype(np.float32)
             if not np.isfinite(v).all():
                 raise ValueError("GPTQ of %s gave values that are not finite" % n)
             m.weight.copy_(torch.from_numpy(v).to(m.weight.device, m.weight.dtype))
@@ -972,10 +944,10 @@ def gptq_start(torch, core, enc, int4, mels, clip=False):
 
 def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, tuning, qat,
              language, progress):
-    """Quantization-aware training of every int4 weight (`QAT`), the encoder's and its two
-    convolutions' with the decoder's: returns (grids, report), the grids (`grid_of`) of the
-    weights kept, which are also left in the modules with their biases. With too few clips the
-    float weights are rounded to the grid untrained."""
+    """Quantization-aware training of every weight with a grid (`QAT`), the encoder's with the
+    decoder's, the output projection (the embedding table) among them: returns (grids, report),
+    the grids (`grid_of`) of the weights kept, which are also left in the modules with their
+    biases. With too few clips the float weights are rounded to the grid untrained."""
     import random
     import numpy as np
 
@@ -1005,16 +977,14 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
         p.requires_grad_(False)
     act = {"on": False}
 
-    def pre(per_row):
-        def hook(module, inputs):
-            if act["on"]:
-                return (int8_input(torch, inputs[0], per_row),) + tuple(inputs[1:])
-            return None
-        return hook
+    def pre(module, inputs):
+        if act["on"]:
+            return (int8_input(torch, inputs[0]),) + tuple(inputs[1:])
+        return None
 
-    # Every input of an int4 weight through int8, as the runtime's dynamic kernels compute it:
-    # the fully connected ones per row, the convolutions' over the whole tensor.
-    handles = [m.register_forward_pre_hook(pre(not is_conv(n))) for n, m in int4.items()]
+    # Every input of a weight with a grid through int8, per row, as the runtime's dynamic fully
+    # connected kernels compute it, the output projection's too.
+    handles = [m.register_forward_pre_hook(pre) for m in int4.values()]
     end = tok.convert_tokens_to_ids(END_TOKEN)
 
     def mel_of(clip):
@@ -1066,8 +1036,8 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
         for n, w in masters.items():
             if not quantize:
                 v = w
-            elif is_conv(n):
-                v = fake_int4_conv(torch, w)
+            elif is_head(n):
+                v = fake_int8_head(torch, w)
             else:
                 v = fake_int4(torch, core, w)
             for m in [int4[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
@@ -1174,11 +1144,11 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
 
 def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress,
                 cache=None):
-    """The int4 grids of every weight the int4 file holds at int4 (`int4_modules`): the fully
-    connected ones, the output projection, which is the embedding table, and the encoder's two
-    convolutions. The LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on
-    `calibration`, the clips to train on, then the tuning (`tune_int4`) on its integers. Returns
-    (the int4 modules, the same by name, their grids, a report); `progress(key, report)` is called
+    """The grids of every weight the int4 file quantizes (`int4_modules`): the fully connected
+    ones at int4, and the output projection, which is the embedding table, at int8 per row. The
+    LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on `calibration`, the clips to
+    train on, then the tuning (`tune_int4`) on its integers. Returns (those modules, the same by
+    name, their grids, a report); `progress(key, report)` is called
     with "qat" and "tuning" as each goes. With `cache` (`int4_cache`, a folder), an earlier
     convert's grids, biases and report are read from it when it holds them, and nothing trains;
     otherwise they are written there."""
@@ -1238,7 +1208,7 @@ def read_int4_cache(folder):
 
 
 def write_int4_cache(folder, grids, biases, found):
-    """The grids, the int4 layers' biases and the report, into `folder`, whole or not at all."""
+    """The grids, their layers' biases and the report, into `folder`, whole or not at all."""
     import json, os, shutil, tempfile
     import numpy as np
     parent = os.path.dirname(folder)
@@ -1465,81 +1435,128 @@ def tensor_data(model, raw, tensor):
     raise ValueError("no data for tensor %r" % tensor.name)
 
 
+def is_constant(model, tensor):
+    buffer = model.buffers[tensor.buffer]
+    return bool((buffer.data is not None and len(buffer.data))
+                or (getattr(buffer, "offset", 0) and buffer.offset > 1))
+
+
 def int4_weights(path, core):
-    """Every int4 block-32 fully connected weight in the file, dequantised; every other fully
-    connected weight's name and type; each embedding table, with whether it is int4 block-32
-    and whether a fully connected op reads the same buffer; and every convolution's weight, with
-    its values in torch's (O, C, K) order when it is int4 channelwise."""
+    """What the file holds its weights as: every int4 block-32 fully connected weight,
+    dequantised (`int4`); every int8 per-row one, dequantised, with its buffer (`int8`); every
+    other fully connected weight's name and type (`other`); each embedding table, with whether
+    it is int8 per row, its values then, and whether it is in the buffer of an int8 fully
+    connected weight (`tables`); each convolution's weight, its name and type (`convs`); and
+    every other constant held quantized or at float16 (`quantized_other`), the block-32 scales
+    aside. Each buffer is counted once."""
     import numpy as np
     from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
 
     model = tfl.read_model(path)
     raw = Path(path).read_bytes()
-    shipped, other, seen, lookups, convs = [], [], set(), [], []
+    found = {"int4": [], "int8": [], "other": [], "tables": [], "convs": [],
+             "quantized_other": []}
+    seen, weights, lookups, scales = set(), set(), [], set()
     for graph in model.subgraphs:
         for op in graph.operators:
             kind = tfl.TFL_OP_CODE_TO_NAME.get(model.operatorCodes[op.opcodeIndex].builtinCode)
-            if kind == "EMBEDDING_LOOKUP":
-                lookups.append(graph.tensors[op.inputs[1]])
-            if kind == "CONV_2D":
-                convs.append(conv_weight(model, raw, graph.tensors[op.inputs[1]], core))
-            if kind != "FULLY_CONNECTED":
+            if kind not in ("EMBEDDING_LOOKUP", "CONV_2D", "DEPTHWISE_CONV_2D",
+                            "FULLY_CONNECTED"):
                 continue
             tensor = graph.tensors[op.inputs[1]]
+            weights.add(tensor.buffer)
             name = tensor.name.decode("utf-8", "replace")
-            q = tensor.quantization
+            if kind == "EMBEDDING_LOOKUP":
+                lookups.append((graph, tensor))
+                continue
+            if kind != "FULLY_CONNECTED":
+                found["convs"].append({"tensor": name, "type": int(tensor.type)})
+                continue
             if tensor.buffer in seen:
                 continue
             seen.add(tensor.buffer)
-            if not block32(tensor):
-                other.append({"tensor": name, "type": int(tensor.type)})
+            if block32(tensor):
+                rows, cols = (int(x) for x in tensor.shape)
+                ints = core.unpack_int4(tensor_data(model, raw, tensor), rows * cols)
+                st = graph.tensors[tensor.quantization.details.scales]
+                scales.add(st.buffer)
+                dtype = {1: np.float16, 0: np.float32}[int(st.type)]
+                stored = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
+                found["int4"].append((name, core.dequantize(
+                    ints.reshape(rows, cols), stored.astype(np.float32).reshape(rows, -1))))
+            elif per_row_int8(tensor):
+                found["int8"].append({"tensor": name, "buffer": int(tensor.buffer),
+                                      "values": int8_values(model, raw, tensor)})
+            else:
+                found["other"].append({"tensor": name, "type": int(tensor.type)})
+    heads = {h["buffer"] for h in found["int8"]}
+    for graph, t in lookups:
+        int8 = per_row_int8(t)
+        found["tables"].append({"tensor": t.name.decode("utf-8", "replace"), "int8_per_row": int8,
+                                "shared": int(t.buffer) in heads,
+                                "values": int8_values(model, raw, t) if int8 else None})
+    named = set()
+    for graph in model.subgraphs:
+        for t in graph.tensors:
+            if t.buffer in weights or t.buffer in scales or not is_constant(model, t):
                 continue
-            rows, cols = (int(x) for x in tensor.shape)
-            ints = core.unpack_int4(tensor_data(model, raw, tensor), rows * cols)
-            st = graph.tensors[q.details.scales]
-            dtype = {1: np.float16, 0: np.float32}[int(st.type)]
-            scales = np.frombuffer(tensor_data(model, raw, st).tobytes(), dtype=dtype)
-            shipped.append((name, core.dequantize(ints.reshape(rows, cols),
-                                                  scales.astype(np.float32).reshape(rows, -1))))
-    tables = [{"tensor": t.name.decode("utf-8", "replace"), "int4_block32": block32(t),
-               "shared": t.buffer in seen} for t in lookups]
-    return shipped, other, tables, convs
+            q = t.quantization
+            quantized = q is not None and ((q.scale is not None and len(q.scale)) or q.detailsType)
+            name = t.name.decode("utf-8", "replace")
+            if (quantized or int(t.type) in (1, 3, 9, 17)) and name not in named:
+                named.add(name)
+                found["quantized_other"].append({"tensor": name, "type": int(t.type)})
+    return found
 
 
-def conv_weight(model, raw, tensor, core):
-    """A CONV_2D weight: its name, type, and, when it is int4 with one scale per output channel,
-    its values (O, 1, K, C) in the file given back in torch's (O, C, K) order."""
-    import numpy as np
-
-    out = {"tensor": tensor.name.decode("utf-8", "replace"), "type": int(tensor.type),
-           "values": None}
+def per_row_int8(tensor):
+    """Whether `tensor` (rows, cols) is int8 with one symmetric scale per row."""
     q = tensor.quantization
-    shape = [int(x) for x in tensor.shape]
-    if tensor.type != 17 or q is None or q.scale is None or len(shape) != 4 or shape[1] != 1:
-        return out
-    o, _, k, c = shape
-    scale = np.asarray(q.scale, np.float32)
-    if len(scale) != o or int(q.quantizedDimension) != 0:
-        return out
-    ints = core.unpack_int4(tensor_data(model, raw, tensor), o * k * c).reshape(o, k, c)
-    out["values"] = (ints.astype(np.float32) * scale[:, None, None]).transpose(0, 2, 1)
-    return out
+    if tensor.type != 9 or q is None or q.scale is None or len(tensor.shape) != 2:
+        return False
+    zero = q.zeroPoint if q.zeroPoint is not None else []
+    return bool(len(q.scale) == int(tensor.shape[0]) and int(q.quantizedDimension) == 0
+                and all(int(z) == 0 for z in zero))
 
 
-def match_convs(convs, on_grid):
-    """Each convolution grid the script wrote paired with the file's int4 weight of exactly its
-    values: the names paired, and those of either side left over."""
+def int8_values(model, raw, tensor):
+    """An int8 per-row tensor's values, its codes times its row's scale at float32."""
     import numpy as np
 
-    written = {n: v for n, v in on_grid.items() if is_conv(n)}
-    paired, left = [], [c["tensor"] for c in convs]
-    for n, v in sorted(written.items()):
-        hit = next((c for c in convs if c["values"] is not None and c["tensor"] in left
-                    and c["values"].shape == v.shape and np.array_equal(c["values"], v)), None)
-        if hit is not None:
-            paired.append(n)
-            left.remove(hit["tensor"])
-    return {"paired": paired, "absent": sorted(set(written) - set(paired)), "unpaired": left}
+    rows, cols = (int(x) for x in tensor.shape)
+    ints = np.frombuffer(tensor_data(model, raw, tensor).tobytes(), np.int8).reshape(rows, cols)
+    scale = np.asarray(tensor.quantization.scale, np.float32)
+    return (ints.astype(np.float32) * scale[:, None]).astype(np.float32)
+
+
+def match_head(found, on_grid):
+    """Whether the file's int8 output projection and its embedding table hold exactly the values
+    the script wrote for the output projection: None for each where there is not one of it."""
+    import numpy as np
+
+    want = next((v for n, v in on_grid.items() if is_head(n)), None)
+
+    def same(values):
+        return bool(want is not None and values is not None and values.shape == want.shape
+                    and np.array_equal(values, want))
+
+    heads, tables = found["int8"], found["tables"]
+    return {"head": same(heads[0]["values"]) if len(heads) == 1 else None,
+            "table": same(tables[0]["values"]) if len(tables) == 1 else None}
+
+
+def layout(found):
+    """What `int4_weights` found, as the result records it: counts and names, no values."""
+    return {
+        "fc_int4_found": len(found["int4"]),
+        "head_int8_found": len(found["int8"]),
+        "not_int4_block32": found["other"],
+        "tables": [{k: t[k] for k in ("tensor", "int8_per_row", "shared")}
+                   for t in found["tables"]],
+        "convs": len(found["convs"]),
+        "conv_other": [c for c in found["convs"] if c["type"] != 0],
+        "quantized_other": found["quantized_other"],
+    }
 
 
 def block32(tensor):
@@ -1640,11 +1657,12 @@ def main():
             shutil.copyfile(float_file, dest)
         elif name == "int4":
             import gptq_core as core
-            # Every fully connected weight and both convolutions are int4 (`int4_modules`).
+            # Every fully connected weight is int4 but the output projection, which is int8 per
+            # row and the embedding table's buffer (`int4_modules`).
             expected = int4_modules(torch, enc, dec)
             info = {"method": "round_to_nearest" if not spec.get("calibration") else "qat",
-                    "fc_expected": sum(1 for n in expected if not is_conv(n)),
-                    "conv_expected": sum(1 for n in expected if is_conv(n))}
+                    "fc_expected": sum(1 for n in expected if not is_head(n)),
+                    "head_expected": sum(1 for n in expected if is_head(n))}
             if spec.get("calibration"):
 
                 def progress(key, report):
@@ -1663,27 +1681,22 @@ def main():
                 grid_file = str(work / "int4_grid.tflite")
                 export(litert_torch, torch, enc, dec, config.d_model, grid_file)
                 quantize(grid_file, dest, rules)
-                shipped, other, tables, convs = int4_weights(dest, core)
+                weights = int4_weights(dest, core)
                 report = core.match_exact(
-                    shipped, {n: v for n, v in on_grid.items() if not is_conv(n)})
+                    weights["int4"], {n: v for n, v in on_grid.items() if not is_head(n)})
                 info["match"] = {
                     "pairs": len(report.get("pairs", [])),
                     "unmatched": [u.get("tensor") for u in report.get("unmatched", [])],
                     "absent": report.get("absent", []),
                     "duplicates": len(report.get("duplicates", [])),
                     "fused": len(report.get("fused", [])),
-                    "not_int4_block32": other,
-                    "convs": match_convs(convs, on_grid),
+                    "head": match_head(weights, on_grid),
                 }
             else:
                 quantize(float_file, dest, rules)
-                shipped, other, tables, convs = int4_weights(dest, core)
-                info["match"] = {"not_int4_block32": other}
-            info["fc_int4_found"] = len(shipped)
-            info["conv_int4_found"] = sum(1 for c in convs if c["values"] is not None)
-            info["conv_other"] = [{k: c[k] for k in ("tensor", "type")} for c in convs
-                                  if c["values"] is None]
-            info["tables"] = tables
+                weights = int4_weights(dest, core)
+                info["match"] = {}
+            info.update(layout(weights))
             out["int4"] = info
         elif name == "fp16":
             # A float32 table, unless that makes the file larger than the fp32 export.
@@ -2197,30 +2210,39 @@ def _signature_check(precision: str, entry: Mapping[str, Any]) -> Check:
 
 
 def _coverage_problem(info: Mapping[str, Any]) -> str | None:
-    """Why the file is not int4 in every weight: its int4 block-32 fully connected weights and
-    its int4 channelwise convolutions, counted against the model's (`int4_modules`)."""
+    """Why the file's weights are not the int4 file's (`int4_rules`): its int4 block-32 fully
+    connected weights and its int8 per-row output projection counted against the model's
+    (`int4_modules`); a fully connected weight held otherwise; a convolution not at float32; any
+    other constant held quantized or at float16 (`int4_weights` in the script)."""
     problems = []
     for found, expected, what in (
         ("fc_int4_found", "fc_expected", "int4 block-32 fully connected weights"),
-        ("conv_int4_found", "conv_expected", "int4 channelwise convolutions"),
+        ("head_int8_found", "head_expected", "int8 per-row output projections"),
     ):
         want = info.get(expected)
         if not isinstance(want, int) or info.get(found) != want:
             problems.append(f"{info.get(found)} {what} in the file where the model has {want}")
+    if info.get("not_int4_block32"):
+        problems.append(
+            f"fully connected weights neither int4 block-32 nor the int8 output projection "
+            f"{info.get('not_int4_block32')}"
+        )
     if info.get("conv_other"):
-        problems.append(f"convolutions not int4 channelwise {info.get('conv_other')}")
+        problems.append(f"convolutions not float32 {info.get('conv_other')}")
+    if info.get("quantized_other"):
+        problems.append(f"other constants not float32 {info.get('quantized_other')}")
     return "; ".join(problems) or None
 
 
 def _table_problem(info: Mapping[str, Any]) -> str | None:
-    """Why the file's embedding table is not one int4 block-32 tensor shared with the output
+    """Why the file's embedding table is not one int8 per-row tensor shared with the output
     projection."""
     tables = info.get("tables")
     if not isinstance(tables, list) or len(tables) != 1:
         return f"{tables!r} embedding tables in the file where the decoder has one"
-    if not (tables[0].get("int4_block32") and tables[0].get("shared")):
+    if not (tables[0].get("int8_per_row") and tables[0].get("shared")):
         return (
-            f"the embedding table {tables[0].get('tensor')} is not int4 block-32 in the output "
+            f"the embedding table {tables[0].get('tensor')} is not int8 per row in the output "
             "projection's buffer"
         )
     return None
@@ -2230,9 +2252,8 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
     coverage = _coverage_problem(info)
     table = _table_problem(info)
     if info.get("method") != "qat":
-        other = (info.get("match") or {}).get("not_int4_block32")
-        if coverage or other or table:
-            problems = [p for p in (coverage, other and f"not_int4_block32 {other}", table) if p]
+        if coverage or table:
+            problems = [p for p in (coverage, table) if p]
             return Check.failed(
                 INT4_CHECK,
                 "the file's weights are not the int4 recipe's: " + "; ".join(problems),
@@ -2241,8 +2262,9 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         return dataclasses.replace(
             Check.passed(
                 INT4_CHECK,
-                "int4 weights rounded to nearest: the fully connected ones on the block-32 grid, "
-                "the convolutions channelwise",
+                "weights rounded to nearest: the fully connected ones int4 in blocks of 32, the "
+                "output projection int8 per row in the embedding table's buffer, the "
+                "convolutions and every other constant float32",
             ),
             caveat="no calibration clips: the int4 weights are not trained on the grid",
         )
@@ -2253,19 +2275,17 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
             "no int4 weight of the file was paired with one the script wrote",
             dict(info),
         )
-    problems = [
-        f"{key} {match[key]}"
-        for key in ("unmatched", "absent", "not_int4_block32")
-        if match.get(key)
-    ]
-    convs = match.get("convs") or {}
-    if convs.get("absent") or convs.get("unpaired") or not convs.get("paired"):
-        problems.append(f"convolutions {convs!r}")
+    problems = [f"{key} {match[key]}" for key in ("unmatched", "absent") if match.get(key)]
+    head = match.get("head") or {}
+    if head.get("head") is not True:
+        problems.append("the file's int8 output projection is not the one the script wrote")
+    if head.get("table") is not True:
+        problems.append("the file's int8 embedding table is not the one the script wrote")
     problems += [p for p in (coverage, table) if p]
     if problems:
         return Check.failed(
             INT4_CHECK,
-            "the file's int4 weights are not the ones the script wrote: " + "; ".join(problems),
+            "the file's weights are not the ones the script wrote: " + "; ".join(problems),
             observed=dict(info),
         )
     qat = info.get("qat") or {}
@@ -2289,9 +2309,10 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
     )
     check = Check.passed(
         INT4_CHECK,
-        f"every one of the {match.get('pairs')} int4 fully connected weights and the "
-        f"{len(convs.get('paired') or [])} int4 convolutions in the file equals the one {how} "
-        f"gave; the embedding table is the output projection's int4 tensor{once}",
+        f"every one of the {match.get('pairs')} int4 fully connected weights and the int8 output "
+        f"projection in the file equals the one {how} gave; the embedding table is the output "
+        f"projection's int8 tensor; the convolutions and every other constant are "
+        f"float32{once}",
         observed=dict(info),
     )
     caveats = []

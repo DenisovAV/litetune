@@ -16,12 +16,15 @@ WebGPU targets; `PRECISIONS` its `-p` (int4 is built at the builder's block-32 i
 `quantization/quant_config.py:352`).
 
 **After the build** (`stt_onnx_graph`): every decoder is made to hold the token table once
-(`share_table`, `TABLE_CHECK`). An int4 folder holds every weight of its encoder and decoder at
-int4 (`WEIGHTS_CHECK`): with calibration clips from the split `tune` recorded, the weights
-`stt_litert`'s QAT and int4 tuning make (`TUNE_SOURCE`'s `tuned_grids`, run once for all
-providers) over the builder's own int4 build (`write_int4`, `INT4_CHECK`); without them, the
-builder's 4-bit `MatMulNBits` and the encoder's attention weights and convolutions rounded to
-nearest on int4 (`nearest_int4`).
+(`share_table`, `TABLE_CHECK`). An int4 folder holds every linear weight of its encoder and
+decoder at int4 in blocks of 32, and the output projection, which is the embedding table, at int8
+with one scale per row, the lookup reading the same bytes; its convolutions, position tables,
+norms and biases float (`WEIGHTS_CHECK`). With calibration clips from the split `tune` recorded,
+those are the weights `stt_litert`'s QAT and int4 tuning make (`TUNE_SOURCE`'s `tuned_grids`, run
+once for all providers) over the builder's own int4 build (`write_int4`, `INT4_CHECK`); without
+them, the builder's 4-bit `MatMulNBits`, the encoder's attention weights rounded to nearest on
+int4 (`nearest_int4`) and the table rounded to nearest on the per-row int8 grid for the output
+projection (`nearest_head`).
 
 **The probe.** Every CPU folder is loaded in onnxruntime-genai and decodes one clip -- a training
 clip of the split `tune` recorded, or one second of silence -- from the mel transformers' feature
@@ -257,10 +260,11 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
 
 def rewrite(np, entry, grids, biases, floats, layers):
     # One built folder made to hold one table (share_table); an int8 one its encoder's attention
-    # at int8 (int8_attention); an int4 one every weight at int4: the tuned grids (write_int4)
-    # or, with none, the attention weights and convolutions rounded to nearest (nearest_int4),
-    # over the builder's own int4 build; on the CPU, an int8 or int4 folder's other floats
-    # stored at float16 (half_floats).
+    # at int8 (int8_attention); an int4 one every linear weight at int4 and the output projection
+    # at int8 per row: the tuned grids (write_int4) or, with none, the attention weights rounded
+    # to nearest (nearest_int4) and the projection from the table (nearest_head), over the
+    # builder's own int4 build; on the CPU, an int8 or int4 folder's other floats stored at
+    # float16 (half_floats).
     import onnx
     folder = entry["path"]
     sizes = lambda: sum(os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder))
@@ -278,6 +282,7 @@ def rewrite(np, entry, grids, biases, floats, layers):
                                     floats, layers["decoder"], layers["encoder"])
     elif int4:
         record["nearest_int4"] = nearest_int4(np, encoder)
+        record["nearest_head"] = nearest_head(np, decoder)
     record["table"] = share_table(np, decoder, written=floats["proj_out"] if tuned else None)
     if quantized and not int4:
         record["encoder_attention"] = int8_attention(np, encoder)
@@ -501,7 +506,7 @@ def _run(
             result.limitations.append(
                 "int4: no calibration clips (no split recorded by tune): the int4 folders keep "
                 "the builder's own rounding of their MatMulNBits and hold the encoder's attention "
-                "weights and convolutions rounded to nearest"
+                "weights and the output projection rounded to nearest"
             )
     if isinstance(recorded, str):
         try:
@@ -774,18 +779,48 @@ def _attention_check(name: str, graph: Mapping[str, Any], precision: str) -> Che
     )
 
 
-# What `int4_inventory` counts, and of those the ones at int4.
+# What `int4_inventory` counts, and of those the ones held as the int4 folder holds them.
 _INT4_KINDS: Final = (
-    ("matmul", "matmul_int4", "MatMulNBits"),
-    ("attention", "attention_int4", "attention"),
-    ("conv", "conv_int4", "convolutions"),
+    ("matmul", "matmul_int4", "MatMulNBits", "4-bit in blocks of 32"),
+    ("attention", "attention_int4", "attention weights", "int4 in blocks of 32"),
+    ("conv", "conv_float", "convolutions", "float"),
 )
 
 
+def _part_problems(part: str, counts: Mapping[str, Any]) -> list[str]:
+    """What in one graph's `int4_inventory` is not the int4 folder's: a `MatMulNBits` other
+    than 4-bit in blocks of 32, an attention weight not int4, a convolution not float, a float
+    `MatMul`, a DequantizeLinear giving anything but an attention weight; in the decoder, an
+    output projection other than 8-bit with one block per row, a lookup other than one reading
+    its bytes at 8 bits, or the float table left; in the encoder, any output projection or
+    lookup."""
+    other = [
+        f"{int(counts.get(total) or 0) - int(counts.get(held) or 0)} {label} not {how}"
+        for total, held, label, how in _INT4_KINDS
+        if int(counts.get(held) or 0) != int(counts.get(total) or 0)
+    ]
+    floats = int(counts.get("float_matmul") or 0)
+    if floats:
+        other.append(f"{floats} MatMul with a float weight")
+    if counts.get("other_dequantize"):
+        other.append(f"dequantized weights other than attention {counts['other_dequantize']}")
+    if counts.get("float_table"):
+        other.append("the float token table")
+    head, lookups = counts.get("head"), counts.get("lookups") or []
+    if part == "decoder":
+        if not (isinstance(head, Mapping) and head.get("bits") == 8 and head.get("blocks") == 1):
+            other.append(f"an output projection {head} where it is 8-bit, one block per row")
+        if [(x.get("bits"), x.get("reads_head")) for x in lookups] != [(8, True)]:
+            other.append(f"token lookups {lookups} where one reads the output projection at 8 bits")
+    elif head is not None or lookups:
+        other.append(f"an output projection {head} and token lookups {lookups}")
+    return other
+
+
 def _weights_check(name: str, graph: Mapping[str, Any]) -> Check:
-    """Every weight of an int4 folder's encoder and decoder is int4 (`int4_inventory`): each
-    `MatMulNBits` 4-bit, each attention and convolution weight given by a DequantizeLinear of
-    int4, and no float `MatMul` weight."""
+    """An int4 folder's encoder and decoder hold their weights as the int4 folder does
+    (`int4_inventory`, `_part_problems`): every linear weight int4 in blocks of 32, the output
+    projection int8 per row and read by the lookup, the convolutions float."""
     check = WEIGHTS_CHECK.format(variant=name)
     found = graph.get("int4_weights") or {}
     parts = []
@@ -793,27 +828,22 @@ def _weights_check(name: str, graph: Mapping[str, Any]) -> Check:
         counts = found.get(part)
         if not isinstance(counts, Mapping):
             return Check.failed(check, f"the script reports no weights of the {part}")
-        other = [
-            f"{int(counts.get(total) or 0) - int(counts.get(int4) or 0)} of {label}"
-            for total, int4, label in _INT4_KINDS
-            if int(counts.get(int4) or 0) != int(counts.get(total) or 0)
-        ]
-        floats = int(counts.get("float_matmul") or 0)
-        if floats:
-            other.append(f"{floats} MatMul with a float weight")
+        other = _part_problems(part, counts)
         if other:
             return Check.failed(
-                check, f"the {part} holds weights other than int4: {', '.join(other)}"
+                check, f"the {part} holds weights the int4 folder does not: {', '.join(other)}"
             )
         held = [
-            f"{int(counts.get(total) or 0)} {label}"
-            for total, _, label in _INT4_KINDS
+            f"{int(counts.get(total) or 0)} {label} {how}"
+            for total, _, label, how in _INT4_KINDS
             if counts.get(total)
         ]
         if not held:
             return Check.failed(check, f"the script reports no weights of the {part}")
+        if part == "decoder":
+            held.append("the output projection int8 per row, read by the token lookup")
         parts.append(f"the {part}'s {', '.join(held)}")
-    return Check.passed(check, f"every weight int4: {'; '.join(parts)}", observed=dict(found))
+    return Check.passed(check, "; ".join(parts), observed=dict(found))
 
 
 def _storage_check(name: str, graph: Mapping[str, Any]) -> Check:
@@ -857,7 +887,11 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
         )
     qat = info.get("qat") or {}
     tuning = info.get("tuning") or {}
-    detail = f"{count} weights at int4 blocks of 32, read back within {worst:.2g}"
+    heads = sum(1 for n in written.get("written") or [] if n == "proj_out")
+    detail = (
+        f"{count - heads} weights at int4 blocks of 32 and {heads} output projection at int8 per "
+        f"row, read back within {worst:.2g}"
+    )
     if qat.get("trained"):
         detail += (
             f"; QAT, held-back KL {qat.get('kl_before', float('nan')):.4g} -> "

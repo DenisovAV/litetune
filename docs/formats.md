@@ -1467,15 +1467,16 @@ each precision stores (`convert.json` names it under `storage`):
 | `fp32` | float32 | the export as it is |
 | `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
 | `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
-| `int4` | every weight int4: the fully connected ones and the embedding table in blocks of 32, the table one tensor with the output projection, the encoder's two convolutions with one scale per output channel | trained on the int4 grid (QAT), then tuned, checked value for value in the file; one int4 copy of the table serves the lookup and the projection |
+| `int4` | the fully connected weights int4 in blocks of 32; the embedding table int8 with one scale per row, one tensor with the output projection; the convolutions, position tables, norms and biases float32 | trained on its grid (QAT), then tuned, checked value for value in the file; one int8 copy of the table serves the lookup and the projection |
 
 int4 is trained on its grid (quantization-aware training) on the training clips of the split
 `tune` recorded, or `--calibration-data`: 96 clips choose the step, whole sentence groups, so
-no sentence read in them is trained on, and up to 3,000 of the rest train. Every weight, the
-encoder's and the decoder's, the embedding table and the convolutions, and their biases train as
-float weights seen through the grid the file holds them on (blocks of 32, or one scale per output
-channel for a convolution, the scale the largest value over 7 as the file stores it) and with
-every input rounded to int8 as the runtime's dynamic kernels round it, toward the float model's
+no sentence read in them is trained on, and up to 3,000 of the rest train. Every fully
+connected weight, the encoder's and the decoder's, the output projection, which is the embedding
+table, among them, and their biases train as float weights seen through the grid the file holds
+them on (int4 in blocks of 32, each block's scale its largest value over 7 as the file stores
+it; int8 with one scale per row, its largest value over 127, for the output projection) and with
+each of their inputs rounded to int8 as the runtime's dynamic kernels round it, toward the float model's
 next-token distributions (KL, plus 0.2 times the transcript's cross-entropy). The float model's
 encoder states are computed once per clip; the trained encoder runs on every step.
 Every 100 steps the KL on the 96 clips is
@@ -1484,7 +1485,7 @@ untrained ones included, and training stops after three measurements without a l
 after six passes over the clips. Each
 LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
 take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
-every block's or convolution channel's scale and the int4 layers' biases, on up to 768 of the training clips, choosing its
+every block's or output projection row's scale and those layers' biases, on up to 768 of the training clips, choosing its
 step by the same 96, and is kept only where it brings that KL at least 10% nearer. Both run on a
 CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise. `convert.json` records them
 under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
@@ -1506,21 +1507,23 @@ decodes with the app's policy. The builder writes the token table twice, for the
 lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
 makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
 one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
-An int4 folder holds every weight of its encoder and decoder at int4, over the builder's own
-int4 build (`k_quant`, which puts every `MatMul` at 4 bits, the output projection included):
-the fully connected weights as 4-bit `MatMulNBits` in blocks of 32; the encoder's packed
-query, key and value weight, which the builder writes at float, as an INT4 `DequantizeLinear`
-in blocks of 32 along its input axis; and the two convolutions, also float in the builder's
-build, as an INT4 `DequantizeLinear` with one scale per output channel. With a split recorded
+An int4 folder holds every fully connected weight of its encoder and decoder at int4, over the
+builder's own int4 build (`k_quant`, which puts every `MatMul` at 4 bits, the output projection
+included): as 4-bit `MatMulNBits` in blocks of 32, and the encoder's packed query, key and value
+weight, which the builder writes at float, as an INT4 `DequantizeLinear` in blocks of 32 along
+its input axis. The output projection, which is the embedding table, is an 8-bit `MatMulNBits`
+with one block and one scale per row, and the lookup reads those bytes, so the table is one int8
+tensor. The two convolutions, the position tables, the norms and the biases stay float. With a split recorded
 by `tune`, these are the weights QAT and the tuning made (above), the LiteRT int4 file's when
 that convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
 moved into them are set to identity; the int4 check reads every written weight back from the
 saved graph and requires it to be what was written. Without a split, the `MatMulNBits` are the
-builder's own rounding and the attention weights and convolutions are rounded to nearest, each
-block's or channel's scale its largest value over 7, and the record says so. `convert.json`
+builder's own rounding, the attention weights are rounded to nearest, each block's scale its
+largest value over 7, and the output projection is the embedding table rounded to nearest on its
+int8 grid, each row's scale its largest value over 127; the record says so. `convert.json`
 records each folder's rewrite under `graphs`, what every weight of an int4 folder's saved
 graphs is under `int4_weights`, and the tuning under `int4`; a folder whose record shows a
-weight other than int4 is not kept. In every int8 folder the encoder's packed attention weight
+weight held otherwise than this is not kept. In every int8 folder the encoder's packed attention weight
 is stored int8 in blocks of 32 behind a `DequantizeLinear` (`encoder_attention`); in a CPU int8
 or int4 folder, which the builder computes at float32, every other float tensor of at least
 1,024 values that no quantized op reads is stored at float16 behind a `Cast` back to float32

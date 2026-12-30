@@ -2,11 +2,12 @@
 
 **One table.** The builder's decoder holds the token table twice: the embedding `Gather` reads
 `decoder.embed_tokens.weight` and the output projection (`lm_head`) its own copy, at float32,
-float16 or, for int8 and int4, an 8-bit one beside a float16 table. Whisper's checkpoint ties the
-two (`proj_out` is `embed_tokens`), so `share_table` makes the lookup read the projection's
-weight and removes the table: a float projection `MatMul` is read by a `Gather` on its second
-axis and a `Transpose`; a quantized one (`MatMulNBits`) by a `GatherBlockQuantized` on the same
-bytes, scales and zero points, at the same bits and block. Before it does, the table and the
+float16 or, for int8 and int4, an 8-bit or 4-bit one beside a float16 table. Whisper's checkpoint
+ties the two (`proj_out` is `embed_tokens`), so `share_table` makes the lookup read the
+projection's weight and removes the table: a float projection `MatMul` is read by a `Gather` on
+its second axis and a `Transpose`; a quantized one (`MatMulNBits`) by a `GatherBlockQuantized` on
+the same bytes, scales and zero points, at the same bits and block, the padding past the row's
+width sliced off where one block is wider than the row. Before it does, the table and the
 projection are required to be one matrix: equal, or within what the projection's quantization
 moves it.
 
@@ -18,23 +19,26 @@ whatever `-p` says: the builder quantizes `MatMul` ops only (`quantization/quant
 The two convolutions are float initializers too (`builders/whisper.py:83`, `97`). Every
 `MatMul` of an int4 build is a 4-bit `MatMulNBits` (`builders/base.py:467`, `1957-1961`) but the
 output projection, which `k_quant_last` puts at 8 bits (`quantization/quant_config.py:352`,
-`builders/base.py:1808-1809`); `stt_onnx` builds int4 at `k_quant`, so it is 4-bit too.
+`builders/base.py:1808-1809`); `stt_onnx` builds int4 at `k_quant`, so it is 4-bit too until
+`write_head` or `nearest_head` rewrites it.
 
-**int4 throughout.** An int4 folder holds every weight of its encoder and decoder at int4: the
-`MatMulNBits` ones at 4 bits in blocks of 32, the packed attention weight as an INT4
-`DequantizeLinear` in blocks of 32 along its input axis, and each convolution's as an INT4
-`DequantizeLinear` with one scale per output channel (`write_int4`, `nearest_int4`);
-`int4_inventory` reads what a saved graph holds.
+**The int4 folder.** Every linear weight of the encoder and the decoder is int4 in blocks of 32:
+the `MatMulNBits` ones at 4 bits, the packed attention weight as an INT4 `DequantizeLinear` along
+its input axis (`write_int4`, `nearest_int4`). The output projection, which is the embedding
+table, is 8 bits with one block per row (`head_block`: `MatMulNBits` takes a power of two of at
+least 16, and `GatherBlockQuantized` the same, onnxruntime 1.32's schemas), one scale per row, and
+the lookup reads those bytes (`share_table`): one int8 tensor. The convolutions, the position
+tables, the norms and the biases stay float. `int4_inventory` reads what a saved graph holds.
 
-**Tuned int4.** `write_int4` writes the int4 weights `stt_litert`'s tuning made
-(`TUNE_SOURCE`'s `tuned_grids`) over the builder's own int4 build: its `MatMulNBits` nodes of
-the encoder's and the decoder's layers, of the cross-attention keys and values (in
-`encoder.onnx`, which computes them once per clip) and of the output projection, at QAT's
-integers and the tuned scales, block 32, symmetric (the `MatMulNBits` default zero point, 8);
-the encoder's query, key and value grids as one packed INT4 weight; the convolutions' channelwise
-grids; and the tuned biases. The grids are of weights with the LayerNorms folded in (`fold` in
-`TUNE_SOURCE`), so the LayerNorms whose scale and shift were moved into them are set to 1 and 0
-in the graph; a fold onto a projection the graph has no bias for is dropped only for an
+**Tuned int4.** `write_int4` writes the weights `stt_litert`'s tuning made (`TUNE_SOURCE`'s
+`tuned_grids`) over the builder's own int4 build: its `MatMulNBits` nodes of the encoder's and
+the decoder's layers and of the cross-attention keys and values (in `encoder.onnx`, which
+computes them once per clip) at QAT's integers and the tuned scales, block 32, symmetric (the
+`MatMulNBits` default zero point, 8); the output projection at its per-row int8 grid
+(`write_head`, the default zero point 128); the encoder's query, key and value grids as one
+packed INT4 weight; and the tuned biases. The grids are of weights with the LayerNorms folded in
+(`fold` in `TUNE_SOURCE`), so the LayerNorms whose scale and shift were moved into them are set to
+1 and 0 in the graph; a fold onto a projection the graph has no bias for is dropped only for an
 attention key, whose bias moves every score of a query by the same amount and so changes no
 softmax. The encoder's packed bias has a key slot, which the builder fills with zeros
 (`builders/whisper.py:127`, `builders/base.py:5335-5341`); the fold's key bias is written there.
@@ -42,15 +46,16 @@ Which node holds which weight is read from its name and checked by its values ag
 checkpoint's own weight.
 
 **Rounded to nearest.** Without tuned grids, `nearest_int4` stores the packed attention weights
-and the convolutions on the same int4 grids, each block's or channel's scale its largest value
-over 7; the `MatMulNBits` nodes keep the builder's own 4-bit rounding.
+on the same int4 grid, each block's scale its largest value over 7, and `nearest_head` the output
+projection as the embedding table rounded to nearest on the per-row int8 grid, each row's scale
+its largest value over 127; the other `MatMulNBits` nodes keep the builder's own 4-bit rounding.
 
 **The encoder's attention at int8.** `int8_attention` stores an int8 folder's packed attention
 weight at int8, symmetric blocks of 32 along its input axis, behind a `DequantizeLinear`.
 
 **Float16 storage on the CPU.** For int8 and int4 on the CPU the builder computes in float32,
 and writes every float it does not quantize at float32 (`quantization/quant_config.py:367-376`):
-the position tables, biases and norms, and in an int8 folder the convolutions.
+the position tables, biases, norms and convolutions.
 `half_floats` stores those at float16 behind a `Cast` to float32, so the graph still computes in
 float32; the quantized ops' own inputs (`MatMulNBits`' and `GatherBlockQuantized`'s scales,
 `DequantizeLinear`'s codes and scales) are left as they are, since those ops take them at the
@@ -248,12 +253,22 @@ def share_table(np, model, written=None):
         nodes.append(helper.make_node(
             "GatherBlockQuantized", inputs, [flat], domain="com.microsoft", bits=bits,
             block_size=block, gather_axis=0, quantize_axis=2, name=gather.name + "/shared"))
+        # A row of `blocks` blocks of `block` values, the last one padded past the width when
+        # one block is wider than the row (an output projection with one scale per row).
+        full = blocks * block
         width_shape = out + "/width_shape"
         g.initializer.append(numpy_helper.from_array(
-            np.array([0, 0, width], np.int64), width_shape))
+            np.array([0, 0, full], np.int64), width_shape))
         reshaped = out if scale_type == out_type else out + "/reshaped"
-        nodes.append(helper.make_node("Reshape", [flat, width_shape], [reshaped],
+        rows = reshaped if full == width else out + "/padded"
+        nodes.append(helper.make_node("Reshape", [flat, width_shape], [rows],
                                       name=gather.name + "/shared_reshape"))
+        if full != width:
+            bounds = [out + "/slice_" + part for part in ("starts", "ends", "axes")]
+            for name, value in zip(bounds, (0, width, 2)):
+                g.initializer.append(numpy_helper.from_array(np.array([value], np.int64), name))
+            nodes.append(helper.make_node("Slice", [rows, *bounds], [reshaped],
+                                          name=gather.name + "/shared_slice"))
         if reshaped != out:
             nodes.append(helper.make_node("Cast", [reshaped], [out], to=out_type,
                                           name=gather.name + "/shared_cast"))
@@ -272,9 +287,7 @@ def share_table(np, model, written=None):
     return report
 
 
-# The encoder's two convolutions, by the checkpoint's name, which is the builder's too
-# (`builders/whisper.py:81`, `95`), and the parts of the encoder's packed attention weight.
-CONVS = ("encoder.conv1", "encoder.conv2")
+# The parts of the encoder's packed attention weight.
 QKV = ("q_proj", "k_proj", "v_proj")
 
 
@@ -285,8 +298,6 @@ def onnx_name(name):
     import re
     if name == "proj_out":
         return "decoder", "lm_head"
-    if name in CONVS:
-        return "encoder", name
     m = re.fullmatch(r"(encoder|decoder)\.layers\.(\d+)\.(\w+)\.(\w+)", name) or re.fullmatch(
         r"(encoder|decoder)\.layers\.(\d+)\.(fc[12])()", name)
     if not m:
@@ -461,20 +472,86 @@ def write_qkv(np, model, prefix, names, grids, floats):
     dequantize_int4(np, g, weight, q, s.astype(w.dtype), 32)
 
 
-def write_conv(np, model, name, q, s, f):
-    """A convolution's channelwise grid as its weight: INT4 behind a DequantizeLinear along the
-    output channels, one scale each at the weight's float type."""
+def head_block(k):
+    """The output projection's MatMulNBits block: the smallest power of two of at least 16 (the
+    op's least, `MatMulNBits` schema in onnxruntime 1.32) and at least `k`, one block per row."""
+    block = 16
+    while block < k:
+        block *= 2
+    return block
+
+
+def in_int8(np, q, name):
+    """`q` as integers, refused unless every one is in -127..127, the int8 head's range."""
+    q = np.asarray(q)
+    if q.size and (q.min() < -127 or q.max() > 127):
+        raise ValueError("%s has integers outside int8's -127..127" % name)
+    return q.astype(np.int32)
+
+
+def write_head(np, model, name, prefix, q, s, w):
+    """The output projection's per-row int8 grid over the builder's MatMulNBits node of
+    `prefix`: 8 bits, one block per row (`head_block`, the codes past the row's width 0), one
+    scale per row at the weight's scale type, the default zero point 128."""
+    from onnx import numpy_helper
     g = model.graph
     inits = graph_inits(g)
-    weight = name + ".weight"
-    w = weight_of(np, g, inits, "Conv", weight, "convolution")
-    q = np.asarray(q)
+    nodes = [n for n in g.node if n.op_type == "MatMulNBits"
+             and n.input[1].startswith(prefix + ".MatMul.weight")]
+    if len(nodes) != 1:
+        raise ValueError("%d MatMulNBits nodes for %s (%s)" % (len(nodes), name, prefix))
+    node = nodes[0]
+    n_out, k = np.shape(q)
     s = np.asarray(s, np.float32).reshape(-1)
-    if w.shape != q.shape or s.shape != (w.shape[0],):
-        raise ValueError("%s is %s in the graph, %s with %d scales in the grid"
-                         % (weight, list(w.shape), list(q.shape), s.size))
-    held(np, name, relative(np, w, f))
-    dequantize_int4(np, g, weight, q, s.astype(w.dtype), None)
+    if (attr(node, "N"), attr(node, "K")) != (n_out, k) or s.shape != (n_out,):
+        raise ValueError("%s is %sx%s in the graph, %sx%s with %d scales in the grid"
+                         % (prefix, attr(node, "N"), attr(node, "K"), n_out, k, s.size))
+    held(np, name, relative(np, dequantized(np, node, inits), w))
+    block = head_block(k)
+    codes = np.full((n_out, block), 128, np.uint8)
+    codes[:, :k] = (in_int8(np, q, "the output projection") + 128).astype(np.uint8)
+    scale_type = numpy_helper.to_array(inits[node.input[2]]).dtype
+    bname, sname = prefix + ".MatMul.weight_Q8_rows", prefix + ".MatMul.weight_scale"
+    for o in list(node.input[1:]):
+        if o and used(g, o) == 1:
+            drop_init(g, o)
+    g.initializer.append(numpy_helper.from_array(codes.reshape(n_out, 1, block), bname))
+    g.initializer.append(numpy_helper.from_array(s.astype(scale_type).reshape(n_out, 1), sname))
+    del node.input[1:]
+    node.input.extend([bname, sname])
+    set_attr(node, "bits", 8)
+    set_attr(node, "block_size", block)
+
+
+def int8_rows(np, w, scale_type):
+    """`w` (rows, cols) rounded to nearest on int8 with one symmetric scale per row, its largest
+    value over 127 at `scale_type` (1 for a row of zeros), codes -127..127: (codes, scales)."""
+    f = np.asarray(w, np.float32)
+    scale = (np.abs(f).max(axis=1) / np.float32(127)).astype(scale_type)
+    scale[scale == 0] = 1
+    q = np.clip(np.rint(f / scale.astype(np.float32)[:, None]), -127, 127).astype(np.int32)
+    return q, scale
+
+
+def nearest_head(np, model):
+    """The decoder's output projection replaced by its embedding table rounded to nearest on the
+    per-row int8 grid (`int8_rows`, `write_head`): the table is the checkpoint's tied weight,
+    which the builder's own projection is a 4-bit rounding of. Returns a report."""
+    from onnx import numpy_helper
+    g = model.graph
+    inits = graph_inits(g)
+    head = head_of(g)
+    if head is None or head.op_type != "MatMulNBits" or TABLE not in inits:
+        raise ValueError("the decoder has no MatMulNBits output projection and %s to round"
+                         % TABLE)
+    table = numpy_helper.to_array(inits[TABLE])
+    scale_type = numpy_helper.to_array(inits[head.input[2]]).dtype
+    q, scale = int8_rows(np, table, scale_type)
+    prefix = head.input[1].split(".MatMul.weight")[0]
+    write_head(np, model, "proj_out", prefix, q, scale, table)
+    back = q * scale.astype(np.float32)[:, None]
+    return {"rows": int(q.shape[0]), "block_size": head_block(q.shape[1]),
+            "moved": relative(np, back, table)}
 
 
 def write_bias(np, models, name, value, report):
@@ -483,7 +560,7 @@ def write_bias(np, models, name, value, report):
     g = models[where].graph
     inits = graph_inits(g)
     packed = prefix.endswith(".attn.qkv_proj")
-    key = prefix + (".bias" if packed or prefix in CONVS else ".Add.bias")
+    key = prefix + (".bias" if packed else ".Add.bias")
     if key not in inits:
         if name.endswith("k_proj") and not packed:
             report["dropped_biases"].append(name)
@@ -536,8 +613,8 @@ def write_int4(np, models, grids, biases, floats, layers, encoder_layers=0):
         if prefix.endswith(".attn.qkv_proj"):
             packed.setdefault(prefix, {})[name.rsplit(".", 1)[1]] = name
             continue
-        if prefix in CONVS:
-            write_conv(np, models[where], name, q, s, floats[name])
+        if name == "proj_out":
+            write_head(np, models[where], name, prefix, q, s, floats[name])
         else:
             write_matmul(np, models[where], name, prefix, q, s, floats[name])
         report["written"].append(name)
@@ -552,7 +629,7 @@ def write_int4(np, models, grids, biases, floats, layers, encoder_layers=0):
     if any(n.startswith("encoder.layers.") for n in grids) and encoder_layers < 1:
         raise ValueError("encoder layers' grids with no encoder layer count to reset the "
                          "LayerNorms folded into them by")
-    if packed or any(n in CONVS for n in grids):
+    if packed:
         # DequantizeLinear's INT4 and block_size are opset 21's.
         default_opset(models["encoder"], 21)
     for name, value in sorted(biases.items()):
@@ -567,6 +644,7 @@ def write_int4(np, models, grids, biases, floats, layers, encoder_layers=0):
 def read_back(np, models, grids):
     """Every written weight, read again from the saved graphs, against its grid: the largest
     difference over all of them."""
+    from onnx import numpy_helper
     worst = 0.0
     for name, (q, s) in grids.items():
         where, prefix = onnx_name(name)
@@ -575,9 +653,14 @@ def read_back(np, models, grids):
         # In float64, as `dequantized` computes: a code times a float16 or float32 scale is
         # exact there, so a grid written as it is reads back with no difference at all.
         codes, scales = np.asarray(q, np.float64), np.asarray(s, np.float32)
-        if prefix in CONVS:
-            got, scale_type = dequantized_int4(np, g, inits, prefix + ".weight")
-            want = codes * scales.astype(scale_type).astype(np.float64).reshape(-1, 1, 1)
+        if name == "proj_out":
+            node = next((n for n in g.node if n.op_type == "MatMulNBits"
+                         and n.input[1] == prefix + ".MatMul.weight_Q8_rows"), None)
+            if node is None or attr(node, "bits") != 8:
+                raise ValueError("%s is not the 8-bit MatMulNBits it was written as" % name)
+            got = dequantized(np, node, inits)
+            stored = numpy_helper.to_array(inits[node.input[2]]).dtype
+            want = codes * scales.astype(stored).astype(np.float64).reshape(-1, 1)
         elif prefix.endswith(".attn.qkv_proj"):
             packed, scale_type = dequantized_int4(np, g, inits, prefix + ".weight")
             n = packed.shape[1] // 3
@@ -668,51 +751,39 @@ def int8_attention(np, model):
 
 
 def nearest_int4(np, model):
-    """Each packed `Attention`'s float weight and each `Conv`'s rounded to nearest on int4, behind
-    a DequantizeLinear (`dequantize_int4`): the attention weight in symmetric blocks of 32 along
-    its input axis, a convolution's with one symmetric scale per output channel, each scale its
-    block's or channel's largest value over 7 at the weight's float type. A weight a
-    DequantizeLinear of int4 already gives is left as it is. Returns a report."""
+    """Each packed `Attention`'s float weight rounded to nearest on int4, behind a
+    DequantizeLinear (`dequantize_int4`): in symmetric blocks of 32 along its input axis, each
+    scale its block's largest value over 7 at the weight's float type. A weight a DequantizeLinear
+    of int4 already gives is left as it is. Returns a report."""
     from onnx import numpy_helper
     g = model.graph
     inits = graph_inits(g)
-    report = {"attention": [], "conv": [], "max_moved": 0.0}
-    found = []
-    for node in g.node:
-        if node.op_type == "Attention" and node.domain == "com.microsoft":
-            found.append(("attention", node.input[1]))
-        elif node.op_type == "Conv":
-            found.append(("conv", node.input[1]))
-    for kind, name in found:
+    report = {"attention": [], "max_moved": 0.0}
+    found = [node.input[1] for node in g.node
+             if node.op_type == "Attention" and node.domain == "com.microsoft"]
+    for name in found:
         if name not in inits:
             if int4_made(g, inits, name):
                 continue
-            raise ValueError("the %s weight %s is neither an initializer nor int4" % (kind, name))
+            raise ValueError("the attention weight %s is neither an initializer nor int4" % name)
         w = numpy_helper.to_array(inits[name])
         f = w.astype(np.float32)
-        if kind == "attention":
-            if w.ndim != 2 or w.shape[0] % 32:
-                raise ValueError("the attention weight %s is %s, not [K, 3N] with K in blocks "
-                                 "of 32" % (name, list(w.shape)))
-            # (K / 32, 32, 3N): a scale per block of 32 along K, for each column.
-            parts = f.reshape(w.shape[0] // 32, 32, w.shape[1])
-            amax, shape, block = np.abs(parts).max(axis=1), (w.shape[0] // 32, 1, -1), 32
-        else:
-            if w.ndim != 3:
-                raise ValueError("the convolution weight %s is %s, not [O, C, K]"
-                                 % (name, list(w.shape)))
-            parts = f.reshape(w.shape[0], -1)
-            amax, shape, block = np.abs(parts).max(axis=1), (-1, 1), None
+        if w.ndim != 2 or w.shape[0] % 32:
+            raise ValueError("the attention weight %s is %s, not [K, 3N] with K in blocks "
+                             "of 32" % (name, list(w.shape)))
+        # (K / 32, 32, 3N): a scale per block of 32 along K, for each column.
+        parts = f.reshape(w.shape[0] // 32, 32, w.shape[1])
+        amax, shape = np.abs(parts).max(axis=1), (w.shape[0] // 32, 1, -1)
         scale = (amax / np.float32(7)).astype(w.dtype)
         scale[scale == 0] = 1
         # Each scale is its largest value over 7, but a float16 scale small enough to be
         # subnormal rounds by up to half its step, which can put a code past 7.
         q = np.clip(np.rint(parts / scale.astype(np.float32).reshape(shape)), -8, 7)
         back = (q * scale.astype(np.float32).reshape(shape)).reshape(w.shape)
-        dequantize_int4(np, g, name, q.reshape(w.shape).astype(np.int8), scale, block)
-        report[kind].append(name)
+        dequantize_int4(np, g, name, q.reshape(w.shape).astype(np.int8), scale, 32)
+        report["attention"].append(name)
         report["max_moved"] = max(report["max_moved"], relative(np, back, f))
-    if report["attention"] or report["conv"]:
+    if report["attention"]:
         # DequantizeLinear's INT4 and block_size are opset 21's.
         default_opset(model, 21)
     return report
@@ -727,26 +798,48 @@ def float_weight(graph, inits, name):
 
 
 def int4_inventory(model):
-    """What a graph holds its weights as: its `MatMulNBits` nodes and how many are 4-bit; its
-    packed `Attention` and its `Conv` nodes and how many read their weight from a
-    DequantizeLinear of int4; and the `MatMul` and `Gemm` nodes whose weight is a float tensor of
-    the graph's own."""
+    """What a graph holds its weights as: its `MatMulNBits` nodes but the output projection and
+    how many are 4-bit in blocks of 32; the output projection's (the node giving `logits`) bits
+    and blocks per row; its packed `Attention` nodes and how many read their weight from a
+    DequantizeLinear of int4; its `Conv` nodes and how many read a float weight (an initializer
+    or `half_floats`' Cast of one); its token lookups (`GatherBlockQuantized`), each with its
+    bits and whether it reads the output projection's own bytes and scales; whether the float
+    token table is still in it; the `MatMul` and `Gemm` nodes whose weight is a float tensor of
+    the graph's own; and every DequantizeLinear but those giving an attention weight."""
     g = model.graph
     inits = graph_inits(g)
     report = dict.fromkeys(("matmul", "matmul_int4", "attention", "attention_int4", "conv",
-                            "conv_int4", "float_matmul"), 0)
+                            "conv_float", "float_matmul"), 0)
+    # The float token table, still in the graph (`half_floats` stores it as TABLE/float16).
+    report["float_table"] = int(TABLE in inits or TABLE + "/float16" in inits)
+    report.update(head=None, lookups=[], other_dequantize=[])
+    head = head_of(g)
+    if head is not None and head.op_type == "MatMulNBits":
+        k, block = attr(head, "K"), attr(head, "block_size")
+        report["head"] = {"bits": attr(head, "bits"), "block_size": block,
+                          "blocks": -(-k // block), "K": k}
+    attention_weights = set()
     for node in g.node:
-        if node.op_type == "MatMulNBits":
+        if node.op_type == "MatMulNBits" and node is not head:
             report["matmul"] += 1
-            report["matmul_int4"] += int(attr(node, "bits") == 4)
+            report["matmul_int4"] += int(attr(node, "bits") == 4 and attr(node, "block_size") == 32)
         elif node.op_type == "Attention" and node.domain == "com.microsoft":
             report["attention"] += 1
             report["attention_int4"] += int(int4_made(g, inits, node.input[1]))
+            attention_weights.add(node.input[1])
         elif node.op_type == "Conv":
             report["conv"] += 1
-            report["conv_int4"] += int(int4_made(g, inits, node.input[1]))
+            report["conv_float"] += int(float_weight(g, inits, node.input[1]))
         elif node.op_type in ("MatMul", "Gemm") and float_weight(g, inits, node.input[1]):
             report["float_matmul"] += 1
+        elif node.op_type == "GatherBlockQuantized":
+            scales = producer_of(g, node.input[2])
+            reads = (head is not None and node.input[0] == head.input[1] and scales is not None
+                     and scales.input[0] == head.input[2])
+            report["lookups"].append({"bits": attr(node, "bits"), "reads_head": bool(reads)})
+    for node in g.node:
+        if node.op_type == "DequantizeLinear" and node.output[0] not in attention_weights:
+            report["other_dequantize"].append(node.output[0])
     return report
 
 

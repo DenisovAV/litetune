@@ -54,17 +54,20 @@ def core(script):
 # -- the grid and the inputs ----------------------------------------------------------------------
 
 
-def test_fake_int4_conv_is_the_files_convolution_grid_and_passes_the_gradient(script, core):
+def test_fake_int8_head_is_the_files_output_projection_grid_and_passes_the_gradient(script, core):
     torch.manual_seed(0)
-    w = torch.randn(6, 4, 3) * 0.05
-    w[2] = 0.0  # a channel of zeros
+    w = torch.randn(6, 64) * 0.05
+    w[2] = 0.0  # a row of zeros
+    w[3, :5] = torch.tensor([1.27, -1.27, 0.005, -0.005, 0.015])  # codes 127, -127 and ties
     w.requires_grad_(True)
-    got = script["fake_int4_conv"](torch, w)
-    q, s = script["conv_grid"](w.detach().numpy())
-    want = script["grid_values"](core, "encoder.conv1", q, s)
+    got = script["fake_int8_head"](torch, w)
+    q, s = script["head_grid"](w.detach().numpy())
+    want = script["grid_values"](core, "proj_out", q, s)
     np.testing.assert_allclose(got.detach().numpy(), want, rtol=0, atol=1e-7)
-    got.sum().backward()
-    assert w.grad is not None and torch.equal(w.grad, torch.ones_like(w))
+    assert int(np.abs(q).max()) == 127
+    upstream = torch.randn(6, 64)
+    (got * upstream).sum().backward()
+    torch.testing.assert_close(w.grad, upstream, rtol=0, atol=0)
 
 
 def test_fake_int4_is_the_converters_grid_and_passes_the_gradient(script, core):
@@ -92,15 +95,13 @@ def _xnnpack_int8(x: Any, axis: Any) -> Any:
     return (np.clip(np.rint(x / scale) + zero, -128, 127) - zero) * scale
 
 
-@pytest.mark.parametrize("per_row", [True, False])
-def test_an_input_goes_through_int8_as_xnnpack_computes_it(script, per_row):
+def test_an_input_goes_through_int8_as_xnnpack_computes_it(script):
     torch.manual_seed(1)
     x = torch.randn(2, 5, 64) * 3
     x[0, 0] = torch.rand(64) + 0.5  # a row of positive values only: the range is widened to 0
     x.requires_grad_(True)
-    got = script["int8_input"](torch, x, per_row)
-    axis = -1 if per_row else (1, 2)
-    expected = _xnnpack_int8(x.detach().double().numpy(), axis)
+    got = script["int8_input"](torch, x)
+    expected = _xnnpack_int8(x.detach().double().numpy(), -1)
     np.testing.assert_allclose(got.detach().numpy(), expected, rtol=0, atol=1e-5)
     upstream = torch.randn(2, 5, 64)
     (got * upstream).sum().backward()
@@ -168,6 +169,8 @@ def _whisper(script):
     return enc, dec, copy.deepcopy(dec).eval(), copy.deepcopy(enc).eval(), int4
 
 
+FC1 = "decoder.layers.0.fc1"
+
 QAT = {
     "lr": 1e-3,
     "batch": 4,
@@ -201,10 +204,8 @@ def _grids_of(script, core, int4) -> dict[str, Any]:
     out = {}
     for n, m in int4.items():
         w = m.weight.detach().float().numpy()
-        if n.startswith("encoder.conv"):
-            amax = np.abs(w.reshape(w.shape[0], -1)).max(axis=1)
-            s = (amax / np.float32(7)).astype(np.float32)
-            out[n] = (np.clip(np.rint(w / s[:, None, None]), -8, 7), s)
+        if n == "proj_out":
+            out[n] = script["head_grid"](w)
             continue
         q, s = core.rtn(w, clip=False)
         out[n] = (core.make_recoverable(q, s, w)[0], s)
@@ -298,6 +299,49 @@ def test_tuned_grids_runs_qat_then_the_tuning_and_leaves_the_model_on_the_cpu(
     assert dec.d.embed_tokens.weight is dec.proj.weight
 
 
+def test_the_tuning_moves_the_output_projections_row_scales_to_ones_the_file_reads_back(
+    script, core, tmp_path
+):
+    enc, dec, teacher, teacher_enc, int4 = _whisper(script)
+    grids = {}
+    for n, m in int4.items():
+        q, s, _ = script["grid_of"](core, n, m.weight.detach().float().numpy())
+        grids[n] = (q, s)
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[3, 1e-3]],
+        "check_every": 1,
+        "min_gain": -1e9,
+        "fit": clips[:8],
+        "choose": clips[8:],
+    }
+    settled: list[Any] = []
+    head_scale = script["head_scale"]
+    script["head_scale"] = lambda s: settled.append(head_scale(s)) or settled[-1]
+    tuned, report = script["tune_int4"](
+        torch, core, enc, dec, teacher_enc, teacher, SimpleProcessor(), _Tokenizer(), int4, grids,
+        tuning, "sw", lambda r: None,
+    )  # fmt: skip
+    script["head_scale"] = head_scale
+    assert report["tuned"] is True and report["step_kept"] > 0
+    q, s = tuned["proj_out"]
+    # The moved scales are the ones `head_scale` settles them on.
+    assert len(settled) == 1 and settled[0] is s
+    # The integers kept, every row's scale moved by its gain, and settled where the quantizer's
+    # min-max of the values on it gives the same integers and scales back.
+    np.testing.assert_array_equal(q, grids["proj_out"][0])
+    assert s.dtype == np.float32 and s.shape == grids["proj_out"][1].shape
+    assert not np.array_equal(s, grids["proj_out"][1])
+    values = script["grid_values"](core, "proj_out", q, s)
+    back_q, back_s = script["head_grid"](values)
+    np.testing.assert_array_equal(back_q, q)
+    np.testing.assert_array_equal(back_s, s)
+
+
 def test_a_second_convert_reads_the_first_ones_int4_weights_and_trains_nothing(
     script, core, tmp_path
 ):
@@ -341,6 +385,9 @@ def test_a_second_convert_reads_the_first_ones_int4_weights_and_trains_nothing(
     for n, (q, s) in grids.items():
         np.testing.assert_array_equal(grids_again[n][0], q)
         np.testing.assert_array_equal(grids_again[n][1], s)
+    # The output projection's grid is kept as the int8 one it is, one scale per row.
+    q, s = grids_again["proj_out"]
+    assert q.dtype == np.int8 and s.shape == (q.shape[0],)
     # The trained biases are the model's again; the fresh model's own were others.
     assert biases
     for n, b in biases.items():
@@ -359,33 +406,37 @@ def test_a_cache_another_convert_wrote_first_is_kept(script, tmp_path):
     assert [p.name for p in folder.parent.iterdir()] == ["key"]  # no half-written folder left
 
 
-@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "fake_int4_conv"])
+@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "fake_int8_head"])
 def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_path, identity):
     # QAT's KL is measured through the fully connected weights' int4 grid, the int8 inputs and the
-    # convolutions' int4 grid: each taken away gives another KL.
+    # output projection's int8 grid: each taken away gives another KL.
     real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     keep = {
         "fake_int4": lambda torch, core, w: w,
-        "int8_input": lambda torch, x, per_row=True: x,
-        "fake_int4_conv": lambda torch, w: w,
+        "int8_input": lambda torch, x: x,
+        "fake_int8_head": lambda torch, w: w,
     }[identity]
     script[identity] = keep
     other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     assert other != pytest.approx(real, rel=1e-5)
 
 
-def test_the_teacher_hears_the_float_encoder_and_the_student_the_int4_one(script, core, tmp_path):
-    # Every rounding but the convolutions' int4 grid taken away: the decoders are one model, so
-    # what is left of the KL is the int4 encoder's, which the teacher does not have.
+def test_the_teacher_hears_the_float_encoder_and_the_student_its_own(script, core, tmp_path):
+    # Every rounding taken away, the decoders are one model: what is left of the KL is the
+    # teacher's states held at float16, near 0. The student's encoder alone moved, a weight
+    # QAT does not train (a convolution's), the KL is that encoder's, which the teacher does not
+    # hear.
     script["fake_int4"] = lambda torch, core, w: w
-    script["int8_input"] = lambda torch, x, per_row=True: x
-    left = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
-    script["fake_int4_conv"] = lambda torch, w: w
+    script["int8_input"] = lambda torch, x: x
+    script["fake_int8_head"] = lambda torch, w: w
     none = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
-    # What is left with no rounding at all is the teacher's states held at float16.
-    # What is left with no rounding at all is the teacher's states held at float16 (7e-8 on this
-    # model); the convolutions' grid alone gives four times that (2.8e-7).
-    assert none == pytest.approx(0.0, abs=1e-6) and left > 3 * none
+    model = _whisper(script)
+    conv = dict(model[0].named_modules())
+    conv1 = next(m for n, m in conv.items() if n.endswith("conv1"))
+    with torch.no_grad():
+        conv1.weight.mul_(1.5)
+    left = _qat(script, core, tmp_path, 8, 2, model, lr=0.0, patience=1)[1]["kl_before"]
+    assert none == pytest.approx(0.0, abs=1e-6) and left > 10 * none
 
 
 def test_qat_checks_once_more_after_a_last_step_that_was_not_a_check(script, core, tmp_path):
@@ -415,80 +466,77 @@ def test_the_grids_give_back_a_block_the_readback_would_lose(script, core, tmp_p
     model = _whisper(script)
     with torch.no_grad():
         # Codes 7, 5, 2 and 0: no gap of one step, so the readback would take a scale of two.
-        model[4]["proj_out"].weight[0, :32] = 0.0
-        model[4]["proj_out"].weight[0, :3] = torch.tensor([0.7, 0.5, 0.2])
+        model[4][FC1].weight[0, :32] = 0.0
+        model[4][FC1].weight[0, :3] = torch.tensor([0.7, 0.5, 0.2])
     grids, report = _qat(script, core, tmp_path, 3, 2, model)[:2]
     assert report["blocks_made_recoverable"] >= 1
-    assert core.readable(*grids["proj_out"]).all()
+    assert core.readable(*grids[FC1]).all()
 
 
 def test_a_lower_kl_starts_the_patience_again(script, core, tmp_path):
     # At this rate the KL goes up at the first check and the fourth, each time followed by a
     # lower one: two checks without a lower one never come in a row, so all 8 steps run.
-    report = _qat(script, core, tmp_path, 8, 2, lr=1.5e-4, ce=0.0, epochs=4, patience=2)[1]
+    report = _qat(script, core, tmp_path, 8, 2, lr=1.2e-4, ce=0.0, epochs=4, patience=2)[1]
     kls = [k for _, k in report["history"]]
     assert kls[1] > kls[0] and kls[4] > min(kls[:4])
     assert report["stopped"] == "epochs" and report["steps"] == 8
     assert report["step_kept"] == kls.index(min(kls))
 
 
-def test_the_encoders_states_qat_trains_on_have_int8_inputs(script, core, tmp_path):
-    # The convolutions' inputs, which are in the encoder, go through int8 too.
-    real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
+def test_every_weight_with_a_grid_takes_its_input_through_int8(script, core, tmp_path):
+    # The encoder's fully connected weights, which read its 1500 frames, the decoder's and the
+    # output projection's, which read the tokens; the convolutions, which read the mel, not.
     rows = script["int8_input"]
-    script["int8_input"] = lambda torch, x, per_row=True: rows(torch, x, per_row) if per_row else x
-    other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
-    assert other != pytest.approx(real, rel=1e-5)
+    widths: list[tuple[int, int]] = []
+
+    def seen(torch, x):
+        widths.append((x.shape[-2], x.shape[-1]))
+        return rows(torch, x)
+
+    script["int8_input"] = seen
+    _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)
+    assert {w for w in widths if w[0] == 1500} == {(1500, 64), (1500, 128)}
+    assert any(w[0] < 1500 and w[1] == 64 for w in widths)
+    assert all(w[1] in (64, 128) for w in widths)
 
 
 # -- the GPTQ start of the encoder ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("stride", "channels"), [(1, 80), (2, 64)])
-def test_conv_columns_are_the_rows_the_convolution_multiplies(script, stride, channels):
-    torch.manual_seed(0)
-    conv = torch.nn.Conv1d(channels, 32, kernel_size=3, stride=stride, padding=1)
-    x = torch.randn(1, channels, 50)
-    cols = script["conv_columns"](torch, conv, x)
-    want = conv(x)[0].T  # (frames, O)
-    got = cols @ conv.weight.reshape(32, -1).T + conv.bias
-    torch.testing.assert_close(got, want, rtol=0, atol=1e-5)
-
-
 def test_gptq_start_puts_only_the_encoders_weights_on_their_grids(script, core):
     enc, dec, _, _, int4 = _whisper(script)
     before = {n: m.weight.detach().clone() for n, m in int4.items()}
+    convs = {n: m.weight.detach().clone() for n, m in enc.named_modules() if n.endswith("conv1")
+             or n.endswith("conv2")}  # fmt: skip
+    assert len(convs) == 2
     torch.manual_seed(1)
     mels = [torch.randn(1, 80, 3000) for _ in range(2)]
     count = script["gptq_start"](torch, core, enc, int4, mels)
     encoder = [n for n in int4 if n.startswith("encoder.")]
-    assert count == len(encoder) and "encoder.conv1" in encoder
+    # The encoder's fully connected weights: six in its one layer, no convolution among them.
+    assert count == len(encoder) == 6
+    assert not any("conv" in n for n in int4)
+    for n, m in enc.named_modules():
+        if n in convs:
+            assert torch.equal(m.weight, convs[n]), n
     for n, m in int4.items():
         w = m.weight.detach().float().numpy()
         if not n.startswith("encoder."):
             assert torch.equal(m.weight, before[n]), n
             continue
         assert not torch.equal(m.weight, before[n]), n
-        if n.startswith("encoder.conv"):
-            # The quantizer's channelwise grid: each row's codes integers in -7..7, one at +-7.
-            rows = w.reshape(w.shape[0], -1)
-            codes = rows / (np.abs(rows).max(axis=1, keepdims=True) / 7)
-            np.testing.assert_allclose(codes, np.rint(codes), atol=1e-3)
-            assert (np.abs(np.rint(codes)).max(axis=1) == 7).all(), n
-        else:
-            q, s = core.rtn(w, clip=False)
-            # Every block's values a multiple of one scale: GPTQ's values are on a block-32 grid.
-            blocks = w.reshape(w.shape[0], -1, 32)
-            scale = np.abs(blocks).max(axis=2, keepdims=True) / 7
-            ratio = np.divide(blocks, np.where(scale == 0, 1, scale))
-            assert np.abs(ratio).max() <= 8 + 1e-4, n
+        # Every block's values a multiple of one scale: GPTQ's values are on a block-32 grid.
+        blocks = w.reshape(w.shape[0], -1, 32)
+        scale = np.abs(blocks).max(axis=2, keepdims=True) / 7
+        ratio = np.divide(blocks, np.where(scale == 0, 1, scale))
+        assert np.abs(ratio).max() <= 8 + 1e-4, n
 
 
 def test_qat_reports_its_start_and_trains_the_encoder_at_its_own_rate(script, core, tmp_path):
     grids, report, _, _, _ = _qat(
         script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2, encoder_lr=3.0
     )
-    assert report["init"] == {"method": "gptq", "rows": 2, "weights": 8}
+    assert report["init"] == {"method": "gptq", "rows": 2, "weights": 6}
     _, nearest, _, _, _ = _qat(script, core, tmp_path, 8, 2)
     assert nearest["init"] == {"method": "nearest"}
 

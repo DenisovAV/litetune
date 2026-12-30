@@ -128,17 +128,37 @@ def test_int4_without_clips_is_the_int4_recipe_rounded_to_nearest():
     rules = stt_litert.precision_rules("int4", tuned=False)
     assert rules == stt_litert.int4_rules(tuned=False)
     assert not any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in rules)
-    assert [r["op_config"]["weight_tensor_config"]["num_bits"] for r in rules] == [4, 4, 4]
+    assert [r["op_config"]["weight_tensor_config"]["num_bits"] for r in rules] == [4, 8, 8]
 
 
-def test_int4_is_refused_when_the_recipes_no_longer_hold_the_shared_table_rule(monkeypatch):
+def test_int4_rules_are_the_int8_table_recipes_readback_rules(monkeypatch):
+    asked: list[tuple[str, bool]] = []
     real = recipes.readback_definition
 
-    def without_table(name: str, *, shared_table: bool = False) -> Any:
-        rules = real(name, shared_table=shared_table) or []
-        return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
+    def spy(name: str, *, shared_table: bool = False) -> Any:
+        asked.append((name, shared_table))
+        return real(name, shared_table=shared_table)
 
-    monkeypatch.setattr(recipes, "readback_definition", without_table)
+    monkeypatch.setattr(recipes, "readback_definition", spy)
+    rules = stt_litert.int4_rules(tuned=True)
+    assert asked == [(stt_litert._EMB8_RECIPE, False)]
+    assert rules[:2] == real(stt_litert._EMB8_RECIPE)
+
+
+@pytest.mark.parametrize("operation", ["EMBEDDING_LOOKUP", "FULLY_CONNECTED"])
+@pytest.mark.parametrize("change", ["drop", "twice"])
+def test_int4_is_refused_when_the_recipes_no_longer_hold_one_of_each_rule(
+    monkeypatch, operation, change
+):
+    real = recipes.readback_definition
+
+    def changed(name: str, *, shared_table: bool = False) -> Any:
+        rules = real(name, shared_table=shared_table) or []
+        if change == "drop":
+            return [r for r in rules if r.get("operation") != operation]
+        return rules + [r for r in rules if r.get("operation") == operation]
+
+    monkeypatch.setattr(recipes, "readback_definition", changed)
     with pytest.raises(stt_litert.SttConvertError, match="no longer hold the rules"):
         stt_litert.int4_rules(tuned=True)
 
@@ -154,9 +174,10 @@ def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolc
     assert files["fp32"]["recipe"] is None
     assert files["fp16"]["recipe"] == "weight_only_wf16_emb32_afp32"
     assert files["int4"]["recipe"] == (
-        f"readback_{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
-        "convolutions int4 channelwise (QAT, tuned)"
+        f"readback_{stt_litert._EMB8_RECIPE}, output projection int8 per row in the embedding "
+        "table's buffer (QAT, tuned)"
     )
+    assert files["int4"]["storage"] == stt_litert.STORAGE["int4"]
 
 
 @pytest.mark.parametrize("table", ["float32", "int8"])
@@ -178,8 +199,8 @@ def test_convert_json_names_the_plain_int4_recipe_without_clips(toolchain, tmp_p
     assert result.outcome is Outcome.PASSED, result.as_dict()
     files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
     assert files["int4"]["recipe"] == (
-        f"{stt_litert.INT4_RECIPE}, embedding table shared with the output projection, "
-        "convolutions int4 channelwise"
+        f"{stt_litert._EMB8_RECIPE}, output projection int8 per row in the embedding table's "
+        "buffer"
     )
     int4 = toolchain.specs[-1][1]["precisions"][0]
     assert int4["rules"] == stt_litert.int4_rules(tuned=False)
@@ -636,88 +657,325 @@ def _script_scope() -> dict[str, Any]:
     return scope
 
 
-def test_a_convolution_goes_on_the_quantizers_channelwise_int4_grid():
+def _quantizer_int8_rows(w: Any) -> tuple[Any, Any]:
+    """litert-quantizer 0.12.0's channelwise symmetric int8 of `w` (rows, cols), written out:
+    the bound max(|min|, |max|) per row at float32, at least 1e-9, over 127
+    (`tensor_zp_scale_from_min_max`, uniform_quantize_tensor.py:550, 578-587), the codes
+    rounded and clipped to the narrow range -127..127 (`uniform_quantize`, :325-331, 69-75)."""
+    import numpy as np
+
+    w = np.asarray(w, np.float32)
+    lo = np.min(w, axis=1, keepdims=True)
+    hi = np.max(w, axis=1, keepdims=True)
+    bound = np.maximum(np.maximum(np.abs(lo), np.abs(hi)), 1e-9)
+    scale = bound / 127.0
+    codes = np.clip(np.rint(np.divide(w, scale)), -127, 127)
+    return codes, scale.reshape(-1)
+
+
+def _head_weight() -> Any:
     import numpy as np
 
     rng = np.random.default_rng(0)
-    w = rng.standard_normal((6, 4, 3)).astype(np.float32) * 0.05
-    w[2] = 0.0
-    q, s = _script_scope()["conv_grid"](w)
-    assert q.dtype == np.int8 and s.dtype == np.float32 and s.shape == (6,)
-    assert q.min() >= -8 and q.max() <= 7
-    amax = np.abs(w.reshape(6, -1)).max(axis=1)
-    live = [0, 1, 3, 4, 5]
-    # One scale per output channel, max |w| / 7 at float32, and the largest code of each 7.
-    np.testing.assert_array_equal(s[live], (amax[live] / np.float32(7)).astype(np.float32))
-    assert (np.abs(q[live]).reshape(5, -1).max(axis=1) == 7).all()
-    assert (q[2] == 0).all() and s[2] == np.float32(np.float32(1e-9) / np.float32(7))
-    # litert-quantizer's min-max rounding of the values on the grid finds the same scale and codes.
-    values = q.astype(np.float32) * s[:, None, None]
-    bound = np.maximum(np.abs(values.reshape(6, -1)).max(axis=1), np.float32(1e-9))
-    again = (bound / np.float32(7)).astype(np.float32)
-    np.testing.assert_array_equal(again, s)
-    np.testing.assert_array_equal(np.clip(np.rint(values / again[:, None, None]), -8, 7), q)
+    w = rng.standard_normal((9, 64)).astype(np.float32) * 0.05
+    w[2] = 0.0  # a row of zeros
+    w[4, :3] = [0.7, -0.7, 0.35]  # two codes at the row's bound
+    w[5] *= 1e-6
+    return w
 
 
-def test_a_convolution_scale_is_moved_to_the_one_the_quantizer_reads_back():
+def test_the_output_projection_goes_on_the_quantizers_int8_per_row_grid():
     import numpy as np
 
-    conv_scale = _script_scope()["conv_scale"]
-    rng = np.random.default_rng(1)
-    for s in (rng.random(4096).astype(np.float32) * 0.1, np.float32([1e-3, 0.0371, 2.5])):
-        got = conv_scale(s)
-        back = np.maximum(np.float32(7) * got, np.float32(1e-9)) / np.float32(7)
-        np.testing.assert_array_equal(back.astype(np.float32), got)
-        assert np.abs(got - s).max() <= np.abs(s).max() * 1e-6
+    w = _head_weight()
+    q, s = _script_scope()["head_grid"](w)
+    assert q.dtype == np.int8 and s.dtype == np.float32 and s.shape == (9,)
+    assert q.min() >= -127 and q.max() <= 127
+    live = [0, 1, 3, 4, 5, 6, 7, 8]
+    # One scale per row, the quantizer's own for the float weights, and each row's largest code
+    # 127.
+    codes, scale = _quantizer_int8_rows(w)
+    np.testing.assert_array_equal(s[live], scale[live].astype(np.float32))
+    np.testing.assert_array_equal(q, codes)
+    assert (np.abs(q[live]).astype(int).max(axis=1) == 127).all()
+    assert (q[2] == 0).all() and s[2] == np.float32(np.float32(1e-9) / np.float32(127))
 
 
-def test_a_convolutions_grid_values_are_its_codes_times_its_channels_scale():
+def test_the_quantizer_reads_the_output_projections_grid_back_exactly():
     import numpy as np
 
     scope = _script_scope()
-    q = np.arange(-8, 16).reshape(2, 4, 3).clip(-8, 7).astype(np.int8)
+    q, s = scope["head_grid"](_head_weight())
+    values = scope["grid_values"](None, "proj_out", q, s)
+    assert values.dtype == np.float32
+    codes, scale = _quantizer_int8_rows(values)
+    np.testing.assert_array_equal(scale.astype(np.float32), s)
+    np.testing.assert_array_equal(codes, q)
+    # The file's values, the codes times the scales it stores, are the values written.
+    np.testing.assert_array_equal((codes * scale[:, None]).astype(np.float32), values)
+
+
+def test_an_output_projection_scale_is_moved_to_the_one_the_quantizer_reads_back():
+    import numpy as np
+
+    head_scale = _script_scope()["head_scale"]
+    rng = np.random.default_rng(1)
+    for s in (rng.random(4096).astype(np.float32) * 0.01, np.float32([1e-3, 0.0371, 2.5])):
+        got = head_scale(s)
+        assert got.dtype == np.float32
+        back = np.maximum(np.float32(127) * got, np.float32(1e-9)) / np.float32(127)
+        np.testing.assert_array_equal(back.astype(np.float32), got)
+        assert np.abs(got - s).max() <= np.abs(s).max() * 1e-6
+    moved = np.float32([0.0371]) * np.float32(1.0000001)
+    assert np.array_equal(head_scale(moved), head_scale(head_scale(moved)))
+
+
+def test_a_scale_that_never_settles_is_refused():
+    import numpy as np
+
+    scope = _script_scope()
+    # A bound no scale is ever equal to again: the search gives up rather than loop.
+    scope["HEAD_MIN_BOUND"] = float("nan")
+    with pytest.raises(ValueError, match="does not settle"):
+        scope["head_scale"](np.float32([0.5]))
+
+
+def test_the_output_projections_grid_values_are_its_codes_times_its_rows_scale():
+    import numpy as np
+
+    scope = _script_scope()
+    q = np.arange(-6, 6).reshape(2, 6).astype(np.int8)
     s = np.float32([0.5, 0.25])
-    got = scope["grid_values"](None, "encoder.conv2", q, s)
-    assert got.dtype == np.float32
+    got = scope["grid_values"](None, "proj_out", q, s)
+    assert got.dtype == np.float32 and got.shape == (2, 6)
     np.testing.assert_array_equal(got[0], q[0] * np.float32(0.5))
     np.testing.assert_array_equal(got[1], q[1] * np.float32(0.25))
 
 
-def test_a_convolution_pairs_only_with_the_file_weight_of_exactly_its_values():
+def test_the_output_projection_is_rounded_on_its_own_grid_and_no_block_is_repaired():
     import numpy as np
 
-    match_convs = _script_scope()["match_convs"]
-    v1 = np.ones((2, 1, 3), np.float32)
-    v2 = np.full((2, 1, 3), 2.0, np.float32)
-    on_grid = {"encoder.conv1": v1, "encoder.conv2": v2, "decoder.fc": v1}
-    off = v2.copy()
-    off[0, 0, 0] = 2.5
-    convs = [
-        {"tensor": "a", "values": v1},
-        {"tensor": "b", "values": off},
-        {"tensor": "c", "values": None},
-    ]
-    assert match_convs(convs, on_grid) == {
-        "paired": ["encoder.conv1"],
-        "absent": ["encoder.conv2"],
-        "unpaired": ["b", "c"],
-    }
-    convs[1]["values"] = v2
-    assert match_convs(convs, on_grid)["paired"] == ["encoder.conv1", "encoder.conv2"]
+    scope = _script_scope()
+    w = _head_weight()
+    q, s, changed = scope["grid_of"](None, "proj_out", w)
+    want_q, want_s = scope["head_grid"](w)
+    assert changed == 0
+    np.testing.assert_array_equal(q, want_q)
+    np.testing.assert_array_equal(s, want_s)
 
 
-def test_every_weight_of_the_int4_file_is_an_int4_module():
+def test_every_weight_of_the_int4_file_is_a_fully_connected_one_and_the_convolutions_none():
     scope = _script_scope()
     enc = SimpleNamespace(e=SimpleNamespace(conv1="c1", conv2="c2"))
     scope["all_linears"] = lambda torch, e, d: {"encoder.layers.0.fc1": "f", "proj_out": "p"}
     modules = scope["int4_modules"](None, enc, None)
-    assert modules == {
-        "encoder.layers.0.fc1": "f",
-        "proj_out": "p",
-        "encoder.conv1": "c1",
-        "encoder.conv2": "c2",
+    assert modules == {"encoder.layers.0.fc1": "f", "proj_out": "p"}
+    assert [n for n in modules if scope["is_head"](n)] == ["proj_out"]
+    assert not scope["is_head"]("decoder.layers.0.fc1")
+
+
+def _tensor(type_: int, shape: tuple[int, ...], scale: Any, dim: int = 0, zero: Any = None) -> Any:
+    q = SimpleNamespace(scale=scale, quantizedDimension=dim, zeroPoint=zero)
+    return SimpleNamespace(type=type_, shape=shape, quantization=q)
+
+
+@pytest.mark.parametrize(
+    ("tensor", "int8"),
+    [
+        (_tensor(9, (3, 4), [1.0, 2.0, 3.0]), True),
+        (_tensor(9, (3, 4), [1.0, 2.0, 3.0], zero=[0, 0, 0]), True),
+        (_tensor(9, (3, 4), [1.0, 2.0, 3.0], zero=[0, 1, 0]), False),
+        (_tensor(17, (3, 4), [1.0, 2.0, 3.0]), False),
+        (_tensor(9, (3, 4), [1.0]), False),
+        (_tensor(9, (3, 4), [1.0, 2.0, 3.0], dim=1), False),
+        (_tensor(9, (3, 4, 1), [1.0, 2.0, 3.0]), False),
+        (_tensor(9, (3, 4), None), False),
+        (SimpleNamespace(type=9, shape=(3, 4), quantization=None), False),
+    ],
+)
+def test_an_int8_per_row_tensor_is_int8_with_a_symmetric_scale_for_each_row(tensor, int8):
+    assert _script_scope()["per_row_int8"](tensor) is int8
+
+
+def test_an_int8_tensors_values_are_its_codes_times_its_rows_scale():
+    import numpy as np
+
+    scope = _script_scope()
+    codes = np.array([[-127, 0, 5], [1, 2, 127]], np.int8)
+    scope["tensor_data"] = lambda model, raw, tensor: np.frombuffer(codes.tobytes(), np.uint8)
+    got = scope["int8_values"](None, None, _tensor(9, (2, 3), [0.5, 0.25]))
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, codes.astype(np.float32) * np.float32([[0.5], [0.25]]))
+
+
+def test_the_output_projection_and_the_table_match_only_the_values_written():
+    import numpy as np
+
+    match_head = _script_scope()["match_head"]
+    v = np.arange(6, dtype=np.float32).reshape(2, 3)
+    off = v.copy()
+    off[1, 2] = np.nextafter(off[1, 2], np.float32(9))
+    on_grid = {"decoder.layers.0.fc1": v + 1, "proj_out": v}
+
+    def found(head: Any, table: Any) -> dict[str, Any]:
+        return {"int8": [{"values": head}], "tables": [{"values": table}]}
+
+    assert match_head(found(v, v.copy()), on_grid) == {"head": True, "table": True}
+    assert match_head(found(off, v), on_grid) == {"head": False, "table": True}
+    assert match_head(found(v, off), on_grid) == {"head": True, "table": False}
+    assert match_head(found(v, None), on_grid) == {"head": True, "table": False}
+    assert match_head(found(v.reshape(3, 2), v), on_grid)["head"] is False
+    assert match_head(found(v, v), {"decoder.layers.0.fc1": v}) == {"head": False, "table": False}
+    two = {"int8": [{"values": v}, {"values": v}], "tables": []}
+    assert match_head(two, on_grid) == {"head": None, "table": None}
+
+
+def test_the_layout_records_counts_and_names_and_no_values():
+    import numpy as np
+
+    v = np.zeros((2, 2), np.float32)
+    found = {
+        "int4": [("a", v), ("b", v)],
+        "int8": [{"tensor": "head", "buffer": 3, "values": v}],
+        "other": [{"tensor": "x", "type": 1}],
+        "tables": [{"tensor": "t", "int8_per_row": True, "shared": True, "values": v}],
+        "convs": [{"tensor": "c1", "type": 0}, {"tensor": "c2", "type": 9}],
+        "quantized_other": [{"tensor": "pos", "type": 1}],
     }
-    assert [n for n in modules if scope["is_conv"](n)] == ["encoder.conv1", "encoder.conv2"]
+    assert _script_scope()["layout"](found) == {
+        "fc_int4_found": 2,
+        "head_int8_found": 1,
+        "not_int4_block32": [{"tensor": "x", "type": 1}],
+        "tables": [{"tensor": "t", "int8_per_row": True, "shared": True}],
+        "convs": 2,
+        "conv_other": [{"tensor": "c2", "type": 9}],
+        "quantized_other": [{"tensor": "pos", "type": 1}],
+    }
+
+
+def _flatbuffer(np: Any) -> tuple[Any, dict[str, Any]]:
+    """A model as litert-quantizer's `read_model` gives it, of the kinds of weight the int4 file
+    holds, and the values each stands for."""
+    rng = np.random.default_rng(5)
+    fc = rng.integers(-8, 8, (2, 64)).astype(np.int8)
+    fc_scales = np.array([[0.5, 0.25], [1.0, 2.0]], np.float16)
+    head = rng.integers(-127, 128, (3, 4)).astype(np.int8)
+    head_scales = [0.5, 0.25, 0.125]
+
+    def buffer(data: Any = None) -> Any:
+        return SimpleNamespace(data=None if data is None else np.frombuffer(data, np.uint8))
+
+    nibbles = (fc.reshape(-1) & 0x0F).astype(np.uint8)
+    packed = (nibbles[0::2] | (nibbles[1::2] << 4)).astype(np.uint8)
+    buffers = [
+        buffer(),  # activations
+        buffer(packed.tobytes()),
+        buffer(fc_scales.tobytes()),
+        buffer(head.tobytes()),
+        buffer(np.ones((2, 3, 1, 1), np.float32).tobytes()),  # a convolution
+        buffer(np.ones((2, 2), np.float32).tobytes()),  # a fully connected weight at float
+        buffer(np.ones((5, 2), np.float32).tobytes()),  # a position table
+        buffer(np.ones(4, np.float16).tobytes()),  # a float16 constant
+        buffer(np.ones(4, np.int8).tobytes()),  # an int8 constant
+        buffer(np.ones((2, 2), np.int8).tobytes()),  # int8 with one scale for the whole weight
+    ]
+
+    def tensor(name: str, type_: int, shape: Any, buf: int, q: Any = None) -> Any:
+        return SimpleNamespace(
+            name=name.encode(), type=type_, shape=shape, buffer=buf, quantization=q
+        )
+
+    rows = SimpleNamespace(
+        scale=head_scales, zeroPoint=[0, 0, 0], quantizedDimension=0, detailsType=0
+    )
+    blocks = SimpleNamespace(
+        scale=None, detailsType=2, details=SimpleNamespace(blockSize=32, scales=1)
+    )
+    tensors = [
+        tensor("fc", 17, (2, 64), 1, blocks),
+        tensor("fc/scales", 1, (2, 2), 2),
+        tensor("head", 9, (3, 4), 3, rows),
+        tensor("table", 9, (3, 4), 3, rows),
+        tensor("conv", 0, (2, 3, 1, 1), 4),
+        tensor("fc_float", 0, (2, 2), 5),
+        tensor("positions", 0, (5, 2), 6),
+        tensor("half", 1, (4,), 7),
+        tensor("int8_constant", 9, (4,), 8, SimpleNamespace(scale=[1.0], detailsType=0)),
+        tensor("x", 0, (1, 4), 0),
+        tensor(
+            "fc_int8_tensorwise", 9, (2, 2), 9, SimpleNamespace(**{**vars(rows), "scale": [1.0]})
+        ),
+    ]
+    op = lambda code, weight: SimpleNamespace(opcodeIndex=code, inputs=[9, weight])  # noqa: E731
+    operators = [op(0, 0), op(0, 2), op(1, 3), op(2, 4), op(0, 5), op(3, 6), op(0, 0), op(0, 10)]
+    model = SimpleNamespace(
+        buffers=buffers,
+        operatorCodes=[SimpleNamespace(builtinCode=c) for c in range(4)],
+        subgraphs=[SimpleNamespace(operators=operators, tensors=tensors)],
+    )
+    want = {
+        "fc": fc.astype(np.float32) * np.repeat(fc_scales.astype(np.float32), 32, axis=1),
+        "head": head.astype(np.float32) * np.float32(head_scales)[:, None],
+    }
+    return model, want
+
+
+def test_the_files_weights_are_read_as_the_file_holds_them(monkeypatch, tmp_path):
+    """`int4_weights` on a model litert-quantizer's reader is faked to give: each kind of weight
+    found once, a buffer two ops read counted once."""
+    import sys
+    import types
+
+    import numpy as np
+
+    from litetune import gptq_core
+
+    model, want = _flatbuffer(np)
+    tfl = types.ModuleType("litert_quantizer.utils.tfl_flatbuffer_utils")
+    tfl.read_model = lambda path: model
+    names = {0: "FULLY_CONNECTED", 1: "EMBEDDING_LOOKUP", 2: "CONV_2D", 3: "ADD"}
+    tfl.TFL_OP_CODE_TO_NAME = names
+    utils = types.ModuleType("litert_quantizer.utils")
+    utils.tfl_flatbuffer_utils = tfl
+    package = types.ModuleType("litert_quantizer")
+    package.utils = utils
+    monkeypatch.setitem(sys.modules, "litert_quantizer", package)
+    monkeypatch.setitem(sys.modules, "litert_quantizer.utils", utils)
+    monkeypatch.setitem(sys.modules, "litert_quantizer.utils.tfl_flatbuffer_utils", tfl)
+    path = tmp_path / "model.tflite"
+    path.write_bytes(b"")
+
+    found = _script_scope()["int4_weights"](str(path), gptq_core)
+    assert [n for n, _ in found["int4"]] == ["fc"]
+    np.testing.assert_array_equal(found["int4"][0][1], want["fc"])
+    assert [(h["tensor"], h["buffer"]) for h in found["int8"]] == [("head", 3)]
+    np.testing.assert_array_equal(found["int8"][0]["values"], want["head"])
+    assert found["other"] == [
+        {"tensor": "fc_float", "type": 0},
+        {"tensor": "fc_int8_tensorwise", "type": 9},
+    ]
+    assert [{k: t[k] for k in ("tensor", "int8_per_row", "shared")} for t in found["tables"]] == [
+        {"tensor": "table", "int8_per_row": True, "shared": True}
+    ]
+    np.testing.assert_array_equal(found["tables"][0]["values"], want["head"])
+    assert found["convs"] == [{"tensor": "conv", "type": 0}]
+    # The float32 position table is not named; the float16 and int8 constants are, and no
+    # weight's buffer, block-32 scales or activation is.
+    assert found["quantized_other"] == [
+        {"tensor": "half", "type": 1},
+        {"tensor": "int8_constant", "type": 9},
+    ]
+
+    # A table in a buffer of its own is not shared, and one not int8 has no values.
+    tensors = model.subgraphs[0].tensors
+    tensors[3] = SimpleNamespace(**{**vars(tensors[3]), "buffer": 6})
+    tensors[3].quantization = None
+    tensors[3].type = 0
+    found = _script_scope()["int4_weights"](str(path), gptq_core)
+    assert found["tables"] == [
+        {"tensor": "table", "int8_per_row": False, "shared": False, "values": None}
+    ]
+    assert {"tensor": "positions", "type": 0} not in found["quantized_other"]
 
 
 @pytest.mark.parametrize(("fit", "choose"), [(63, 96), (768, 7), (0, 0)])

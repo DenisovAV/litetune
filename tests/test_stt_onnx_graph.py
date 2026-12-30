@@ -75,8 +75,8 @@ def _decoder(
                 [rows, *names],
                 ["logits"],
                 domain="com.microsoft",
-                K=WIDTH,
-                N=VOCAB,
+                K=table.shape[1],
+                N=table.shape[0],
                 bits=bits,
                 block_size=32,
                 name="lm_head.MatMul",
@@ -225,6 +225,216 @@ def test_a_second_reader_of_the_table_is_refused(g):
         g["share_table"](np, model)
 
 
+# --- the output projection at int8 per row ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("k", "block"),
+    [(1, 16), (16, 16), (17, 32), (96, 128), (128, 128), (384, 512), (768, 1024), (1280, 2048)],
+)
+def test_the_heads_block_is_the_least_power_of_two_of_at_least_16_and_its_width(g, k, block):
+    assert g["head_block"](k) == block
+
+
+def test_int8_codes_are_held_to_minus_127_to_127(g):
+    import numpy as np
+
+    assert g["in_int8"](np, np.array([[-127, 0, 127]]), "w").tolist() == [[-127, 0, 127]]
+    assert g["in_int8"](np, np.zeros((0, 3)), "w").shape == (0, 3)
+    for bad in (-128, 128):
+        with pytest.raises(ValueError, match="w has integers outside int8's -127..127"):
+            g["in_int8"](np, np.array([[0, bad]]), "w")
+
+
+def test_int8_rows_are_each_rows_largest_value_over_127(g):
+    import numpy as np
+
+    w = np.array([[0.0, 2.54, -1.27], [0.0, 0.0, 0.0], [-0.5, 0.25, 0.001]], np.float32)
+    q, s = g["int8_rows"](np, w, np.float32)
+    assert s.dtype == np.float32
+    np.testing.assert_array_equal(s, [np.float32(2.54) / 127, 1, np.float32(0.5) / 127])
+    assert q.tolist() == [[0, 127, -64], [0, 0, 0], [-127, 64, 0]]
+    q16, s16 = g["int8_rows"](np, w, np.float16)
+    assert s16.dtype == np.float16
+    assert int(np.abs(q16).max()) <= 127
+    # A float16 scale under float16's least normal value is rounded by up to half its step: this
+    # one comes out below the row's largest value over 127, which then is held to -127.
+    tiny = np.array([[-1.054e-5, 0.0]], np.float32)
+    q_tiny, s_tiny = g["int8_rows"](np, tiny, np.float16)
+    assert float(s_tiny[0]) < 1.054e-5 / 127
+    assert q_tiny.tolist() == [[-127, 0]]
+
+
+def _head_written(g: Any, np: Any, table: Any) -> tuple[Any, Any, Any]:
+    """The builder's 4-bit decoder with its output projection written at the table's int8 rows."""
+    model = _decoder(np, table, "nbits", bits=4)
+    q, s = g["int8_rows"](np, table, np.float32)
+    g["write_head"](np, model, "proj_out", "lm_head", q, s, table)
+    return model, q, s
+
+
+@pytest.mark.parametrize("width", [WIDTH, 128])
+def test_the_int8_head_is_one_block_per_row_and_the_lookup_reads_its_bytes(g, width):
+    """At a width under its block the lookup's padded rows are sliced back to the width; at a
+    width of one block they are not sliced."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    table = np.random.default_rng(3).standard_normal((VOCAB, width)).astype(np.float32)
+    model, q, s = _head_written(g, np, table)
+    head = next(n for n in model.graph.node if n.op_type == "MatMulNBits")
+    inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    block = g["head_block"](width)
+    assert (g["attr"](head, "bits"), g["attr"](head, "block_size")) == (8, block)
+    assert list(head.input[1:]) == ["lm_head.MatMul.weight_Q8_rows", "lm_head.MatMul.weight_scale"]
+    codes = inits["lm_head.MatMul.weight_Q8_rows"]
+    assert codes.shape == (VOCAB, 1, block)
+    np.testing.assert_array_equal(codes[:, 0, :width].astype(np.int32) - 128, q)
+    assert (codes[:, 0, width:] == 128).all()
+    np.testing.assert_array_equal(inits["lm_head.MatMul.weight_scale"], s.reshape(-1, 1))
+    # The builder's 4-bit bytes, scales and zero points are gone.
+    assert not any(n.startswith("lm_head.MatMul.weight_zp") for n in inits)
+    assert "lm_head.MatMul.weight_Q" not in inits
+    assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)}) == 0.0
+
+    rows = q.astype(np.float32) * s[:, None]
+    before = _run(model, np.array(IDS))
+    report = g["share_table"](np, model)
+    after = _run(model, np.array(IDS))
+    assert (report["bits"], report["block_size"]) == (8, block)
+    ops = [n.op_type for n in model.graph.node]
+    assert ops.count("Slice") == (1 if width < block else 0)
+    assert TABLE not in {t.name for t in model.graph.initializer}
+    # The lookup gives the int8 projection's own rows, exactly.
+    np.testing.assert_array_equal(after[1][0], rows[IDS[0]])
+    np.testing.assert_allclose(after[0], after[1] @ rows.T, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(before[0], before[1] @ rows.T, rtol=1e-4, atol=1e-3)
+    counts = g["int4_inventory"](model)
+    assert counts["head"] == {"bits": 8, "block_size": block, "blocks": 1, "K": width}
+    assert counts["lookups"] == [{"bits": 8, "reads_head": True}]
+    assert counts["float_table"] == 0
+    assert counts["matmul"] == 0
+
+
+def test_an_int8_head_with_float16_scales_reads_back_exactly(g):
+    import numpy as np
+    from onnx import numpy_helper
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    inits = {t.name: t for t in model.graph.initializer}
+    scale = "lm_head.MatMul.weight_scale"
+    half = numpy_helper.to_array(inits[scale]).astype(np.float16)
+    inits[scale].CopyFrom(numpy_helper.from_array(half, scale))
+    q, s = g["int8_rows"](np, table, np.float32)
+    g["write_head"](np, model, "proj_out", "lm_head", q, s, table)
+    stored = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}[scale]
+    assert stored.dtype == np.float16
+    np.testing.assert_array_equal(stored, s.astype(np.float16).reshape(-1, 1))
+    assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)}) == 0.0
+    # A grid other than the one written reads back as different.
+    assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s * 2)}) > 0
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda q, s, w: (q[:, :-1], s, w), "lm_head is 64x96 in the graph, 64x95 with 64 scales"),
+        (lambda q, s, w: (q, s[:-1], w), "lm_head is 64x96 in the graph, 64x96 with 63 scales"),
+        (lambda q, s, w: (q + 1, s, w), "the output projection has integers outside int8"),
+        # The weight given for the node is not the one it holds.
+        (lambda q, s, w: (q, s, w[::-1].copy()), "the node for proj_out differs"),
+    ],
+)
+def test_a_head_grid_that_is_not_the_nodes_is_refused(g, change, message):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    q, s, w = change(*g["int8_rows"](np, table, np.float32), table)
+    with pytest.raises(ValueError, match=message):
+        g["write_head"](np, model, "proj_out", "lm_head", q, s, w)
+
+
+def test_a_head_with_no_node_of_its_prefix_is_refused(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    q, s = g["int8_rows"](np, table, np.float32)
+    with pytest.raises(ValueError, match="0 MatMulNBits nodes for proj_out \\(lm\\)"):
+        g["write_head"](np, model, "proj_out", "lm", q, s, table)
+
+
+def test_a_head_left_at_the_builders_bits_does_not_read_back(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    q, s = g["int8_rows"](np, table, np.float32)
+    with pytest.raises(ValueError, match="proj_out is not the 8-bit MatMulNBits"):
+        g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)})
+    model, q, s = _head_written(g, np, table)
+    head = next(n for n in model.graph.node if n.op_type == "MatMulNBits")
+    g["set_attr"](head, "bits", 4)
+    with pytest.raises(ValueError, match="proj_out is not the 8-bit MatMulNBits"):
+        g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)})
+
+
+def test_an_untuned_head_is_the_table_rounded_to_nearest_on_int8_rows(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    report = g["nearest_head"](np, model)
+    q, s = g["int8_rows"](np, table, np.float32)
+    assert report["rows"] == VOCAB and report["block_size"] == 128
+    assert report["moved"] == pytest.approx(g["relative"](np, q * s[:, None], table))
+    assert 0 < report["moved"] < 0.01
+    assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)}) == 0.0
+    with pytest.raises(ValueError, match="no MatMulNBits output projection"):
+        g["nearest_head"](np, _decoder(np, table, "float"))
+
+
+def test_a_float_output_projection_is_no_int8_head_in_the_inventory(g):
+    import numpy as np
+
+    counts = g["int4_inventory"](_decoder(np, _table(np), "float"))
+    assert counts["head"] is None and counts["float_matmul"] == 1
+
+
+def test_the_inventory_tells_a_lookup_of_other_bytes_and_other_dequantizes(g):
+    import numpy as np
+    from onnx import helper, numpy_helper
+
+    table = _table(np)
+    model, _, _ = _head_written(g, np, table)
+    # Before `share_table` the float table is still there and nothing looks the projection up.
+    counts = g["int4_inventory"](model)
+    assert counts["float_table"] == 1 and counts["lookups"] == []
+    g["share_table"](np, model)
+    lookup = next(n for n in model.graph.node if n.op_type == "GatherBlockQuantized")
+    model.graph.initializer.append(numpy_helper.from_array(np.zeros((2, 1, 128), np.uint8), "o"))
+    head_bytes, lookup.input[0] = lookup.input[0], "o"
+    assert g["int4_inventory"](model)["lookups"] == [{"bits": 8, "reads_head": False}]
+    # The projection's bytes with scales of another tensor's are not the projection either.
+    lookup.input[0] = head_bytes
+    reshape = next(n for n in model.graph.node if n.output[0] == lookup.input[2])
+    reshape.input[0] = "o"
+    assert g["int4_inventory"](model)["lookups"] == [{"bits": 8, "reads_head": False}]
+    model.graph.node.append(helper.make_node("DequantizeLinear", ["o", "s"], ["dq"]))
+    assert g["int4_inventory"](model)["other_dequantize"] == ["dq"]
+    # A convolution reading the dequantized weight is not a float one.
+    model.graph.node.append(helper.make_node("Conv", ["x", "dq"], ["c"]))
+    counts = g["int4_inventory"](model)
+    assert (counts["conv"], counts["conv_float"]) == (1, 0)
+    # The float16 copy `half_floats` leaves of a table counts as the table.
+    model.graph.initializer.append(
+        numpy_helper.from_array(table.astype(np.float16), TABLE + "/float16")
+    )
+    assert g["int4_inventory"](model)["float_table"] == 1
+
+
 @pytest.mark.parametrize(
     ("name", "where"),
     [
@@ -246,8 +456,6 @@ def test_a_second_reader_of_the_table_is_refused(g):
         ("encoder.layers.3.self_attn.out_proj", ("encoder", "model.layers.3.attn.o_proj")),
         ("encoder.layers.0.fc1", ("encoder", "model.layers.0.mlp.fc1")),
         ("encoder.layers.1.fc2", ("encoder", "model.layers.1.mlp.fc2")),
-        ("encoder.conv1", ("encoder", "encoder.conv1")),
-        ("encoder.conv2", ("encoder", "encoder.conv2")),
     ],
 )
 def test_each_tuned_weight_has_the_builders_name(g, name, where):
@@ -259,6 +467,9 @@ def test_each_tuned_weight_has_the_builders_name(g, name, where):
     [
         "decoder.layers.0.self_attn",
         "lm",
+        # The convolutions stay float: no grid of theirs has a node to go to.
+        "encoder.conv1",
+        "encoder.conv2",
         "encoder.conv3",
         "encoder.layers.0.self_attn",
         "encoder.layers.0.encoder_attn.k_proj",
@@ -700,12 +911,16 @@ def test_int8_folders_get_int8_attention_int4_ones_int4_and_cpu_ones_float16_sto
     import onnx
 
     script["save"](onnx, _encoder(np)[0], str(tmp_path / "encoder.onnx"))
-    script["save"](onnx, _decoder(np, _table(np), "float"), str(tmp_path / "decoder.onnx"))
+    # An int4 build's output projection is the builder's 4-bit MatMulNBits (`k_quant`).
+    head = _decoder(np, _table(np), "nbits", bits=4) if precision == "int4" else None
+    head = head if head is not None else _decoder(np, _table(np), "float")
+    script["save"](onnx, head, str(tmp_path / "decoder.onnx"))
     entry = {"path": str(tmp_path), "provider": provider, "precision": precision}
     record = script["rewrite"](np, entry, None, None, None, None)
 
     assert ("encoder_attention" in record) is (precision == "int8")
     assert ("nearest_int4" in record) is (precision == "int4")
+    assert ("nearest_head" in record) is (precision == "int4")
     assert ("int4_weights" in record) is (precision == "int4")
     assert ("float16_storage" in record) is storage
     encoder = onnx.load(str(tmp_path / "encoder.onnx"))
@@ -718,9 +933,17 @@ def test_int8_folders_get_int8_attention_int4_ones_int4_and_cpu_ones_float16_sto
     if precision == "int4":
         assert record["int4_weights"]["encoder"]["attention_int4"] == 1
         assert record["nearest_int4"]["attention"] == ["model.layers.0.attn.qkv_proj.weight"]
+        decoder = record["int4_weights"]["decoder"]
+        assert decoder["head"] == {"bits": 8, "block_size": 128, "blocks": 1, "K": WIDTH}
+        assert decoder["lookups"] == [{"bits": 8, "reads_head": True}]
+        assert decoder["float_table"] == 0
+        assert record["nearest_head"]["rows"] == VOCAB
+        assert record["nearest_head"]["block_size"] == 128
     if storage:
         assert record["float16_storage"]["float32_left"] == []
-        assert record["float16_storage"]["decoder"]["tensors"] >= 1
+        # This int4 decoder holds no float weight: its one table is the int8 projection.
+        tensors = record["float16_storage"]["decoder"]["tensors"]
+        assert tensors == 0 if precision == "int4" else tensors >= 1
 
 
 # --- the encoder at int4 --------------------------------------------------------------------------
@@ -893,16 +1116,12 @@ def _whisper_encoder(np: Any, ck: dict[str, Any], dtype: Any = None) -> Any:
     )
 
 
-def _conv_grid(np: Any, w: Any) -> tuple[Any, Any]:
-    s = (np.abs(w.reshape(w.shape[0], -1)).max(-1) / 7).astype(np.float32)
-    return np.clip(np.rint(w / s[:, None, None]), -8, 7).astype(np.int32), s
-
-
 def _tuned(np: Any, ck: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """What `tuned_grids` gives for `ck`: the first two LayerNorms folded into q, k, v and fc1
-    (every q, k and v given a bias), each weight on its int4 grid, and tuned biases."""
-    w = {n: v.copy() for n, v in ck["weights"].items()}
-    b = {n: v.copy() for n, v in ck["biases"].items()}
+    (every q, k and v given a bias), each fully connected weight on its int4 grid, and tuned
+    biases; the convolutions, which stay float, have neither."""
+    w = {n: v.copy() for n, v in ck["weights"].items() if v.ndim == 2}
+    b = {n: v.copy() for n, v in ck["biases"].items() if n in w}
     for norm, targets in (
         (NORMS[0], [SELF + p for p in ("q_proj", "k_proj", "v_proj")]),
         (NORMS[1], ["encoder.layers.0.fc1"]),
@@ -911,15 +1130,16 @@ def _tuned(np: Any, ck: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]
         for name in targets:
             b[name] = b.get(name, np.zeros(D, np.float32)) + w[name] @ beta
             w[name] = w[name] * gamma[None, :]
-    grids = {n: _conv_grid(np, v) if v.ndim == 3 else _grid(np, None, v) for n, v in w.items()}
+    grids = {n: _grid(np, None, v) for n, v in w.items()}
     return grids, {n: (v + 0.01).astype(np.float32) for n, v in b.items()}
 
 
-def _values(np: Any, grids: dict[str, Any]) -> dict[str, Any]:
-    out = {}
+def _values(np: Any, grids: dict[str, Any], ck: dict[str, Any]) -> dict[str, Any]:
+    """The weights the graph computes with: the grids' values, and the checkpoint's own float
+    weights for the rest (the convolutions)."""
+    out = dict(ck["weights"])
     for n, (q, s) in grids.items():
-        q = np.asarray(q, np.float32)
-        out[n] = q * s[:, None, None] if q.ndim == 3 else q * np.repeat(s, 32, axis=1)
+        out[n] = np.asarray(q, np.float32) * np.repeat(s, 32, axis=1)
     return out
 
 
@@ -983,7 +1203,7 @@ def _write(np: Any, g: Any, enc: Any, grids: Any, biases: Any, ck: Any, **kw: An
     return g["write_int4"](np, models, grids, biases, ck["weights"], 0, kw.get("layers", 1))
 
 
-def test_a_tuned_encoder_is_int4_throughout_and_computes_its_grids(g):
+def test_a_tuned_encoder_has_its_linears_int4_and_its_convolutions_float(g):
     import numpy as np
     import onnx
     from onnx import numpy_helper
@@ -998,7 +1218,7 @@ def test_a_tuned_encoder_is_int4_throughout_and_computes_its_grids(g):
     norms = {n: (np.ones(D), np.zeros(D)) for n in NORMS[:2]}
     norms[NORMS[2]] = ck["norms"][NORMS[2]]
     audio = _audio(np)
-    want = _reference(np, audio, _values(np, grids), biases, norms)
+    want = _reference(np, audio, _values(np, grids, ck), {**ck["biases"], **biases}, norms)
     got = _session_out(enc, audio)
     for a, b in zip(got, want, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
@@ -1016,14 +1236,17 @@ def test_a_tuned_encoder_is_int4_throughout_and_computes_its_grids(g):
     np.testing.assert_array_equal(
         values[QKV_B], np.concatenate([biases[SELF + p] for p in ("q_proj", "k_proj", "v_proj")])
     )
-    for weight in (QKV_W, "encoder.conv1.weight", "encoder.conv2.weight"):
-        assert weight not in inits
-        assert inits[weight + "/int4"].data_type == onnx.TensorProto.INT4
-        assert inits[weight + "/scale"].data_type == onnx.TensorProto.FLOAT
+    assert QKV_W not in inits
+    assert inits[QKV_W + "/int4"].data_type == onnx.TensorProto.INT4
+    assert inits[QKV_W + "/scale"].data_type == onnx.TensorProto.FLOAT
+    # The convolutions and their biases are the checkpoint's, float.
+    for conv in ("encoder.conv1", "encoder.conv2"):
+        assert inits[conv + ".weight"].data_type == onnx.TensorProto.FLOAT
+        np.testing.assert_array_equal(values[conv + ".weight"], ck["weights"][conv])
+        np.testing.assert_array_equal(values[conv + ".bias"], ck["biases"][conv])
     dq = {n.output[0]: n for n in enc.graph.node if n.op_type == "DequantizeLinear"}
+    assert list(dq) == [QKV_W]
     assert (g["attr"](dq[QKV_W], "block_size"), g["attr"](dq[QKV_W], "axis")) == (32, 0)
-    assert g["attr"](dq["encoder.conv1.weight"], "block_size") is None
-    assert g["attr"](dq["encoder.conv1.weight"], "axis") == 0
     assert max(o.version for o in enc.opset_import if o.domain in ("", "ai.onnx")) >= 21
     assert g["read_back"](np, {"encoder": enc}, grids) == 0.0
     assert g["int4_inventory"](enc) == {
@@ -1032,13 +1255,17 @@ def test_a_tuned_encoder_is_int4_throughout_and_computes_its_grids(g):
         "attention": 1,
         "attention_int4": 1,
         "conv": 2,
-        "conv_int4": 2,
+        "conv_float": 2,
         "float_matmul": 0,
+        "float_table": 0,
+        "head": None,
+        "lookups": [],
+        "other_dequantize": [],
     }
     assert not any(n.endswith("weight_zp") for n in inits)
 
 
-@pytest.mark.parametrize("name", [SELF + "q_proj", SELF + "v_proj", "encoder.conv2"])
+@pytest.mark.parametrize("name", [SELF + "q_proj", SELF + "v_proj", "encoder.layers.0.fc2"])
 def test_a_grid_the_encoder_does_not_hold_reads_back_by_as_much_as_it_differs(g, name):
     import numpy as np
 
@@ -1048,15 +1275,13 @@ def test_a_grid_the_encoder_does_not_hold_reads_back_by_as_much_as_it_differs(g,
     _write(np, g, enc, grids, biases, ck)
     q, s = grids[name]
     moved = {**grids, name: (q, s * 1.5)}
-    values = np.asarray(q, np.float64) * (
-        s[:, None, None] if q.ndim == 3 else np.repeat(s, 32, axis=1)
-    )
+    values = np.asarray(q, np.float64) * np.repeat(s, 32, axis=1)
     assert g["read_back"](np, {"encoder": enc}, moved) == pytest.approx(
         float(np.abs(values * 0.5).max()), rel=1e-5
     )
-    # The grid of another part of the packed weight, or another convolution, is not this one.
+    # The grid of another part of the packed weight, or another weight, is not this one.
     other = {SELF + "q_proj": SELF + "k_proj", SELF + "v_proj": SELF + "k_proj"}.get(
-        name, "encoder.conv1"
+        name, "encoder.layers.0.fc1"
     )
     if grids[other][0].shape == q.shape:
         assert g["read_back"](np, {"encoder": enc}, {name: grids[other]}) > 0
@@ -1071,9 +1296,10 @@ def test_a_float16_encoder_keeps_float16_scales_and_reads_back_exactly(g):
     grids, biases = _tuned(np, ck)
     _write(np, g, enc, grids, biases, ck)
     inits = {t.name: numpy_helper.to_array(t) for t in enc.graph.initializer}
-    for weight in (QKV_W, "encoder.conv1.weight", "encoder.conv2.weight"):
-        assert inits[weight + "/scale"].dtype == np.float16
+    assert inits[QKV_W + "/scale"].dtype == np.float16
     assert inits[QKV_B].dtype == np.float16
+    for conv in ("encoder.conv1.weight", "encoder.conv2.weight"):
+        assert inits[conv].dtype == np.float16
     assert g["read_back"](np, {"encoder": enc}, grids) == 0.0
 
 
@@ -1117,10 +1343,13 @@ def _scales(name: str) -> Any:
     return change
 
 
-def _conv_scales(name: str) -> Any:
+def _conv_grid(name: str) -> Any:
+    """A grid for a convolution, as the all-int4 file had: one scale per output channel."""
+
     def change(np: Any, enc: Any, ck: Any, grids: Any, biases: Any) -> None:
-        q, s = grids[name]
-        grids[name] = (q, s[:32])
+        w = ck["weights"][name]
+        s = (np.abs(w.reshape(w.shape[0], -1)).max(-1) / 7).astype(np.float32)
+        grids[name] = (np.clip(np.rint(w / s[:, None, None]), -8, 7).astype(np.int32), s)
 
     return change
 
@@ -1198,7 +1427,6 @@ def _no_init(name: str) -> Any:
             "the node for encoder.layers.0.self_attn.k_proj differs",
             _swap(SELF + "k_proj", SELF + "v_proj"),
         ),
-        ("the node for encoder.conv2 differs from its weight", _negate("encoder.conv2")),
         ("the node for encoder.layers.0.fc2 differs", _negate("encoder.layers.0.fc2")),
         ("the node for encoder.layers.0.self_attn.q_proj differs", _negate(SELF + "q_proj")),
         (
@@ -1214,32 +1442,19 @@ def _no_init(name: str) -> Any:
             "encoder.layers.0.self_attn.k_proj's grid \\[64, 64\\] with scales \\[64, 1\\]",
             _scales(SELF + "k_proj"),
         ),
-        (
-            "encoder.conv1.weight is \\[64, 8, 3\\] in the graph, \\[63, 8, 3\\] with 63 scales",
-            _resize("encoder.conv1", 0),
-        ),
-        (
-            "encoder.conv1.weight is \\[64, 8, 3\\] in the graph, \\[64, 7, 3\\] with 64 scales",
-            _resize("encoder.conv1", 1),
-        ),
-        (
-            "encoder.conv1.weight is \\[64, 8, 3\\] in the graph, \\[64, 8, 3\\] with 32 scales",
-            _conv_scales("encoder.conv1"),
-        ),
+        # A convolution's grid or bias has no node: the convolutions stay float.
+        ("no builder name for encoder.conv1", _conv_grid("encoder.conv1")),
+        ("no builder name for encoder.conv2", _bias("encoder.conv2", 64)),
         (
             "the attention weight model.layers.0.attn.qkv_proj.weight is not a float initializer",
             _rename(QKV_W, "raw"),
-        ),
-        (
-            "the convolution weight encoder.conv2.weight is not a float initializer",
-            _rename("encoder.conv2.weight", "raw"),
         ),
         (
             "2 Attention nodes read model.layers.0.attn.qkv_proj.weight",
             _second_reader("Attention", QKV_W),
         ),
         ("integers outside int4's -8..7", _codes(SELF + "q_proj", 8)),
-        ("integers outside int4's -8..7", _codes("encoder.conv1", -9)),
+        ("integers outside int4's -8..7", _codes(SELF + "v_proj", -9)),
         ("integers outside int4's -8..7", _codes("encoder.layers.0.fc2", 8)),
         (
             "the packed bias model.layers.0.attn.qkv_proj.bias is \\[192\\], where "
@@ -1247,15 +1462,19 @@ def _no_init(name: str) -> Any:
             _bias(SELF + "k_proj", 32),
         ),
         (
-            "the bias encoder.conv1.bias is \\[64\\], encoder.conv1's \\[32\\]",
-            _bias("encoder.conv1", 32),
+            "the bias model.layers.0.mlp.fc1.Add.bias is \\[128\\], encoder.layers.0.fc1's "
+            "\\[32\\]",
+            _bias("encoder.layers.0.fc1", 32),
         ),
         (
             "no bias model.layers.0.attn.qkv_proj.bias in encoder for "
             "encoder.layers.0.self_attn.k_proj",
             _no_init(QKV_B),
         ),
-        ("no bias encoder.conv2.bias in encoder", _no_init("encoder.conv2.bias")),
+        (
+            "no bias model.layers.0.mlp.fc2.Add.bias in encoder",
+            _no_init("model.layers.0.mlp.fc2.Add.bias"),
+        ),
         (
             "no model.layers.0.post_attention_layernorm.bias in the encoder",
             _no_init(NORMS[1] + ".bias"),
@@ -1315,19 +1534,17 @@ def test_a_written_weight_read_back_otherwise_than_written_is_refused(g):
     with pytest.raises(ValueError, match="has a zero point"):
         g["read_back"](np, {"encoder": enc}, grids)
     enc = written()
-    g["set_attr"](_dq_of(enc, "encoder.conv1.weight"), "axis", 1)
+    g["set_attr"](_dq_of(enc, QKV_W), "axis", 1)
     with pytest.raises(ValueError, match="along axis 1, not 0"):
         g["read_back"](np, {"encoder": enc}, grids)
     enc = written()
-    _dq_of(enc, "encoder.conv1.weight").output[0] = "elsewhere"
-    with pytest.raises(ValueError, match="encoder.conv1.weight is not given by a Dequantize"):
+    _dq_of(enc, QKV_W).output[0] = "elsewhere"
+    with pytest.raises(ValueError, match="qkv_proj.weight is not given by a Dequantize"):
         g["read_back"](np, {"encoder": enc}, grids)
     enc = written()
-    q, s = grids["encoder.conv1"]
-    with pytest.raises(
-        ValueError, match="reads back as \\[64, 8, 3\\], its grid is \\[64, 8, 2\\]"
-    ):
-        g["read_back"](np, {"encoder": enc}, {"encoder.conv1": (q[:, :, :2], s)})
+    q, s = grids[SELF + "q_proj"]
+    with pytest.raises(ValueError, match="reads back as \\[64, 64\\], its grid is \\[64, 32\\]"):
+        g["read_back"](np, {"encoder": enc}, {SELF + "q_proj": (q[:, :32], s[:, :1])})
 
 
 def test_a_dequantize_of_int8_is_not_int4(g):
@@ -1362,8 +1579,8 @@ def test_int4_codes_are_stored_two_to_a_byte_as_onnx_reads_them(g):
 
 def _nearest_values(np: Any, ck: dict[str, Any], enc: Any, g: Any) -> dict[str, Any]:
     """The weights the builder's encoder computes after `nearest_int4`, worked out here: its
-    MatMulNBits' own, and the attention weights and convolutions on int4, the scale each block's
-    or channel's largest value over 7."""
+    MatMulNBits' own, the attention weights on int4, the scale each block's largest value over
+    7, and the convolutions the checkpoint's own."""
     inits = g["graph_inits"](enc.graph)
     out = {}
     for node in enc.graph.node:
@@ -1382,11 +1599,11 @@ def _nearest_values(np: Any, ck: dict[str, Any], enc: Any, g: Any) -> dict[str, 
         q = np.clip(np.rint(x.reshape(-1, 32, x.shape[1]) / s[:, None, :]), -8, 7)
         out[SELF + p] = (q * s[:, None, :]).reshape(x.shape).T
     for c in ("encoder.conv1", "encoder.conv2"):
-        out[c] = _values(np, {c: _conv_grid(np, w[c])})[c]
+        out[c] = w[c]
     return out
 
 
-def test_an_untuned_encoder_is_rounded_to_nearest_on_int4(g):
+def test_an_untuned_encoder_has_its_attention_rounded_to_nearest_and_its_convolutions_float(g):
     import numpy as np
     import onnx
 
@@ -1396,46 +1613,41 @@ def test_an_untuned_encoder_is_rounded_to_nearest_on_int4(g):
     report = g["nearest_int4"](np, enc)
 
     assert report["attention"] == [QKV_W]
-    assert sorted(report["conv"]) == ["encoder.conv1.weight", "encoder.conv2.weight"]
+    assert set(report) == {"attention", "max_moved"}
     biases = {**ck["biases"], SELF + "k_proj": np.zeros(D, np.float32)}
     audio = _audio(np)
     want = _reference(np, audio, want_w, biases, ck["norms"])
     for a, b in zip(_session_out(enc, audio), want, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
     inits = {t.name: t for t in enc.graph.initializer}
-    for weight in (QKV_W, "encoder.conv1.weight", "encoder.conv2.weight"):
-        assert weight not in inits
-        assert inits[weight + "/int4"].data_type == onnx.TensorProto.INT4
-    # The largest a weight moved, by `relative`: the convolutions', channelwise.
-    moved = max(
-        g["relative"](np, want_w[n], ck["weights"][n]) for n in ("encoder.conv1", "encoder.conv2")
-    )
+    assert QKV_W not in inits
+    assert inits[QKV_W + "/int4"].data_type == onnx.TensorProto.INT4
+    for conv in ("encoder.conv1.weight", "encoder.conv2.weight"):
+        assert inits[conv].data_type == onnx.TensorProto.FLOAT
     qkv = np.concatenate([want_w[SELF + p] for p in ("q_proj", "k_proj", "v_proj")]).T
     packed = np.concatenate([ck["weights"][SELF + p] for p in ("q_proj", "k_proj", "v_proj")]).T
-    moved = max(moved, g["relative"](np, qkv, packed))
-    assert report["max_moved"] == pytest.approx(moved, rel=1e-5)
+    assert report["max_moved"] == pytest.approx(g["relative"](np, qkv, packed), rel=1e-5)
     assert max(o.version for o in enc.opset_import if o.domain in ("", "ai.onnx")) >= 21
     counts = g["int4_inventory"](enc)
     assert counts["attention_int4"] == counts["attention"] == 1
-    assert counts["conv_int4"] == counts["conv"] == 2
-    # Again: everything is int4 already, and nothing is written twice.
+    assert counts["conv_float"] == counts["conv"] == 2
+    assert counts["other_dequantize"] == []
+    # Again: the attention weight is int4 already, and nothing is written twice.
     again = g["nearest_int4"](np, enc)
-    assert again == {"attention": [], "conv": [], "max_moved": 0.0}
+    assert again == {"attention": [], "max_moved": 0.0}
     np.testing.assert_array_equal(_session_out(enc, audio)[0], _session_out(enc, audio)[0])
 
 
-def test_a_block_or_channel_of_zeros_is_rounded_to_zeros(g):
+def test_a_block_of_zeros_is_rounded_to_zeros(g):
     import numpy as np
     from onnx import numpy_helper
 
     ck = _checkpoint(np)
     ck["weights"][SELF + "q_proj"][:, :32] = 0
-    ck["weights"]["encoder.conv1"][3] = 0
     enc = _whisper_encoder(np, ck)
     g["nearest_int4"](np, enc)
     inits = {t.name: numpy_helper.to_array(t) for t in enc.graph.initializer}
     assert (inits[QKV_W + "/scale"][0, :D] == 1).all()
-    assert inits["encoder.conv1.weight/scale"][3] == 1
     assert (inits[QKV_W + "/int4"].astype(np.int32)[:32, :D] == 0).all()
     assert np.isfinite(inits[QKV_W + "/scale"]).all()
 
@@ -1468,7 +1680,7 @@ def test_a_float16_untuned_encoder_keeps_float16_scales(g):
     g["nearest_int4"](np, enc)
     inits = {t.name: numpy_helper.to_array(t) for t in enc.graph.initializer}
     assert inits[QKV_W + "/scale"].dtype == np.float16
-    assert inits["encoder.conv2.weight/scale"].dtype == np.float16
+    assert inits["encoder.conv2.weight"].dtype == np.float16
     back, _ = g["dequantized_int4"](np, enc.graph, g["graph_inits"](enc.graph), QKV_W)
     assert back.shape == (D, 3 * D)
 
@@ -1480,10 +1692,6 @@ def test_a_float16_untuned_encoder_keeps_float16_scales(g):
             lambda np, enc: _rename(QKV_W, "raw")(np, enc, None, None, None),
             "the attention weight model.layers.0.attn.qkv_proj.weight is neither an initializer "
             "nor int4",
-        ),
-        (
-            lambda np, enc: _rename("encoder.conv1.weight", "raw")(np, enc, None, None, None),
-            "the conv weight encoder.conv1.weight is neither an initializer nor int4",
         ),
     ],
 )
@@ -1505,6 +1713,7 @@ def test_an_untuned_weight_off_its_shape_is_refused(g):
             g["nearest_int4"](np, model)
     from onnx import helper, numpy_helper
 
+    # A convolution is not rounded, whatever its weight.
     flat = helper.make_graph(
         [helper.make_node("Conv", ["x", "w"], ["y"])],
         "conv",
@@ -1512,10 +1721,9 @@ def test_an_untuned_weight_off_its_shape_is_refused(g):
         [],
         [numpy_helper.from_array(np.ones((4, 4), np.float32), "w")],
     )
-    with pytest.raises(
-        ValueError, match="the convolution weight w is \\[4, 4\\], not \\[O, C, K\\]"
-    ):
-        g["nearest_int4"](np, helper.make_model(flat))
+    model = helper.make_model(flat)
+    assert g["nearest_int4"](np, model) == {"attention": [], "max_moved": 0.0}
+    assert [t.name for t in model.graph.initializer] == ["w"]
 
 
 def test_a_graph_with_nothing_to_round_keeps_its_opset(g):
@@ -1524,11 +1732,13 @@ def test_a_graph_with_nothing_to_round_keeps_its_opset(g):
 
     graph = helper.make_graph([helper.make_node("Relu", ["x"], ["y"])], "relu", [], [])
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
-    assert g["nearest_int4"](np, model) == {"attention": [], "conv": [], "max_moved": 0.0}
+    assert g["nearest_int4"](np, model) == {"attention": [], "max_moved": 0.0}
     assert [(o.domain, o.version) for o in model.opset_import] == [("", 17)]
 
 
-@pytest.mark.parametrize("names", [("encoder.conv1",), (SELF + "out_proj",)])
+@pytest.mark.parametrize(
+    "names", [(SELF + "q_proj", SELF + "k_proj", SELF + "v_proj"), (SELF + "out_proj",)]
+)
 def test_an_encoder_given_only_some_grids_gets_the_opset_its_dequantizes_need(g, names):
     import numpy as np
 
@@ -1538,7 +1748,7 @@ def test_an_encoder_given_only_some_grids_gets_the_opset_its_dequantizes_need(g,
     _write(np, g, enc, {n: grids[n] for n in names}, {}, ck)
     version = max(o.version for o in enc.opset_import if o.domain in ("", "ai.onnx"))
     # A DequantizeLinear of int4 is opset 21's; a MatMulNBits written alone needs none.
-    assert version == (21 if names[0] in g["CONVS"] else 17)
+    assert version == (21 if len(names) == 3 else 17)
 
 
 def test_the_int4_weights_stay_out_of_float16_storage(g):
@@ -1571,8 +1781,12 @@ def test_the_inventory_counts_what_is_not_int4(g):
         "attention": 1,
         "attention_int4": 0,
         "conv": 2,
-        "conv_int4": 0,
+        "conv_float": 2,
         "float_matmul": 0,
+        "float_table": 0,
+        "head": None,
+        "lookups": [],
+        "other_dequantize": [],
     }
     # An 8-bit MatMulNBits, an int8 attention weight, and float MatMul weights read from an
     # initializer, through a Cast or not, are counted as what they are.
@@ -1607,7 +1821,7 @@ def test_the_inventory_counts_what_is_not_int4(g):
 # --- a whole int4 folder, through the script ---------------------------------------------------
 
 
-def test_a_tuned_cpu_int4_folder_is_int4_throughout_and_runs_as_its_grids(script, tmp_path):
+def test_a_tuned_cpu_int4_folder_holds_the_rules_layout_and_runs_as_its_grids(script, tmp_path):
     """The script's `rewrite` on the builder's int4 encoder and decoder, saved with their data
     beside them, then loaded from the folder in onnxruntime."""
     import numpy as np
@@ -1617,7 +1831,7 @@ def test_a_tuned_cpu_int4_folder_is_int4_throughout_and_runs_as_its_grids(script
     ck = _checkpoint(np)
     grids, biases = _tuned(np, ck)
     table = _table(np)
-    grids["proj_out"] = _grid(np, None, table)
+    grids["proj_out"] = script["int8_rows"](np, table, np.float32)
     floats = {**ck["weights"], "proj_out": table}
     script["save"](onnx, _whisper_encoder(np, ck), str(tmp_path / "encoder.onnx"))
     script["save"](onnx, _decoder(np, table, "nbits", bits=4), str(tmp_path / "decoder.onnx"))
@@ -1627,8 +1841,11 @@ def test_a_tuned_cpu_int4_folder_is_int4_throughout_and_runs_as_its_grids(script
     assert record["int4"]["read_back_max_abs"] == 0.0
     assert sorted(record["int4"]["written"]) == sorted(grids)
     assert record["int4_weights"]["encoder"]["attention_int4"] == 1
-    assert record["int4_weights"]["encoder"]["conv_int4"] == 2
-    assert record["int4_weights"]["decoder"]["matmul_int4"] == 1
+    assert record["int4_weights"]["encoder"]["conv_float"] == 2
+    # The decoder's one MatMulNBits is the output projection, at 8 bits and read by the lookup.
+    assert record["int4_weights"]["decoder"]["matmul_int4"] == 0
+    assert record["int4_weights"]["decoder"]["head"]["bits"] == 8
+    assert record["int4_weights"]["decoder"]["lookups"] == [{"bits": 8, "reads_head": True}]
     assert record["float16_storage"]["float32_left"] == []
     assert "encoder_attention" not in record and "nearest_int4" not in record
     session = ort.InferenceSession(
@@ -1638,7 +1855,11 @@ def test_a_tuned_cpu_int4_folder_is_int4_throughout_and_runs_as_its_grids(script
     got = session.run(["hidden_states", "cross_k"], {"audio_features": audio})
     norms = {n: (np.ones(D), np.zeros(D)) for n in NORMS[:2]}
     norms[NORMS[2]] = ck["norms"][NORMS[2]]
-    want = _reference(np, audio, _values(np, grids), biases, norms)
+    values = _values(np, {n: grid for n, grid in grids.items() if n != "proj_out"}, ck)
+    # The convolutions stay float and, on the CPU, are stored at float16 (`half_floats`).
+    for conv in ("encoder.conv1", "encoder.conv2"):
+        values[conv] = values[conv].astype(np.float16).astype(np.float32)
+    want = _reference(np, audio, values, {**ck["biases"], **biases}, norms)
     # The last LayerNorm's scale and shift are stored at float16 (`half_floats`) only when they
     # are large enough; at this width they are not, so the graph computes the grids exactly.
     for a, b in zip(got, want, strict=True):

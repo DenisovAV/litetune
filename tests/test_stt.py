@@ -598,12 +598,10 @@ SIGNATURES = {
 }
 
 
-SHARED_TABLE: dict[str, Any] = {"tensor": "embed", "int4_block32": True, "shared": True}
-CONVS: dict[str, Any] = {
-    "paired": ["encoder.conv1", "encoder.conv2"],
-    "absent": [],
-    "unpaired": [],
-}
+SHARED_TABLE: dict[str, Any] = {"tensor": "embed", "int8_per_row": True, "shared": True}
+# The script's read-back of the int8 output projection and the table against its grid
+# (`match_head`): both exactly its values.
+HEAD_SAME: dict[str, Any] = {"head": True, "table": True}
 TUNED: dict[str, Any] = {"tuned": True, "kl_before": 0.02, "kl_kept": 0.015, "step_kept": 400}
 TRAINED: dict[str, Any] = {"trained": True, "kl_before": 0.05, "kl_kept": 0.0125, "step_kept": 700}
 
@@ -639,7 +637,7 @@ def container_report(precision: str, **change: Any) -> dict[str, Any]:
 def exported(
     match: dict[str, Any] | None = None,
     fp32_diff: float = 1e-5,
-    fc_found: int = 65,
+    fc_found: int = 64,
     fp16_table: str = "float32",
     tables: list[dict[str, Any]] | None = None,
     tuning: dict[str, Any] | None = None,
@@ -674,25 +672,23 @@ def exported(
             result["int4"] = {
                 "method": "qat" if trained else "round_to_nearest",
                 "clips": len(spec["calibration"]),
-                # Whisper tiny: 24 encoder and 40 decoder fully connected weights and the output
-                # projection at int4, its weight the embedding table, and two convolutions.
-                "fc_expected": 65,
+                # Whisper tiny: 24 encoder and 40 decoder fully connected weights at int4, the
+                # output projection at int8 in the embedding table's buffer, two convolutions
+                # and every other constant float32.
+                "fc_expected": 64,
                 "fc_int4_found": fc_found,
-                "conv_expected": 2,
-                "conv_int4_found": 2,
+                "head_expected": 1,
+                "head_int8_found": 1,
+                "not_int4_block32": [],
+                "convs": 2,
                 "conv_other": [],
+                "quantized_other": [],
                 "match": match
                 if match is not None
-                else {
-                    "pairs": 65,
-                    "unmatched": [],
-                    "absent": [],
-                    "not_int4_block32": [],
-                    "convs": CONVS,
-                },
-                "tables": tables
-                if tables is not None
-                else [{"tensor": "embed", "int4_block32": True, "shared": True}],
+                else {"pairs": 64, "unmatched": [], "absent": [], "head": HEAD_SAME}
+                if trained
+                else {},
+                "tables": tables if tables is not None else [SHARED_TABLE],
             }
             if trained:
                 result["int4"]["qat"] = TRAINED
@@ -756,7 +752,9 @@ def test_int4_is_trained_on_the_split_tune_recorded(toolchain, tmp_path):
 def test_int4_weights_that_are_not_the_scripts_fail(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
-    toolchain.answer = exported(match={"pairs": 64, "unmatched": ["proj_out"], "absent": []})
+    toolchain.answer = exported(
+        match={"pairs": 63, "unmatched": ["decoder.layers.0.fc1"], "absent": [], "head": HEAD_SAME}
+    )
     result = stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
@@ -824,25 +822,34 @@ def test_the_app_mask_is_causal_and_masks_padding():
 
 
 ONNX_TUNED_WEIGHTS = 21
-# What an int4 folder's saved graphs hold (`int4_inventory`): every weight int4.
-ONNX_INT4_WEIGHTS = {
+# What an int4 folder's saved graphs hold (`int4_inventory`): every linear weight int4, the
+# output projection int8 per row and read by the token lookup, the convolutions float.
+ONNX_INT4_WEIGHTS: dict[str, dict[str, Any]] = {
     "encoder": {
         "matmul": 20,
         "matmul_int4": 20,
         "attention": 4,
         "attention_int4": 4,
         "conv": 2,
-        "conv_int4": 2,
+        "conv_float": 2,
         "float_matmul": 0,
+        "float_table": 0,
+        "head": None,
+        "lookups": [],
+        "other_dequantize": [],
     },
     "decoder": {
-        "matmul": 25,
-        "matmul_int4": 25,
+        "matmul": 24,
+        "matmul_int4": 24,
         "attention": 0,
         "attention_int4": 0,
         "conv": 0,
-        "conv_int4": 0,
+        "conv_float": 0,
         "float_matmul": 0,
+        "float_table": 0,
+        "head": {"bits": 8, "block_size": 512, "blocks": 1, "K": 384},
+        "lookups": [{"bits": 8, "reads_head": True}],
+        "other_dequantize": [],
     },
 }
 
@@ -881,7 +888,15 @@ def built(
                     "table": {
                         "kind": "quantized" if quantized else "float",
                         "table_bytes": 1_000_000,
-                        **({"bits": 8, "block_size": 32, "moved": 0.006} if quantized else {}),
+                        **(
+                            {
+                                "bits": 8,
+                                "block_size": 512 if v["precision"] == "int4" else 32,
+                                "moved": 0.006,
+                            }
+                            if quantized
+                            else {}
+                        ),
                     },
                 }
                 if v["precision"] == "int8":
@@ -909,7 +924,7 @@ def built(
                     }
                 if tuned and v["precision"] == "int4":
                     rewrites[v["name"]]["int4"] = {
-                        "written": [f"w{i}" for i in range(ONNX_TUNED_WEIGHTS)],
+                        "written": [f"w{i}" for i in range(ONNX_TUNED_WEIGHTS - 1)] + ["proj_out"],
                         "read_back_max_abs": 0.0,
                     }
             builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
@@ -1544,11 +1559,11 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
             {
                 "method": "qat",
                 "clips": 4,
-                "match": {"pairs": 65, "convs": CONVS},
-                "fc_expected": 65,
-                "fc_int4_found": 65,
-                "conv_expected": 2,
-                "conv_int4_found": 2,
+                "match": {"pairs": 64, "head": HEAD_SAME},
+                "fc_expected": 64,
+                "fc_int4_found": 64,
+                "head_expected": 1,
+                "head_int8_found": 1,
                 "tables": [SHARED_TABLE],
                 "qat": TRAINED,
                 "tuning": TUNED,
@@ -1765,18 +1780,17 @@ def int4_info(method: str = "qat", **kw: Any) -> dict[str, Any]:
     info: dict[str, Any] = {
         "method": method,
         "clips": 4,
-        "match": {
-            "pairs": 65,
-            "unmatched": [],
-            "absent": [],
-            "not_int4_block32": [],
-            "convs": CONVS,
-        },
-        "fc_expected": 65,
-        "fc_int4_found": 65,
-        "conv_expected": 2,
-        "conv_int4_found": 2,
+        "match": {"pairs": 64, "unmatched": [], "absent": [], "head": HEAD_SAME}
+        if method == "qat"
+        else {},
+        "fc_expected": 64,
+        "fc_int4_found": 64,
+        "head_expected": 1,
+        "head_int8_found": 1,
+        "not_int4_block32": [],
+        "convs": 2,
         "conv_other": [],
+        "quantized_other": [],
         "tables": [SHARED_TABLE],
     }
     if method == "qat":
@@ -1786,62 +1800,99 @@ def int4_info(method: str = "qat", **kw: Any) -> dict[str, Any]:
     return info
 
 
-@pytest.mark.parametrize("key", ["unmatched", "absent", "not_int4_block32"])
+@pytest.mark.parametrize("key", ["unmatched", "absent"])
 def test_each_int4_mismatch_fails(key):
-    info = int4_info(match={"pairs": 65, "convs": CONVS, key: ["decoder.layers.0.fc1"]})
-    check = stt_litert._int4_check(info)
+    match = {"pairs": 64, "head": HEAD_SAME, key: ["decoder.layers.0.fc1"]}
+    check = stt_litert._int4_check(int4_info(match=match))
     assert check.outcome is Outcome.FAILED and key in check.detail
 
 
 @pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
-@pytest.mark.parametrize("found", [41, 64, None])
+def test_an_int4_file_with_a_fully_connected_weight_held_otherwise_fails(method):
+    other = [{"tensor": "decoder.fc1", "type": 9}]
+    check = stt_litert._int4_check(int4_info(method, not_int4_block32=other))
+    assert check.outcome is Outcome.FAILED
+    assert "neither int4 block-32 nor the int8 output projection" in check.detail
+    assert "decoder.fc1" in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+@pytest.mark.parametrize("found", [41, 63, 65, None])
 def test_an_int4_file_with_a_fully_connected_weight_not_int4_fails(method, found):
     info = int4_info(method, fc_int4_found=found)
     if found is None:
         del info["fc_int4_found"]
     check = stt_litert._int4_check(info)
     assert check.outcome is Outcome.FAILED
-    assert f"{found} int4 block-32 fully connected weights in the file where the model has 65" in (
+    assert f"{found} int4 block-32 fully connected weights in the file where the model has 64" in (
         check.detail
     )
 
 
 @pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
 @pytest.mark.parametrize(
-    "change",
+    ("change", "said"),
     [
-        {"conv_int4_found": 0, "conv_other": [{"tensor": "conv1", "type": 9}]},
-        {"conv_other": [{"tensor": "conv3", "type": 9}]},
-        {"conv_int4_found": 1},
-        {"conv_expected": None},
+        (
+            {"head_int8_found": 0},
+            "0 int8 per-row output projections in the file where the model has 1",
+        ),
+        (
+            {"head_int8_found": 2},
+            "2 int8 per-row output projections in the file where the model has 1",
+        ),
+        ({"head_expected": None}, "where the model has None"),
     ],
 )
-def test_an_int4_file_with_a_convolution_not_int4_fails(method, change):
+def test_an_int4_file_without_one_int8_output_projection_fails(method, change, said):
     check = stt_litert._int4_check(int4_info(method, **change))
     assert check.outcome is Outcome.FAILED
-    assert "convolutions" in check.detail
-
-
-@pytest.mark.parametrize(
-    "convs",
-    [
-        {"paired": ["encoder.conv1"], "absent": ["encoder.conv2"], "unpaired": ["c2"]},
-        {"paired": ["encoder.conv1", "encoder.conv2"], "absent": [], "unpaired": ["c3"]},
-        {"paired": [], "absent": [], "unpaired": []},
-        None,
-    ],
-)
-def test_a_trained_int4_file_whose_convolutions_are_not_the_scripts_fails(convs):
-    match = {"pairs": 65, "unmatched": [], "absent": [], "not_int4_block32": [], "convs": convs}
-    check = stt_litert._int4_check(int4_info(match=match))
-    assert check.outcome is Outcome.FAILED and "convolutions" in check.detail
+    assert said in check.detail
 
 
 @pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
-def test_an_int4_file_int4_throughout_with_the_shared_table_passes(method):
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"conv_other": [{"tensor": "conv1", "type": 17}]}, "convolutions not float32"),
+        ({"quantized_other": [{"tensor": "positions", "type": 9}]}, "other constants not float32"),
+    ],
+)
+def test_an_int4_file_with_a_convolution_or_other_constant_not_float_fails(method, change, said):
+    check = stt_litert._int4_check(int4_info(method, **change))
+    assert check.outcome is Outcome.FAILED
+    assert said in check.detail
+    assert str(next(iter(change.values()))[0]["tensor"]) in check.detail
+
+
+@pytest.mark.parametrize(
+    ("head", "said"),
+    [
+        ({"head": False, "table": True}, "int8 output projection is not the one the script wrote"),
+        ({"head": None, "table": True}, "int8 output projection is not the one the script wrote"),
+        ({"head": True, "table": False}, "int8 embedding table is not the one the script wrote"),
+        ({"head": True, "table": None}, "int8 embedding table is not the one the script wrote"),
+        (None, "int8 output projection is not the one the script wrote"),
+    ],
+)
+def test_a_trained_int4_file_whose_int8_projection_is_not_the_scripts_fails(head, said):
+    match = {"pairs": 64, "unmatched": [], "absent": []}
+    if head is not None:
+        match["head"] = head
+    check = stt_litert._int4_check(int4_info(match=match))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+def test_an_int4_file_with_int8_projection_in_the_tables_buffer_passes(method):
     check = stt_litert._int4_check(int4_info(method))
     assert check.outcome is Outcome.PASSED, check.detail
-    assert "output projection's int4 tensor" in check.detail or method != "qat"
+    if method == "qat":
+        assert "the 64 int4 fully connected weights and the int8 output projection" in check.detail
+        assert "the embedding table is the output projection's int8 tensor" in check.detail
+    else:
+        assert "the output projection int8 per row in the embedding table's buffer" in check.detail
+    assert "the convolutions and every other constant" in check.detail
 
 
 @pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
@@ -1851,11 +1902,11 @@ def test_an_int4_file_int4_throughout_with_the_shared_table_passes(method):
         None,
         [],
         [SHARED_TABLE, SHARED_TABLE],
-        [{**SHARED_TABLE, "int4_block32": False}],
+        [{**SHARED_TABLE, "int8_per_row": False}],
         [{**SHARED_TABLE, "shared": False}],
     ],
 )
-def test_an_int4_file_whose_table_is_not_the_projections_int4_tensor_fails(method, tables):
+def test_an_int4_file_whose_table_is_not_the_projections_int8_tensor_fails(method, tables):
     info = int4_info(method, tables=tables)
     if tables is None:
         del info["tables"]
@@ -1927,22 +1978,29 @@ def test_an_int4_file_qat_did_not_change_passes_with_the_reason(qat):
 
 
 @pytest.mark.parametrize("tuned", [True, False])
-def test_int4_rules_put_every_weight_at_int4_the_convolutions_channelwise(tuned):
+def test_int4_rules_put_the_linears_at_int4_and_the_table_and_projection_at_int8(tuned):
     rules = stt_litert.precision_rules("int4", tuned=tuned)
     ops = [(r["operation"], r["regex"]) for r in rules]
-    assert ops == [("FULLY_CONNECTED", ".*"), ("EMBEDDING_LOOKUP", ".*"), ("CONV_2D", ".*")]
-    for rule in rules[:2]:
-        assert rule["op_config"]["weight_tensor_config"]["num_bits"] == 4
-        assert rule["op_config"]["weight_tensor_config"]["granularity"] == "BLOCKWISE_32"
-    # One algorithm for the table and the projection, so the quantizer keeps them one tensor.
-    assert (
-        rules[0]["algorithm_key"]
-        == rules[1]["algorithm_key"]
-        == ("dequantized_weight_recovery" if tuned else "min_max_uniform_quantize")
+    assert ops == [
+        ("FULLY_CONNECTED", ".*"),
+        ("EMBEDDING_LOOKUP", ".*"),
+        ("FULLY_CONNECTED", stt_litert.HEAD_SCOPE),
+    ]
+    fc = rules[0]["op_config"]["weight_tensor_config"]
+    assert (fc["num_bits"], fc["granularity"], fc["symmetric"]) == (4, "BLOCKWISE_32", True)
+    assert rules[0]["algorithm_key"] == (
+        "dequantized_weight_recovery" if tuned else "min_max_uniform_quantize"
     )
-    conv = rules[2]["op_config"]["weight_tensor_config"]
-    assert (conv["num_bits"], conv["granularity"], conv["symmetric"]) == (4, "CHANNELWISE", True)
-    assert rules[2]["algorithm_key"] == "min_max_uniform_quantize"
+    # The table and the projection: one rule's config, so the quantizer gives both one int8
+    # tensor; the projection's rule last, which the quantizer takes over the first one.
+    assert rules[1]["op_config"] == rules[2]["op_config"]
+    assert rules[1]["algorithm_key"] == rules[2]["algorithm_key"] == "min_max_uniform_quantize"
+    table = rules[1]["op_config"]["weight_tensor_config"]
+    assert (table["num_bits"], table["granularity"], table["symmetric"]) == (8, "CHANNELWISE", True)
+    assert not any(r["operation"] in ("CONV_2D", "*") for r in rules)
+    # The projection's config is its own copy: a change to it leaves the table's alone.
+    rules[2]["op_config"]["weight_tensor_config"]["num_bits"] = 4
+    assert rules[1]["op_config"]["weight_tensor_config"]["num_bits"] == 8
 
 
 def test_the_scripts_are_handed_the_revision_and_the_language(toolchain, tmp_path):

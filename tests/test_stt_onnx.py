@@ -312,8 +312,9 @@ def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     assert result.outcome is Outcome.PASSED, result.as_dict()
     check = _check(result, stt_onnx.INT4_CHECK.format(variant="cpu-int4"))
     assert check.detail == (
-        f"{test_stt.ONNX_TUNED_WEIGHTS} weights at int4 blocks of 32, read back within 0; "
-        "QAT, held-back KL 0.05 -> 0.0125; tuned, held-back KL 0.02 -> 0.015"
+        f"{test_stt.ONNX_TUNED_WEIGHTS - 1} weights at int4 blocks of 32 and 1 output projection "
+        "at int8 per row, read back within 0; QAT, held-back KL 0.05 -> 0.0125; tuned, held-back "
+        "KL 0.02 -> 0.015"
     )
     assert check.caveat is None
     assert not any(
@@ -443,12 +444,12 @@ def test_int4_without_a_split_keeps_the_builders_rounding_and_says_so(toolchain,
     assert (
         "int4: no calibration clips (no split recorded by tune): the int4 folders keep the "
         "builder's own rounding of their MatMulNBits and hold the encoder's attention weights and "
-        "convolutions rounded to nearest"
+        "the output projection rounded to nearest"
     ) in result.limitations
     assert not any(
         c.name == stt_onnx.INT4_CHECK.format(variant="cpu-int4") for c in result.checks.checks
     )
-    # Still int4 throughout.
+    # Still the int4 folder's weights.
     check = _check(result, stt_onnx.WEIGHTS_CHECK.format(variant="cpu-int4"))
     assert check.outcome is Outcome.PASSED
 
@@ -470,7 +471,7 @@ def test_the_tuning_is_handed_distinct_clips_to_fit_and_to_choose_by(
     assert [c["audio"] for c in tuning["choose"]] == [str(c.audio) for c in choose]
 
 
-# --- the encoder's attention, int4 throughout, and float16 storage on the CPU ---------------------
+# --- the encoder's attention, the int4 folder's weights, and float16 storage on the CPU ----------
 
 
 def test_quantized_folders_report_their_attention_and_cpu_ones_float16_storage(toolchain, tmp_path):
@@ -488,8 +489,9 @@ def test_quantized_folders_report_their_attention_and_cpu_ones_float16_storage(t
         assert check.detail == "the encoder's 4 attention weights are int4 in blocks of 32"
         check = _check(result, stt_onnx.WEIGHTS_CHECK.format(variant=f"{provider}-int4"))
         assert check.detail == (
-            "every weight int4: the encoder's 20 MatMulNBits, 4 attention, 2 convolutions; "
-            "the decoder's 25 MatMulNBits"
+            "the encoder's 20 MatMulNBits 4-bit in blocks of 32, 4 attention weights int4 in "
+            "blocks of 32, 2 convolutions float; the decoder's 24 MatMulNBits 4-bit in blocks of "
+            "32, the output projection int8 per row, read by the token lookup"
         )
         assert check.observed == test_stt.ONNX_INT4_WEIGHTS
         for precision in ("fp32", "fp16", "int8"):
@@ -547,7 +549,7 @@ def test_an_encoder_whose_attention_is_not_int8_is_not_kept(toolchain, tmp_path,
     )
 
 
-def _counts(part: str, **changed: int) -> dict[str, Any]:
+def _counts(part: str, **changed: Any) -> dict[str, Any]:
     whole = test_stt.ONNX_INT4_WEIGHTS
     return {**whole, part: {**whole[part], **changed}}
 
@@ -572,6 +574,9 @@ def test_an_int4_encoder_whose_attention_is_not_int4_is_not_kept(toolchain, tmp_
     )
 
 
+HEAD_8 = {"bits": 8, "block_size": 512, "blocks": 1, "K": 384}
+
+
 @pytest.mark.parametrize(
     ("value", "said"),
     [
@@ -580,25 +585,56 @@ def test_an_int4_encoder_whose_attention_is_not_int4_is_not_kept(toolchain, tmp_
             "the script reports no weights of the decoder",
         ),
         (
-            _counts("decoder", matmul_int4=24),
-            "the decoder holds weights other than int4: 1 of MatMulNBits",
+            _counts("decoder", matmul_int4=23),
+            "the decoder holds weights the int4 folder does not: 1 MatMulNBits not 4-bit in "
+            "blocks of 32",
         ),
         (
-            _counts("encoder", conv_int4=0),
-            "the encoder holds weights other than int4: 2 of convolutions",
+            _counts("encoder", conv_float=0),
+            "the encoder holds weights the int4 folder does not: 2 convolutions not float",
         ),
         (
             _counts("encoder", matmul_int4=18, float_matmul=1),
-            "the encoder holds weights other than int4: 2 of MatMulNBits, 1 MatMul with a float "
-            "weight",
+            "the encoder holds weights the int4 folder does not: 2 MatMulNBits not 4-bit in "
+            "blocks of 32, 1 MatMul with a float weight",
         ),
         (
             _counts("decoder", float_matmul=3),
-            "the decoder holds weights other than int4: 3 MatMul with a float weight",
+            "the decoder holds weights the int4 folder does not: 3 MatMul with a float weight",
         ),
         (
             _counts("decoder", matmul=0, matmul_int4=0),
             "the script reports no weights of the decoder",
+        ),
+        (
+            _counts("decoder", other_dequantize=["conv"]),
+            "dequantized weights other than attention ['conv']",
+        ),
+        (_counts("decoder", float_table=1), "the float token table"),
+        (_counts("decoder", head=None), "an output projection None where it is 8-bit"),
+        (_counts("decoder", head={**HEAD_8, "bits": 4}), "where it is 8-bit, one block per row"),
+        (_counts("decoder", head={**HEAD_8, "blocks": 12}), "where it is 8-bit, one block per row"),
+        (_counts("decoder", head=[8, 1]), "where it is 8-bit, one block per row"),
+        (
+            _counts("decoder", lookups=[]),
+            "token lookups [] where one reads the output projection at 8 bits",
+        ),
+        (
+            _counts("decoder", lookups=[{"bits": 4, "reads_head": True}]),
+            "where one reads the output projection at 8 bits",
+        ),
+        (
+            _counts("decoder", lookups=[{"bits": 8, "reads_head": False}]),
+            "where one reads the output projection at 8 bits",
+        ),
+        (
+            _counts("decoder", lookups=[{"bits": 8, "reads_head": True}] * 2),
+            "where one reads the output projection at 8 bits",
+        ),
+        (_counts("encoder", head=HEAD_8), "the encoder holds weights the int4 folder does not"),
+        (
+            _counts("encoder", lookups=[{"bits": 8, "reads_head": True}]),
+            "an output projection None and token lookups",
         ),
     ],
 )
@@ -620,13 +656,26 @@ def test_a_weights_record_without_the_encoder_fails(graph):
     assert check.detail == "the script reports no weights of the encoder"
 
 
+def test_an_attention_weight_not_int4_is_named_by_the_weights_check_too():
+    check = stt_onnx._weights_check(
+        "cpu-int4", {"int4_weights": _counts("encoder", attention_int4=3)}
+    )
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == (
+        "the encoder holds weights the int4 folder does not: 1 attention weights not int4 in "
+        "blocks of 32"
+    )
+
+
 def test_the_weights_check_names_only_the_kinds_a_part_has():
     check = stt_onnx._weights_check(
-        "cpu-int4", {"int4_weights": _counts("encoder", conv=0, conv_int4=0)}
+        "cpu-int4", {"int4_weights": _counts("encoder", conv=0, conv_float=0)}
     )
     assert check.outcome is Outcome.PASSED
     assert check.detail == (
-        "every weight int4: the encoder's 20 MatMulNBits, 4 attention; the decoder's 25 MatMulNBits"
+        "the encoder's 20 MatMulNBits 4-bit in blocks of 32, 4 attention weights int4 in blocks "
+        "of 32; the decoder's 24 MatMulNBits 4-bit in blocks of 32, the output projection int8 "
+        "per row, read by the token lookup"
     )
 
 
