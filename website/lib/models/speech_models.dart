@@ -60,8 +60,8 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const _how =
-      'word error rate on 485 held-out FLEURS Swahili clips, after LoRA '
-      'tuning on FLEURS Swahili';
+      'word error rate on 485 held-out clips, after LoRA tuning on FLEURS '
+      'Swahili';
 
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =
@@ -70,8 +70,8 @@ class SpeechModels extends StatelessComponent {
       "two-signature layout flutter_edge_ai_speech's Whisper profile runs, at "
       'fp32, fp16 (fp16 weights, int8 embedding table), int8 and int4, and '
       'into onnxruntime-genai folders for the CPU, CUDA and WebGPU, and '
-      'compares each file with the checkpoint it came from on word error '
-      'rate.';
+      'compares each file with the checkpoint it was converted from on word '
+      'error rate.';
 
   static const _section = 'speech-to-text-whisper-on-fleurs-swahili';
   static const _cpu = 'whisper-conversion-cost-on-the-cpu';
