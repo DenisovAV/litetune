@@ -346,12 +346,19 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
         "basic abcdefgh12345678",
         "api_key: 'abcdefgh12345678'",
         "fetching https://user:abcdefgh12345678@index.example/simple failed",
+        "token abcdefgh12345678",
+        "password abcdefgh12345678",
+        "password=x,abcdefgh12345678",
+        "password: 'x,y\"abcdefgh12345678'",
+        "authorization: token abcdefgh12345678",
+        '{"token": "x\\"abcdefgh12345678"}',
     ],
 )
 def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
     for name in envs._TOKEN_VARIABLES:
         monkeypatch.delenv(name, raising=False)
-    assert "abcdefgh12345678" not in envs._masked(f"  ERROR: {line}")
+    masked = envs._masked(f"  ERROR: {line}")
+    assert "abcdefgh12345678" not in masked and "***" in masked
 
 
 @pytest.mark.parametrize("name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])

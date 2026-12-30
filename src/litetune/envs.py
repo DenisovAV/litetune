@@ -99,11 +99,18 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-# A credential's value after its name (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `) or
-# after an auth scheme; a Hugging Face token wherever it is; the token variables' own values.
+# A credential's value after its name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
+# `Authorization: Bearer `) or after an auth scheme; a quoted value up to its closing quote,
+# an unquoted one up to the next space. Then a Hugging Face token wherever it is, and the token
+# variables' own values.
+_CREDENTIAL_NAME = r"[\w-]*(?:token|password|secret|api[_-]?key|authorization)[\"']?"
+_CREDENTIAL_SCHEME = r"(?:(?:bearer|basic|token)\s+)?"
+_CREDENTIAL_QUOTED = re.compile(
+    rf"(?i)({_CREDENTIAL_NAME}\s*[:=]\s*)([\"'])({_CREDENTIAL_SCHEME})(?:\\.|(?!\2).)*\2"
+)
 _CREDENTIAL_IN_TEXT = re.compile(
-    r"(?i)([\w-]*(?:token|password|secret|api[_-]?key|authorization)[\"']?\s*[:=]\s*[\"']?"
-    r"(?:(?:bearer|basic|token)\s+)?|\b(?:bearer|basic)\s+)[^\s\"',]+"
+    rf"(?i)({_CREDENTIAL_NAME}(?:\s*[:=]\s*|\s+){_CREDENTIAL_SCHEME}|\b(?:bearer|basic)\s+)"
+    r"(?![\"']?\*\*\*)[^\s\"']\S*"
 )
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
@@ -116,6 +123,7 @@ def _masked(text: str) -> str:
         if len(value) >= 8:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
+    text = _CREDENTIAL_QUOTED.sub(r"\1\2\3***\2", text)
     return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
 
 
