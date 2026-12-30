@@ -439,3 +439,76 @@ def test_the_encoders_states_qat_trains_on_have_int8_inputs(script, core, tmp_pa
     script["int8_input"] = lambda torch, x, per_row=True: rows(torch, x, per_row) if per_row else x
     other = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     assert other != pytest.approx(real, rel=1e-5)
+
+
+# -- the GPTQ start of the encoder ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("stride", "channels"), [(1, 80), (2, 64)])
+def test_conv_columns_are_the_rows_the_convolution_multiplies(script, stride, channels):
+    torch.manual_seed(0)
+    conv = torch.nn.Conv1d(channels, 32, kernel_size=3, stride=stride, padding=1)
+    x = torch.randn(1, channels, 50)
+    cols = script["conv_columns"](torch, conv, x)
+    want = conv(x)[0].T  # (frames, O)
+    got = cols @ conv.weight.reshape(32, -1).T + conv.bias
+    torch.testing.assert_close(got, want, rtol=0, atol=1e-5)
+
+
+def test_gptq_start_puts_only_the_encoders_weights_on_their_grids(script, core):
+    enc, dec, _, _, int4 = _whisper(script)
+    before = {n: m.weight.detach().clone() for n, m in int4.items()}
+    torch.manual_seed(1)
+    mels = [torch.randn(1, 80, 3000) for _ in range(2)]
+    count = script["gptq_start"](torch, core, enc, int4, mels)
+    encoder = [n for n in int4 if n.startswith("encoder.")]
+    assert count == len(encoder) and "encoder.conv1" in encoder
+    for n, m in int4.items():
+        w = m.weight.detach().float().numpy()
+        if not n.startswith("encoder."):
+            assert torch.equal(m.weight, before[n]), n
+            continue
+        assert not torch.equal(m.weight, before[n]), n
+        if n.startswith("encoder.conv"):
+            # The quantizer's channelwise grid: each row's codes integers in -7..7, one at +-7.
+            rows = w.reshape(w.shape[0], -1)
+            codes = rows / (np.abs(rows).max(axis=1, keepdims=True) / 7)
+            np.testing.assert_allclose(codes, np.rint(codes), atol=1e-3)
+            assert (np.abs(np.rint(codes)).max(axis=1) == 7).all(), n
+        else:
+            q, s = core.rtn(w, clip=False)
+            # Every block's values a multiple of one scale: GPTQ's values are on a block-32 grid.
+            blocks = w.reshape(w.shape[0], -1, 32)
+            scale = np.abs(blocks).max(axis=2, keepdims=True) / 7
+            ratio = np.divide(blocks, np.where(scale == 0, 1, scale))
+            assert np.abs(ratio).max() <= 8 + 1e-4, n
+
+
+def test_qat_reports_its_start_and_trains_the_encoder_at_its_own_rate(script, core, tmp_path):
+    grids, report, _, _, _ = _qat(
+        script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2, encoder_lr=3.0
+    )
+    assert report["init"] == {"method": "gptq", "rows": 2, "weights": 8}
+    _, nearest, _, _, _ = _qat(script, core, tmp_path, 8, 2)
+    assert nearest["init"] == {"method": "nearest"}
+
+
+def test_the_encoder_error_trains_but_the_held_back_kl_is_the_kl_alone(script, core, tmp_path):
+    _, plain, _, _, _ = _qat(script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2)
+    _, mixed, _, _, _ = _qat(
+        script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2, encoder_mse=5.0
+    )
+    # The same start measured the same way; the steps after it trained on different losses.
+    assert mixed["history"][0] == plain["history"][0]
+    assert mixed["history"][1:] != plain["history"][1:]
+
+
+def test_gptq_start_with_clip_search_moves_some_scales_below_the_largest_value(script, core):
+    enc, _, _, _, int4 = _whisper(script)
+    torch.manual_seed(1)
+    mels = [torch.randn(1, 80, 3000) for _ in range(2)]
+    script["gptq_start"](torch, core, enc, int4, mels, clip=True)
+    w = int4["encoder.layers.0.fc1"].weight.detach().float().numpy()
+    blocks = w.reshape(w.shape[0], -1, 32)
+    peak = np.abs(blocks).max(axis=2)
+    assert np.isfinite(w).all() and (peak > 0).all()

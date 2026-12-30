@@ -212,6 +212,18 @@ QAT: Final[Mapping[str, Any]] = {
     "min_train_rows": 64,
     "max_train_rows": 3000,
     "seed": 3,
+    # The encoder's int4 weights start from GPTQ's integers (`gptq_start`) rather than from the
+    # nearest ones, on the inputs of this many training clips.
+    "init": "gptq",
+    "gptq_rows": 128,
+    # The encoder's weights and biases train at this multiple of `lr`.
+    "encoder_lr": 1.0,
+    # The weight, per decoded token, of the int4 encoder's output error against the float
+    # encoder's (its squared error over the float output's sum of squares) in the loss.
+    "encoder_mse": 0.0,
+    # GPTQ's block-32 scales by the clip ratio of least error (`core.group_scale`), not the
+    # block's largest value over 7.
+    "gptq_clip": False,
 }
 # The largest difference allowed between the wrapper's outputs and transformers' on one input.
 WRAPPER_TOLERANCE: Final = 1e-3
@@ -904,6 +916,60 @@ def int8_input(torch, x, per_row=True):
     return x + ((q - zero) * scale - x).detach()
 
 
+def conv_columns(torch, module, x):
+    """A convolution's input `x` (1, C, T) as the rows its weight (O, C, K) multiplies, one per
+    output frame: (frames, C * K), in the order of `weight.reshape(O, C * K)`."""
+    k, = module.kernel_size
+    stride, = module.stride
+    pad, = module.padding
+    x = torch.nn.functional.pad(x, (pad, pad))
+    cols = x.unfold(2, k, stride)  # (1, C, frames, K)
+    return cols.permute(0, 2, 1, 3).reshape(-1, x.shape[1] * k)
+
+
+def gptq_start(torch, core, enc, int4, mels, clip=False):
+    """Every int4 weight of the encoder, its fully connected ones and its two convolutions, set
+    to GPTQ's values on its grid (block-32 for the fully connected ones, `core.gptq`;
+    channelwise for the convolutions, `core.channel_gptq`), each from the Hessian of the inputs
+    it takes in the float encoder on `mels`. Returns how many weights it set."""
+    import numpy as np
+
+    names = [n for n in int4 if n.startswith("encoder.")]
+    hessians, handles = {}, []
+
+    def hook(name):
+        module = int4[name]
+
+        def pre(m, inputs):
+            x = inputs[0].detach().float()
+            rows = conv_columns(torch, m, x) if is_conv(name) else x.reshape(-1, x.shape[-1])
+            add = (rows.T @ rows).cpu().double().numpy()  # no float64 on MPS
+            hessians[name] = hessians.get(name, 0) + add
+            return None
+        return module.register_forward_pre_hook(pre)
+
+    handles = [hook(n) for n in names]
+    with torch.no_grad():
+        for mel in mels:
+            enc(mel)
+    for h in handles:
+        h.remove()
+    with torch.no_grad():
+        for n in names:
+            m = int4[n]
+            w = m.weight.detach().float().cpu().numpy()
+            if is_conv(n):
+                q, sc = core.channel_gptq(w.reshape(w.shape[0], -1), hessians[n])
+                v = core.channel_values(q, sc).reshape(w.shape)
+            else:
+                q, sc = core.gptq(w, hessians[n].astype(np.float32), clip=clip)
+                v = core.dequantize(q, sc).astype(np.float32)
+            if not np.isfinite(v).all():
+                raise ValueError("GPTQ of %s gave values that are not finite" % n)
+            m.weight.copy_(torch.from_numpy(v).to(m.weight.device, m.weight.dtype))
+    return len(names)
+
+
 def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, tuning, qat,
              language, progress):
     """Quantization-aware training of every int4 weight (`QAT`), the encoder's and its two
@@ -976,11 +1042,25 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     choose = [row_of(c) for c in choose_clips]
     report["rows_seconds"] = time.time() - started
 
+    if qat.get("init") == "gptq":
+        mels = [mel_of(r["clip"]) for r in train[: qat["gptq_rows"]]]
+        report["init"] = {"method": "gptq", "rows": len(mels),
+                          "weights": gptq_start(torch, core, enc, int4, mels,
+                                                clip=bool(qat.get("gptq_clip")))}
+        report["rows_seconds"] = time.time() - started
+    else:
+        report["init"] = {"method": "nearest"}
+
     masters = {n: torch.nn.Parameter(m.weight.detach().clone()) for n, m in int4.items()}
-    biases = [m.bias for m in int4.values() if m.bias is not None]
+    biased = {n: m.bias for n, m in int4.items() if m.bias is not None}
+    biases = list(biased.values())
     for b in biases:
         b.requires_grad_(True)
     trainable = list(masters.values()) + biases
+    encoder_params = [masters[n] for n in masters if n.startswith("encoder.")] + [
+        b for n, b in biased.items() if n.startswith("encoder.")]
+    other_params = [masters[n] for n in masters if not n.startswith("encoder.")] + [
+        b for n, b in biased.items() if not n.startswith("encoder.")]
 
     def place(quantize):
         for n, w in masters.items():
@@ -1001,9 +1081,13 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
             act["on"] = False
             t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
         act["on"] = True
-        s = dec(enc(mel_of(r["clip"])), ids, mask)[0, r["start"]:]
+        hidden = enc(mel_of(r["clip"]))
+        s = dec(hidden, ids, mask)[0, r["start"]:]
         total = F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1), log_target=True,
                          reduction="sum")
+        if mse and ce:  # a training step's loss; the held-back KL stays the KL alone
+            ref = r["float"].to(dev).float()
+            total = total + mse * count_of(r) * ((hidden - ref) ** 2).sum() / (ref ** 2).sum()
         if ce:
             labels = r["labels"][r["start"]:].to(dev)
             total = total + ce * F.cross_entropy(s, labels, reduction="sum")
@@ -1011,6 +1095,8 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
 
     def count_of(r):
         return r["ids"].shape[1] - r["start"]
+
+    mse = float(qat.get("encoder_mse", 0.0))
 
     def choose_kl():
         with torch.no_grad():
@@ -1025,7 +1111,10 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     history = [[0, first]]
     report.update(kl_before=first, history=history)
     progress(report)
-    opt = torch.optim.Adam(trainable, lr=qat["lr"])
+    opt = torch.optim.Adam([
+        {"params": encoder_params, "lr": qat["lr"] * qat.get("encoder_lr", 1.0)},
+        {"params": other_params, "lr": qat["lr"]},
+    ])
     rng, step, since = random.Random(qat["seed"]), 0, 0
     report["stopped"] = "epochs"
     for epoch in range(qat["epochs"]):
