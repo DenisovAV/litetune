@@ -1145,6 +1145,22 @@ def test_tune_on_a_speech_split_runs_the_whisper_path(toolchain, tmp_path):
     assert toolchain.specs[-1][1]["steps"] == 2
 
 
+def test_tune_on_a_speech_split_takes_lora_dropout_and_keeps_its_steps(toolchain, tmp_path):
+    assert prepare(tmp_path).outcome is Outcome.PASSED
+    toolchain.answer = trained
+    argv = [
+        "tune",
+        "--model",
+        "openai/whisper-tiny",
+        "--data",
+        str(tmp_path / "prep" / "split.json"),
+    ]
+    assert main([*argv, "--output-dir", str(tmp_path / "t"), "--lora-dropout", "0.2"]) == 0
+    spec = toolchain.specs[-1][1]
+    # 32 clips at batch 16 for the default 5 epochs.
+    assert (spec["lora_dropout"], spec["steps"]) == (0.2, 10)
+
+
 def test_convert_of_a_whisper_refuses_an_llm_flag(tmp_path, capsys):
     code = main(
         [

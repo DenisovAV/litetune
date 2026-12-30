@@ -37,8 +37,11 @@ train, and `--delivery` says what ships.
   `convert litertlm --lora-slots`. Which families take one, with which projections,
   and which tasks: [LoRA files on one base](formats.md#lora-files-on-one-base).
 
-An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, trains with a fixed recipe of its
-own and refuses `--method`
+An embedding model, EmbeddingGemma 2 or bge-small-en-v1.5, is a full fine-tune with a measured
+recipe of its own (2 epochs, learning rate 2e-5, batch 8, at most 128 tokens, seed 0; on an image
+split batch 16, and 3 epochs with `--tasks`). `--epochs` (whole epochs), `--learning-rate`,
+`--batch-size`, `--seed` and, on a text split, `--max-seq-length` set those values; it refuses
+`--method`
 ([Decisions on an embedding model](#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 A robot policy trains through LeRobot: full, the default, or `--method lora`, merged
 ([Robot actions](#robot-actions-a-vla-policy)).
@@ -751,9 +754,10 @@ Before you start:
   trained with the language the base checkpoint detects on them (the most common answer). The
   tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
   all training rows; `verify` decodes held-out rows without a language with it.
-- **What `tune` does by default.** LoRA rank 32, alpha 64, on every attention and MLP projection
-  of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0; `--method full`
-  trains every weight at 1e-5. The loss is taken on the transcript and the end token, the
+- **What `tune` does by default.** LoRA rank 32, alpha 64, dropout 0.05, on every attention and
+  MLP projection of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0;
+  `--method full` trains every weight at 1e-5. `--lora-rank`, `--lora-alpha`, `--lora-dropout`,
+  `--learning-rate`, `--batch-size`, `--epochs` and `--seed` set those values. The loss is taken on the transcript and the end token, the
   prompt being what the app writes. `--batch-size` lowers the memory a run needs.
 - **What `tune` writes.** `tuned/model/` is a plain Hugging Face Whisper checkpoint (weights,
   config, tokenizer, feature extractor), read back and compared tensor by tensor before it is

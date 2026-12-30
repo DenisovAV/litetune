@@ -249,8 +249,9 @@ Capabilities _embeddingGemma2(MeasuredRun run) => (
     (
       label: 'How it tunes',
       value:
-          'a fixed recipe of its own, for decisions among your options; '
-          '`--method` is refused',
+          'a measured recipe of its own, for decisions among your options; '
+          '`--epochs`, `--learning-rate`, `--batch-size`, `--seed` and '
+          '`--max-seq-length` set its values, `--method` is refused',
       link: _embeddingTunes,
     ),
     (
@@ -301,8 +302,9 @@ Capabilities _bgeSmall(MeasuredRun run) => (
     (
       label: 'How it tunes',
       value:
-          "EmbeddingGemma 2's fixed recipe, for decisions among your "
-          'options; `--method` is refused',
+          "EmbeddingGemma 2's measured recipe, for decisions among your "
+          'options; `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and '
+          '`--max-seq-length` set its values, `--method` is refused',
       link: _embeddingTunes,
     ),
     (

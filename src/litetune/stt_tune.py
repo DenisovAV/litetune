@@ -102,7 +102,6 @@ OTHER_FLAGS: Final[tuple[tuple[str, str], ...]] = (
     ("vision_tokens", "--vision-tokens"),
     ("micro_batch_size", "--micro-batch-size"),
     ("max_seq_length", "--max-seq-length"),
-    ("lora_dropout", "--lora-dropout"),
     ("adapter_targets", "--adapter-targets"),
     ("quantized_base", "--quantized-base"),
     ("delivery", "--delivery"),
@@ -130,6 +129,7 @@ class SttTuneRequest:
     method: str = DEFAULT_METHOD
     lora_rank: int | None = None
     lora_alpha: int | None = None
+    lora_dropout: float | None = None
     learning_rate: float | None = None
     batch_size: int | None = None
     epochs: float | None = None
@@ -149,7 +149,11 @@ class SttTuneRequest:
         if self.method != "lora":
             given = [
                 f
-                for f, v in (("--lora-rank", self.lora_rank), ("--lora-alpha", self.lora_alpha))
+                for f, v in (
+                    ("--lora-rank", self.lora_rank),
+                    ("--lora-alpha", self.lora_alpha),
+                    ("--lora-dropout", self.lora_dropout),
+                )
                 if v is not None
             ]
             if given:
@@ -168,6 +172,12 @@ class SttTuneRequest:
                 raise SttTuneError(f"{flag} must be a positive number, got {number!r}")
         if self.seed is not None and (isinstance(self.seed, bool) or self.seed < 0):
             raise SttTuneError(f"--seed must be a non-negative integer, got {self.seed!r}")
+        if self.lora_dropout is not None and not (
+            math.isfinite(self.lora_dropout) and 0 <= self.lora_dropout < 1
+        ):
+            raise SttTuneError(
+                f"--lora-dropout must be at least 0 and below 1, got {self.lora_dropout!r}"
+            )
         if self.timeout_s < 1:
             raise SttTuneError(f"--timeout-s must be at least 1, got {self.timeout_s}")
         if self.model_is_local and self.revision is not None:
@@ -210,7 +220,11 @@ class SttTuneRequest:
             "seed": self.seed if self.seed is not None else DEFAULT_SEED,
             "lora_rank": (self.lora_rank or DEFAULT_LORA_RANK) if lora else None,
             "lora_alpha": (self.lora_alpha or DEFAULT_LORA_ALPHA) if lora else None,
-            "lora_dropout": LORA_DROPOUT if lora else None,
+            "lora_dropout": (
+                (self.lora_dropout if self.lora_dropout is not None else LORA_DROPOUT)
+                if lora
+                else None
+            ),
             "lora_targets": list(LORA_TARGETS) if lora else None,
         }
 

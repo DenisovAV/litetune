@@ -97,6 +97,10 @@ def _request(tmp_path: Path, **kw: Any) -> stt_tune.SttTuneRequest:
         ({"seed": -1}, "--seed"),
         ({"seed": True}, "--seed"),
         ({"timeout_s": 0}, "--timeout-s"),
+        ({"lora_dropout": 1.0}, "--lora-dropout"),
+        ({"lora_dropout": -0.1}, "--lora-dropout"),
+        ({"lora_dropout": float("nan")}, "--lora-dropout"),
+        ({"method": "full", "lora_dropout": 0.1}, "--lora-dropout"),
     ],
 )
 def test_a_request_out_of_range_is_refused_by_its_flag(tmp_path, kw, said):
@@ -162,6 +166,14 @@ def test_the_script_gets_the_documented_defaults_and_the_run_its_timeout(rig, tm
     assert spec["lora_targets"] == ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
     assert spec["detect_clips"] == 64
     assert rig.timeouts == [12 * 3600]
+
+
+def test_a_given_lora_dropout_reaches_the_script(rig, tmp_path):
+    rig.answer = trained
+    assert tune(tmp_path, lora_dropout=0.1).outcome is Outcome.PASSED
+    spec = rig.specs[-1][1]
+    assert spec["lora_dropout"] == 0.1
+    assert (spec["lora_rank"], spec["lora_alpha"], spec["seed"]) == (32, 64, 0)
 
 
 def test_a_given_seed_and_timeout_reach_the_script(rig, tmp_path):

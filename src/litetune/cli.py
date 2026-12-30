@@ -1009,16 +1009,21 @@ def _add_tune(sub) -> None:
         "--learning-rate",
         type=float,
         help="default is per method: 1e-5 for full, 2e-4 for lora (VLA: 1e-4 for full; for lora, "
-        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both)",
+        "1e-3 on SmolVLA and 1e-4 on GR00T N1.7; π0.5: 2.5e-5 for both; Whisper: 1e-5 for full, "
+        "1e-3 for lora; an embedding model: 2e-5)",
     )
     tune.add_argument(
         "--epochs",
         type=float,
         help="default 1; a part of an epoch is rounded up to whole optimiser steps "
-        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000)",
+        "(VLA: 20,000 steps; GR00T N1.7: 10,000; π0.5: 30,000; Whisper: 5; an embedding model: "
+        "2, whole epochs only, 3 with --tasks)",
     )
     tune.add_argument(
-        "--batch-size", type=int, help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64)"
+        "--batch-size",
+        type=int,
+        help="default 8 (VLA: 64; GR00T N1.7: 32; π0.5: 64; Whisper: 16; an embedding model: 8, "
+        "16 on an image split)",
     )
     tune.add_argument(
         "--micro-batch-size",
@@ -1028,7 +1033,11 @@ def _add_tune(sub) -> None:
             "--batch-size on CPU/CUDA and 1 on MPS"
         ),
     )
-    tune.add_argument("--max-seq-length", type=int, help="default 1024")
+    tune.add_argument(
+        "--max-seq-length",
+        type=int,
+        help="default 1024 (an embedding model: 128, text splits only)",
+    )
     tune.add_argument("--seed", type=int, help="default 0")
     tune.add_argument("--lora-rank", type=int, help="default 16 (VLA: 64; π0.5: 16)")
     tune.add_argument("--lora-alpha", type=int, help="default 32 (VLA: 64; π0.5: 8)")
@@ -2438,6 +2447,10 @@ _LLM_ONLY_TUNE_FLAGS = (
     ("quantized_base", "--quantized-base"),
 )
 
+# The flags above that an embedding run reads, over its recipe's values
+# (`EmbeddingTuneRequest.overrides`); the rest of them it refuses by name.
+_EMBEDDING_RECIPE_FLAGS = ("learning_rate", "epochs", "batch_size", "seed", "max_seq_length")
+
 # The flags above that configure a LoRA adapter, which `--method full` refuses.
 _LORA_ONLY_TUNE_FLAGS = (
     ("lora_rank", "--lora-rank"),
@@ -2599,11 +2612,14 @@ def summarise_tune(result: TuneResult) -> list[str]:
 
 
 def _tune_embedding(args: argparse.Namespace) -> int:
-    """`tune --model <an embedding model>`: the measured embedding recipe, nothing else.
+    """`tune --model <an embedding model>`: the measured embedding recipe.
 
-    Every LLM flag that was given is refused by name rather than ignored: the
-    recipe takes no overrides (`embedding_tune.RECIPE`), and a flag that
-    silently changed nothing reads as one that took effect.
+    Without a flag the run is the recipe as measured (`embedding_tune.RECIPE`,
+    the image ones for an image split). `--learning-rate`, `--epochs`,
+    `--batch-size`, `--seed` and `--max-seq-length` set the recipe's own values
+    (`_EMBEDDING_RECIPE_FLAGS`); every other LLM flag that was given is refused
+    by name rather than ignored, as a flag that silently changed nothing reads
+    as one that took effect.
     """
     if args.resume:
         # Refused by name rather than folded into the list below: it is not a
@@ -2613,13 +2629,19 @@ def _tune_embedding(args: argparse.Namespace) -> int:
             "there is nothing to resume; run it again without the flag to start from the beginning"
         )
     given = [
-        flag for name, flag in _LLM_ONLY_TUNE_FLAGS if getattr(args, name) not in (None, False)
+        flag
+        for name, flag in _LLM_ONLY_TUNE_FLAGS
+        if name not in _EMBEDDING_RECIPE_FLAGS and getattr(args, name) not in (None, False)
     ]
     if given:
         raise EmbeddingTuneError(
             f"{', '.join(given)}: --model {args.model} trains with the measured embedding "
-            "recipe (full fine-tune with a classifier head, lr 2e-5, batch 8, 2 epochs, at most "
-            "128 tokens, seed 0, float32), which these flags do not apply to"
+            "recipe (full fine-tune with a classifier head), which these flags do not apply to; "
+            "--learning-rate, --epochs, --batch-size, --seed and --max-seq-length set its values"
+        )
+    if args.epochs is not None and not (math.isfinite(args.epochs) and args.epochs.is_integer()):
+        raise EmbeddingTuneError(
+            f"--epochs {args.epochs:g}: an embedding run trains whole epochs; pass a whole number"
         )
     if args.dtype not in (None, "float32"):
         raise EmbeddingTuneError(
@@ -2666,6 +2688,11 @@ def _tune_embedding(args: argparse.Namespace) -> int:
         timeout_s=args.timeout_s if args.timeout_s is not None else TuneRequest.timeout_s,
         auto_provision=not args.no_provision,
         vision_tokens=args.vision_tokens,
+        learning_rate=args.learning_rate,
+        batch_size=args.batch_size,
+        epochs=int(args.epochs) if args.epochs is not None else None,
+        seed=args.seed,
+        max_seq_length=args.max_seq_length,
     )
     result = run_embedding_tune(request, events=events)
     if result.run_id is not None:
@@ -2748,6 +2775,7 @@ def _tune_stt(args: argparse.Namespace) -> int:
         method=args.method or stt_tune.DEFAULT_METHOD,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
         epochs=args.epochs,

@@ -2294,3 +2294,45 @@ def test_the_image_script_trains_what_the_recipe_says():
     assert "array = embeds[0].float().cpu().numpy().astype(dtype)" in s
     # The text script is not the image one.
     assert _EMBED_TRAIN_SCRIPT != s
+
+
+# --- the recipe flags (`EmbeddingTuneRequest.overrides`) -----------------------------------------
+
+
+def test_recipe_flags_reach_the_image_spec_and_nothing_else_changes(toolchain, split, tmp_path):
+    result = run_embedding_tune(_request(split, tmp_path, epochs=5, batch_size=4, seed=2))
+    assert result.ok, result.checks.as_dict()
+    (spec,) = toolchain.specs
+    want = {**IMAGE_RECIPE.as_dict(), "epochs": 5, "batch_size": 4, "seed": 2}
+    assert spec["recipe"] == want
+    assert result.record is not None and result.record.recipe == want
+
+
+def test_max_seq_length_is_refused_for_an_image_split(toolchain, split, tmp_path):
+    with pytest.raises(EmbeddingTuneError, match="is an image split: --max-seq-length"):
+        run_embedding_tune(_request(split, tmp_path, max_seq_length=256))
+    assert toolchain.specs == []
+
+
+def test_given_epochs_replace_the_three_of_a_multitask_run(toolchain, tmp_path):
+    zones = _split(tmp_path / "zones", ids=("near", "far"), train=8)
+    steer = _split(tmp_path / "steer", ids=("left", "straight"), train=8)
+    tasks = _tasks_file(
+        tmp_path,
+        [
+            {"name": "zones", "data": str(zones.train), "decision": str(zones.decision)},
+            {"name": "steer", "data": str(steer.train), "decision": str(steer.decision)},
+        ],
+    )
+    result = run_embedding_tune(
+        EmbeddingTuneRequest(output_dir=tmp_path / "tuned", tasks=tasks, vision_tokens=70, epochs=4)
+    )
+    assert result.ok, result.checks.as_dict()
+    assert toolchain.specs[0]["recipe"] == {**IMAGE_RECIPE.as_dict(), "epochs": 4}
+
+
+def test_max_seq_length_is_refused_for_a_multitask_run(tmp_path):
+    with pytest.raises(EmbeddingTuneError, match="--max-seq-length"):
+        EmbeddingTuneRequest(
+            output_dir=tmp_path / "tuned", tasks=tmp_path / "t.json", max_seq_length=64
+        )
