@@ -293,6 +293,63 @@ def test_a_provision_whose_files_are_missing_is_not_ready(monkeypatch, tmp_path)
     assert not env.ready
     assert "is not ready. pip said:" in str(raised.value), "no reason given, none is invented"
     assert "--no-cache-dir" in seen["cmd"] and seen["overrides"] == {"SKIP_SDK_DOWNLOAD": ""}
+    assert "-v" in seen["cmd"] and "--quiet" not in seen["cmd"], "a build's output is kept"
+
+
+def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    # pip -v indents a build's output, and builds the package twice (metadata, then wheel).
+    said = "\n".join(
+        ["Building wheel", "  ERROR: Failed to download SDK: HTTP Error 503", "  done"] * 2
+    )
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs, "_run_guarded", lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, 0, said, "")
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    assert str(raised.value).endswith(
+        "The build said:\nERROR: Failed to download SDK: HTTP Error 503"
+    )
+
+
+def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="quiet", requirements=("a==1",))
+    seen: dict[str, Any] = {}
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    def fake_run(cmd, timeout, overrides=None):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(envs, "_run_guarded", fake_run)
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    env.provision()
+    assert "--quiet" in seen["cmd"] and "-v" not in seen["cmd"]
 
 
 def test_a_failed_provision_names_the_source_build():

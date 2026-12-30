@@ -647,6 +647,33 @@ def test_inside_provision_check_does_not_build(monkeypatch, capsys):
     assert built == [] and json.loads(capsys.readouterr().out)["ready"] is False
 
 
+def test_inside_a_failed_provision_answers_its_words_whole(monkeypatch, capsys):
+    long = "x" * 3000 + " the start is kept"
+
+    class Env:
+        name, ready, identity, path, system_requirements = "x", False, "i", Path("/e"), ()
+
+        def provision(self):
+            raise RuntimeError("provisioning environment 'x': pip finished, but " + long)
+
+    monkeypatch.setattr(container, "_named", lambda name: Env())
+    monkeypatch.setattr(container, "_packages", lambda names: {})
+    assert container.main(["provision", "x"]) == 1
+    answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert answer["ready"] is False
+    assert answer["error"].startswith("provisioning environment 'x': pip finished, but ")
+    assert answer["error"].endswith("the start is kept")
+
+
+def test_a_failed_provision_names_the_inside_error_from_its_start(fake):
+    error = "provisioning environment 'npu-qualcomm': pip finished, but " + "y" * 2000
+    said = json.dumps({"error": error, "ready": False}) + "\n"
+    fake.entry = lambda rest, made: _done(rest, 1, said, "Traceback ...\n" + "z" * 1000)
+    with pytest.raises(ContainerError) as raised:
+        _plan(fake).provision()
+    assert str(raised.value).endswith(": " + error)
+
+
 def test_inside_run_relays_the_output_and_the_exit(monkeypatch, capsys):
     class Env:
         def run(self, args, timeout=None, env=None):

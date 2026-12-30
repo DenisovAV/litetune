@@ -738,9 +738,10 @@ class Plan:
                 "container, and --no-provision does not build it"
             )
         if proc.returncode != 0 or not isinstance(answer, dict) or answer.get("ready") is not True:
+            error = answer.get("error") if isinstance(answer, dict) else None
             raise ContainerError(
                 f"environment {self.env.name!r} could not be provisioned in its {self.platform} "
-                f"container: {_tail(proc, 900)}"
+                f"container: {error if isinstance(error, str) and error else _tail(proc, 900)}"
             )
         self.inside = answer
 
@@ -993,14 +994,22 @@ def main(argv: Sequence[str]) -> int:
         logging.basicConfig(level=logging.INFO, stream=sys.stderr)
         rest = list(argv[2:])
         budget = int(rest[rest.index("--timeout") + 1]) if "--timeout" in rest else None
+        error = None
         if "--check" not in rest:
-            if budget:
-                env.provision(timeout=budget)
-            else:
-                env.provision()
+            # Its words go back whole in the answer: the caller otherwise has only the end of
+            # a traceback, which a long message is cut short in.
+            try:
+                if budget:
+                    env.provision(timeout=budget)
+                else:
+                    env.provision()
+            except Exception as exc:  # noqa: BLE001 -- answered, and the exit says it
+                logger.exception("provisioning %s failed", env.name)
+                error = str(exc)
         print(
             json.dumps(
                 {
+                    **({"error": error} if error else {}),
                     "ready": env.ready,
                     "identity": env.identity,
                     "path": str(env.path),

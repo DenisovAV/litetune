@@ -99,6 +99,17 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
+def _build_errors(said: str, limit: int = 10) -> list[str]:
+    """The `ERROR:` lines a build printed, each once, in order: pip `-v` indents a build's
+    output and repeats it when it builds the same package for its metadata and its wheel."""
+    seen: list[str] = []
+    for line in said.splitlines():
+        line = line.strip()
+        if line.startswith("ERROR:") and line not in seen:
+            seen.append(line)
+    return seen[:limit]
+
+
 def _is_pinned(requirement: str) -> bool:
     if requirement.startswith(("http://", "https://", "file://")):
         return True
@@ -3351,7 +3362,12 @@ class StageEnv:
                     "-m",
                     "pip",
                     "install",
-                    "--quiet",
+                    # Where the install must leave files (`installed_files`), what a build
+                    # prints is the only word of why it left none: ai-edge-litert-sdk-qualcomm's
+                    # setup.py prints `ERROR: Failed to download SDK: ...` and builds on, and
+                    # pip shows a build's output only from `-v` up. Not a `pip_options` entry, so
+                    # it changes no identity.
+                    "-v" if self.installed_files else "--quiet",
                     *self.pip_options,
                     *self.pip_requirements,
                 ]
@@ -3380,11 +3396,17 @@ class StageEnv:
                 missing = self.missing_installed_files()
                 if missing:
                     said = redact_text((proc.stdout or "") + (proc.stderr or ""))
+                    build_errors = _build_errors(said)
                     raise RuntimeError(
                         f"provisioning environment {self.name!r}: pip finished, but "
                         f"{', '.join(missing)} matched no non-empty file under {self.path}, so the "
                         f"environment is not ready. {self.installed_files_why}"
-                        f"{' ' if self.installed_files_why else ''}pip said:\n{said[-2000:]}"
+                        f"{' ' if self.installed_files_why else ''}"
+                        + (
+                            "The build said:\n" + "\n".join(build_errors)
+                            if build_errors
+                            else f"pip said:\n{said[-2000:]}"
+                        )
                     )
                 # Written last, and the only thing `ready` consults: an
                 # environment interrupted anywhere above this line has no
@@ -4086,9 +4108,8 @@ NPU_SDK_SDIST_URL = (
 # again there installed it.
 _QAIRT_DOWNLOAD = (
     "ai-edge-litert-sdk-qualcomm downloads Qualcomm's QAIRT (about 3 GB) from Qualcomm's "
-    "software center while it builds, and when that download fails it builds without it and "
-    "says so only in output pip keeps quiet. Run the command again; it builds the environment "
-    "anew."
+    "software center while it builds, and when that download fails it builds without it. Run "
+    "the command again; it builds the environment anew."
 )
 _NPU_SDK_PACKAGE = "lib/python3*/site-packages/ai_edge_litert_sdk_qualcomm"
 _NPU_SDK_LIBS = f"{_NPU_SDK_PACKAGE}/data/lib/x86_64-linux-clang"
