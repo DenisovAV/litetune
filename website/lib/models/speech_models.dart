@@ -67,8 +67,8 @@ class SpeechModels extends StatelessComponent {
   static const _what =
       'a speech-to-text model: it reads a clip of up to 30 seconds and writes '
       'what it says. litetune converts it into .litertlm files, the container '
-      "flutter_edge_ai_speech's Whisper profile loads, at fp32, fp16, int8 and "
-      'int4, and into onnxruntime-genai folders for the CPU, CUDA and WebGPU, '
+      "flutter_edge_ai_speech's Whisper profile loads, or into the bare .tflite "
+      'graph those hold, at fp32, fp16, int8 and int4, and into onnxruntime-genai folders for the CPU, CUDA and WebGPU, '
       'and compares each file with the checkpoint it was converted from on word '
       'error rate.';
 

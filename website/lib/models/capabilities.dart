@@ -350,7 +350,7 @@ Capabilities _bgeSmall(MeasuredRun run) => (
 
 const _speechTask = '/docs/tasks#speech-to-text-a-whisper';
 const _speechFiles =
-    '/docs/formats#a-whisper-convert-litertlm-and-convert-onnx';
+    '/docs/formats#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx';
 
 /// A Whisper's block, from `docs/tasks.md`'s *Speech to text: a Whisper*
 /// and `docs/formats.md`'s *A Whisper*. `tune` refuses `--quantized-base`

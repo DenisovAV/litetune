@@ -1,7 +1,11 @@
-"""`convert litertlm` for a Whisper checkpoint: the `.litertlm` flutter_edge_ai_speech runs.
+"""`convert litertlm` and `convert tflite` for a Whisper checkpoint: the `.litertlm`
+flutter_edge_ai_speech runs, or the bare `.tflite` inside it.
 
-`litetune convert litertlm --model T --output-dir C` lands here when `--model` is a Whisper
-(`stt_dataset.is_stt_model`: a `tune` output, a folder of one, or one of `stt_dataset.MODELS`).
+`litetune convert litertlm --model T --output-dir C` and `litetune convert tflite --model T
+--output-dir C` land here when `--model` is a Whisper (`stt_dataset.is_stt_model`: a `tune`
+output, a folder of one, or one of `stt_dataset.MODELS`). Both run the same export, with the same
+int4 weights (`int4_cache`); they differ only in what each precision folder holds
+(`SttConvertRequest.fmt`, `FILE_NAMES`).
 
 **The file.** One stateless `.tflite` with two signatures, the layout of Google's
 `litert-community/whisper-*` files (`whisper_tiny_30s_i8.tflite` at d0662bb, the file
@@ -23,6 +27,11 @@ and the tokenizer's stop token, the two the app's container check reads, and the
 language is the app's to set and is not in the file.
 Each container is read back and judged (`CONTAINER_CHECK`), and its folder holds the checkpoint's
 tokenizer and processor files beside it.
+
+**The bare file.** `convert tflite` writes `C/<precision>/model.tflite` (`GRAPH_NAME`) instead:
+the graph the container would hold, copied from the export as it is, read back and required to be
+that file's bytes with no `LiteRtStamp` (`GRAPH_CHECK`), with the same tokenizer and processor
+files beside it, for an app that loads the `.tflite` with LiteRT's CompiledModel.
 
 **Precisions** (`PRECISIONS`), each a set of litert-quantizer 0.12.0 rules:
 
@@ -54,8 +63,8 @@ tokenizer and processor files beside it.
   Without calibration clips the quantizer rounds the weights to nearest on the same grids, with a
   caveat on the check.
 
-`C/convert.json` records the run: the checkpoint and its digests, the language it was tuned
-for, each file's sha256 and the rules it was quantized with.
+`C/convert.json` records the run: its format, the checkpoint and its digests, the language it
+was tuned for, each file's sha256, its graph's, and the rules it was quantized with.
 """
 
 from __future__ import annotations
@@ -87,11 +96,14 @@ logger = logging.getLogger(__name__)
 
 SCHEMA: Final = "litetune.convert-stt/1"
 FORMAT: Final = "litertlm"
-# Each precision folder's model: the `.litertlm` container (`CONTAINER_SOURCE`) holding the
-# graph, its `Speech2TextMetadata` and the tokenizer; the graph itself, the bare `.tflite`, is
-# made in the work folder and packed as it is.
+TFLITE_FORMAT: Final = "tflite"
+# Each precision folder's model: for `convert litertlm`, the `.litertlm` container
+# (`CONTAINER_SOURCE`) holding the graph, its `Speech2TextMetadata` and the tokenizer; for
+# `convert tflite`, the graph itself, the bare `.tflite`. The graph is made in the work folder
+# either way, and packed or copied as it is.
 FILE_NAME: Final = "model.litertlm"
 GRAPH_NAME: Final = "model.tflite"
+FILE_NAMES: Final[Mapping[str, str]] = {FORMAT: FILE_NAME, TFLITE_FORMAT: GRAPH_NAME}
 OWNER_MARKER: Final = ".litetune-convert-stt-run"
 SCRIPT_NAME: Final = "stt_export_script.py"
 SPEC_NAME: Final = "stt_export_spec.json"
@@ -227,6 +239,7 @@ PARITY_CHECK: Final = "stt litert fp32 parity"
 INT4_CHECK: Final = "stt litert int4 weights"
 FOLDER_CHECK: Final = "stt litert folders"
 CONTAINER_CHECK: Final = "stt litertlm container {precision}"
+GRAPH_CHECK: Final = "stt tflite graph {precision}"
 # The largest metadata section the app reads (`stt_litertlm_container.dart` in
 # flutter_edge_ai_speech).
 METADATA_LIMIT: Final = 64 * 1024
@@ -347,9 +360,15 @@ class SttConvertRequest:
     timeout_s: int = DEFAULT_TIMEOUT_S
     auto_provision: bool = True
     env: envs.StageEnv = field(default_factory=_export_env)
+    # What each precision folder holds: `FORMAT`'s container or `TFLITE_FORMAT`'s bare graph.
+    fmt: str = FORMAT
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "output_dir", Path(self.output_dir))
+        if self.fmt not in FILE_NAMES:
+            raise SttConvertError(
+                f"a Whisper is written as {' or '.join(FILE_NAMES)}, not {self.fmt!r}"
+            )
         if self.calibration_data is not None:
             object.__setattr__(self, "calibration_data", Path(self.calibration_data))
         unknown = [r for r in self.recipes if r not in PRECISIONS]
@@ -369,6 +388,11 @@ class SttConvertRequest:
     @property
     def precisions(self) -> tuple[str, ...]:
         return self.recipes or PRECISIONS
+
+    @property
+    def file_name(self) -> str:
+        """The model file each precision folder holds."""
+        return FILE_NAMES[self.fmt]
 
 
 @dataclass
@@ -394,7 +418,7 @@ class SttConvertResult:
             "schema": SCHEMA,
             "litetune_version": __version__,
             "direction": stt_dataset.DIRECTION,
-            "format": FORMAT,
+            "format": self.request.fmt,
             "outcome": self.outcome.value,
             "model": self.request.model,
             "checkpoint": self.checkpoint,
@@ -1337,6 +1361,21 @@ def tflite_metadata_names(model):
     return names
 
 
+def read_graph(path, graph=None):
+    """What the bare `.tflite` at `path` holds, from one read of the file: its size, its digest
+    (the `graph_sha256` a container's graph section is named by) and its metadata names, and
+    whether it is `graph`'s bytes."""
+    import hashlib
+    with open(path, "rb") as f:
+        data = f.read()
+    out = {"bytes": len(data), "graph_sha256": hashlib.sha256(data).hexdigest(),
+           "graph_metadata": tflite_metadata_names(data)}
+    if graph is not None:
+        with open(graph, "rb") as f:
+            out["graph_same"] = data == f.read()
+    return out
+
+
 def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
     """What `dest` holds, read back from one read of the file: its preamble, its sections and
     whether each lies inside the file, its metadata's fields, its graph's metadata names, and
@@ -1755,13 +1794,21 @@ def main():
             "prompt_argmax_same": bool((file_logits[0, : len(prompt)].argmax(-1)
                                         == probe["logits"].argmax(-1)).all()),
         }
-        out["stage"] = "pack %s" % name
-        write(result_path, out)
-        pack_container(dest, spec["tokenizer_json"], tok.convert_tokens_to_ids(END_TOKEN),
-                       entry["container"], str(work / name))
-        files[name]["container"] = read_container(entry["container"], dest,
-                                                  spec["tokenizer_json"])
-        files[name]["container"]["stop_token_id"] = tok.convert_tokens_to_ids(END_TOKEN)
+        if entry.get("container"):
+            out["stage"] = "pack %s" % name
+            write(result_path, out)
+            pack_container(dest, spec["tokenizer_json"], tok.convert_tokens_to_ids(END_TOKEN),
+                           entry["container"], str(work / name))
+            files[name]["container"] = read_container(entry["container"], dest,
+                                                      spec["tokenizer_json"])
+            files[name]["container"]["stop_token_id"] = tok.convert_tokens_to_ids(END_TOKEN)
+        else:
+            # The bare file: the graph a container would hold, copied as it is.
+            out["stage"] = "copy %s" % name
+            write(result_path, out)
+            os.makedirs(os.path.dirname(entry["tflite"]), exist_ok=True)
+            shutil.copyfile(dest, entry["tflite"])
+            files[name]["graph"] = read_graph(entry["tflite"], dest)
         out["files"] = files
         write(result_path, out)
     out["stage"] = "done"
@@ -1888,16 +1935,18 @@ def _run(
     checkpoint, revision, record = _checkpoint(request)
     result.checkpoint, result.revision = checkpoint, revision
     if Path(checkpoint).is_dir() and not (Path(checkpoint) / "tokenizer.json").is_file():
-        # Before any export: the container packs the checkpoint's tokenizer.json, and a
-        # checkpoint of vocab.json and merges.txt alone has none. A Hub id's is saved by the
-        # script.
+        # Before any export: the container packs the checkpoint's tokenizer.json, the bare
+        # file's folder carries it for the app to decode with, and a checkpoint of vocab.json and
+        # merges.txt alone has none. A Hub id's is saved by the script.
+        carried = (
+            "which each .litertlm carries"
+            if request.fmt == FORMAT
+            else f"which each folder carries beside its {GRAPH_NAME}"
+        )
         _add(
             result,
             events,
-            Check.failed(
-                MODEL_CHECK,
-                f"{checkpoint} has no tokenizer.json, which each .litertlm carries",
-            ),
+            Check.failed(MODEL_CHECK, f"{checkpoint} has no tokenizer.json, {carried}"),
         )
         return
     result.checkpoint_sha256 = stt_dataset.checkpoint_digests(Path(checkpoint))
@@ -1939,12 +1988,14 @@ def _run(
     staging = folder.stage()
     work = staging / "_work"
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
+    # The script packs a "container" or copies the graph to "tflite", the folder's file.
+    out_key = "container" if request.fmt == FORMAT else "tflite"
     entries = [
         {
             "precision": p,
             "rules": precision_rules(p, tuned=bool(calibration)),
             "path": str(work / p / GRAPH_NAME),
-            "container": str(staging / p / FILE_NAME),
+            out_key: str(staging / p / request.file_name),
         }
         for p in request.precisions
     ]
@@ -2062,7 +2113,10 @@ def _run(
     for precision in request.precisions:
         entry = written.get(precision) or {}
         _add(result, events, _signature_check(precision, entry))
-        _add(result, events, _container_check(precision, entry.get("container")))
+        if request.fmt == FORMAT:
+            _add(result, events, _container_check(precision, entry.get("container")))
+        else:
+            _add(result, events, _graph_check(precision, entry.get("graph")))
     fp32 = written.get("fp32")
     if fp32 is not None:
         diff = float(fp32.get("logits_max_abs", float("inf")))
@@ -2101,10 +2155,10 @@ def int4_cache(
     language: str,
 ) -> Path | None:
     """The folder of this checkpoint's trained int4 weights (`tuned_grids`), shared by `convert
-    litertlm` and `convert onnx`: whichever runs first trains and writes it, the other reads it
-    and trains nothing, so both formats hold the same int4 weights. Keyed by the checkpoint's
-    digests, the recipe, litetune's version, the training script, the language, the clips (by
-    content) and the settings. None for a checkpoint with no local weights to key by."""
+    litertlm`, `convert tflite` and `convert onnx`: whichever runs first trains and writes it, the
+    others read it and train nothing, so every format holds the same int4 weights. Keyed by the
+    checkpoint's digests, the recipe, litetune's version, the training script, the language, the
+    clips (by content) and the settings. None for a checkpoint with no local weights to key by."""
     if not digests:
         return None
     clips = lambda cs: [[c["sha256"], c["completion"], c["language"]] for c in cs]  # noqa: E731
@@ -2158,13 +2212,7 @@ def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
         )
     if found.get("sections_in_file") is not True:
         problems.append("a section ends past the end of the file")
-    names = found.get("graph_metadata")
-    if names is None:
-        problems.append("the graph's metadata was not read")
-    elif "LiteRtStamp" in names:
-        # The app reads the stamp LiteRT's AOT compiler writes, and loads NPU builds as bare
-        # .tflite files only.
-        problems.append("the graph carries a LiteRtStamp: it is compiled for an NPU")
+    problems += _graph_problems(found, "the graph section")
     kinds = [x.get("type") for x in secs]
     for kind in ("TFLiteModel", "Speech2TextMetadataProto", "HF_Tokenizer_Zlib"):
         if kinds.count(kind) != 1:
@@ -2183,8 +2231,6 @@ def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
                 problems.append(f"the graph is bound to {items.get('backend_constraint')!r}")
         if x.get("type") == "Speech2TextMetadataProto" and (x.get("bytes") or 0) > METADATA_LIMIT:
             problems.append(f"the metadata is {x.get('bytes')} bytes, over {METADATA_LIMIT}")
-    if found.get("graph_same") is not True:
-        problems.append("the graph section is not the file the export wrote")
     if found.get("tokenizer_same") is not True or found.get("tokenizer_size_matches") is not True:
         problems.append("the tokenizer section is not the folder's tokenizer.json")
     metadata = dict(found.get("metadata") or {})
@@ -2207,6 +2253,44 @@ def _container_check(precision: str, found: Mapping[str, Any] | None) -> Check:
         name,
         f"one graph section ({found.get('graph_sha256', '')[:12]}, the file the export wrote), "
         f"Whisper metadata with stop token {stop}, the folder's tokenizer",
+        observed=dict(found),
+    )
+
+
+def _graph_problems(found: Mapping[str, Any], what: str) -> list[str]:
+    """Why the graph `found` describes (`read_graph`, or a container's graph section read by
+    `read_container`) is not the export's: no metadata names read, a `LiteRtStamp` among them,
+    or bytes not shown to be the file the export wrote."""
+    problems = []
+    names = found.get("graph_metadata")
+    if names is None:
+        problems.append(f"{what}'s metadata was not read")
+    elif "LiteRtStamp" in names:
+        # The app reads the stamp LiteRT's AOT compiler writes, and loads NPU builds as bare
+        # .tflite files only.
+        problems.append(f"{what} carries a LiteRtStamp: it is compiled for an NPU")
+    if found.get("graph_same") is not True:
+        problems.append(f"{what} is not the file the export wrote")
+    return problems
+
+
+def _graph_check(precision: str, found: Mapping[str, Any] | None) -> Check:
+    """The precision's bare `model.tflite`, read back by the script (`read_graph`): the bytes of
+    the graph the export wrote, the file `convert litertlm` packs as a container's graph section
+    (`_container_check` holds that section to the same file), with no `LiteRtStamp`."""
+    name = GRAPH_CHECK.format(precision=precision)
+    if not found:
+        return Check.failed(name, f"the script reports no {GRAPH_NAME} for this precision")
+    problems = _graph_problems(found, GRAPH_NAME)
+    if problems:
+        return Check.failed(
+            name,
+            f"the {GRAPH_NAME} is not the export's graph: " + "; ".join(problems),
+            observed=dict(found),
+        )
+    return Check.passed(
+        name,
+        f"{GRAPH_NAME} ({str(found.get('graph_sha256', ''))[:12]}) is the file the export wrote",
         observed=dict(found),
     )
 
@@ -2393,7 +2477,7 @@ def _install(
             if (source / carried).is_file():
                 shutil.copyfile(source / carried, staging / precision / carried)
                 names.append(f"{precision}/{carried}")
-        names.append(f"{precision}/{FILE_NAME}")
+        names.append(f"{precision}/{request.file_name}")
     stale = [k for k in folder.previous if k.split("/")[0] in PRECISIONS and k not in names]
     try:
         folder.remove_owned(stale)
@@ -2405,14 +2489,16 @@ def _install(
         )
         return
     table = (result.script.get("fp16_table") or {}).get("table")
+    # Where the script reported the graph it read back: the container's section, or the file.
+    report = "container" if request.fmt == FORMAT else "graph"
     for precision in request.precisions:
-        path = request.output_dir / precision / FILE_NAME
+        path = request.output_dir / precision / request.file_name
         result.files[precision] = {
             "path": str(path),
             "bytes": path.stat().st_size,
             "sha256": stt_dataset.sha256_file(path),
             "graph_sha256": ((result.script.get("files") or {}).get(precision) or {})
-            .get("container", {})
+            .get(report, {})
             .get("graph_sha256"),
             "recipe": recipe_name(
                 precision, tuned=bool((result.calibration or {}).get("clips")), fp16_table=table
@@ -2421,13 +2507,14 @@ def _install(
             if precision == "fp16" and table in FP16_TABLES
             else STORAGE[precision],
         }
-        events.artifact(str(path), name=f"{precision}/{FILE_NAME}")
+        events.artifact(str(path), name=f"{precision}/{request.file_name}")
     _add(
         result,
         events,
         Check.passed(
             FOLDER_CHECK,
-            f"{len(request.precisions)} folders in {request.output_dir}, each a {FILE_NAME} "
+            f"{len(request.precisions)} folders in {request.output_dir}, each a "
+            f"{request.file_name} "
             "with the checkpoint's tokenizer beside it",
         ),
     )

@@ -162,25 +162,56 @@ def test_a_split_listing_one_clip_id_twice_is_refused(tmp_path):
         stt_dataset.read_split(path)
 
 
-@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite", "onnx"])
 def test_a_precision_folder_is_known_by_its_file_and_its_runs_record(tmp_path, fmt):
     folder = tmp_path / "c" / "x"
     folder.mkdir(parents=True)
     (folder / stt_dataset.FOLDER_FILES[fmt]).write_text("x")
     record = tmp_path / "c" / stt_dataset.CONVERT_RECORD_NAME
-    other = "onnx" if fmt == "litertlm" else "litertlm"
     is_folder = {
         "litertlm": stt_dataset.is_stt_litert_folder,
+        "tflite": stt_dataset.is_stt_litert_folder,
         "onnx": stt_dataset.is_stt_onnx_folder,
     }
+    assert set(is_folder) == set(stt_dataset.FOLDER_FILES)
     assert not is_folder[fmt](folder)  # no record
     record.write_text(json.dumps({"direction": "vla", "format": fmt}))
     assert not is_folder[fmt](folder)
-    record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": other}))
-    assert not is_folder[fmt](folder)
+    for other in set(stt_dataset.FOLDER_FILES) - {fmt}:
+        # The record names a format whose file the folder does not hold.
+        record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": other}))
+        assert not stt_dataset.is_stt_litert_folder(folder)
+        assert not stt_dataset.is_stt_onnx_folder(folder)
     record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": fmt}))
     assert is_folder[fmt](folder)
-    assert not is_folder[other](folder)
+    other_kind = (
+        stt_dataset.is_stt_litert_folder if fmt == "onnx" else stt_dataset.is_stt_onnx_folder
+    )
+    assert not other_kind(folder)
+
+
+def test_each_litert_format_writes_the_file_stt_dataset_knows_its_folder_by():
+    for fmt, name in stt_litert.FILE_NAMES.items():
+        assert stt_dataset.FOLDER_FILES[fmt] == name
+    assert set(stt_litert.FILE_NAMES) == set(stt_dataset.LITERT_FORMATS)
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite"])
+def test_a_precision_folders_file_names_it_only_as_its_runs_format(tmp_path, fmt):
+    folder = tmp_path / "c" / "int8"
+    folder.mkdir(parents=True)
+    for name in stt_litert.FILE_NAMES.values():
+        (folder / name).write_bytes(b"x")
+    (folder / "tokenizer.json").write_text("{}")
+    (tmp_path / "c" / stt_dataset.CONVERT_RECORD_NAME).write_text(
+        json.dumps({"direction": stt_dataset.DIRECTION, "format": fmt})
+    )
+    other = next(f for f in stt_litert.FILE_NAMES if f != fmt)
+    assert stt_dataset.stt_litert_folder(folder) == folder
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAMES[fmt]) == folder
+    # The other format's file, left beside it, is not what this run wrote.
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAMES[other]) is None
+    assert stt_dataset.stt_litert_folder(folder / "tokenizer.json") is None
 
 
 def test_sha256_file_reads_a_file_longer_than_one_block(tmp_path):
@@ -634,6 +665,18 @@ def container_report(precision: str, **change: Any) -> dict[str, Any]:
     }
 
 
+def graph_report(precision: str, **change: Any) -> dict[str, Any]:
+    """What the script reads back from a precision's bare `model.tflite` (`read_graph`) when it
+    is the graph the export wrote."""
+    return {
+        "bytes": 50,
+        "graph_sha256": "graph-" + precision,
+        "graph_metadata": ["min_runtime_version"],
+        "graph_same": True,
+        **change,
+    }
+
+
 def exported(
     match: dict[str, Any] | None = None,
     fp32_diff: float = 1e-5,
@@ -642,24 +685,37 @@ def exported(
     tables: list[dict[str, Any]] | None = None,
     tuning: dict[str, Any] | None = None,
     containers: dict[str, dict[str, Any]] | None = None,
+    graphs: dict[str, dict[str, Any] | None] | None = None,
 ):
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_litert.SCRIPT_NAME:
             return None
         files = {}
         for entry in spec["precisions"]:
+            precision = entry["precision"]
             Path(entry["path"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(entry["path"]).write_bytes(b"tflite " + entry["precision"].encode())
-            Path(entry["container"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(entry["container"]).write_bytes(b"litertlm " + entry["precision"].encode())
-            files[entry["precision"]] = {
+            Path(entry["path"]).write_bytes(b"tflite " + precision.encode())
+            files[precision] = {
                 "signatures": SIGNATURES,
-                "logits_max_abs": fp32_diff if entry["precision"] == "fp32" else 0.3,
+                "logits_max_abs": fp32_diff if precision == "fp32" else 0.3,
                 "prompt_argmax_same": True,
                 "seconds": 1.0,
-                "container": (containers or {}).get(entry["precision"])
-                or container_report(entry["precision"]),
             }
+            # The script packs a container, or copies the graph as the folder's model.tflite.
+            if "container" in entry:
+                Path(entry["container"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(entry["container"]).write_bytes(b"litertlm " + precision.encode())
+                files[precision]["container"] = (containers or {}).get(
+                    precision
+                ) or container_report(precision)
+            else:
+                Path(entry["tflite"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(entry["tflite"]).write_bytes(b"tflite " + precision.encode())
+                files[precision]["graph"] = (
+                    graphs[precision]
+                    if graphs is not None and precision in graphs
+                    else graph_report(precision)
+                )
         result: dict[str, Any] = {
             "stage": "done",
             "wrapper": {"encoder_max_abs": 5e-5, "decoder_max_abs": 4e-5},
@@ -1078,15 +1134,18 @@ TOKENIZER = {
 }
 
 
-def converted_folder(tmp_path: Path, tuned: Path) -> Path:
+def converted_folder(tmp_path: Path, tuned: Path, fmt: str = "litertlm") -> Path:
+    """The int8 folder a `convert litertlm` (or, with `fmt` "tflite", `convert tflite`) run
+    wrote, with its convert.json."""
     root = tmp_path / "lit"
+    name = stt_litert.FILE_NAMES[fmt]
     (root / "int8").mkdir(parents=True)
-    (root / "int8" / stt_litert.FILE_NAME).write_bytes(b"x")
+    (root / "int8" / name).write_bytes(b"x")
     (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
-    digest = stt_dataset.sha256_file(root / "int8" / stt_litert.FILE_NAME)
+    digest = stt_dataset.sha256_file(root / "int8" / name)
     record = {
         "direction": "stt",
-        "format": "litertlm",
+        "format": fmt,
         "outcome": "passed",
         "language": "sw",
         "model": str(tuned),
@@ -1107,6 +1166,8 @@ def decoded(candidate_ids: Callable[[int], list[int]], text: Callable[[list[int]
             out = {"stage": "done", "rows": rows, "runtime": runtime}
             if "container" in spec:
                 out["container"] = container_report("int8")
+            if "graph" in spec:
+                out["graph"] = graph_report("int8")
             return out
         if script == "reference.py":
             sides = {}

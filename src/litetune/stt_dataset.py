@@ -115,9 +115,16 @@ def is_stt_split(path: str | Path | None) -> bool:
     return record is not None and record.get("kind") == SPLIT_KIND
 
 
-# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.litertlm`,
-# `stt_onnx` `<C>/<provider>-<precision>/genai_config.json`, each run's convert.json in `<C>`.
-FOLDER_FILES: Final[Mapping[str, str]] = {"litertlm": "model.litertlm", "onnx": "genai_config.json"}
+# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.litertlm`
+# (`convert litertlm`) or `<C>/<precision>/model.tflite` (`convert tflite`), `stt_onnx`
+# `<C>/<provider>-<precision>/genai_config.json`, each run's convert.json in `<C>`.
+FOLDER_FILES: Final[Mapping[str, str]] = {
+    "litertlm": "model.litertlm",
+    "tflite": "model.tflite",
+    "onnx": "genai_config.json",
+}
+# The formats `stt_litert` writes, each one LiteRT graph per precision folder.
+LITERT_FORMATS: Final = ("litertlm", "tflite")
 
 
 def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:
@@ -131,14 +138,18 @@ def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:
 
 
 def stt_litert_folder(path: str | Path | None) -> Path | None:
-    """The precision folder `path` names: the folder itself, or its `model.litertlm`, as every
-    other `.litertlm` is given to verify. None for anything else."""
+    """The precision folder `path` names: the folder itself, or its `model.litertlm` or
+    `model.tflite`, as every other LiteRT file is given to verify, the file being the one its
+    run's format writes. None for anything else."""
     if path is None:
         return None
     path = Path(path)
-    if path.name == FOLDER_FILES["litertlm"] and path.is_file():
-        path = path.parent
-    return path if folder_record(path, "litertlm") is not None else None
+    if path.is_file():
+        fmt = next((f for f in LITERT_FORMATS if FOLDER_FILES[f] == path.name), None)
+        if fmt is None or folder_record(path.parent, fmt) is None:
+            return None
+        return path.parent
+    return path if any(folder_record(path, f) is not None for f in LITERT_FORMATS) else None
 
 
 def is_stt_litert_folder(path: str | Path | None) -> bool:

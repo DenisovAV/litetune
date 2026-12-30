@@ -774,8 +774,10 @@ Before you start:
 `convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.litertlm`
 (the graph, its speech-to-text metadata and the tokenizer) beside the checkpoint's tokenizer and
 processor files, what the app is given
-([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)). `convert onnx` writes
-`onnx/<provider>-<precision>/` for `cpu`, `cuda` and `webgpu`.
+([A Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)). `convert tflite` writes
+the same folders with the graph alone, a bare `model.tflite`, for an app that loads it with
+LiteRT's CompiledModel. `convert onnx` writes `onnx/<provider>-<precision>/` for `cpu`, `cuda`
+and `webgpu`.
 
 `verify` decodes the held-out clips on both sides with the app's policy and scores corpus word
 error rate (WER) after one language-neutral normalisation (NFKC, case folded, punctuation and

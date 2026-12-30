@@ -1,7 +1,9 @@
 """The Whisper `.litertlm` container (`stt_litert.CONTAINER_SOURCE`) packed and read back with the
 litert-lm-builder the export environment pins, the way the export script and verify's candidate
-script do, and judged by `_container_check`. CI runs it in `int4-tuning-on-small-models`, which
-installs that builder."""
+script do, and judged by `_container_check`; and the bare `model.tflite` `convert tflite` writes,
+read back by `read_graph` and judged by `_graph_check`. CI runs it in
+`int4-tuning-on-small-models`, which installs that builder; the bare file's tests need flatbuffers
+alone."""
 
 from __future__ import annotations
 
@@ -13,7 +15,6 @@ import pytest
 
 from litetune import stt_litert
 
-pytest.importorskip("litert_lm_builder")
 flatbuffers = pytest.importorskip("flatbuffers")
 
 STOP = 50257
@@ -66,6 +67,7 @@ def inputs(tmp_path):
 
 
 def _packed(source, graph, tokenizer, tmp_path):
+    pytest.importorskip("litert_lm_builder")
     dest = tmp_path / "out" / stt_litert.FILE_NAME
     source["pack_container"](str(graph), str(tokenizer), STOP, str(dest), str(tmp_path / "work"))
     return dest
@@ -140,3 +142,66 @@ def test_a_damaged_file_is_refused(source, inputs, tmp_path, edit, wanted):
     _, check = _judged(source, dest, graph, tokenizer)
     assert check.outcome.value == "failed"
     assert wanted in check.detail
+
+
+# --- the bare model.tflite ------------------------------------------------------------------------
+
+
+def test_a_bare_graph_reads_back_as_the_file_the_export_wrote(source, inputs, tmp_path):
+    import hashlib
+    import shutil
+
+    graph, _ = inputs
+    bare = tmp_path / "out" / "model.tflite"
+    bare.parent.mkdir()
+    shutil.copyfile(graph, bare)
+    found = source["read_graph"](str(bare), str(graph))
+    assert found == {
+        "bytes": graph.stat().st_size,
+        "graph_sha256": hashlib.sha256(graph.read_bytes()).hexdigest(),
+        "graph_metadata": ["min_runtime_version"],
+        "graph_same": True,
+    }
+    check = stt_litert._graph_check("int4", found)
+    assert check.outcome.value == "passed", check.detail
+
+
+def test_a_bare_graph_read_without_the_exports_file_is_not_shown_the_same(source, inputs):
+    graph, _ = inputs
+    found = source["read_graph"](str(graph))
+    assert "graph_same" not in found
+    assert stt_litert._graph_check("int4", found).outcome.value == "failed"
+
+
+def test_a_bare_graph_that_is_not_the_exports_reads_back_as_different(source, inputs, tmp_path):
+    graph, _ = inputs
+    other = tmp_path / "other.tflite"
+    other.write_bytes(tflite(["min_runtime_version", "x"]))
+    found = source["read_graph"](str(other), str(graph))
+    assert found["graph_same"] is False
+    assert found["graph_metadata"] == ["min_runtime_version", "x"]
+    check = stt_litert._graph_check("int4", found)
+    assert "model.tflite is not the file the export wrote" in check.detail
+
+
+def test_a_bare_graph_compiled_for_an_npu_is_refused(source, tmp_path):
+    stamped = tmp_path / "npu.tflite"
+    stamped.write_bytes(tflite(["min_runtime_version", "LiteRtStamp"]))
+    check = stt_litert._graph_check("int4", source["read_graph"](str(stamped), str(stamped)))
+    assert check.outcome.value == "failed"
+    assert "compiled for an NPU" in check.detail
+
+
+def test_the_bare_file_is_the_graph_section_of_the_container_of_the_same_graph(
+    source, inputs, tmp_path
+):
+    # convert tflite copies the export's graph; convert litertlm packs that same file. The bytes
+    # verify runs from a container are the bare file's, and both are named by one digest.
+    graph, tokenizer = inputs
+    dest = _packed(source, graph, tokenizer, tmp_path)
+    section = tmp_path / "section.tflite"
+    packed = source["read_container"](str(dest), str(graph), str(tokenizer), str(section))
+    bare = source["read_graph"](str(graph))
+    assert section.read_bytes() == graph.read_bytes()
+    assert packed["graph_sha256"] == bare["graph_sha256"]
+    assert packed["graph_metadata"] == bare["graph_metadata"]

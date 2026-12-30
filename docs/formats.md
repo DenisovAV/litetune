@@ -17,7 +17,8 @@ In reading order:
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
 - a speech-to-text model: a Whisper as one `.litertlm` per precision, holding a two-signature
-  LiteRT graph, or as one onnxruntime-genai folder per provider and precision;
+  LiteRT graph, as that graph alone, a bare `.tflite` per precision, or as one
+  onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
   one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe;
   π0.5 as four LiteRT graphs, or four ONNX graphs, per recipe.
@@ -1428,14 +1429,15 @@ audio turn and its text answers did not change; a turn carrying both was
 answered for the image alone, as Google's own bundles answer it through the same
 runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).
 
-## A Whisper: `convert litertlm` and `convert onnx`
+## A Whisper: `convert litertlm`, `convert tflite` and `convert onnx`
 
-A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with the same two
+A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with all three
 subcommands; `--model` being a Whisper (a folder `tune` wrote, a Whisper checkpoint folder, or
 `openai/whisper-tiny`, `-base` or `-small`) is what selects this path.
 
 ```bash
 litetune convert litertlm --model tuned --output-dir conv     # fp32, fp16, int8, int4
+litetune convert tflite --model tuned --output-dir bare       # the same four, bare .tflite
 litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgpu × the same four
 ```
 
@@ -1452,7 +1454,19 @@ accepts: the `LITERTLM` preamble at version 1, those sections and fields and no 
 section inside the file, a graph with no NPU stamp that is the graph it exported byte for byte,
 and the tokenizer to be the checkpoint's
 (`stt litertlm container <precision>` in `convert.json`); `verify` copies the graph out of the
-container, as the app does, and runs it. The graph has the layout of Google's
+container, as the app does, and runs it.
+
+**A bare `.tflite`.** `convert tflite` runs the same export and writes each precision as
+`bare/<precision>/model.tflite` beside the same tokenizer and processor files: the graph
+`convert litertlm` packs into its container, made by the same export from the same trained int4
+weights, for an app that loads a `.tflite` with LiteRT's CompiledModel. `convert` reads each file
+back and requires it to be the file the export wrote byte for byte, as it requires of the
+container's graph section, with no NPU stamp (`stt tflite graph <precision>` in `convert.json`,
+whose `format` is `tflite`); `verify --model bare/<precision>` (or its `model.tflite`) runs it as it is, with
+the same checks and the same report, which names the format. Everything below holds for both
+LiteRT formats.
+
+The graph has the layout of Google's
 `litert-community/whisper-*` files, which the app's Whisper profile runs: one stateless graph
 with two signatures,
 `encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
@@ -1491,13 +1505,13 @@ CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise. `convert.json
 under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
 with the reason for one that left the weights as they were (too few clips, no lower KL, too
 small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and
-the check says so. A local checkpoint is trained once for both formats: the trained integers,
+the check says so. A local checkpoint is trained once for every format: the trained integers,
 scales and biases go to `stt-int4/` under `LITETUNE_CACHE_DIR`, keyed by the checkpoint, the
-clips and the settings, and a later `convert litertlm` or `convert onnx` of it reads them, trains
-nothing, and its int4 check says so. The export runs in
+clips and the settings, and a later `convert litertlm`, `convert tflite` or `convert onnx` of it
+reads them, trains nothing, and its int4 check says so. The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
-and `--no-provision`; every other `convert litertlm` flag is refused by name.
+and `--no-provision`; every other `convert litertlm` or `convert tflite` flag is refused by name.
 
 **ONNX.** Each provider and precision becomes `onnx/<provider>-<precision>/`, onnxruntime-genai
 0.20.0's own Whisper build: `encoder.onnx`, a decoder with its key-value cache,
@@ -1515,7 +1529,7 @@ its input axis. The output projection, which is the embedding table, is an 8-bit
 with one block and one scale per row, and the lookup reads those bytes, so the table is one int8
 tensor. The two convolutions, the position tables, the norms and the biases stay float. With a split recorded
 by `tune`, these are the weights QAT and the tuning made (above), the LiteRT int4 file's when
-that convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
+a LiteRT convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
 moved into them are set to identity; the int4 check reads every written weight back from the
 saved graph and requires it to be what was written. Without a split, the `MatMulNBits` are the
 builder's own rounding, the attention weights are rounded to nearest, each block's scale its

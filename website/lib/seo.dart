@@ -215,13 +215,13 @@ const String kRobotsDescription =
     'SmolVLA, GR00T N1.7 and π0.5 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
 
-/// Whisper tiny, base and small tuned with LoRA, converted to a .litertlm and
-/// to ONNX and checked against the tuned checkpoint on word error rate
-/// (docs/tasks.md, *Speech to text: a Whisper*; `SpeechModels`).
+/// Whisper tiny, base and small tuned with LoRA, converted to a .litertlm, to
+/// a bare .tflite and to ONNX and checked against the tuned checkpoint on word
+/// error rate (docs/tasks.md, *Speech to text: a Whisper*; `SpeechModels`).
 const String kSpeechDescription =
-    'Whisper tiny, base and small fine-tuned on speech with LoRA, converted '
-    'to .litertlm and ONNX, and checked against the tuned model on word error '
-    'rate.';
+    'Whisper tiny, base and small tuned on speech with LoRA, converted to '
+    '.litertlm, .tflite and ONNX, and checked against the tuned model on word '
+    'error rate.';
 
 /// A model page's `<h1>`, and its title before the site's name: the model,
 /// what litetune does to it, the formats it converts it to ([ModelFormat],

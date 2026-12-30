@@ -1068,6 +1068,53 @@ def test_convert_tflite_writes_a_whisper_through_its_litert_export(tmp_path, mon
     assert request.recipes == ("int4",)
     assert request.calibration_data == tmp_path / "c.json"
     assert request.auto_provision
+    assert request.fmt == "tflite" and request.file_name == "model.tflite"
+
+
+def test_convert_litertlm_writes_a_whisper_as_its_container(tmp_path, monkeypatch, capsys):
+    from litetune import stt_litert
+
+    seen: list[stt_litert.SttConvertRequest] = []
+
+    def fake(request, events=None):
+        seen.append(request)
+        raise stt_litert.SttConvertError("stopped here by the test")
+
+    monkeypatch.setattr(stt_litert, "run_stt_convert", fake)
+    out = tmp_path / "out"
+    argv = ["convert", "litertlm", "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    assert main([*argv, "--recipe", "int8"]) == 4
+    (request,) = seen
+    assert request.fmt == "litertlm" and request.file_name == "model.litertlm"
+    assert request.recipes == ("int8",)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "flag"),
+    [
+        ("tflite", ["--train-metrics", "m.json"]),
+        ("tflite", ["--base-model", "openai/whisper-tiny"]),
+        ("litertlm", ["--train-metrics", "m.json"]),
+        ("litertlm", ["--npu", "SM8750"]),
+    ],
+)
+def test_a_whisper_refuses_a_flag_its_export_does_not_read_naming_the_command(
+    tmp_path, monkeypatch, capsys, fmt, flag
+):
+    from litetune import stt_litert
+
+    ran: list[object] = []
+    monkeypatch.setattr(stt_litert, "run_stt_convert", lambda *a, **k: ran.append(a))
+    out = tmp_path / "out"
+    argv = ["convert", fmt, "--model", "openai/whisper-tiny", "--output-dir", str(out), *flag]
+    assert main(argv) == 4
+    err = capsys.readouterr().err
+    assert (
+        f"{flag[0]}: openai/whisper-tiny is a Whisper, whose LiteRT export "
+        f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
+        "--timeout-s and --no-provision"
+    ) in err
+    assert not ran and not out.exists()
 
 
 def test_convert_onnx_model_help_says_it_takes_a_local_directory():

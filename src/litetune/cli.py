@@ -488,8 +488,8 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            "policy (scored by action), or a Whisper's .litertlm or ONNX folder against the "
-            f"checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
+            "policy (scored by action), or a Whisper's .litertlm, .tflite or ONNX folder against "
+            f"the checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -502,8 +502,9 @@ def _add_verify(sub) -> None:
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
             "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, GR00T N1.7 or "
-            "π0.5), scored by action, or for a Whisper (one precision's folder), scored by "
-            "word error rate"
+            "π0.5), scored by action, or one `convert litertlm`, `convert tflite` or "
+            "`convert onnx` wrote for a Whisper (one precision's folder, or its "
+            "model.litertlm or model.tflite), scored by word error rate"
         ),
     )
     verify.add_argument(
@@ -1265,15 +1266,17 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx); a Whisper to .litertlm or onnxruntime-genai folders; a robot policy "
+        "(convert onnx); a Whisper to .litertlm, bare .tflite or onnxruntime-genai folders; a "
+        "robot policy "
         "to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
-            "graphs or five ONNX graphs per recipe, π0.5 as four of either. So does a Whisper: "
-            "one .litertlm per precision, holding a LiteRT graph with two signatures, encode "
-            "and decode, or an "
+            "graphs or five ONNX graphs per recipe, π0.5 as four of either. A Whisper takes "
+            "all three: one .litertlm per precision, holding a LiteRT graph with two "
+            "signatures, encode and decode; that graph as a bare model.tflite per precision "
+            "(convert tflite); or an "
             "onnxruntime-genai folder per provider and precision."
         ),
     ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx,tflite}")
@@ -1580,6 +1583,10 @@ def _add_convert_tflite(formats) -> None:
             "Write a checkpoint as bare LiteRT files, one folder per precision holding "
             "model.tflite and what the family's runtime reads beside it, for an app that loads "
             f"a .tflite with LiteRT's CompiledModel rather than a .litertlm. Families: {names}. "
+            "A Whisper is written at fp32, fp16, int8 or int4 as <output-dir>/<precision>/"
+            "model.tflite, the graph `convert litertlm` packs into its .litertlm, from the same "
+            "export and the same trained int4 weights, with the checkpoint's tokenizer and "
+            "processor files beside it. "
             "Any other checkpoint is refused before anything runs. `litetune verify --model "
             f"<folder>` measures what it wrote. {STAGE_EXIT_CODE_HELP}"
         ),
@@ -3327,9 +3334,10 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-def _convert_stt_litert(args: argparse.Namespace) -> int:
+def _convert_stt_litert(args: argparse.Namespace, fmt: str = "litertlm") -> int:
     """`convert litertlm --model <Whisper>`: one `.litertlm` per precision (`stt_litert`),
-    chosen by what the checkpoint is, not by a flag."""
+    chosen by what the checkpoint is, not by a flag; with `fmt` "tflite", `convert tflite`'s
+    bare `model.tflite` per precision from the same export."""
     from litetune import stt_litert
 
     given = [
@@ -3339,8 +3347,9 @@ def _convert_stt_litert(args: argparse.Namespace) -> int:
     ]
     if given:
         raise stt_litert.SttConvertError(
-            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export reads only "
-            "--recipe, --output-dir, --calibration-data, --timeout-s and --no-provision"
+            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export "
+            f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
+            "--timeout-s and --no-provision"
         )
     request = stt_litert.SttConvertRequest(
         model=args.model,
@@ -3349,11 +3358,18 @@ def _convert_stt_litert(args: argparse.Namespace) -> int:
         calibration_data=args.calibration_data,
         timeout_s=args.timeout_s if args.timeout_s is not None else stt_litert.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,
+        fmt=fmt,
     )
     result = stt_litert.run_stt_convert(request, events=_stream())
     if not _report(result.as_dict(), lambda: stt_litert.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_stt_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite --model <Whisper>`: one bare `model.tflite` per precision, the graph
+    `convert litertlm` packs, with the checkpoint's tokenizer beside it (`stt_litert`)."""
+    return _convert_stt_litert(args, fmt="tflite")
 
 
 def _convert_vla_npu(args: argparse.Namespace, groot: bool, pi05: bool = False) -> int:
@@ -3412,7 +3428,7 @@ TFLITE_FAMILIES: tuple[_TfliteFamily, ...] = (
     _TfliteFamily(
         "a Whisper (tiny, base or small)",
         stt_dataset.is_stt_model,
-        _convert_stt_litert,
+        _convert_stt_tflite,
     ),
 )
 

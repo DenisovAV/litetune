@@ -144,8 +144,8 @@ ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and 
 (`vla-groot`'s pins with LIBERO and MuJoCo); for π0.5, `vla-pi05` (LeRobot with its `pi`, `peft`
 and `dataset` extras, ai-edge-litert and ONNX Runtime: the same four uses) and `vla-pi05-sim`
 (`vla-pi05`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
-reference use `tune`'s environment, `convert litertlm` and `verify` of its LiteRT file the
-export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
+reference use `tune`'s environment, `convert litertlm`, `convert tflite` and `verify` of its
+LiteRT file the export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
 nothing.
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
@@ -198,7 +198,7 @@ share one.
   generating again, notes it, and records it as `generations_reused` in the backend's manifest.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
   `stt-int4/` holds a Whisper checkpoint's trained int4 weights, one folder per key: the first
-  `convert litertlm` or `convert onnx` at int4 writes them, and a later one with the same key
+  `convert litertlm`, `convert tflite` or `convert onnx` at int4 writes them, and a later one with the same key
   (the checkpoint's weights and `config.json`, the training clips' contents and transcripts,
   the clips that choose the step and fit the tuning, the settings, the language, the training
   script, litetune's version) reads them and trains nothing; its `int4.cache` in `convert.json`

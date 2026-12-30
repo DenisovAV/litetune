@@ -204,7 +204,8 @@ class Formats extends StatelessComponent {
           Component.text(
             " — a robot policy for LiteRT's "
             'CompiledModel: SmolVLA, one file per recipe; GR00T N1.7 and π0.5, four '
-            'graphs per recipe',
+            'graphs per recipe; a Whisper, one file per precision (convert '
+            'tflite), the graph its .litertlm holds',
           ),
         ]),
         _row('ONNX Runtime', [

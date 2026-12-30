@@ -1193,3 +1193,178 @@ def test_a_checkpoint_without_a_tokenizer_json_is_refused_before_any_export(tool
     assert [c.name for c in failed] == [stt_litert.MODEL_CHECK]
     assert "no tokenizer.json" in failed[0].detail
     assert len(toolchain.specs) == before  # no script ran
+
+
+# --- convert tflite: the bare graph --------------------------------------------------------------
+
+
+def _converted(
+    tmp_path: Path, toolchain: FakeSttToolchain, model: Path, fmt: str, out: str = "lit", **kw: Any
+) -> stt_litert.SttConvertResult:
+    toolchain.answer = kw.pop("answer", None) or exported()
+    return stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(model=str(model), output_dir=tmp_path / out, fmt=fmt, **kw)
+    )
+
+
+def test_a_format_litert_does_not_write_is_refused(tmp_path):
+    with pytest.raises(stt_litert.SttConvertError, match="litertlm or tflite, not 'onnx'"):
+        stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path, fmt="onnx")
+
+
+def test_a_request_writes_a_litertlm_unless_asked_for_the_bare_file(tmp_path):
+    request = stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path)
+    assert request.fmt == "litertlm" and request.file_name == "model.litertlm"
+    bare = stt_litert.SttConvertRequest(model=BASE, output_dir=tmp_path, fmt="tflite")
+    assert bare.file_name == "model.tflite"
+
+
+def test_convert_tflite_writes_one_bare_tflite_per_precision(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    result = _converted(tmp_path, toolchain, model, "tflite")
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    record = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert record["format"] == "tflite"
+    for precision in stt_litert.PRECISIONS:
+        folder = tmp_path / "lit" / precision
+        assert (folder / "model.tflite").read_bytes() == b"tflite " + precision.encode()
+        assert not (folder / stt_litert.FILE_NAME).exists()
+        assert (folder / "tokenizer.json").is_file()
+        assert stt_dataset.is_stt_litert_folder(folder)
+        entry = record["files"][precision]
+        assert entry["path"] == str(folder / "model.tflite")
+        assert entry["sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+        assert entry["graph_sha256"] == "graph-" + precision
+    names = [c.name for c in result.checks.checks]
+    for precision in stt_litert.PRECISIONS:
+        assert stt_litert.GRAPH_CHECK.format(precision=precision) in names
+        assert stt_litert.CONTAINER_CHECK.format(precision=precision) not in names
+    folders = next(c for c in result.checks.checks if c.name == stt_litert.FOLDER_CHECK)
+    assert "each a model.tflite with the checkpoint's tokenizer" in folders.detail
+
+
+def test_the_script_copies_the_graph_for_tflite_and_packs_it_for_litertlm(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    _converted(tmp_path, toolchain, model, "tflite", recipes=("int8",))
+    (bare,) = toolchain.specs[-1][1]["precisions"]
+    _converted(tmp_path, toolchain, model, "litertlm", out="lit2", recipes=("int8",))
+    (packed,) = toolchain.specs[-1][1]["precisions"]
+    assert bare["tflite"].endswith(str(Path("int8") / "model.tflite")) and "container" not in bare
+    assert packed["container"].endswith(str(Path("int8") / "model.litertlm"))
+    assert "tflite" not in packed
+    # The same graph is made either way: the same rules, the same work-folder file.
+    assert bare["rules"] == packed["rules"]
+    assert Path(bare["path"]).name == Path(packed["path"]).name == stt_litert.GRAPH_NAME
+    names = [
+        c.name
+        for c in _converted(
+            tmp_path, toolchain, model, "litertlm", out="lit3", recipes=("int8",)
+        ).checks.checks
+    ]
+    assert stt_litert.CONTAINER_CHECK.format(precision="int8") in names
+    assert stt_litert.GRAPH_CHECK.format(precision="int8") not in names
+
+
+def test_both_formats_read_one_int4_cache(toolchain, tmp_path, monkeypatch):
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    model = _tuned(tmp_path, toolchain)
+    _converted(tmp_path, toolchain, model, "tflite", recipes=("int4",))
+    bare = toolchain.specs[-1][1]
+    _converted(tmp_path, toolchain, model, "litertlm", out="lit2", recipes=("int4",))
+    packed = toolchain.specs[-1][1]
+    assert bare["int4_cache"] is not None
+    assert bare["int4_cache"] == packed["int4_cache"]
+    assert Path(bare["int4_cache"]).parent.name == stt_litert.INT4_CACHE_DIR
+    assert bare["calibration"] == packed["calibration"] and bare["tuning"] == packed["tuning"]
+
+
+def test_a_graph_the_export_wrote_passes():
+    check = stt_litert._graph_check("int8", test_stt.graph_report("int8"))
+    assert check.outcome is Outcome.PASSED
+    assert check.detail == "model.tflite (graph-int8) is the file the export wrote"
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"graph_same": False}, "model.tflite is not the file the export wrote"),
+        # Read back without the export's file to compare with: not compared is not the same.
+        ({"graph_same": None}, "model.tflite is not the file the export wrote"),
+        (
+            {"graph_metadata": ["min_runtime_version", "LiteRtStamp"]},
+            "model.tflite carries a LiteRtStamp: it is compiled for an NPU",
+        ),
+        ({"graph_metadata": None}, "model.tflite's metadata was not read"),
+    ],
+)
+def test_a_graph_that_is_not_the_exports_fails(change, said):
+    check = stt_litert._graph_check("int8", test_stt.graph_report("int8", **change))
+    assert check.outcome is Outcome.FAILED
+    assert check.name == stt_litert.GRAPH_CHECK.format(precision="int8")
+    assert check.detail.startswith("the model.tflite is not the export's graph: ")
+    assert said in check.detail
+
+
+def test_a_graph_check_names_only_what_is_wrong():
+    check = stt_litert._graph_check("int8", test_stt.graph_report("int8", graph_same=False))
+    assert check.detail == (
+        "the model.tflite is not the export's graph: model.tflite is not the file the export wrote"
+    )
+
+
+@pytest.mark.parametrize("found", [None, {}])
+def test_no_graph_reported_fails(found):
+    check = stt_litert._graph_check("int8", found)
+    assert check.outcome is Outcome.FAILED
+    assert check.detail == "the script reports no model.tflite for this precision"
+
+
+@pytest.mark.parametrize(
+    "graph", [test_stt.graph_report("int8", graph_same=False), None], ids=["other", "none"]
+)
+def test_a_bare_file_that_is_not_the_exports_graph_fails_the_convert(toolchain, tmp_path, graph):
+    model = _tuned(tmp_path, toolchain)
+    result = _converted(
+        tmp_path,
+        toolchain,
+        model,
+        "tflite",
+        recipes=("int8",),
+        answer=exported(graphs={"int8": graph}),
+    )
+    assert result.outcome is Outcome.FAILED
+    failed = [c.name for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert failed == [stt_litert.GRAPH_CHECK.format(precision="int8")]
+    assert not (tmp_path / "lit" / "int8").exists()
+
+
+def test_converting_to_tflite_where_a_litertlm_was_removes_the_container(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    assert _converted(tmp_path, toolchain, model, "litertlm", recipes=("int8",)).outcome is (
+        Outcome.PASSED
+    )
+    assert (tmp_path / "lit" / "int8" / "model.litertlm").is_file()
+    assert _converted(tmp_path, toolchain, model, "tflite", recipes=("int8",)).outcome is (
+        Outcome.PASSED
+    )
+    assert (tmp_path / "lit" / "int8" / "model.tflite").is_file()
+    assert not (tmp_path / "lit" / "int8" / "model.litertlm").exists()
+    record = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert record["format"] == "tflite"
+
+
+@pytest.mark.parametrize(
+    ("fmt", "said"),
+    [
+        ("litertlm", "has no tokenizer.json, which each .litertlm carries"),
+        ("tflite", "has no tokenizer.json, which each folder carries beside its model.tflite"),
+    ],
+)
+def test_a_checkpoint_without_a_tokenizer_json_is_refused_naming_what_needs_it(
+    toolchain, tmp_path, fmt, said
+):
+    model = _tuned(tmp_path, toolchain)
+    (stt_dataset.checkpoint_dir(model) / "tokenizer.json").unlink()
+    result = _converted(tmp_path, toolchain, model, fmt)
+    (failed,) = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
+    assert said in failed.detail

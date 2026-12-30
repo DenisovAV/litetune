@@ -5,7 +5,7 @@ before conversion, passed as `--reference` — on held-out rows. The rest of the
 calls it the float model; "twin" says that it is the converted model's own source
 and not another checkpoint. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
-(`--lora-file`) — or a Whisper's `.litertlm` or ONNX folder, compared on word error rate
+(`--lora-file`) — or a Whisper's `.litertlm`, `.tflite` or ONNX folder, compared on word error rate
 ([Speech to text](tasks.md#speech-to-text-a-whisper)), or a robot policy's LiteRT or ONNX folder,
 compared on its actions and on the tasks it completes in a simulator
 ([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file

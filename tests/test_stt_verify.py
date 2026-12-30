@@ -23,6 +23,7 @@ from test_stt import (
     _record_digests,
     converted_folder,
     decoded,
+    graph_report,
     prepare,
     toolchain,
     trained,
@@ -800,6 +801,138 @@ def test_a_container_whose_graph_convert_json_does_not_record_fails_the_harness(
     detail = _detail(run, stt_litert.CONTAINER_CHECK.format(precision="int8"))
     assert "the graph section is not the file the export wrote" in detail
     assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared
+
+
+# --- a bare model.tflite folder ------------------------------------------------------------------
+
+
+def test_a_tflite_folder_is_measured_from_its_own_graph(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    spec = _spec(staged, "candidate.py")
+    # The script is given the folder's model.tflite, the graph that runs; no container.
+    assert spec["graph"] == str(folder / "model.tflite")
+    assert "container" not in spec and "file" not in spec
+    assert spec["backend"] == "cpu" and spec["threads"] == 4
+    assert run.manifest["format"] == "tflite"
+    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+    assert run.manifest["graph"]["graph_same"] is True and "container" not in run.manifest
+    names = {c["name"]: c["outcome"] for c in run.manifest["checks"]}
+    assert names[stt_litert.GRAPH_CHECK.format(precision="int8")] == "passed"
+    assert stt_litert.CONTAINER_CHECK.format(precision="int8") not in names
+    assert any(name == "reference.py" for name, _ in staged.specs)
+    assert any(
+        line.startswith("  candidate (tflite): WER") for line in stt_verify.summarise(run.manifest)
+    )
+
+
+def test_a_litertlm_folder_runs_no_graph_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed"
+    names = [c["name"] for c in run.manifest["checks"]]
+    assert stt_litert.GRAPH_CHECK.format(precision="int8") not in names
+    assert "graph" not in run.manifest
+    assert any(
+        line.startswith("  candidate (litertlm): WER")
+        for line in stt_verify.summarise(run.manifest)
+    )
+
+
+def test_a_tflite_folders_file_names_the_folder(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    assert stt_verify.is_stt_run(folder / "model.tflite", None) is True
+    assert stt_verify.is_stt_run(folder, None) is True
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder / "model.tflite", tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert _spec(staged, "candidate.py")["graph"] == str(folder / "model.tflite")
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"graph_sha256": "another"}, "model.tflite is not the file the export wrote"),
+        ({"graph_sha256": None}, "model.tflite is not the file the export wrote"),
+        ({"graph_metadata": ["LiteRtStamp"]}, "compiled for an NPU"),
+    ],
+)
+def test_a_tflite_graph_convert_did_not_write_fails_the_harness(staged, tmp_path, change, said):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def other(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["graph"] = graph_report("int8", **change)
+        return out
+
+    staged.answer = other
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_litert.GRAPH_CHECK.format(precision="int8"))
+    assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared
+
+
+def test_a_tflite_graph_convert_json_does_not_record_fails_the_harness(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    _edit_record(folder, lambda r: r["files"]["int8"].update(graph_sha256="another"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    detail = _detail(run, stt_litert.GRAPH_CHECK.format(precision="int8"))
+    assert "model.tflite is not the file the export wrote" in detail
+
+
+def test_a_tflite_file_convert_json_does_not_vouch_for_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    _edit_record(folder, lambda r: r["files"]["int8"].update(sha256="0" * 64))
+    before = len(staged.specs)
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert "its model.tflite is not the file convert.json records" in _detail(
+        run, stt_verify.TWIN_CHECK
+    )
+    assert len(staged.specs) == before
+
+
+def test_a_tflite_file_not_fully_on_the_gpu_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def partly(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["runtime"] = {"accelerator": "gpu", "fully_accelerated": False}
+        return out
+
+    staged.answer = partly
+    run = _run(folder, tuned, backend="gpu")
+    assert run.status == "failed_harness"
+    assert "not fully accelerated" in _detail(run, stt_verify.CANDIDATE_CHECK)
+
+
+def test_a_tflite_file_on_another_backend_is_refused(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    with pytest.raises(stt_verify.SttVerifyError, match="runs on cpu or gpu"):
+        _run(folder, tuned, backend="npu")
+
+
+def test_a_folder_of_no_conversion_names_every_file_a_folder_is_known_by(tmp_path):
+    with pytest.raises(stt_verify.SttVerifyError) as raised:
+        _run(tmp_path, None)
+    assert "(a model.litertlm, model.tflite or genai_config.json," in str(raised.value)
 
 
 # --- an untuned checkpoint: each row in its own language -----------------------------------------

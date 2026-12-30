@@ -11,9 +11,12 @@ cap, the same suppression, greedy. The reference is transformers'
 the candidate is the file as its runtime runs it:
 
 - a LiteRT folder: ai-edge-litert's `CompiledModel` on exactly the accelerator `--backend`
-  names, no CPU fallback; the decoder recomputes all 128 positions at each step with the app's
-  mask, as the app does. The mel is transformers' feature extractor's, the app's front end
-  (flutter_edge_ai_speech computes the same log-mel).
+  names, no CPU fallback, running the graph section of a `convert litertlm` folder's
+  `model.litertlm` (the container read back and judged as `convert` judges it) or a `convert
+  tflite` folder's `model.tflite` as it is (read back and judged by `stt_litert._graph_check`);
+  the decoder recomputes all 128 positions at each step with the app's mask, as the app does.
+  The mel is transformers' feature extractor's, the app's front end (flutter_edge_ai_speech
+  computes the same log-mel).
 - an ONNX folder: onnxruntime-genai on the provider the folder was built for, with the
   runtime's own audio processor, what an onnxruntime-genai user runs.
 
@@ -46,8 +49,11 @@ from litetune.stt_dataset import SttError
 from litetune.stt_litert import (
     CONTAINER_SOURCE,
     FILE_NAME,
+    FILE_NAMES,
+    GRAPH_NAME,
     _container_check,
     _filled,
+    _graph_check,
     environment_check,
     tune_record,
 )
@@ -188,12 +194,17 @@ def main():
     from ai_edge_litert.options import CpuOptions, GpuOptions, Options
 
     out = {"stage": "load", "rows": {}}
-    # The container read back, and its graph section copied out to run, as the app does.
-    tokenizer_json = os.path.join(spec["folder"], "tokenizer.json")
-    # One read of the file gives the digest and the graph that runs.
-    spec["file"] = os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite")
-    out["container"] = read_container(spec["container"], None, tokenizer_json, spec["file"])
-    out["container"]["stop_token_id"] = stop_token_of(tokenizer_json)
+    if spec.get("container"):
+        # The container read back, and its graph section copied out to run, as the app does.
+        tokenizer_json = os.path.join(spec["folder"], "tokenizer.json")
+        # One read of the file gives the digest and the graph that runs.
+        spec["file"] = os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite")
+        out["container"] = read_container(spec["container"], None, tokenizer_json, spec["file"])
+        out["container"]["stop_token_id"] = stop_token_of(tokenizer_json)
+    else:
+        # A bare .tflite: the folder's file is the graph that runs, read back as it is.
+        spec["file"] = spec["graph"]
+        out["graph"] = read_graph(spec["file"])
     write(spec["result_out"], out)
     accelerator = spec["backend"]
     chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU}[accelerator]
@@ -403,8 +414,8 @@ def _record(folder: Path) -> dict[str, Any]:
         if record is not None:
             return record
     raise SttVerifyError(
-        f"{folder} is not a precision folder of a Whisper conversion (a {FILE_NAME} or "
-        "genai_config.json, with the run's convert.json in the folder above)"
+        f"{folder} is not a precision folder of a Whisper conversion (a {FILE_NAME}, "
+        f"{GRAPH_NAME} or genai_config.json, with the run's convert.json in the folder above)"
     )
 
 
@@ -542,11 +553,13 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     for flag in request.not_applicable:
         limitations.append(f"{flag} does not apply to a Whisper run and was not used")
 
-    # A precision folder's model.litertlm names the folder, as every other .litertlm is given.
+    # A precision folder's model.litertlm or model.tflite names the folder, as every other
+    # LiteRT file is given.
     folder = stt_dataset.stt_litert_folder(request.model) or Path(request.model)
     record = _record(folder)
     fmt = record.get("format")
-    listed = (record.get("files") if fmt == "litertlm" else record.get("folders")) or {}
+    litert = fmt in stt_dataset.LITERT_FORMATS
+    listed = (record.get("files") if litert else record.get("folders")) or {}
     entry = listed.get(folder.name)
     problem = None
     if record.get("outcome") != "passed":
@@ -555,11 +568,12 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         )
     elif not isinstance(entry, dict):
         problem = f"its convert.json does not list {folder.name!r} among the files it wrote"
-    elif fmt == "litertlm":
-        digest = stt_dataset.sha256_file(folder / FILE_NAME)
+    elif litert:
+        name = FILE_NAMES[str(fmt)]
+        digest = stt_dataset.sha256_file(folder / name)
         manifest["candidate_sha256"] = digest
         if entry.get("sha256") != digest:
-            problem = f"its {FILE_NAME} is not the file convert.json records (sha256 differs)"
+            problem = f"its {name} is not the file convert.json records (sha256 differs)"
     if problem is not None:
         add(
             Check.failed(
@@ -663,13 +677,14 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             f"held-out rows in {', '.join(other_language)} are decoded with the prompt of "
             f"{language!r}, the language the checkpoint was tuned for, as an app given it would"
         )
-    if fmt == "litertlm":
+    if litert:
         if request.backend not in BACKENDS:
             raise SttVerifyError(f"--backend {request.backend}: a LiteRT file runs on cpu or gpu")
         env = envs.EXPORT
         source = LITERT_SCRIPT
+        # The script reads a "container" and runs its graph section, or runs the "graph".
         spec: dict[str, Any] = {
-            "container": str(folder / FILE_NAME),
+            ("container" if fmt == "litertlm" else "graph"): str(folder / FILE_NAMES[str(fmt)]),
             "folder": str(folder),
             "backend": request.backend,
             "threads": request.threads or 4,
@@ -758,11 +773,18 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             add(container)
             if container.outcome != Outcome.PASSED:
                 return finish("failed_harness")
-        if (
-            fmt == "litertlm"
-            and request.backend != "cpu"
-            and runtime.get("fully_accelerated") is not True
-        ):
+        elif fmt == "tflite":
+            # The bare file under convert's rules; its bytes are the graph convert wrote.
+            found = dict(cand.get("graph") or {})
+            found["graph_same"] = bool(found.get("graph_sha256")) and found.get("graph_sha256") == (
+                entry or {}
+            ).get("graph_sha256")
+            manifest["graph"] = found
+            graph = _graph_check(folder.name, found)
+            add(graph)
+            if graph.outcome != Outcome.PASSED:
+                return finish("failed_harness")
+        if litert and request.backend != "cpu" and runtime.get("fully_accelerated") is not True:
             add(
                 Check.unchecked(
                     CANDIDATE_CHECK,
@@ -915,10 +937,13 @@ def summarise(manifest: Mapping[str, Any]) -> list[str]:
 
     lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     metrics = manifest.get("metrics") or {}
+    fmt = manifest.get("format")
     for name in ("base", "reference", "candidate"):
         m = metrics.get(name)
         if m:
-            lines.append(f"  {name}: WER {m['wer']:.4f}, CER {m['cer']:.4f} on {m['rows']} clips")
+            # The candidate is named by its format: a .litertlm, a bare .tflite or an ONNX folder.
+            label = f"{name} ({fmt})" if name == "candidate" and fmt else name
+            lines.append(f"  {label}: WER {m['wer']:.4f}, CER {m['cer']:.4f} on {m['rows']} clips")
     cost = manifest.get("conversion_cost")
     if cost:
         low, high = cost["interval_95"]
