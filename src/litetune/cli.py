@@ -544,7 +544,8 @@ def _add_verify(sub) -> None:
             "answer and no structure inside it. action: a robot policy's "
             "LiteRT or ONNX export against the float policy -- action error offline, and task "
             "success in LIBERO's simulator in closed loop (Linux x86-64; on a Mac with Docker, "
-            "a smoke run of one episode per suite and side in a container)"
+            "for a SmolVLA policy, a smoke run of one episode per suite and side in a "
+            "container, which adds that run to verify's time and measures no conversion cost)"
         ),
     )
     verify.add_argument(
@@ -555,7 +556,7 @@ def _add_verify(sub) -> None:
             "threshold finer than "
             "the split's confidence interval returns inconclusive, not a verdict. For an "
             "embedding checkpoint: accuracy of the 10-shot centroid decider, every draw "
-            "(default 0.01 there)"
+            "(default 0.01 there). A VLA smoke run cannot apply it and ends failed_harness"
         ),
     )
     verify.add_argument(

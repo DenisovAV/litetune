@@ -1056,3 +1056,28 @@ def test_the_compiler_alone_gets_the_preload(script, monkeypatch, tmp_path, prel
     apply_plugin("m", str(tmp_path / "out.tflite"), "QCS8275", tmp_path / "log", "libs")
     (env,) = seen
     assert env.get("LD_PRELOAD") == preload
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_without_auto_provisioning_a_missing_compile_image_is_never_built(bench, monkeypatch):
+    fake, compiles = _container_bench(bench, monkeypatch)
+    fake.images.clear()
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert result.outcome is not Outcome.PASSED and not compiles
+    assert not [c for c in fake.calls if c[1] == "build"], "no image built without provisioning"
+    assert "is not built" in json.dumps(result.checks.as_dict())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_without_auto_provisioning_the_compile_environment_is_only_asked_after(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    inner, asked = fake.entry, []
+
+    def entry(rest, made):
+        if rest[0] == "provision":
+            asked.append(rest)
+        return inner(rest, made)
+
+    fake.entry = entry
+    bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    assert asked and all("--check" in rest for rest in asked)

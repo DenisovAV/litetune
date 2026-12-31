@@ -54,13 +54,26 @@ class FakeDocker:
         self.entry: Callable[[list[str], dict[str, Any]], Any] = lambda rest, c: _done(rest)
         self.attached_raises: BaseException | None = None
         self.ps: str = ""
+        # The endpoint each command was pinned to (`docker -H`), None for an unpinned one.
+        self.hosts: list[str | None] = []
+        # `start` fails as docker does when its runtime cannot start a container.
+        self.start_fails: str | None = None
+        self.started: set[str] = set()
 
     @property
     def docker(self) -> Docker:
         return Docker(short=self.short, attached=self.attached)
 
-    def short(self, argv, timeout, stdin=None):
+    def _unpinned(self, argv):
         argv = list(argv)
+        if argv[1:2] == ["-H"]:
+            self.hosts.append(argv[2])
+            return [argv[0], *argv[3:]]
+        self.hosts.append(None)
+        return argv
+
+    def short(self, argv, timeout, stdin=None):
+        argv = self._unpinned(argv)
         self.calls.append(argv)
         verb = argv[1]
         if verb == "context":
@@ -101,6 +114,9 @@ class FakeDocker:
             return _done(argv, 0, ident + "\n")
         if verb == "start":
             return self._start(argv)
+        if verb == "container" and argv[2] == "inspect":
+            when = "2026-12-31T12:00:00Z" if argv[-1] in self.started else "0001-01-01T00:00:00Z"
+            return _done(argv, 0, when + "\n")
         if verb == "rm":
             self.removed.append(argv[-1])
             return _done(argv)
@@ -110,6 +126,9 @@ class FakeDocker:
 
     def _start(self, argv):
         made = self.containers[argv[-1]]
+        if self.start_fails and made["command"][:2] != ["sh", "-c"]:
+            return _done(argv, 125, err=self.start_fails)
+        self.started.add(argv[-1])
         command = made["command"]
         if command[:2] == ["sh", "-c"]:
             if self.probe_hangs:
@@ -121,7 +140,8 @@ class FakeDocker:
         return self.entry(command[3:], made)
 
     def attached(self, argv, timeout, stdin=None):
-        self.calls.append(list(argv))
+        argv = self._unpinned(argv)
+        self.calls.append(argv)
         if self.attached_raises is not None:
             raise self.attached_raises
         return self._start(argv)
@@ -244,7 +264,7 @@ def test_the_runtime_is_read_from_docker_info(fake):
 
 def test_a_windows_containers_docker_is_refused(fake):
     def info(argv, timeout, stdin=None):
-        if argv[1] == "info":
+        if "info" in argv[:4]:
             return _done(argv, 0, "29|x86_64|8|1|windows")
         return fake.short(argv, timeout, stdin)
 
@@ -1093,23 +1113,6 @@ def test_a_package_docker_does_not_share_runs_from_its_copy_in_the_work_folder(f
     assert len(list((plan.work_root() / "package").iterdir())) == 1
 
 
-def test_a_plain_file_opens_in_binary_where_the_os_has_the_flag(tmp_path, monkeypatch):
-    plain = tmp_path / "report.json"
-    plain.write_text("{}\n", encoding="utf-8")
-    seen: list[int] = []
-    real = os.open
-    monkeypatch.setattr(container.os, "O_BINARY", 0x8000, raising=False)
-
-    def spy(path, flags, *rest):
-        seen.append(flags)
-        return real(path, flags & ~0x8000, *rest)
-
-    monkeypatch.setattr(container.os, "open", spy)
-    with container.open_plain(plain) as handle:
-        assert handle.read() == "{}\n"
-    assert seen and seen[0] & 0x8000
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
 def test_a_folder_only_read_is_probed_without_a_file_written_into_it(fake, tmp_path):
     reads = tmp_path / "in"
@@ -1117,7 +1120,7 @@ def test_a_folder_only_read_is_probed_without_a_file_written_into_it(fake, tmp_p
     short = fake.short
 
     def watching(argv, timeout, stdin=None):
-        if argv[1] == "start":
+        if "start" in argv[:4]:
             seen.append(sorted(os.listdir(reads)))
         return short(argv, timeout, stdin)
 
@@ -1145,17 +1148,122 @@ def test_the_probe_calls_a_folder_only_read_unshared_when_its_entry_is_not_there
 @pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
 def test_a_step_that_would_write_where_the_package_copy_is_is_refused(fake, tmp_path):
     plan, reads, _ = _step(fake, tmp_path)
-    with pytest.raises(container.ContainerError, match="package copy"):
+    with pytest.raises(container.ContainerError, match="package copies"):
         plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [plan.work_root()])
     assert not [c for c in fake.containers.values() if c["command"][0] == "python"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="links")
-def test_a_package_copy_that_leads_out_of_the_work_folder_is_refused(fake, tmp_path):
+def test_a_package_copy_replaced_by_a_link_is_made_again_in_place(fake, tmp_path):
     plan = _plan(fake)
     first = plan.package_copy()
     elsewhere = tmp_path / "elsewhere"
     first.rename(elsewhere)
     first.symlink_to(elsewhere, target_is_directory=True)
-    with pytest.raises(container.ContainerError, match="leads out"):
-        _plan(fake).package_copy()
+    again = _plan(fake).package_copy()
+    assert again == first and not again.is_symlink() and not again.parent.is_symlink()
+    assert (again / "container.py").is_file() and elsewhere.is_dir(), "the link's target stays"
+
+
+def test_every_command_after_the_check_goes_to_the_endpoint_it_passed(fake, tmp_path, monkeypatch):
+    plan, reads, writes = _step(fake, tmp_path)
+    # The context changes between the check and the step: the step stays where it was checked.
+    monkeypatch.setenv("DOCKER_HOST", "tcp://elsewhere.example:2376")
+    plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    (first,) = [i for i, c in enumerate(fake.calls) if c[1] == "context"]
+    assert first == 0 and fake.hosts[0] is None, "the endpoint is asked first, unpinned"
+    assert [c[1] for c in fake.calls[1:2]] == ["info"], "then the daemon, at it"
+    assert len(fake.hosts) > 3 and set(fake.hosts[1:]) == {"unix:///x.sock"}
+
+
+def test_a_remote_endpoint_is_refused_before_any_daemon_is_asked(fake, monkeypatch):
+    monkeypatch.setenv("DOCKER_HOST", "tcp://user:abcdefgh12345678@remote.example:2376")
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "not a local socket" in said
+    assert [c[1] for c in fake.calls] == ["context"], "no docker info at a remote daemon"
+    assert "abcdefgh12345678" not in said
+
+
+def test_what_docker_said_is_masked_before_it_is_cut():
+    said = "Authorization: Bearer abcdefgh12345678" + " " * 10 + "\nend"
+    proc = subprocess.CompletedProcess(["docker"], 1, "", said)
+    assert "abcdefgh" not in container._tail(proc, 30)
+    assert "12345678" not in container._tail(proc, 30)
+
+
+def test_a_container_docker_never_started_is_a_container_error(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.start_fails = "Error response from daemon: failed to create task: runc: exec failed"
+    with pytest.raises(container.ContainerError, match="did not start the step's container"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    made = [k for k, c in fake.containers.items() if c["command"][0] == "python"]
+    assert made and set(made) <= set(fake.removed), "removed all the same"
+
+
+def test_a_step_that_ran_and_exited_non_zero_is_its_own_exit(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.entry = lambda rest, c: _done(rest, 2, err="boom")
+    proc = plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert proc.returncode == 2
+
+
+def test_a_package_copy_is_keyed_by_its_bytes_not_its_size_and_time(fake, tmp_path, monkeypatch):
+    own = Path(container.__file__).resolve().parent
+    fake_package = tmp_path / "pkg" / "litetune"
+    fake_package.mkdir(parents=True)
+    (fake_package / "container.py").write_text("A = 1\n")
+    monkeypatch.setattr(container, "__file__", str(fake_package / "container.py"))
+    first = _plan(fake).package_copy()
+    info = (fake_package / "container.py").stat()
+    (fake_package / "container.py").write_text("A = 2\n")  # same size
+    os.utime(fake_package / "container.py", ns=(info.st_atime_ns, info.st_mtime_ns))
+    second = _plan(fake).package_copy()
+    assert second != first and (second / "container.py").read_text() == "A = 2\n"
+    assert own.is_dir()
+
+
+@pytest.mark.parametrize("how", ["changed", "cut short", "added"])
+def test_a_damaged_package_copy_is_made_again(fake, how):
+    first = _plan(fake).package_copy()
+    module = first / "container.py"
+    if how == "changed":
+        module.write_bytes(module.read_bytes().replace(b"def ", b"deff", 1))
+    elif how == "cut short":
+        module.unlink()
+    else:
+        (first / "planted.py").write_text("import os\n")
+    again = _plan(fake).package_copy()
+    own = Path(container.__file__).resolve().parent / "container.py"
+    assert again == first and (again / "container.py").read_bytes() == own.read_bytes()
+    assert not (again / "planted.py").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+@pytest.mark.parametrize("where", ["inside", "a link inside", "the copies"])
+def test_no_step_writes_inside_or_above_the_package_copies(fake, tmp_path, where):
+    plan, reads, _ = _step(fake, tmp_path)
+    copy = plan.package_copy()
+    if where == "inside":
+        written = copy / "sub"
+        written.mkdir()
+    elif where == "a link inside":
+        written = tmp_path / "innocent"
+        written.symlink_to(copy, target_is_directory=True)
+    else:
+        written = copy.parent.parent
+    with pytest.raises(container.ContainerError, match="package copies"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [written])
+
+
+def test_a_staging_folder_whose_process_is_gone_is_removed_and_a_live_ones_kept(fake, monkeypatch):
+    plan = _plan(fake)
+    root = plan.work_root() / container.PACKAGE_COPIES
+    root.mkdir(parents=True)
+    gone, live, other = (root / f"{container.STAGING_PREFIX}{n}-ab" for n in (999999, 4242, "x"))
+    for folder in (gone, live, other):
+        (folder / "litetune").mkdir(parents=True)
+    neighbour = root / "not-ours"
+    neighbour.mkdir()
+    monkeypatch.setattr(container, "_pid_alive", lambda pid: pid == 4242)
+    plan.package_copy()
+    assert not gone.exists() and live.is_dir() and other.is_dir() and neighbour.is_dir()

@@ -99,22 +99,27 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-# The rest of a line after a credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`,
-# `Authorization: Bearer `), after an auth scheme (`Bearer VALUE`, `Basic VALUE`), or after a
-# name and a word (`password VALUE`, `--token VALUE`): quoted, unquoted, cut short or escaped,
-# the value is in it. Failing closed: only a name followed by one of an error's own words
-# (`authorization failed: 401`, `bad token type`, `no secret found`) stays. Linear: every
-# prefix and look-ahead is bounded and nothing after them backtracks. Then a Hugging Face token
-# wherever it is, and the token variables' own values.
-_CREDENTIAL_NAME = r"[\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
+# The rest of a line after a credential's command-line flag (`--password VALUE`, `--token=`), a
+# credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `), an
+# auth scheme (`Bearer VALUE`) or a credential's name and a word (`password VALUE`): quoted,
+# unquoted, cut short or escaped, the value is in it. Failing closed: a flag and an assignment
+# are always masked, and after a scheme or a name only one of an error's own words, whole
+# (`authorization failed: 401`, `token parsing failed`, `Basic setup failed`), keeps the line.
+# The spaces before that word are taken whole, so fewer of them cannot slip past it. Linear:
+# every prefix and look-ahead is bounded and nothing after them backtracks. Then a Hugging Face
+# token wherever it is, and the token variables' own values.
+_CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
+_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
 _ORDINARY_WORD = (
     r"(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
     r"from|with|without|invalid|missing|expired|required|rejected|denied|error|header|value|"
-    r"length|limit|indices|count|file|ids?|unavailable|refused)\b"
+    r"length|limit|indices|count|file|ids?|unavailable|refused|parsing|parse|setup|scheme|"
+    r"format|expected|unexpected|mismatch)(?=[:.,;!?)]?(?:[ \t]|$))"
 )
 _CREDENTIAL_IN_TEXT = re.compile(
-    rf"(?im)({_CREDENTIAL_NAME}[ \t]*[:=][ \t]*|\b(?:bearer|basic)[ \t]+"
-    rf"|{_CREDENTIAL_NAME}[ \t]+(?!{_ORDINARY_WORD})).*$"
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+(?![ \t])(?!{_ORDINARY_WORD})).*$"
 )
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")

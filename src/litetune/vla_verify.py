@@ -4373,8 +4373,10 @@ def _ensure(env: StageEnvLike, request: VlaVerifyRequest, events: EventStream) -
         try:
             env.provision(events=events)
         except (RuntimeError, OSError, ValueError) as exc:
-            logger.exception("could not provision environment %r", env.name)
-            return f"environment {env.name!r} unavailable: {type(exc).__name__}: {exc}"
+            # Masked (`envs._masked`): what a build or docker said may carry a credential.
+            said = envs._masked(f"{type(exc).__name__}: {exc}")
+            logger.warning("could not provision environment %r: %s", env.name, said)
+            return f"environment {env.name!r} unavailable: {said}"
     elif isinstance(env, SimInContainer):
         # Its readiness is inside the container, asked without building anything.
         env.check(events)
@@ -5436,6 +5438,10 @@ def _closed_loop(
             # Said before the side starts, so whoever split the run across machines can stop a
             # host that was meant to reuse a reference and is about to run it.
             events.note("no cached reference for this key: the reference side runs here")
+        # Whether a side ran its episodes in this run: until one did, docker failing to run a
+        # side's container is the closed loop not run (`_not_closed`), as any failure before
+        # the first episode is.
+        began = False
         for side in ("reference", "candidate"):
             if side == "reference" and cached is not None:
                 sides[side] = ScriptRun(report=dict(cached["report"]))
@@ -5508,6 +5514,9 @@ def _closed_loop(
                 state.add(Check.failed(DEVICE_CHECK, f"{side}: {wrong_device}"))
                 return finish(Status.FAILED_HARNESS)
             failure = run.failure
+            if failure is not None and run.container_failed and not began:
+                return _not_closed(state, manifest, finish, "not_run", f"{side}: {failure}")
+            began = began or not run.container_failed
             if failure is not None:
                 manifest["closed_loop"] = closed_failed(side=side)
                 if run.refused:

@@ -2083,3 +2083,63 @@ def test_an_intel_request_compiles_in_the_intel_environment_and_a_qualcomm_one_n
     assert intel.npu_environment is envs.NPU_INTEL
     assert qualcomm.npu_environment is envs.NPU_QUALCOMM
     assert intel.env is envs.EMBED_EXPORT and qualcomm.env is envs.EMBED_EXPORT
+
+
+_FLAG_VALUES = [
+    ("--password invalid-secret123", "invalid-secret123"),
+    ("--token a.123456", "a.123456"),
+    ("--api-key error-123", "error-123"),
+    ("--token=abc", "abc"),
+    ("password a-b3k9zz", "a-b3k9zz"),
+    ("password  hunter", "hunter"),
+    ("--password failed", "failed"),
+    ("--token zebra", "zebra"),
+]
+
+
+@pytest.mark.parametrize("returncode", [0, 1], ids=["incomplete", "failed"])
+@pytest.mark.parametrize("line, value", _FLAG_VALUES)
+def test_a_credential_flag_or_value_in_a_build_is_masked_on_either_path(
+    monkeypatch, tmp_path, returncode, line, value
+):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "envs"))
+    env = envs.StageEnv(name="probe", requirements=("a==1",), installed_files=("lib/x.so",))
+
+    class Builder:
+        def __init__(self, **kwargs):
+            pass
+
+        def create(self, path):
+            env.python.parent.mkdir(parents=True, exist_ok=True)
+            env.python.write_text("")
+
+    said = f"  ERROR: build ran {line}\nSuccessfully installed a-1"
+    monkeypatch.setattr(envs, "_StageEnvBuilder", Builder)
+    monkeypatch.setattr(
+        envs,
+        "_run_guarded",
+        lambda cmd, t, o=None: subprocess.CompletedProcess(cmd, returncode, "", said),
+    )
+    monkeypatch.setattr(
+        envs, "_host_verdict", lambda e: types.SimpleNamespace(refused=False, reason=None)
+    )
+    with pytest.raises(RuntimeError) as raised:
+        env.provision()
+    assert value not in str(raised.value) and "***" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "  ERROR: token parsing failed",
+        "  ERROR: Basic setup failed",
+        "  ERROR: authorization  failed: 401",
+        "  ERROR: authorization failed.",
+    ],
+)
+def test_an_error_phrase_after_a_credential_word_stays(monkeypatch, said):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert envs._masked(said) == said

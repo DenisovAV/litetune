@@ -4011,7 +4011,7 @@ def test_an_environment_the_container_cannot_provision_leaves_the_offline_result
     sys.platform == "win32",
     reason="the stand-in docker runs its probe in sh",
 )
-def test_a_listing_container_docker_cannot_start_leaves_the_offline_result(tmp_path, monkeypatch):
+def test_a_listing_container_docker_cannot_create_leaves_the_offline_result(tmp_path, monkeypatch):
     req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
     provisioned = fake.entry
 
@@ -4027,3 +4027,79 @@ def test_a_listing_container_docker_cannot_start_leaves_the_offline_result(tmp_p
     assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
     assert "no space left" in closed["reason"]
     assert result.manifest["offline"]["status"] == "measured"
+
+
+def _failing_after(fake, script: str, **failure: str):
+    """Docker fails (`create_fails`, `start_fails`) from the container after `script`'s on."""
+    inner = fake.entry
+
+    def entry(rest, made):
+        answer = inner(rest, made)
+        if any(str(a).endswith(f"{script}.py") for a in rest):
+            for name, said in failure.items():
+                setattr(fake, name, said)
+        return answer
+
+    fake.entry = entry
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_listing_container_docker_cannot_start_leaves_the_offline_result(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    provisioned = fake.entry
+
+    def entry(rest, made):
+        answer = provisioned(rest, made)
+        if rest[0] == "provision":  # the next container, the listing's, docker cannot start
+            fake.start_fails = "Error response from daemon: failed to create task: runc failed"
+        return answer
+
+    fake.entry = entry
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert "listing LIBERO's tasks" in closed["reason"]
+    assert "did not start the step's container" in closed["reason"]
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+@pytest.mark.parametrize("failure", ["create_fails", "start_fails"])
+def test_a_first_rollout_docker_cannot_run_leaves_the_offline_result(
+    tmp_path, monkeypatch, failure
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    _failing_after(fake, "vla_libero_tasks", **{failure: "Error response from daemon: no space"})
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert closed["reason"].startswith("reference: ")
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_candidate_docker_cannot_run_after_a_reference_that_ran_is_a_harness_failure(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    _failing_after(fake, "vla_closed_loop_reference", create_fails="no space left on device")
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert result.manifest["closed_loop"]["status"] == "failed"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_candidate_docker_cannot_run_after_a_reused_reference_leaves_the_offline_result(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    first = run_vla_verify(req)
+    assert first.manifest["closed_loop"]["status"] == "smoke", first.manifest["closed_loop"]
+    req, _, _, fake = _in_container(tmp_path / "again", monkeypatch, sim_handler(*_smoke()))
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    _failing_after(fake, "vla_libero_tasks", create_fails="no space left on device")
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    # The listing ran, then docker failed: the reference came from the cache, not a container.
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run", closed
+    assert closed["reason"].startswith("candidate: ")

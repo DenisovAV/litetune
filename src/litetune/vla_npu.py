@@ -304,7 +304,7 @@ def run_vla_npu(
         # whether it needs the PI-mutex workaround.
         plan = result.plan
         try:
-            plan.provision(events=events, build=request.auto_provision)
+            plan.provision(events=events)
             plan.gate_pi_mutexes()
         except container.ContainerError as exc:
             return stop(Check.unchecked(ENV_CHECK, str(exc)))
