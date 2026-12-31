@@ -935,6 +935,38 @@ def test_an_entry_kept_after_qat_that_fails_is_not_the_final_entry_failing(scrip
     assert hit is not None
 
 
+def test_a_training_refused_is_refused_only_where_nothing_cached_spares_it(script, core, tmp_path):
+    clips, tuning = _small_tuning(tmp_path)
+    cache = str(tmp_path / "cache" / "key")
+
+    def run(refusal: str | None) -> Any:
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        return script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, cache, None, refusal,
+        )  # fmt: skip
+
+    qat = script["qat_int4"]
+
+    def untrained(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("trained")
+
+    script["qat_int4"] = untrained
+    try:
+        with pytest.raises(script["TrainingRefused"], match="no room"):
+            run("int4 training was not attempted on mps: no room")
+    finally:
+        script["qat_int4"] = qat
+    _, _, grids, _ = run(None)
+    script["qat_int4"] = untrained
+    try:
+        _, _, again, found = run("int4 training was not attempted on mps: no room")
+    finally:
+        script["qat_int4"] = qat
+    assert found["cache"] == {"read": cache} and sorted(again) == sorted(grids)
+
+
 def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, tmp_path):
     clips = _clips(tmp_path, 10)
     tuning = {

@@ -1219,9 +1219,10 @@ def test_the_script_is_handed_the_tunings_settings_and_its_clips(toolchain, tmp_
 
 @pytest.mark.parametrize(
     ("cuda", "mps", "device"),
-    [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu"), (False, None, "cpu")],
+    [(True, True, "cuda"), (False, True, "cpu"), (False, False, "cpu"), (False, None, "cpu")],
 )
-def test_qat_and_the_tuning_run_on_a_gpu_when_there_is_one(cuda, mps, device):
+def test_where_the_convert_could_not_say_the_training_takes_cuda_never_mps(cuda, mps, device):
+    # mps only with the memory limits the convert sets for it (`training_placement`).
     backends = (
         SimpleNamespace()
         if mps is None
@@ -1675,7 +1676,9 @@ def test_the_script_reads_whether_the_table_is_the_output_projections_buffer():
     assert scope["table_shares_head"](*model(5, 6)) is False
 
 
-def test_int4_training_mps_memory_refused_stops_the_convert(toolchain, tmp_path, monkeypatch):
+def test_int4_training_mps_memory_refused_stops_the_convert_that_must_train(
+    toolchain, tmp_path, monkeypatch
+):
     def refused(probe: Any, environ: Any) -> Any:
         raise stt_litert.devices.MpsMemoryRefused("no room")
 
@@ -1683,6 +1686,22 @@ def test_int4_training_mps_memory_refused_stops_the_convert(toolchain, tmp_path,
         toolchain.probe_device = "mps"
         monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
 
+    model = _tuned(tmp_path, toolchain)
+    on_mps()
+
+    def child(script: str, spec: dict[str, Any]) -> dict[str, Any]:
+        # The script finds no cached entry and refuses with the reason it was given.
+        toolchain.returncode = stt_litert.REFUSED_EXIT
+        return {"stage": "tune int4", "training_refused": spec["training_refused"]}
+
+    toolchain.answer = child
     with pytest.raises(stt_litert.SttConvertError, match="not attempted on mps: no room"):
-        _int4_convert(toolchain, tmp_path, on_mps)
-    assert not any(s == stt_litert.SCRIPT_NAME for s, _ in toolchain.specs)
+        stt_litert.run_stt_convert(
+            stt_litert.SttConvertRequest(
+                model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+            )
+        )
+    # The script ran, to look for the cached weights, on no device given and without mps limits.
+    spec = toolchain.specs[-1][1]
+    assert spec["training_device"] is None and toolchain.run_envs[-1] is None
+    assert spec["int4_cache"]

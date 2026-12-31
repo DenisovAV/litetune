@@ -783,3 +783,26 @@ def test_the_onnx_int4_training_goes_where_litetune_device_puts_it(
     result = _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
     assert result.outcome is Outcome.PASSED, result.as_dict()
     assert toolchain.specs[-1][1]["training_device"] == "cpu"
+
+
+def test_the_onnx_int4_training_refused_on_mps_stops_the_convert_that_must_train(
+    toolchain, tmp_path, monkeypatch
+):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+
+    def refused(probe: Any, environ: Any) -> Any:
+        raise stt_litert.devices.MpsMemoryRefused("no room")
+
+    toolchain.probe_device = "mps"
+    monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
+
+    def child(script: str, spec: dict[str, Any]) -> dict[str, Any]:
+        toolchain.returncode = stt_litert.REFUSED_EXIT
+        return {"stage": "int4", "training_refused": spec["training_refused"]}
+
+    toolchain.answer = child
+    with pytest.raises(stt_onnx.SttOnnxError, match="not attempted on mps: no room"):
+        _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+    spec = toolchain.specs[-1][1]
+    assert spec["training_device"] is None and toolchain.run_envs[-1] is None

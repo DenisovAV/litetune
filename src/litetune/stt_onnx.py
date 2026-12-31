@@ -55,6 +55,7 @@ from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
 from litetune.stt_dataset import SttError
 from litetune.stt_litert import (
     ATTENTION_NEG,
+    REFUSED_EXIT,
     TUNE_SOURCE,
     _clip_spec,
     _filled,
@@ -219,6 +220,7 @@ MAX_TOKENS = @MAX_TOKENS@
 PROMPT_TOKENS = @PROMPT_TOKENS@
 END_TOKEN = @END_TOKEN@
 PROBE_TOKENS = @PROBE_TOKENS@
+REFUSED_EXIT = @REFUSED_EXIT@
 BUILDER = @BUILDER@
 """
     + stt_dataset.CLIP_SOURCE
@@ -261,10 +263,15 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
         info[key] = report
         write(result_path, out)
 
-    linears, int4, grids, found = tuned_grids(
-        torch, core, enc, dec, processor, processor.tokenizer, spec["calibration"],
-        spec["tuning"], spec["language"], progress, spec.get("int4_cache"),
-        spec.get("training_device"))
+    try:
+        linears, int4, grids, found = tuned_grids(
+            torch, core, enc, dec, processor, processor.tokenizer, spec["calibration"],
+            spec["tuning"], spec["language"], progress, spec.get("int4_cache"),
+            spec.get("training_device"), spec.get("training_refused"))
+    except TrainingRefused as exc:
+        out["training_refused"] = str(exc)
+        write(result_path, out)
+        sys.exit(REFUSED_EXIT)
     info.update(found)
     biases = {n: linears[n].bias.detach().float().numpy() for n in int4
               if linears[n].bias is not None}
@@ -440,6 +447,7 @@ _ONNX_SCRIPT: Final = _filled(
         "@PROBE_TOKENS@": PROBE_TOKENS,
         "@BUILDER@": BUILDER_MODULE,
         "@NEG@": ATTENTION_NEG,
+        "@REFUSED_EXIT@": REFUSED_EXIT,
     },
 )
 
@@ -585,7 +593,7 @@ def _run(
     child_env = None
     if calibration:
         try:
-            spec["training_device"], child_env = training_placement(
+            spec["training_device"], child_env, spec["training_refused"] = training_placement(
                 request.env, events, result.limitations
             )
         except SttError as exc:
@@ -624,6 +632,9 @@ def _run(
         result.script = loaded if isinstance(loaded, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         result.script = {}
+    if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):
+        _keep(folder, [LOG_NAME])
+        raise SttOnnxError(result.script["training_refused"])
     reading = read_returncode(proc.returncode)
     if not reading.conclusive or proc.returncode != 0 or result.script.get("stage") != "done":
         _add(

@@ -251,6 +251,8 @@ GRAPH_CHECK: Final = "stt tflite graph {precision}"
 METADATA_LIMIT: Final = 64 * 1024
 
 REFUSED_EXIT: Final = 3
+# How a convert that would have to train int4 where it may not says so (`training_placement`).
+TRAINING_REFUSED: Final = "int4 training was not attempted"
 
 # Files of the checkpoint each precision's folder carries beside the model: the tokenizer the
 # app decodes with, and what verify reads the decode policy's ids from.
@@ -345,12 +347,14 @@ def fp16_rules() -> dict[str, list[dict[str, Any]]]:
 
 def training_placement(
     env: envs.StageEnv, events: EventStream, limitations: list[str]
-) -> tuple[str | None, dict[str, str] | None]:
+) -> tuple[str | None, dict[str, str] | None, str | None]:
     """Where the int4 training (QAT and the tuning) runs, as `tune` decides it: the operator's
     `LITETUNE_DEVICE` over what `env`'s torch reaches (`devices`), and on mps the memory limits
     `devices.prepare_mps` sets. Returns (the device, or None where the probe could not say and
-    the script chooses; the environment the script runs with, or None). Raises SttConvertError
-    on a setting litetune does not take or mps memory it refuses."""
+    the script chooses, never mps (`training_device`); the environment the script runs with, or
+    None; why the training may not run, or None). mps memory `prepare_mps` refuses is that
+    reason: the script refuses with it only where no cached entry spares the training
+    (`tuned_grids`). Raises SttConvertError on a setting litetune does not take."""
     try:
         setting = devices.device_setting(os.environ)
     except devices.DeviceSettingError as exc:
@@ -363,10 +367,10 @@ def training_placement(
         try:
             memory = devices.prepare_mps(probe, os.environ)
         except devices.MpsMemoryRefused as exc:
-            raise SttConvertError(f"int4 training was not attempted on mps: {exc}") from exc
+            return None, None, f"{TRAINING_REFUSED} on mps: {exc}"
         child = memory.child_env
         limitations.extend(memory.limitations)
-    return probe.device, child
+    return probe.device, child, None
 
 
 def recipe_name(
@@ -972,13 +976,15 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
 
 
 def training_device(torch):
-    """Where QAT and the tuning run: a CUDA GPU, else the Mac's GPU (mps), else the CPU. The file
-    is exported and quantized on the CPU either way."""
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    """Where QAT and the tuning run when the convert could not say (`training_placement`): a
+    CUDA GPU, else the CPU. Never the Mac's GPU: the convert gives mps only with the memory
+    limits it set for it, and this script would run on it without them. The file is exported
+    and quantized on the CPU either way."""
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class TrainingRefused(Exception):
+    """The int4 weights are not cached and the training may not run (`training_placement`)."""
 
 
 def fake_int4(torch, core, w):
@@ -1326,7 +1332,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
 
 
 def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress,
-                cache=None, device=None):
+                cache=None, device=None, refusal=None):
     """The grids of every weight the int4 file quantizes (`int4_modules`): the fully connected
     ones at int4, and the output projection, which is the embedding table, at int8 per row. The
     LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on `calibration`, the clips to
@@ -1334,7 +1340,8 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     name, their grids, a report); `progress(key, report)` is called
     with "qat" and "tuning" as each goes. With `cache` (`int4_cache`, a folder), an earlier
     convert's grids, biases and report are read from it when it holds them, and nothing trains;
-    otherwise they are written there."""
+    otherwise they are written there. With `refusal` (`training_placement`), TrainingRefused
+    is raised where nothing cached spares the training."""
     import copy
 
     fold_norms(torch, enc, dec)
@@ -1346,6 +1353,8 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
         progress("qat", found["qat"])
         progress("tuning", found["tuning"])
         return int4, dict(int4), grids, found
+    if refusal:
+        raise TrainingRefused(refusal)
     # The float model the int4 one is trained toward: its encoder and its decoder, copied before
     # QAT changes either.
     teacher_enc = copy.deepcopy(enc).eval()
@@ -2070,10 +2079,15 @@ def main():
                 out["int4"] = info
                 out["stage"] = "tune int4"
                 write(result_path, out)
-                linears, int4, grids, found = tuned_grids(
-                    torch, core, enc, dec, processor, tok, spec["calibration"], spec["tuning"],
-                    spec["language"], progress, spec.get("int4_cache"),
-                    spec.get("training_device"))
+                try:
+                    linears, int4, grids, found = tuned_grids(
+                        torch, core, enc, dec, processor, tok, spec["calibration"],
+                        spec["tuning"], spec["language"], progress, spec.get("int4_cache"),
+                        spec.get("training_device"), spec.get("training_refused"))
+                except TrainingRefused as exc:
+                    out["training_refused"] = str(exc)
+                    write(result_path, out)
+                    sys.exit(REFUSED_EXIT)
                 info.update(found)
                 out["stage"] = "quantize int4"
                 on_grid = write_grids(torch, core, int4, grids)
@@ -2365,7 +2379,7 @@ def _run(
     spec["int4_cache"] = str(cache) if cache and calibration else None
     child_env = None
     if calibration:
-        spec["training_device"], child_env = training_placement(
+        spec["training_device"], child_env, spec["training_refused"] = training_placement(
             request.env, events, result.limitations
         )
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
@@ -2401,6 +2415,9 @@ def _run(
         result.script = loaded if isinstance(loaded, dict) else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         result.script = {}
+    if proc.returncode == REFUSED_EXIT and isinstance(result.script.get("training_refused"), str):
+        _keep_log(folder)
+        raise SttConvertError(result.script["training_refused"])
     stage = result.script.get("stage")
     stderr = proc.stderr or ""
     reading = read_returncode(proc.returncode)

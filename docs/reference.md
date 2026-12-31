@@ -287,9 +287,11 @@ and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's C
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
 A Whisper's int4 training is the exception: `convert` resolves its device as
-`tune` does, in the same order and by the same `LITETUNE_DEVICE`, runs it on
-`mps` under `tune`'s memory policy, and stops before the export where that
-policy is refused.
+`tune` does, in the same order and by the same `LITETUNE_DEVICE`, and runs it on
+`mps` under `tune`'s memory policy. Where that policy is refused, a convert that
+finds the trained weights cached exports them; one that would have to train
+stops before the export. Where the device probe gives no answer, the training
+runs on CUDA or the CPU, never on `mps`.
 `convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
 WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
 GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
