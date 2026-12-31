@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, onnx_verify, stt_dataset
+from litetune import envs, onnx_verify, stt_dataset, verify_rows
 from litetune.checks import Check, Outcome
 from litetune.events import EventStream
 from litetune.metrics import COST_RESOLVED
@@ -550,6 +550,14 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         return check
 
     events.stage_started("verify", model=str(request.model), reference=request.reference)
+    # Before anything runs: a rows file that exists, or a folder that does not, is refused now
+    # rather than after the measurement, and nothing is ever written over a file.
+    if request.dump_rows is not None:
+        unwritable = verify_rows.destination_refusal(request.dump_rows)
+        if unwritable is not None:
+            manifest["rows_file"] = verify_rows.not_written(request.dump_rows, unwritable)
+            add(Check.failed("request", unwritable))
+            return finish("failed_harness")
     for flag in request.not_applicable:
         limitations.append(f"{flag} does not apply to a Whisper run and was not used")
 
@@ -919,9 +927,22 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     manifest["conversion_cost"] = cost.as_dict()
     manifest["conversion_cost_cer"] = cer.as_dict() if cer else None
     if request.dump_rows is not None:
-        request.dump_rows.write_text(
-            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in per_row), encoding="utf-8"
-        )
+        text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in per_row)
+        try:
+            # "x": a file (or a link) that appeared at the path while verify ran is not written
+            # over.
+            with open(request.dump_rows, "x", encoding="utf-8") as f:
+                f.write(text)
+            manifest["rows_file"] = {
+                "written": True,
+                "path": str(Path(request.dump_rows).absolute()),
+                "rows": len(per_row),
+            }
+        except OSError as exc:
+            # The measurement is done; the file that could not be written is named.
+            reason = f"{type(exc).__name__}: {exc}"
+            manifest["rows_file"] = verify_rows.not_written(request.dump_rows, reason)
+            limitations.append(f"{verify_rows.FLAG}: the rows file was not written: {reason}")
     if cost.resolved_worse:
         limitations.append(
             f"{COST_RESOLVED}: {folder} loses {cost.difference:.4f} WER "

@@ -412,11 +412,48 @@ def test_dumped_rows_keep_non_ascii_transcripts_as_written(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = converted_folder(tmp_path, tuned)
     staged.answer = decoded(lambda i: [9], lambda ids: "habarí")
-    dump = tmp_path / "rows.jsonl"
+    dump = tmp_path / "dumped.jsonl"
     _run(folder, tuned, dump_rows=dump)
     lines = dump.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 8
     assert '"candidate": "habarí"' in lines[0]
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_a_rows_path_that_exists_is_refused_before_anything_runs(staged, tmp_path, kind):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [9], lambda ids: "habari")
+    keep = tmp_path / "split-copy.json"
+    keep.write_text("keep")
+    dump = tmp_path / "dumped.jsonl"
+    if kind == "file":
+        dump.write_text("keep")
+    else:
+        dump.symlink_to(keep)
+    run = _run(folder, tuned, dump_rows=dump)
+    assert run.status == "failed_harness"
+    assert "already exists" in _detail(run, "request")
+    assert keep.read_text() == "keep" and (kind == "link" or dump.read_text() == "keep")
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
+def test_a_rows_file_that_appears_while_verify_runs_is_not_written_over(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    dump = tmp_path / "dumped.jsonl"
+    answer = decoded(lambda i: [9], lambda ids: "habari")
+
+    def appearing(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if script == "reference.py":
+            dump.write_text("someone else's")
+        return answer(script, spec)
+
+    staged.answer = appearing
+    run = _run(folder, tuned, dump_rows=dump)
+    assert dump.read_text() == "someone else's"
+    assert run.manifest["rows_file"]["written"] is False
+    assert any("the rows file was not written" in t for t in run.manifest["limitations"])
 
 
 def test_a_run_without_an_event_stream_prints_nothing(staged, tmp_path, capsys):
