@@ -156,6 +156,7 @@ while [ $# -gt 3 ]; do
   elif [ "$4" = - ]; then
     { [ -e "$1/$3" ] || [ -L "$1/$3" ]; } || { printf 'unshared %s\\n' "$1"; exit 3; }
   else
+    { [ -f "$1/$3" ] && [ -r "$1/$3" ]; } || { printf 'unshared %s\\n' "$1"; exit 3; }
     said=$(head -c 4096 "$1/$3" 2>/dev/null | sha256sum | cut -d' ' -f1)
     [ "$said" = "$4" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
   fi
@@ -367,15 +368,16 @@ def _package_files(source: Path) -> list[Path]:
 
 def _an_entry(folder: str) -> tuple[str, str] | None:
     """A name in `folder` and the SHA-256 of its first `PROBE_BYTES` bytes: the first regular
-    file in order, else the first name with "-" (a folder of folders: its name only). None for
-    an empty folder or one not listed."""
+    file in order that is not empty (an empty file's hash says nothing of which tree it is
+    in), else the first name with "-" (its name only). None for an empty folder or one not
+    listed."""
     try:
         names = sorted(n for n in os.listdir(folder) if not n.startswith(NONCE_PREFIX))
     except OSError:
         return None
     for name in names:
         path = os.path.join(folder, name)
-        if os.path.isfile(path) and not os.path.islink(path):
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) > 0:
             try:
                 with open(path, "rb") as handle:
                     return name, hashlib.sha256(handle.read(PROBE_BYTES)).hexdigest()

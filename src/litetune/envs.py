@@ -110,13 +110,20 @@ def _cache_root() -> Path:
 # token wherever it is, and the token variables' own values.
 _CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
 _CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
-_ORDINARY_WORD = (
-    r"(?:(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
+_ERROR_WORDS = (
+    r"(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
     r"from|with|without|invalid|missing|expired|required|rejected|denied|error|header|value|"
     r"length|limit|indices|count|file|ids?|unavailable|refused|parsing|parse|setup|scheme|"
-    r"format|expected|unexpected|mismatch|exchange|auth|token)"
-    # Or a lone mark, as a parser names one: `Unexpected token < in JSON`, `token `)``.
-    r"|`?[^\w\s`]{1,3}`?)(?=[:.,;!?)]?(?:[ \t]|$))"
+    r"format|expected|unexpected|mismatch)"
+)
+_WHOLE = r"(?=[:.,;!?)]?(?:[ \t]|$))"
+# One of an error's own words, whole; `auth`, `exchange` or `token` only before one
+# (`basic auth failed`, `token exchange failed`, `Bearer token missing`); a lone mark only as a
+# parser names it, after `unexpected token ` (`Unexpected token < in JSON`, `token `)``).
+_ORDINARY_WORD = (
+    rf"(?:{_ERROR_WORDS}{_WHOLE}"
+    rf"|(?:exchange|auth|token)[ \t]+{_ERROR_WORDS}{_WHOLE}"
+    rf"|(?<=unexpected token )`?[^\w\s`]{{1,3}}`?{_WHOLE})"
 )
 # After a credential's name and `:`, the one phrase a registry's error puts there
 # (`failed to fetch anonymous token: unexpected status 403`).

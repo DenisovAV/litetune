@@ -2096,6 +2096,10 @@ _FLAG_VALUES = [
     ("--token zebra", "zebra"),
     ("Bearer token abcdefgh123", "abcdefgh123"),
     ("token: unexpected", "unexpected"),
+    ("password | hunter2", "hunter2"),
+    ("token -> abcdef", "abcdef"),
+    ("api_key - s3cr3t", "s3cr3t"),
+    ("password auth hunter2", "hunter2"),
 ]
 
 

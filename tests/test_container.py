@@ -1493,3 +1493,29 @@ def test_docker_said_is_cut_at_a_line_start_before_it_is_masked():
     assert "12345678" not in tail and "abcdefgh" not in tail
     whole = subprocess.CompletedProcess(["docker"], 1, "", "ok\n" + line)
     assert container._tail(whole, 600).endswith("Authorization: ***")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in sh")
+def test_a_file_the_probe_cannot_read_there_is_unshared_even_if_empty_here(tmp_path):
+    import hashlib
+
+    there = tmp_path / "there"
+    there.mkdir()
+    empty = hashlib.sha256(b"").hexdigest()
+    probe = ["sh", "-c", container.SHARED_PROBE, "sh", "tok", "n"]
+    said = subprocess.run(
+        [*probe, str(there), "ro", "config.json", empty], capture_output=True, text=True
+    )
+    assert said.returncode == 3, "a missing file is not the empty one"
+
+
+def test_an_entry_skips_an_empty_file(tmp_path):
+    import hashlib
+
+    (tmp_path / "a.json").write_bytes(b"")
+    (tmp_path / "b.bin").write_bytes(b"weights")
+    assert container._an_entry(str(tmp_path)) == ("b.bin", hashlib.sha256(b"weights").hexdigest())
+    only = tmp_path / "only-empty"
+    only.mkdir()
+    (only / "x").write_bytes(b"")
+    assert container._an_entry(str(only)) == ("x", "-")
