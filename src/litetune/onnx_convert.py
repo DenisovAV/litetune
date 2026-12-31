@@ -2348,7 +2348,9 @@ def _tuned_int4(
     if source.origin == int4_gptq.GENERAL_TEXT:
         built, said = general_text.ensure(events=events, provision=request.auto_provision)
         if built is None:
+            # The way out names the cache file: a report that quotes it leaves it out (`_needles`).
             said = general_text.for_onnx(said)
+            result.calibration_paths = [general_text.rows_path()]
             result.tuned_reason = said
             result.limitations.append(int4_tune.tuned_limitation(said))
             return None

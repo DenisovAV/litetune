@@ -1189,3 +1189,27 @@ def test_a_base_models_general_text_is_built_as_provision_says(
     assert str(general_text.rows_path()) in said and general_text.ROWS_SHA256 in said, said
     assert "again with network" in said, said
     assert run.gptq_specs == [] and run.tune_specs == []
+
+
+@pytest.mark.usefixtures("_home_elsewhere")
+def test_the_cache_path_the_onnx_way_out_names_stays_out_of_the_published_report(
+    run, tmp_path, monkeypatch
+):
+    from conftest import mark_provisioned
+
+    from litetune import general_text
+
+    # The cache outside the home folder, so only the rows' own path can catch it.
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "elsewhere-cache"))
+    reason = general_text._without("the general-text calibration rows were not built")[1]
+    monkeypatch.setattr(general_text, "ensure", lambda **kw: (None, reason))
+    request = _request(
+        _checkpoint(tmp_path, None), tmp_path, recipes=("int4", "int4-tuned"), base_model=GEMMA
+    )
+    for env in (request.build_env, request.tuning_env):
+        mark_provisioned(env)
+    result = run_onnx_export(request)
+    assert str(general_text.rows_path()) in (result.tuned_reason or ""), _not_passed(result)
+    report, text = _report(tmp_path, "cpu-int4")
+    assert str(tmp_path / "elsewhere-cache") not in text
+    assert onnx_convert.PATH_LEFT_OUT in report["limitations"]
