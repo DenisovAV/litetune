@@ -95,9 +95,7 @@ GENERIC_QUESTION = "Which option applies?"
 # added tokens InternVL3 and MiniCPM5 share with plain text or code (`<ref>`,
 # `<box>`, `<quad>`, `<function`, `<param`); unused or reserved slots; numbered
 # image-grid tokens (SmolVLM2's `<row_1_col_1>`, LFM2.5-VL's
-# `<|img_row_1_col_1|>`). The Llama 3 entries are kept as
-# tests/fixtures/decision-control-text-v1.json has them; no Llama tokenizer is
-# read here.
+# `<|img_row_1_col_1|>`).
 #
 # This is the fallback. Where a tokenizer is in hand, `prepare` asks it for its
 # own special tokens (`prepare.refuse_tokenizer_specials`), which is
@@ -132,8 +130,10 @@ GENERIC_QUESTION = "Which option applies?"
 # lfm2.5-1.2b-jp-202606-52b8b44).
 # Llama 3: `<|start_header_id|>` (in `TURN_MARKERS`) opens a role that
 # `<|end_header_id|>` closes (`prompt_mode`'s rule for that marker), and
-# `<|eot_id|>` closes its turn (`metrics.TERMINATORS`); `<|begin_of_text|>` and
-# `<|eom_id|>` follow them as tests/fixtures/decision-control-text-v1.json has them.
+# `<|eot_id|>` closes its turn (`metrics.TERMINATORS`); `<|begin_of_text|>`, its
+# `bos_token`, and `<|eom_id|>`. All four are special tokens in
+# unsloth/Llama-3.1-8B-Instruct's tokenizer.json at 4699cc7, whose template
+# writes `<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>` and `<|eom_id|>`.
 # Qwen 2.5, Qwen 3, Qwen 3.5, MiniCPM5 and Granite 4.1: `<tool_call>` and
 # `</tool_call>` around a call, `<tool_response>` and `</tool_response>` around a
 # tool's reply (tests/fixtures/qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja,
@@ -191,12 +191,17 @@ GENERIC_QUESTION = "Which option applies?"
 # `start_image_token`, `end_image_token`, `context_image_token` and
 # `video_token` (OpenGVLab/InternVL3-1B-hf's tokenizer_config.json at 014c058;
 # tests/fixtures/internvl3-1b-hf-014c058.chat_template.jinja writes the last two).
-# Llama 3: `<|python_tag|>`, as tests/fixtures/decision-control-text-v1.json has it.
+# Llama 3: `<|python_tag|>`, which its template writes before a built-in tool call
+# (unsloth/Llama-3.1-8B-Instruct's tokenizer.json and tokenizer_config.json at
+# 4699cc7).
 # FunctionGemma: `<escape>`, an added token its template writes around a string
 # (google/functiongemma-270m-it's tokenizer_config.json and chat_template.jinja
 # at 39eccb0).
 # Gemma 3: `<image_soft_token>`, its `image_token` (google/gemma-3-270m-it's
 # tokenizer_config.json at ac82b4e).
+# Gemma 3, FunctionGemma and MiniCPM5: `<unk>`, their `unk_token`
+# (the tokenizer_config.json of google/gemma-3-270m-it at ac82b4e,
+# google/functiongemma-270m-it at 39eccb0 and openbmb/MiniCPM5-1B at 87179e5).
 #
 # tests/fixtures/decision-control-text-v1.json holds this list in this order,
 # for an implementation outside litetune to compare with.
@@ -306,6 +311,7 @@ CONTROL_TEXT = tuple(
             "<global-img>",
             "<escape>",
             "<image_soft_token>",
+            "<unk>",
         )
     )
 )
