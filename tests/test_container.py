@@ -59,6 +59,7 @@ class FakeDocker:
         # `start` fails as docker does when its runtime cannot start a container.
         self.start_fails: str | None = None
         self.started: set[str] = set()
+        self.no_buildx = False
 
     @property
     def docker(self) -> Docker:
@@ -91,7 +92,10 @@ class FakeDocker:
             tag = argv[-1]
             return _done(argv, 0, self.images[tag] + "\n") if tag in self.images else _done(argv, 1)
         if verb == "build":
-            self.images[argv[argv.index("-t") + 1]] = "sha256:built"
+            asked = argv[argv.index("--platform") + 1].split("/")[1]
+            # Without buildx, docker's legacy builder builds for its own machine (29.9.1).
+            arch = self.arch if self.no_buildx else asked
+            self.images[argv[argv.index("-t") + 1]] = f"sha256:built {arch}"
             self.built_text = stdin
             return _done(argv)
         if verb == "create":
@@ -112,6 +116,8 @@ class FakeDocker:
             ident = f"c{len(self.containers)}"
             self.containers[ident] = made
             return _done(argv, 0, ident + "\n")
+        if verb == "buildx":
+            return _done(argv, 1, err="unknown command") if self.no_buildx else _done(argv)
         if verb == "start":
             return self._start(argv)
         if verb == "container" and argv[2] == "inspect":
@@ -567,7 +573,7 @@ def test_provisioning_reads_identity_and_versions_inside(fake):
 def test_no_provision_only_asks(fake):
     seen = _answers(fake, ready=False)
     plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
-    fake.images[container.image_tag(plan.text, "amd64")] = "sha256:there"
+    fake.images[container.image_tag(plan.text, "amd64")] = "sha256:there amd64"
     with pytest.raises(ContainerError, match="--no-provision"):
         plan.provision(build=False)
     assert seen[0][:2] == ["provision", "npu-vla"] and seen[0][-1] == "--check"
@@ -1315,16 +1321,30 @@ def test_a_pinned_docker_command_runs_without_a_builder_or_context_override(monk
 
     monkeypatch.setattr(container.subprocess, "run", run)
     container.run_docker(["docker", "-H", "unix:///x.sock", "build", "-"], 5)
-    assert seen["env"] is not None and "BUILDX_BUILDER" not in seen["env"]
+    assert seen["env"] is not None and seen["env"]["BUILDX_BUILDER"] == "default"
     assert "DOCKER_CONTEXT" not in seen["env"]
     container.run_docker(["docker", "context", "inspect"], 5)
     assert seen["env"] is None, "the endpoint is asked as the user's docker resolves it"
 
 
-def test_an_image_is_built_by_the_pinned_engines_own_builder(fake):
+def test_an_image_build_names_no_builder_flag_the_legacy_builder_refuses(fake):
     _plan(fake).ensure_image()
     (build,) = [c for c in fake.calls if c[1] == "build"]
-    assert build[build.index("--builder") + 1] == "default"
+    assert not [a for a in build if a.startswith("--builder")]
+
+
+def test_an_entry_gone_between_listing_and_reading_is_skipped(tmp_path, monkeypatch):
+    (tmp_path / "a.bin").write_bytes(b"first")
+    (tmp_path / "b.bin").write_bytes(b"second")
+    real = os.path.getsize
+
+    def gone(path):
+        if str(path).endswith("a.bin"):
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(container.os.path, "getsize", gone)
+    assert container._an_entry(str(tmp_path))[0] == "b.bin"
 
 
 def test_a_provisioning_error_docker_answered_is_masked(fake):
@@ -1519,3 +1539,26 @@ def test_an_entry_skips_an_empty_file(tmp_path):
     only.mkdir()
     (only / "x").write_bytes(b"")
     assert container._an_entry(str(only)) == ("x", "-")
+
+
+def test_a_build_for_another_machine_without_buildx_is_refused_before_it(fake):
+    fake.no_buildx = True
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match="docker-buildx"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+def test_a_build_for_dockers_own_machine_needs_no_buildx(fake):
+    fake.no_buildx = True
+    plan = _plan(fake)
+    assert plan.ensure_image().startswith("litetune-stage:")
+    assert [c for c in fake.calls if c[1] == "build"]
+
+
+def test_an_image_of_the_wrong_machine_is_refused_and_named(fake):
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    tag = container.image_tag(plan.text, "amd64")
+    fake.images[tag] = "sha256:wrong arm64"
+    with pytest.raises(ContainerError, match=f"is arm64, not amd64.*docker rmi {tag}"):
+        plan.ensure_image()

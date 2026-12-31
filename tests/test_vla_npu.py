@@ -239,7 +239,7 @@ def _container_bench(
     fake.entry = entry
     # The image is there: a run without provisioning never builds one.
     text = container.dockerfile(envs.NPU_VLA.system_requirements, nopi=True)
-    fake.images[container.image_tag(text, "amd64")] = "sha256:there"
+    fake.images[container.image_tag(text, "amd64")] = "sha256:there amd64"
     mark_provisioned(envs.NPU_VLA_HOST)
     return fake, compiles
 

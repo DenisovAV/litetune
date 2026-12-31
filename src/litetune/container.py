@@ -188,14 +188,26 @@ class Runner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
-# What would send a docker command or a build to another daemon or builder than the endpoint a
-# plan checked and pinned (`pinned`): never passed on to docker.
-_UNPINNED_VARIABLES: Final = ("BUILDX_BUILDER", "DOCKER_CONTEXT", "DOCKER_HOST")
+# What a build for another machine than docker's own needs (`Plan._needs_buildx`).
+BUILDX_NEEDED: Final = (
+    "Install docker's buildx plugin (Homebrew: `brew install docker-buildx`, then list "
+    "/opt/homebrew/lib/docker/cli-plugins under cliPluginsExtraDirs in ~/.docker/config.json)."
+)
+
+
+# What would send a docker command to another daemon than the endpoint a plan checked and
+# pinned (`pinned`): never passed on to docker.
+_UNPINNED_VARIABLES: Final = ("DOCKER_CONTEXT", "DOCKER_HOST")
 
 
 def docker_environment() -> dict[str, str]:
-    """This process's environment for a docker command, less `_UNPINNED_VARIABLES`."""
-    return {k: v for k, v in os.environ.items() if k not in _UNPINNED_VARIABLES}
+    """This process's environment for a pinned docker command: less `_UNPINNED_VARIABLES`, and
+    BUILDX_BUILDER=default, the pinned engine's own builder, where a builder chosen in the
+    environment or with `docker buildx use` would send a build elsewhere (buildx goes by
+    BUILDX_BUILDER under -H). The legacy builder, where the docker command has no buildx,
+    does not read it. A variable, not `--builder`: the legacy builder refuses that flag."""
+    kept = {k: v for k, v in os.environ.items() if k not in _UNPINNED_VARIABLES}
+    return {**kept, "BUILDX_BUILDER": "default"}
 
 
 def run_docker(
@@ -377,12 +389,15 @@ def _an_entry(folder: str) -> tuple[str, str] | None:
         return None
     for name in names:
         path = os.path.join(folder, name)
-        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) > 0:
-            try:
-                with open(path, "rb") as handle:
-                    return name, hashlib.sha256(handle.read(PROBE_BYTES)).hexdigest()
-            except OSError:
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            if os.path.getsize(path) == 0:
                 continue
+            with open(path, "rb") as handle:
+                return name, hashlib.sha256(handle.read(PROBE_BYTES)).hexdigest()
+        except OSError:
+            continue  # gone, or not readable here: the next one
     return (names[0], "-") if names else None
 
 
@@ -736,7 +751,7 @@ class Plan:
             return self.image
         build = self.build if build is None else build and self.build
         tag = image_tag(self.text, self.arch)
-        inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag]
+        inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}} {{.Architecture}}", tag]
         found = self.docker.short(inspect, PROBE_TIMEOUT_S)
         if (found.returncode != 0 or not found.stdout.strip()) and not build:
             raise ContainerError(
@@ -751,15 +766,12 @@ class Plan:
                     f"{', '.join(sorted(self.env.system_requirements)) or 'no Debian packages'}"
                     + (", under emulation" if self.emulated else "")
                 )
+            if self.emulated:
+                self._needs_buildx()
             built = self.docker.short(
                 [
                     DOCKER,
                     "build",
-                    # The pinned engine's own builder: BUILDX_BUILDER, or a builder chosen with
-                    # `docker buildx use`, would send the build elsewhere (docker 29.5.2 goes by
-                    # BUILDX_BUILDER under -H).
-                    "--builder",
-                    "default",
                     "--platform",
                     self.platform,
                     "--label",
@@ -778,8 +790,33 @@ class Plan:
             found = self.docker.short(inspect, PROBE_TIMEOUT_S)
             if found.returncode != 0 or not found.stdout.strip():
                 raise ContainerError(f"docker built {tag} and then did not find it: {_tail(found)}")
-        self.image, self.image_id = tag, found.stdout.strip()
+        image_id, _, arch = found.stdout.strip().partition(" ")
+        if arch.strip() != self.arch:
+            # Docker's legacy builder (a docker command without buildx) builds for its own
+            # machine whatever --platform says (docker 29.9.1, seen on an arm64 Mac).
+            raise ContainerError(
+                f"the container image {tag} is {arch.strip() or 'of no architecture docker '
+                'names'}, not {self.arch}: built by a builder that ignored --platform "
+                f"{self.platform}. {BUILDX_NEEDED} Then remove it (docker rmi {tag}) and run "
+                "again"
+            )
+        self.image, self.image_id = tag, image_id
         return tag
+
+    def _needs_buildx(self) -> None:
+        """`ContainerError` before a build for another machine than docker's own where the
+        docker command has no buildx plugin: its legacy builder would build for docker's own
+        machine whatever --platform says."""
+        try:
+            said = self.docker.short([DOCKER, "buildx", "version"], PROBE_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired):
+            return  # asked again after the build, by the image's own architecture
+        if said.returncode != 0:
+            raise ContainerError(
+                f"docker's command has no buildx plugin, and without it docker build does not "
+                f"build {self.platform} images on this {self.runtime.arch} machine. "
+                + BUILDX_NEEDED
+            )
 
     def _create(
         self,

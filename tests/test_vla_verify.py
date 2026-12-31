@@ -3919,7 +3919,7 @@ def test_without_auto_provisioning_an_environment_already_built_is_used(tmp_path
         containers_module.dockerfile(containers_module.envs.VLA_SIM.system_requirements, False),
         "arm64",
     )
-    fake.images[tag] = "sha256:there"
+    fake.images[tag] = "sha256:there arm64"
     result = run_vla_verify(req)
     assert result.manifest["closed_loop"]["status"] == "smoke", result.manifest["closed_loop"]
     asked = [c["command"] for c in fake.containers.values() if "provision" in c["command"]]
