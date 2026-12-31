@@ -1458,20 +1458,30 @@ def recorded_decision(model: str) -> dict[str, Any] | None:
 
     The decision is parsed as `verify` parses it, so a checkpoint `verify` would
     refuse is refused here, before anything is exported: `ExportRequest` calls it,
-    and so does `convert litertlm --lora-slots`/`--for-base` before either LoRA
-    exporter runs. Raises `models.FlagRefused`.
+    and so does `convert litertlm --lora-slots` before its exporter runs. Raises
+    `models.FlagRefused`.
     """
-    from litetune.decisions import DecisionError, decision_from
-
     try:
         read = models.read_training_record(model)
     except (OSError, ValueError):
         return None
-    # Absent or null is no decision, as `verify` reads it; any other value is parsed, and
-    # one that is not a decision is refused.
-    if read is None or read[0].get("decision") is None:
+    if read is None:
         return None
-    record, path = read
+    return check_recorded_decision(*read)
+
+
+def check_recorded_decision(record: dict[str, Any], path: Path) -> dict[str, Any] | None:
+    """`record` when it records a decision `verify` would accept, `None` when it records none.
+
+    Absent or null is no decision, as `verify` reads it; any other value is parsed,
+    and one that is not a decision, or whose digest is not its own, raises
+    `models.FlagRefused`. For a record already read: `recorded_decision`'s, and the
+    one `lora_export.adapter_record` reads for `--for-base`.
+    """
+    from litetune.decisions import DecisionError, decision_from
+
+    if record.get("decision") is None:
+        return None
     try:
         decision = decision_from(record["decision"], str(path))
     except DecisionError as exc:

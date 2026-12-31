@@ -2995,9 +2995,6 @@ def _convert_lora(args: argparse.Namespace) -> int:
             "LiteRT-LM's CPU (verify refuses a LoRA file on the GPU, where session-level LoRA "
             "is unmeasured)"
         )
-    # The recorded decision is checked as a plain convert checks it, before either
-    # LoRA exporter provisions anything or runs a script.
-    recorded_decision(args.model)
     events = _stream()
     if args.for_base is not None:
         if args.lora_slots is not None or args.recipe:
@@ -3027,6 +3024,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
         return OUTCOME_EXIT_CODES[written.checks.outcome]
     if not args.recipe:
         raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    # The recorded decision is checked as a plain convert checks it, before the exporter
+    # provisions anything or runs a script (`--for-base` checks the adapter's record in
+    # `convert_adapter`).
+    recorded_decision(args.model)
     if args.calibration_data is not None and not any(
         readback_recipe(r) is not None for r in args.recipe
     ):

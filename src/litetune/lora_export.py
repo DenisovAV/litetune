@@ -2378,6 +2378,10 @@ def convert_adapter(
     # Refusals of the input -- `LoraError`, which `convert` exits 4 on -- come before anything
     # runs: the wrong directory, an adapter with no record, a merged delivery.
     record, record_path = adapter_record(adapter_dir)
+    # Its decision, checked as a plain convert checks a checkpoint's, before anything runs.
+    from litetune.export import check_recorded_decision
+
+    check_recorded_decision(record, record_path)
     if not Path(base_artifact).is_file():
         raise lora.LoraError(
             f"--for-base {base_artifact} is not a file: pass the .litertlm convert litertlm "
