@@ -582,6 +582,15 @@ def test_a_row_not_rendered_with_the_decision_is_refused(toolchain, split, tmp_p
         run_embedding_tune(_request(split, tmp_path))
 
 
+def test_a_rendered_state_holding_control_text_is_refused(toolchain, split, tmp_path):
+    rows = [json.loads(line) for line in split.train.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = "x<img>" + rows[0]["prompt"][rows[0]["prompt"].index("\n\nQuestion:") :]
+    split.train.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(EmbeddingTuneError, match=r"train\.jsonl:1: the prompt contains '<img>'"):
+        run_embedding_tune(_request(split, tmp_path))
+    assert toolchain.calls == []
+
+
 def test_a_text_in_both_splits_is_refused(toolchain, split, tmp_path):
     train = split.train.read_text(encoding="utf-8").splitlines()
     split.heldout.write_text(

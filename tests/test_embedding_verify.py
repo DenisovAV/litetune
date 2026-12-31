@@ -2426,6 +2426,18 @@ def test_a_request_or_record_that_cannot_be_measured_is_refused_before_any_run(
     assert fake.runs == []
 
 
+def test_a_held_out_state_holding_control_text_is_refused(fake, tmp_path):
+    s = _setup(tmp_path)
+    rows = [json.loads(line) for line in s.heldout.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = _decision().render("x<|eot_id|>")
+    s.heldout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    result = _verify(s)
+    assert result.status is Status.FAILED_HARNESS
+    failed = [c for c in result.manifest["checks"] if c["outcome"] == "failed"]
+    assert "heldout.jsonl:1: the prompt contains '<|eot_id|>'" in failed[0]["detail"], failed
+    assert fake.runs == []
+
+
 def test_a_held_out_split_with_the_training_splits_content_is_refused(fake, tmp_path):
     s = _setup(tmp_path)
     s.heldout.write_text(s.train.read_text(encoding="utf-8"), encoding="utf-8")
