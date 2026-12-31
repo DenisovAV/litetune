@@ -177,6 +177,12 @@ ids the processor writes around each picture to the reference tokenizer's ids
 for the two markers and the soft token, not to the folder's own. The rendering
 check renders the turn with its image part on both sides.
 
+LiteRT-LM turns a picture upright by its EXIF Orientation before it resizes
+it. `tune`, the int4 calibration and `verify`'s reference turn it the same way
+when they decode it. onnxruntime-genai 0.20.0 opens a picture's pixels as
+stored, so `verify` hands it an upright copy of a picture that carries an
+Orientation other than 1.
+
 onnxruntime-genai's `clear_providers` clears the decoder's providers alone,
 and the builder gives the vision and embedding models the decoder's. So a
 WebGPU or CUDA folder failed the convert probe's CPU load. The probe and the

@@ -86,6 +86,7 @@ from litetune.onnx_convert import (
     session_providers,
     settings_not_applied,
 )
+from litetune.picture_orientation import UPRIGHT_SOURCE
 from litetune.prompt_mode import PromptMode
 from litetune.rendering import (
     _REFERENCE_SCRIPT,
@@ -284,7 +285,8 @@ PICTURE_MARKERS: Final = ("<|image_start|>", "<|image_end|>")
 PICTURES_COMPARED: Final = (
     "the held-out rows carry pictures. The reference reads each through the checkpoint's own "
     "processor at {tokens} soft tokens and the template `tune` trained with; the candidate opens "
-    "the picture's file with og.Images.open and runs it through the folder's own processor "
+    "the picture's file with og.Images.open, an upright copy of it where its EXIF Orientation "
+    "turns it, and runs it through the folder's own processor "
     f"({PROCESSOR_CONFIG}, onnxruntime-extensions), which resizes it straight as `tune` did. The "
     "two sides do not decode and resize a picture with the same code, so a difference here holds "
     "that as well as the conversion. The vision model runs on the provider the folder was built "
@@ -860,8 +862,14 @@ class OnnxTextBackend:
                 if expected is None:
                     return [Generation(i, p, harness_error=unread) for i, p in enumerate(prompts)]
                 spec["expected"] = expected
-            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            # Named by the split's own files: the upright copies' paths are this run's.
             kept = self._kept_dir(spec)
+            if self.images is not None:
+                turned, unturned = self._upright(work, spec["images"])
+                if turned is None:
+                    return [Generation(i, p, harness_error=unturned) for i, p in enumerate(prompts)]
+                spec["images"] = [turned.get(i, e) for i, e in enumerate(spec["images"])]
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
             budget = self.timeout_s * len(prompts)
             killed: str | None = None
             kept_failure: str | None = None
@@ -923,6 +931,47 @@ class OnnxTextBackend:
             return salvage_after_kill(prompts, texts, faults, killed[-2000:], reason)
         return assemble_generations(prompts, texts, proc, faults)
 
+    def _upright(
+        self, work: Path, images: Sequence[Mapping[str, Any]]
+    ) -> tuple[dict[int, dict[str, Any]] | None, str]:
+        """An upright copy, under `work`, of each still picture whose EXIF Orientation turns it
+        (`UPRIGHT_SCRIPT`), by its index, as the entry the candidate is given in the picture's
+        place; or None and why the pictures were not read."""
+        script, spec_path = work / UPRIGHT_SCRIPT_NAME, work / "upright.json"
+        folder, out = work / "upright", work / "upright-written.json"
+        folder.mkdir()
+        script.write_text(UPRIGHT_SCRIPT, encoding="utf-8")
+        spec_path.write_text(
+            json.dumps({"images": list(images), "dir": str(folder), "out": str(out)}),
+            encoding="utf-8",
+        )
+        try:
+            proc = self.decode_env.run(
+                ["python", str(script), str(spec_path)], timeout=self.timeout_s, env=None
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.exception("the pictures' EXIF orientations were not read")
+            return None, f"the pictures' EXIF orientations were not read: {type(exc).__name__}"
+        try:
+            written = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            said = (proc.stderr or "").strip()[-300:] or "no stderr"
+            return None, f"the upright-pictures script exited {proc.returncode}: {said}"
+        turned: dict[int, dict[str, Any]] = {}
+        if not isinstance(written, dict):
+            return None, "the upright-pictures script's report is not a mapping"
+        for index, entry in written.items():
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("path"), str)
+                and isinstance(entry.get("sha256"), str)
+                and index.isdigit()
+                and int(index) < len(images)
+            ):
+                return None, f"the upright-pictures script's report names {index!r} wrongly"
+            turned[int(index)] = {"path": entry["path"], "sha256": entry["sha256"]}
+        return turned, ""
+
     def _trained(self, work: Path, prompts: Sequence[str]) -> tuple[list[list[int]] | None, str]:
         """Each prompt's ids from the reference's tokenizer (`TrainedIds`), or None and why."""
         trained = self.trained_ids
@@ -965,7 +1014,8 @@ class OnnxTextBackend:
         """Where this split's generated ids are kept until decoded, named by everything that
         decides them: the spec without its paths of output and of the folder; every file of the
         folder but dotfiles, by its content when small and by size and modification time when
-        large; the generation script; the environment's identity; and the host, since the run
+        large; the generation script; the environment's identity; for rows with a picture the
+        script that turns it upright and that script's environment; and the host, since the run
         report's device readings are this machine's. None when the folder cannot be read, and
         then nothing is kept."""
         try:
@@ -987,6 +1037,17 @@ class OnnxTextBackend:
             "folder": files,
             "script": hashlib.sha256(RUNTIME_SCRIPT.encode("utf-8")).hexdigest(),
             "env": self.env.identity,
+            # What turns a picture upright before the candidate opens it, where rows carry one.
+            **(
+                {
+                    "upright": [
+                        hashlib.sha256(UPRIGHT_SCRIPT.encode("utf-8")).hexdigest(),
+                        self.decode_env.identity,
+                    ]
+                }
+                if "images" in spec
+                else {}
+            ),
             "host": [_host(), sys.platform, platform.machine()],
         }
         key = hashlib.sha256(json.dumps(what, sort_keys=True).encode("utf-8")).hexdigest()[:24]
@@ -1566,6 +1627,66 @@ def main(spec):
 if __name__ == "__main__":
     sys.exit(main(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))))
 '''
+
+
+# Runs inside envs.TRAIN, where Pillow is: the onnxruntime-genai environments carry none
+# (`envs.ONNX_RUNTIME`). onnxruntime-genai 0.20.0 hands its processor a picture's pixels as
+# stored, without turning them by the EXIF Orientation (onnxruntime-extensions ff54fe17,
+# `operators/vision/image_decoder*.hpp`: no reading of the tag; on macOS arm64 a JPEG stored
+# turned gave a SmolVLM2 folder's processor the same pixel values with Orientation 6 and with
+# no tag, 2026-12-31), where LiteRT-LM and the reference turn them (`picture_orientation`). So
+# each still picture that carries an Orientation other than 1 is written upright, a lossless
+# PNG, and the candidate opens that copy. A video's frames are the PNGs `llm_video` wrote,
+# which carry no EXIF, and are left.
+# Spec: {"images": [{"path", "sha256"}, ...], "dir", "out"}. Writes {index: {"path", "sha256"}}
+# for the pictures it turned.
+UPRIGHT_SCRIPT_NAME: Final = "upright_pictures.py"
+UPRIGHT_SCRIPT: Final = (
+    r'''
+"""Write an upright copy of each picture whose EXIF Orientation turns it."""
+import hashlib
+import io
+import json
+import sys
+from pathlib import Path
+
+from PIL import Image
+'''
+    + UPRIGHT_SOURCE
+    + r"""
+
+
+def main(spec):
+    written = {}
+    for index, entry in enumerate(spec["images"]):
+        if entry.get("kind") is not None:
+            continue
+        # A file that is not the split's, or that Pillow does not read, is left as it is: the
+        # generation script holds each file to its digest and says so for that row.
+        try:
+            data = Path(entry["path"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                continue
+            with Image.open(io.BytesIO(data)) as image:
+                if exif_orientation(image) == 1:
+                    continue
+                turned = upright(image).convert("RGB")
+        except Exception:
+            continue
+        target = Path(spec["dir"]) / ("%d.png" % index)
+        turned.save(target, format="PNG")
+        written[str(index)] = {
+            "path": str(target),
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        }
+    Path(spec["out"]).write_text(json.dumps(written), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))))
+"""
+)
 
 
 # Runs inside envs.ONNX_RUNTIME. Spec: `RenderSpec` (writes a JSON list of

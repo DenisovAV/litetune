@@ -18,6 +18,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -2260,6 +2261,115 @@ def test_a_picture_that_is_not_the_splits_is_not_sent(runs, tmp_path):
     assert [c["paths"] for c in _calls(tmp_path) if c["call"] == "Images.open"] == [
         [str(tmp_path / "pics" / "0.png")]
     ]
+
+
+def _exif_pictures(tmp_path: Path, orientations: list[int | None]) -> list[dict[str, str]]:
+    """Real PNGs, 3 by 2, each carrying the EXIF Orientation given for it (None: no tag)."""
+    image = pytest.importorskip("PIL.Image")
+    out = []
+    for i, orientation in enumerate(orientations):
+        path = tmp_path / "pics" / f"{i}.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        exif = image.Exif()
+        if orientation is not None:
+            exif[0x0112] = orientation
+        image.new("RGB", (3, 2), (i, 0, 0)).save(path, format="PNG", exif=exif.tobytes())
+        out.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    return out
+
+
+def test_a_picture_its_exif_turns_is_opened_as_an_upright_copy(runs, tmp_path):
+    """onnxruntime-genai does not turn a picture by its EXIF Orientation, and the reference
+    does: the candidate opens an upright copy of a turned picture, and the split's own file
+    where nothing turns it. The copy's pixels: `test_picture_orientation`."""
+    pictures = _exif_pictures(tmp_path, [6, None, 1, 3])
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    out = backend.generate(["a", "b", "c", "d"])
+    assert [g.harness_error for g in out] == [None] * 4, out
+    opened = [c["paths"] for c in _calls(tmp_path) if c["call"] == "Images.open"]
+    assert [len(paths) for paths in opened] == [1] * 4
+    assert [opened[1], opened[2]] == [[pictures[1]["path"]], [pictures[2]["path"]]]
+    for index in (0, 3):
+        copy = Path(opened[index][0])
+        assert copy.name == f"{index}.png" and copy.parent.name == "upright"
+        assert str(copy) != pictures[index]["path"]
+    # Read in the reference's environment, where Pillow is, before the candidate generates.
+    scripts = [(c[0], Path(c[2]).name) for c in runs]
+    assert scripts.index(("train", onnx_verify.UPRIGHT_SCRIPT_NAME)) < scripts.index(
+        ("onnx-runtime", onnx_verify.SCRIPT_NAME)
+    )
+
+
+def test_rows_without_a_picture_do_not_run_the_upright_step(runs, tmp_path):
+    _generate(_folder(tmp_path), ["hi"])
+    assert onnx_verify.UPRIGHT_SCRIPT_NAME not in [Path(c[2]).name for c in runs]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "no report", "a wrong report"])
+def test_pictures_whose_orientation_was_not_read_are_not_generated(
+    runs, monkeypatch, tmp_path, failure
+):
+    real = envs.StageEnv.run
+    if failure == "no report":
+        monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", "raise SystemExit('no pillow here')")
+    elif failure == "a wrong report":
+        wrong = "import json, sys\nspec = json.load(open(sys.argv[1]))\n"
+        wrong += "open(spec['out'], 'w').write(json.dumps({'7': {'path': 'x', 'sha256': 'y'}}))"
+        monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", wrong)
+
+    def run(self, args, timeout: int = 3600, env=None):
+        if failure == "timeout" and Path(args[1]).name == onnx_verify.UPRIGHT_SCRIPT_NAME:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(self, args, timeout=timeout, env=env)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    backend = _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6, None]))
+    out = backend.generate(["a", "b"])
+    said = {
+        "timeout": "EXIF orientations were not read: TimeoutExpired",
+        "no report": "upright-pictures script exited 1: no pillow here",
+        "a wrong report": "report names '7' wrongly",
+    }[failure]
+    assert all(g.harness_error is not None and said in g.harness_error for g in out), out
+    assert "onnx-runtime" not in _which(runs)
+
+
+@pytest.mark.parametrize("change", [None, "the upright script", "its environment"])
+def test_kept_ids_of_picture_rows_are_named_by_what_turns_the_pictures(
+    runs, monkeypatch, tmp_path, change
+):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _vl_folder(tmp_path)
+    pictures = _exif_pictures(tmp_path, [6, None])
+    _picture_backend(folder, pictures).generate(["a", "b"])
+    assert len(_kept()) == 1
+    fail[0] = False
+    runs.clear()
+    backend = _picture_backend(folder, pictures)
+    if change == "the upright script":
+        monkeypatch.setattr(
+            onnx_verify, "UPRIGHT_SCRIPT", onnx_verify.UPRIGHT_SCRIPT + "\n# changed\n"
+        )
+    elif change == "its environment":
+        other = replace(envs.TRAIN, requirements=(*envs.TRAIN.requirements, "extra==1"))
+        backend = replace(backend, decode_env=other)
+    backend.generate(["a", "b"])
+    # The copies' paths are each run's own and are not in the name: an unchanged run decodes
+    # the kept ids, and a changed one generates.
+    assert ("onnx-runtime" in _which(runs)) is (change is not None)
+
+
+def test_kept_ids_of_text_rows_are_not_named_by_the_upright_script(runs, monkeypatch, tmp_path):
+    fail = [True]
+    _timed_runs(runs, monkeypatch, fail)
+    folder = _folder(tmp_path)
+    _generate(folder, ["hi there"])
+    fail[0] = False
+    runs.clear()
+    monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", onnx_verify.UPRIGHT_SCRIPT + "\n# x\n")
+    _generate(folder, ["hi there"])
+    assert _which(runs) == ["train"]
 
 
 def test_a_picture_given_other_soft_tokens_than_training_is_said(runs, tmp_path, monkeypatch):
