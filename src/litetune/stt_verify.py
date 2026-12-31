@@ -585,10 +585,10 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     elif isinstance(entry.get("files"), dict):
         # Every file the convert wrote, by its sha256; a record from before these were kept
         # names none, and is read as it was then.
-        found = stt_dataset.folder_digests(folder)
-        manifest["candidate_files"] = len(found)
-        changed = sorted(n for n, d in entry["files"].items() if found.get(n) != d)
-        added = sorted(set(found) - set(entry["files"]))
+        on_disk = stt_dataset.folder_digests(folder)
+        manifest["candidate_files"] = len(on_disk)
+        changed = sorted(n for n, d in entry["files"].items() if on_disk.get(n) != d)
+        added = sorted(set(on_disk) - set(entry["files"]))
         if changed or added:
             problem = "its files are not the ones convert.json records: " + ", ".join(
                 [

@@ -148,7 +148,9 @@ def _graph_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
     if (path / FOLDER_FILES["litertlm"]).exists():
         return None
     files = record.get("files")
-    entry = files.get(path.name) if isinstance(files, dict) else None
+    if not isinstance(files, dict):
+        return None
+    entry = files.get(path.name)
     if not isinstance(entry, dict) or not str(entry.get("path", "")).replace("\\", "/").endswith(
         "/" + FOLDER_FILES["tflite"]
     ):
