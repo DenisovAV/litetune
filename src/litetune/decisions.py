@@ -409,7 +409,8 @@ def _line_text(value: object, what: str, where: str) -> str:
     if marker is not None:
         raise DecisionError(
             f"{where}: {what} {value!r} contains {marker!r}, a control token of a model family "
-            "litetune supports; remove or rewrite it"
+            "litetune supports. Decisions reserve this text for every model family, whichever one "
+            "you tune; remove or rewrite it"
         )
     return value
 
@@ -701,6 +702,24 @@ def state_problem(state: object) -> str | None:
     if marker is not None:
         return (
             f"the prompt contains {marker!r}, a control token of a model family litetune "
-            "supports, which a decision prompt may not hold; remove or rewrite it"
+            "supports. Decisions reserve this text for every model family, whichever one you "
+            "tune, and a decision prompt may not hold it; remove or rewrite it"
         )
     return None
+
+
+def rendered_state_problem(prompt: str, decision: Decision) -> str | None:
+    """Why a split row's prompt is not `decision` rendered around a state it may hold, or `None`.
+
+    The check `prepare` makes on a row's state, made again on a row read back
+    from a split: `tune`, `verify` and the embedding stages read rendered
+    prompts, and a split written by another release or by hand reaches them
+    without passing `prepare`.
+    """
+    suffix = decision.render("")
+    if not prompt.endswith(suffix) or len(prompt) == len(suffix):
+        return (
+            "the prompt is not a state rendered with the decision: it does not end with that "
+            "decision's question and options"
+        )
+    return state_problem(prompt[: -len(suffix)])

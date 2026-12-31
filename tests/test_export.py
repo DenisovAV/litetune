@@ -4682,6 +4682,27 @@ def _decision_checkpoint(tmp_path) -> Path:
     return d
 
 
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda r: r["decision"]["options"][0].update(description="a <img> b"), "contains '<img>'"),
+        (lambda r: r.update(decision_sha256="sha256:" + "0" * 64), "digest is not its own"),
+    ],
+)
+def test_a_decision_checkpoint_verify_would_refuse_is_refused_before_export(tmp_path, change, said):
+    from litetune.export import ExportRequest
+
+    checkpoint = _decision_checkpoint(tmp_path)
+    record = json.loads((checkpoint / "litetune.json").read_text(encoding="utf-8"))
+    change(record)
+    (checkpoint / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=said):
+        ExportRequest(
+            model=str(checkpoint), output_dir=tmp_path / "out", recipes=["dynamic_wi8_afp32"]
+        )
+
+
 def test_a_decision_checkpoint_is_exported_with_the_small_prefill_signature(tmp_path):
     from litetune.export import ExportRequest
 

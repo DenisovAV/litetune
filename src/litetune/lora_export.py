@@ -2587,6 +2587,28 @@ def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
     return digest.hexdigest()
 
 
+def _decision_section_problems(manifest: dict[str, Any], section: dict[str, Any]) -> list[str]:
+    """Why a verify manifest's decision section cannot go into an adapter's metadata.
+
+    The merged bundle parses the same section (`cli._check_decision`); a
+    copy of the adapter carries it as the decision the application asks.
+    """
+    from litetune.decision_verify import decision_of_section
+    from litetune.decisions import DecisionError
+
+    try:
+        digest = decision_of_section(section).digest()
+    except DecisionError as exc:
+        return [f"the decision section in the verify manifest is not a decision: {exc}"]
+    recorded = (manifest.get("decision") or {}).get("decision_sha256")
+    if recorded != digest:
+        return [
+            f"the verify manifest records the decision as {recorded}, and its section "
+            f"holds {digest}"
+        ]
+    return []
+
+
 def bundle_adapter(
     base_artifact: Path,
     lora_file: Path,
@@ -2662,6 +2684,8 @@ def bundle_adapter(
             structured.bundle_section(manifest)
         except structured.SchemaError as exc:
             problems.append(str(exc))
+    if status in DECISION_STATUSES and is_decision and isinstance(section, dict) and section:
+        problems.extend(_decision_section_problems(manifest, section))
     if problems:
         checks.add(Check.failed(check_name, "; ".join(problems)))
         return result, status

@@ -1454,14 +1454,30 @@ def _recorded_tool_template(model: str) -> str | None:
 
 
 def _recorded_decision(model: str) -> dict[str, Any] | None:
-    """The checkpoint's training record, when it records a decision; `None` otherwise."""
+    """The checkpoint's training record, when it records a decision; `None` otherwise.
+
+    The decision is parsed as `verify` parses it, so a checkpoint `verify` would
+    refuse is refused here, before anything is exported.
+    """
+    from litetune.decisions import DecisionError, decision_from
+
     try:
         read = models.read_training_record(model)
     except (OSError, ValueError):
         return None
     if read is None or not isinstance(read[0].get("decision"), dict):
         return None
-    return read[0]
+    record, path = read
+    try:
+        decision = decision_from(record["decision"], str(path))
+    except DecisionError as exc:
+        raise models.FlagRefused(str(exc)) from exc
+    if record.get("decision_sha256") != decision.digest():
+        raise models.FlagRefused(
+            f"{path} records a decision whose digest is not its own: "
+            f"{record.get('decision_sha256')} against {decision.digest()}"
+        )
+    return record
 
 
 @dataclass(frozen=True)

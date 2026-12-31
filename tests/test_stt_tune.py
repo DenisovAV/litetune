@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -522,6 +523,180 @@ def test_the_training_loop_runs_the_micro_batch_passes_and_weighs_each():
     # whole and micro-batched training on whisper-tiny is in the pull request that added them.
     assert 'for part, share in passes(batch, spec.get("micro_batch_size")):' in script
     assert "if share is not None:\n                loss = loss * share" in script
+
+
+class _Stop(Exception):
+    """Raised by the fake model once training is over: what follows needs real weights."""
+
+
+def _fake_training_modules(log: list[tuple[Any, ...]], mel_bins: int):
+    """Stand-ins for torch and transformers that record each backward pass and step."""
+    import contextlib
+    import types
+
+    np = pytest.importorskip("numpy")
+
+    class Loss:
+        def __init__(self, rows, weight=None):
+            self.rows, self.weight = rows, weight
+
+        def __mul__(self, share):
+            return Loss(self.rows, share)
+
+        def item(self):
+            return 1.0
+
+        def backward(self):
+            log.append(("backward", self.rows, self.weight))
+
+    class Tensor:
+        def __init__(self, shape):
+            self.shape = shape
+
+        def __setitem__(self, key, value):
+            pass
+
+        def to(self, device):
+            return self
+
+    class Param:
+        requires_grad = True
+
+        def numel(self):
+            return 1
+
+    class Model:
+        def to(self, device):
+            return self
+
+        def train(self):
+            pass
+
+        def eval(self):
+            return self
+
+        def float(self):
+            raise _Stop
+
+        def parameters(self):
+            return [Param()]
+
+        def state_dict(self):
+            return {}
+
+        def __call__(self, input_features, decoder_input_ids, labels):
+            return types.SimpleNamespace(loss=Loss(decoder_input_ids.shape[0]))
+
+    class Opt:
+        def __init__(self, params, lr, weight_decay):
+            pass
+
+        def step(self):
+            log.append(("step",))
+
+        def zero_grad(self):
+            pass
+
+    class Sched:
+        def __init__(self, opt, fn):
+            pass
+
+        def step(self):
+            pass
+
+        def get_last_lr(self):
+            return [0.0]
+
+    torch = types.SimpleNamespace()
+    torch.__version__ = "fake"
+    torch.float32, torch.long = "float32", "long"
+    torch.manual_seed = lambda seed: None
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+    torch.full = lambda shape, value, dtype=None: Tensor(shape)
+    torch.tensor = lambda values: values
+    torch.from_numpy = lambda array: Tensor(array.shape)
+    torch.no_grad = contextlib.nullcontext
+    scheduler = types.SimpleNamespace(LambdaLR=Sched)
+    torch.optim = types.SimpleNamespace(AdamW=Opt, lr_scheduler=scheduler)
+    torch.nn = types.SimpleNamespace(utils=types.SimpleNamespace(clip_grad_norm_=lambda p, n: None))
+
+    class Tokenizer:
+        def convert_tokens_to_ids(self, token):
+            return 1
+
+        def encode(self, text, add_special_tokens=False):
+            return [3] * len(text.split())
+
+    processor = types.SimpleNamespace(
+        tokenizer=Tokenizer(),
+        feature_extractor=lambda clips, sampling_rate, return_tensors: types.SimpleNamespace(
+            input_features=np.zeros((len(clips), mel_bins, 3000), np.float32)
+        ),
+    )
+    transformers = types.SimpleNamespace()
+    transformers.__version__ = "fake"
+    transformers.AutoConfig = types.SimpleNamespace(
+        from_pretrained=lambda name, **kw: types.SimpleNamespace(
+            model_type="whisper", num_mel_bins=mel_bins
+        )
+    )
+    transformers.WhisperProcessor = types.SimpleNamespace(from_pretrained=lambda n, **kw: processor)
+    transformers.WhisperForConditionalGeneration = types.SimpleNamespace(
+        from_pretrained=lambda n, **kw: Model()
+    )
+    return torch, transformers
+
+
+@pytest.mark.parametrize(("micro", "parts"), [(None, [5]), (2, [2, 2, 1])])
+def test_the_training_loop_backpropagates_every_micro_batch_before_the_step(
+    tmp_path, monkeypatch, micro, parts
+):
+    from test_stt import _scope
+
+    scope = _scope(stt_tune._TRAIN_SCRIPT)
+    log: list[tuple[Any, ...]] = []
+    torch, transformers = _fake_training_modules(log, scope["MEL_BINS"])
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    scope["clip_samples"] = lambda path, sha256: []
+    rows = [
+        {"id": f"c{i}", "audio": "a.wav", "sha256": "x", "language": "en", "completion": "w " * n}
+        for i, n in enumerate((3, 7, 1, 9, 5))
+    ]
+    spec = {
+        "result_out": str(tmp_path / "out.json"),
+        "seed": 0,
+        "device": "cpu",
+        "revision": None,
+        "model": "whisper",
+        "train": rows,
+        "detect_clips": 8,
+        "method": "full",
+        "batch_size": 5,
+        "steps": 2,
+        "learning_rate": 1e-5,
+        "warmup_steps": 0,
+        "model_out": str(tmp_path / "model"),
+        **({"micro_batch_size": micro} if micro else {}),
+    }
+    (tmp_path / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["train.py", str(tmp_path / "spec.json")])
+
+    with pytest.raises(_Stop):
+        scope["main"]()
+
+    steps = [i for i, entry in enumerate(log) if entry == ("step",)]
+    assert len(steps) == 2
+    for first, last in zip([-1, *steps[:-1]], steps, strict=True):
+        passes = log[first + 1 : last]
+        assert [rows for _, rows, _ in passes] == parts
+        weights = [weight for _, _, weight in passes]
+        if micro is None:
+            assert weights == [None]
+        else:
+            assert all(w is not None for w in weights)
+            assert sum(weights) == pytest.approx(1.0)
 
 
 def test_a_given_dtype_is_recorded_in_the_settings(tmp_path):

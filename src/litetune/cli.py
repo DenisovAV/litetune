@@ -64,7 +64,7 @@ from litetune.decision_verify import (
     SCORER,
     decision_of_section,
 )
-from litetune.decisions import DecisionError
+from litetune.decisions import DecisionError, decision_from
 from litetune.declarations import DeclarationsError
 from litetune.embedding_convert import GRAFT_TIMEOUT_S
 from litetune.embedding_export import (
@@ -2928,9 +2928,23 @@ def _embedding_record(model: str) -> EmbeddingRecord | None:
     if read is None or read[0].get("direction") != DIRECTION:
         return None
     try:
-        return EmbeddingRecord.from_dict(read[0], str(read[1]))
+        record = EmbeddingRecord.from_dict(read[0], str(read[1]))
     except ValueError as exc:
         raise EmbeddingExportError(str(exc)) from exc
+    # The single decision is parsed as `verify` parses it, so a record `verify`
+    # would refuse is refused before anything runs (a multi-task record's
+    # decisions are parsed by `from_dict`).
+    if not record.tasks:
+        try:
+            decision = decision_from(dict(record.decision), str(read[1]))
+        except DecisionError as exc:
+            raise EmbeddingExportError(str(exc)) from exc
+        if record.decision_sha256 != decision.digest():
+            raise EmbeddingExportError(
+                f"{read[1]} records a decision whose digest is not its own: "
+                f"{record.decision_sha256} against {decision.digest()}"
+            )
+    return record
 
 
 # `convert`'s flags for an LLM, which an embedding checkpoint's graft does not read.

@@ -81,7 +81,13 @@ from typing import Any, Protocol
 from litetune import devices, envs, jsonfile, models, owned
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
-from litetune.decisions import Decision, DecisionError, decision_from, read_questions
+from litetune.decisions import (
+    Decision,
+    DecisionError,
+    decision_from,
+    read_questions,
+    rendered_state_problem,
+)
 from litetune.embedding_convert import BASE_MODEL, BASE_REVISION
 from litetune.embedding_models import (
     BGE_SMALL_EN_V15,
@@ -1686,6 +1692,9 @@ def states_of(rows: Sequence[Row], decision: Decision, where: Path) -> list[Labe
                 "does not end with that decision's question and options. Render the rows with "
                 "`prepare --questions` and train on its split"
             )
+        problem = rendered_state_problem(row.prompt, decision)
+        if problem is not None:
+            raise EmbeddingTuneError(f"{where}:{row.lineno}: {problem}")
         if row.completion not in decision.ids:
             raise EmbeddingTuneError(
                 f"{where}:{row.lineno}: the completion {row.completion!r} is not one of the "

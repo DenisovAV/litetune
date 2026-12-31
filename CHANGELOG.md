@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Decisions: reserved control text extended for every family; a decision whose state, question or option holds one of these markers is now refused (#262).
+- Rewrite a decision state, question or option that holds a model family's control text (listed in `tests/fixtures/decision-control-text-v1.json`), then `prepare` and `tune` again: `prepare`, `tune`, `verify`, `convert` and `bundle` now refuse it for every family (#262).
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).
 - On a Mac where Docker runs, `convert litertlm --npu QCS8275` of a SmolVLA policy compiles in a Linux container, and `verify` runs its LIBERO closed loop there as a smoke run of one episode per suite and side (#256).
