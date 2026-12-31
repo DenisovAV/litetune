@@ -4,10 +4,11 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- On a Mac with Docker, a container step that fails before the first episode leaves `verify` unmeasured with its offline result, litetune installed from Homebrew runs its container steps from a copy of its package in the shared work folder, a folder only read is probed without a file written into it, and masking leaves an error's ordinary words (#TBD).
 - A container step talks only to the local Docker the docker command itself resolved, mounts a policy in the Hugging Face cache as its own repository folder, uses a built environment without auto-provisioning, and masks credentials in a failed install's message (#TBD).
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).
-- On a Mac where Docker runs, `convert litertlm --npu QCS8275` of a SmolVLA policy compiles in a Linux container, and `verify` runs its LIBERO closed loop there as a smoke run of one episode per suite and side (#256).
+- On a Mac where Docker runs, `convert litertlm --npu QCS8275` of a SmolVLA policy compiles in a Linux container, and `verify` runs its LIBERO closed loop there as a smoke run of one episode per suite and side, which adds that run's time to `verify` (#256).
 - `tune` takes `--epochs`, `--learning-rate`, `--batch-size`, `--seed` and `--max-seq-length` for an embedding model, and `--lora-dropout` for a Whisper, where it refused them; without them a run trains exactly as before (#259).
 - `tune` takes `--micro-batch-size` for a VLA policy and a Whisper, `--dtype` for GR00T and π0.5 (and `--dtype float32` for a Whisper), where it refused them, and says why it refuses `--max-seq-length` and `--lora-dropout` on a VLA split and `--max-seq-length` on a speech split (#259).
 - `tune` on an embedding model, a VLA split or a speech split refuses a flag it does not read when it is given as 0, such as `--lora-rank 0`, where it took the run without it (#259).

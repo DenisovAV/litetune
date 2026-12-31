@@ -56,6 +56,7 @@ import logging
 import os
 import platform as _platform
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -136,13 +137,19 @@ EMULATED_SLOWDOWN: Final = 4
 _MACHINES: Final = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
-# `sh -c SHARED_PROBE sh TOKEN NAME FOLDER MODE [FOLDER MODE ...]`: each folder holds NAME with
-# TOKEN in it, and a written one ("rw") gets NAME.back written back.
+# `sh -c SHARED_PROBE sh TOKEN NAME FOLDER MODE ENTRY [FOLDER MODE ENTRY ...]`: a written folder
+# ("rw") holds NAME with TOKEN in it and gets NAME.back written back; a folder only read ("ro")
+# holds ENTRY, a name the host found in it. Nothing is written into a folder only read: a run
+# killed mid-probe leaves no file in a model's folder.
 SHARED_PROBE = """token=$1; name=$2; shift 2
-while [ $# -gt 1 ]; do
-  [ "$(cat "$1/$name" 2>/dev/null)" = "$token" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
-  if [ "$2" = rw ]; then printf '%s\\n' "$token" > "$1/$name.back" || exit 3; fi
-  shift 2
+while [ $# -gt 2 ]; do
+  if [ "$2" = rw ]; then
+    [ "$(cat "$1/$name" 2>/dev/null)" = "$token" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
+    printf '%s\\n' "$token" > "$1/$name.back" || exit 3
+  elif ! [ -e "$1/$3" ] && ! [ -L "$1/$3" ]; then
+    printf 'unshared %s\\n' "$1"; exit 3
+  fi
+  shift 3
 done"""
 
 
@@ -230,6 +237,28 @@ def _local(endpoint: str) -> bool:
 
 def _host_system() -> str:
     return sys.platform
+
+
+# Under the work folder: litetune's package, one copy per content (`Plan.package_copy`).
+PACKAGE_COPIES: Final = "package"
+
+
+def _package_files(source: Path) -> list[Path]:
+    """Every file of the package at `source` but compiled bytecode, sorted."""
+    return sorted(
+        p
+        for p in source.rglob("*")
+        if p.is_file() and "__pycache__" not in p.relative_to(source).parts
+    )
+
+
+def _an_entry(folder: str) -> str | None:
+    """A name in `folder`, the first in order, or None for an empty one or one not listed."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if not n.startswith(NONCE_PREFIX))
+    except OSError:
+        return None
+    return names[0] if names else None
 
 
 def work_root() -> Path:
@@ -411,6 +440,7 @@ class Plan:
     # The folder of `work_roots` docker shares, once a step asked (`work_root`), and which it is.
     work: Path | None = None
     work_folder: str | None = None
+    package: Path | None = None
 
     @property
     def platform(self) -> str:
@@ -504,6 +534,41 @@ class Plan:
             "folder under one that is shared"
         )
 
+    def package_copy(self) -> Path:
+        """litetune's own package, copied once into the work folder (`work_root`), which docker
+        shares: where it is installed (a Homebrew Cellar, a virtual environment) docker may
+        not see. A copy per content, by each file's path, size and modification time; made
+        beside its place and renamed into it, so a copy that is there is whole."""
+        if self.package is not None:
+            return self.package
+        source = Path(__file__).resolve().parent
+        files = _package_files(source)
+        digest = hashlib.sha256()
+        for path in files:
+            info = path.stat()
+            digest.update(f"{path.relative_to(source).as_posix()}\0{info.st_size}\0".encode())
+            digest.update(f"{info.st_mtime_ns}\n".encode())
+        place = self.work_root() / PACKAGE_COPIES / digest.hexdigest()[:16]
+        if not (place / "litetune").is_dir():
+            _made(place.parent)
+            staging = Path(tempfile.mkdtemp(prefix=".copy-", dir=place.parent))
+            try:
+                for path in files:
+                    target = staging / "litetune" / path.relative_to(source)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, target)
+                try:
+                    os.rename(staging, place)
+                except OSError:
+                    # Another run made it first: that copy is whole, by the same content.
+                    if not (place / "litetune").is_dir():
+                        raise
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+        self.package = place / "litetune"
+        return self.package
+
     @property
     def volume(self) -> str:
         return f"litetune-envs-{self.arch}"
@@ -567,9 +632,9 @@ class Plan:
         mounts: Sequence[tuple[str, bool]],
         variables: Mapping[str, str],
         pass_tokens: bool = True,
+        with_package: bool = True,
     ) -> str:
         name = f"litetune-{self.env.name}-{secrets.token_hex(4)}"
-        package = str(Path(__file__).resolve().parent)
         argv = [
             DOCKER,
             "create",
@@ -588,9 +653,10 @@ class Plan:
             f"{self.volume}:{ENV_ROOT}",
             "-v",
             f"{self.home_volume}:{HOME}",
-            "--mount",
-            f"type=bind,src={package},dst={PACKAGE_ROOT}/litetune,readonly",
         ]
+        if with_package:
+            source = os.path.realpath(self.package_copy())
+            argv += ["--mount", f"type=bind,src={source},dst={PACKAGE_ROOT}/litetune,readonly"]
         if self.user:
             argv += ["--user", self.user]
         for folder, read_only in mounts:
@@ -716,16 +782,20 @@ class Plan:
             for folder, read_only in mounts:
                 if not Path(folder).is_dir():
                     continue  # a file: `--mount` refuses one docker's machine does not have
-                try:
-                    Path(folder, name).write_text(token, encoding="utf-8")
-                except OSError:
-                    if not read_only:
-                        raise
-                    continue  # a folder only read, and not writable here: --mount checks it
-                args += [folder, "ro" if read_only else "rw"]
+                if read_only:
+                    entry = _an_entry(folder)
+                    if entry is not None:  # an empty folder: `--mount` checks it is there
+                        args += [folder, "ro", entry]
+                    continue
+                Path(folder, name).write_text(token, encoding="utf-8")
+                args += [folder, "rw", name]
             try:
                 container = self._create(
-                    ["sh", "-c", SHARED_PROBE, "sh", *args], mounts, {}, pass_tokens=False
+                    ["sh", "-c", SHARED_PROBE, "sh", *args],
+                    mounts,
+                    {},
+                    pass_tokens=False,
+                    with_package=False,
                 )
             except ContainerError as exc:
                 # Colima: a source its machine does not have; Docker Desktop: one it does not share.
@@ -748,8 +818,8 @@ class Plan:
                 "were probed"
             ) from None
         finally:
-            for folder, _ in mounts:
-                if not Path(folder).is_dir():
+            for folder, read_only in mounts:
+                if read_only or not Path(folder).is_dir():
                     continue
                 for leftover in (name, name + ".back"):
                     with contextlib.suppress(OSError):
@@ -854,8 +924,9 @@ class Plan:
 def open_plain(path: str | Path) -> IO[str]:
     """`path` open for reading as text where it is a regular file, else `OSError`: a folder a
     container writes may hold a link or a pipe in its place, which this neither follows nor
-    waits on."""
+    waits on. Binary on Windows (`O_BINARY`), so the text layer alone reads line ends."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):

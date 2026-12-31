@@ -355,6 +355,8 @@ def test_a_provision_whose_files_are_missing_quotes_what_the_build_said(monkeypa
         '{"token": "x\\"abcdefgh12345678"}',
         'password="abcdefgh12345678',
         'password "abcdefgh12345678"',
+        "Bearer abcdefghijklmnopqrstuvwxyz",
+        "token abcdefgh12345678 and the rest",
     ],
 )
 def test_a_credential_in_what_pip_said_is_masked(monkeypatch, line):
@@ -411,9 +413,24 @@ def test_a_failed_pip_install_masks_what_its_build_said(monkeypatch, tmp_path):
     assert "Failed building wheel" in str(raised.value)
 
 
-def test_masking_leaves_an_ordinary_error_as_it_was():
-    said = "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable"
+@pytest.mark.parametrize(
+    "said",
+    [
+        "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable",
+        "  ERROR: authorization failed: 401",
+        "  ERROR: bad token type in foo.c",
+        "  ERROR: invalid token 0x1f at line 12",
+        "  ERROR: No secret found in the config",
+    ],
+)
+def test_masking_leaves_an_ordinary_error_as_it_was(monkeypatch, said):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     assert envs._masked(said) == said
+
+
+def test_a_password_flag_is_masked_whatever_its_value():
+    assert envs._masked("  ERROR: pip --password hunter") == "  ERROR: pip --password ***"
 
 
 def test_an_environment_without_files_to_check_installs_quietly(monkeypatch, tmp_path):

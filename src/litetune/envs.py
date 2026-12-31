@@ -99,14 +99,20 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-# The rest of a line after a credential's name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
-# `Authorization: Bearer `) or after an auth scheme: quoted, unquoted, cut short or escaped, the
-# value is in it, and an error line loses nothing it needs. Linear: the name's prefix is bounded
-# and nothing after it backtracks. Then a Hugging Face token wherever it is, and the token
-# variables' own values.
+# The rest of a line after a credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`,
+# `Authorization: Bearer `), after a command-line flag of one (`--password VALUE`), or after a
+# name or an auth scheme and a word that reads as a secret (`token VALUE`, `Bearer VALUE`):
+# quoted, unquoted, cut short or escaped, the value is in it. A name followed by an ordinary
+# word (`authorization failed: 401`, `bad token type`) is an error's own text and stays. A
+# secret, here: eight characters or more with a letter and a digit, or twenty or more. Linear:
+# every prefix and look-ahead is bounded and nothing after them backtracks. Then a Hugging Face
+# token wherever it is, and the token variables' own values.
+_CREDENTIAL_NAME = r"[\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
+_SECRET_WORD = r"[ \t]+[\"']?(?:(?=[^\s\d]{0,64}\d)(?=[^\sA-Za-z]{0,64}[A-Za-z])\S{8}|\S{20})"
 _CREDENTIAL_IN_TEXT = re.compile(
-    r"(?im)([\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
-    r"(?:[ \t]*[:=][ \t]*|[ \t]+)|\b(?:bearer|basic)[ \t]+).*$"
+    rf"(?im)({_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|(?:(?<![\w-])--{_CREDENTIAL_NAME}|{_CREDENTIAL_NAME}(?={_SECRET_WORD})"
+    rf"|\b(?:bearer|basic)(?={_SECRET_WORD}))[ \t]+).*$"
 )
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")

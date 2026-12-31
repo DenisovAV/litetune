@@ -85,7 +85,9 @@ class FakeDocker:
             if self.create_fails:
                 return _done(argv, 125, err=self.create_fails)
             made = _parse_create(argv)
-            for folder, _ in made["mounts"]:
+            sources = [f for f, _ in made["mounts"]] + [made.get("package") or "/"]
+            for given in sources:
+                folder = next((d for d in self.denied if given.startswith(d)), given)
                 assert folder.startswith("/"), f"a relative mount: {folder}"
                 if folder in self.denied:
                     return _done(
@@ -397,8 +399,13 @@ def test_a_step_mounts_only_its_folders_and_passes_tokens_by_name(fake, tmp_path
     made = [c for c in fake.containers.values() if c["command"][0] == "python"][-1]
     folders = {m for m in made["mounts"] if m[0].startswith("/")}
     assert folders == {(str(reads), True), (str(writes), False)}
-    # litetune's own package alone, read-only: never the host's site-packages beside it.
-    assert made["package"] == str(Path(container.__file__).resolve().parent)
+    # litetune's own package alone, read-only, copied into the work folder docker shares:
+    # never the host's site-packages beside it.
+    copy = Path(made["package"])
+    assert copy.name == "litetune" and copy.parent.parent == plan.work_root() / "package"
+    own = Path(container.__file__).resolve().parent
+    assert (copy / "container.py").read_bytes() == (own / "container.py").read_bytes()
+    assert not list(copy.rglob("__pycache__"))
     assert made["env"]["PYTHONPATH"] == container.PACKAGE_ROOT
     assert made["env"]["HF_TOKEN"] is None, "the name only; docker reads the value"
     assert "hf_secret" not in json.dumps(fake.calls)
@@ -452,11 +459,13 @@ def test_a_folder_docker_does_not_share_stops_the_step_before_it_runs(fake, tmp_
 
 def test_the_shared_check_reads_the_nonce_back_for_real(fake, tmp_path):
     plan, reads, writes = _step(fake, tmp_path)
+    (reads / "model.onnx").write_bytes(b"w")
     fake.entry = lambda rest, c: _done(rest, 0, "ran")
     assert plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes]).stdout == "ran"
-    probe = next(c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"])
+    probes = [c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"]]
+    probe = next(c for c in probes if str(reads) in c["command"])
     assert probe["command"][2] == container.SHARED_PROBE
-    assert str(writes) in probe["command"] and str(reads) in probe["command"]
+    assert str(writes) in probe["command"]
 
 
 def test_a_folder_name_is_never_shell_text(fake, tmp_path, monkeypatch):
@@ -1064,3 +1073,70 @@ def test_only_a_regular_file_of_its_own_is_plain(tmp_path):
     os.link(own, second)
     assert not container.is_plain_file(own) and not container.is_plain_file(second)
     assert not container.is_plain_file(tmp_path) and not container.is_plain_file(tmp_path / "none")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_package_docker_does_not_share_runs_from_its_copy_in_the_work_folder(fake, tmp_path):
+    # As a Homebrew install: the package in a Cellar docker's machine does not have.
+    own = str(Path(container.__file__).resolve().parent)
+    fake.denied.add(own)
+    plan, reads, writes = _step(fake, tmp_path)
+    proc = plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert proc.returncode == 0
+    made = [c for c in fake.containers.values() if c["command"][0] == "python"]
+    assert made and all(Path(c["package"]).is_relative_to(plan.work_root()) for c in made)
+    probes = [c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"]]
+    assert probes and not [c for c in probes if "package" in c], "a probe needs no package"
+    # One copy for the same content, however many plans.
+    again = _plan(fake)
+    assert again.package_copy() == plan.package_copy()
+    assert len(list((plan.work_root() / "package").iterdir())) == 1
+
+
+def test_a_plain_file_opens_in_binary_where_the_os_has_the_flag(tmp_path, monkeypatch):
+    plain = tmp_path / "report.json"
+    plain.write_text("{}\n", encoding="utf-8")
+    seen: list[int] = []
+    real = os.open
+    monkeypatch.setattr(container.os, "O_BINARY", 0x8000, raising=False)
+
+    def spy(path, flags, *rest):
+        seen.append(flags)
+        return real(path, flags & ~0x8000, *rest)
+
+    monkeypatch.setattr(container.os, "open", spy)
+    with container.open_plain(plain) as handle:
+        assert handle.read() == "{}\n"
+    assert seen and seen[0] & 0x8000
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_folder_only_read_is_probed_without_a_file_written_into_it(fake, tmp_path):
+    reads = tmp_path / "in"
+    seen: list[list[str]] = []
+    short = fake.short
+
+    def watching(argv, timeout, stdin=None):
+        if argv[1] == "start":
+            seen.append(sorted(os.listdir(reads)))
+        return short(argv, timeout, stdin)
+
+    fake.short = watching
+    plan, reads, writes = _step(fake, tmp_path)
+    (reads / "model.onnx").write_bytes(b"weights")
+    writes.mkdir()
+    plan.mounts([reads], [writes])
+    assert seen and all(listing == ["model.onnx"] for listing in seen)
+    assert sorted(os.listdir(reads)) == ["model.onnx"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in sh")
+def test_the_probe_calls_a_folder_only_read_unshared_when_its_entry_is_not_there(tmp_path):
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    (seen / "model.onnx").write_bytes(b"w")
+    probe = ["sh", "-c", container.SHARED_PROBE, "sh", "tok", "n"]
+    ok = subprocess.run([*probe, str(seen), "ro", "model.onnx"], capture_output=True, text=True)
+    gone = subprocess.run([*probe, str(seen), "ro", "other.onnx"], capture_output=True, text=True)
+    assert ok.returncode == 0
+    assert gone.returncode == 3 and gone.stdout.strip() == f"unshared {seen}"

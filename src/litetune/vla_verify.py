@@ -2748,6 +2748,8 @@ class ScriptRun:
     refused: bool = False
     # The host's own timeout on the stage run fired: the outer cap, not the script's deadline.
     timed_out: bool = False
+    # Docker did not start the script's container (`ContainerError`): the script never ran.
+    container_failed: bool = False
     # The GPU adapters the runtime said on stderr it selected (`evaluate.adapters_of`).
     adapters: list[dict[str, str]] = field(default_factory=list)
 
@@ -2838,6 +2840,7 @@ def run_script(
         return run
     except containers.ContainerError as exc:
         run.failure = f"the container did not start the script: {exc}"
+        run.container_failed = True
         return run
     except OSError as exc:
         run.failure = f"the script could not be started: {type(exc).__name__}: {exc}"
@@ -5093,9 +5096,9 @@ def _closed_loop(
             work_root = plan.work_root(events)
             plan.mounts(reads, [])
         except containers.ContainerError as exc:
-            manifest["closed_loop"] = {"status": "failed", "reason": str(exc)}
-            state.add(Check.unchecked(ENV_CHECK, str(exc)))
-            return finish(Status.FAILED_HARNESS)
+            # The container before its first episode: the closed loop did not run, and the
+            # offline result stands, as on a Mac without Docker.
+            return _not_closed(state, manifest, finish, "not_run", str(exc))
         in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
         if request.threads is not None and request.threads > plan.runtime.cpus:
             # Every CPU of this machine is not what the container has: its VM's are.
@@ -5112,6 +5115,9 @@ def _closed_loop(
             state, manifest, finish, "not_run", f"environment {sim_env.name!r} {host_refusal}"
         )
     blocked = _ensure(sim_env, request, events)
+    if blocked is not None and in_container is not None:
+        # The container's environment before the first episode: the loop did not run.
+        return _not_closed(state, manifest, finish, "not_run", blocked)
     if blocked is not None:
         manifest["closed_loop"] = {"status": "failed", "reason": blocked}
         state.add(Check.unchecked(ENV_CHECK, blocked))
@@ -5249,6 +5255,10 @@ def _closed_loop(
             "vla_libero_tasks",
             request.timeout_s or LISTING_TIMEOUT_S,
         )
+        if listing.failure is not None and listing.container_failed:
+            return _not_closed(
+                state, manifest, finish, "not_run", f"listing LIBERO's tasks: {listing.failure}"
+            )
         if listing.failure is not None:
             manifest["closed_loop"] = {"status": "failed", "protocol": protocol}
             manifest["closed_loop"]["reason"] = f"listing LIBERO's tasks: {listing.failure}"

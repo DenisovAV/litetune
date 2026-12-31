@@ -3828,15 +3828,16 @@ def test_no_docker_keeps_the_linux_only_reason_and_says_why_there_is_no_containe
     sys.platform == "win32",
     reason="the stand-in docker runs its probe in sh",
 )
-def test_a_container_that_cannot_start_is_a_harness_failure_with_dockers_words(
+def test_a_container_that_cannot_start_leaves_the_offline_result_with_dockers_words(
     tmp_path, monkeypatch
 ):
     req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
     fake.unshared.add(os.path.abspath(req.model))
     result = run_vla_verify(req)
     closed = result.manifest["closed_loop"]
-    assert closed["status"] == "failed" and "not shared" in closed["reason"]
-    assert result.status is Status.FAILED_HARNESS
+    assert closed["status"] == "not_run" and "not shared" in closed["reason"]
+    assert result.status is Status.UNMEASURED
+    assert result.manifest["offline"]["status"] == "measured"
     # Named before the environment, the long half: nothing was provisioned.
     assert not [c for c in fake.containers.values() if "provision" in c["command"]]
 
@@ -3869,14 +3870,17 @@ def test_a_work_folder_docker_does_not_share_falls_back_and_the_loop_runs(tmp_pa
     sys.platform == "win32",
     reason="the stand-in docker runs its probe in sh",
 )
-def test_no_shared_work_folder_is_a_harness_failure_before_provisioning(tmp_path, monkeypatch):
+def test_no_shared_work_folder_is_named_before_provisioning_and_the_offline_result_stands(
+    tmp_path, monkeypatch
+):
     req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     fallback = tmp_path / "home" / "Library" / "Caches" / "litetune" / containers.WORK_FOLDER
     fake.unshared |= {str(containers.work_root()), str(fallback)}
     result = run_vla_verify(req)
     closed = result.manifest["closed_loop"]
-    assert result.status is Status.FAILED_HARNESS and "LITETUNE_CACHE_DIR" in closed["reason"]
+    assert result.status is Status.UNMEASURED and "LITETUNE_CACHE_DIR" in closed["reason"]
+    assert closed["status"] == "not_run" and result.manifest["offline"]["status"] == "measured"
     assert not [c for c in fake.containers.values() if "provision" in c["command"]]
 
 
@@ -3932,8 +3936,9 @@ def test_without_auto_provisioning_a_missing_image_is_named_and_never_built(tmp_
         tmp_path, monkeypatch, sim_handler(*_smoke()), auto_provision=False
     )
     result = run_vla_verify(req)
-    assert result.status is Status.FAILED_HARNESS
-    assert "is not built" in result.manifest["closed_loop"]["reason"]
+    assert result.status is Status.UNMEASURED
+    closed = result.manifest["closed_loop"]
+    assert closed["status"] == "not_run" and "is not built" in closed["reason"]
     assert not [c for c in fake.calls if c[1] == "build"]
 
 
@@ -3985,3 +3990,40 @@ def test_a_report_the_container_left_as_a_link_is_not_read(tmp_path):
     run = vla_verify.run_script(env, "x", {"mode": "tasks"}, work, "side", 60)
     assert "planted" not in run.report
     assert run.failure is not None and "could not be read" in run.failure
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_an_environment_the_container_cannot_provision_leaves_the_offline_result(
+    tmp_path, monkeypatch
+):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    fake.entry = lambda rest, made: subprocess.CompletedProcess(rest, 1, "", "no network")
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert result.manifest["offline"]["status"] == "measured"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_listing_container_docker_cannot_start_leaves_the_offline_result(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+    provisioned = fake.entry
+
+    def entry(rest, made):
+        answer = provisioned(rest, made)
+        # Provisioned; the next container, the task listing's, docker refuses to create.
+        fake.create_fails = "docker: Error response from daemon: no space left on device"
+        return answer
+
+    fake.entry = entry
+    result = run_vla_verify(req)
+    closed = result.manifest["closed_loop"]
+    assert result.status is Status.UNMEASURED and closed["status"] == "not_run"
+    assert "no space left" in closed["reason"]
+    assert result.manifest["offline"]["status"] == "measured"
