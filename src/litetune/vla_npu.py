@@ -268,6 +268,7 @@ def run_vla_npu(
                 )
             )
         result.plan = planned
+        planned.build = request.auto_provision
     # Before the environment, whose first use downloads the SDK; the export asks again.
     _, refused = resolve_policy(Path(request.model), vla_litert.COMMAND, vla_litert.RESERVED)
     if refused:
@@ -303,7 +304,7 @@ def run_vla_npu(
         # whether it needs the PI-mutex workaround.
         plan = result.plan
         try:
-            plan.provision(events=events, build=request.auto_provision)
+            plan.provision(events=events)
             plan.gate_pi_mutexes()
         except container.ContainerError as exc:
             return stop(Check.unchecked(ENV_CHECK, str(exc)))
@@ -467,12 +468,16 @@ def _one(
             elif phase == "prepare":
                 proc = request.host_env.run(argv, timeout=request.timeout_s)
             else:
-                proc = plan.entry(
-                    ["run", request.env.name, "--", *argv],
-                    request.timeout_s,
-                    writes=[work],
-                    variables={"LITETUNE_PRELOAD": plan.preload} if plan.preload else None,
-                )
+                try:
+                    proc = plan.entry(
+                        ["run", request.env.name, "--", *argv],
+                        request.timeout_s,
+                        writes=[work],
+                        variables={"LITETUNE_PRELOAD": plan.preload} if plan.preload else None,
+                    )
+                except container.ContainerError as exc:
+                    # `answer` was removed above: there again, the step ran.
+                    proc = container.ran_if_reported(exc, answer)
         except subprocess.TimeoutExpired:
             _add(
                 result.checks,
