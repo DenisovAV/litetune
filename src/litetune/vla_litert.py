@@ -322,8 +322,11 @@ def definition_of(recipe: str, readback: bool = False) -> list[dict[str, Any]] |
         rules = recipes.definition_of(LLM_FP16) or []
         return [r for r in rules if r.get("operation") != "EMBEDDING_LOOKUP"]
     if resolved == VLA_INT4:
+        # The language model's head rule is not a policy's: its rules stay as they were.
         base = (
-            recipes.readback_definition(LLM_INT4) if readback else recipes.definition_of(LLM_INT4)
+            recipes.without_head_rule(recipes.readback_definition(LLM_INT4))
+            if readback
+            else recipes.definition_of(LLM_INT4)
         )
         return [
             *(base or []),
@@ -1270,6 +1273,10 @@ class _Staging:
         return self.root / SCRIPT_NAME
 
     @property
+    def readback_file(self) -> Path:
+        return self.root / "readback_rules.json"
+
+    @property
     def spec(self) -> Path:
         return self.root / "spec.json"
 
@@ -1296,6 +1303,15 @@ def script_spec(
         else None
     )
     readback = recipes.readback_recipe(LLM_INT4)
+    if readback is not None:
+        # The LLM's readback rules without its output-projection rule, as `definition_of` names
+        # them: a policy's rules stay what they were, and the report says what the file was given.
+        readback = staging.readback_file
+        readback.parent.mkdir(parents=True, exist_ok=True)
+        readback.write_text(
+            json.dumps(recipes.without_head_rule(recipes.readback_definition(LLM_INT4)), indent=2),
+            encoding="utf-8",
+        )
     return {
         "policy": str(source.policy_dir.absolute()),
         "float": str(staging.float_file),

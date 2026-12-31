@@ -119,6 +119,7 @@ from litetune.export import (
     ExportResult,
     NoRecipesRequested,
     RecipeExport,
+    RecipesConflict,
     SizeComparison,
     default_export_timeout_s,
     describe_gpu_activation,
@@ -246,6 +247,8 @@ REFUSALS = (
     # path (`stt_dataset.SttError` and its subclasses in stt_*.py).
     stt_dataset.SttError,
     NoRecipesRequested,
+    # `convert litertlm` given int4 recipes one GPTQ run cannot serve together.
+    RecipesConflict,
     BundleError,
     TuneError,
     # `tune --model google/embeddinggemma-2` with a flag its recipe does not

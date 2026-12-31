@@ -3865,3 +3865,15 @@ def test_the_convert_timeout_help_gives_a_whispers_default(fmt, capsys):
         build_parser().parse_args(["convert", fmt, "--help"])
     text = " ".join(capsys.readouterr().out.split())
     assert "Whisper's whole" in text and str(stt_litert.DEFAULT_TIMEOUT_S) in text
+
+
+def test_int4_recipes_one_gptq_run_cannot_serve_are_refused_without_a_traceback(tmp_path, capsys):
+    checkpoint = tmp_path / "ckpt"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    argv = ["convert", "litertlm", "--model", str(checkpoint), "--output-dir", str(tmp_path / "o")]
+    code = main([*argv, "--recipe", "int4", "--recipe", "dynamic_wi4b32_afp32", "--no-provision"])
+    err = capsys.readouterr().err
+    assert "one GPTQ run serves every int4 recipe" in err, err
+    assert "Traceback" not in err, err
+    assert code == 4

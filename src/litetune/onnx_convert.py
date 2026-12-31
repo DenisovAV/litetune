@@ -2384,15 +2384,15 @@ def _tuned_int4(
         return None
     # The exporter's 8-bit output projection, computed in the build environment, where its
     # quantizer is (the tuning's may not have onnxruntime: `envs.EXPORT_VISION`), as that exporter
-    # quantizes it: mobius symmetric, the builder with zero points and its table reading the same
-    # 8 bits. The student reads it as stored, and the write step holds the CPU folder to it.
-    mobius = isinstance(exporter_for(result.family), MobiusPath)
+    # quantizes it. Only the builder's families reach here (`tuned_table_problem` refuses the
+    # others): its projection has zero points, and a tied table in its decoder reads the same 8
+    # bits. The student reads it as stored, and the write step holds the CPU folder to it.
     head8, said = int4_onnx.head8(
         request.build_env,
         request.model,
         work / "head8",
-        symmetric=mobius,
-        table_reads_head=not mobius,
+        symmetric=False,
+        table_reads_head=True,
         auto_model=int4_gptq.loader_fields(request.model, request.base_model).get("auto_model"),
         timeout=request.tune_timeout_s,
     )

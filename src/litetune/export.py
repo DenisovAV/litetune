@@ -362,6 +362,10 @@ class NoRecipesRequested(ValueError):
     """Raised when a conversion would fall back to the toolchain's default recipe."""
 
 
+class RecipesConflict(ValueError):
+    """A sweep whose recipes one GPTQ run cannot serve together: refused before anything runs."""
+
+
 def _tail(text: str, limit: int = _DETAIL_TAIL) -> str:
     stripped = (text or "").strip()
     return stripped[-limit:] if stripped else ""
@@ -676,7 +680,7 @@ class ExportRequest:
             # projection in float for an int8 rule or puts it on its int4 grid: refused here,
             # before GPTQ, rather than failing one of the recipes after it.
             others = [r for r in served if r not in int8_head]
-            raise ValueError(
+            raise RecipesConflict(
                 f"--recipe {' and '.join(int8_head)} keeps the output projection at int8 and "
                 f"--recipe {' and '.join(others)} makes it int4, and one GPTQ run serves every "
                 "int4 recipe of a convert: run them separately"

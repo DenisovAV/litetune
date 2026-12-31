@@ -768,6 +768,44 @@ def test_the_writer_refuses_a_folder_without_the_head_the_tuning_read(tmp_path):
     }
 
 
+def test_the_writer_refuses_a_folder_with_two_8_bit_projections(tmp_path):
+    # Which of two the tuning read cannot be told: the folder is refused, not the first taken.
+    onnx = pytest.importorskip("onnx")
+    from onnx import helper
+
+    _, folder, digest = _writer_folder(tmp_path, 2)
+    g = onnx.load(str(folder / "model.onnx"), load_external_data=True)
+    head = next(n for n in g.graph.node if n.name == "/lm_head/MatMul_Q8")
+    g.graph.node.append(
+        helper.make_node(
+            "MatMulNBits",
+            list(head.input),
+            ["/second/output"],
+            name="/second/MatMul_Q8",
+            domain="com.microsoft",
+            K=64,
+            N=96,
+            bits=8,
+            block_size=32,
+            accuracy_level=4,
+        )
+    )
+    (folder / "model.onnx.data").unlink()
+    onnx.save_model(
+        g,
+        str(folder / "model.onnx"),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="model.onnx.data",
+        size_threshold=0,
+    )
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", head_digest=digest)
+    assert said == {
+        "passed": False,
+        "reason": "2 8-bit MatMulNBits in the graph, where the tuning read one output projection",
+    }
+
+
 @pytest.mark.parametrize("table", ["same", "other", None])
 def test_a_tied_table_must_read_the_heads_own_codes_scales_and_zero_points(tmp_path, table):
     _, folder, digest = _writer_folder(tmp_path, 4, table=table)

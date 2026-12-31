@@ -24,7 +24,7 @@ import json
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 # What a report's `recipe_source` says about where the rules of a recipe came from.
 LITETUNE = "litetune"
@@ -185,6 +185,16 @@ HEAD_INT8_RECIPES: frozenset[str] = frozenset({"dynamic_wi4b32_emb8_afp32"})
 def head_int8(recipe: str) -> bool:
     """Whether `recipe` (or its alias) keeps the output projection at int8 per channel."""
     return resolve(recipe) in HEAD_INT8_RECIPES
+
+
+# The scope of the output projection's rule in `readback_dynamic_wi4b32_emb8_afp32.json`.
+HEAD_RULE_REGEX: Final = ".*(Linear_lm_head|logits_output).*"
+
+
+def without_head_rule(rules: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """`rules` without the language model's output-projection rule: what a reader of the rules
+    file that scopes its own head, or has none (Whisper, a VLA policy), takes from it."""
+    return [r for r in rules or [] if r.get("regex") != HEAD_RULE_REGEX]
 
 
 SHARED_READBACK_RECIPES: dict[str, Path] = {

@@ -815,6 +815,48 @@ def test_an_onnx_student_reads_the_exporters_8_bit_head_and_the_teacher_the_floa
     assert seen["record"]["student_head"] == {"stored": "8-bit blocks of 32", "digest": "d" * 64}
 
 
+@pytest.mark.parametrize("reads_head", [True, False])
+def test_an_onnx_students_tied_table_is_the_heads_8_bits_only_where_the_table_reads_them(
+    script, tmp_path, monkeypatch, reads_head
+):
+    torch.manual_seed(0)
+    tied = _model("qwen2")
+    tied.config.tie_word_embeddings = True
+    tied.lm_head.weight = tied.model.embed_tokens.weight
+    model_dir, data, work, result, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, int4_gptq.ONNX_GRID, model=tied
+    )
+    assert (report.get("head") or {}).get("tied"), report.get("head")
+    extra, values = _onnx_head8(tmp_path, model_dir)
+    extra["head8"]["table_reads_head"] = reads_head
+    seen = {}
+
+    def tune_int4(torch_, np_, core, model, rows, *args, **kwargs):
+        table = model.get_input_embeddings()
+        script["set_mode"](False)
+        seen["teacher"] = table.weight.detach().cpu().clone()
+        script["set_mode"](True)
+        seen["student"] = table.weight.detach().cpu().clone()
+        script["set_mode"](False)
+        seen["record"] = args[-1]
+        raise _Stop
+
+    monkeypatch.setitem(script, "tune_int4", tune_int4)
+    with pytest.raises(_Stop):
+        _tune(
+            script, tmp_path, monkeypatch, model_dir, data, work, result, extra | {"target": "onnx"}
+        )
+    record = seen["record"]
+    if reads_head:
+        assert torch.equal(seen["student"], values.to(seen["student"].dtype))
+        assert record["student_table"] == "the output projection's 8 bits, which it reads"
+        assert "model.embed_tokens" not in record["student_in_float"]
+    else:
+        assert torch.equal(seen["student"], seen["teacher"])
+        assert "student_table" not in record
+        assert "model.embed_tokens" in record["student_in_float"]
+
+
 def test_an_onnx_tuning_without_the_exporters_head_is_not_tuned(script, tmp_path, monkeypatch):
     model_dir, data, work, result, _ = _gptq_on_a_small_qwen2(
         tmp_path, monkeypatch, int4_gptq.ONNX_GRID
