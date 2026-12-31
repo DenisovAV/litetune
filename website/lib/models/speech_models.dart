@@ -6,10 +6,10 @@ import 'measured_cards.dart';
 /// models litetune tunes, converts and verifies.
 ///
 /// The same card and panel as the other halves and nothing else: no score on
-/// the card. Each card is a run litetune made end to end: tuned with LoRA on
-/// FLEURS Swahili (`google/fleurs`, `sw_ke`), converted to the two-signature
-/// LiteRT file `flutter_edge_ai_speech`'s Whisper profile runs and to
-/// onnxruntime-genai folders, and scored on word error rate against the
+/// the card. Each card is litetune's runs end to end: the untuned checkpoint
+/// converted and scored in eight FLEURS languages, and a LoRA tune on FLEURS
+/// Swahili (`google/fleurs`, `sw_ke`) converted to `.litertlm` files and to
+/// onnxruntime-genai folders and scored on word error rate against the
 /// tuned checkpoint (docs/tasks.md, *Speech to text: a Whisper*;
 /// docs/formats.md, *A Whisper*). The revisions are the ones
 /// `stt_dataset.MODELS` pins. "About 39M / 74M / 244M parameters" is the
@@ -20,7 +20,7 @@ class SpeechModels extends StatelessComponent {
   static const MeasuredRun whisperTiny = (
     name: 'Whisper tiny',
     slug: 'whisper-tiny',
-    formats: [ModelFormat.litert, ModelFormat.onnx],
+    formats: [ModelFormat.litertLm, ModelFormat.onnx],
     inputs: [ModelInput.audio],
     output: ModelOutput.text,
     how: _how,
@@ -34,7 +34,7 @@ class SpeechModels extends StatelessComponent {
   static const MeasuredRun whisperBase = (
     name: 'Whisper base',
     slug: 'whisper-base',
-    formats: [ModelFormat.litert, ModelFormat.onnx],
+    formats: [ModelFormat.litertLm, ModelFormat.onnx],
     inputs: [ModelInput.audio],
     output: ModelOutput.text,
     how: _how,
@@ -48,7 +48,7 @@ class SpeechModels extends StatelessComponent {
   static const MeasuredRun whisperSmall = (
     name: 'Whisper small',
     slug: 'whisper-small',
-    formats: [ModelFormat.litert, ModelFormat.onnx],
+    formats: [ModelFormat.litertLm, ModelFormat.onnx],
     inputs: [ModelInput.audio],
     output: ModelOutput.text,
     how: _how,
@@ -60,20 +60,22 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const _how =
-      'word error rate on 485 held-out clips, after LoRA tuning on FLEURS '
-      'Swahili';
+      'word error rate on 300 FLEURS clips in six languages and character '
+      'error rate on 400 in eight, and word error rate on 485 held-out clips '
+      'after LoRA tuning on FLEURS Swahili';
 
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =
       'a speech-to-text model: it reads a clip of up to 30 seconds and writes '
-      'what it says. litetune converts it into LiteRT files in the '
-      "two-signature layout flutter_edge_ai_speech's Whisper profile runs, at "
-      'fp32, fp16 (fp16 weights, int8 embedding table), int8 and int4, and '
-      'into onnxruntime-genai folders for the CPU, CUDA and WebGPU, and '
-      'compares each file with the checkpoint it was converted from on word '
+      'what it says. litetune converts it into .litertlm files, each holding '
+      'a two-signature LiteRT graph, or into that bare .tflite graph, at '
+      'fp32, fp16, int8 and int4, and into onnxruntime-genai folders for the '
+      'CPU, CUDA and WebGPU, '
+      'and compares each file with the checkpoint it was converted from on word '
       'error rate.';
 
-  static const _section = 'speech-to-text-whisper-on-fleurs-swahili';
+  static const _section =
+      'whisper-tiny-base-and-small-on-fleurs-in-eight-languages';
   static const _cpu = 'whisper-conversion-cost-on-the-cpu';
   static const _macGpu = 'the-same-whisper-files-on-a-mac-metal-gpu';
 

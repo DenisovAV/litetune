@@ -32,7 +32,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import IO, Any, NoReturn
+from typing import IO, Any, NamedTuple, NoReturn
 
 from litetune import (
     calibration,
@@ -233,6 +233,10 @@ class BundleInputError(BundleError):
     """
 
 
+class TfliteConvertError(ValueError):
+    """`convert tflite` of a checkpoint whose family has no bare .tflite form."""
+
+
 REFUSALS = (
     models.FlagRefused,
     # A VLA (LeRobot) dataset, split, policy or export litetune cannot use, or an LLM flag
@@ -267,6 +271,8 @@ REFUSALS = (
     # that is not plain LoRA on attention (or on the seven projections, for a
     # base with MLP slots), or that does not fit the base's slots.
     LoraError,
+    # `convert tflite` of a checkpoint whose family writes no bare .tflite folder.
+    TfliteConvertError,
 )
 
 # `verify` can return all five; the stage commands map an outcome through
@@ -331,7 +337,8 @@ def _finite(text: str) -> float:
 CONVERT_FORMATS = (
     "`litetune convert litertlm` writes the .litertlm bundles LiteRT-LM loads; "
     "`litetune convert onnx` writes the folders onnxruntime-genai loads, one per execution "
-    "provider and recipe"
+    "provider and recipe; `litetune convert tflite` writes a bare .tflite folder per precision "
+    "for the families that have one"
 )
 CONVERT_FORMAT_REQUIRED = f"convert needs a format, named as a subcommand: {CONVERT_FORMATS}"
 FORMAT_FLAG_GONE = f"`--format` is not a flag; the format is the subcommand: {CONVERT_FORMATS}"
@@ -483,8 +490,8 @@ def _add_verify(sub) -> None:
         description=(
             "Evaluate a converted .litertlm model or `convert onnx` folder against a float "
             "reference on held-out data, or a robot policy's converted folder against the "
-            "policy (scored by action), or a Whisper's LiteRT file or ONNX folder against the "
-            f"checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
+            "policy (scored by action), or a Whisper's .litertlm, .tflite or ONNX folder against "
+            f"the checkpoint it was converted from (scored by word error rate). {EXIT_CODE_HELP}"
         ),
     )
     verify.add_argument(
@@ -497,8 +504,9 @@ def _add_verify(sub) -> None:
             "the execution provider its genai_config.json names, with --backend cpu for a cpu-* "
             "folder and --backend gpu for a cuda-* or webgpu-* one; or a folder `convert "
             "litertlm` or `convert onnx` wrote for a robot policy (SmolVLA, GR00T N1.7 or "
-            "π0.5), "
-            "scored by action"
+            "π0.5), scored by action, or one `convert litertlm`, `convert tflite` or "
+            "`convert onnx` wrote for a Whisper (one precision's folder, or its "
+            "model.litertlm or model.tflite), scored by word error rate"
         ),
     )
     verify.add_argument(
@@ -1187,6 +1195,11 @@ def _onnx_recipe(value: str) -> str:
     return value
 
 
+# A Whisper's whole convert, `stt_litert.DEFAULT_TIMEOUT_S` and `stt_onnx.DEFAULT_TIMEOUT_S`,
+# written out so the help does not import either (`tests/test_cli.py` ties them).
+WHISPER_TIMEOUT_S = 28800
+
+
 def _add_convert_onnx(formats) -> None:
     convert = formats.add_parser(
         "onnx",
@@ -1195,7 +1208,8 @@ def _add_convert_onnx(formats) -> None:
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
                 f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
-                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}). When given, it "
+                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}; a Whisper's "
+                f"whole build, its int4 training included, {WHISPER_TIMEOUT_S}). When given, it "
                 "also bounds int4-tuned's GPTQ step and its tuning, each; without it they have no "
                 "time limit. Provisioning an "
                 f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
@@ -1260,16 +1274,20 @@ def _add_convert(sub) -> None:
     formats = sub.add_parser(
         "convert",
         help="checkpoint to .litertlm bundles (convert litertlm) or onnxruntime-genai folders "
-        "(convert onnx); a robot policy to LiteRT or ONNX files",
+        "(convert onnx); a Whisper to .litertlm, bare .tflite or onnxruntime-genai folders; a "
+        "robot policy "
+        "to LiteRT or ONNX files",
         description=(
             "Convert a checkpoint into one artifact per recipe. The format is a subcommand: "
             f"{CONVERT_FORMATS}. A robot policy takes both: SmolVLA as one LiteRT file for "
             "LiteRT's CompiledModel or one ONNX graph per recipe, GR00T N1.7 as four LiteRT "
-            "graphs or five ONNX graphs per recipe, π0.5 as four of either. So does a Whisper: "
-            "one LiteRT file with two signatures, encode and decode, per precision, or an "
+            "graphs or five ONNX graphs per recipe, π0.5 as four of either. A Whisper takes "
+            "all three: one .litertlm per precision, holding a LiteRT graph with two "
+            "signatures, encode and decode; that graph as a bare model.tflite per precision "
+            "(convert tflite); or an "
             "onnxruntime-genai folder per provider and precision."
         ),
-    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx}")
+    ).add_subparsers(dest="format", parser_class=_Parser, metavar="{litertlm,onnx,tflite}")
     no_provision = (
         "do not build the pinned export environment (and, with --npu, the NPU compiler's: "
         "npu-llm, npu-qualcomm, npu-intel or npu-vla); use them as they are. Without it the "
@@ -1288,7 +1306,8 @@ def _add_convert(sub) -> None:
         f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
         f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
         f"policy's export: default {GROOT_TIMEOUT_S}; a π0.5 policy's: default "
-        f"{PI05_TIMEOUT_S}. Provisioning an "
+        f"{PI05_TIMEOUT_S}; a Whisper's whole conversion, its int4 training included: default "
+        f"{WHISPER_TIMEOUT_S}. Provisioning an "
         f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1323,11 +1342,10 @@ def _add_convert(sub) -> None:
             "GR00T N1.7 policy's as four graphs per recipe, embed.tflite, vision.tflite, "
             "llm.tflite and head.tflite; a π0.5 policy's as embed.tflite, vision.tflite, "
             "prefix.tflite and head.tflite. "
-            "A Whisper's (tiny, base or small) is exported as one LiteRT file with two "
-            "signatures, encode and decode, the layout flutter_edge_ai_speech's Whisper profile "
-            "runs, per precision, fp32, fp16 (fp16 weights, int8 embedding table), int8 or int4, "
-            "as <output-dir>/<precision>/"
-            "model.tflite with the checkpoint's tokenizer. "
+            "A Whisper's (tiny, base or small) is exported per precision, fp32, fp16, int8 or "
+            "int4, as <output-dir>/<precision>/model.litertlm: one LiteRT graph with two "
+            "signatures, encode and decode, its speech-to-text metadata and the checkpoint's "
+            "tokenizer, with the tokenizer and processor files beside it. "
             f"{STAGE_EXIT_CODE_HELP}"
         ),
     )
@@ -1549,6 +1567,50 @@ def _add_convert(sub) -> None:
         ),
     )
     _add_convert_onnx(formats)
+    _add_convert_tflite(formats)
+
+
+def _add_convert_tflite(formats) -> None:
+    names = _tflite_family_names()
+    convert = formats.add_parser(
+        "tflite",
+        parents=[
+            _convert_shared(
+                "HF id or path of the checkpoint",
+                "seconds the conversion may run (default: the family's own, as for "
+                f"`convert litertlm`; a Whisper's whole conversion, its int4 training included, "
+                f"{WHISPER_TIMEOUT_S})",
+                "do not build the pinned export environment; use it as it is. Without it the "
+                "first run installs the toolchain, which takes minutes and needs the network",
+                "the `metrics.json` a `tune` run wrote. Pass `--base-model` instead if you did "
+                "not train here",
+                "one directory per precision, <precision>/model.tflite",
+            )
+        ],
+        help=f"checkpoint to a bare .tflite folder per precision ({names})",
+        description=(
+            "Write a checkpoint as bare LiteRT files, one folder per precision holding "
+            "model.tflite and what the family's runtime reads beside it, for an app that loads "
+            f"a .tflite with LiteRT's CompiledModel rather than a .litertlm. Families: {names}. "
+            "A Whisper is written at fp32, fp16, int8 or int4 as <output-dir>/<precision>/"
+            "model.tflite, the graph `convert litertlm` packs into its .litertlm, from the same "
+            "export and the same trained int4 weights, with the checkpoint's tokenizer and "
+            "processor files beside it. "
+            "Any other checkpoint is refused before anything runs. `litetune verify --model "
+            f"<folder>` measures what it wrote. {STAGE_EXIT_CODE_HELP}"
+        ),
+    )
+    convert.add_argument(
+        "--recipe",
+        action="append",
+        metavar="NAME",
+        help="a precision to write; repeat it. Which ones a family takes is the family's",
+    )
+    convert.add_argument(
+        "--calibration-data",
+        type=Path,
+        help="the rows a family's int4 calibrates on, where it reads any",
+    )
 
 
 def _add_bundle(sub) -> None:
@@ -3295,20 +3357,23 @@ def _convert_vla_litert(args: argparse.Namespace) -> int:
     return OUTCOME_EXIT_CODES[result.outcome]
 
 
-def _convert_stt_litert(args: argparse.Namespace) -> int:
-    """`convert litertlm --model <Whisper>`: one `.tflite` per precision (`stt_litert`),
-    chosen by what the checkpoint is, not by a flag."""
+def _convert_stt_litert(args: argparse.Namespace, fmt: str = "litertlm") -> int:
+    """`convert litertlm --model <Whisper>`: one `.litertlm` per precision (`stt_litert`),
+    chosen by what the checkpoint is, not by a flag; with `fmt` "tflite", `convert tflite`'s
+    bare `model.tflite` per precision from the same export."""
     from litetune import stt_litert
 
     given = [
         flag
         for name, flag in (*_NOT_FOR_VLA_LITERT, ("npu", "--npu"))
-        if getattr(args, name, None) is not None and getattr(args, name) not in ([], False)
+        # `False` is `--no-externalize-embedder` given, and 0 a count given; `[]` is no `--flag`.
+        if getattr(args, name, None) is not None and getattr(args, name) != []
     ]
     if given:
         raise stt_litert.SttConvertError(
-            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export reads only "
-            "--recipe, --output-dir, --calibration-data, --timeout-s and --no-provision"
+            f"{', '.join(given)}: {args.model} is a Whisper, whose LiteRT export "
+            f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
+            "--timeout-s and --no-provision"
         )
     request = stt_litert.SttConvertRequest(
         model=args.model,
@@ -3317,11 +3382,18 @@ def _convert_stt_litert(args: argparse.Namespace) -> int:
         calibration_data=args.calibration_data,
         timeout_s=args.timeout_s if args.timeout_s is not None else stt_litert.DEFAULT_TIMEOUT_S,
         auto_provision=not args.no_provision,
+        fmt=fmt,
     )
     result = stt_litert.run_stt_convert(request, events=_stream())
     if not _report(result.as_dict(), lambda: stt_litert.summarise(result), args.json):
         return EXIT_CODES[Status.ERROR]
     return OUTCOME_EXIT_CODES[result.outcome]
+
+
+def _convert_stt_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite --model <Whisper>`: one bare `model.tflite` per precision, the graph
+    `convert litertlm` packs, with the checkpoint's tokenizer beside it (`stt_litert`)."""
+    return _convert_stt_litert(args, fmt="tflite")
 
 
 def _convert_vla_npu(args: argparse.Namespace, groot: bool, pi05: bool = False) -> int:
@@ -3365,9 +3437,47 @@ def _tuned_int4_problem(args: argparse.Namespace) -> str | None:
     return tuned_int4_problem(embedding=_embedding_record(args.model) is not None)
 
 
+class _TfliteFamily(NamedTuple):
+    """A family `convert tflite` writes: what it is called in help and refusals, how its
+    checkpoint is recognised from `--model`, and the handler that writes its folders."""
+
+    name: str
+    accepts: Callable[[str], bool]
+    convert: Callable[[argparse.Namespace], int]
+
+
+# The families with a bare .tflite form, tried in order; the first whose `accepts` takes
+# `--model` writes it. A family adds one row here and its own handler.
+TFLITE_FAMILIES: tuple[_TfliteFamily, ...] = (
+    _TfliteFamily(
+        "a Whisper (tiny, base or small)",
+        stt_dataset.is_stt_model,
+        _convert_stt_tflite,
+    ),
+)
+
+
+def _tflite_family_names() -> str:
+    return "; ".join(family.name for family in TFLITE_FAMILIES)
+
+
+def _convert_tflite(args: argparse.Namespace) -> int:
+    """`convert tflite`: the checkpoint's family writes it, or it is refused."""
+    for family in TFLITE_FAMILIES:
+        if family.accepts(args.model):
+            return family.convert(args)
+    raise TfliteConvertError(
+        f"{args.model} is not of a family convert tflite writes ({_tflite_family_names()}); "
+        "`litetune convert litertlm` writes its .litertlm bundles and `litetune convert onnx` "
+        "its ONNX folders"
+    )
+
+
 def _convert(args: argparse.Namespace) -> int:
     if args.format == "onnx":
         return _convert_onnx(args)
+    if args.format == "tflite":
+        return _convert_tflite(args)
     tuned_problem = _tuned_int4_problem(args)
     if tuned_problem is not None:
         raise EmbeddingExportError(tuned_problem)

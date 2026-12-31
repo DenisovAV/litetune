@@ -23,13 +23,14 @@ from test_stt import (
     _record_digests,
     converted_folder,
     decoded,
+    graph_report,
     prepare,
     toolchain,
     trained,
     tune,
 )
 
-from litetune import envs, stt_dataset, stt_verify
+from litetune import envs, stt_dataset, stt_litert, stt_verify
 from litetune.checks import Outcome
 
 __all__ = ["toolchain"]  # the fixture, imported so that pytest finds it here
@@ -145,7 +146,7 @@ def test_a_tokenizer_without_the_end_token_or_the_space_is_refused(tmp_path, dro
 
 
 def test_a_folder_no_conversion_wrote_is_refused(tmp_path):
-    (tmp_path / "model.tflite").write_bytes(b"x")
+    (tmp_path / "model.litertlm").write_bytes(b"x")
     with pytest.raises(stt_verify.SttVerifyError, match="is not a precision folder of a Whisper"):
         _run(tmp_path, None)
 
@@ -411,11 +412,48 @@ def test_dumped_rows_keep_non_ascii_transcripts_as_written(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = converted_folder(tmp_path, tuned)
     staged.answer = decoded(lambda i: [9], lambda ids: "habarí")
-    dump = tmp_path / "rows.jsonl"
+    dump = tmp_path / "dumped.jsonl"
     _run(folder, tuned, dump_rows=dump)
     lines = dump.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 8
     assert '"candidate": "habarí"' in lines[0]
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+def test_a_rows_path_that_exists_is_refused_before_anything_runs(staged, tmp_path, kind):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [9], lambda ids: "habari")
+    keep = tmp_path / "split-copy.json"
+    keep.write_text("keep")
+    dump = tmp_path / "dumped.jsonl"
+    if kind == "file":
+        dump.write_text("keep")
+    else:
+        dump.symlink_to(keep)
+    run = _run(folder, tuned, dump_rows=dump)
+    assert run.status == "failed_harness"
+    assert "already exists" in _detail(run, "request")
+    assert keep.read_text() == "keep" and (kind == "link" or dump.read_text() == "keep")
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
+def test_a_rows_file_that_appears_while_verify_runs_is_not_written_over(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    dump = tmp_path / "dumped.jsonl"
+    answer = decoded(lambda i: [9], lambda ids: "habari")
+
+    def appearing(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if script == "reference.py":
+            dump.write_text("someone else's")
+        return answer(script, spec)
+
+    staged.answer = appearing
+    run = _run(folder, tuned, dump_rows=dump)
+    assert dump.read_text() == "someone else's"
+    assert run.manifest["rows_file"]["written"] is False
+    assert any("the rows file was not written" in t for t in run.manifest["limitations"])
 
 
 def test_a_run_without_an_event_stream_prints_nothing(staged, tmp_path, capsys):
@@ -614,7 +652,7 @@ def test_the_candidates_digest_is_recorded(staged, tmp_path):
     folder = converted_folder(tmp_path, tuned)
     staged.answer = decoded(lambda i: [7], lambda ids: "habari")
     run = _run(folder, tuned)
-    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.litertlm")
 
 
 def test_an_onnx_folder_convert_json_does_not_list_is_could_not_check(staged, tmp_path):
@@ -624,6 +662,105 @@ def test_an_onnx_folder_convert_json_does_not_list_is_could_not_check(staged, tm
     run = _run(folder, tuned)
     assert run.status == "failed_harness"
     assert "does not list 'cpu-int4'" in _detail(run, stt_verify.TWIN_CHECK)
+
+
+def _with_digests(folder: Path) -> None:
+    files = stt_dataset.folder_digests(folder)
+    _edit_record(folder, lambda r: r["folders"][folder.name].update(files=files))
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda f: (f / "tokenizer.json").write_text("{}"), "tokenizer.json differs or is gone"),
+        (lambda f: (f / "tokenizer.json").unlink(), "tokenizer.json differs or is gone"),
+        (
+            lambda f: (f / "decoder.onnx.data").write_bytes(b"w"),
+            "decoder.onnx.data was not written",
+        ),
+    ],
+)
+def test_an_onnx_folder_whose_files_are_not_the_ones_written_fails_the_harness(
+    staged, tmp_path, change, said
+):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    change(folder)
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_verify.TWIN_CHECK)
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
+def test_an_onnx_folder_whose_files_are_the_ones_written_is_measured(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["candidate_files"] == 2
+    assert not any("records no file digests" in t for t in run.manifest["limitations"])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".DS_Store", "._decoder.onnx", "notes/bench.md", "bench.json", "rows.jsonl", "run.log"],
+)
+def test_a_file_loading_does_not_read_added_to_an_onnx_folder_is_passed_over(
+    staged, tmp_path, name
+):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "extra.onnx",
+        "weights",
+        "decoder.onnx_data",
+        "tokenizer_config.json",
+        "audio_processor_config.json",
+        "merges.txt",
+        "sub/encoder.onnx",
+    ],
+)
+def test_a_file_loading_could_read_added_to_an_onnx_folder_is_refused(staged, tmp_path, name):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert f"{name} was not written by it" in _detail(run, stt_verify.TWIN_CHECK)
+
+
+def test_an_onnx_record_from_before_file_digests_passes_no_cost_gate(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned, max_conversion_cost=0.5)
+    assert run.status == "failed_harness"
+    assert "records no file digests" in _detail(run, stt_verify.TWIN_CHECK)
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
+def test_an_onnx_record_from_before_file_digests_is_measured_as_before(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert any("records no file digests" in t for t in run.manifest["limitations"])
 
 
 def test_a_hub_reference_is_decoded_at_the_commit_the_file_came_from(staged, tmp_path):
@@ -774,3 +911,345 @@ def test_the_few_clips_note_starts_below_the_floor(staged, tmp_path, monkeypatch
     staged.answer = decoded(lambda i: [7], lambda ids: "habari")
     notes = _run(folder, tuned).manifest["limitations"]
     assert any(n.startswith("8 held-out clips, below") for n in notes) is noted
+
+
+def test_the_container_is_read_from_the_folder_and_its_graph_run(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest
+    spec = _spec(staged, "candidate.py")
+    # The script is given the container; it copies the graph section out itself.
+    assert spec["container"] == str(folder / stt_litert.FILE_NAME) and "file" not in spec
+    assert run.manifest["container"]["graph_same"] is True
+    check = stt_litert.CONTAINER_CHECK.format(precision="int8")
+    assert any(c["name"] == check and c["outcome"] == "passed" for c in run.manifest["checks"])
+
+
+def test_a_container_whose_graph_convert_json_does_not_record_fails_the_harness(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _edit_record(folder, lambda r: r["files"]["int8"].update(graph_sha256="another"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    detail = _detail(run, stt_litert.CONTAINER_CHECK.format(precision="int8"))
+    assert "the graph section is not the file the export wrote" in detail
+    assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared
+
+
+# --- a bare model.tflite folder ------------------------------------------------------------------
+
+
+def test_a_tflite_folder_is_measured_from_its_own_graph(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    spec = _spec(staged, "candidate.py")
+    # The script is given the folder's model.tflite, the graph that runs; no container.
+    assert spec["graph"] == str(folder / "model.tflite")
+    assert "container" not in spec and "file" not in spec
+    assert spec["backend"] == "cpu" and spec["threads"] == 4
+    assert run.manifest["format"] == "tflite"
+    assert run.manifest["candidate_sha256"] == stt_dataset.sha256_file(folder / "model.tflite")
+    assert run.manifest["graph"]["graph_same"] is True and "container" not in run.manifest
+    names = {c["name"]: c["outcome"] for c in run.manifest["checks"]}
+    assert names[stt_litert.GRAPH_CHECK.format(precision="int8")] == "passed"
+    assert stt_litert.CONTAINER_CHECK.format(precision="int8") not in names
+    assert any(name == "reference.py" for name, _ in staged.specs)
+    assert any(
+        line.startswith("  candidate (tflite): WER") for line in stt_verify.summarise(run.manifest)
+    )
+
+
+def _folder_0133(tmp_path: Path, tuned: Path, sep: str = "/") -> Path:
+    """The int8 folder litetune 0.13.3's `convert litertlm` wrote: the bare model.tflite under a
+    record of format "litertlm" naming that file and its sha256 (v0.13.3 stt_litert.py)."""
+    root = tmp_path / "lit"
+    (root / "int8").mkdir(parents=True)
+    (root / "int8" / "model.tflite").write_bytes(b"x")
+    (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    entry = {
+        "path": sep.join([str(root), "int8", "model.tflite"]),
+        "bytes": 1,
+        "sha256": stt_dataset.sha256_file(root / "int8" / "model.tflite"),
+        "recipe": "dynamic_wi8_afp32",
+        "storage": "int8",
+    }
+    record = {
+        "schema": "litetune.convert-stt/1",
+        "litetune_version": "0.13.3",
+        "direction": "stt",
+        "format": "litertlm",
+        "outcome": "passed",
+        "language": "sw",
+        "model": str(tuned),
+        "files": {"int8": entry},
+    }
+    (root / "convert.json").write_text(json.dumps(record))
+    return root / "int8"
+
+
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_a_folder_litetune_0133_wrote_is_measured_from_its_graph(staged, tmp_path, sep):
+    tuned = _tuned(tmp_path, staged)
+    folder = _folder_0133(tmp_path, tuned, sep)
+    assert stt_verify.is_stt_run(folder, None) is True
+    assert stt_verify.is_stt_run(folder / "model.tflite", None) is True
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    with_graph = staged.answer
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = with_graph(script, spec)
+        if script == "candidate.py":
+            out["graph"] = {
+                **out["graph"],
+                "graph_sha256": stt_dataset.sha256_file(folder / "model.tflite"),
+            }
+        return out
+
+    staged.answer = answer
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["format"] == "tflite" and run.manifest["graph"]["graph_same"] is True
+    assert _spec(staged, "candidate.py")["graph"] == str(folder / "model.tflite")
+
+
+def test_a_0133_record_whose_file_is_another_is_not_taken(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _folder_0133(tmp_path, tuned)
+    (folder / "model.tflite").write_bytes(b"y")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert "sha256 differs" in _detail(run, stt_verify.TWIN_CHECK)
+
+
+def test_a_litertlm_folder_runs_no_graph_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed"
+    names = [c["name"] for c in run.manifest["checks"]]
+    assert stt_litert.GRAPH_CHECK.format(precision="int8") not in names
+    assert "graph" not in run.manifest
+    assert any(
+        line.startswith("  candidate (litertlm): WER")
+        for line in stt_verify.summarise(run.manifest)
+    )
+
+
+def test_a_tflite_folders_file_names_the_folder(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    assert stt_verify.is_stt_run(folder / "model.tflite", None) is True
+    assert stt_verify.is_stt_run(folder, None) is True
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder / "model.tflite", tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert _spec(staged, "candidate.py")["graph"] == str(folder / "model.tflite")
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"graph_sha256": "another"}, "model.tflite is not the file the export wrote"),
+        ({"graph_sha256": None}, "model.tflite is not the file the export wrote"),
+        ({"graph_metadata": ["LiteRtStamp"]}, "compiled for an NPU"),
+    ],
+)
+def test_a_tflite_graph_convert_did_not_write_fails_the_harness(staged, tmp_path, change, said):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def other(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["graph"] = graph_report("int8", **change)
+        return out
+
+    staged.answer = other
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_litert.GRAPH_CHECK.format(precision="int8"))
+    assert not any(name == "reference.py" for name, _ in staged.specs)  # nothing compared
+
+
+def test_a_tflite_graph_convert_json_does_not_record_fails_the_harness(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    _edit_record(folder, lambda r: r["files"]["int8"].update(graph_sha256="another"))
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    detail = _detail(run, stt_litert.GRAPH_CHECK.format(precision="int8"))
+    assert "model.tflite is not the file the export wrote" in detail
+
+
+def test_a_tflite_file_convert_json_does_not_vouch_for_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    _edit_record(folder, lambda r: r["files"]["int8"].update(sha256="0" * 64))
+    before = len(staged.specs)
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert "its model.tflite is not the file convert.json records" in _detail(
+        run, stt_verify.TWIN_CHECK
+    )
+    assert len(staged.specs) == before
+
+
+def test_a_tflite_file_not_fully_on_the_gpu_is_could_not_check(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    answer = decoded(lambda i: [7], lambda ids: "habari")
+
+    def partly(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if script == "candidate.py" and out is not None:
+            out["runtime"] = {"accelerator": "gpu", "fully_accelerated": False}
+        return out
+
+    staged.answer = partly
+    run = _run(folder, tuned, backend="gpu")
+    assert run.status == "failed_harness"
+    assert "not fully accelerated" in _detail(run, stt_verify.CANDIDATE_CHECK)
+
+
+def test_a_tflite_file_on_another_backend_is_refused(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned, fmt="tflite")
+    with pytest.raises(stt_verify.SttVerifyError, match="runs on cpu or gpu"):
+        _run(folder, tuned, backend="npu")
+
+
+def test_a_folder_of_no_conversion_names_every_file_a_folder_is_known_by(tmp_path):
+    with pytest.raises(stt_verify.SttVerifyError) as raised:
+        _run(tmp_path, None)
+    assert "(a model.litertlm, model.tflite or genai_config.json," in str(raised.value)
+
+
+# --- an untuned checkpoint: each row in its own language -----------------------------------------
+
+LANGUAGE_TOKENS = [
+    {"id": 50259, "content": "<|en|>"},
+    {"id": 50266, "content": "<|ja|>"},
+]
+
+
+def _untuned(tmp_path: Path, staged: StagedToolchain, folder: Path) -> Path:
+    """`folder`'s checkpoint with its tune record gone, as the Hub's own checkpoint has none,
+    the conversion recorded in litetune's default language, the held-out rows in ja, sw and none."""
+    tuned = tmp_path / "tune"
+    (tuned / stt_dataset.RECORD_NAME).unlink()
+    tokenizer = json.loads(json.dumps(TOKENIZER))
+    tokenizer["added_tokens"] += LANGUAGE_TOKENS
+    (folder / "tokenizer.json").write_text(json.dumps(tokenizer))
+    record_path = folder.parent / "convert.json"
+    record = json.loads(record_path.read_text())
+    record["language"] = stt_dataset.DEFAULT_LANGUAGE
+    record_path.write_text(json.dumps(record))
+    languages = ["ja", "sw", None]
+
+    def relabel(rows):
+        out = []
+        for i, row in enumerate(rows):
+            row = dict(row)
+            row.pop("language", None)
+            if languages[i % 3]:
+                row["language"] = languages[i % 3]
+            out.append(row)
+        return out
+
+    _rewrite_heldout(tmp_path, relabel)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    return tuned
+
+
+def _prompts(spec: dict[str, Any]) -> list[tuple[str, list[int] | None]]:
+    return [(r["language"], r.get("prompt")) for r in spec["rows"]]
+
+
+EN, JA, SW = 50259, 50266, 50318
+
+
+def test_an_untuned_checkpoint_decodes_each_row_with_its_own_language(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _untuned(tmp_path, staged, folder)
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    want = {"ja": [50258, JA, 50359, 50363], "sw": [50258, SW, 50359, 50363], "en": None}
+    for script in ("candidate.py", "reference.py"):
+        rows = _prompts(_spec(staged, script))
+        assert {lang for lang, _ in rows} == {"ja", "sw", "en"}
+        assert all(prompt == want[lang] for lang, prompt in rows), rows
+    # A row without a language keeps the conversion's, decoded with the spec's own prompt.
+    assert _spec(staged, "candidate.py")["ids"]["prompt"] == [50258, EN, 50359, 50363]
+    assert run.manifest["row_languages"] == ["en", "ja", "sw"]
+    assert not any("held-out rows in" in t for t in run.manifest["limitations"])
+
+
+def test_the_decoding_follows_the_conversions_record_not_where_the_reference_sits(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    # A tuned checkpoint's conversion, measured against a copy that left its litetune.json behind.
+    _untuned(tmp_path, staged, folder)
+    _edit_record(folder, lambda r: r.update(decode=stt_dataset.DECODE_TUNED))
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["decode"] == stt_dataset.DECODE_TUNED
+    assert all(prompt is None for _, prompt in _prompts(_spec(staged, "candidate.py")))
+    assert "row_languages" not in run.manifest
+    assert any("held-out rows in ja, sw" in t for t in run.manifest["limitations"])
+
+
+def test_a_conversion_recorded_before_its_decoding_was_reads_the_reference(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _untuned(tmp_path, staged, folder)
+    _edit_record(folder, lambda r: r.pop("decode", None))
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["decode"] == stt_dataset.DECODE_PER_ROW
+    assert run.manifest["row_languages"] == ["en", "ja", "sw"]
+
+
+def test_an_untuned_onnx_folder_gives_each_row_its_own_prompt_text(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _untuned(tmp_path, staged, folder)
+    assert _run(folder, tuned, data=tmp_path / "prep" / "split.json").status == "passed"
+    rows = _spec(staged, "candidate.py")["rows"]
+    texts = {r["language"]: r.get("prompt_text") for r in rows}
+    assert texts == {
+        "ja": "<|startoftranscript|><|ja|><|transcribe|><|notimestamps|>",
+        "sw": PROMPT_TEXT,
+        "en": None,
+    }
+
+
+def test_a_tuned_checkpoint_still_decodes_every_row_in_its_language(staged, tmp_path):
+    assert prepare(tmp_path, language="en").outcome is Outcome.PASSED
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    for script in ("candidate.py", "reference.py"):
+        assert all("prompt" not in r for r in _spec(staged, script)["rows"])
+    assert "row_languages" not in run.manifest
+
+
+@pytest.mark.parametrize(
+    "script", [stt_verify.LITERT_SCRIPT, stt_verify.ONNX_SCRIPT, stt_verify.REFERENCE_SCRIPT]
+)
+def test_every_decoder_takes_a_rows_own_prompt_before_the_specs(script):
+    assert script.count('clip.get("prompt", ids["prompt"])') == 1
+    if script is stt_verify.ONNX_SCRIPT:
+        assert 'clip.get("prompt_text", prompt_text)' in script
+        assert 'ids["prompt"]' not in script.split('clip.get("prompt", ids["prompt"])')[1]

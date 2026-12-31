@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tomllib
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -515,7 +516,7 @@ def test_files_that_are_not_safetensors_or_hold_no_frozen_tensor_are_refused(tmp
 
 
 @pytest.fixture
-def towers_script(tmp_path, monkeypatch) -> types.ModuleType:
+def towers_script(tmp_path, monkeypatch) -> Iterator[types.ModuleType]:
     """The towers script, imported in this interpreter against the fake builder."""
     shim = tmp_path / "shim"
     install_shim(shim)
@@ -524,7 +525,12 @@ def towers_script(tmp_path, monkeypatch) -> types.ModuleType:
         monkeypatch.delitem(sys.modules, name)
     module = types.ModuleType("towers_script")
     exec(compile(_TOWERS_SCRIPT, "towers_script.py", "exec"), module.__dict__)
-    return module
+    yield module
+    # The fake builder's modules leave with the test: a later one imports the real builder.
+    for name, mod in list(sys.modules.items()):
+        where = [getattr(mod, "__file__", None) or "", *(getattr(mod, "__path__", None) or [])]
+        if any(str(w).startswith(str(shim)) for w in where):
+            del sys.modules[name]
 
 
 def read_back(T, vision: Path, grafted: Path, rebuilt: Path) -> list[dict[str, Any]]:

@@ -144,8 +144,8 @@ ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and 
 (`vla-groot`'s pins with LIBERO and MuJoCo); for π0.5, `vla-pi05` (LeRobot with its `pi`, `peft`
 and `dataset` extras, ai-edge-litert and ONNX Runtime: the same four uses) and `vla-pi05-sim`
 (`vla-pi05`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
-reference use `tune`'s environment, `convert litertlm` and `verify` of its LiteRT file the
-export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
+reference use `tune`'s environment, `convert litertlm`, `convert tflite` and `verify` of its
+LiteRT file the export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
 nothing.
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
@@ -197,6 +197,18 @@ share one.
   script itself, the stage environment's pins, and the host) decodes those ids instead of
   generating again, notes it, and records it as `generations_reused` in the backend's manifest.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
+  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, two folders per key: `<key>`,
+  the weights a convert exports, and `<key>-qat`, those QAT left before the tuning. The key is
+  the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
+  the training clips' contents, transcripts and languages, the clips that choose the step and
+  fit the tuning, the settings, the language, the training script with the clip code and
+  `gptq_core.py` it runs and the constants filled into it, and litetune's version. A
+  `convert litertlm`, `convert tflite` or `convert onnx` at int4 that finds `<key>` reads it and
+  trains nothing; one that finds only `<key>-qat` runs the tuning on its weights; one that finds
+  neither trains both. An entry that cannot be read is trained again and replaced. Its
+  `int4.cache` in `convert.json` says which was read, and names a folder it could not write;
+  the next convert then does again what that folder would have spared it. A Hub id is not cached. Delete both folders of a key
+  (or `stt-int4/`) to train from the start; deleting `<key>` alone keeps QAT's weights.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the
@@ -279,6 +291,12 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
+A Whisper's int4 training is the exception: `convert` resolves its device as
+`tune` does, in the same order and by the same `LITETUNE_DEVICE`, and runs it on
+`mps` under `tune`'s memory policy. Where that policy is refused, a convert that
+finds the trained weights cached exports them; one that would have to train
+stops before the export. Where the device probe gives no answer, the training
+runs on CUDA or the CPU, never on `mps`.
 `convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
 WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
 GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose

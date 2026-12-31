@@ -5,7 +5,7 @@ converted folder are recognised, and how a transcript is scored. Nothing here im
 a runtime: the stages run those in their environments (`stt_tune`, `stt_litert`, `stt_onnx`,
 `stt_verify`), and every one of them is handed these constants.
 
-The decode policy is flutter_edge_ai_speech's Whisper profile, the runtime the LiteRT file is
+The decode policy is flutter_edge_ai_speech's Whisper profile, the runtime the `.litertlm` is
 written for (`packages/flutter_edge_ai_speech/lib/src/model/stt_model_profile.dart`,
 `SttModelProfile.whisper()`, and `lib/src/litert/stt_core.dart` `_decodeLoop`, flutter_edge_ai
 `a72955357`): a 30 s window of 16 kHz mono audio, zero padded or cut; the prompt
@@ -115,23 +115,69 @@ def is_stt_split(path: str | Path | None) -> bool:
     return record is not None and record.get("kind") == SPLIT_KIND
 
 
-# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.tflite`,
-# `stt_onnx` `<C>/<provider>-<precision>/genai_config.json`, each run's convert.json in `<C>`.
-FOLDER_FILES: Final[Mapping[str, str]] = {"litertlm": "model.tflite", "onnx": "genai_config.json"}
+# The file each format's folder holds: `stt_litert` writes `<C>/<precision>/model.litertlm`
+# (`convert litertlm`) or `<C>/<precision>/model.tflite` (`convert tflite`), `stt_onnx`
+# `<C>/<provider>-<precision>/genai_config.json`, each run's convert.json in `<C>`.
+FOLDER_FILES: Final[Mapping[str, str]] = {
+    "litertlm": "model.litertlm",
+    "tflite": "model.tflite",
+    "onnx": "genai_config.json",
+}
+# The formats `stt_litert` writes, each one LiteRT graph per precision folder.
+LITERT_FORMATS: Final = ("litertlm", "tflite")
 
 
 def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:
-    """The convert.json of the run that wrote `path`, one of its precision folders."""
+    """The convert.json of the run that wrote `path`, one of its precision folders. A folder
+    litetune 0.13 wrote holds the bare `model.tflite` under a record of format "litertlm", the
+    file's sha256 recorded: it is read as the "tflite" folder it is, the file being its graph."""
     if not (path / FOLDER_FILES[fmt]).is_file():
         return None
     record = _json(path.parent / CONVERT_RECORD_NAME)
-    if record is None or record.get("direction") != DIRECTION or record.get("format") != fmt:
+    if record is None or record.get("direction") != DIRECTION:
+        return None
+    if fmt == "tflite" and record.get("format") == "litertlm":
+        return _graph_record(path, record)
+    if record.get("format") != fmt:
         return None
     return record
 
 
+def _graph_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """A 0.13 record (`folder_record`) as the "tflite" one it describes, or None."""
+    if (path / FOLDER_FILES["litertlm"]).exists():
+        return None
+    files = record.get("files")
+    if not isinstance(files, dict):
+        return None
+    entry = files.get(path.name)
+    if not isinstance(entry, dict) or not str(entry.get("path", "")).replace("\\", "/").endswith(
+        "/" + FOLDER_FILES["tflite"]
+    ):
+        return None
+    if "graph_sha256" in entry or not isinstance(entry.get("sha256"), str):
+        return None
+    graph = {**entry, "graph_sha256": entry["sha256"]}
+    return {**record, "format": "tflite", "files": {**files, path.name: graph}}
+
+
+def stt_litert_folder(path: str | Path | None) -> Path | None:
+    """The precision folder `path` names: the folder itself, or its `model.litertlm` or
+    `model.tflite`, as every other LiteRT file is given to verify, the file being the one its
+    run's format writes. None for anything else."""
+    if path is None:
+        return None
+    path = Path(path)
+    if path.is_file():
+        fmt = next((f for f in LITERT_FORMATS if FOLDER_FILES[f] == path.name), None)
+        if fmt is None or folder_record(path.parent, fmt) is None:
+            return None
+        return path.parent
+    return path if any(folder_record(path, f) is not None for f in LITERT_FORMATS) else None
+
+
 def is_stt_litert_folder(path: str | Path | None) -> bool:
-    return path is not None and folder_record(Path(path), "litertlm") is not None
+    return stt_litert_folder(path) is not None
 
 
 def is_stt_onnx_folder(path: str | Path | None) -> bool:
@@ -159,6 +205,56 @@ def checkpoint_digests(path: Path) -> dict[str, str] | None:
     if not any(n != "config.json" for n in names):
         return None
     return {n: sha256_file(folder / n) for n in names}
+
+
+def folder_digests(folder: Path) -> dict[str, str]:
+    """sha256 of every file under `folder`, by its path relative to it, `/`-separated: what an
+    ONNX precision folder holds (graphs, external weights, genai_config.json, tokenizer)."""
+    return {
+        p.relative_to(folder).as_posix(): sha256_file(p)
+        for p in sorted(folder.rglob("*"))
+        if p.is_file()
+    }
+
+
+# Files a user's copy or tool adds beside an ONNX folder's own and nothing loading it reads:
+# reports, notes and pictures by suffix, and JSON whose name is no config's or tokenizer's.
+# Finder's `.DS_Store` and `._*` files and any other hidden path are passed over too. A
+# graph, external data, a config, a tokenizer or a file of another suffix is not.
+REPORT_SUFFIXES: Final = (".md", ".log", ".csv", ".html", ".pdf", ".png", ".jpg", ".jpeg", ".svg")
+LOADED_JSON_WORDS: Final = ("config", "token", "vocab", "merges", "processor", "template")
+
+
+def read_when_loaded(name: str) -> bool:
+    """Whether the file `name` (`/`-separated, relative to an ONNX folder) could change what
+    loading the folder runs: False only for the files `REPORT_SUFFIXES`, `LOADED_JSON_WORDS`
+    and hidden paths pass over."""
+    parts = name.split("/")
+    if any(part.startswith(".") for part in parts):
+        return False
+    lower = parts[-1].lower()
+    if lower.endswith(REPORT_SUFFIXES) or lower.endswith(".jsonl"):
+        return False
+    if lower.endswith(".json"):
+        return any(word in lower for word in LOADED_JSON_WORDS)
+    return True
+
+
+def processor_digests(path: Path) -> dict[str, str]:
+    """sha256 of every other file of a local checkpoint, by file name: the feature extractor's
+    and the tokenizer's (`preprocessor_config.json`, `tokenizer.json`, `vocab.json`, ...), which
+    the int4 training reads beside the weights. Empty for a Hub id."""
+    folder = checkpoint_dir(path)
+    if not folder.is_dir():
+        return {}
+    return {
+        p.name: sha256_file(p)
+        for p in sorted(folder.iterdir())
+        if p.is_file()
+        and not p.name.startswith(".")
+        and p.suffix not in (".safetensors", ".bin")
+        and p.name != "config.json"
+    }
 
 
 @dataclass(frozen=True)
@@ -216,6 +312,38 @@ def _clips(root: Path, name: str, rows: Any) -> tuple[Clip, ...]:
         except (KeyError, TypeError, ValueError) as exc:
             raise SttError(f"{root / 'split.json'}: {name}[{i}] lacks {exc}") from exc
     return tuple(out)
+
+
+# How verify decodes a conversion's held-out rows, as its convert.json records it ("decode"): a
+# checkpoint `tune` wrote in the language it was tuned for, as an app given it would; any other
+# (the Hub's own, say) with each row's own language's prompt, a row without one with the record's.
+DECODE_TUNED: Final = "tuned_language"
+DECODE_PER_ROW: Final = "row_language"
+
+
+def decode_policy(record: Mapping[str, Any] | None) -> str:
+    """The decode policy (`DECODE_TUNED`, `DECODE_PER_ROW`) for a checkpoint whose tune record is
+    `record`, None where it has none."""
+    return DECODE_TUNED if record is not None else DECODE_PER_ROW
+
+
+def recorded_split(record: Mapping[str, Any] | None) -> Path | None:
+    """The split tune trained on, as its litetune.json names it; None where it names none.
+    Refuses a file there that is no longer that split (a `prepare` run again into its folder):
+    its clips would not be the ones tune trained on and held out."""
+    split = (record or {}).get("split") or {}
+    path = split.get("path")
+    if not isinstance(path, str):
+        return None
+    recorded = split.get("sha256")
+    if isinstance(recorded, str) and Path(path).is_file():
+        found = sha256_file(Path(path))
+        if found != recorded:
+            raise SttError(
+                f"{path} is not the split tune trained on: its sha256 is {found}, tune recorded "
+                f"{recorded}"
+            )
+    return Path(path)
 
 
 def read_split(path: str | Path) -> SttSplit:

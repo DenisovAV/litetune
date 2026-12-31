@@ -350,7 +350,7 @@ Capabilities _bgeSmall(MeasuredRun run) => (
 
 const _speechTask = '/docs/tasks#speech-to-text-a-whisper';
 const _speechFiles =
-    '/docs/formats#a-whisper-convert-litertlm-and-convert-onnx';
+    '/docs/formats#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx';
 
 /// A Whisper's block, from `docs/tasks.md`'s *Speech to text: a Whisper*
 /// and `docs/formats.md`'s *A Whisper*. `tune` refuses `--quantized-base`
@@ -373,14 +373,15 @@ Capabilities _speech(MeasuredRun run) => (
     (
       label: 'Converts to',
       value:
-          "a two-signature LiteRT file (`encode`, `decode`), the layout "
-          "flutter_edge_ai_speech's Whisper profile runs, and "
+          "a .litertlm holding a two-signature LiteRT graph (`encode`, "
+          '`decode`) with its speech-to-text metadata and tokenizer, that '
+          'graph as a bare model.tflite, and '
           'onnxruntime-genai folders for the CPU, CUDA and WebGPU',
       link: _speechFiles,
     ),
     (
       label: 'Precisions',
-      value: 'fp32 · fp16 (fp16 weights, int8 embedding table) · int8 · int4',
+      value: 'fp32 · fp16 · int8 · int4',
       link: _speechFiles,
     ),
     (label: 'Qualcomm NPU', value: 'not for this model', link: _speechTask),

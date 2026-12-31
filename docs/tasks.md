@@ -735,8 +735,9 @@ litetune prepare --data rows.jsonl --base-model openai/whisper-tiny --output-dir
 #    Chooses CUDA, then MPS on a Mac, then the CPU.
 litetune tune --model openai/whisper-tiny --data split/split.json --output-dir tuned
 
-# 3. Convert: the app's two-signature LiteRT file (encode, decode) at fp32, fp16 (fp16 weights,
-#    int8 embedding table), int8 and int4,
+# 3. Convert: the .litertlm the app is given (a LiteRT graph with encode and decode, and the
+#    tokenizer) at fp32, fp16, int8 and int4, int4 trained on the split's training clips on a
+#    CUDA GPU or a Mac's GPU when there is one (LITETUNE_DEVICE=cpu: the CPU),
 #    or with `convert onnx` onnxruntime-genai folders for the CPU, CUDA and WebGPU.
 litetune convert litertlm --model tuned --output-dir conv
 #    or ONNX:  litetune convert onnx --model tuned --output-dir onnx
@@ -759,7 +760,10 @@ Before you start:
 - **The language.** A row's `"language"` is a Whisper language code. Rows without one are
   trained with the language the base checkpoint detects on them (the most common answer). The
   tuned checkpoint's language, recorded in `tuned/litetune.json`, is the most common one over
-  all training rows; `verify` decodes held-out rows without a language with it.
+  all training rows; `verify` decodes every held-out row with it, a row in another language
+  too, as an app given the checkpoint would. A checkpoint `tune` did not make (the Hub's own
+  `openai/whisper-*`, with no `litetune.json`) is decoded in each row's own language, a row
+  without one in English, litetune's default.
 - **What `tune` does by default.** LoRA rank 32, alpha 64, dropout 0.05, on every attention and
   MLP projection of the encoder and the decoder, learning rate 1e-3, batch 16, 5 epochs, seed 0;
   `--method full` trains every weight at 1e-5. `--lora-rank`, `--lora-alpha`, `--lora-dropout`,
@@ -774,10 +778,13 @@ Before you start:
   moved into place; `tuned/litetune.json` records the run and `tuned/tune.json` is the report.
   `convert` and `verify` take `tuned` itself.
 
-`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.tflite`
-beside the checkpoint's tokenizer and processor files, what the app is given
-([A Whisper](formats.md#a-whisper-convert-litertlm-and-convert-onnx)). `convert onnx` writes
-`onnx/<provider>-<precision>/` for `cpu`, `cuda` and `webgpu`.
+`convert litertlm` writes one folder per precision, `conv/<precision>/`, each a `model.litertlm`
+(the graph, its speech-to-text metadata and the tokenizer) beside the checkpoint's tokenizer and
+processor files, what the app is given
+([A Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)). `convert tflite` writes
+the same folders with the graph alone, a bare `model.tflite`, for an app that loads it with
+LiteRT's CompiledModel. `convert onnx` writes `onnx/<provider>-<precision>/` for `cpu`, `cuda`
+and `webgpu`.
 
 `verify` decodes the held-out clips on both sides with the app's policy and scores corpus word
 error rate (WER) after one language-neutral normalisation (NFKC, case folded, punctuation and
@@ -787,13 +794,17 @@ zero is printed under the status. `--with-base` also decodes the checkpoint `tun
 so the report says what tuning gained. A LiteRT file runs on `--backend cpu` or `gpu` with no
 CPU fallback; an ONNX folder runs on the provider it was built for.
 
-What was measured, on FLEURS Swahili: tuning took word error rate on 485 held-out clips from
-1.0973 to 0.3720 (tiny), 1.1454 to 0.3099 (base) and 0.8066 to 0.2298 (small). The fp32 LiteRT files
-wrote the tuned checkpoint's tokens on every clip; no fp16 or int8 file lost more word
-error rate than noise on the CPU except base's LiteRT fp16 file (fp16 weights, int8 embedding
-table), +0.0021; int4 lost more than noise
-in every file ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Its conditions are under
-[Whisper](limitations.md#whisper).
+What was measured, on FLEURS Swahili with litetune 0.13.3's files (each LiteRT graph a bare
+`model.tflite`, fp16 with an int8 embedding table, int4 by GPTQ): tuning took word error rate on
+485 held-out clips from 1.0973 to 0.3720 (tiny), 1.1454 to 0.3099 (base) and 0.8066 to 0.2298
+(small). The fp32 LiteRT files wrote the tuned checkpoint's tokens on every clip; no fp16 or int8
+file lost more word error rate than noise on the CPU except base's LiteRT fp16 file, +0.0021;
+the GPTQ int4 files lost more than noise on the CPU and on CUDA
+([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)). Untuned, on
+FLEURS in eight languages, no fp32, fp16 or int8 `.litertlm` or ONNX CPU folder lost more than
+noise over the eight together
+([MEASUREMENTS.md](../MEASUREMENTS.md#whisper-tiny-base-and-small-on-fleurs-in-eight-languages)).
+Its conditions are under [Whisper](limitations.md#whisper).
 
 ## Robot actions: a VLA policy
 

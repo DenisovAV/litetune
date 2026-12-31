@@ -51,8 +51,9 @@ typedef MeasuredRun = ({
 /// [litertLm] by `convert litertlm` and [onnx] by `convert onnx` where
 /// `onnx_convert.SIZES` names it (`measured_cards_test.dart` reads that
 /// table); EmbeddingGemma 2 is a .litertlm, bge-small-en-v1.5 a .litertlm
-/// and [onnx] (`embedding_models.ConvertPath.EXPORT`); a robot policy and a
-/// Whisper are [litert] by `convert litertlm` and [onnx] by `convert onnx`.
+/// and [onnx] (`embedding_models.ConvertPath.EXPORT`); a robot policy is
+/// [litert] by `convert litertlm` and [onnx] by `convert onnx`; a Whisper is
+/// [litertLm] (the `.litertlm` container) and [onnx].
 enum ModelFormat {
   litertLm('LiteRT-LM'),
   litert('LiteRT'),
@@ -435,15 +436,20 @@ enum RunRuntime {
   /// Its name beside a robot policy, and an embedding model's ONNX graph.
   final String policyLabel;
 
-  /// Its name beside [run]: a robot policy and a Whisper are converted to
-  /// [ModelFormat.litert]; a Whisper's ONNX folders, which give
-  /// [ModelOutput.text], are onnxruntime-genai's, a robot policy's graph and
-  /// an embedding model's, which do not, are onnxruntime's.
-  String labelFor(MeasuredRun run) => switch (this) {
-    litert when run.formats.contains(ModelFormat.litert) => policyLabel,
-    onnx when run.output != ModelOutput.text => policyLabel,
-    _ => label,
-  };
+  /// Its name beside [run]: a robot policy is converted to [ModelFormat.litert];
+  /// a Whisper's `.litertlm` is a container the app reads the graph out of and
+  /// runs on LiteRT's CompiledModel, so its LiteRT-LM target reads as LiteRT; a
+  /// Whisper's ONNX folders, which give [ModelOutput.text], are
+  /// onnxruntime-genai's, a robot policy's graph and an embedding model's,
+  /// which do not, are onnxruntime's.
+  String labelFor(MeasuredRun run) {
+    if (run.formats.contains(ModelFormat.litert)) return policyLabel;
+    if (run.inputs case [ModelInput.audio] when this == litert) {
+      return policyLabel;
+    }
+    if (this == onnx && run.output != ModelOutput.text) return policyLabel;
+    return label;
+  }
 }
 
 /// Where a panel says a checkpoint has run: a runtime and a device, named
