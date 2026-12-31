@@ -509,6 +509,26 @@ def test_a_multitask_record_refuses_a_repeated_task_on_read(toolchain, tmp_path,
         EmbeddingRecord.from_dict(data, "record")
 
 
+def test_a_multitask_record_whose_decision_is_refused_says_why(toolchain, tmp_path):
+    split = _split(tmp_path / "split", ids=("a", "b"), train=8)
+    tasks = _tasks_file(
+        tmp_path,
+        [
+            {"name": "task", "data": str(split.train), "decision": str(split.decision)},
+            _companion(tmp_path),
+        ],
+    )
+    result = run_embedding_tune(
+        EmbeddingTuneRequest(output_dir=tmp_path / "tuned", tasks=tasks, vision_tokens=70)
+    )
+    assert result.record is not None
+    data = result.record.as_dict()
+    data["tasks"][0]["decision"]["options"][0]["description"] = "a <img> b"
+    with pytest.raises(ValueError, match="contains '<img>'") as raised:
+        EmbeddingRecord.from_dict(data, "record")
+    assert "digest" not in str(raised.value)
+
+
 @pytest.mark.parametrize("groups", [[], ["later", "earlier"], ["same", "same"], ["ok", 7]])
 def test_a_multitask_record_validates_recorded_training_groups(toolchain, tmp_path, groups):
     split = _split(tmp_path / "split", ids=("a", "b"), train=8)

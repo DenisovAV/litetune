@@ -463,7 +463,9 @@ What each stage does differently for a decision:
   the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
   and that flutter_edge_ai's proposed renderer is to test against too
-  (`tests/fixtures/decision-contract-v1.json`).
+  (`tests/fixtures/decision-contract-v1.json`). The control text a state, the
+  question or an option may not hold is listed, in order, in
+  `tests/fixtures/decision-control-text-v1.json`.
 - **tune** checks every row against `decision.json` and records the decision
   beside the checkpoint, where the later stages read it.
 - **convert litertlm** names `--prefill_lengths=128`, the exporter's own default, so a

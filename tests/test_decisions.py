@@ -457,9 +457,49 @@ ADDED_MARKERS = [
 ]
 
 
+# The entries before `ADDED_CONTROL_TEXT`, written out for the same reason.
+FIRST_CONTROL_TEXT = (
+    "<start_of_turn>",
+    "<|turn>",
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_image>",
+    "<|start_of_role|>",
+    "<end_of_turn>",
+    "<bos>",
+    "<eos>",
+    "<pad>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<think>",
+    "</think>",
+    "<|end_of_role|>",
+    "<|end_of_text|>",
+    "<s>",
+    "</s>",
+    "<turn|>",
+    "<|startoftext|>",
+    "<|tool_call_start|>",
+    "<|tool_call_end|>",
+    "<|tool_list_start|>",
+    "<|tool_list_end|>",
+    "<|tool_response_start|>",
+    "<|tool_response_end|>",
+)
+
+
 def test_the_added_markers_follow_the_first_list_in_order():
     added = [marker for markers in ADDED_CONTROL_TEXT.values() for marker in markers]
     assert list(CONTROL_TEXT[-len(added) :]) == added
+
+
+def test_the_whole_list_is_written_out_here_entry_for_entry():
+    added = [marker for markers in ADDED_CONTROL_TEXT.values() for marker in markers]
+    expected = [*FIRST_CONTROL_TEXT, *added]
+    assert len(CONTROL_TEXT) == len(expected) == 108
+    assert list(CONTROL_TEXT) == expected
+    fixture = json.loads(CONTROL_TEXT_FIXTURE.read_text(encoding="utf-8"))
+    assert fixture["control_text"] == expected
 
 
 @pytest.mark.parametrize("marker", ADDED_MARKERS)

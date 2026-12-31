@@ -2259,9 +2259,9 @@ class EmbeddingTaskRecord:
             raise ValueError(f"{where}: 'train_groups' must hold sorted distinct strings")
         try:
             decision = decision_from(dict(data["decision"]), where)
-        except DecisionError:
-            decision = None
-        if decision is None or decision.digest() != data["decision_sha256"]:
+        except DecisionError as exc:
+            raise ValueError(str(exc)) from exc
+        if decision.digest() != data["decision_sha256"]:
             raise ValueError(f"{where}: the decision digest is not its own")
         if tuple(sorted(decision.ids)) != tuple(labels):
             raise ValueError(f"{where}: 'labels' are not the decision's sorted options")

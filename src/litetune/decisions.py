@@ -91,16 +91,34 @@ GENERIC_QUESTION = "Which option applies?"
 # tokenizer, so typed text becomes that token: turn and role markers, BOS, EOS,
 # padding and unknown, thinking, tools, media, code infill and Qwen's grounding
 # markers. Some also occur in plain text or code (`<tools>`, `<img>`), and a
-# state holding one is refused all the same. Not listed: ordinary words; the
-# added tokens InternVL3 and MiniCPM5 share with plain text or code (`<ref>`,
-# `<box>`, `<quad>`, `<function`, `<param`); unused or reserved slots; numbered
-# image-grid tokens (SmolVLM2's `<row_1_col_1>`, LFM2.5-VL's
-# `<|img_row_1_col_1|>`).
+# state holding one is refused all the same.
 #
-# This is the fallback. Where a tokenizer is in hand, `prepare` asks it for its
-# own special tokens (`prepare.refuse_tokenizer_specials`), which is
-# authoritative: a tokenizer has specials no hand list holds. `tune`'s own check,
-# `verify` and a `prepare` without --tokenizer have only this list.
+# Not every added token is listed. Left out, each an added token in the
+# tokenizer named: ordinary words (LFM2's `Mathias` and `python`), runs of
+# newlines or spaces and `<mask>` (Gemma 3); tags that also occur in plain text
+# or code (InternVL3's `<ref>`, `<box>` and `<quad>` pairs, MiniCPM5's
+# `<function`, `<param`, `<arguments>` and `<parameters>`, Granite 4.1's
+# `<schema>` and `<documents>`); switches written as words (MiniCPM5's `/think`
+# and `/no_think`, Granite 4.1's `<think_on>` and `<think_off>`); Qwen 3.5's
+# audio and speech tokens (`<|audio_start|>`, `<|audio_end|>`, `<|audio_pad|>`,
+# `<tts_pad>`, `<tts_text_bos>`, `<tts_text_eod>`, `<tts_text_bos_single>`);
+# LFM2's `<|cot_start|>`, `<|review_start|>` and `<|file_start|>` and their
+# ends, and LFM2.5's `<|audio_start|>`, `<|text_start|>`, `<|mixed_start|>`,
+# `<|img_thumbnail|>` and `<|image_split|>`; SmolVLM2's code-corpus tokens
+# (`<repo_name>`, `<file_sep>`, `<issue_start>`, `<jupyter_code>` and the like);
+# Llama 3.1's `<|finetune_right_pad_id|>`, its `pad_token`; unused or reserved
+# slots; numbered image-grid tokens (SmolVLM2's `<row_1_col_1>`, LFM2.5-VL's
+# `<|img_row_1_col_1|>`). The tokenizers read: Qwen/Qwen3.5-0.8B at 2fc0636,
+# LiquidAI/LFM2-700M at 86f49fc, LFM2.5-350M at 9921cd4, LFM2.5-VL-450M at
+# fc6221c, ibm-granite/granite-4.1-3b at c065040, openbmb/MiniCPM5-1B at
+# 87179e5, HuggingFaceTB/SmolVLM2-500M-Video-Instruct at 4cde9d2,
+# OpenGVLab/InternVL3-1B-hf at 014c058, google/gemma-3-270m-it at ac82b4e and
+# unsloth/Llama-3.1-8B-Instruct at 4699cc7.
+#
+# This is the fallback. Where a tokenizer is in hand, `prepare --tokenizer`
+# refuses that tokenizer's own special tokens too (`prepare.refuse_tokenizer_specials`),
+# which is authoritative: a tokenizer has specials no hand list holds. `tune`'s
+# own check, `verify` and a `prepare` without --tokenizer have only this list.
 #
 # Gemma 3 and FunctionGemma:
 # `<end_of_turn>`, `<bos>`, `<eos>`, `<pad>`.
@@ -136,9 +154,14 @@ GENERIC_QUESTION = "Which option applies?"
 # writes `<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>` and `<|eom_id|>`.
 # Qwen 2.5, Qwen 3, Qwen 3.5, MiniCPM5 and Granite 4.1: `<tool_call>` and
 # `</tool_call>` around a call, `<tool_response>` and `</tool_response>` around a
-# tool's reply (tests/fixtures/qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja,
-# qwen3-0.6b-c1899de, granite-4.1-3b-c065040, minicpm5-1b-87179e5; openbmb/MiniCPM5-1B's
-# tokenizer_config.json at 87179e5 holds all four).
+# tool's reply. All four are added tokens in the tokenizer_config.json of
+# Qwen/Qwen3-0.6B at c1899de, Qwen/Qwen3.5-0.8B at 2fc0636, openbmb/MiniCPM5-1B at
+# 87179e5 and ibm-granite/granite-4.1-3b at c065040; Qwen/Qwen2.5-0.5B-Instruct's at
+# 7ae5576 has the call pair only, and its template writes the reply pair as text.
+# The Qwen and Granite templates write all four
+# (tests/fixtures/qwen2.5-0.5b-instruct-7ae5576.chat_template.jinja, qwen3-0.6b-c1899de,
+# qwen3.5-0.8b-2fc0636, granite-4.1-3b-c065040); MiniCPM5's writes the reply pair
+# and a call as `<function` (minicpm5-1b-87179e5).
 # Qwen 2.5, Qwen 3 and Qwen 3.5: `<|object_ref_start|>`, `<|object_ref_end|>`,
 # `<|box_start|>`, `<|box_end|>`, `<|quad_start|>`, `<|quad_end|>`,
 # `<|vision_start|>`, `<|vision_end|>`, `<|vision_pad|>`, `<|image_pad|>`,
@@ -385,8 +408,8 @@ def _line_text(value: object, what: str, where: str) -> str:
     marker = control_text_in(value)
     if marker is not None:
         raise DecisionError(
-            f"{where}: {what} {value!r} contains {marker!r}, which the chat template or the "
-            "tokenizer reads as a control token rather than as text"
+            f"{where}: {what} {value!r} contains {marker!r}, a control token of a model family "
+            "litetune supports; remove or rewrite it"
         )
     return value
 
@@ -677,8 +700,7 @@ def state_problem(state: object) -> str | None:
     marker = control_text_in(state)
     if marker is not None:
         return (
-            f"the prompt contains {marker!r}. A decision prompt is rendered by the model's chat "
-            "template, as the application renders it, and that text would be read as a control "
-            "token rather than as part of the state"
+            f"the prompt contains {marker!r}, a control token of a model family litetune "
+            "supports, which a decision prompt may not hold; remove or rewrite it"
         )
     return None

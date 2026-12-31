@@ -2936,7 +2936,7 @@ def refuse_tokenizer_specials(
     The authoritative check, where a tokenizer is in hand: `decisions.CONTROL_TEXT`
     is a hand list, the fallback for `tune` and `verify` and for a `prepare` run
     without --tokenizer, and a tokenizer has specials it does not hold (Qwen
-    3.5's `<|vision_start|>`, `<|image_pad|>`, `<|audio_start|>`: special in
+    3.5's `<|audio_start|>`, `<|audio_pad|>`, `<tts_pad>`: special in
     Qwen/Qwen3.5-0.8B's tokenizer_config.json at 2fc0636). A rendered decision
     prompt holds no special token of its own -- the chat template adds them
     later -- so one here came from a state, the question or an option, and
