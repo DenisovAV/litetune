@@ -151,6 +151,8 @@ class SttOnnxResult:
     checkpoint: str | None = None
     checkpoint_sha256: dict[str, str] | None = None
     language: str | None = None
+    # How verify decodes the held-out rows (`stt_dataset.decode_policy`).
+    decode: str | None = None
     folders: dict[str, dict[str, Any]] = field(default_factory=dict)
     script: dict[str, Any] = field(default_factory=dict)
     seconds: float | None = None
@@ -172,6 +174,7 @@ class SttOnnxResult:
             "checkpoint": self.checkpoint,
             "checkpoint_sha256": self.checkpoint_sha256,
             "language": self.language,
+            "decode": self.decode,
             "folders": self.folders,
             "probe": self.script.get("probe"),
             "graphs": self.script.get("graphs"),
@@ -483,6 +486,7 @@ def _run(
     result.checkpoint = checkpoint
     result.checkpoint_sha256 = stt_dataset.checkpoint_digests(path) if path.is_dir() else None
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
+    result.decode = stt_dataset.decode_policy(record)
     if not (record or {}).get("language"):
         result.limitations.append(
             f"{request.model} records no language from tune: the folders are built for "

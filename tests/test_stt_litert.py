@@ -1464,3 +1464,19 @@ def test_a_checkpoint_without_a_tokenizer_json_is_refused_naming_what_needs_it(
     result = _converted(tmp_path, toolchain, model, fmt)
     (failed,) = [c for c in result.checks.checks if c.outcome is Outcome.FAILED]
     assert said in failed.detail
+
+
+def test_convert_records_how_verify_decodes_its_rows(toolchain, tmp_path):
+    toolchain.answer = exported()
+    assert _base_convert(tmp_path).outcome is Outcome.PASSED
+    base = json.loads((tmp_path / "lit" / "convert.json").read_text())
+    assert base["decode"] == stt_dataset.DECODE_PER_ROW
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported()
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit2", recipes=("fp32",)
+        )
+    )
+    tuned = json.loads((tmp_path / "lit2" / "convert.json").read_text())
+    assert tuned["decode"] == stt_dataset.DECODE_TUNED

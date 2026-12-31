@@ -404,6 +404,9 @@ class SttConvertResult:
     checkpoint_sha256: dict[str, str] | None = None
     revision: str | None = None
     language: str | None = None
+    # How verify decodes the held-out rows (`DECODE_TUNED`, `DECODE_PER_ROW`): set by whether
+    # the checkpoint has the litetune.json `tune` wrote.
+    decode: str | None = None
     calibration: dict[str, Any] | None = None
     files: dict[str, dict[str, Any]] = field(default_factory=dict)
     script: dict[str, Any] = field(default_factory=dict)
@@ -426,6 +429,7 @@ class SttConvertResult:
             "checkpoint_sha256": self.checkpoint_sha256,
             "revision": self.revision,
             "language": self.language,
+            "decode": self.decode,
             "precisions": list(self.request.precisions),
             "files": self.files,
             "calibration": self.calibration,
@@ -2130,6 +2134,7 @@ def _run(
         return
     result.checkpoint_sha256 = stt_dataset.checkpoint_digests(Path(checkpoint))
     result.language = (record or {}).get("language") or stt_dataset.DEFAULT_LANGUAGE
+    result.decode = stt_dataset.decode_policy(record)
     if record is None:
         result.limitations.append(
             f"{request.model} has no litetune.json from tune: the probe decodes in "

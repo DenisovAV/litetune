@@ -279,6 +279,19 @@ def _clips(root: Path, name: str, rows: Any) -> tuple[Clip, ...]:
     return tuple(out)
 
 
+# How verify decodes a conversion's held-out rows, as its convert.json records it ("decode"): a
+# checkpoint `tune` wrote in the language it was tuned for, as an app given it would; any other
+# (the Hub's own, say) with each row's own language's prompt, a row without one with the record's.
+DECODE_TUNED: Final = "tuned_language"
+DECODE_PER_ROW: Final = "row_language"
+
+
+def decode_policy(record: Mapping[str, Any] | None) -> str:
+    """The decode policy (`DECODE_TUNED`, `DECODE_PER_ROW`) for a checkpoint whose tune record is
+    `record`, None where it has none."""
+    return DECODE_TUNED if record is not None else DECODE_PER_ROW
+
+
 def recorded_split(record: Mapping[str, Any] | None) -> Path | None:
     """The split tune trained on, as its litetune.json names it; None where it names none.
     Refuses a file there that is no longer that split (a `prepare` run again into its folder):

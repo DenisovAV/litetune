@@ -665,8 +665,12 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     # A reference `tune` wrote is decoded in the language it was tuned for, as an app given it
     # would be. One with no tune record (the Hub's own checkpoint, say) was tuned for no language:
     # each row is decoded with its own language's prompt, a row without a language with
-    # `language`'s.
-    if trecord is None:
+    # `language`'s. Which one the conversion's checkpoint was is recorded in its convert.json
+    # ("decode"), so a copy of the reference that left its litetune.json behind decodes the same
+    # way; a record from before it ("decode" absent) is read by the reference given.
+    policy = record.get("decode") or stt_dataset.decode_policy(trecord)
+    manifest["decode"] = policy
+    if policy == stt_dataset.DECODE_PER_ROW:
         prompts = {lang: special_ids(candidate_dir, lang)["prompt"] for lang in other_language}
         for row in clip_rows:
             if row["language"] in prompts:

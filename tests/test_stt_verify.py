@@ -1059,6 +1059,31 @@ def test_an_untuned_checkpoint_decodes_each_row_with_its_own_language(staged, tm
     assert not any("held-out rows in" in t for t in run.manifest["limitations"])
 
 
+def test_the_decoding_follows_the_conversions_record_not_where_the_reference_sits(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    # A tuned checkpoint's conversion, measured against a copy that left its litetune.json behind.
+    _untuned(tmp_path, staged, folder)
+    _edit_record(folder, lambda r: r.update(decode=stt_dataset.DECODE_TUNED))
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["decode"] == stt_dataset.DECODE_TUNED
+    assert all(prompt is None for _, prompt in _prompts(_spec(staged, "candidate.py")))
+    assert "row_languages" not in run.manifest
+    assert any("held-out rows in ja, sw" in t for t in run.manifest["limitations"])
+
+
+def test_a_conversion_recorded_before_its_decoding_was_reads_the_reference(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = converted_folder(tmp_path, tuned)
+    _untuned(tmp_path, staged, folder)
+    _edit_record(folder, lambda r: r.pop("decode", None))
+    run = _run(folder, tuned, data=tmp_path / "prep" / "split.json")
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["decode"] == stt_dataset.DECODE_PER_ROW
+    assert run.manifest["row_languages"] == ["en", "ja", "sw"]
+
+
 def test_an_untuned_onnx_folder_gives_each_row_its_own_prompt_text(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = _onnx_folder(tmp_path, tuned, None)
