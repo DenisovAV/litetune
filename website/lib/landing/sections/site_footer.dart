@@ -3,6 +3,7 @@ import 'package:jaspr/jaspr.dart';
 
 import '../../docs/docs_index.dart';
 import '../../docs/docs_overview.dart';
+import '../../seo.dart';
 import '../../theme/brand.dart';
 
 class SiteFooter extends StatelessComponent {
@@ -11,6 +12,22 @@ class SiteFooter extends StatelessComponent {
   @override
   Component build(BuildContext context) {
     return footer(classes: 'foot', [
+      // On its own row above the links, on every page that has this footer.
+      div(classes: 'foot-star', [
+        span([Component.text('Like litetune?')]),
+        a(
+          href: kRepositoryUrl,
+          classes: 'foot-star-link',
+          attributes: const {'target': '_blank', 'rel': 'noopener'},
+          [
+            span(
+              attributes: const {'aria-hidden': 'true'},
+              [Component.text('★ ')],
+            ),
+            Component.text('Star it on GitHub'),
+          ],
+        ),
+      ]),
       div(classes: 'foot-left', [
         div(classes: 'wordmark foot-wordmark', [
           span(classes: 'wordmark-lite', [Component.text('lite')]),
@@ -58,6 +75,30 @@ class SiteFooter extends StatelessComponent {
         ),
       ),
     ),
+    css('.foot-star').styles(
+      display: Display.flex,
+      alignItems: AlignItems.center,
+      flexWrap: FlexWrap.wrap,
+      gap: Gap.all(1.rem),
+      width: 100.percent,
+      fontSize: 1.05.rem,
+    ),
+    css('.foot-star-link').styles(
+      display: Display.inlineBlock,
+      padding: Padding.symmetric(horizontal: 1.rem, vertical: 0.55.rem),
+      border: Border.all(
+        color: Brand.ink,
+        width: 1.px,
+        style: BorderStyle.solid,
+      ),
+      radius: BorderRadius.circular(6.px),
+      color: Brand.ink,
+      textDecoration: TextDecoration.none,
+      fontSize: 0.95.rem,
+    ),
+    css(
+      '.foot-star-link:hover',
+    ).styles(backgroundColor: Brand.ink, color: Brand.bg),
     css('.foot-left').styles(
       display: Display.flex,
       flexDirection: FlexDirection.column,
