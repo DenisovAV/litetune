@@ -321,6 +321,21 @@ def test_a_folder_whose_table_was_not_shared_is_not_kept(toolchain, tmp_path, gr
     )
 
 
+@pytest.mark.parametrize(("head", "said"), [(0.0, False), (None, False), (0.00123, True)])
+def test_an_int4_folder_says_how_far_its_float16_head_is_from_the_trained_grid(head, said):
+    graph = {
+        "int4": {
+            "written": [f"w{i}" for i in range(3)],
+            "read_back_max_abs": 0.0,
+            "head_storage_max_abs": head,
+        }
+    }
+    info = {"weights": 3, "qat": test_stt.TRAINED, "tuning": test_stt.TUNED}
+    check = stt_onnx._int4_check("webgpu-int4", graph, info)
+    assert check.outcome is Outcome.PASSED
+    assert ("up to 0.00123 from the trained int8 grid" in (check.caveat or "")) is said
+
+
 def test_a_folder_trained_by_an_earlier_convert_says_so():
     graph = {"int4": {"written": [f"w{i}" for i in range(3)], "read_back_max_abs": 0.0}}
     info = {"weights": 3, "qat": test_stt.TRAINED, "tuning": test_stt.TUNED}

@@ -300,6 +300,7 @@ def rewrite(np, entry, grids, biases, floats, layers):
     saved = {"encoder": load(onnx, enc_path), "decoder": load(onnx, dec_path)}
     if tuned:
         record["int4"]["read_back_max_abs"] = read_back(np, saved, grids)
+        record["int4"]["head_storage_max_abs"] = head_storage_error(np, saved, grids)
     if int4:
         record["int4_weights"] = {part: int4_inventory(m) for part, m in saved.items()}
     if half:
@@ -931,6 +932,12 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
         caveats.append(f"int4 not trained by QAT: {qat.get('reason') or 'QAT did not run'}")
     if not tuning.get("tuned"):
         caveats.append(f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}")
+    head = written.get("head_storage_max_abs")
+    if isinstance(head, int | float) and head > 0:
+        caveats.append(
+            f"the output projection's row scales are stored at this graph's float16: it is up to "
+            f"{head:.3g} from the trained int8 grid, which the LiteRT file holds exactly"
+        )
     if (
         qat.get("stopped") == "max_steps"
         and qat.get("trained")

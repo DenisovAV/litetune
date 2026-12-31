@@ -334,6 +334,23 @@ def test_an_int8_head_with_float16_scales_reads_back_exactly(g):
     assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s)}) == 0.0
     # A grid other than the one written reads back as different.
     assert g["read_back"](np, {"decoder": model}, {"proj_out": (q, s * 2)}) > 0
+    # Against the trained grid itself, the float16 rounding of its scales shows.
+    assert not np.array_equal(s.astype(np.float16).astype(np.float32), s)
+    want = float(
+        np.abs(q.astype(np.float64) * (s.astype(np.float16).astype(np.float64) - s)[:, None]).max()
+    )
+    assert g["head_storage_error"](np, {"decoder": model}, {"proj_out": (q, s)}) == want > 0
+
+
+def test_an_int8_head_with_float32_scales_is_the_trained_grid_exactly(g):
+    import numpy as np
+
+    table = _table(np)
+    model = _decoder(np, table, "nbits", bits=4)
+    q, s = g["int8_rows"](np, table, np.float32)
+    g["write_head"](np, model, "proj_out", "lm_head", q, s, table)
+    assert g["head_storage_error"](np, {"decoder": model}, {"proj_out": (q, s)}) == 0.0
+    assert g["head_storage_error"](np, {"decoder": model}, {}) is None
 
 
 @pytest.mark.parametrize(

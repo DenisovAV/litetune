@@ -641,9 +641,29 @@ def write_int4(np, models, grids, biases, floats, layers, encoder_layers=0):
     return report
 
 
+def head_storage_error(np, models, grids):
+    """How far the output projection the saved graph holds is from the trained grid itself: its
+    codes times the float32 row scales the tuning made. 0 where the graph keeps float32 scales;
+    a graph whose scales are float16 stores each one rounded (`write_head`), which `read_back`,
+    comparing with what was written, does not see. None where there is no head grid."""
+    if "proj_out" not in grids:
+        return None
+    q, s = grids["proj_out"]
+    where, prefix = onnx_name("proj_out")
+    g = models[where].graph
+    inits = graph_inits(g)
+    node = next((n for n in g.node if n.op_type == "MatMulNBits"
+                 and n.input[1] == prefix + ".MatMul.weight_Q8_rows"), None)
+    if node is None:
+        raise ValueError("proj_out is not the 8-bit MatMulNBits it was written as")
+    got = dequantized(np, node, inits)
+    want = np.asarray(q, np.float64) * np.asarray(s, np.float32).astype(np.float64).reshape(-1, 1)
+    return float(np.abs(got - want).max())
+
+
 def read_back(np, models, grids):
-    """Every written weight, read again from the saved graphs, against its grid: the largest
-    difference over all of them."""
+    """Every written weight, read again from the saved graphs, against its grid as written
+    (its scales at the graph's own scale type): the largest difference over all of them."""
     from onnx import numpy_helper
     worst = 0.0
     for name, (q, s) in grids.items():

@@ -1532,7 +1532,10 @@ tensor. The two convolutions, the position tables, the norms and the biases stay
 by `tune`, these are the weights QAT and the tuning made (above), the LiteRT int4 file's when
 a LiteRT convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
 moved into them are set to identity; the int4 check reads every written weight back from the
-saved graph and requires it to be what was written. Without a split, the `MatMulNBits` are the
+saved graph and requires it to be what was written. A graph whose scales are float16 stores the
+output projection's row scales rounded to float16, so there it differs from the trained int8 grid
+the LiteRT file holds; `convert.json` records by how much (`head_storage_max_abs`), and the
+check's caveat names it. Without a split, the `MatMulNBits` are the
 builder's own rounding, the attention weights are rounded to nearest, each block's scale its
 largest value over 7, and the output projection is the embedding table rounded to nearest on its
 int8 grid, each row's scale its largest value over 127; the record says so. `convert.json`
