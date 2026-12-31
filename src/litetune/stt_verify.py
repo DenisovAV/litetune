@@ -588,7 +588,11 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         on_disk = stt_dataset.folder_digests(folder)
         manifest["candidate_files"] = len(on_disk)
         changed = sorted(n for n, d in entry["files"].items() if on_disk.get(n) != d)
-        added = sorted(set(on_disk) - set(entry["files"]))
+        # A file added beside them is refused when loading the folder could read it
+        # (`read_when_loaded`); a report or Finder's `.DS_Store` is not.
+        added = sorted(
+            n for n in set(on_disk) - set(entry["files"]) if stt_dataset.read_when_loaded(n)
+        )
         if changed or added:
             problem = "its files are not the ones convert.json records: " + ", ".join(
                 [
@@ -596,6 +600,18 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
                     *(f"{n} was not written by it" for n in added),
                 ]
             )
+    elif request.max_conversion_cost is not None:
+        # Without them the files measured cannot be shown to be the ones converted, and a gate
+        # on their cost is not passed.
+        add(
+            Check.unchecked(
+                TWIN_CHECK,
+                f"--max-conversion-cost needs {folder}'s files shown to be the ones its convert "
+                "wrote; its convert.json records no file digests (a convert from before they "
+                "were kept)",
+            )
+        )
+        return finish("failed_harness")
     else:
         limitations.append(
             f"{folder}'s convert.json records no file digests (a convert from before they were "

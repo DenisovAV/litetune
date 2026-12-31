@@ -217,6 +217,29 @@ def folder_digests(folder: Path) -> dict[str, str]:
     }
 
 
+# Files a user's copy or tool adds beside an ONNX folder's own and nothing loading it reads:
+# reports, notes and pictures by suffix, and JSON whose name is no config's or tokenizer's.
+# Finder's `.DS_Store` and `._*` files and any other hidden path are passed over too. A
+# graph, external data, a config, a tokenizer or a file of another suffix is not.
+REPORT_SUFFIXES: Final = (".md", ".log", ".csv", ".html", ".pdf", ".png", ".jpg", ".jpeg", ".svg")
+LOADED_JSON_WORDS: Final = ("config", "token", "vocab", "merges", "processor", "template")
+
+
+def read_when_loaded(name: str) -> bool:
+    """Whether the file `name` (`/`-separated, relative to an ONNX folder) could change what
+    loading the folder runs: False only for the files `REPORT_SUFFIXES`, `LOADED_JSON_WORDS`
+    and hidden paths pass over."""
+    parts = name.split("/")
+    if any(part.startswith(".") for part in parts):
+        return False
+    lower = parts[-1].lower()
+    if lower.endswith(REPORT_SUFFIXES) or lower.endswith(".jsonl"):
+        return False
+    if lower.endswith(".json"):
+        return any(word in lower for word in LOADED_JSON_WORDS)
+    return True
+
+
 def processor_digests(path: Path) -> dict[str, str]:
     """sha256 of every other file of a local checkpoint, by file name: the feature extractor's
     and the tokenizer's (`preprocessor_config.json`, `tokenizer.json`, `vocab.json`, ...), which

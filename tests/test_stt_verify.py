@@ -704,6 +704,56 @@ def test_an_onnx_folder_whose_files_are_the_ones_written_is_measured(staged, tmp
     assert not any("records no file digests" in t for t in run.manifest["limitations"])
 
 
+@pytest.mark.parametrize(
+    "name",
+    [".DS_Store", "._decoder.onnx", "notes/bench.md", "bench.json", "rows.jsonl", "run.log"],
+)
+def test_a_file_loading_does_not_read_added_to_an_onnx_folder_is_passed_over(
+    staged, tmp_path, name
+):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "extra.onnx",
+        "weights",
+        "decoder.onnx_data",
+        "tokenizer_config.json",
+        "audio_processor_config.json",
+        "merges.txt",
+        "sub/encoder.onnx",
+    ],
+)
+def test_a_file_loading_could_read_added_to_an_onnx_folder_is_refused(staged, tmp_path, name):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert f"{name} was not written by it" in _detail(run, stt_verify.TWIN_CHECK)
+
+
+def test_an_onnx_record_from_before_file_digests_passes_no_cost_gate(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned, max_conversion_cost=0.5)
+    assert run.status == "failed_harness"
+    assert "records no file digests" in _detail(run, stt_verify.TWIN_CHECK)
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
 def test_an_onnx_record_from_before_file_digests_is_measured_as_before(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = _onnx_folder(tmp_path, tuned, None)
