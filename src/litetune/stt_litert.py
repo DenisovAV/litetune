@@ -74,6 +74,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -83,7 +84,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, int4_gptq, jsonfile, recipes, stt_dataset
+from litetune import devices, envs, int4_gptq, jsonfile, recipes, stt_dataset
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.events import EventStream
@@ -336,6 +337,32 @@ def fp16_rules() -> dict[str, list[dict[str, Any]]]:
         "op_config": {},
     }
     return {"float32": [*fc, head], "int8": [*fc, *emb]}
+
+
+def training_placement(
+    env: envs.StageEnv, events: EventStream, limitations: list[str]
+) -> tuple[str | None, dict[str, str] | None]:
+    """Where the int4 training (QAT and the tuning) runs, as `tune` decides it: the operator's
+    `LITETUNE_DEVICE` over what `env`'s torch reaches (`devices`), and on mps the memory limits
+    `devices.prepare_mps` sets. Returns (the device, or None where the probe could not say and
+    the script chooses; the environment the script runs with, or None). Raises SttConvertError
+    on a setting litetune does not take or mps memory it refuses."""
+    try:
+        setting = devices.device_setting(os.environ)
+    except devices.DeviceSettingError as exc:
+        raise SttConvertError(f"int4 training: {exc}") from exc
+    probe = devices.apply_device_setting(envs.resolve_device(env, events=events), setting)
+    if not probe.answered:
+        limitations.append(f"{probe.detail}; the int4 training chose the device itself")
+    child = None
+    if probe.device == "mps":
+        try:
+            memory = devices.prepare_mps(probe, os.environ)
+        except devices.MpsMemoryRefused as exc:
+            raise SttConvertError(f"int4 training was not attempted on mps: {exc}") from exc
+        child = memory.child_env
+        limitations.extend(memory.limitations)
+    return probe.device, child
 
 
 def recipe_name(
@@ -1295,7 +1322,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
 
 
 def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, language, progress,
-                cache=None):
+                cache=None, device=None):
     """The grids of every weight the int4 file quantizes (`int4_modules`): the fully connected
     ones at int4, and the output projection, which is the embedding table, at int8 per row. The
     LayerNorms folded first (`fold_norms`), then QAT (`qat_int4`) on `calibration`, the clips to
@@ -1319,7 +1346,9 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     # QAT changes either.
     teacher_enc = copy.deepcopy(enc).eval()
     teacher = copy.deepcopy(dec).eval()
-    device = training_device(torch)
+    # The device the convert chose (`training_placement`); this one's own choice where it could
+    # not.
+    device = device or training_device(torch)
     found = {"clips": len(calibration), "device": device}
     for m in (enc, dec, teacher_enc, teacher):
         m.to(device)
@@ -1973,7 +2002,8 @@ def main():
                 write(result_path, out)
                 linears, int4, grids, found = tuned_grids(
                     torch, core, enc, dec, processor, tok, spec["calibration"], spec["tuning"],
-                    spec["language"], progress, spec.get("int4_cache"))
+                    spec["language"], progress, spec.get("int4_cache"),
+                    spec.get("training_device"))
                 info.update(found)
                 out["stage"] = "quantize int4"
                 on_grid = write_grids(torch, core, int4, grids)
@@ -2259,6 +2289,11 @@ def _run(
         processor=stt_dataset.processor_digests(Path(checkpoint)),
     )
     spec["int4_cache"] = str(cache) if cache and calibration else None
+    child_env = None
+    if calibration:
+        spec["training_device"], child_env = training_placement(
+            request.env, events, result.limitations
+        )
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
     events.note(f"exporting {checkpoint} at {', '.join(request.precisions)}")
@@ -2267,6 +2302,7 @@ def _run(
         proc = request.env.run(
             ["python", str(staging / SCRIPT_NAME), str(staging / SPEC_NAME)],
             timeout=request.timeout_s,
+            env=child_env,
         )
     except subprocess.TimeoutExpired as exc:
         (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")

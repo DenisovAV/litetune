@@ -467,6 +467,8 @@ class FakeSttToolchain:
     # Called with (script name, spec) and returns the result the script writes, or None.
     answer: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None
     specs: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    # The environment each stage script was run with (`env=`), in order.
+    run_envs: list[Any] = field(default_factory=list)
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if len(args) >= 2 and args[1] == "-c":
@@ -479,6 +481,7 @@ class FakeSttToolchain:
         script = Path(args[1]).name
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.specs.append((script, spec))
+        self.run_envs.append(kwargs.get("env"))
         result = self.answer(script, spec) if self.answer else None
         if result is not None:
             Path(spec["result_out"]).write_text(json.dumps(result), encoding="utf-8")

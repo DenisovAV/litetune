@@ -11,6 +11,7 @@ import dataclasses
 import json
 import random
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1519,3 +1520,63 @@ def test_convert_records_how_verify_decodes_its_rows(toolchain, tmp_path):
     )
     tuned = json.loads((tmp_path / "lit2" / "convert.json").read_text())
     assert tuned["decode"] == stt_dataset.DECODE_TUNED
+
+
+def _int4_convert(
+    toolchain: Any, tmp_path: Path, before: Callable[[], None] = lambda: None
+) -> stt_litert.SttConvertResult:
+    model = _tuned(tmp_path, toolchain)
+    before()  # after the tune, so the setting reaches the convert only
+    toolchain.answer = exported()
+    return stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+        )
+    )
+
+
+@pytest.mark.parametrize(("setting", "device"), [(None, "cuda"), ("cpu", "cpu")])
+def test_the_int4_training_goes_where_litetune_device_and_the_probe_put_it(
+    toolchain, tmp_path, monkeypatch, setting, device
+):
+    result = _int4_convert(
+        toolchain,
+        tmp_path,
+        lambda: setting is None or monkeypatch.setenv("LITETUNE_DEVICE", setting),
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert toolchain.specs[-1][1]["training_device"] == device
+    assert toolchain.run_envs[-1] is None
+
+
+def test_a_litetune_device_it_does_not_take_is_refused(toolchain, tmp_path, monkeypatch):
+    with pytest.raises(stt_litert.SttConvertError, match="LITETUNE_DEVICE"):
+        _int4_convert(toolchain, tmp_path, lambda: monkeypatch.setenv("LITETUNE_DEVICE", "tpu"))
+
+
+def test_int4_training_on_mps_runs_with_the_memory_limits_tune_sets(
+    toolchain, tmp_path, monkeypatch
+):
+    seen: list[Any] = []
+
+    def prepared(probe: Any, environ: Any) -> Any:
+        seen.append(probe.device)
+        return SimpleNamespace(
+            child_env={"PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.7"}, limitations=["mps note"]
+        )
+
+    def on_mps() -> None:
+        toolchain.probe_device = "mps"
+        monkeypatch.setattr(stt_litert.devices, "prepare_mps", prepared)
+
+    result = _int4_convert(toolchain, tmp_path, on_mps)
+    assert seen == ["mps"]
+    assert toolchain.specs[-1][1]["training_device"] == "mps"
+    assert toolchain.run_envs[-1] == {"PYTORCH_MPS_HIGH_WATERMARK_RATIO": "0.7"}
+    assert "mps note" in result.limitations
+
+
+def test_a_convert_with_nothing_to_train_asks_no_device(toolchain, tmp_path):
+    toolchain.answer = exported()
+    assert _base_convert(tmp_path).outcome is Outcome.PASSED
+    assert "training_device" not in toolchain.specs[-1][1]

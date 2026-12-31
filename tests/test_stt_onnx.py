@@ -771,3 +771,15 @@ def test_the_scripts_import_the_staged_gptq_core_under_pythonsafepath(tmp_path, 
     )
     assert out.returncode == 0, out.stderr
     assert Path(out.stdout.strip()) == (staged / "gptq_core.py").resolve()
+
+
+def test_the_onnx_int4_training_goes_where_litetune_device_puts_it(
+    toolchain, tmp_path, monkeypatch
+):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    monkeypatch.setenv("LITETUNE_DEVICE", "cpu")
+    toolchain.answer = built()
+    result = _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    assert toolchain.specs[-1][1]["training_device"] == "cpu"

@@ -59,6 +59,7 @@ from litetune.stt_litert import (
     _filled,
     environment_check,
     int4_cache,
+    training_placement,
     tune_record,
     tuning_clips,
     tuning_spec,
@@ -261,7 +262,8 @@ def tune_for_onnx(torch, model_dir, spec, out, result_path):
 
     linears, int4, grids, found = tuned_grids(
         torch, core, enc, dec, processor, processor.tokenizer, spec["calibration"],
-        spec["tuning"], spec["language"], progress, spec.get("int4_cache"))
+        spec["tuning"], spec["language"], progress, spec.get("int4_cache"),
+        spec.get("training_device"))
     info.update(found)
     biases = {n: linears[n].bias.detach().float().numpy() for n in int4
               if linears[n].bias is not None}
@@ -578,6 +580,14 @@ def _run(
         processor=stt_dataset.processor_digests(Path(checkpoint)),
     )
     spec["int4_cache"] = str(cache) if cache and calibration else None
+    child_env = None
+    if calibration:
+        try:
+            spec["training_device"], child_env = training_placement(
+                request.env, events, result.limitations
+            )
+        except SttError as exc:
+            raise SttOnnxError(str(exc)) from exc
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
     (staging / SCRIPT_NAME).write_text(_ONNX_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
@@ -587,6 +597,7 @@ def _run(
         proc = request.env.run(
             ["python", str(staging / SCRIPT_NAME), str(staging / SPEC_NAME)],
             timeout=request.timeout_s,
+            env=child_env,
         )
     except subprocess.TimeoutExpired as exc:
         (staging / LOG_NAME).write_text(_drained(exc), encoding="utf-8")
