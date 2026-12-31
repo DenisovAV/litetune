@@ -2387,10 +2387,11 @@ def _run(
     spec["int4_cache"] = str(cache) if cache and calibration else None
     child_env = None
     if calibration:
-        spec["training_device"], child_env, spec["training_refused"] = training_placement(
+        spec["training_device"], child_env, refusal = training_placement(
             request.env, events, result.limitations
         )
-        refuse_untrained(spec["training_refused"], cache)
+        spec["training_refused"] = refusal
+        refuse_untrained(refusal, cache)
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
     events.note(f"exporting {checkpoint} at {', '.join(request.precisions)}")

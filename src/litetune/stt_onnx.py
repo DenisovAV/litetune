@@ -597,10 +597,11 @@ def _run(
     child_env = None
     if calibration:
         try:
-            spec["training_device"], child_env, spec["training_refused"] = training_placement(
+            spec["training_device"], child_env, refusal = training_placement(
                 request.env, events, result.limitations
             )
-            refuse_untrained(spec["training_refused"], cache)
+            spec["training_refused"] = refusal
+            refuse_untrained(refusal, cache)
         except SttError as exc:
             raise SttOnnxError(str(exc)) from exc
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
