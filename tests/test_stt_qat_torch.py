@@ -824,13 +824,14 @@ def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, t
 
     _, first_int4, first, _ = run()
     biases = {n: m.bias.detach().clone() for n, m in first_int4.items() if m.bias is not None}
-    # The second convert looked before the first one wrote, and trains other weights.
+    # The second convert looked before the first one wrote, its entry and the one kept after QAT
+    # (`<cache>-qat`) both, and trains other weights.
     read, tune = script["read_int4_cache"], script["tune_int4"]
     calls: list[int] = []
 
     def first_misses(*args: Any) -> Any:
         calls.append(1)
-        return (None, None) if len(calls) == 1 else read(*args)
+        return (None, None) if len(calls) <= 2 else read(*args)
 
     script["read_int4_cache"] = first_misses
 
