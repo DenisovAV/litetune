@@ -177,7 +177,21 @@ NOT_SHARED = (
 
 
 class ContainerError(RuntimeError):
-    """Docker did not do what was asked, before the step began; the message carries its words."""
+    """Docker did not do what was asked, before the step began; the message carries its words.
+    `proc` is the step's `start -a` where docker could not say whether it started the container."""
+
+    def __init__(self, message: str, proc: subprocess.CompletedProcess[str] | None = None):
+        super().__init__(message)
+        self.proc = proc
+
+
+def ran_if_reported(exc: ContainerError, report: Path) -> subprocess.CompletedProcess[str]:
+    """The step's own exit where docker could not say whether it started the step's container
+    and `report`, which the caller removed before the run, is there again: the step ran and
+    wrote it. Otherwise `exc` as it was."""
+    if exc.proc is not None and os.path.lexists(report):
+        return exc.proc
+    raise exc
 
 
 class Runner(Protocol):
@@ -188,11 +202,15 @@ class Runner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
-# What a build for another machine than docker's own needs (`Plan._needs_buildx`).
+# What a build for another machine than docker's own needs (`Plan._buildx_missing`).
 BUILDX_NEEDED: Final = (
     "Install docker's buildx plugin (Homebrew: `brew install docker-buildx`, then list "
     "/opt/homebrew/lib/docker/cli-plugins under cliPluginsExtraDirs in ~/.docker/config.json)."
 )
+
+
+# DOCKER_BUILDKIT values docker reads as false (Go's strconv.ParseBool): its legacy builder.
+_BUILDKIT_OFF: Final = ("0", "f", "F", "false", "FALSE", "False")
 
 
 # What would send a docker command to another daemon than the endpoint a plan checked and
@@ -293,7 +311,13 @@ def _tail(proc: subprocess.CompletedProcess[str], limit: int = 600) -> str:
     said = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
     if len(said) > _TAIL_WINDOW:
         said = said[-_TAIL_WINDOW:]
-        said = said.split("\n", 1)[1] if "\n" in said else ""
+        if "\n" not in said:
+            # One line longer than the window: where its credential's name was is cut away.
+            return (
+                f"exit {proc.returncode}; docker said one line of {_TAIL_WINDOW} characters "
+                "or more, not shown"
+            )
+        said = said.split("\n", 1)[1]
     return envs._masked(said)[-limit:] or f"exit {proc.returncode}"
 
 
@@ -338,13 +362,24 @@ def _same_copy(place: Path, wanted: Mapping[str, str]) -> bool:
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """`path` locked for this process (`flock`) while the block runs: the other runs that ask
-    wait. Container steps start on a Mac only (`HOST_SYSTEMS`); elsewhere nothing is locked."""
-    with open(path, "a+b") as handle:
+    wait. Container steps start on a Mac only (`HOST_SYSTEMS`); elsewhere nothing is locked.
+    Opened never through a link (O_NOFOLLOW) and only as a regular file: `ContainerError` for
+    anything else at that name."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise ContainerError(f"the package copy's lock {path} could not be opened: {exc}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ContainerError(f"the package copy's lock {path} is not a regular file")
         if sys.platform != "win32":
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
+    finally:
+        os.close(fd)
 
 
 def _reclaim(root: Path) -> None:
@@ -767,7 +802,9 @@ class Plan:
                     + (", under emulation" if self.emulated else "")
                 )
             if self.emulated:
-                self._needs_buildx()
+                missing = self._buildx_missing()
+                if missing is not None:
+                    raise ContainerError(missing)
             built = self.docker.short(
                 [
                     DOCKER,
@@ -794,29 +831,43 @@ class Plan:
         if arch.strip() != self.arch:
             # Docker's legacy builder (a docker command without buildx) builds for its own
             # machine whatever --platform says (docker 29.9.1, seen on an arm64 Mac).
+            missing = self._buildx_missing()
             raise ContainerError(
                 f"the container image {tag} is {arch.strip() or 'of no architecture docker '
                 'names'}, not {self.arch}: built by a builder that ignored --platform "
-                f"{self.platform}. {BUILDX_NEEDED} Then remove it (docker rmi {tag}) and run "
-                "again"
+                f"{self.platform}. "
+                + (f"{missing} Then remove" if missing else "Remove")
+                + f" it (docker rmi {tag}) and run again"
             )
         self.image, self.image_id = tag, image_id
         return tag
 
-    def _needs_buildx(self) -> None:
-        """`ContainerError` before a build for another machine than docker's own where the
-        docker command has no buildx plugin: its legacy builder would build for docker's own
-        machine whatever --platform says."""
+    def _buildx_missing(self) -> str | None:
+        """Why docker build here would build for docker's own machine whatever --platform says,
+        or None where its buildx builds the platform asked for: DOCKER_BUILDKIT off (docker's
+        legacy builder then, buildx installed or not), a docker command without the buildx
+        plugin, or one that did not say whether it has it."""
+        cannot = (
+            f"docker build does not build {self.platform} images on this "
+            f"{self.runtime.arch} machine"
+        )
+        switched = os.environ.get("DOCKER_BUILDKIT", "")
+        if switched in _BUILDKIT_OFF:
+            return (
+                f"DOCKER_BUILDKIT={switched} turns buildx off, and without it {cannot}. Unset it."
+            )
         try:
             said = self.docker.short([DOCKER, "buildx", "version"], PROBE_TIMEOUT_S)
-        except (OSError, subprocess.TimeoutExpired):
-            return  # asked again after the build, by the image's own architecture
-        if said.returncode != 0:
-            raise ContainerError(
-                f"docker's command has no buildx plugin, and without it docker build does not "
-                f"build {self.platform} images on this {self.runtime.arch} machine. "
-                + BUILDX_NEEDED
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return (
+                f"docker did not say whether its command has the buildx plugin ({exc}), and "
+                f"without it {cannot}. " + BUILDX_NEEDED
             )
+        if said.returncode != 0:
+            return (
+                f"docker's command has no buildx plugin, and without it {cannot}. " + BUILDX_NEEDED
+            )
+        return None
 
     def _create(
         self,
@@ -974,10 +1025,16 @@ class Plan:
                     f"docker could not be run to start the step's container: {exc}"
                 ) from None
             # Only docker saying it started the container is evidence the step began: a start
-            # time it could not be asked for is not.
-            if proc.returncode != 0 and self._started(container) is not True:
-                raise ContainerError(f"docker did not start the step's container: {_tail(proc)}")
+            # time it could not be asked for is not, though the step's own report may be
+            # (`ran_if_reported`).
+            started = self._started(container) if proc.returncode != 0 else True
             proc.returncode = _signalled(proc.returncode)
+            if started is False:
+                raise ContainerError(f"docker did not start the step's container: {_tail(proc)}")
+            if started is None:
+                raise ContainerError(
+                    f"docker did not say whether the container started: {_tail(proc)}", proc
+                )
             return proc
         finally:
             stop.set()

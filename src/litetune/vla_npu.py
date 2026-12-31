@@ -468,12 +468,16 @@ def _one(
             elif phase == "prepare":
                 proc = request.host_env.run(argv, timeout=request.timeout_s)
             else:
-                proc = plan.entry(
-                    ["run", request.env.name, "--", *argv],
-                    request.timeout_s,
-                    writes=[work],
-                    variables={"LITETUNE_PRELOAD": plan.preload} if plan.preload else None,
-                )
+                try:
+                    proc = plan.entry(
+                        ["run", request.env.name, "--", *argv],
+                        request.timeout_s,
+                        writes=[work],
+                        variables={"LITETUNE_PRELOAD": plan.preload} if plan.preload else None,
+                    )
+                except container.ContainerError as exc:
+                    # `answer` was removed above: there again, the step ran.
+                    proc = container.ran_if_reported(exc, answer)
         except subprocess.TimeoutExpired:
             _add(
                 result.checks,

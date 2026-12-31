@@ -102,37 +102,49 @@ def _cache_root() -> Path:
 # The rest of a line after a credential's command-line flag (`--password VALUE`, `--token=`), a
 # credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `), an
 # auth scheme (`Bearer VALUE`) or a credential's name and a word (`password VALUE`): quoted,
-# unquoted, cut short or escaped, the value is in it. Failing closed: a flag and an assignment
-# are always masked, and after a scheme or a name only one of an error's own words, whole
-# (`authorization failed: 401`, `token parsing failed`, `Basic setup failed`), keeps the line.
-# The spaces before that word are taken whole, so fewer of them cannot slip past it. Linear:
-# every prefix and look-ahead is bounded and nothing after them backtracks. Then a Hugging Face
-# token wherever it is, and the token variables' own values.
+# unquoted, cut short or escaped, the value is in it. Failing closed, every one of them is masked
+# to the end of its line, whatever follows. Linear: every prefix is bounded and nothing after it
+# backtracks. Then a Hugging Face token wherever it is, and the token variables' own values.
 _CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
 _CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
-_ERROR_WORDS = (
-    r"(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
-    r"from|with|without|invalid|missing|expired|required|rejected|denied|error|header|value|"
-    r"length|limit|indices|count|file|ids?|unavailable|refused|parsing|parse|setup|scheme|"
-    r"format|expected|unexpected|mismatch)"
-)
-_WHOLE = r"(?=[:.,;!?)]?(?:[ \t]|$))"
-# One of an error's own words, whole; `auth`, `exchange` or `token` only before one
-# (`basic auth failed`, `token exchange failed`, `Bearer token missing`); a lone mark only as a
-# parser names it, after `unexpected token ` (`Unexpected token < in JSON`, `token `)``).
-_ORDINARY_WORD = (
-    rf"(?:{_ERROR_WORDS}{_WHOLE}"
-    rf"|(?:exchange|auth|token)[ \t]+{_ERROR_WORDS}{_WHOLE}"
-    rf"|(?<=unexpected token )`?[^\w\s`]{{1,3}}`?{_WHOLE})"
-)
-# After a credential's name and `:`, the one phrase a registry's error puts there
-# (`failed to fetch anonymous token: unexpected status 403`).
-_STATUS_PHRASE = r"unexpected status \d{3}\b"
 _CREDENTIAL_IN_TEXT = re.compile(
     rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
-    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*(?![ \t])(?!{_STATUS_PHRASE})"
-    rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+(?![ \t])(?!{_ORDINARY_WORD})).*$"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+).*$"
 )
+# The one exception: a registry's own failure to fetch a pull token, as containerd words it,
+# kept only when the whole rest of its line is one of its two shapes, `unexpected status[ from
+# GET request to URL]: 401 Unauthorized` or `Get "URL": dial tcp: ...`. Its URLs are already
+# `redact_text`-ed, and a word in it that looks like a value is masked all the same.
+_REGISTRY_PHRASE = re.compile(r"(?i)\bfailed to fetch (?:anonymous|oauth) token: \Z")
+_REGISTRY_TAIL = re.compile(
+    r"(?:unexpected status(?: from (?:GET|POST|HEAD) request to [^\s\"]{1,2000})?:? \d{3}"
+    r"(?: [A-Za-z]{1,40}){0,5}"
+    r"|(?:Get|Post|Head) \"[^\s\"]{1,2000}\": [\w .:/\[\]()<>,-]{0,2000})"
+)
+_VALUE_LIKE = re.compile(r"[A-Za-z0-9+=_~-]+")
+
+
+def _value_like(word: str) -> bool:
+    """A word a secret could be: 20 characters or more, or 8 and more with a letter and a digit."""
+    return len(word) >= 20 or (
+        len(word) >= 8 and any(c.isalpha() for c in word) and any(c.isdigit() for c in word)
+    )
+
+
+def _mask_credential(match: re.Match[str]) -> str:
+    """The rest of the line masked, unless it is a registry's whole pull-token failure."""
+    named = match.end(1)
+    if _REGISTRY_PHRASE.search(
+        match.string[max(0, named - 60) : named]
+    ) and _REGISTRY_TAIL.fullmatch(match.string, match.end(1), match.end()):
+        tail = match.group(0)[len(match.group(1)) :]
+        return match.group(1) + _VALUE_LIKE.sub(
+            lambda w: "***" if _value_like(w.group(0)) else w.group(0), tail
+        )
+    return match.group(1) + "***"
+
+
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
@@ -144,7 +156,7 @@ def _masked(text: str) -> str:
         if len(value) >= 8:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
-    return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
+    return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:

@@ -2832,8 +2832,13 @@ def run_script(
     # never followed.
     containers.replace_text(script, source)
     containers.replace_text(spec_path, json.dumps({**spec, "report": str(report)}))
+    # Gone before the run, so a report there afterwards is this run's (`ran_if_reported`).
+    report.unlink(missing_ok=True)
     try:
-        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        try:
+            proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        except containers.ContainerError as exc:
+            proc = containers.ran_if_reported(exc, report)
     except subprocess.TimeoutExpired:
         run.failure = f"no result after {timeout} s (timeout)"
         run.timed_out = True

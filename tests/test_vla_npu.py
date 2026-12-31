@@ -401,6 +401,37 @@ def test_a_compile_the_container_failed_is_unchecked_with_its_words(bench, monke
     assert "signal 11" in result.checks.checks[-1].detail and bench.left() == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+@pytest.mark.parametrize("answers", [True, False], ids=["answered", "silent"])
+def test_a_compile_docker_cannot_vouch_for_counts_only_with_its_answer(bench, monkeypatch, answers):
+    fake, _ = _container_bench(bench, monkeypatch)
+    original = fake.entry
+    short = fake.short
+
+    def entry(rest, made):
+        if rest[0] == "run":
+            spec = json.loads(Path(rest[-1]).read_text())
+            if answers:
+                Path(spec["answer"]).write_text(
+                    json.dumps({"ok": False, "cause": "run", "reason": "ended by signal 11"})
+                )
+            return subprocess.CompletedProcess(rest, 3, "", "")
+        return original(rest, made)
+
+    def inspect_fails(argv, timeout, stdin=None):
+        if "inspect" in argv[:6] and "container" in argv[:6]:
+            return subprocess.CompletedProcess(argv, 1, "", "no such container")
+        return short(argv, timeout, stdin)
+
+    fake.entry, fake.short = entry, inspect_fails
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    detail = result.checks.checks[-1].detail
+    if answers:
+        assert "signal 11" in detail
+    else:
+        assert "did not say whether the container started" in detail
+
+
 def test_an_existing_folder_is_not_written_over(bench):
     (bench.tmp / "out" / "npu-QCS8275").mkdir(parents=True)
     result = bench.go()

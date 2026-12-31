@@ -9,7 +9,7 @@ Newest first. Full notes for each release are on
 - litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#TBD).
 - A policy in the Hugging Face cache is mounted into a container as its own repository folder (#TBD).
 - A container step writes nothing into a folder it only reads (#TBD).
-- Where the docker command has no buildx plugin, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming docker-buildx (#TBD).
+- Where the docker command has no buildx plugin or DOCKER_BUILDKIT turns it off, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming the fix (#TBD).
 - `--no-provision` uses a container environment already built and builds no image (#TBD).
 - Credentials are masked in what a failed install and Docker print (#TBD).
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).

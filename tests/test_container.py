@@ -195,6 +195,7 @@ def _parse_create(argv: list[str]) -> dict[str, Any]:
 def fake(monkeypatch, tmp_path) -> FakeDocker:
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "home" / ".cache" / "litetune" / "envs"))
     monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
     container.forget_runtimes()
     return FakeDocker()
 
@@ -1396,8 +1397,20 @@ def test_a_start_time_docker_cannot_tell_is_not_taken_as_a_start(fake, tmp_path,
 
     fake.short = inspect_fails
     plan, reads, writes = _step(fake, tmp_path)
-    with pytest.raises(ContainerError, match="did not start"):
+    with pytest.raises(ContainerError, match="did not say whether the container started") as got:
         plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert got.value.proc is not None and got.value.proc.returncode == 125
+    with pytest.raises(ContainerError):
+        container.ran_if_reported(got.value, tmp_path / "no-report.json")
+    (tmp_path / "report.json").write_text("{}")
+    assert container.ran_if_reported(got.value, tmp_path / "report.json") is got.value.proc
+
+
+def test_a_report_is_no_evidence_where_docker_said_it_never_started(tmp_path):
+    never = ContainerError("docker did not start the step's container: runc failed")
+    (tmp_path / "report.json").write_text("{}")
+    with pytest.raises(ContainerError, match="did not start"):
+        container.ran_if_reported(never, tmp_path / "report.json")
 
 
 @pytest.mark.parametrize(
@@ -1562,3 +1575,74 @@ def test_an_image_of_the_wrong_machine_is_refused_and_named(fake):
     fake.images[tag] = "sha256:wrong arm64"
     with pytest.raises(ContainerError, match=f"is arm64, not amd64.*docker rmi {tag}"):
         plan.ensure_image()
+
+
+@pytest.mark.parametrize("value", ["0", "false", "F"])
+def test_a_build_for_another_machine_with_buildkit_off_is_refused_before_it(
+    fake, monkeypatch, value
+):
+    monkeypatch.setenv("DOCKER_BUILDKIT", value)
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match=f"DOCKER_BUILDKIT={value} turns buildx off"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+@pytest.mark.parametrize("silence", [OSError("docker: Bad CPU type"), "timeout"])
+def test_a_build_for_another_machine_buildx_did_not_answer_for_is_refused(fake, silence):
+    short = fake.short
+
+    def buildx_silent(argv, timeout, stdin=None):
+        if "buildx" in argv[:4]:
+            if silence == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            raise silence
+        return short(argv, timeout, stdin)
+
+    fake.short = buildx_silent
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match="did not say whether its command has the buildx"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+def test_a_stale_image_of_the_wrong_machine_with_buildx_names_only_its_removal(fake, monkeypatch):
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    tag = container.image_tag(plan.text, "amd64")
+    fake.images[tag] = "sha256:wrong arm64"
+    with pytest.raises(ContainerError) as refused:
+        plan.ensure_image()
+    assert f"Remove it (docker rmi {tag})" in str(refused.value)
+    assert "docker-buildx" not in str(refused.value)
+    fake.no_buildx = True
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match=f"docker-buildx.*Then remove it \\(docker rmi {tag}"):
+        plan.ensure_image()
+
+
+def test_docker_said_one_line_longer_than_the_window_is_named_not_shown():
+    said = "Authorization: Bearer " + "abcdefgh12345678" * (container._TAIL_WINDOW // 8)
+    tail = container._tail(subprocess.CompletedProcess(["docker"], 1, "", said))
+    assert "abcdefgh" not in tail and tail.startswith("exit 1; docker said one line")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links and FIFOs as a Mac has them")
+@pytest.mark.parametrize("planted", ["link", "fifo", "folder"])
+def test_a_package_copy_lock_is_never_a_link_or_a_special_file(tmp_path, planted):
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"host's own")
+    lock = tmp_path / "abc.lock"
+    if planted == "link":
+        lock.symlink_to(victim)
+    elif planted == "fifo":
+        os.mkfifo(lock)
+    else:
+        lock.mkdir()
+    with pytest.raises(ContainerError, match="lock"):
+        with container._locked(lock):
+            pass
+    assert victim.read_bytes() == b"host's own"
+    fresh = tmp_path / "fresh.lock"
+    with container._locked(fresh):
+        assert fresh.is_file() and not fresh.is_symlink()

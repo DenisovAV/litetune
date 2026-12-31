@@ -3972,6 +3972,35 @@ def test_a_script_is_written_over_a_link_a_container_planted_never_through_it(tm
     assert not (work / "side.py").is_symlink() and (work / "side.py").read_text() == "print('x')"
 
 
+class _UnsaidStart:
+    """A stage env whose docker could not say whether it started the container, after the
+    script ran (`writes`) or without it."""
+
+    name = "vla-sim"
+
+    def __init__(self, writes: bool):
+        self.writes = writes
+
+    def run(self, args, timeout=None, env=None):
+        spec = json.loads(Path(args[-1]).read_text())
+        if self.writes:
+            Path(spec["report"]).write_text('{"ok": true, "tasks": ["t"]}')
+        proc = subprocess.CompletedProcess(args, 3, "", "the script's own stderr")
+        raise containers.ContainerError("docker did not say whether the container started", proc)
+
+
+def test_a_start_docker_could_not_vouch_for_counts_when_the_script_reported(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "side.out").write_text('{"ok": true, "stale": true}')
+    ran = vla_verify.run_script(_UnsaidStart(True), "x", {"mode": "tasks"}, work, "side", 60)
+    assert not ran.container_failed and ran.report == {"ok": True, "tasks": ["t"]}
+    assert ran.failure is not None and "exited 3" in ran.failure
+    unsaid = vla_verify.run_script(_UnsaidStart(False), "x", {"mode": "tasks"}, work, "side", 60)
+    assert unsaid.container_failed and "did not say whether" in (unsaid.failure or "")
+    assert unsaid.report == {}, "the earlier run's report is not this run's"
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="the stand-in docker runs its probe in sh",

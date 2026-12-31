@@ -417,9 +417,8 @@ def test_a_failed_pip_install_masks_what_its_build_said(monkeypatch, tmp_path):
     "said",
     [
         "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable",
-        "  ERROR: authorization failed: 401",
-        "  ERROR: bad token type in foo.c",
-        "  ERROR: No secret found in the config",
+        "  ERROR: Failed building wheel for qairt",
+        "  ERROR: No matching distribution found for a==1",
     ],
 )
 def test_masking_leaves_an_ordinary_error_as_it_was(monkeypatch, said):
@@ -2100,6 +2099,9 @@ _FLAG_VALUES = [
     ("token -> abcdef", "abcdef"),
     ("api_key - s3cr3t", "s3cr3t"),
     ("password auth hunter2", "hunter2"),
+    ("password=unexpected status 403-private", "403-private"),
+    ("Authorization: unexpected status 403-private", "403-private"),
+    ("password is hunter2", "hunter2"),
 ]
 
 
@@ -2139,19 +2141,39 @@ def test_a_credential_flag_or_value_in_a_build_is_masked_on_either_path(
 @pytest.mark.parametrize(
     "said",
     [
-        "  ERROR: token parsing failed",
-        "  ERROR: Basic setup failed",
-        "  ERROR: authorization  failed: 401",
-        "  ERROR: authorization failed.",
         "  ERROR: failed to fetch anonymous token: unexpected status 403",
-        "  ERROR: token exchange failed: 403",
-        "  ERROR: Unexpected token < in JSON at position 0",
-        "  error: unexpected token `)` at line 3",
-        "  ERROR: basic auth failed",
-        "  ERROR: Bearer token missing",
+        "  ERROR: failed to fetch oauth token: unexpected status: 400 Bad Request",
+        "  ERROR: failed to authorize: failed to fetch anonymous token: unexpected status from GET"
+        " request to https://auth.docker.io/token: 401 Unauthorized",
+        '  ERROR: failed to fetch anonymous token: Get "https://auth.docker.io/token": dial tcp:'
+        " lookup auth.docker.io: no such host",
     ],
 )
-def test_an_error_phrase_after_a_credential_word_stays(monkeypatch, said):
+def test_a_registrys_failure_to_fetch_a_pull_token_stays(monkeypatch, said):
     for name in envs._TOKEN_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     assert envs._masked(said) == said
+
+
+@pytest.mark.parametrize(
+    "said, value",
+    [
+        ("failed to fetch anonymous token: unexpected status 403-private", "403-private"),
+        ("failed to fetch anonymous token: unexpected status 403 Zq9xW7vT3kAb", "Zq9xW7vT3kAb"),
+        (
+            'failed to fetch oauth token: Get "https://r.example/v2/Zq9xW7vT3kAb": EOF',
+            "Zq9xW7vT3kAb",
+        ),
+        ("failed to fetch anonymous token: hunter2 unexpected status 403", "hunter2"),
+        ("Bearer setup", "setup"),
+        ("Bearer invalid", "invalid"),
+        ("token parsing failed", "parsing"),
+        ("authorization failed: 401", "401"),
+        ("Unexpected token < in JSON at position 0", "JSON"),
+    ],
+)
+def test_after_a_credential_word_only_a_registrys_whole_phrase_is_kept(monkeypatch, said, value):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {said}")
+    assert value not in masked and "***" in masked

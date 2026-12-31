@@ -1325,8 +1325,10 @@ litetune convert litertlm --model policy --output-dir conv --npu QCS8275
   VENTUNO Q.
 - **Runs on** Linux x86-64 with `libc++1` and `libatomic1`, and on a Mac where Docker runs: the
   graph is exported and rewritten on the Mac and compiled in a Linux x86-64 container (emulated on
-  Apple silicon), which `convert.json` records with any workaround the emulator needed. The first run builds the
-  `npu-vla` environment, which downloads Qualcomm's QAIRT.
+  Apple silicon), which `convert.json` records with any workaround the emulator needed. On Apple
+  silicon that container's image is built with docker's buildx plugin (Homebrew:
+  `brew install docker-buildx`). The first run builds the `npu-vla` environment, which downloads
+  Qualcomm's QAIRT.
 - **How:** the policy is exported in float32, and three things in that graph that float16 on
   this NPU cannot hold or compile are rewritten: a norm whose squares pass 16384 on seeded random
   inputs is computed on the input scaled by a power of two, the attention mask's fill becomes
