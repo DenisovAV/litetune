@@ -54,6 +54,7 @@ from litetune.exits import read_returncode
 from litetune.owned import InstallError, NotOurs, OwnedFolder, RecordRefused
 from litetune.stt_dataset import SttError
 from litetune.stt_litert import (
+    ATTENTION_NEG,
     TUNE_SOURCE,
     _clip_spec,
     _filled,
@@ -211,7 +212,7 @@ from pathlib import Path
 if "__file__" in globals():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-NEG = -1e9
+NEG = @NEG@
 WINDOW = @WINDOW@
 SAMPLE_RATE = @SAMPLE_RATE@
 MAX_TOKENS = @MAX_TOKENS@
@@ -438,6 +439,7 @@ _ONNX_SCRIPT: Final = _filled(
         "@END_TOKEN@": stt_dataset.END_TOKEN,
         "@PROBE_TOKENS@": PROBE_TOKENS,
         "@BUILDER@": BUILDER_MODULE,
+        "@NEG@": ATTENTION_NEG,
     },
 )
 

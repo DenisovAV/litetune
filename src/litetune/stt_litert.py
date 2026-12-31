@@ -229,6 +229,8 @@ QAT: Final[Mapping[str, Any]] = {
 }
 # The largest difference allowed between the wrapper's outputs and transformers' on one input.
 WRAPPER_TOLERANCE: Final = 1e-3
+# The additive mask value the export's and the training's attention use for a hidden position.
+ATTENTION_NEG: Final = -1e9
 # The largest difference allowed between the fp32 file's logits and the wrapper's.
 FLOAT_TOLERANCE: Final = 1e-2
 
@@ -1756,7 +1758,7 @@ END_TOKEN = @END_TOKEN@
 ENCODE = @ENCODE@
 DECODE = @DECODE@
 WRAPPER_TOLERANCE = @WRAPPER_TOLERANCE@
-NEG = -1e9
+NEG = @NEG@
 """
     + stt_dataset.CLIP_SOURCE
     + TUNE_SOURCE
@@ -2156,6 +2158,7 @@ _FILLED: Final[Mapping[str, Any]] = {
     "@ENCODE@": ENCODE,
     "@DECODE@": DECODE,
     "@WRAPPER_TOLERANCE@": WRAPPER_TOLERANCE,
+    "@NEG@": ATTENTION_NEG,
 }
 
 
@@ -2498,6 +2501,20 @@ def _clip_spec(clip: stt_dataset.Clip) -> dict[str, Any]:
     }
 
 
+def tune_constants() -> dict[str, Any]:
+    """The values `TUNE_SOURCE` reads from the script that includes it, by the name it reads
+    them under: filled in from these same constants, they shape the training examples (the
+    window, the transcript's cut, its prompt and end) as much as the source does."""
+    return {
+        "WINDOW": stt_dataset.WINDOW_SAMPLES,
+        "SAMPLE_RATE": stt_dataset.SAMPLE_RATE,
+        "MAX_TOKENS": stt_dataset.MAX_TOKENS,
+        "PROMPT_TOKENS": list(stt_dataset.PROMPT_TOKENS),
+        "END_TOKEN": stt_dataset.END_TOKEN,
+        "NEG": ATTENTION_NEG,
+    }
+
+
 def int4_cache(
     digests: Mapping[str, str] | None,
     calibration: Sequence[stt_dataset.Clip],
@@ -2511,7 +2528,8 @@ def int4_cache(
     others read it and train nothing, so every format holds the same int4 weights. Keyed by the
     checkpoint's digests, its feature extractor's and tokenizer's files (`processor`,
     `stt_dataset.processor_digests`), the recipe, litetune's version, the training script with the
-    clip code and `gptq_core.py` it runs, the language, the clips (by content) and the settings.
+    clip code and `gptq_core.py` it runs and the constants filled into it (`tune_constants`), the
+    language, the clips (by content) and the settings.
     None for a checkpoint with no local weights to key by."""
     if not digests:
         return None
@@ -2522,6 +2540,7 @@ def int4_cache(
         "checkpoint": dict(sorted(digests.items())),
         "processor": dict(sorted(processor.items())),
         "script": hashlib.sha256(TUNE_SOURCE.encode()).hexdigest(),
+        "constants": tune_constants(),
         "clip_source": hashlib.sha256(stt_dataset.CLIP_SOURCE.encode()).hexdigest(),
         "core": hashlib.sha256(int4_gptq.CORE_FILE.read_bytes()).hexdigest(),
         "language": language,

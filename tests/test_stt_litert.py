@@ -601,6 +601,19 @@ def test_the_int4_cache_is_keyed_by_checkpoint_clips_settings_and_version(tmp_pa
         stt_litert.stt_dataset, "CLIP_SOURCE", stt_litert.stt_dataset.CLIP_SOURCE + "\n"
     )
     others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
+    # The constants filled into the training source: its window, cut, prompt and end.
+    for name, value in [
+        ("MAX_TOKENS", 64),
+        ("PROMPT_TOKENS", ("<|startoftranscript|>",)),
+        ("END_TOKEN", "<|end|>"),
+        ("WINDOW_SAMPLES", 1),
+    ]:
+        monkeypatch.setattr(stt_litert.stt_dataset, name, value)
+        others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
+        monkeypatch.undo()
+        monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(stt_litert, "ATTENTION_NEG", -1e4)
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
     monkeypatch.undo()
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
     core = tmp_path / "gptq_core.py"
@@ -608,6 +621,25 @@ def test_the_int4_cache_is_keyed_by_checkpoint_clips_settings_and_version(tmp_pa
     monkeypatch.setattr(stt_litert.int4_gptq, "CORE_FILE", core)
     others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
     assert key not in others and len(set(others)) == len(others)
+
+
+def test_the_key_names_every_value_filled_into_the_training_source():
+    import re
+
+    from litetune import stt_onnx
+
+    assign = re.compile(r"^([A-Z][A-Z_]+) = (.+)$", re.M)
+    own = {name for name, _ in assign.findall(stt_litert.TUNE_SOURCE)}
+    read = set(re.findall(r"\b[A-Z][A-Z_]+\b", stt_litert.TUNE_SOURCE)) - own
+    keyed = stt_litert.tune_constants()
+    for script in (stt_litert._EXPORT_SCRIPT, stt_onnx._ONNX_SCRIPT):
+        defined = dict(assign.findall(script))
+        # Every name the training source reads from the script including it is in the key,
+        # with the value that script holds.
+        assert {n for n in read if n in defined} == set(keyed)
+        for name, value in keyed.items():
+            want = tuple(value) if isinstance(value, list) else value
+            assert defined[name] == repr(want), name
 
 
 def test_the_processor_digests_cover_the_files_beside_the_weights(tmp_path):
