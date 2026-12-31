@@ -605,17 +605,123 @@ def _entry(codes: int) -> dict[str, Any]:
 
 def test_a_cache_another_convert_wrote_first_is_kept_and_given_back(script, tmp_path):
     folder = str(tmp_path / "cache" / "key")
-    int4 = {"w": _layer()}
-    assert script["write_int4_cache"](folder, _entry(0), {}, {"qat": {"first": True}}, int4) is None
-    grids, biases, found = script["write_int4_cache"](
-        folder, _entry(1), {}, {"qat": {"first": False}}, int4
-    )
+    int4, needs = {"w": _layer()}, script["QAT_REPORT"]
+    write = script["write_int4_cache"]
+    assert write(folder, _entry(0), {}, {"qat": {"first": True}}, int4, needs) is None
+    grids, biases, found = write(folder, _entry(1), {}, {"qat": {"first": False}}, int4, needs)
     # The one written second is given the first one's entry, the one that stays.
     assert found == {"qat": {"first": True}} and biases == {}
     np.testing.assert_array_equal(grids["w"][0], _entry(0)["w"][0])
-    hit, refused = script["read_int4_cache"](folder, int4)
+    hit, refused = script["read_int4_cache"](folder, int4, needs)
     assert refused is None and hit[2] == {"qat": {"first": True}}
-    assert [p.name for p in (tmp_path / "cache").iterdir()] == ["key"]  # nothing half-written
+    # Nothing half-written; the key's lock file stays.
+    assert sorted(p.name for p in (tmp_path / "cache").iterdir()) == ["key", "key.lock"]
+
+
+def test_two_converts_that_found_a_damaged_entry_end_with_one_entry_both_use(script, tmp_path):
+    # A damaged entry, and two converts that both find it so. The second runs its whole write
+    # between the first one's check and its setting the entry aside: under the key's lock it
+    # waits, and then finds the first one's entry and takes it.
+    import threading
+
+    folder, int4, report = str(tmp_path / "cache" / "key"), {"w": _layer()}, _report()
+    os.makedirs(folder)
+    Path(folder, "int4.json").write_text("{")
+    read, write = script["read_int4_cache"], script["write_int4_cache"]
+    results: dict[str, Any] = {}
+    second = threading.Thread(
+        target=lambda: results.update(second=write(folder, _entry(1), {}, report, int4))
+    )
+
+    def racing(*args: Any) -> Any:
+        verdict = read(*args)
+        if not second.is_alive() and "second" not in results:
+            second.start()
+            second.join(timeout=0.5)  # held off by the lock where there is one
+        return verdict
+
+    script["read_int4_cache"] = racing
+    try:
+        results["first"] = write(folder, _entry(0), {}, report, int4)
+    finally:
+        script["read_int4_cache"] = read
+    second.join(timeout=10)
+    hit, refused = read(folder, int4)
+    assert refused is None
+    kept = hit[0]["w"][0]
+    for name in ("first", "second"):
+        given = results[name]
+        # Each convert exports the entry that stays: its own, or the one it was given.
+        codes = (
+            (_entry(0) if name == "first" else _entry(1))["w"][0]
+            if given is None
+            else (given[0]["w"][0])
+        )
+        np.testing.assert_array_equal(codes, kept)
+
+
+def _report() -> dict[str, Any]:
+    return {"qat": {"steps": 1}, "tuning": {"steps": 1}}
+
+
+def _written(script: Any, folder: str, report: Any = None) -> Path:
+    assert (
+        script["write_int4_cache"](
+            folder, _entry(0), {}, _report() if report is None else report, {"w": _layer()}
+        )
+        is None
+    )
+    return Path(folder)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "needs", "said"),
+    [
+        (lambda f: (f / "int4.json").write_text("[]"), "FINAL_REPORT", "not an object"),
+        (lambda f: _edit_json(f / "int4.json", report=[]), "FINAL_REPORT", "does not hold"),
+        (
+            lambda f: _edit_json(f / "int4.json", report={"qat": {}}),
+            "FINAL_REPORT",
+            "does not hold qat and tuning",
+        ),
+        (
+            lambda f: _edit_json(f / "int4.json", report={"tuning": {}}),
+            "QAT_REPORT",
+            "does not hold qat",
+        ),
+        (
+            lambda f: _edit_json(f / "int4.json", report={"qat": 1, "tuning": {}}),
+            "FINAL_REPORT",
+            "does not hold",
+        ),
+        (lambda f: _edit_json(f / "int4.json", names=5), "FINAL_REPORT", "TypeError"),
+        (lambda f: _edit_json(f / "int4.json", names=[["w"]]), "FINAL_REPORT", "TypeError"),
+    ],
+)
+def test_a_malformed_cache_entry_is_a_miss_not_an_error(script, tmp_path, spoil, needs, said):
+    folder = _written(script, str(tmp_path / "key"))
+    spoil(folder)
+    hit, refused = script["read_int4_cache"](str(folder), {"w": _layer()}, script[needs])
+    assert hit is None and said in refused
+
+
+@pytest.mark.parametrize(
+    ("arrays", "said"),
+    [
+        ({"q:w": np.array(["a"] * 2), "s:w": np.ones((2, 1))}, "w's integers are <U1"),
+        # Scales of the right shape that are text: the check itself cannot compare them.
+        ({"q:w": np.zeros((2, 32), np.int8), "s:w": np.array([["a"], ["b"]])}, "TypeError"),
+    ],
+)
+def test_cache_arrays_of_another_type_are_a_miss_not_an_error(script, tmp_path, arrays, said):
+    import hashlib
+
+    folder = _written(script, str(tmp_path / "key"))
+    np.savez(folder / "int4.npz", **arrays)
+    digest = hashlib.sha256((folder / "int4.npz").read_bytes()).hexdigest()
+    _edit_json(folder / "int4.json", npz_sha256=digest)
+    hit, refused = script["read_int4_cache"](str(folder), {"w": _layer()})
+    assert hit is None and said in refused
 
 
 def test_a_cache_write_that_fails_for_another_reason_says_so(script, tmp_path, monkeypatch):
@@ -714,7 +820,12 @@ def test_a_cache_entry_that_cannot_be_read_is_trained_again_and_replaced(
     assert found["cache"]["written"] == str(cache) and said in found["cache"]["refused"]
     hit, refused = script["read_int4_cache"](str(cache), int4)
     assert refused is None and sorted(hit[0]) == sorted(grids)
-    assert sorted(p.name for p in cache.parent.iterdir()) == ["key", "key-qat"]
+    assert sorted(p.name for p in cache.parent.iterdir()) == [
+        "key",
+        "key-qat",
+        "key-qat.lock",
+        "key.lock",
+    ]
 
 
 def _small_tuning(tmp_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -755,7 +866,7 @@ def test_a_convert_stopped_in_the_tuning_starts_again_from_qats_weights(script, 
         run()
     script["tune_int4"] = tune
     assert not (tmp_path / "cache" / "key").exists()
-    kept, _ = script["read_int4_cache"](cache + "-qat", _layers_of(script))
+    kept, _ = script["read_int4_cache"](cache + "-qat", _layers_of(script), script["QAT_REPORT"])
 
     def untrained(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("QAT trained again")
@@ -796,6 +907,32 @@ def test_a_cache_that_cannot_be_written_keeps_the_training_and_says_so(script, c
     assert grids and found["tuning"]["fit_rows"] == 8
     assert "No space left on device" in found["cache"]["not_written"]
     assert "written" not in found["cache"]
+
+
+def test_an_entry_kept_after_qat_that_fails_is_not_the_final_entry_failing(script, core, tmp_path):
+    clips, tuning = _small_tuning(tmp_path)
+    cache = str(tmp_path / "cache" / "key")
+    write = script["write_int4_cache"]
+
+    def qat_full(folder: str, *args: Any) -> Any:
+        if folder.endswith("-qat"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(folder, *args)
+
+    script["write_int4_cache"] = qat_full
+    try:
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        _, _, _, found = script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, cache,
+        )  # fmt: skip
+    finally:
+        script["write_int4_cache"] = write
+    assert found["cache"]["written"] == cache and "not_written" not in found["cache"]
+    assert "No space left on device" in found["cache"]["qat_not_written"]
+    hit, _ = script["read_int4_cache"](cache, _layers_of(script))
+    assert hit is not None
 
 
 def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, tmp_path):

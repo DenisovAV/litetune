@@ -1357,7 +1357,8 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     # QAT's weights are kept as soon as it ends (`<cache>-qat`): a convert stopped during the
     # tuning starts again from them, not from QAT's first step.
     after_qat = cache + "-qat" if cache else None
-    resumed, qat_refused = read_int4_cache(after_qat, int4) if after_qat else (None, None)
+    resumed, qat_refused = (read_int4_cache(after_qat, int4, QAT_REPORT) if after_qat
+                            else (None, None))
     if resumed is not None:
         grids, kept = use_int4_cache(torch, int4, resumed)
         found["qat"] = kept["qat"]
@@ -1372,9 +1373,11 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     notes = {}
     if after_qat and resumed is None:
         try:
-            write_int4_cache(after_qat, grids, biases_of(int4), {"qat": found["qat"]}, int4)
+            write_int4_cache(after_qat, grids, biases_of(int4), {"qat": found["qat"]}, int4,
+                             QAT_REPORT)
         except OSError as exc:
-            notes["not_written"] = "%s: %s" % (after_qat, exc)
+            # Only a convert stopped in the tuning misses it; the final entry is written below.
+            notes["qat_not_written"] = "%s: %s" % (after_qat, exc)
     grids, found["tuning"] = tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok,
                                        int4, grids, tuning, language,
                                        lambda report: progress("tuning", report))
@@ -1454,10 +1457,17 @@ def check_int4_entry(folder, int4, grids, biases, meta):
     return None
 
 
-def read_int4_cache(folder, int4):
+# The report sections each entry holds: the final one QAT's and the tuning's, the one kept after
+# QAT (`<key>-qat`) QAT's alone.
+FINAL_REPORT = ("qat", "tuning")
+QAT_REPORT = ("qat",)
+
+
+def read_int4_cache(folder, int4, needs=FINAL_REPORT):
     """(entry, why it was refused): the (grids, biases, report) an earlier convert wrote
-    (`write_int4_cache`) when it is whole and fits the modules `int4` (`check_int4_entry`),
-    else None with the reason, or (None, None) where there is no entry."""
+    (`write_int4_cache`) when it is whole and fits the modules `int4` (`check_int4_entry`) and
+    its report holds the sections `needs`, else None with the reason, or (None, None) where
+    there is no entry. An entry malformed in any way is refused, never raised."""
     import hashlib, json, os, zipfile
     import numpy as np
     arrays, report = os.path.join(folder, "int4.npz"), os.path.join(folder, "int4.json")
@@ -1466,26 +1476,61 @@ def read_int4_cache(folder, int4):
     try:
         with open(report) as f:
             meta = json.load(f)
+        if not isinstance(meta, dict):
+            return None, "%s: its record is not an object" % folder
+        found = meta.get("report")
+        if not isinstance(found, dict) or not all(isinstance(found.get(k), dict) for k in needs):
+            return None, "%s: its report does not hold %s" % (folder, " and ".join(needs))
         with open(arrays, "rb") as f:
             if hashlib.sha256(f.read()).hexdigest() != meta.get("npz_sha256"):
                 return None, "%s: its arrays are not the ones it recorded" % folder
         with np.load(arrays) as z:
             grids = {n: (z["q:" + n], z["s:" + n]) for n in meta["names"]}
             biases = {n: z["b:" + n] for n in meta["biased"]}
-        found = meta["report"]
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+        why = check_int4_entry(folder, int4, grids, biases, meta)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+            zipfile.BadZipFile) as exc:
         return None, "%s: %s: %s" % (folder, type(exc).__name__, exc)
-    why = check_int4_entry(folder, int4, grids, biases, meta)
     if why is not None:
         return None, "%s: %s" % (folder, why)
     return (grids, biases, found), None
 
 
-def write_int4_cache(folder, grids, biases, found, int4):
-    """The grids, their layers' biases and the report, into `folder`, whole or not at all. An
-    entry there that cannot be read (`read_int4_cache`) is replaced. Returns None when this
-    one is written, or the entry another convert wrote first, which stays."""
-    import errno, hashlib, json, os, shutil, tempfile
+class key_lock:
+    """`<folder>.lock` held while the block runs: one convert at a time checks, sets aside and
+    publishes the entry of one key; the others wait."""
+
+    def __init__(self, folder):
+        import os
+        self.path = os.path.normpath(folder) + ".lock"
+
+    def __enter__(self):
+        import os
+        self.handle = open(self.path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    pass  # LK_LOCK gives up after ten seconds; wait on
+        else:
+            import fcntl
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()  # closing the file lets the lock go
+        return False
+
+
+def write_int4_cache(folder, grids, biases, found, int4, needs=FINAL_REPORT):
+    """The grids, their layers' biases and the report, into `folder`, whole or not at all. Under
+    the key's lock (`key_lock`) the entry there is checked again (`read_int4_cache`, with
+    `needs`): one that can be read stays and is returned, one that cannot is set aside and this
+    one published in its place, and None is returned."""
+    import hashlib, json, os, shutil, tempfile
     import numpy as np
     parent = os.path.dirname(folder)
     os.makedirs(parent, exist_ok=True)
@@ -1502,24 +1547,17 @@ def write_int4_cache(folder, grids, biases, found, int4):
                        "key": os.path.basename(os.path.normpath(folder)),
                        "npz_sha256": digest, "names": sorted(grids), "biased": sorted(biases),
                        "report": found}, f)
-        for _ in range(2):
-            try:
-                os.rename(tmp, folder)
-                return None
-            except OSError as exc:
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.isdir(folder):
-                    raise
-            hit, why = read_int4_cache(folder, int4)
-            if hit is not None:
-                return hit
-            # An entry that cannot be read: set aside, and this one written in its place.
-            aside = tempfile.mkdtemp(dir=parent, prefix=".refused-")
-            try:
+        with key_lock(folder):
+            if os.path.lexists(folder):
+                hit, why = read_int4_cache(folder, int4, needs)
+                if hit is not None:
+                    return hit
+                # An entry that cannot be read: set aside, and this one written in its place.
+                aside = tempfile.mkdtemp(dir=parent, prefix=".refused-")
                 os.rename(folder, os.path.join(aside, "entry"))
-            except FileNotFoundError:
-                pass
-            shutil.rmtree(aside, ignore_errors=True)
-        raise OSError("%s: another convert keeps writing an entry that cannot be read" % folder)
+                shutil.rmtree(aside, ignore_errors=True)
+            os.rename(tmp, folder)
+            return None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
