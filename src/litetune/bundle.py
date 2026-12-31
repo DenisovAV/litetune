@@ -773,10 +773,9 @@ class BundleResult:
             "checks": self.checks.as_dict(),
             "limitations": list(self.limitations),
             # Only once the section is in the file: a model without it is an
-            # ordinary chat model, which the 2026-10-16 design has createDecider
-            # refuse.
+            # ordinary chat model, which createDecider refuses.
             "use": (
-                {"dart": self.request.contract.decision["create_decider"]}
+                {"dart": self.request.contract.decision["dart"]}
                 if self.request.contract.decision is not None
                 else None
             ),
@@ -1389,8 +1388,8 @@ def _build(
     # recorded, so the member and the check below name the bytes that ship, in
     # the event stream and in `report.json` alike. Into the copy, never the
     # caller's file: the question, the trained options and the calibration travel
-    # inside the `.litertlm`, where the 2026-10-16 design has flutter_edge_ai's
-    # `createDecider` read them. When verify's status withholds the section, any
+    # inside the `.litertlm`, where flutter_edge_ai's `createDecider` reads
+    # them. When verify's status withholds the section, any
     # section the file already carries is taken out instead.
     section_check: Check | None = None
     withheld: Check | None = None
@@ -1647,9 +1646,9 @@ def _section_target(request: BundleRequest, copied: Path | None) -> Check | None
     if copied.is_dir() or copied.suffix != ".litertlm":
         return Check.failed(
             name,
-            f"{copied.name} is not a .litertlm; the decision section is part of the bundle "
-            "file the 2026-10-16 design has createDecider load, so a decision model is bundled "
-            "as its converted file",
+            f"{copied.name} is not a .litertlm; the decision section is part of the "
+            "file flutter_edge_ai's createDecider loads, so a decision model is bundled as its "
+            "converted file",
         )
     if request.verified_sha256 is None:
         return Check.failed(
@@ -1727,7 +1726,7 @@ def _write_decision_section(request: BundleRequest, copied: Path, events: EventS
         # Of the section's bytes in the file, in the order verify wrote the keys;
         # `payload` above is the same object, written sorted with the contract.
         "section_sha256": hash_bytes(data),
-        "create_decider": dart_call(payload),
+        "dart": dart_call(payload),
     }
     report = written.report
     return Check.passed(

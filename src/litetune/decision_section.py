@@ -1,8 +1,8 @@
 """The decision a model answers, carried inside its `.litertlm` as one section.
 
-In the 2026-10-16 design, flutter_edge_ai's `createDecider` is to read the
+flutter_edge_ai's `InferenceModel.createDecider` (2.9.6, experimental) reads the
 question, the trained options, the temperature, the abstain threshold and the
-scoring form from the model file, and nothing may ship beside the model. They travel
+scoring form from the model file, and nothing ships beside the model. They travel
 in a `GenericBinaryData` section whose `name` item is `litetune.decision` and whose
 payload is the UTF-8 JSON `verify` wrote (`decision_verify.section_payload`).
 
@@ -36,11 +36,20 @@ from pathlib import Path
 from typing import Any
 
 from litetune import envs
+from litetune.decisions import CONTRACT_KEYS, decision_from
 from litetune.events import EventStream
 
 logger = logging.getLogger(__name__)
 
 SECTION_NAME = "litetune.decision"
+# How the runtime scores one decision's options, which the section carries so
+# that a decider scores them the same way: `rewind`, one session prefilled once
+# and rewound to a checkpoint after each option; `fresh_engine`, an Engine and
+# a session of their own for each option, never rewound, for a family whose
+# rule gives every prompt an Engine (`models.ModelRules.engine_per_prompt_reason`).
+# A section without one was scored by rewinding.
+METHOD_REWIND = "rewind"
+METHOD_FRESH_ENGINE = "fresh_engine"
 HEADER_MAX = 16 * 1024
 SECTION_TIMEOUT_S = 1800
 STDERR_TAIL_CHARS = 2000
@@ -354,10 +363,58 @@ def dart_string(text: str) -> str:
 
 
 def dart_call(payload: dict[str, Any]) -> str:
-    """The call an app makes: the trained options, in their trained order.
+    """The Dart an app runs the bundled decision with, on flutter_edge_ai 2.9.6.
 
-    The `none_option` is not among them: it is the section's, as the question is,
-    and the 2026-10-16 design has flutter_edge_ai list it last itself.
+    `createDecider` for a section it reads, and for one scored `fresh_engine` the
+    model's own reply (`_generate_call`): `DecisionSection.parse`
+    (lib/src/decision/option_scoring_decider.dart) refuses that method by name.
+    """
+    if payload.get("method", METHOD_REWIND) == METHOD_FRESH_ENGINE:
+        return _generate_call(payload)
+    return _decider_call(payload)
+
+
+def _decider_call(payload: dict[str, Any]) -> str:
+    """`createDecider` with the question and the trained options, in their trained order.
+
+    `question`, `options` and `calibration` are required. The `none_option` is not
+    among the options: `InferenceDeciderCalibration.fromModel()` takes it, the
+    temperature and the threshold from the section, and the decider lists it last.
     """
     options = ", ".join(f"DeciderOption({dart_string(o['id'])})" for o in payload["options"])
-    return "final decider = await model.createDecider(\n" f"  options: [{options}],\n" ");"
+    return (
+        "final decider = await model.createDecider(\n"
+        f"  question: {dart_string(payload['question'])},\n"
+        f"  options: [{options}],\n"
+        "  calibration: const InferenceDeciderCalibration.fromModel(),\n"
+        ");"
+    )
+
+
+def _generate_call(payload: dict[str, Any]) -> str:
+    """The decision asked as the model was trained on it, answered by generating the id.
+
+    `text` is the app's; the rest of the message is `Decision.render`'s. The reply
+    has no probability, so the section's temperature and threshold are not used.
+    """
+    decision = decision_from(
+        {key: value for key, value in payload.items() if key in CONTRACT_KEYS},
+        "the decision section",
+    )
+    *lines, last = decision.render("").removeprefix("\n\n").split("\n")
+    message = ["'$text\\n\\n'", *(dart_string(line)[:-1] + "\\n'" for line in lines)]
+    message.append(dart_string(last))
+    return (
+        "// This model's options were scored on an Engine each (method fresh_engine), which\n"
+        "// createDecider in flutter_edge_ai 2.9.6 refuses. Trained to answer with an option's\n"
+        "// id, the model writes it here, without the probability a decider gives.\n"
+        "final session = await model.openSession(topK: 1);\n"
+        "await session.addQueryChunk(\n"
+        "  Message.text(\n"
+        "    text:\n" + "".join(f"        {line}\n" for line in message)[:-1] + ",\n"
+        "    isUser: true,\n"
+        "  ),\n"
+        ");\n"
+        "final answer = (await session.getResponse()).trim();\n"
+        "await session.close();"
+    )

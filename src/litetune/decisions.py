@@ -1,11 +1,11 @@
 """The decision a model is trained to make by option scoring, and the text it is asked in.
 
 A decision model is an ordinary chat model, trained to answer a question about a
-state with the id of one of the listed options. The application never lets it
-generate: flutter_edge_ai's `InferenceModel.createDecider` (a proposal, not
-shipped) is to render the same prompt and score each option's log-probability
-through the engine. So the prompt is a contract between two renderers, this one
-and flutter_edge_ai's proposed one, and the golden strings in
+state with the id of one of the listed options. flutter_edge_ai's
+`InferenceModel.createDecider` (2.9.6, experimental) does not let it generate: it
+renders the same prompt and scores each option's log-probability through the
+engine. So the prompt is a contract between two renderers, this one and
+flutter_edge_ai's (`DecisionSection.render`), and the golden strings in
 `tests/fixtures/decision-contract-v1.json` pin it for both.
 
 **Contract version 1** is the text the option-scoring measurement of

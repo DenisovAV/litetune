@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -396,9 +397,49 @@ def test_the_payload_is_compact_utf8_json_in_the_order_written():
 def test_the_dart_call_lists_the_trained_options_in_order_without_the_none_option():
     assert dart_call(PAYLOAD) == (
         "final decider = await model.createDecider(\n"
+        "  question: 'Which emotion?',\n"
         "  options: [DeciderOption('joy'), DeciderOption('anger')],\n"
+        "  calibration: const InferenceDeciderCalibration.fromModel(),\n"
         ");"
     )
+
+
+def test_a_section_scored_by_rewinding_prints_create_decider_as_one_without_a_method_does():
+    assert dart_call({**PAYLOAD, "method": "rewind"}) == dart_call(PAYLOAD)
+
+
+def test_a_section_scored_on_fresh_engines_prints_a_call_that_does_not_create_a_decider():
+    """flutter_edge_ai 2.9.6's `DecisionSection.parse` refuses method `fresh_engine`."""
+    call = dart_call({**PAYLOAD, "question": "Does it's $5 fit?", "method": "fresh_engine"})
+
+    assert "model.createDecider" not in call
+    assert "\n".join(line for line in call.splitlines() if not line.startswith("//")) == (
+        "final session = await model.openSession(topK: 1);\n"
+        "await session.addQueryChunk(\n"
+        "  Message.text(\n"
+        "    text:\n"
+        "        '$text\\n\\n'\n"
+        "        'Question: Does it\\'s \\$5 fit?\\n'\n"
+        "        'Options:\\n'\n"
+        "        '- joy\\n'\n"
+        "        '- anger: cross\\n'\n"
+        "        '- none_of_these\\n'\n"
+        "        'Answer with the id of one option.',\n"
+        "    isUser: true,\n"
+        "  ),\n"
+        ");\n"
+        "final answer = (await session.getResponse()).trim();\n"
+        "await session.close();"
+    )
+
+
+def test_the_generating_call_holds_the_prompt_the_decision_renders():
+    payload = {**PAYLOAD, "method": "fresh_engine"}
+    literals = re.findall(r"^        '(.*)',?$", dart_call(payload), re.M)
+
+    text = "".join(literals).replace("\\n", "\n").replace("$text", "a state")
+
+    assert text == decision_of_section(payload).render("a state")
 
 
 @pytest.mark.parametrize(
@@ -455,7 +496,7 @@ def test_a_decision_bundle_carries_the_section_in_its_copy_and_says_how_to_call_
     contract = json.loads((tmp_path / "bundle" / "contract.json").read_text())
     assert contract["decision"]["section"] == SECTION_NAME
     assert contract["decision"]["payload"] == PAYLOAD
-    assert contract["decision"]["create_decider"] == dart_call(PAYLOAD)
+    assert contract["decision"]["dart"] == dart_call(PAYLOAD)
     assert contract["declarations_sha256"] is None
     assert not (tmp_path / "bundle" / "declarations.json").exists()
     report = json.loads((tmp_path / "bundle" / "report.json").read_text())
@@ -1555,10 +1596,11 @@ def test_a_character_that_is_not_printable_ascii_is_written_as_a_dart_code_point
 
 def test_the_printed_call_survives_splitlines_whatever_the_ids_hold():
     payload = {
+        "question": "Où\u2028?",
         "options": [
             {"id": "café", "description": "a b"},
             {"id": "x y\u0085z"},
-        ]
+        ],
     }
 
     call = dart_call(payload)
@@ -1566,6 +1608,8 @@ def test_the_printed_call_survives_splitlines_whatever_the_ids_hold():
     assert call.isascii()
     assert call.splitlines() == [
         "final decider = await model.createDecider(",
+        "  question: 'O\\u{F9}\\u{2028}?',",
         "  options: [DeciderOption('caf\\u{E9}'), DeciderOption('x\\u{2028}y\\u{85}z')],",
+        "  calibration: const InferenceDeciderCalibration.fromModel(),",
         ");",
     ]
