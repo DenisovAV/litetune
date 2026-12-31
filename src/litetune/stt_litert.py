@@ -1280,29 +1280,57 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     found = {"clips": len(calibration), "device": device}
     for m in (enc, dec, teacher_enc, teacher):
         m.to(device)
-    grids, found["qat"] = qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok,
-                                   int4, {**tuning, "train": calibration}, tuning["qat"],
-                                   language, lambda report: progress("qat", report))
+    # QAT's weights are kept as soon as it ends (`<cache>-qat`): a convert stopped during the
+    # tuning starts again from them, not from QAT's first step.
+    after_qat = cache + "-qat" if cache else None
+    resumed, qat_refused = read_int4_cache(after_qat, int4) if after_qat else (None, None)
+    if resumed is not None:
+        grids, kept = use_int4_cache(torch, int4, resumed)
+        found["qat"] = kept["qat"]
+        progress("qat", found["qat"])
+    else:
+        grids, found["qat"] = qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor,
+                                       tok, int4, {**tuning, "train": calibration},
+                                       tuning["qat"], language,
+                                       lambda report: progress("qat", report))
     found["weights"] = len(grids)
     found["blocks_made_recoverable"] = found["qat"].get("blocks_made_recoverable", 0)
+    notes = {}
+    if after_qat and resumed is None:
+        try:
+            write_int4_cache(after_qat, grids, biases_of(int4), {"qat": found["qat"]}, int4)
+        except OSError as exc:
+            notes["not_written"] = "%s: %s" % (after_qat, exc)
     grids, found["tuning"] = tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok,
                                        int4, grids, tuning, language,
                                        lambda report: progress("tuning", report))
     for m in (enc, dec):
         m.to("cpu")
     if cache:
-        biases = {n: m.bias.detach().float().numpy() for n, m in int4.items()
-                  if m.bias is not None}
-        winner = write_int4_cache(cache, grids, biases, found, int4)
+        try:
+            winner = write_int4_cache(cache, grids, biases_of(int4), found, int4)
+        except OSError as exc:
+            # The training is done and stays this convert's; only the next one trains again.
+            winner, notes["not_written"] = None, "%s: %s" % (cache, exc)
         if winner is not None:
             # Another convert wrote it first: this one's file holds the same weights as theirs.
             grids, found = use_int4_cache(torch, int4, winner)
             found["cache"] = {"read": cache}
+        elif "not_written" in notes:
+            found["cache"] = dict(notes)
         else:
-            found["cache"] = {"written": cache}
+            found["cache"] = {"written": cache, **notes}
+        if resumed is not None:
+            found["cache"]["qat_read"] = after_qat
+        refused = refused or qat_refused
         if refused:
             found["cache"]["refused"] = refused
     return int4, dict(int4), grids, found
+
+
+def biases_of(int4):
+    return {n: m.bias.detach().float().cpu().numpy() for n, m in int4.items()
+            if m.bias is not None}
 
 
 # The int4 cache entry's layout; an entry of another is not read (and trained again).
@@ -2598,6 +2626,9 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
     refused = (info.get("cache") or {}).get("refused")
     if refused:
         caveats.append(f"the int4 cache entry was not read ({refused}); trained again in its place")
+    not_written = (info.get("cache") or {}).get("not_written")
+    if not_written:
+        caveats.append(f"the int4 weights were not kept for the next convert ({not_written})")
     if caveats:
         check = dataclasses.replace(check, caveat="; ".join(caveats))
     return check

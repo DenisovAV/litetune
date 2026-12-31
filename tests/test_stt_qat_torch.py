@@ -714,7 +714,88 @@ def test_a_cache_entry_that_cannot_be_read_is_trained_again_and_replaced(
     assert found["cache"]["written"] == str(cache) and said in found["cache"]["refused"]
     hit, refused = script["read_int4_cache"](str(cache), int4)
     assert refused is None and sorted(hit[0]) == sorted(grids)
-    assert sorted(p.name for p in cache.parent.iterdir()) == ["key"]
+    assert sorted(p.name for p in cache.parent.iterdir()) == ["key", "key-qat"]
+
+
+def _small_tuning(tmp_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    clips = _clips(tmp_path, 10)
+    return clips, {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[2, 1e-3]],
+        "check_every": 1,
+        "min_gain": 0.0,
+        "fit": clips[:8],
+        "choose": clips[8:],
+        "qat": QAT,
+    }
+
+
+def test_a_convert_stopped_in_the_tuning_starts_again_from_qats_weights(script, core, tmp_path):
+    clips, tuning = _small_tuning(tmp_path)
+    cache = str(tmp_path / "cache" / "key")
+
+    def run():
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        return script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, cache,
+        )  # fmt: skip
+
+    tune, qat = script["tune_int4"], script["qat_int4"]
+
+    def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt("the timeout")
+
+    script["tune_int4"] = stopped
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    script["tune_int4"] = tune
+    assert not (tmp_path / "cache" / "key").exists()
+    kept, _ = script["read_int4_cache"](cache + "-qat", _layers_of(script))
+
+    def untrained(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("QAT trained again")
+
+    script["qat_int4"] = untrained
+    try:
+        _, _, grids, found = run()
+    finally:
+        script["qat_int4"] = qat
+    assert found["cache"] == {"written": cache, "qat_read": cache + "-qat"}
+    assert found["qat"] == kept[2]["qat"] and found["tuning"]["fit_rows"] == 8
+
+
+def _layers_of(script: Any) -> dict[str, Any]:
+    torch.manual_seed(0)
+    enc, dec, _, _, _ = _whisper(script)
+    script["fold_norms"](torch, enc, dec)
+    return script["int4_modules"](torch, enc, dec)
+
+
+def test_a_cache_that_cannot_be_written_keeps_the_training_and_says_so(script, core, tmp_path):
+    clips, tuning = _small_tuning(tmp_path)
+    write = script["write_int4_cache"]
+
+    def full(*args: Any) -> Any:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    script["write_int4_cache"] = full
+    try:
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        _, _, grids, found = script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, str(tmp_path / "cache" / "key"),
+        )  # fmt: skip
+    finally:
+        script["write_int4_cache"] = write
+    assert grids and found["tuning"]["fit_rows"] == 8
+    assert "No space left on device" in found["cache"]["not_written"]
+    assert "written" not in found["cache"]
 
 
 def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, tmp_path):

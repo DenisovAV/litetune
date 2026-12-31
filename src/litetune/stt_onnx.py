@@ -925,6 +925,9 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
     refused = (info.get("cache") or {}).get("refused")
     if refused:
         caveats.append(f"the int4 cache entry was not read ({refused}); trained again in its place")
+    not_written = (info.get("cache") or {}).get("not_written")
+    if not_written:
+        caveats.append(f"the int4 weights were not kept for the next convert ({not_written})")
     return dataclasses.replace(passed, caveat="; ".join(caveats)) if caveats else passed
 
 
