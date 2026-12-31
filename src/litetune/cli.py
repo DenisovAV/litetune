@@ -556,7 +556,8 @@ def _add_verify(sub) -> None:
             "threshold finer than "
             "the split's confidence interval returns inconclusive, not a verdict. For an "
             "embedding checkpoint: accuracy of the 10-shot centroid decider, every draw "
-            "(default 0.01 there). A VLA smoke run cannot apply it and ends failed_harness"
+            "(default 0.01 there). A VLA smoke run that completed cannot apply it and ends "
+            "failed_harness; one Docker could not run before its first episode ends unmeasured"
         ),
     )
     verify.add_argument(

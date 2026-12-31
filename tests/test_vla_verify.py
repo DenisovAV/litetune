@@ -4103,3 +4103,19 @@ def test_a_candidate_docker_cannot_run_after_a_reused_reference_leaves_the_offli
     # The listing ran, then docker failed: the reference came from the cache, not a container.
     assert result.status is Status.UNMEASURED and closed["status"] == "not_run", closed
     assert closed["reason"].startswith("candidate: ")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_provisioning_error_is_masked_in_the_reason_and_the_log(tmp_path, monkeypatch, caplog):
+    req, _, _, fake = _in_container(tmp_path, monkeypatch, sim_handler(*_smoke()))
+
+    def provision(self, events=None, build=None):
+        # Not docker's answer (masked where it is read): an error the provisioning raised itself.
+        raise RuntimeError("pip: Authorization: Bearer abcdefgh12345678")
+
+    monkeypatch.setattr(containers.Plan, "provision", provision)
+    with caplog.at_level("INFO"):
+        result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "not_run"
+    assert "abcdefgh12345678" not in json.dumps(result.manifest)
+    assert "abcdefgh12345678" not in caplog.text and "Authorization: ***" in caplog.text

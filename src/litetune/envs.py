@@ -111,14 +111,19 @@ def _cache_root() -> Path:
 _CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
 _CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
 _ORDINARY_WORD = (
-    r"(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
+    r"(?:(?:failed|failure|fails|type|types|found|not|is|was|are|in|for|of|the|a|an|and|or|to|"
     r"from|with|without|invalid|missing|expired|required|rejected|denied|error|header|value|"
     r"length|limit|indices|count|file|ids?|unavailable|refused|parsing|parse|setup|scheme|"
-    r"format|expected|unexpected|mismatch)(?=[:.,;!?)]?(?:[ \t]|$))"
+    r"format|expected|unexpected|mismatch|exchange|auth|token)"
+    # Or a lone mark, as a parser names one: `Unexpected token < in JSON`, `token `)``.
+    r"|`?[^\w\s`]{1,3}`?)(?=[:.,;!?)]?(?:[ \t]|$))"
 )
+# After a credential's name and `:`, the one phrase a registry's error puts there
+# (`failed to fetch anonymous token: unexpected status 403`).
+_STATUS_PHRASE = r"unexpected status \d{3}\b"
 _CREDENTIAL_IN_TEXT = re.compile(
     rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
-    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*(?![ \t])(?!{_STATUS_PHRASE})"
     rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+(?![ \t])(?!{_ORDINARY_WORD})).*$"
 )
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")

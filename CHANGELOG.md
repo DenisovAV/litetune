@@ -4,7 +4,7 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
-- Container steps go to the Docker endpoint litetune checked as a local socket, whatever the Docker context says later (#TBD).
+- Container steps and their image builds go to the Docker endpoint litetune checked as a local socket and its own builder, whatever DOCKER_CONTEXT, DOCKER_HOST or BUILDX_BUILDER say later (#TBD).
 - On a Mac, `verify` ends `unmeasured` with its offline result when Docker cannot run the closed loop's containers before the first episode (#TBD).
 - litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#TBD).
 - A policy in the Hugging Face cache is mounted into a container as its own repository folder (#TBD).

@@ -2094,6 +2094,8 @@ _FLAG_VALUES = [
     ("password  hunter", "hunter"),
     ("--password failed", "failed"),
     ("--token zebra", "zebra"),
+    ("Bearer token abcdefgh123", "abcdefgh123"),
+    ("token: unexpected", "unexpected"),
 ]
 
 
@@ -2137,6 +2139,12 @@ def test_a_credential_flag_or_value_in_a_build_is_masked_on_either_path(
         "  ERROR: Basic setup failed",
         "  ERROR: authorization  failed: 401",
         "  ERROR: authorization failed.",
+        "  ERROR: failed to fetch anonymous token: unexpected status 403",
+        "  ERROR: token exchange failed: 403",
+        "  ERROR: Unexpected token < in JSON at position 0",
+        "  error: unexpected token `)` at line 3",
+        "  ERROR: basic auth failed",
+        "  ERROR: Bearer token missing",
     ],
 )
 def test_an_error_phrase_after_a_credential_word_stays(monkeypatch, said):

@@ -1081,3 +1081,13 @@ def test_without_auto_provisioning_the_compile_environment_is_only_asked_after(b
     fake.entry = entry
     bench.go(host=("darwin", "arm64"), docker=fake.docker)
     assert asked and all("--check" in rest for rest in asked)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_compile_environment_error_reaches_the_checks_masked(bench, monkeypatch):
+    fake, _ = _container_bench(bench, monkeypatch)
+    said = json.dumps({"error": "fetch https://u:abcdefgh12345678@ex.org failed", "ready": True})
+    fake.entry = lambda rest, made: subprocess.CompletedProcess(rest, 1, said + "\n", "")
+    result = bench.go(host=("darwin", "arm64"), docker=fake.docker)
+    checks = json.dumps(result.checks.as_dict())
+    assert result.outcome is not Outcome.PASSED and "abcdefgh12345678" not in checks
