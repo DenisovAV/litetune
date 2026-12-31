@@ -2413,3 +2413,29 @@ def test_verify_takes_a_precision_folders_litertlm_as_its_folder(toolchain, tmp_
     ]
     assert by_file.status == by_folder.status
     assert by_file.manifest["reference_twin"] == by_folder.manifest["reference_twin"]
+
+
+@pytest.mark.parametrize(
+    ("qat", "said"),
+    [
+        ({**TRAINED, "stopped": "max_steps", "max_steps": 700, "steps": 700}, True),
+        ({**TRAINED, "stopped": "max_steps", "max_steps": 900, "steps": 900}, False),
+        ({**TRAINED, "stopped": "patience", "steps": 700}, False),
+    ],
+)
+def test_an_int4_check_says_when_its_step_cap_stopped_qat_still_improving(qat, said):
+    caveat = f"QAT stopped at its {qat['steps']} steps with the held-back KL still falling"
+    lit = stt_litert._int4_check({**int4_info(), "qat": qat, "tuning": TUNED})
+    graph = {"int4": {"written": [f"w{i}" for i in range(3)], "read_back_max_abs": 0.0}}
+    onnx = stt_onnx._int4_check("cpu-int4", graph, {"weights": 3, "qat": qat, "tuning": TUNED})
+    for check in (lit, onnx):
+        assert check.outcome is Outcome.PASSED, check.detail
+        assert (caveat in (check.caveat or "")) is said
+
+
+def test_the_docs_give_the_qat_step_cap_the_code_has():
+    text = (Path(__file__).parents[1] / "docs" / "formats.md").read_text(encoding="utf-8")
+    assert (
+        f"after {stt_litert.QAT['max_steps']} steps, or after {stt_litert.QAT['epochs']} passes"
+        in text
+    )

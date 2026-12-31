@@ -109,7 +109,10 @@ SCRIPT_NAME: Final = "stt_export_script.py"
 SPEC_NAME: Final = "stt_export_spec.json"
 RESULT_NAME: Final = "stt_export_result.json"
 LOG_NAME: Final = "export.log"
-DEFAULT_TIMEOUT_S: Final = 6 * 3600
+# A cold int4 convert trains: QAT up to `QAT["max_steps"]` steps, then the tuning. Whisper-base
+# on an L4 took 2.5 s a step and 721 s to tune (2026-12-31, two other builds beside it): 2000
+# steps are about 1.4 h of it.
+DEFAULT_TIMEOUT_S: Final = 8 * 3600
 
 # The signatures, inputs and outputs the app's Whisper profile calls (module docstring).
 ENCODE: Final = "encode"
@@ -211,7 +214,7 @@ QAT: Final[Mapping[str, Any]] = {
     "check_every": 100,
     "patience": 5,
     "epochs": 14,
-    "max_steps": 650,
+    "max_steps": 2000,
     "min_train_rows": 64,
     "max_train_rows": 3000,
     "seed": 3,
@@ -2623,6 +2626,15 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         caveats.append(f"int4 not trained by QAT: {qat.get('reason') or 'QAT did not run'}")
     if not tuning.get("tuned"):
         caveats.append(f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}")
+    if (
+        qat.get("stopped") == "max_steps"
+        and qat.get("trained")
+        and qat.get("step_kept") == qat.get("steps")
+    ):
+        caveats.append(
+            f"QAT stopped at its {qat.get('max_steps')} steps with the held-back KL still falling "
+            "at its last check"
+        )
     refused = (info.get("cache") or {}).get("refused")
     if refused:
         caveats.append(f"the int4 cache entry was not read ({refused}); trained again in its place")

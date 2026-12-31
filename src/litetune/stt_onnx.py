@@ -76,7 +76,8 @@ SCRIPT_NAME: Final = "stt_onnx_script.py"
 SPEC_NAME: Final = "stt_onnx_spec.json"
 RESULT_NAME: Final = "stt_onnx_result.json"
 LOG_NAME: Final = "export.log"
-DEFAULT_TIMEOUT_S: Final = 4 * 3600
+# The same training as `stt_litert.DEFAULT_TIMEOUT_S` allows for, then the builder.
+DEFAULT_TIMEOUT_S: Final = 8 * 3600
 PROVIDERS: Final = ("cpu", "cuda", "webgpu")
 PRECISIONS: Final = ("fp32", "fp16", "int8", "int4")
 BUILDER_OPTIONS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -922,6 +923,15 @@ def _int4_check(name: str, graph: Mapping[str, Any], info: Mapping[str, Any]) ->
         caveats.append(f"int4 not trained by QAT: {qat.get('reason') or 'QAT did not run'}")
     if not tuning.get("tuned"):
         caveats.append(f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}")
+    if (
+        qat.get("stopped") == "max_steps"
+        and qat.get("trained")
+        and qat.get("step_kept") == qat.get("steps")
+    ):
+        caveats.append(
+            f"QAT stopped at its {qat.get('max_steps')} steps with the held-back KL still falling "
+            "at its last check"
+        )
     refused = (info.get("cache") or {}).get("refused")
     if refused:
         caveats.append(f"the int4 cache entry was not read ({refused}); trained again in its place")

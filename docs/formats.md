@@ -1496,7 +1496,7 @@ from GPTQ's integers on the inputs the float encoder gives them on 128 training 
 from the nearest ones. The float model's encoder states are computed once per clip; the trained
 encoder runs on every step. Every 100 steps the KL on the 96 clips is measured, and once more
 after the last step; the weights kept are those of the lowest, the untrained ones included, and
-training stops after five measurements without a lower one, after 650 steps, or after 14 passes
+training stops after five measurements without a lower one, after 2000 steps, or after 14 passes
 over the clips. Each
 LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
 take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
