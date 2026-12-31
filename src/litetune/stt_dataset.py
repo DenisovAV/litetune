@@ -128,13 +128,35 @@ LITERT_FORMATS: Final = ("litertlm", "tflite")
 
 
 def folder_record(path: Path, fmt: str) -> dict[str, Any] | None:
-    """The convert.json of the run that wrote `path`, one of its precision folders."""
+    """The convert.json of the run that wrote `path`, one of its precision folders. A folder
+    litetune 0.13 wrote holds the bare `model.tflite` under a record of format "litertlm", the
+    file's sha256 recorded: it is read as the "tflite" folder it is, the file being its graph."""
     if not (path / FOLDER_FILES[fmt]).is_file():
         return None
     record = _json(path.parent / CONVERT_RECORD_NAME)
-    if record is None or record.get("direction") != DIRECTION or record.get("format") != fmt:
+    if record is None or record.get("direction") != DIRECTION:
+        return None
+    if fmt == "tflite" and record.get("format") == "litertlm":
+        return _graph_record(path, record)
+    if record.get("format") != fmt:
         return None
     return record
+
+
+def _graph_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """A 0.13 record (`folder_record`) as the "tflite" one it describes, or None."""
+    if (path / FOLDER_FILES["litertlm"]).exists():
+        return None
+    files = record.get("files")
+    entry = files.get(path.name) if isinstance(files, dict) else None
+    if not isinstance(entry, dict) or not str(entry.get("path", "")).replace("\\", "/").endswith(
+        "/" + FOLDER_FILES["tflite"]
+    ):
+        return None
+    if "graph_sha256" in entry or not isinstance(entry.get("sha256"), str):
+        return None
+    graph = {**entry, "graph_sha256": entry["sha256"]}
+    return {**record, "format": "tflite", "files": {**files, path.name: graph}}
 
 
 def stt_litert_folder(path: str | Path | None) -> Path | None:

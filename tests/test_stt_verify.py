@@ -829,6 +829,69 @@ def test_a_tflite_folder_is_measured_from_its_own_graph(staged, tmp_path):
     )
 
 
+def _folder_0133(tmp_path: Path, tuned: Path, sep: str = "/") -> Path:
+    """The int8 folder litetune 0.13.3's `convert litertlm` wrote: the bare model.tflite under a
+    record of format "litertlm" naming that file and its sha256 (v0.13.3 stt_litert.py)."""
+    root = tmp_path / "lit"
+    (root / "int8").mkdir(parents=True)
+    (root / "int8" / "model.tflite").write_bytes(b"x")
+    (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+    entry = {
+        "path": sep.join([str(root), "int8", "model.tflite"]),
+        "bytes": 1,
+        "sha256": stt_dataset.sha256_file(root / "int8" / "model.tflite"),
+        "recipe": "dynamic_wi8_afp32",
+        "storage": "int8",
+    }
+    record = {
+        "schema": "litetune.convert-stt/1",
+        "litetune_version": "0.13.3",
+        "direction": "stt",
+        "format": "litertlm",
+        "outcome": "passed",
+        "language": "sw",
+        "model": str(tuned),
+        "files": {"int8": entry},
+    }
+    (root / "convert.json").write_text(json.dumps(record))
+    return root / "int8"
+
+
+@pytest.mark.parametrize("sep", ["/", "\\"])
+def test_a_folder_litetune_0133_wrote_is_measured_from_its_graph(staged, tmp_path, sep):
+    tuned = _tuned(tmp_path, staged)
+    folder = _folder_0133(tmp_path, tuned, sep)
+    assert stt_verify.is_stt_run(folder, None) is True
+    assert stt_verify.is_stt_run(folder / "model.tflite", None) is True
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    with_graph = staged.answer
+
+    def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = with_graph(script, spec)
+        if script == "candidate.py":
+            out["graph"] = {
+                **out["graph"],
+                "graph_sha256": stt_dataset.sha256_file(folder / "model.tflite"),
+            }
+        return out
+
+    staged.answer = answer
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["format"] == "tflite" and run.manifest["graph"]["graph_same"] is True
+    assert _spec(staged, "candidate.py")["graph"] == str(folder / "model.tflite")
+
+
+def test_a_0133_record_whose_file_is_another_is_not_taken(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _folder_0133(tmp_path, tuned)
+    (folder / "model.tflite").write_bytes(b"y")
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert "sha256 differs" in _detail(run, stt_verify.TWIN_CHECK)
+
+
 def test_a_litertlm_folder_runs_no_graph_check(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = converted_folder(tmp_path, tuned)
