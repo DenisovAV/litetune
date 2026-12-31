@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import zlib
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -205,3 +207,65 @@ def test_the_bare_file_is_the_graph_section_of_the_container_of_the_same_graph(
     assert section.read_bytes() == graph.read_bytes()
     assert packed["graph_sha256"] == bare["graph_sha256"]
     assert packed["graph_metadata"] == bare["graph_metadata"]
+
+
+def _tokenizer_begin(source: dict[str, Any], dest: Path) -> int:
+    data = dest.read_bytes()
+    return next(
+        x["begin"] for x in source["container_sections"](data) if x["type"] == "HF_Tokenizer_Zlib"
+    )
+
+
+def test_a_tokenizer_section_that_declares_another_size_is_not_inflated(
+    source, inputs, tmp_path, monkeypatch
+):
+    graph, tokenizer = inputs
+    dest = _packed(source, graph, tokenizer, tmp_path)
+    begin = _tokenizer_begin(source, dest)
+    data = bytearray(dest.read_bytes())
+    data[begin : begin + 8] = (1 << 40).to_bytes(8, "little")
+    dest.write_bytes(bytes(data))
+    inflated: list[Any] = []
+    real = zlib.decompressobj
+    monkeypatch.setattr(zlib, "decompressobj", lambda *a: inflated.append(1) or real(*a))
+    monkeypatch.setattr(zlib, "decompress", lambda *a: inflated.append(1) or b"")
+    found = source["read_container"](str(dest), str(graph), str(tokenizer))
+    bare = source["read_container"](str(dest), str(graph))
+    assert found["tokenizer_size_matches"] is False and found["tokenizer_same"] is False
+    assert bare["tokenizer_size_matches"] is False
+    assert inflated == []  # a terabyte declared: nothing inflated at all
+
+
+def test_a_tokenizer_stream_longer_than_it_declares_is_inflated_no_further(
+    source, inputs, tmp_path, monkeypatch
+):
+    graph, _ = inputs
+    big = tmp_path / "big.json"
+    big.write_bytes(b" " * (8 << 20))  # 8 MB that compress to a few kB
+    dest = _packed(source, graph, big, tmp_path)
+    begin = _tokenizer_begin(source, dest)
+    data = bytearray(dest.read_bytes())
+    data[begin : begin + 8] = (100).to_bytes(8, "little")
+    dest.write_bytes(bytes(data))
+    small = tmp_path / "small.json"
+    small.write_bytes(b" " * 100)
+    out: list[int] = []
+    real = zlib.decompressobj
+
+    class Counted:
+        def __init__(self) -> None:
+            self.z = real()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.z, name)
+
+        def decompress(self, data: bytes, max_length: int = 0) -> bytes:
+            got = self.z.decompress(data, max_length)
+            out.append(len(got))
+            return got
+
+    monkeypatch.setattr(zlib, "decompressobj", Counted)
+    monkeypatch.setattr(zlib, "decompress", lambda *a: out.append(-1) or b"")
+    found = source["read_container"](str(dest), str(graph), str(small))
+    assert found["tokenizer_size_matches"] is False and found["tokenizer_same"] is False
+    assert out == [101]  # 100 bytes declared: one past them inflated, not 8 MB

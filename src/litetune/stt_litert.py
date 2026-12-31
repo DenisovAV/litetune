@@ -1481,6 +1481,9 @@ def write_int4_cache(folder, grids, biases, found, int4):
 # starts a transcription in the language its recognizer is given, and refuses a container whose
 # start tokens name any language but English.
 CONTAINER_SOURCE: Final = r'''
+# The largest tokenizer a container is inflated to with no tokenizer.json to compare it with.
+# Whisper's is 2.5 MB (openai/whisper-small's tokenizer.json, 2,480,466 bytes).
+MAX_TOKENIZER_BYTES = 64 << 20
 
 def container_sections(data):
     """[{"type": its data type's name, "items": its string items, "begin", "end"}] of a
@@ -1564,7 +1567,7 @@ def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
     whether each lies inside the file, its metadata's fields, its graph's metadata names, and
     whether its graph and tokenizer are `graph`'s and `tokenizer_json`'s bytes. `graph_out`
     receives the graph section from that same read, the bytes `graph_sha256` names."""
-    import hashlib, zlib
+    import hashlib, os, zlib
     from litert_lm_builder.runtime.proto import speech2text_metadata_pb2 as pb
     with open(dest, "rb") as f:
         data = f.read()
@@ -1586,11 +1589,25 @@ def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
                 with open(graph_out, "wb") as f:
                     f.write(body)
         elif x["type"] == "HF_Tokenizer_Zlib":
-            raw = zlib.decompress(body[8:])
-            out["tokenizer_size_matches"] = int.from_bytes(body[:8], "little") == len(raw)
+            # Never inflated past the size it declares, nor past the tokenizer it is compared
+            # with (or MAX_TOKENIZER_BYTES): a stream that would be larger, or does not end
+            # there, is not the tokenizer.
+            declared = int.from_bytes(body[:8], "little")
+            limit = MAX_TOKENIZER_BYTES
+            if tokenizer_json is not None:
+                limit = os.path.getsize(tokenizer_json)
+            raw, whole = b"", False
+            if declared <= limit:
+                z = zlib.decompressobj()
+                try:
+                    raw = z.decompress(body[8:], declared + 1)
+                    whole = z.eof and not z.unconsumed_tail
+                except zlib.error:
+                    raw = b""
+            out["tokenizer_size_matches"] = whole and declared == len(raw)
             if tokenizer_json is not None:
                 with open(tokenizer_json, "rb") as f:
-                    out["tokenizer_same"] = raw == f.read()
+                    out["tokenizer_same"] = out["tokenizer_size_matches"] and raw == f.read()
         elif x["type"] == "Speech2TextMetadataProto":
             m = pb.Speech2TextMetadata.FromString(body)
             fields = {}
