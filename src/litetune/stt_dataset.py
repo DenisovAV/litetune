@@ -205,6 +205,16 @@ def checkpoint_digests(path: Path) -> dict[str, str] | None:
     return {n: sha256_file(folder / n) for n in names}
 
 
+def folder_digests(folder: Path) -> dict[str, str]:
+    """sha256 of every file under `folder`, by its path relative to it, `/`-separated: what an
+    ONNX precision folder holds (graphs, external weights, genai_config.json, tokenizer)."""
+    return {
+        p.relative_to(folder).as_posix(): sha256_file(p)
+        for p in sorted(folder.rglob("*"))
+        if p.is_file()
+    }
+
+
 def processor_digests(path: Path) -> dict[str, str]:
     """sha256 of every other file of a local checkpoint, by file name: the feature extractor's
     and the tokenizer's (`preprocessor_config.json`, `tokenizer.json`, `vocab.json`, ...), which

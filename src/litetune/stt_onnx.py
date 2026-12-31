@@ -715,7 +715,11 @@ def _run(
     for entry in variants:
         target = request.output_dir / entry["name"]
         size = sum(p.stat().st_size for p in target.iterdir() if p.is_file())
-        result.folders[entry["name"]] = {"path": str(target), "bytes": size}
+        result.folders[entry["name"]] = {
+            "path": str(target),
+            "bytes": size,
+            "files": stt_dataset.folder_digests(target),
+        }
         events.artifact(str(target), name=entry["name"])
     not_probed = [e["name"] for e in variants if e["provider"] != "cpu"]
     if not_probed:

@@ -287,6 +287,10 @@ def test_every_folder_reports_its_table_shared(toolchain, tmp_path):
     )
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["graphs"]["cpu-fp32"]["table"]["kind"] == "float"
+    # Every file of every folder, by its sha256, for verify to check.
+    for name, entry in record["folders"].items():
+        assert entry["files"] == stt_dataset.folder_digests(tmp_path / "onnx" / name)
+        assert "genai_config.json" in entry["files"]
 
 
 @pytest.mark.parametrize(

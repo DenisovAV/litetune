@@ -582,6 +582,25 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         manifest["candidate_sha256"] = digest
         if entry.get("sha256") != digest:
             problem = f"its {name} is not the file convert.json records (sha256 differs)"
+    elif isinstance(entry.get("files"), dict):
+        # Every file the convert wrote, by its sha256; a record from before these were kept
+        # names none, and is read as it was then.
+        found = stt_dataset.folder_digests(folder)
+        manifest["candidate_files"] = len(found)
+        changed = sorted(n for n, d in entry["files"].items() if found.get(n) != d)
+        added = sorted(set(found) - set(entry["files"]))
+        if changed or added:
+            problem = "its files are not the ones convert.json records: " + ", ".join(
+                [
+                    *(f"{n} differs or is gone" for n in changed),
+                    *(f"{n} was not written by it" for n in added),
+                ]
+            )
+    else:
+        limitations.append(
+            f"{folder}'s convert.json records no file digests (a convert from before they were "
+            "kept): the folder is taken as the one it names"
+        )
     if problem is not None:
         add(
             Check.failed(

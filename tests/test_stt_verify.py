@@ -664,6 +664,55 @@ def test_an_onnx_folder_convert_json_does_not_list_is_could_not_check(staged, tm
     assert "does not list 'cpu-int4'" in _detail(run, stt_verify.TWIN_CHECK)
 
 
+def _with_digests(folder: Path) -> None:
+    files = stt_dataset.folder_digests(folder)
+    _edit_record(folder, lambda r: r["folders"][folder.name].update(files=files))
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda f: (f / "tokenizer.json").write_text("{}"), "tokenizer.json differs or is gone"),
+        (lambda f: (f / "tokenizer.json").unlink(), "tokenizer.json differs or is gone"),
+        (
+            lambda f: (f / "decoder.onnx.data").write_bytes(b"w"),
+            "decoder.onnx.data was not written",
+        ),
+    ],
+)
+def test_an_onnx_folder_whose_files_are_not_the_ones_written_fails_the_harness(
+    staged, tmp_path, change, said
+):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    change(folder)
+    run = _run(folder, tuned)
+    assert run.status == "failed_harness"
+    assert said in _detail(run, stt_verify.TWIN_CHECK)
+    assert not any(name == "candidate.py" for name, _ in staged.specs)
+
+
+def test_an_onnx_folder_whose_files_are_the_ones_written_is_measured(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    _with_digests(folder)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert run.manifest["candidate_files"] == 2
+    assert not any("records no file digests" in t for t in run.manifest["limitations"])
+
+
+def test_an_onnx_record_from_before_file_digests_is_measured_as_before(staged, tmp_path):
+    tuned = _tuned(tmp_path, staged)
+    folder = _onnx_folder(tmp_path, tuned, None)
+    staged.answer = decoded(lambda i: [7], lambda ids: "habari")
+    run = _run(folder, tuned)
+    assert run.status == "passed", run.manifest["checks"]
+    assert any("records no file digests" in t for t in run.manifest["limitations"])
+
+
 def test_a_hub_reference_is_decoded_at_the_commit_the_file_came_from(staged, tmp_path):
     tuned = _tuned(tmp_path, staged)
     folder = converted_folder(tmp_path, tuned)
