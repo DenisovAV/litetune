@@ -1499,9 +1499,14 @@ after the last step; the weights kept are those of the lowest, the untrained one
 training stops after five measurements without a lower one, after 2000 steps, or after 14 passes
 over the clips. Each
 LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
-take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
-every block's or output projection row's scale and those layers' biases, on up to 768 of the training clips, choosing its
-step by the same 96, and is kept only where it brings that KL at least 10% nearer. Both run on a
+take the trained weights off the grid. Then the tuning trains one gain on every block's or
+output projection row's scale and those layers' biases, on up to 768 of the training clips: its
+steps run on the float32 products of scale and gain, and each check measures the KL on the same
+96 with the scales stored as the file stores them, moving one integer of a block to ±1 where that
+rounding leaves the block one the file would not give back exactly. It is kept only where it
+brings that KL at least 10% nearer. The KL `convert.json` records for the weights kept is that
+of the grid the LiteRT file holds; an ONNX folder whose output projection keeps its row scales at
+float16 rounds them once more, and its int4 check says how far that moves the projection. Both run on a
 CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise, as `tune` chooses:
 `LITETUNE_DEVICE=cpu` puts them on the CPU, and on a Mac they run with `tune`'s MPS memory
 limits ([Which device each stage uses](reference.md#which-device-each-stage-uses)). `convert.json` records them
@@ -1511,7 +1516,8 @@ small a gain). Without calibration clips the weights are rounded to nearest on t
 the check says so. A local checkpoint is trained once for every format: the trained integers,
 scales and biases go to `stt-int4/` under `LITETUNE_CACHE_DIR`, keyed by the checkpoint, the
 clips and the settings, and a later `convert litertlm`, `convert tflite` or `convert onnx` of it
-reads them, trains nothing, and its int4 check says so. The export runs in
+with the same key reads them, trains nothing, and its int4 check says so
+([Where litetune keeps things](reference.md#where-litetune-keeps-things) names both folders a key keeps). The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
 and `--no-provision`; every other `convert litertlm` or `convert tflite` flag is refused by name.

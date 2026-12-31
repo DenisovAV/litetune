@@ -168,7 +168,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CPU",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.3720",
             cost: "+0.0422 [+0.0300, +0.0548]",
             verdict: CostVerdict.loss,
@@ -200,7 +200,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CUDA",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.3720",
             cost: "+0.0561 [+0.0374, +0.0786]",
             verdict: CostVerdict.loss,
@@ -232,7 +232,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, Mac GPU (WebGPU)",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.3720",
             cost: "+0.0424 [+0.0305, +0.0540]",
             verdict: CostVerdict.loss,
@@ -370,7 +370,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CPU",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.3099",
             cost: "+0.0244 [+0.0077, +0.0461]",
             verdict: CostVerdict.loss,
@@ -402,7 +402,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CUDA",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.3099",
             cost: "+0.0275 [+0.0084, +0.0512]",
             verdict: CostVerdict.loss,
@@ -540,7 +540,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CPU",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.2298",
             cost: "+0.0087 [+0.0041, +0.0136]",
             verdict: CostVerdict.loss,
@@ -572,7 +572,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ONNX Runtime GenAI 0.20.0, CUDA",
-            precision: "int4",
+            precision: "int4 (litetune 0.13.3)",
             float: "0.2298",
             cost: "+0.0083 [+0.0036, +0.0132]",
             verdict: CostVerdict.loss,

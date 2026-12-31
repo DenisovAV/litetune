@@ -197,13 +197,18 @@ share one.
   script itself, the stage environment's pins, and the host) decodes those ids instead of
   generating again, notes it, and records it as `generations_reused` in the backend's manifest.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
-  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, one folder per key: the first
-  `convert litertlm`, `convert tflite` or `convert onnx` at int4 writes them, and a later one with the same key
-  (the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
+  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, two folders per key: `<key>`,
+  the weights a convert exports, and `<key>-qat`, those QAT left before the tuning. The key is
+  the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
   the training clips' contents, transcripts and languages, the clips that choose the step and
   fit the tuning, the settings, the language, the training script with the clip code and
-  `gptq_core.py` it runs, litetune's version) reads them and trains nothing; its `int4.cache` in `convert.json`
-  says which. A Hub id is not cached. Delete the folder to train again.
+  `gptq_core.py` it runs and the constants filled into it, and litetune's version. A
+  `convert litertlm`, `convert tflite` or `convert onnx` at int4 that finds `<key>` reads it and
+  trains nothing; one that finds only `<key>-qat` runs the tuning on its weights; one that finds
+  neither trains both. An entry that cannot be read is trained again and replaced. Its
+  `int4.cache` in `convert.json` says which was read, and names a folder it could not write;
+  the next convert then does again what that folder would have spared it. A Hub id is not cached. Delete both folders of a key
+  (or `stt-int4/`) to train from the start; deleting `<key>` alone keeps QAT's weights.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the

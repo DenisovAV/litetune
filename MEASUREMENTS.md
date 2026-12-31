@@ -7069,7 +7069,7 @@ is the tuned WER minus the base's, with the same paired interval.
 
 ### The Whisper files
 
-At `b5bd5e75` (litetune 0.13.3) `convert litertlm` wrote one bare two-signature `model.tflite`
+At `b5bd5e75`, with the recipes litetune 0.13.3 shipped, `convert litertlm` wrote one bare two-signature `model.tflite`
 per precision, `encode` and `decode` as flutter_edge_ai_speech's Whisper profile calls them, the
 graph `convert tflite` writes now and the `.litertlm` holds; `convert onnx` wrote onnxruntime-genai
 folders for the CPU, CUDA and WebGPU in each precision.
@@ -7144,7 +7144,7 @@ not.
 The `cuda-*` folders, verified on the NVIDIA L4 under Linux at `c6641a9a`: onnxruntime-genai-cuda
 0.20.0 with onnxruntime-gpu 1.32.0 and the CUDA 13 libraries from PyPI that `envs` pins, `verify
 --backend gpu`. The folders were built again on that machine by `convert onnx` at the same commit,
-so each run checked that its folder came from the reference it was scored against ("reference
+with the recipes litetune 0.13.3 shipped, so each run checked that its folder came from the reference it was scored against ("reference
 is the file's source", passed in all twelve). The reference is decoded on the CPU at float32 here
 as on the CPU machine, and its word error rate is the CPU table's to every digit printed. The
 `cuda-int8` and `cuda-int4` folders are the builder's GPU quantizations, smaller than the `cpu-`
