@@ -501,6 +501,18 @@ def _clip_groups(clips: Sequence[stt_dataset.Clip]) -> list[list[int]]:
     return list(groups.values())
 
 
+def with_detected_language(
+    clips: list[stt_dataset.Clip], record: Mapping[str, Any] | None
+) -> list[stt_dataset.Clip]:
+    """The tune's own split's clips, each that names no language given the one tune detected
+    for such rows (its litetune.json's `detected_language`), the prompt tune trained them with.
+    Unchanged where tune recorded none."""
+    detected = ((record or {}).get("detected_language") or {}).get("language")
+    if not isinstance(detected, str):
+        return clips
+    return [c if c.language else dataclasses.replace(c, language=detected) for c in clips]
+
+
 def tuning_clips(
     split_path: Path,
 ) -> tuple[list[stt_dataset.Clip], list[stt_dataset.Clip], list[stt_dataset.Clip]]:
@@ -2142,6 +2154,10 @@ def _run(
                 digest = stt_dataset.sha256_file(Path(source))
             except (OSError, SttError) as exc:
                 raise SttConvertError(f"calibration clips from {source}: {exc}") from exc
+            if request.calibration_data is None:
+                calibration, fit, choose = (
+                    with_detected_language(c, record) for c in (calibration, fit, choose)
+                )
             result.calibration = {
                 "split": str(source),
                 "sha256": digest,

@@ -422,6 +422,42 @@ def test_a_split_prepared_again_since_tune_is_not_calibrated_on(toolchain, tmp_p
     assert result.calibration["sha256"] == stt_dataset.sha256_file(split)
 
 
+def _relabelled(model: Path, detected: str | None) -> list[str | None]:
+    """The tune's split with every other training row's language taken away, and its record
+    naming `detected` as the language tune detected for such rows; the split's sha256 kept
+    true. Returns the rows' languages as the split now has them."""
+    record_path = model / stt_dataset.RECORD_NAME
+    record = json.loads(record_path.read_text())
+    split = Path(record["split"]["path"])
+    data = json.loads(split.read_text())
+    for i, row in enumerate(data["train"]):
+        row["language"] = None if i % 2 else "en"
+    split.write_text(json.dumps(data))
+    record["split"]["sha256"] = stt_dataset.sha256_file(split)
+    record["language"] = "en"
+    record["detected_language"] = {"language": detected} if detected else None
+    record_path.write_text(json.dumps(record))
+    return [r["language"] for r in data["train"]]
+
+
+@pytest.mark.parametrize("detected", ["sw", None])
+def test_calibration_clips_with_no_language_take_the_one_tune_detected(
+    toolchain, tmp_path, detected
+):
+    model = _tuned(tmp_path, toolchain)
+    _relabelled(model, detected)
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+        )
+    )
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    spec = toolchain.specs[-1][1]
+    clips = spec["calibration"] + spec["tuning"]["fit"] + spec["tuning"]["choose"]
+    assert {c["language"] for c in clips} == ({"en", "sw"} if detected else {"en", None})
+
+
 def test_calibration_data_that_is_not_a_split_is_refused(toolchain, tmp_path):
     broken = tmp_path / "rows.json"
     broken.write_text("{}")

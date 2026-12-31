@@ -62,6 +62,7 @@ from litetune.stt_litert import (
     tune_record,
     tuning_clips,
     tuning_spec,
+    with_detected_language,
 )
 from litetune.stt_onnx_graph import ATTENTION_TOLERANCE, GRAPH_FILLED, GRAPH_SOURCE
 from litetune.tune import _tail
@@ -503,6 +504,9 @@ def _run(
                 digest = stt_dataset.sha256_file(split)
             except (OSError, SttError) as exc:
                 raise SttError(f"calibration clips from {recorded}: {exc}") from exc
+            calibration, fit, choose = (
+                with_detected_language(c, record) for c in (calibration, fit, choose)
+            )
             result.calibration = {
                 "split": recorded,
                 "sha256": digest,

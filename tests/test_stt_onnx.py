@@ -261,6 +261,19 @@ def test_a_split_prepared_again_since_tune_is_not_calibrated_on(toolchain, tmp_p
         _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
 
 
+def test_calibration_clips_with_no_language_take_the_one_tune_detected(toolchain, tmp_path):
+    from test_stt_litert import _relabelled
+
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    _relabelled(tmp_path / "tune", "sw")
+    toolchain.answer = built()
+    result = _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+    assert result.outcome is Outcome.PASSED, result.as_dict()
+    spec = toolchain.specs[-1][1]
+    assert {c["language"] for c in spec["calibration"]} == {"en", "sw"}
+
+
 def test_every_folder_reports_its_table_shared(toolchain, tmp_path):
     toolchain.answer = built()
     result = _cpu(tmp_path)
