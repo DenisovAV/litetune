@@ -465,9 +465,11 @@ What each stage does differently for a decision:
   and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`). The control text a state, the
   question or an option may not hold is listed, in order, in
-  `tests/fixtures/decision-control-text-v1.json`; a split, a checkpoint or a
-  bundle whose decision holds one is refused by every stage, so rewrite that
-  state, question or option, then `prepare` and `tune` again.
+  `tests/fixtures/decision-control-text-v1.json`. `prepare`, `tune`, `verify`,
+  `convert` and `bundle` each refuse a decision that holds one, and a state that
+  holds one among the rows that stage reads: `tune` and `verify` read the
+  split's rows, and `convert` the rows it compares or calibrates on. Rewrite
+  that state, question or option, then `prepare` and `tune` again.
 - **tune** checks every row against `decision.json` and records the decision
   beside the checkpoint, where the later stages read it.
 - **convert litertlm** names `--prefill_lengths=128`, the exporter's own default, so a

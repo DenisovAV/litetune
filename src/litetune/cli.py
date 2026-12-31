@@ -122,6 +122,7 @@ from litetune.export import (
     SizeComparison,
     default_export_timeout_s,
     describe_gpu_activation,
+    recorded_decision,
     run_export,
 )
 from litetune.llm_npu import (
@@ -2994,6 +2995,9 @@ def _convert_lora(args: argparse.Namespace) -> int:
             "LiteRT-LM's CPU (verify refuses a LoRA file on the GPU, where session-level LoRA "
             "is unmeasured)"
         )
+    # The recorded decision is checked as a plain convert checks it, before either
+    # LoRA exporter provisions anything or runs a script.
+    recorded_decision(args.model)
     events = _stream()
     if args.for_base is not None:
         if args.lora_slots is not None or args.recipe:

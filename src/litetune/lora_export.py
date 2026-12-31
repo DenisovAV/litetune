@@ -2656,6 +2656,11 @@ def bundle_adapter(
         not is_decision and isinstance(harness, dict) and harness.get("prompt_mode") is not None
     )
     problems = []
+    # Present and not an object: neither a decision manifest nor a generative one.
+    if decision_entry is not None and not isinstance(decision_entry, dict):
+        problems.append(
+            f"the verify manifest's decision is a {type(decision_entry).__name__}, not an object"
+        )
     if status not in {s.value for s in Status}:
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"

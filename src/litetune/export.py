@@ -672,7 +672,7 @@ class ExportRequest:
         # default named explicitly unless the caller set the flag. An unreadable
         # record is not read as "no decision": the
         # plan reports it through the base-model identity, as for any record.
-        decision = _recorded_decision(self.model)
+        decision = recorded_decision(self.model)
         prefill_source: str | None = None
         if decision is not None:
             # Read by Fire's rules, as the plan reads them: a bare
@@ -1453,11 +1453,13 @@ def _recorded_tool_template(model: str) -> str | None:
     return str(Path(models.packaged_template(rules.tool_path_template)).absolute())
 
 
-def _recorded_decision(model: str) -> dict[str, Any] | None:
+def recorded_decision(model: str) -> dict[str, Any] | None:
     """The checkpoint's training record, when it records a decision; `None` otherwise.
 
     The decision is parsed as `verify` parses it, so a checkpoint `verify` would
-    refuse is refused here, before anything is exported.
+    refuse is refused here, before anything is exported: `ExportRequest` calls it,
+    and so does `convert litertlm --lora-slots`/`--for-base` before either LoRA
+    exporter runs. Raises `models.FlagRefused`.
     """
     from litetune.decisions import DecisionError, decision_from
 

@@ -725,6 +725,20 @@ def generative(manifest: dict[str, Any], declarations: str | None = None) -> dic
     return out
 
 
+@pytest.mark.parametrize("entry", [["invalid"], "invalid", 0])
+@pytest.mark.parametrize("as_generation", [False, True])
+def test_a_decision_entry_that_is_not_an_object_is_refused(tmp_path, entry, as_generation):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    if as_generation:
+        manifest = generative(manifest)
+    manifest["decision"] = entry
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "the verify manifest's decision is a" in refused(result, out)
+
+
 @pytest.mark.parametrize("status", ["passed", "inconclusive", "failed_gate"])
 def test_a_generative_manifest_writes_how_verify_generated(tmp_path, status):
     lora_file, base_artifact, manifest = measured(tmp_path, status)

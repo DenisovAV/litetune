@@ -505,8 +505,10 @@ def decision_rows_problem(model: str, source: CalibrationSource) -> str | None:
     """Why the rows of `source` cannot calibrate the decision checkpoint at `model`, or None.
 
     A row whose prompt ends with the recorded decision's question and options is checked as
-    `tune` checks it (`decisions.rendered_state_problem`); any other row, and every row of a
-    checkpoint that records no decision, is taken as it is."""
+    `tune` checks it (`decisions.rendered_state_problem`). The split `tune` recorded
+    (`FROM_TUNE`) is the one it trained the decision on, so there every row is checked; in
+    rows given by `--calibration-data` any other row is taken as it is, as is every row of a
+    checkpoint that records no decision."""
     from litetune.decisions import DecisionError, decision_from, rendered_state_problem
 
     if source.path is None or not source.path.is_file():
@@ -532,7 +534,9 @@ def decision_rows_problem(model: str, source: CalibrationSource) -> str | None:
         except ValueError:
             continue
         prompt = row.get("prompt") if isinstance(row, dict) else None
-        if not isinstance(prompt, str) or not prompt.endswith(suffix):
+        if not isinstance(prompt, str):
+            continue
+        if source.origin != FROM_TUNE and not prompt.endswith(suffix):
             continue
         problem = rendered_state_problem(prompt, decision)
         if problem is not None:

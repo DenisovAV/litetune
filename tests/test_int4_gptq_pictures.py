@@ -953,21 +953,54 @@ def test_a_text_checkpoint_is_not_calibrated_on_rows_with_a_video(tmp_path, base
     assert not (tmp_path / "work").exists()
 
 
-@pytest.mark.parametrize(("state", "refused"), [("x<|eot_id|>", True), ("a state", False)])
-def test_a_decision_checkpoint_is_not_calibrated_on_a_state_tune_would_refuse(
-    tmp_path, state, refused
-):
+def _record_decision(model):
+    """Records a decision in `model`'s litetune.json, as `tune` writes it; returns it."""
     from litetune.decisions import decision_from
 
-    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
     decision = decision_from({"question": "Which?", "options": [{"id": "a"}, {"id": "b"}]}, "q")
     sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
     sidecar |= {"decision": decision.as_dict(), "decision_sha256": decision.digest()}
     (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
-    data = tmp_path / "rows.jsonl"
+    return decision
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_the_recorded_split_of_a_decision_checkpoint_holds_only_decision_prompts(tmp_path, damaged):
+    model, split = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    decision = _record_decision(model)
+    second = decision.render("x<|eot_id|>") + "\n" if damaged else decision.render("another")
     rows = [
-        {"prompt": "plain text", "completion": "c"},
+        {"prompt": decision.render("a fine state"), "completion": "a"},
+        {"prompt": second, "completion": "a"},
+    ]
+    split.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    discovered = int4_gptq.calibration_source(str(model), None)
+    assert discovered.origin == int4_gptq.FROM_TUNE
+    problem = int4_gptq.decision_rows_problem(str(model), discovered)
+    if damaged:
+        assert problem is not None
+        assert "line 2: the prompt is not a state rendered with the decision" in problem
+        assert _run(tmp_path, model).unfinished
+    else:
+        assert problem is None
+    # Given by --calibration-data, the same file keeps today's reading: a row that does not
+    # end with the decision is taken as it is.
+    given = int4_gptq.calibration_source(str(model), split)
+    assert int4_gptq.decision_rows_problem(str(model), given) is None
+
+
+@pytest.mark.parametrize(("state", "refused"), [("x<|eot_id|>", True), ("a state", False)])
+def test_a_decision_checkpoint_is_not_calibrated_on_a_state_tune_would_refuse(
+    tmp_path, state, refused
+):
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    decision = _record_decision(model)
+    data = tmp_path / "rows.jsonl"
+    # The row in question second, after a valid one: a reader that stops early misses it.
+    rows = [
+        {"prompt": decision.render("a fine state"), "completion": "a"},
         {"prompt": decision.render(state), "completion": "a"},
+        {"prompt": "plain text", "completion": "c"},
     ]
     data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     source = int4_gptq.CalibrationSource(data, "data", "the rows")

@@ -1693,3 +1693,51 @@ def test_lora_slots_given_a_tuned_checkpoint_is_refused_naming_its_base(tmp_path
     err = capsys.readouterr().err
     assert "litetune convert did not run" in err
     assert "export it from google/gemma-3-270m-it" in err
+
+
+_LORA_DECISION = {"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}
+
+
+@pytest.mark.parametrize(
+    ("decision", "digest", "said"),
+    [
+        ({**_LORA_DECISION, "question": "Which <img>?"}, None, "contains '<img>'"),
+        (_LORA_DECISION, "sha256:" + "0" * 64, "digest is not its own"),
+        (["a"], None, "expected an object with a 'question'"),
+    ],
+)
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--lora-slots", "0", "--recipe", "dynamic_wi8_afp32"],
+        ["--for-base", "base.litertlm"],
+    ],
+)
+def test_a_lora_convert_refuses_a_recorded_decision_before_any_exporter(
+    tmp_path, capsys, monkeypatch, flags, decision, digest, said
+):
+    import litetune.cli as cli_module
+    from litetune.decisions import decision_from
+
+    def must_not_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("an exporter ran")
+
+    monkeypatch.setattr(cli_module, "export_lora_base", must_not_run)
+    monkeypatch.setattr(cli_module, "convert_adapter", must_not_run)
+    monkeypatch.setattr(envs, "provision", must_not_run, raising=False)
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    # The digest of the clean decision: the first case is refused before its digest is read.
+    record = {
+        "base_model": "google/gemma-3-270m-it",
+        "decision": decision,
+        "decision_sha256": digest or decision_from(_LORA_DECISION, "q").digest(),
+    }
+    (model / "litetune.json").write_text(json.dumps(record), encoding="utf-8")
+
+    code = main(
+        ["convert", "litertlm", "--model", str(model), *flags, "--output-dir", str(tmp_path / "o")]
+    )
+
+    assert code == 4
+    assert said in capsys.readouterr().err
