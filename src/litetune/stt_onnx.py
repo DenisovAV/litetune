@@ -204,6 +204,10 @@ _ONNX_SOURCE: Final = (
 import json, os, subprocess, sys, time
 from pathlib import Path
 
+# gptq_core.py is staged beside the script; Python puts the script's folder on the path only
+# without PYTHONSAFEPATH, so it is put there here, as the LiteRT export script does.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 NEG = -1e9
 WINDOW = @WINDOW@
 SAMPLE_RATE = @SAMPLE_RATE@

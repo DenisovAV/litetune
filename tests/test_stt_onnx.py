@@ -743,3 +743,31 @@ def test_a_cpu_folder_that_keeps_float32_tensors_is_not_kept(toolchain, tmp_path
     check = _check(result, stt_onnx.STORAGE_CHECK.format(variant="cpu-int4"))
     assert check.outcome is Outcome.FAILED and said in check.detail
     assert not (tmp_path / "onnx" / "cpu-int4").exists()
+
+
+@pytest.mark.parametrize("script", ["onnx", "litert"])
+def test_the_scripts_import_the_staged_gptq_core_under_pythonsafepath(tmp_path, script):
+    import os
+    import subprocess
+    import sys
+
+    from litetune import int4_gptq
+
+    source = stt_onnx._ONNX_SCRIPT if script == "onnx" else stt_litert._EXPORT_SCRIPT
+    head = source.split("\nNEG = ")[0] if script == "onnx" else source.split("\nREFUSED_EXIT = ")[0]
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / int4_gptq.CORE_FILE.name).write_bytes(int4_gptq.CORE_FILE.read_bytes())
+    (staged / "script.py").write_text(head + "\nimport gptq_core\nprint(gptq_core.__file__)\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    out = subprocess.run(
+        [sys.executable, str(staged / "script.py")],
+        cwd=elsewhere,
+        env={"PYTHONSAFEPATH": "1", "PATH": os.environ.get("PATH", "")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.strip()) == (staged / "gptq_core.py").resolve()
