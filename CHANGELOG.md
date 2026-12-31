@@ -4,6 +4,14 @@ Newest first. Full notes for each release are on
 [GitHub](https://github.com/DenisovAV/litetune/releases).
 
 ## Unreleased
+- Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
+- `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).
+- Convert a Whisper's int4 again: every linear layer is int4 in blocks of 32, the embedding table and output projection one int8 per-channel tensor, the convolutions, position tables, norms and biases float, in `.litertlm`, `.tflite` and ONNX alike (#264).
+- A Whisper's int4 is trained through the grid the file stores, the encoder starting from GPTQ, then its scales tuned, on the device `tune` would take, `LITETUNE_DEVICE` included; a later convert of a local checkpoint with the same clips, settings and litetune version reads the trained weights from `LITETUNE_CACHE_DIR` (#264).
+- A Whisper's fp16 file keeps its embedding table float32, one buffer with the output projection, unless that makes it larger than the fp32 file (#264).
+- A Whisper's ONNX folders hold the token table once, read by the lookup and the output projection; their int8 encoders hold the attention weight at int8, and CPU int8 folders their other large float tensors at float16 (#264).
+- Convert a Whisper's ONNX folders again to gate them with `--max-conversion-cost`: `verify` checks every file of one against the sha256 `convert onnx` now records, and measures a Whisper folder litetune 0.13.3 wrote from its `model.tflite` (#264).
+- `verify` of an untuned Whisper such as `openai/whisper-small` decodes each row in its own language, where it decoded every row in English (#264).
 - Container steps and their image builds go to the Docker endpoint litetune checked as a local socket and its own builder, whatever DOCKER_CONTEXT, DOCKER_HOST or BUILDX_BUILDER say later (#TBD).
 - On a Mac, `verify` ends `unmeasured` with its offline result when Docker cannot run the closed loop's containers before the first episode (#TBD).
 - litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#TBD).

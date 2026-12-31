@@ -15,8 +15,8 @@ import '../../theme/brand.dart';
 ///   files on one base* (the backport, the Dart program and the phone);
 ///   flutter_edge_ai's README (2.8.0) for its `.litertlm` engine,
 ///   flutter_edge_ai_litertlm, and web as a preview; docs/formats.md, *A
-///   Whisper*, for flutter_edge_ai_speech, whose Whisper profile runs a
-///   Whisper's LiteRT file;
+///   Whisper*, for flutter_edge_ai_speech, whose Whisper profile calls the
+///   two signatures of a Whisper's LiteRT graph;
 /// - the Python package: Google's Python guide (`litert-lm-api`, the four
 ///   operating systems) and `envs.RUNTIME`, the wheel verify runs;
 /// - the C API: the v0.20.1 release's `litert_lm_c_api-1.1.0.zip` (libraries
@@ -71,7 +71,7 @@ class WhereToRun extends StatelessComponent {
               'through LiteRT-LM on five native platforms, and an ONNX folder '
               'through ONNX Runtime GenAI on the CPU. Its speech package\'s '
               "Whisper profile calls the two signatures a Whisper's LiteRT "
-              'file has.',
+              'graph has.',
           links: [
             ('flutter_edge_ai', flutterEdgeAiUrl),
             ('ONNX engine', 'https://pub.dev/packages/flutter_edge_ai_onnx'),

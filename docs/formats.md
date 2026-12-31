@@ -16,7 +16,8 @@ In reading order:
   and bge-small-en-v1.5 exported from its checkpoint as a `.litertlm` or an ONNX graph;
 - `towers`, which drops Gemma 4's vision and audio towers from a bundle or adds
   them;
-- a speech-to-text model: a Whisper as one two-signature LiteRT file per precision, or as one
+- a speech-to-text model: a Whisper as one `.litertlm` per precision, holding a two-signature
+  LiteRT graph, as that graph alone, a bare `.tflite` per precision, or as one
   onnxruntime-genai folder per provider and precision;
 - a robot policy: SmolVLA as one LiteRT file per recipe for LiteRT's CompiledModel, or as
   one ONNX graph per recipe; GR00T N1.7 as four LiteRT graphs, or five ONNX graphs, per recipe;
@@ -1430,22 +1431,45 @@ audio turn and its text answers did not change; a turn carrying both was
 answered for the image alone, as Google's own bundles answer it through the same
 runtime ([MEASUREMENTS.md](../MEASUREMENTS.md#towers-grafted-into-an-sm8850-npu-bundle)).
 
-## A Whisper: `convert litertlm` and `convert onnx`
+## A Whisper: `convert litertlm`, `convert tflite` and `convert onnx`
 
-A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with the same two
+A Whisper ([Speech to text](tasks.md#speech-to-text-a-whisper)) converts with all three
 subcommands; `--model` being a Whisper (a folder `tune` wrote, a Whisper checkpoint folder, or
 `openai/whisper-tiny`, `-base` or `-small`) is what selects this path.
 
 ```bash
 litetune convert litertlm --model tuned --output-dir conv     # fp32, fp16, int8, int4
+litetune convert tflite --model tuned --output-dir bare       # the same four, bare .tflite
 litetune convert onnx --model tuned --output-dir onnx         # cpu, cuda, webgpu × the same four
 ```
 
-**LiteRT.** Each precision becomes `conv/<precision>/`: `model.tflite` beside the checkpoint's
+**LiteRT.** Each precision becomes `conv/<precision>/`: `model.litertlm` beside the checkpoint's
 tokenizer and processor files, the folder
-[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The file
-has the layout of Google's `litert-community/whisper-*` files, which the app's Whisper profile
-runs: one stateless graph with two signatures,
+[`flutter_edge_ai_speech`](https://pub.dev/packages/flutter_edge_ai_speech) is given. The
+container holds three sections: the graph (`TFLiteModel`, type `tf_lite_encoder_decoder`, its
+weights in it) and its speech-to-text metadata (`asr_model_type` Whisper and
+`decode_stop_token_id`, the tokenizer's `<|endoftext|>`), the two the app's Whisper container
+check reads, and the checkpoint's `tokenizer.json`. The language is the app's to choose and is not written in the
+file. `convert` reads each container back and requires exactly what it wrote, within what the app
+accepts: the `LITERTLM` preamble at version 1, those sections and fields and no others, every
+section inside the file, a graph with no NPU stamp that is the graph it exported byte for byte,
+and the tokenizer to be the checkpoint's
+(`stt litertlm container <precision>` in `convert.json`); `verify` copies the graph out of the
+container, as the app does, and runs it.
+
+**A bare `.tflite`.** `convert tflite` runs the same export and writes each precision as
+`bare/<precision>/model.tflite` beside the same tokenizer and processor files: the graph
+`convert litertlm` packs into its container, made by the same export from the same trained int4
+weights, for an app that loads a `.tflite` with LiteRT's CompiledModel. `convert` reads each file
+back and requires it to be the file the export wrote byte for byte, as it requires of the
+container's graph section, with no NPU stamp (`stt tflite graph <precision>` in `convert.json`,
+whose `format` is `tflite`); `verify --model bare/<precision>` (or its `model.tflite`) runs it as it is, with
+the same checks and the same report, which names the format. Everything below holds for both
+LiteRT formats.
+
+The graph has the layout of Google's
+`litert-community/whisper-*` files, which the app's Whisper profile runs: one stateless graph
+with two signatures,
 `encode(args_0 f32[1, 80, 3000]) -> output_0 f32[1, 1500, d]` and
 `decode(args_0 f32[1, 1500, d], args_1 i32[1, 128], args_2 f32[1, 1, 128, 128]) -> output_0 f32[1, 128, vocab]`,
 the decoder taking the caller's additive mask. Before export the encoder and decoder are checked
@@ -1456,23 +1480,82 @@ each precision stores (`convert.json` names it under `storage`):
 | Precision | Weights | Why |
 |---|---|---|
 | `fp32` | float32 | the export as it is |
-| `fp16` | fp16 weights, int8 embedding table | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
+| `fp16` | fp16 weights, float32 embedding table; int8 where a float32 one makes the file larger than the fp32 file | LiteRT's Metal GPU delegate does not accept a float16 embedding table |
 | `int8` | int8 weights, activations quantized at run time (`dynamic_wi8_afp32`) | the weight-only int8 file is refused by the Metal GPU delegate |
-| `int4` | int4 weights in blocks of 32 by GPTQ, int8 embedding table | GPTQ's weights, checked value for value in the file |
+| `int4` | the fully connected weights int4 in blocks of 32; the embedding table int8 with one scale per row, one tensor with the output projection; the convolutions, position tables, norms and biases float32 | trained on its grid (QAT), then tuned, checked value for value in the file; one int8 copy of the table serves the lookup and the projection |
 
-int4's GPTQ statistics come from 128 training clips of the split `tune` recorded, or
-`--calibration-data`; each LayerNorm's scale and shift is moved into the weights it feeds
-first, so the converter cannot take GPTQ's weights off the int4 grid. Without calibration clips
-the weights are rounded to nearest on the same grid, and the check says so. The export runs in
+int4 is trained on its grid (quantization-aware training) on the training clips of the split
+`tune` recorded, or `--calibration-data`: 96 clips choose the step, whole sentence groups, so
+no sentence read in them is trained on, and up to 3,000 of the rest train. Every fully
+connected weight, the encoder's and the decoder's, the output projection, which is the embedding
+table, among them, and their biases train as float weights seen through the grid the file holds
+them on (int4 in blocks of 32, each block's scale its largest value over 7 as the file stores
+it; int8 with one scale per row, its largest value over 127, for the output projection) and with
+each of their inputs rounded to int8 as the runtime's dynamic kernels round it, toward the float model's
+next-token distributions (KL, plus 0.2 times the transcript's cross-entropy), Adam at 1e-5 for the
+decoder and three times that for the encoder, 8 clips a step. The encoder's int4 weights start
+from GPTQ's integers on the inputs the float encoder gives them on 128 training clips, the rest
+from the nearest ones. The float model's encoder states are computed once per clip; the trained
+encoder runs on every step. Every 100 steps the KL on the 96 clips is measured, and once more
+after the last step; the weights kept are those of the lowest, the untrained ones included, and
+training stops after five measurements without a lower one, after 2000 steps, or after 14 passes
+over the clips. Each
+LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
+take the trained weights off the grid. Then the tuning trains one gain on every block's or
+output projection row's scale and those layers' biases, on up to 768 of the training clips: its
+steps run on the float32 products of scale and gain, and each check measures the KL on the same
+96 with the scales stored as the file stores them, moving one integer of a block to ±1 where that
+rounding leaves the block one the file would not give back exactly. It is kept only where it
+brings that KL at least 10% nearer. The KL `convert.json` records for the weights kept is that
+of the grid the LiteRT file holds; an ONNX folder whose output projection keeps its row scales at
+float16 rounds them once more, and its int4 check says how far that moves the projection. Both run on a
+CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise, as `tune` chooses:
+`LITETUNE_DEVICE=cpu` puts them on the CPU, and on a Mac they run with `tune`'s MPS memory
+limits ([Which device each stage uses](reference.md#which-device-each-stage-uses)). `convert.json` records them
+under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
+with the reason for one that left the weights as they were (too few clips, no lower KL, too
+small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and
+the check says so. A local checkpoint is trained once for every format: the trained integers,
+scales and biases go to `stt-int4/` under `LITETUNE_CACHE_DIR`, keyed by the checkpoint, the
+clips and the settings, and a later `convert litertlm`, `convert tflite` or `convert onnx` of it
+with the same key reads them, trains nothing, and its int4 check says so
+([Where litetune keeps things](reference.md#where-litetune-keeps-things) names both folders a key keeps). The export runs in
 the `export` environment (litert-torch 0.11.1 with torch 2.14.1, litert-quantizer 0.12.0,
 ai-edge-litert 2.4.1). It reads `--recipe`, `--output-dir`, `--calibration-data`, `--timeout-s`
-and `--no-provision`; every other `convert litertlm` flag is refused by name.
+and `--no-provision`; every other `convert litertlm` or `convert tflite` flag is refused by name.
 
 **ONNX.** Each provider and precision becomes `onnx/<provider>-<precision>/`, onnxruntime-genai
 0.20.0's own Whisper build: `encoder.onnx`, a decoder with its key-value cache,
 `genai_config.json`, the audio front end's `audio_processor_config.json` and the tokenizer. An
 app hands the folder to `og.Model`, gives the runtime's processor the clip and the prompt, and
-decodes with the app's policy. int4 is the builder's block-32 int4 (`k_quant_last`). Every CPU
+decodes with the app's policy. The builder writes the token table twice, for the embedding
+lookup and for the output projection (`lm_head`); `convert` checks that the two are one matrix,
+makes the lookup read the projection's weight (a float `MatMul`'s through a `Gather`, a quantized
+one's blocks through a `GatherBlockQuantized` at the projection's bits) and removes the table.
+An int4 folder holds every fully connected weight of its encoder and decoder at int4, over the
+builder's own int4 build (`k_quant`, which puts every `MatMul` at 4 bits, the output projection
+included): as 4-bit `MatMulNBits` in blocks of 32, and the encoder's packed query, key and value
+weight, which the builder writes at float, as an INT4 `DequantizeLinear` in blocks of 32 along
+its input axis. The output projection, which is the embedding table, is an 8-bit `MatMulNBits`
+with one block and one scale per row, and the lookup reads those bytes, so the table is one int8
+tensor. The two convolutions, the position tables, the norms and the biases stay float. With a split recorded
+by `tune`, these are the weights QAT and the tuning made (above), the LiteRT int4 file's when
+a LiteRT convert ran first on the same checkpoint and clips, with their biases, and the LayerNorms
+moved into them are set to identity; the int4 check reads every written weight back from the
+saved graph and requires it to be what was written. A graph whose scales are float16 stores the
+output projection's row scales rounded to float16, so there it differs from the trained int8 grid
+the LiteRT file holds; `convert.json` records by how much (`head_storage_max_abs`), and the
+check's caveat names it. Without a split, the `MatMulNBits` are the
+builder's own rounding, the attention weights are rounded to nearest, each block's scale its
+largest value over 7, and the output projection is the embedding table rounded to nearest on its
+int8 grid, each row's scale its largest value over 127; the record says so. `convert.json`
+records each folder's rewrite under `graphs`, what every weight of an int4 folder's saved
+graphs is under `int4_weights`, and the tuning under `int4`; a folder whose record shows a
+weight held otherwise than this is not kept. In every int8 folder the encoder's packed attention weight
+is stored int8 in blocks of 32 behind a `DequantizeLinear` (`encoder_attention`); in a CPU int8
+or int4 folder, which the builder computes at float32, every other float tensor of at least
+1,024 values that no quantized op reads is stored at float16 behind a `Cast` back to float32
+(`float16_storage`). Every CPU
 folder decodes one training clip in onnxruntime-genai during `convert` (one second of silence
 when `tune` recorded no split), and the fp32 one must
 give the checkpoint's own tokens; a CUDA or WebGPU folder is run by `verify` where that provider

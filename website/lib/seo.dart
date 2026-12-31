@@ -147,7 +147,7 @@ const String kRobotsTitle =
     'Robot policies (VLA) for LiteRT and ONNX — litetune';
 
 const String kSpeechTitle =
-    'Whisper speech to text for LiteRT and ONNX — litetune';
+    'Whisper speech to text for LiteRT-LM and ONNX — litetune';
 
 /// The families on the cards, in card order: each card's name without its
 /// size and variant -- `Gemma 3 270M` and `Gemma 3 1B` are `Gemma 3`.
@@ -215,13 +215,13 @@ const String kRobotsDescription =
     'SmolVLA, GR00T N1.7 and π0.5 robot policies, converted to LiteRT and ONNX, '
     'checked against the float policy offline and by task success in LIBERO.';
 
-/// Whisper tiny, base and small tuned with LoRA, converted to LiteRT and to
-/// ONNX and checked against the tuned checkpoint on word error rate
-/// (docs/tasks.md, *Speech to text: a Whisper*; `SpeechModels`).
+/// Whisper tiny, base and small tuned with LoRA, converted to a .litertlm, to
+/// a bare .tflite and to ONNX and checked against the tuned checkpoint on word
+/// error rate (docs/tasks.md, *Speech to text: a Whisper*; `SpeechModels`).
 const String kSpeechDescription =
-    'Whisper tiny, base and small fine-tuned on speech with LoRA, converted '
-    'to LiteRT and ONNX, and checked against the tuned model on word error '
-    'rate.';
+    'Whisper tiny, base and small tuned on speech with LoRA, converted to '
+    '.litertlm, .tflite and ONNX, and checked against the tuned model on word '
+    'error rate.';
 
 /// A model page's `<h1>`, and its title before the site's name: the model,
 /// what litetune does to it, the formats it converts it to ([ModelFormat],
@@ -359,8 +359,8 @@ const Map<String, String> kDocsDescriptions = {
       'robot actions.',
   'formats':
       'The .litertlm file and its precisions, the bundle step, ONNX folders, '
-      'LoRA files, NPU targets, Gemma 4 towers, and LiteRT and ONNX for '
-      'Whisper and VLAs.',
+      'LoRA files, NPU targets, Gemma 4 towers, Whisper, and LiteRT and ONNX '
+      'for VLAs.',
   'apps':
       'Which runtimes and apps load what litetune converts, what the app sets '
       'up, holding a reply to a schema, and serving a tool-calling model.',

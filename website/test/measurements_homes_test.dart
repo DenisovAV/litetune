@@ -13,6 +13,7 @@ import 'package:litetune_website/models/embedding_models.dart';
 import 'package:litetune_website/models/llm_models.dart';
 import 'package:litetune_website/models/measured_cards.dart';
 import 'package:litetune_website/models/model_intros.dart';
+import 'package:litetune_website/models/models_page.dart';
 import 'package:litetune_website/models/model_page.dart';
 import 'package:litetune_website/project.dart';
 import 'package:litetune_website/models/speech_models.dart';
@@ -247,7 +248,10 @@ void main() {
             contains('litetune tune --model'),
             reason: entry.run.name,
           );
+          // A Whisper's .litertlm is speech to text, which tune takes with
+          // LoRA alone (`stt_tune.OTHER_FLAGS` refuses --quantized-base).
           if (entry.run.output == ModelOutput.text &&
+              entry.tab != ModelsTab.speech &&
               entry.run.formats.contains(ModelFormat.litertLm)) {
             expect(html, contains(entry.run.hubId), reason: entry.run.name);
             expect(html, contains('QLoRA'), reason: entry.run.name);

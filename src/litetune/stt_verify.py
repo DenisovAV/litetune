@@ -11,9 +11,12 @@ cap, the same suppression, greedy. The reference is transformers'
 the candidate is the file as its runtime runs it:
 
 - a LiteRT folder: ai-edge-litert's `CompiledModel` on exactly the accelerator `--backend`
-  names, no CPU fallback; the decoder recomputes all 128 positions at each step with the app's
-  mask, as the app does. The mel is transformers' feature extractor's, the app's front end
-  (flutter_edge_ai_speech computes the same log-mel).
+  names, no CPU fallback, running the graph section of a `convert litertlm` folder's
+  `model.litertlm` (the container read back and judged as `convert` judges it) or a `convert
+  tflite` folder's `model.tflite` as it is (read back and judged by `stt_litert._graph_check`);
+  the decoder recomputes all 128 positions at each step with the app's mask, as the app does.
+  The mel is transformers' feature extractor's, the app's front end (flutter_edge_ai_speech
+  computes the same log-mel).
 - an ONNX folder: onnxruntime-genai on the provider the folder was built for, with the
   runtime's own audio processor, what an onnxruntime-genai user runs.
 
@@ -38,12 +41,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from litetune import envs, onnx_verify, stt_dataset
+from litetune import envs, onnx_verify, stt_dataset, verify_rows
 from litetune.checks import Check, Outcome
 from litetune.events import EventStream
 from litetune.metrics import COST_RESOLVED
 from litetune.stt_dataset import SttError
-from litetune.stt_litert import _filled, environment_check, tune_record
+from litetune.stt_litert import (
+    CONTAINER_SOURCE,
+    FILE_NAME,
+    FILE_NAMES,
+    GRAPH_NAME,
+    _container_check,
+    _filled,
+    _graph_check,
+    environment_check,
+    tune_record,
+)
 from litetune.tune import _tail
 from litetune.vla_litert import EMBEDDING_TABLES_SOURCE
 
@@ -169,6 +182,7 @@ def decode_loop(np, logits_of, ids):
 _LITERT_SOURCE: Final = (
     _COMMON
     + EMBEDDING_TABLES_SOURCE
+    + CONTAINER_SOURCE
     + r"""
 
 def main():
@@ -180,6 +194,18 @@ def main():
     from ai_edge_litert.options import CpuOptions, GpuOptions, Options
 
     out = {"stage": "load", "rows": {}}
+    if spec.get("container"):
+        # The container read back, and its graph section copied out to run, as the app does.
+        tokenizer_json = os.path.join(spec["folder"], "tokenizer.json")
+        # One read of the file gives the digest and the graph that runs.
+        spec["file"] = os.path.join(os.path.dirname(spec["result_out"]), "graph.tflite")
+        out["container"] = read_container(spec["container"], None, tokenizer_json, spec["file"])
+        out["container"]["stop_token_id"] = stop_token_of(tokenizer_json)
+    else:
+        # A bare .tflite: the folder's file is the graph that runs, read back as it is.
+        spec["file"] = spec["graph"]
+        out["graph"] = read_graph(spec["file"])
+    write(spec["result_out"], out)
     accelerator = spec["backend"]
     chosen = {"cpu": HardwareAccelerator.CPU, "gpu": HardwareAccelerator.GPU}[accelerator]
     sharing = gpu_sharing(spec["file"], accelerator == "gpu")
@@ -228,7 +254,8 @@ def main():
             m[:, n:] = NEG
             return run("decode", {"args_0": hidden, "args_1": x, "args_2": m[None, None]})[0, n - 1]
 
-        gen, capped = decode_loop(np, logits_of, ids)
+        own = {**ids, "prompt": clip.get("prompt", ids["prompt"])}
+        gen, capped = decode_loop(np, logits_of, own)
         out["rows"][clip["id"]] = {"ids": gen, "capped": capped, "s": time.time() - started}
         if len(out["rows"]) % 25 == 0:
             write(spec["result_out"], out)
@@ -282,11 +309,13 @@ def main():
     for clip in spec["rows"]:
         started = time.time()
         clip_samples(clip["audio"], clip["sha256"])
-        inputs = processor(prompt_text, audios=og.Audios.open(clip["audio"]))
-        gen = start_generator(og, np, model, inputs["audio_features"].as_numpy(), ids["prompt"],
+        prompt = clip.get("prompt", ids["prompt"])
+        inputs = processor(clip.get("prompt_text", prompt_text),
+                           audios=og.Audios.open(clip["audio"]))
+        gen = start_generator(og, np, model, inputs["audio_features"].as_numpy(), prompt,
                               MAX_TOKENS, chosen)
         got = []
-        while len(ids["prompt"]) + len(got) < MAX_TOKENS:
+        while len(prompt) + len(got) < MAX_TOKENS:
             t = step(np, gen.get_logits(), not got, ids)
             got.append(t)
             if t == ids["end"]:
@@ -346,7 +375,8 @@ def main():
                     state["fed"], state["past"] = len(toks), o.past_key_values
                     return o.logits[0, -1].numpy()
 
-                gen, capped = decode_loop(np, logits_of, ids)
+                gen, capped = decode_loop(
+                    np, logits_of, {**ids, "prompt": clip.get("prompt", ids["prompt"])})
             rows[clip["id"]] = {"ids": gen, "capped": capped, "s": time.time() - started}
         out["sides"][side["name"]] = rows
         write(spec["result_out"], out)
@@ -384,8 +414,8 @@ def _record(folder: Path) -> dict[str, Any]:
         if record is not None:
             return record
     raise SttVerifyError(
-        f"{folder} is not a precision folder of a Whisper conversion (a model.tflite or "
-        "genai_config.json, with the run's convert.json in the folder above)"
+        f"{folder} is not a precision folder of a Whisper conversion (a {FILE_NAME}, "
+        f"{GRAPH_NAME} or genai_config.json, with the run's convert.json in the folder above)"
     )
 
 
@@ -520,13 +550,24 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         return check
 
     events.stage_started("verify", model=str(request.model), reference=request.reference)
+    # Before anything runs: a rows file that exists, or a folder that does not, is refused now
+    # rather than after the measurement, and nothing is ever written over a file.
+    if request.dump_rows is not None:
+        unwritable = verify_rows.destination_refusal(request.dump_rows)
+        if unwritable is not None:
+            manifest["rows_file"] = verify_rows.not_written(request.dump_rows, unwritable)
+            add(Check.failed("request", unwritable))
+            return finish("failed_harness")
     for flag in request.not_applicable:
         limitations.append(f"{flag} does not apply to a Whisper run and was not used")
 
-    folder = Path(request.model)
+    # A precision folder's model.litertlm or model.tflite names the folder, as every other
+    # LiteRT file is given.
+    folder = stt_dataset.stt_litert_folder(request.model) or Path(request.model)
     record = _record(folder)
     fmt = record.get("format")
-    listed = (record.get("files") if fmt == "litertlm" else record.get("folders")) or {}
+    litert = fmt in stt_dataset.LITERT_FORMATS
+    listed = (record.get("files") if litert else record.get("folders")) or {}
     entry = listed.get(folder.name)
     problem = None
     if record.get("outcome") != "passed":
@@ -535,11 +576,47 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
         )
     elif not isinstance(entry, dict):
         problem = f"its convert.json does not list {folder.name!r} among the files it wrote"
-    elif fmt == "litertlm":
-        digest = stt_dataset.sha256_file(folder / "model.tflite")
+    elif litert:
+        name = FILE_NAMES[str(fmt)]
+        digest = stt_dataset.sha256_file(folder / name)
         manifest["candidate_sha256"] = digest
         if entry.get("sha256") != digest:
-            problem = "its model.tflite is not the file convert.json records (sha256 differs)"
+            problem = f"its {name} is not the file convert.json records (sha256 differs)"
+    elif isinstance(entry.get("files"), dict):
+        # Every file the convert wrote, by its sha256; a record from before these were kept
+        # names none, and is read as it was then.
+        on_disk = stt_dataset.folder_digests(folder)
+        manifest["candidate_files"] = len(on_disk)
+        changed = sorted(n for n, d in entry["files"].items() if on_disk.get(n) != d)
+        # A file added beside them is refused when loading the folder could read it
+        # (`read_when_loaded`); a report or Finder's `.DS_Store` is not.
+        added = sorted(
+            n for n in set(on_disk) - set(entry["files"]) if stt_dataset.read_when_loaded(n)
+        )
+        if changed or added:
+            problem = "its files are not the ones convert.json records: " + ", ".join(
+                [
+                    *(f"{n} differs or is gone" for n in changed),
+                    *(f"{n} was not written by it" for n in added),
+                ]
+            )
+    elif request.max_conversion_cost is not None:
+        # Without them the files measured cannot be shown to be the ones converted, and a gate
+        # on their cost is not passed.
+        add(
+            Check.unchecked(
+                TWIN_CHECK,
+                f"--max-conversion-cost needs {folder}'s files shown to be the ones its convert "
+                "wrote; its convert.json records no file digests (a convert from before they "
+                "were kept)",
+            )
+        )
+        return finish("failed_harness")
+    else:
+        limitations.append(
+            f"{folder}'s convert.json records no file digests (a convert from before they were "
+            "kept): the folder is taken as the one it names"
+        )
     if problem is not None:
         add(
             Check.failed(
@@ -623,23 +700,38 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     # -- the candidate ---------------------------------------------------------------------------
     candidate_dir = folder
     ids = {**special_ids(candidate_dir, language)}
-    clip_rows = [
+    clip_rows: list[dict[str, Any]] = [
         {"id": c.id, "audio": str(c.audio), "sha256": c.sha256, "language": c.language or language}
         for c in rows
     ]
     other_language = sorted({c.language for c in rows if c.language and c.language != language})
-    if other_language:
+    # A reference `tune` wrote is decoded in the language it was tuned for, as an app given it
+    # would be. One with no tune record (the Hub's own checkpoint, say) was tuned for no language:
+    # each row is decoded with its own language's prompt, a row without a language with
+    # `language`'s. Which one the conversion's checkpoint was is recorded in its convert.json
+    # ("decode"), so a copy of the reference that left its litetune.json behind decodes the same
+    # way; a record from before it ("decode" absent) is read by the reference given.
+    policy = record.get("decode") or stt_dataset.decode_policy(trecord)
+    manifest["decode"] = policy
+    if policy == stt_dataset.DECODE_PER_ROW:
+        prompts = {lang: special_ids(candidate_dir, lang)["prompt"] for lang in other_language}
+        for row in clip_rows:
+            if row["language"] in prompts:
+                row["prompt"] = prompts[row["language"]]
+        manifest["row_languages"] = sorted({row["language"] for row in clip_rows})
+    elif other_language:
         limitations.append(
             f"held-out rows in {', '.join(other_language)} are decoded with the prompt of "
             f"{language!r}, the language the checkpoint was tuned for, as an app given it would"
         )
-    if fmt == "litertlm":
+    if litert:
         if request.backend not in BACKENDS:
             raise SttVerifyError(f"--backend {request.backend}: a LiteRT file runs on cpu or gpu")
         env = envs.EXPORT
         source = LITERT_SCRIPT
+        # The script reads a "container" and runs its graph section, or runs the "graph".
         spec: dict[str, Any] = {
-            "file": str(folder / "model.tflite"),
+            ("container" if fmt == "litertlm" else "graph"): str(folder / FILE_NAMES[str(fmt)]),
             "folder": str(folder),
             "backend": request.backend,
             "threads": request.threads or 4,
@@ -686,6 +778,9 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             "provider": provider,
             "prompt_text": "".join(names[i] for i in ids["prompt"]),
         }
+        for row in clip_rows:
+            if "prompt" in row:
+                row["prompt_text"] = "".join(names[i] for i in row["prompt"])
     else:
         raise SttVerifyError(f"{folder}: convert.json names format {fmt!r}")
     spec.update(rows=clip_rows, ids=ids)
@@ -714,11 +809,29 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
             return finish("failed_harness")
         manifest["runtime"] = cand.get("runtime")
         runtime = cand.get("runtime") or {}
-        if (
-            fmt == "litertlm"
-            and request.backend != "cpu"
-            and runtime.get("fully_accelerated") is not True
-        ):
+        if fmt == "litertlm":
+            # The container itself, under convert's rules; its graph is the one convert wrote.
+            found = dict(cand.get("container") or {})
+            found["graph_same"] = bool(found.get("graph_sha256")) and found.get("graph_sha256") == (
+                entry or {}
+            ).get("graph_sha256")
+            manifest["container"] = found
+            container = _container_check(folder.name, found)
+            add(container)
+            if container.outcome != Outcome.PASSED:
+                return finish("failed_harness")
+        elif fmt == "tflite":
+            # The bare file under convert's rules; its bytes are the graph convert wrote.
+            found = dict(cand.get("graph") or {})
+            found["graph_same"] = bool(found.get("graph_sha256")) and found.get("graph_sha256") == (
+                entry or {}
+            ).get("graph_sha256")
+            manifest["graph"] = found
+            graph = _graph_check(folder.name, found)
+            add(graph)
+            if graph.outcome != Outcome.PASSED:
+                return finish("failed_harness")
+        if litert and request.backend != "cpu" and runtime.get("fully_accelerated") is not True:
             add(
                 Check.unchecked(
                     CANDIDATE_CHECK,
@@ -849,9 +962,22 @@ def run_stt_verify(request: SttVerifyRequest, events: EventStream | None = None)
     manifest["conversion_cost"] = cost.as_dict()
     manifest["conversion_cost_cer"] = cer.as_dict() if cer else None
     if request.dump_rows is not None:
-        request.dump_rows.write_text(
-            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in per_row), encoding="utf-8"
-        )
+        text = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in per_row)
+        try:
+            # "x": a file (or a link) that appeared at the path while verify ran is not written
+            # over.
+            with open(request.dump_rows, "x", encoding="utf-8") as f:
+                f.write(text)
+            manifest["rows_file"] = {
+                "written": True,
+                "path": str(Path(request.dump_rows).absolute()),
+                "rows": len(per_row),
+            }
+        except OSError as exc:
+            # The measurement is done; the file that could not be written is named.
+            reason = f"{type(exc).__name__}: {exc}"
+            manifest["rows_file"] = verify_rows.not_written(request.dump_rows, reason)
+            limitations.append(f"{verify_rows.FLAG}: the rows file was not written: {reason}")
     if cost.resolved_worse:
         limitations.append(
             f"{COST_RESOLVED}: {folder} loses {cost.difference:.4f} WER "
@@ -871,10 +997,13 @@ def summarise(manifest: Mapping[str, Any]) -> list[str]:
 
     lines = [f"status: {manifest.get('status')}", *warning_lines(manifest.get("limitations"))]
     metrics = manifest.get("metrics") or {}
+    fmt = manifest.get("format")
     for name in ("base", "reference", "candidate"):
         m = metrics.get(name)
         if m:
-            lines.append(f"  {name}: WER {m['wer']:.4f}, CER {m['cer']:.4f} on {m['rows']} clips")
+            # The candidate is named by its format: a .litertlm, a bare .tflite or an ONNX folder.
+            label = f"{name} ({fmt})" if name == "candidate" and fmt else name
+            lines.append(f"  {label}: WER {m['wer']:.4f}, CER {m['cer']:.4f} on {m['rows']} clips")
     cost = manifest.get("conversion_cost")
     if cost:
         low, high = cost["interval_95"]

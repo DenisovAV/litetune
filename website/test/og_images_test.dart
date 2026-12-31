@@ -46,7 +46,7 @@ void main() {
       );
       expect(
         formats,
-        entry.tab.name == 'robots' || entry.tab.name == 'speech'
+        entry.tab.name == 'robots'
             ? '→ LiteRT / ONNX'
             : startsWith('→ LiteRT-LM'),
       );
