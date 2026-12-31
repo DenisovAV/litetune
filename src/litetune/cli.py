@@ -3342,7 +3342,8 @@ def _convert_stt_litert(args: argparse.Namespace, fmt: str = "litertlm") -> int:
     given = [
         flag
         for name, flag in (*_NOT_FOR_VLA_LITERT, ("npu", "--npu"))
-        if getattr(args, name, None) is not None and getattr(args, name) not in ([], False)
+        # `False` is `--no-externalize-embedder` given, and 0 a count given; `[]` is no `--flag`.
+        if getattr(args, name, None) is not None and getattr(args, name) != []
     ]
     if given:
         raise stt_litert.SttConvertError(

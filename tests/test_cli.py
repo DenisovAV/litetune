@@ -1090,16 +1090,20 @@ def test_convert_litertlm_writes_a_whisper_as_its_container(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("fmt", "flag"),
+    ("fmt", "flag", "named"),
     [
-        ("tflite", ["--train-metrics", "m.json"]),
-        ("tflite", ["--base-model", "openai/whisper-tiny"]),
-        ("litertlm", ["--train-metrics", "m.json"]),
-        ("litertlm", ["--npu", "SM8750"]),
+        ("tflite", ["--train-metrics", "m.json"], None),
+        ("tflite", ["--base-model", "openai/whisper-tiny"], None),
+        ("litertlm", ["--train-metrics", "m.json"], None),
+        ("litertlm", ["--npu", "SM8750"], None),
+        # A flag given as False or 0 is given all the same.
+        ("litertlm", ["--no-externalize-embedder"], "--externalize-embedder"),
+        ("litertlm", ["--cache-length", "0"], None),
+        ("litertlm", ["--lora-slots", "0"], None),
     ],
 )
 def test_a_whisper_refuses_a_flag_its_export_does_not_read_naming_the_command(
-    tmp_path, monkeypatch, capsys, fmt, flag
+    tmp_path, monkeypatch, capsys, fmt, flag, named
 ):
     from litetune import stt_litert
 
@@ -1110,10 +1114,34 @@ def test_a_whisper_refuses_a_flag_its_export_does_not_read_naming_the_command(
     assert main(argv) == 4
     err = capsys.readouterr().err
     assert (
-        f"{flag[0]}: openai/whisper-tiny is a Whisper, whose LiteRT export "
+        f"{named or flag[0]}: openai/whisper-tiny is a Whisper, whose LiteRT export "
         f"(`litetune convert {fmt}`) reads only --recipe, --output-dir, --calibration-data, "
         "--timeout-s and --no-provision"
     ) in err
+    assert not ran and not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "recipes", "said"),
+    [
+        ("litertlm", ["int8"], "--calibration-data is read by int4 alone"),
+        ("tflite", ["fp16", "int8"], "--calibration-data is read by int4 alone"),
+    ],
+)
+def test_a_whisper_refuses_calibration_data_it_would_not_read(
+    tmp_path, monkeypatch, capsys, fmt, recipes, said
+):
+    from litetune import stt_litert
+
+    ran: list[object] = []
+    monkeypatch.setattr(stt_litert, "run_stt_convert", lambda *a, **k: ran.append(a))
+    out = tmp_path / "out"
+    split = tmp_path / "split.json"
+    split.write_text("{}")
+    argv = ["convert", fmt, "--model", "openai/whisper-tiny", "--output-dir", str(out)]
+    argv += [x for r in recipes for x in ("--recipe", r)] + ["--calibration-data", str(split)]
+    assert main(argv) == 4
+    assert said in capsys.readouterr().err
     assert not ran and not out.exists()
 
 

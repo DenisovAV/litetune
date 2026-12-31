@@ -180,6 +180,45 @@ def test_convert_json_names_the_recipe_each_tuned_precision_was_built_with(toolc
     assert files["int4"]["storage"] == stt_litert.STORAGE["int4"]
 
 
+@pytest.mark.parametrize(
+    ("qat", "tuning", "said"),
+    [
+        (True, True, "(QAT, tuned)"),
+        (True, False, "(QAT)"),
+        (False, True, "(tuned)"),
+        (False, False, "(rounded to its grid, untrained)"),
+    ],
+)
+def test_the_int4_recipe_names_what_made_its_weights(qat, tuning, said):
+    info = {"qat": {"trained": qat}, "tuning": {"tuned": tuning}}
+    name = stt_litert.recipe_name("int4", tuned=True, int4=info)
+    assert name is not None and name.endswith(said) and name.startswith("readback_")
+    assert stt_litert.recipe_name("int4", tuned=False, int4=info) == (
+        f"{stt_litert._EMB8_RECIPE}, output projection int8 per row in the embedding table's buffer"
+    )
+
+
+def test_an_untrained_int4_that_started_from_gptq_is_named_so():
+    info = {"qat": {"trained": False, "init": {"method": "gptq"}}, "tuning": {"tuned": False}}
+    assert stt_litert.recipe_name("int4", tuned=True, int4=info).endswith("(GPTQ start, untrained)")
+    check = stt_litert._int4_check(
+        {**test_stt.int4_info(), "qat": info["qat"], "tuning": info["tuning"]}
+    )
+    assert "GPTQ's integers for the encoder" in check.detail
+
+
+def test_an_int4_whose_tuning_was_not_kept_is_not_named_tuned(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    toolchain.answer = exported(tuning={"tuned": False, "reason": "too few clips"})
+    stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+        )
+    )
+    files = json.loads((tmp_path / "lit" / "convert.json").read_text())["files"]
+    assert files["int4"]["recipe"].endswith("(QAT)")
+
+
 @pytest.mark.parametrize("table", ["float32", "int8"])
 def test_convert_json_names_the_fp16_table_the_script_chose(toolchain, tmp_path, table):
     model = _tuned(tmp_path, toolchain)

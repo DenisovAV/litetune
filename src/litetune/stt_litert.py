@@ -338,9 +338,16 @@ def fp16_rules() -> dict[str, list[dict[str, Any]]]:
     return {"float32": [*fc, head], "int8": [*fc, *emb]}
 
 
-def recipe_name(precision: str, tuned: bool, fp16_table: str | None = None) -> str | None:
+def recipe_name(
+    precision: str,
+    tuned: bool,
+    fp16_table: str | None = None,
+    int4: Mapping[str, Any] | None = None,
+) -> str | None:
     """The name `precision_rules` stands for, as `convert.json` records it; for fp16, that of the
-    table the script chose (None when it recorded none)."""
+    table the script chose (None when it recorded none). For int4 read back from its grids
+    (`tuned`), it says what made them as the script reports it (`int4`): QAT, the tuning, both,
+    or neither (each weight rounded to its grid, too few clips to train on)."""
     if precision == "fp32":
         return None
     if precision == "fp16":
@@ -349,7 +356,19 @@ def recipe_name(precision: str, tuned: bool, fp16_table: str | None = None) -> s
     if precision == "int8":
         return INT8_RECIPE
     name = f"{_EMB8_RECIPE}, output projection int8 per row in the embedding table's buffer"
-    return f"readback_{name} (QAT, tuned)" if tuned else name
+    if not tuned:
+        return name
+    made = [
+        label
+        for label, key, done in (("QAT", "qat", "trained"), ("tuned", "tuning", "tuned"))
+        if ((int4 or {}).get(key) or {}).get(done)
+    ]
+    untrained = (
+        "GPTQ start, untrained"
+        if (((int4 or {}).get("qat") or {}).get("init") or {}).get("method") == "gptq"
+        else "rounded to its grid, untrained"
+    )
+    return f"readback_{name} ({', '.join(made) or untrained})"
 
 
 @dataclass(frozen=True)
@@ -372,6 +391,11 @@ class SttConvertRequest:
             )
         if self.calibration_data is not None:
             object.__setattr__(self, "calibration_data", Path(self.calibration_data))
+            if self.recipes and "int4" not in self.recipes:
+                raise SttConvertError(
+                    "--calibration-data is read by int4 alone, and --recipe "
+                    f"{', '.join(self.recipes)} names no int4"
+                )
         unknown = [r for r in self.recipes if r not in PRECISIONS]
         if unknown:
             raise SttConvertError(
@@ -2645,7 +2669,14 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
             f"the tuning moved (held-back KL {tuning.get('kl_before', float('nan')):.4g} -> "
             f"{tuning.get('kl_kept', float('nan')):.4g})"
         )
-    how = " and ".join(steps) if steps else "the float weights rounded to the grid"
+    gptq = (qat.get("init") or {}).get("method") == "gptq"
+    how = (
+        " and ".join(steps)
+        if steps
+        else "GPTQ's integers for the encoder and the other float weights rounded to the grid"
+        if gptq
+        else "the float weights rounded to the grid"
+    )
     once = (
         "; trained by an earlier convert of this checkpoint and read back here"
         if steps and (info.get("cache") or {}).get("read")
@@ -2740,7 +2771,10 @@ def _install(
             .get(report, {})
             .get("graph_sha256"),
             "recipe": recipe_name(
-                precision, tuned=bool((result.calibration or {}).get("clips")), fp16_table=table
+                precision,
+                tuned=bool((result.calibration or {}).get("clips")),
+                fp16_table=table,
+                int4=result.script.get("int4"),
             ),
             "storage": FP16_TABLES[str(table)]["storage"]
             if precision == "fp16" and table in FP16_TABLES

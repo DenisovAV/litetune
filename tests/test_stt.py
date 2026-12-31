@@ -1646,7 +1646,10 @@ def test_an_int4_file_is_named_trained_only_when_calibration_clips_were_read(too
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
-    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", tuned=True)
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name(
+        "int4", tuned=True, int4=record["int4"]
+    )
+    assert record["files"]["int4"]["recipe"].startswith("readback_")
     toolchain.answer = exported()
     stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(
