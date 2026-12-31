@@ -537,24 +537,25 @@ def _fake_training_modules(log: list[tuple[Any, ...]], mel_bins: int):
     np = pytest.importorskip("numpy")
 
     class Loss:
-        def __init__(self, rows, weight=None):
-            self.rows, self.weight = rows, weight
+        def __init__(self, rows, labelled, weight=None):
+            self.rows, self.labelled, self.weight = rows, labelled, weight
 
         def __mul__(self, share):
-            return Loss(self.rows, share)
+            return Loss(self.rows, self.labelled, share)
 
         def item(self):
             return 1.0
 
         def backward(self):
-            log.append(("backward", self.rows, self.weight))
+            log.append(("backward", self.rows, self.weight, self.labelled))
 
     class Tensor:
+        # Counts the tokens written into it: for the labels, the pass's labelled tokens.
         def __init__(self, shape):
-            self.shape = shape
+            self.shape, self.written = shape, 0
 
         def __setitem__(self, key, value):
-            pass
+            self.written += len(value)
 
         def to(self, device):
             return self
@@ -585,7 +586,7 @@ def _fake_training_modules(log: list[tuple[Any, ...]], mel_bins: int):
             return {}
 
         def __call__(self, input_features, decoder_input_ids, labels):
-            return types.SimpleNamespace(loss=Loss(decoder_input_ids.shape[0]))
+            return types.SimpleNamespace(loss=Loss(decoder_input_ids.shape[0], labels.written))
 
     class Opt:
         def __init__(self, params, lr, weight_decay):
@@ -690,13 +691,14 @@ def test_the_training_loop_backpropagates_every_micro_batch_before_the_step(
     assert len(steps) == 2
     for first, last in zip([-1, *steps[:-1]], steps, strict=True):
         passes = log[first + 1 : last]
-        assert [rows for _, rows, _ in passes] == parts
-        weights = [weight for _, _, weight in passes]
+        assert [rows for _, rows, _, _ in passes] == parts
+        weights = [weight for _, _, weight, _ in passes]
         if micro is None:
             assert weights == [None]
         else:
-            assert all(w is not None for w in weights)
-            assert sum(weights) == pytest.approx(1.0)
+            # Each pass counts by its share of the step's labelled tokens.
+            labelled = [count for _, _, _, count in passes]
+            assert weights == pytest.approx([count / sum(labelled) for count in labelled])
 
 
 def test_a_given_dtype_is_recorded_in_the_settings(tmp_path):

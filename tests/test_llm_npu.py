@@ -1572,7 +1572,7 @@ NPU_DECISION = decision_from({"question": "Which one?", "options": [{"id": "a"},
             {"decision": NPU_DECISION.as_dict(), "decision_sha256": NPU_DECISION.digest()},
             "rolling back one token",
         ),
-        ({"decision": ["a"]}, "cannot be read"),
+        ({"decision": ["a"]}, "expected an object with a 'question'"),
         ({"declarations_sha256": "ab" * 32}, "tool declarations"),
     ],
 )

@@ -953,6 +953,33 @@ def test_a_text_checkpoint_is_not_calibrated_on_rows_with_a_video(tmp_path, base
     assert not (tmp_path / "work").exists()
 
 
+@pytest.mark.parametrize(("state", "refused"), [("x<|eot_id|>", True), ("a state", False)])
+def test_a_decision_checkpoint_is_not_calibrated_on_a_state_tune_would_refuse(
+    tmp_path, state, refused
+):
+    from litetune.decisions import decision_from
+
+    model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
+    decision = decision_from({"question": "Which?", "options": [{"id": "a"}, {"id": "b"}]}, "q")
+    sidecar = json.loads((model / "litetune.json").read_text(encoding="utf-8"))
+    sidecar |= {"decision": decision.as_dict(), "decision_sha256": decision.digest()}
+    (model / "litetune.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    data = tmp_path / "rows.jsonl"
+    rows = [
+        {"prompt": "plain text", "completion": "c"},
+        {"prompt": decision.render(state), "completion": "a"},
+    ]
+    data.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    source = int4_gptq.CalibrationSource(data, "data", "the rows")
+    problem = int4_gptq.decision_rows_problem(str(model), source)
+    if refused:
+        assert problem is not None and "line 2: the prompt contains '<|eot_id|>'" in problem
+        weights = _run(tmp_path, model, data)
+        assert weights.unfinished and "line 2: the prompt contains '<|eot_id|>'" in weights.reason
+    else:
+        assert problem is None
+
+
 def test_rows_without_a_video_and_rows_the_model_writes_are_no_video_problem(tmp_path):
     model, _ = _tuned(tmp_path, "Qwen/Qwen3-0.6B", pictures=False)
     text = _picture_rows(tmp_path, text=True)

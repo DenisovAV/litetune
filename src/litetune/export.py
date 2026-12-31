@@ -1465,7 +1465,9 @@ def _recorded_decision(model: str) -> dict[str, Any] | None:
         read = models.read_training_record(model)
     except (OSError, ValueError):
         return None
-    if read is None or not isinstance(read[0].get("decision"), dict):
+    # Absent or null is no decision, as `verify` reads it; any other value is parsed, and
+    # one that is not a decision is refused.
+    if read is None or read[0].get("decision") is None:
         return None
     record, path = read
     try:

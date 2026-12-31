@@ -4687,6 +4687,7 @@ def _decision_checkpoint(tmp_path) -> Path:
     [
         (lambda r: r["decision"]["options"][0].update(description="a <img> b"), "contains '<img>'"),
         (lambda r: r.update(decision_sha256="sha256:" + "0" * 64), "digest is not its own"),
+        (lambda r: r.update(decision=["a"]), "expected an object with a 'question'"),
     ],
 )
 def test_a_decision_checkpoint_verify_would_refuse_is_refused_before_export(tmp_path, change, said):

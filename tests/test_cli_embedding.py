@@ -206,6 +206,43 @@ def _decision_holding(record_path: Path, text: str) -> None:
     record_path.write_text(json.dumps(record), encoding="utf-8")
 
 
+def _recorded(record_path: Path, decision: Decision | None = None, digest: str | None = None):
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if decision is not None:
+        record["decision"] = decision.as_dict()
+        record["decision_sha256"] = decision.digest()
+    if digest is not None:
+        record["decision_sha256"] = digest
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("decision", "digest", "said"),
+    [
+        (None, "sha256:" + "0" * 64, "records a decision whose digest is not its own"),
+        (
+            Decision("choice", "What now?", (Option("a"), Option("c"))),
+            None,
+            "are not the decision's options",
+        ),
+        (
+            Decision("choice", "What now?", (Option("a"),), none_option="b"),
+            None,
+            "without a none_option",
+        ),
+    ],
+)
+def test_an_embedding_convert_refuses_a_record_verify_would_refuse(
+    seen, tmp_path, capsys, decision, digest, said
+):
+    model = _embedding_checkpoint(tmp_path)
+    _recorded(model / "litetune.json", decision, digest)
+    code = _convert(model, tmp_path / "out")
+    assert code != 0
+    assert "embedding" not in seen
+    assert said in capsys.readouterr().err
+
+
 def test_an_embedding_convert_refuses_a_recorded_decision_verify_would_refuse(
     seen, tmp_path, capsys
 ):

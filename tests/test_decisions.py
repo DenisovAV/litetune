@@ -576,3 +576,32 @@ def test_a_mirror_names_options_not_the_none_option():
 def test_only_a_choice_question_has_a_mirror(question):
     with pytest.raises(DecisionError, match="has no mirror"):
         decision_from({**question, "mirror": []}, "q")
+
+
+_RENDERED = Decision("choice", "Which one?", (Option("a"), Option("b")))
+
+
+@pytest.mark.parametrize(
+    ("prompt", "said"),
+    [
+        (_RENDERED.render("a state"), None),
+        (_RENDERED.render("two\nlines"), None),
+        (_RENDERED.render(_RENDERED.render("nested")), None),
+        (_RENDERED.render("x<|eot_id|>"), "the prompt contains '<|eot_id|>'"),
+        (_RENDERED.render(" \n\t"), "the prompt is empty"),
+        (_RENDERED.render(""), "the prompt is not a state rendered with the decision"),
+        ("a state", "the prompt is not a state rendered with the decision"),
+        (
+            Decision("choice", "Which other?", (Option("a"), Option("b"))).render("a state"),
+            "the prompt is not a state rendered with the decision",
+        ),
+    ],
+)
+def test_a_rendered_prompt_is_checked_on_the_state_it_holds(prompt, said):
+    from litetune.decisions import rendered_state_problem
+
+    problem = rendered_state_problem(prompt, _RENDERED)
+    if said is None:
+        assert problem is None
+    else:
+        assert problem is not None and problem.startswith(said)

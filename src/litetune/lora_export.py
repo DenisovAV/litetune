@@ -2641,7 +2641,10 @@ def bundle_adapter(
     status = str(manifest.get("status"))
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
-    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
+    # Read by type, so a malformed manifest is a failed check below rather than a crash.
+    decision_entry = manifest.get("decision")
+    section_entry = decision_entry.get("section") if isinstance(decision_entry, dict) else None
+    section = section_entry.get("payload") if isinstance(section_entry, dict) else None
     # A decision manifest carries `decision` once verify read the decision; a
     # generative one (text, tool calls, pictures, audio) carries the prompt mode
     # it generated in (`harness.prompt_mode`, written once the answers were

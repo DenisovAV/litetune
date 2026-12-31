@@ -291,6 +291,17 @@ def test_a_decision_section_that_is_not_the_recorded_decision_is_refused(tmp_pat
     assert "records the decision as sha256:" in refused(result, out)
 
 
+@pytest.mark.parametrize("section", [["invalid"], "invalid", {"payload": ["invalid"]}])
+def test_a_decision_section_of_another_shape_is_refused(tmp_path, section):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["decision"]["section"] = section
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "carries no decision section" in refused(result, out)
+
+
 @pytest.mark.parametrize("status", [None, "", "done"])
 def test_a_manifest_without_a_status_verify_writes_is_refused(tmp_path, status):
     lora_file, base_artifact, manifest = measured(tmp_path)

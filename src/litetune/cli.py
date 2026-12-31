@@ -64,7 +64,7 @@ from litetune.decision_verify import (
     SCORER,
     decision_of_section,
 )
-from litetune.decisions import DecisionError, decision_from
+from litetune.decisions import DecisionError
 from litetune.declarations import DeclarationsError
 from litetune.embedding_convert import GRAFT_TIMEOUT_S
 from litetune.embedding_export import (
@@ -97,6 +97,7 @@ from litetune.embedding_tune import (
     is_embedding_model,
     model_dir_hint,
     run_embedding_tune,
+    single_decision_problem,
 )
 from litetune.embedding_tune import summarise as summarise_embedding_tune
 from litetune.embedding_tune import write_report as write_embedding_report
@@ -2935,15 +2936,11 @@ def _embedding_record(model: str) -> EmbeddingRecord | None:
     # would refuse is refused before anything runs (a multi-task record's
     # decisions are parsed by `from_dict`).
     if not record.tasks:
-        try:
-            decision = decision_from(dict(record.decision), str(read[1]))
-        except DecisionError as exc:
-            raise EmbeddingExportError(str(exc)) from exc
-        if record.decision_sha256 != decision.digest():
-            raise EmbeddingExportError(
-                f"{read[1]} records a decision whose digest is not its own: "
-                f"{record.decision_sha256} against {decision.digest()}"
-            )
+        problem = single_decision_problem(
+            record.decision, record.decision_sha256, record.labels, str(read[1])
+        )
+        if problem is not None:
+            raise EmbeddingExportError(problem)
     return record
 
 

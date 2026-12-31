@@ -2289,6 +2289,35 @@ class EmbeddingTaskRecord:
         )
 
 
+def single_decision_problem(
+    decision: Mapping[str, Any], digest: str, labels: Sequence[str], where: str
+) -> str | None:
+    """Why a single-question record's decision cannot be measured, or `None`.
+
+    `verify` refuses such a record before measuring, and `convert` before exporting:
+    the decision is parsed, its digest is its own, it is a choice question without a
+    `none_option`, and its options are the checkpoint's labels.
+    """
+    try:
+        parsed = decision_from(dict(decision), where)
+    except DecisionError as exc:
+        return str(exc)
+    if digest != parsed.digest():
+        return (
+            f"{where} records a decision whose digest is not its own: "
+            f"{digest} against {parsed.digest()}"
+        )
+    if parsed.type != "choice" or parsed.none_option is not None:
+        return (
+            "the embedding decider is measured for a choice question without a none_option; "
+            f"this decision is a {parsed.type} question"
+            + (f" with none_option {parsed.none_option!r}" if parsed.none_option else "")
+        )
+    if sorted(labels) != sorted(parsed.ids):
+        return f"the checkpoint's labels {list(labels)[:6]} are not the decision's options"
+    return None
+
+
 @dataclass(frozen=True)
 class EmbeddingRecord:
     """`litetune.json` beside an embedding checkpoint: what `convert` and `verify` read."""

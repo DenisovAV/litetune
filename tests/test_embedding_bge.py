@@ -466,6 +466,23 @@ def test_parity_texts_are_the_first_held_out_rows_beside_the_checkpoint(tmp_path
         embedding_encoder.parity_texts(model)
 
 
+@pytest.mark.parametrize("rows", ["HELDOUT_ROWS", "TRAIN_ROWS"])
+def test_a_row_state_holding_control_text_is_refused_by_line(tmp_path, rows):
+    model = tmp_path / "tuned" / "model"
+    model.mkdir(parents=True)
+    path = model.parent / getattr(embedding_encoder, rows)
+    lines = [{"text": "t0", "label": "a"}, {"text": "x<img>", "label": "a"}]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    read = {
+        "HELDOUT_ROWS": embedding_encoder.parity_texts,
+        "TRAIN_ROWS": embedding_encoder.calibration_texts,
+    }[rows]
+    with pytest.raises(
+        embedding_encoder.EncoderExportError, match=r":2: the prompt contains '<img>'"
+    ):
+        read(model)
+
+
 @pytest.mark.parametrize(
     "changes, said",
     [
