@@ -561,6 +561,28 @@ def test_the_int4_cache_is_keyed_by_checkpoint_clips_settings_and_version(tmp_pa
             digests, train, {**tuning, "choose": tuning["choose"][1:]}, "sw", processor=PROC
         ),
         stt_litert.int4_cache(digests, train, tuning, "en", processor=PROC),
+        # The same audio with another transcript, or another language, is other training.
+        stt_litert.int4_cache(
+            digests,
+            [dataclasses.replace(train[0], text="nyingine"), *train[1:]],
+            tuning,
+            "sw",
+            processor=PROC,
+        ),
+        stt_litert.int4_cache(
+            digests,
+            [dataclasses.replace(train[0], language="en"), *train[1:]],
+            tuning,
+            "sw",
+            processor=PROC,
+        ),
+        stt_litert.int4_cache(
+            digests,
+            train,
+            {**tuning, "fit": [{**tuning["fit"][0], "completion": "nyingine"}, *tuning["fit"][1:]]},
+            "sw",
+            processor=PROC,
+        ),
     ]
     monkeypatch.setattr(stt_litert, "__version__", "0.0.0")
     others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
