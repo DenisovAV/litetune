@@ -581,7 +581,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
         rows: [
           (
             runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, tuned on a GPU",
+            precision: "int4 as litetune 0.13.0–0.13.3 wrote it on a GPU",
             float: "0.8350",
             cost: "−0.0075 ±0.0357",
             verdict: CostVerdict.noise,
@@ -589,7 +589,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, x86-64 CPU",
-            precision: "int4 by GPTQ, some layers kept at int8",
+            precision:
+                "int4 as litetune 0.13.0–0.13.3 wrote it without a GPU, some layers at int8",
             float: "0.8350",
             cost: "−0.0100 ±0.0346",
             verdict: CostVerdict.noise,
@@ -629,7 +630,7 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
-            precision: "int4 by GPTQ, tuned on a GPU",
+            precision: "int4 as litetune 0.13.0–0.13.3 wrote it on a GPU",
             float: "0.8350",
             cost: "−0.0050 ±0.0353",
             verdict: CostVerdict.noise,
@@ -637,7 +638,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ONNX Runtime 1.32.0, x86-64 CPU",
-            precision: "int4 by GPTQ, some layers kept at int8",
+            precision:
+                "int4 as litetune 0.13.0–0.13.3 wrote it without a GPU, some layers at int8",
             float: "0.8350",
             cost: "−0.0050 ±0.0318",
             verdict: CostVerdict.noise,
@@ -687,7 +689,8 @@ const Map<String, ModelIntro> kPictureEmbeddingRobotIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.3.0, x86-64 CPU",
-            precision: "int4, `dynamic_wi4b32_fb8_emb8_afp32`",
+            precision:
+                "int4 as a litetune 0.11.2 development build wrote it, `dynamic_wi4b32_fb8_emb8_afp32`",
             float: "0.93",
             cost: "−0.0100 ±0.0519",
             verdict: CostVerdict.noise,
