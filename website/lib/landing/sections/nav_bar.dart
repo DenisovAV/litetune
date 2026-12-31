@@ -32,18 +32,23 @@ class NavBar extends StatelessComponent {
           a(href: DocsOverview.path, [Component.text('Docs')]),
           a(href: '/models', [Component.text('Models')]),
           a(href: '/changelog', [Component.text('Changelog')]),
-          _link('https://github.com/DenisovAV/litetune', 'GitHub'),
+          // The star says what the link is for; the footer asks for it in words.
+          _link('https://github.com/DenisovAV/litetune', 'GitHub', star: true),
           _link('https://pypi.org/project/litetune/', 'PyPI'),
         ]),
       ]),
     ]);
   }
 
-  static Component _link(String href, String label) => a(
+  static Component _link(String href, String label, {bool star = false}) => a(
     href: href,
     classes: 'nav-out',
     attributes: const {'target': '_blank', 'rel': 'noopener'},
-    [Component.text(label)],
+    [
+      if (star)
+        span(attributes: const {'aria-hidden': 'true'}, [Component.text('★ ')]),
+      Component.text(label),
+    ],
   );
 
   @css

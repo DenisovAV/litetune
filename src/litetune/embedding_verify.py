@@ -141,6 +141,7 @@ from litetune.embedding_tune import (
     read_image_split,
     refuse_audio_rows,
     refuse_video_rows,
+    single_decision_problem,
     states_of,
     texts_in_both,
 )
@@ -2599,29 +2600,13 @@ def verify_embedding(
             mirror_swap=task.mirror_swap,
             tasks=(),
         )
-    try:
-        decision = decision_from(record.decision, "the reference's litetune.json")
-    except DecisionError as exc:
-        return refuse(RECORD_CHECK, str(exc))
-    if record.decision_sha256 != decision.digest():
-        return refuse(
-            RECORD_CHECK,
-            f"the reference's litetune.json records a decision whose digest is not its own: "
-            f"{record.decision_sha256} against {decision.digest()}",
-        )
-    if decision.type != "choice" or decision.none_option is not None:
-        return refuse(
-            RECORD_CHECK,
-            "the embedding decider is measured for a choice question without a none_option; "
-            f"this decision is a {decision.type} question"
-            + (f" with none_option {decision.none_option!r}" if decision.none_option else ""),
-        )
+    problem = single_decision_problem(
+        record.decision, record.decision_sha256, record.labels, "the reference's litetune.json"
+    )
+    if problem is not None:
+        return refuse(RECORD_CHECK, problem)
+    decision = decision_from(dict(record.decision), "the reference's litetune.json")
     labels = list(record.labels)
-    if sorted(labels) != sorted(decision.ids):
-        return refuse(
-            RECORD_CHECK,
-            f"the checkpoint's labels {labels[:6]} are not the decision's options",
-        )
     if not Path(job.model).is_file():
         return refuse(CANDIDATE_CHECK, f"--model {job.model}: no such file")
     bound = npu_binding_of(job.model)

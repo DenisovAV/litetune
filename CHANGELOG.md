@@ -12,6 +12,7 @@ Newest first. Full notes for each release are on
 - Where the docker command has no buildx plugin or DOCKER_BUILDKIT turns it off, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming the fix (#TBD).
 - `--no-provision` uses a container environment already built and builds no image (#TBD).
 - Credentials are masked in what a failed install and Docker print (#TBD).
+- Rewrite a decision state, question or option that holds a model family's control text (listed in `tests/fixtures/decision-control-text-v1.json`), then `prepare` and `tune` again: for every family, `prepare`, `tune`, `verify`, `convert` and `bundle` now refuse a decision that holds it, and each refuses a state that holds it among the rows that stage reads (#262).
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).
 - On a Mac where Docker runs, `convert litertlm --npu QCS8275` of a SmolVLA policy compiles in a Linux container, and `verify` runs its LIBERO closed loop there as a smoke run of one episode per suite and side, which adds that run's time to `verify` (#256).

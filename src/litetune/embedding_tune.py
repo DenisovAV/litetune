@@ -81,7 +81,13 @@ from typing import Any, Protocol
 from litetune import devices, envs, jsonfile, models, owned
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
-from litetune.decisions import Decision, DecisionError, decision_from, read_questions
+from litetune.decisions import (
+    Decision,
+    DecisionError,
+    decision_from,
+    read_questions,
+    rendered_state_problem,
+)
 from litetune.embedding_convert import BASE_MODEL, BASE_REVISION
 from litetune.embedding_models import (
     BGE_SMALL_EN_V15,
@@ -1686,6 +1692,9 @@ def states_of(rows: Sequence[Row], decision: Decision, where: Path) -> list[Labe
                 "does not end with that decision's question and options. Render the rows with "
                 "`prepare --questions` and train on its split"
             )
+        problem = rendered_state_problem(row.prompt, decision)
+        if problem is not None:
+            raise EmbeddingTuneError(f"{where}:{row.lineno}: {problem}")
         if row.completion not in decision.ids:
             raise EmbeddingTuneError(
                 f"{where}:{row.lineno}: the completion {row.completion!r} is not one of the "
@@ -2259,9 +2268,9 @@ class EmbeddingTaskRecord:
             raise ValueError(f"{where}: 'train_groups' must hold sorted distinct strings")
         try:
             decision = decision_from(dict(data["decision"]), where)
-        except DecisionError:
-            decision = None
-        if decision is None or decision.digest() != data["decision_sha256"]:
+        except DecisionError as exc:
+            raise ValueError(str(exc)) from exc
+        if decision.digest() != data["decision_sha256"]:
             raise ValueError(f"{where}: the decision digest is not its own")
         if tuple(sorted(decision.ids)) != tuple(labels):
             raise ValueError(f"{where}: 'labels' are not the decision's sorted options")
@@ -2278,6 +2287,35 @@ class EmbeddingTaskRecord:
             mirror=data["mirror"],
             mirror_swap=swaps,
         )
+
+
+def single_decision_problem(
+    decision: Mapping[str, Any], digest: str, labels: Sequence[str], where: str
+) -> str | None:
+    """Why a single-question record's decision cannot be measured, or `None`.
+
+    `verify` refuses such a record before measuring, and `convert` before exporting:
+    the decision is parsed, its digest is its own, it is a choice question without a
+    `none_option`, and its options are the checkpoint's labels.
+    """
+    try:
+        parsed = decision_from(dict(decision), where)
+    except DecisionError as exc:
+        return str(exc)
+    if digest != parsed.digest():
+        return (
+            f"{where} records a decision whose digest is not its own: "
+            f"{digest} against {parsed.digest()}"
+        )
+    if parsed.type != "choice" or parsed.none_option is not None:
+        return (
+            "the embedding decider is measured for a choice question without a none_option; "
+            f"this decision is a {parsed.type} question"
+            + (f" with none_option {parsed.none_option!r}" if parsed.none_option else "")
+        )
+    if sorted(labels) != sorted(parsed.ids):
+        return f"the checkpoint's labels {list(labels)[:6]} are not the decision's options"
+    return None
 
 
 @dataclass(frozen=True)

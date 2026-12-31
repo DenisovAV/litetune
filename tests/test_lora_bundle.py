@@ -9,6 +9,7 @@ digest the manifest records.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -22,6 +23,8 @@ from test_lora_mlp import build_mlp_adapter
 from litetune import lora, lora_export
 from litetune.checks import Check, CheckSet, Outcome
 from litetune.cli import main
+from litetune.decision_verify import decision_of_section
+from litetune.decisions import DecisionError, decision_from
 from litetune.lora_adapter import AdapterWrite, write_adapter
 from litetune.lora_export import (
     BUNDLE_CHECK,
@@ -33,8 +36,13 @@ from litetune.lora_export import (
 )
 from litetune.storage import hash_file
 
+# A section payload as `verify` writes one: the decision's own keys, then what
+# it measured (`decision_verify.section_payload`).
+DECISION: dict[str, Any] = decision_from(
+    {"question": "Which emotion?", "options": [{"id": "joy"}, {"id": "fear"}]}, "q"
+).as_dict()
 DECISION_PAYLOAD: dict[str, Any] = {
-    "labels": ["joy", "fear"],
+    **DECISION,
     "calibration": {"threshold": 0.42, "k": 2},
 }
 
@@ -161,6 +169,9 @@ def manifest_for(
         "lora": {"file": str(lora_file), "sha256": hash_file(lora_file), "base": base},
         "decision": {"section": {"payload": payload}} if payload is not None else {},
     }
+    if payload:
+        with contextlib.suppress(DecisionError):
+            manifest["decision"]["decision_sha256"] = decision_of_section(payload).digest()
     return base_artifact, manifest
 
 
@@ -254,6 +265,41 @@ def test_a_verified_manifest_without_a_decision_section_is_refused(tmp_path, sta
 
     assert "carries no decision section" in refused(result, out)
     assert env.calls == []
+
+
+def test_a_decision_section_holding_control_text_is_refused(tmp_path):
+    held = {**DECISION_PAYLOAD, "question": "Which emotion? <img>"}
+    lora_file, base_artifact, manifest = measured(tmp_path, payload=held)
+    manifest["decision"]["decision_sha256"] = "sha256:" + "0" * 64
+    env = HostEnv()
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out, env)
+
+    assert "is not a decision" in refused(result, out)
+    assert "contains '<img>'" in refused(result, out)
+    assert env.calls == []
+
+
+def test_a_decision_section_that_is_not_the_recorded_decision_is_refused(tmp_path):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["decision"]["decision_sha256"] = "sha256:" + "0" * 64
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "records the decision as sha256:" in refused(result, out)
+
+
+@pytest.mark.parametrize("section", [["invalid"], "invalid", {"payload": ["invalid"]}])
+def test_a_decision_section_of_another_shape_is_refused(tmp_path, section):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    manifest["decision"]["section"] = section
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "carries no decision section" in refused(result, out)
 
 
 @pytest.mark.parametrize("status", [None, "", "done"])
@@ -677,6 +723,20 @@ def generative(manifest: dict[str, Any], declarations: str | None = None) -> dic
         **({"declarations_sha256": declarations} if declarations else {}),
     }
     return out
+
+
+@pytest.mark.parametrize("entry", [["invalid"], "invalid", 0])
+@pytest.mark.parametrize("as_generation", [False, True])
+def test_a_decision_entry_that_is_not_an_object_is_refused(tmp_path, entry, as_generation):
+    lora_file, base_artifact, manifest = measured(tmp_path)
+    if as_generation:
+        manifest = generative(manifest)
+    manifest["decision"] = entry
+    out = tmp_path / "out"
+
+    result, _ = bundle(base_artifact, lora_file, manifest, out)
+
+    assert "the verify manifest's decision is a" in refused(result, out)
 
 
 @pytest.mark.parametrize("status", ["passed", "inconclusive", "failed_gate"])

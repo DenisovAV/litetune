@@ -54,7 +54,7 @@ from typing import Any, TypeVar
 from litetune import devices, envs, jsonfile, llm_video, models, owned, structured
 from litetune._version import __version__
 from litetune.checks import Check, CheckSet, Outcome, guard
-from litetune.decisions import Decision, DecisionError, read_questions
+from litetune.decisions import Decision, DecisionError, read_questions, rendered_state_problem
 from litetune.declarations import (
     DeclarationsError,
     entry_count,
@@ -241,6 +241,14 @@ def _check_decision(
                     f"{path.name}: it does not end with that decision's question and "
                     "options. Render the rows with `prepare --questions` and train on its split",
                     observed=where,
+                ),
+                None,
+            )
+        problem = rendered_state_problem(row.prompt, asked)
+        if problem is not None:
+            return (
+                Check.failed(
+                    DECISION_CHECK, f"{request.data}:{row.lineno}: {problem}", observed=where
                 ),
                 None,
             )

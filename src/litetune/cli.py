@@ -97,6 +97,7 @@ from litetune.embedding_tune import (
     is_embedding_model,
     model_dir_hint,
     run_embedding_tune,
+    single_decision_problem,
 )
 from litetune.embedding_tune import summarise as summarise_embedding_tune
 from litetune.embedding_tune import write_report as write_embedding_report
@@ -121,6 +122,7 @@ from litetune.export import (
     SizeComparison,
     default_export_timeout_s,
     describe_gpu_activation,
+    recorded_decision,
     run_export,
 )
 from litetune.llm_npu import (
@@ -2930,9 +2932,19 @@ def _embedding_record(model: str) -> EmbeddingRecord | None:
     if read is None or read[0].get("direction") != DIRECTION:
         return None
     try:
-        return EmbeddingRecord.from_dict(read[0], str(read[1]))
+        record = EmbeddingRecord.from_dict(read[0], str(read[1]))
     except ValueError as exc:
         raise EmbeddingExportError(str(exc)) from exc
+    # The single decision is parsed as `verify` parses it, so a record `verify`
+    # would refuse is refused before anything runs (a multi-task record's
+    # decisions are parsed by `from_dict`).
+    if not record.tasks:
+        problem = single_decision_problem(
+            record.decision, record.decision_sha256, record.labels, str(read[1])
+        )
+        if problem is not None:
+            raise EmbeddingExportError(problem)
+    return record
 
 
 # `convert`'s flags for an LLM, which an embedding checkpoint's graft does not read.
@@ -3014,6 +3026,10 @@ def _convert_lora(args: argparse.Namespace) -> int:
         return OUTCOME_EXIT_CODES[written.checks.outcome]
     if not args.recipe:
         raise NoRecipesRequested("--lora-slots needs --recipe; there is no default recipe")
+    # The recorded decision is checked as a plain convert checks it, before the exporter
+    # provisions anything or runs a script (`--for-base` checks the adapter's record in
+    # `convert_adapter`).
+    recorded_decision(args.model)
     if args.calibration_data is not None and not any(
         readback_recipe(r) is not None for r in args.recipe
     ):

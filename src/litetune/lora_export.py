@@ -2378,6 +2378,10 @@ def convert_adapter(
     # Refusals of the input -- `LoraError`, which `convert` exits 4 on -- come before anything
     # runs: the wrong directory, an adapter with no record, a merged delivery.
     record, record_path = adapter_record(adapter_dir)
+    # Its decision, checked as a plain convert checks a checkpoint's, before anything runs.
+    from litetune.export import check_recorded_decision
+
+    check_recorded_decision(record, record_path)
     if not Path(base_artifact).is_file():
         raise lora.LoraError(
             f"--for-base {base_artifact} is not a file: pass the .litertlm convert litertlm "
@@ -2587,6 +2591,28 @@ def tensors_sha256(adapter_path: Path, adapter: lora.AdapterFile) -> str:
     return digest.hexdigest()
 
 
+def _decision_section_problems(manifest: dict[str, Any], section: dict[str, Any]) -> list[str]:
+    """Why a verify manifest's decision section cannot go into an adapter's metadata.
+
+    The merged bundle parses the same section (`cli._check_decision`); a
+    copy of the adapter carries it as the decision the application asks.
+    """
+    from litetune.decision_verify import decision_of_section
+    from litetune.decisions import DecisionError
+
+    try:
+        digest = decision_of_section(section).digest()
+    except DecisionError as exc:
+        return [f"the decision section in the verify manifest is not a decision: {exc}"]
+    recorded = (manifest.get("decision") or {}).get("decision_sha256")
+    if recorded != digest:
+        return [
+            f"the verify manifest records the decision as {recorded}, and its section "
+            f"holds {digest}"
+        ]
+    return []
+
+
 def bundle_adapter(
     base_artifact: Path,
     lora_file: Path,
@@ -2619,7 +2645,10 @@ def bundle_adapter(
     status = str(manifest.get("status"))
     measured = manifest.get("lora") if isinstance(manifest.get("lora"), dict) else None
     model: dict[str, Any] = manifest["model"] if isinstance(manifest.get("model"), dict) else {}
-    section = ((manifest.get("decision") or {}).get("section") or {}).get("payload")
+    # Read by type, so a malformed manifest is a failed check below rather than a crash.
+    decision_entry = manifest.get("decision")
+    section_entry = decision_entry.get("section") if isinstance(decision_entry, dict) else None
+    section = section_entry.get("payload") if isinstance(section_entry, dict) else None
     # A decision manifest carries `decision` once verify read the decision; a
     # generative one (text, tool calls, pictures, audio) carries the prompt mode
     # it generated in (`harness.prompt_mode`, written once the answers were
@@ -2631,6 +2660,11 @@ def bundle_adapter(
         not is_decision and isinstance(harness, dict) and harness.get("prompt_mode") is not None
     )
     problems = []
+    # Present and not an object: neither a decision manifest nor a generative one.
+    if decision_entry is not None and not isinstance(decision_entry, dict):
+        problems.append(
+            f"the verify manifest's decision is a {type(decision_entry).__name__}, not an object"
+        )
     if status not in {s.value for s in Status}:
         problems.append(
             f"the verify manifest's status is {manifest.get('status')!r}, not one verify writes"
@@ -2662,6 +2696,8 @@ def bundle_adapter(
             structured.bundle_section(manifest)
         except structured.SchemaError as exc:
             problems.append(str(exc))
+    if status in DECISION_STATUSES and is_decision and isinstance(section, dict) and section:
+        problems.extend(_decision_section_problems(manifest, section))
     if problems:
         checks.add(Check.failed(check_name, "; ".join(problems)))
         return result, status

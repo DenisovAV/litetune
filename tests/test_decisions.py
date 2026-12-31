@@ -11,6 +11,7 @@ import pytest
 from litetune.decisions import (
     ANSWER_LINE,
     CONTRACT_VERSION,
+    CONTROL_TEXT,
     GENERIC_QUESTION,
     NOUL_IDS,
     QUESTION_TYPES,
@@ -346,6 +347,172 @@ def test_every_familys_control_text_is_refused_in_a_state_and_an_option(marker):
     assert state_problem(f"before {marker} after") is not None
 
 
+CONTROL_TEXT_FIXTURE = Path(__file__).parent / "fixtures" / "decision-control-text-v1.json"
+
+# The bytes another implementation compares with; a change to them is made on
+# purpose, with this digest in the same commit.
+CONTROL_TEXT_FIXTURE_SHA256 = (
+    "sha256:4fc59c14159f925a3915fafc88de286ff91d085c286e6a1338bf159364c0212c"
+)
+
+
+def test_the_control_text_fixture_is_the_list_in_its_order():
+    """The fixture is the list another implementation compares with, entry for entry."""
+    digest = hashlib.sha256(CONTROL_TEXT_FIXTURE.read_bytes()).hexdigest()
+    assert f"sha256:{digest}" == CONTROL_TEXT_FIXTURE_SHA256
+    fixture = json.loads(CONTROL_TEXT_FIXTURE.read_text(encoding="utf-8"))
+    assert fixture["version"] == 1
+    assert fixture["control_text"] == list(CONTROL_TEXT)
+
+
+# Each family's structural markers past the turn, role and stop tokens, as the
+# comment above `decisions.CONTROL_TEXT` sources them. Written out here rather
+# than read from the fixture, so that a marker lost from both is still missed.
+ADDED_CONTROL_TEXT = {
+    "llama-3": ("<|eot_id|>", "<|end_header_id|>", "<|begin_of_text|>", "<|eom_id|>"),
+    "tool-pairs": ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"),
+    "qwen": (
+        "<|object_ref_start|>",
+        "<|object_ref_end|>",
+        "<|box_start|>",
+        "<|box_end|>",
+        "<|quad_start|>",
+        "<|quad_end|>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+        "<|vision_pad|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+        "<|fim_prefix|>",
+        "<|fim_middle|>",
+        "<|fim_suffix|>",
+        "<|fim_pad|>",
+        "<|repo_name|>",
+        "<|file_sep|>",
+    ),
+    "minicpm5": (
+        "<|im_sep|>",
+        "<|thought_begin|>",
+        "<|thought_end|>",
+        "<|tool_call|>",
+        "<|execute_start|>",
+        "<|execute_end|>",
+    ),
+    "granite-4.1": (
+        "<|pad|>",
+        "<|unk|>",
+        "<|start_of_plugin|>",
+        "<|end_of_plugin|>",
+        "<|filename|>",
+        "<|reponame|>",
+    ),
+    "lfm2": ("<|fim_pre|>", "<|fim_mid|>", "<|fim_suf|>"),
+    "functiongemma": (
+        "<start_function_declaration>",
+        "<end_function_declaration>",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<start_function_response>",
+        "<end_function_response>",
+        "<start_receiver>",
+        "<end_receiver>",
+    ),
+    "gemma-3": ("<end_of_image>",),
+    "gemma-4": (
+        "<|channel>",
+        "<channel|>",
+        "<|tool_call>",
+        "<tool_call|>",
+        "<|tool_response>",
+        "<tool_response|>",
+        "<|tool>",
+        "<tool|>",
+        "<|think|>",
+        "<|image>",
+        "<image|>",
+        "<|image|>",
+        "<|audio>",
+        "<audio|>",
+        "<|audio|>",
+        "<|video|>",
+        '<|"|>',
+    ),
+    "smolvlm2-turn": ("<end_of_utterance>",),
+    "lfm2.5-vl": ("<|image_start|>", "<|image_end|>"),
+    "tool-lists": ("<tools>", "</tools>"),
+    "internvl3": ("<img>", "</img>", "<IMG_CONTEXT>"),
+    "llama-3.1": ("<|python_tag|>",),
+    "image-placeholder": ("<image>",),
+    "internvl3-video": ("<video>",),
+    "smolvlm2-picture": ("<fake_token_around_image>", "<global-img>"),
+    "functiongemma-string": ("<escape>",),
+    "gemma-3-picture": ("<image_soft_token>",),
+    "unknown": ("<unk>",),
+}
+
+ADDED_MARKERS = [
+    pytest.param(marker, id=f"{family}-{marker}")
+    for family, markers in ADDED_CONTROL_TEXT.items()
+    for marker in markers
+]
+
+
+# The entries before `ADDED_CONTROL_TEXT`, written out for the same reason.
+FIRST_CONTROL_TEXT = (
+    "<start_of_turn>",
+    "<|turn>",
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_image>",
+    "<|start_of_role|>",
+    "<end_of_turn>",
+    "<bos>",
+    "<eos>",
+    "<pad>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<think>",
+    "</think>",
+    "<|end_of_role|>",
+    "<|end_of_text|>",
+    "<s>",
+    "</s>",
+    "<turn|>",
+    "<|startoftext|>",
+    "<|tool_call_start|>",
+    "<|tool_call_end|>",
+    "<|tool_list_start|>",
+    "<|tool_list_end|>",
+    "<|tool_response_start|>",
+    "<|tool_response_end|>",
+)
+
+
+def test_the_added_markers_follow_the_first_list_in_order():
+    added = [marker for markers in ADDED_CONTROL_TEXT.values() for marker in markers]
+    assert list(CONTROL_TEXT[-len(added) :]) == added
+
+
+def test_the_whole_list_is_written_out_here_entry_for_entry():
+    added = [marker for markers in ADDED_CONTROL_TEXT.values() for marker in markers]
+    expected = [*FIRST_CONTROL_TEXT, *added]
+    assert len(CONTROL_TEXT) == len(expected) == 108
+    assert list(CONTROL_TEXT) == expected
+    fixture = json.loads(CONTROL_TEXT_FIXTURE.read_text(encoding="utf-8"))
+    assert fixture["control_text"] == expected
+
+
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_each_familys_structural_marker_is_refused_and_named(marker):
+    with pytest.raises(DecisionError, match="control token"):
+        decision_from({"question": "Q?", "options": [{"id": f"a{marker}"}, {"id": "b"}]}, "q")
+    with pytest.raises(DecisionError, match="control token"):
+        decision_from({"question": f"Q {marker}?", "options": [{"id": "a"}, {"id": "b"}]}, "q")
+    problem = state_problem(f"before {marker} after")
+    assert problem is not None
+    assert repr(marker) in problem
+
+
 # ---------------------------------------------------------------------------
 # mirror: a choice question about pictures
 # ---------------------------------------------------------------------------
@@ -409,3 +576,32 @@ def test_a_mirror_names_options_not_the_none_option():
 def test_only_a_choice_question_has_a_mirror(question):
     with pytest.raises(DecisionError, match="has no mirror"):
         decision_from({**question, "mirror": []}, "q")
+
+
+_RENDERED = Decision("choice", "Which one?", (Option("a"), Option("b")))
+
+
+@pytest.mark.parametrize(
+    ("prompt", "said"),
+    [
+        (_RENDERED.render("a state"), None),
+        (_RENDERED.render("two\nlines"), None),
+        (_RENDERED.render(_RENDERED.render("nested")), None),
+        (_RENDERED.render("x<|eot_id|>"), "the prompt contains '<|eot_id|>'"),
+        (_RENDERED.render(" \n\t"), "the prompt is empty"),
+        (_RENDERED.render(""), "the prompt is not a state rendered with the decision"),
+        ("a state", "the prompt is not a state rendered with the decision"),
+        (
+            Decision("choice", "Which other?", (Option("a"), Option("b"))).render("a state"),
+            "the prompt is not a state rendered with the decision",
+        ),
+    ],
+)
+def test_a_rendered_prompt_is_checked_on_the_state_it_holds(prompt, said):
+    from litetune.decisions import rendered_state_problem
+
+    problem = rendered_state_problem(prompt, _RENDERED)
+    if said is None:
+        assert problem is None
+    else:
+        assert problem is not None and problem.startswith(said)

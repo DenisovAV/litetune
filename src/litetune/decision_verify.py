@@ -57,6 +57,7 @@ from litetune.decisions import (
     Decision,
     DecisionError,
     decision_from,
+    rendered_state_problem,
 )
 from litetune.evaluate import (
     GPU_IDLE_READING,
@@ -224,6 +225,9 @@ def read_decision_rows(path: Path, decision: Decision) -> DecisionRows:
                 f"{path}:{lineno}: the prompt is not a state rendered with the decision this "
                 "checkpoint records. Measure the split `prepare` wrote for it"
             )
+        problem = rendered_state_problem(prompt, decision)
+        if problem is not None:
+            raise DecisionRowsError(f"{path}:{lineno}: {problem}")
         if target not in decision.ids:
             raise DecisionRowsError(
                 f"{path}:{lineno}: the target {target!r} is not one of the decision's options"
