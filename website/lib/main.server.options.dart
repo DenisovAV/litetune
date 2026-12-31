@@ -29,6 +29,7 @@ import 'package:litetune_website/measurements/measurements_page.dart'
 import 'package:litetune_website/models/measured_cards.dart' as _measured_cards;
 import 'package:litetune_website/models/model_page.dart' as _model_page;
 import 'package:litetune_website/models/models_page.dart' as _models_page;
+import 'package:litetune_website/models/run_it.dart' as _run_it;
 import 'package:litetune_website/not_found/not_found_page.dart'
     as _not_found_page;
 
@@ -68,6 +69,7 @@ ServerOptions get defaultServerOptions => ServerOptions(
     ..._measured_cards.MeasuredCards.styles,
     ..._model_page.ModelPage.styles,
     ..._models_page.ModelsPage.styles,
+    ..._run_it.RunIt.styles,
     ..._not_found_page.NotFoundPage.styles,
   ],
 );
