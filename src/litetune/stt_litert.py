@@ -196,9 +196,11 @@ TUNING: Final[Mapping[str, Any]] = {
 # cross-entropy; Adam at `lr`, `batch` clips a step.
 # Every `check_every` steps, and after the last step, the KL on the `choose` clips is measured; the
 # weights kept are those of the lowest (step 0, the float weights rounded to the grid, included);
-# training stops after `patience` checks without a lower one, or after `epochs` passes over the
-# clips. At most `max_train_rows` clips are trained on: QAT holds the float encoder's states of
-# every one in memory (1500 positions x the model's width at float16, 2.3 MB a clip for small).
+# training stops after `patience` checks without a lower one, after `epochs` passes over the
+# clips, or after `max_steps` steps where that is given, so the training's length does not grow
+# with the clips. At most `max_train_rows` clips are trained on: QAT holds the float encoder's
+# states of every one in memory (1500 positions x the model's width at float16, 2.3 MB a clip
+# for small).
 # Under `envs.litetune_cache_root()`: one folder per checkpoint and training (`int4_cache`).
 INT4_CACHE_DIR: Final = "stt-int4"
 QAT: Final[Mapping[str, Any]] = {
@@ -206,8 +208,9 @@ QAT: Final[Mapping[str, Any]] = {
     "batch": 8,
     "ce": 0.2,
     "check_every": 100,
-    "patience": 3,
-    "epochs": 6,
+    "patience": 5,
+    "epochs": 14,
+    "max_steps": 650,
     "min_train_rows": 64,
     "max_train_rows": 3000,
     "seed": 3,
@@ -216,13 +219,7 @@ QAT: Final[Mapping[str, Any]] = {
     "init": "gptq",
     "gptq_rows": 128,
     # The encoder's weights and biases train at this multiple of `lr`.
-    "encoder_lr": 1.0,
-    # The weight, per decoded token, of the int4 encoder's output error against the float
-    # encoder's (its squared error over the float output's sum of squares) in the loss.
-    "encoder_mse": 0.0,
-    # GPTQ's block-32 scales by the clip ratio of least error (`core.group_scale`), not the
-    # block's largest value over 7.
-    "gptq_clip": False,
+    "encoder_lr": 3.0,
 }
 # The largest difference allowed between the wrapper's outputs and transformers' on one input.
 WRAPPER_TOLERANCE: Final = 1e-3
@@ -898,14 +895,46 @@ def fake_int4(torch, core, w):
     """`w` as the file holds it on the int4 grid -- blocks of 32 along a row, the scale max |w| / 7
     stored as the file stores it (a bfloat16 mantissa in float16), integers -8..7 -- with the
     gradient passed to `w` unchanged. `core.rtn(w, clip=False)` gives the same values."""
+    return through_grid(w, int4_values(torch, core, w))
+
+
+def int4_values(torch, core, w):
+    """The values `fake_int4` gives `w`, as blocks (rows, cols / 32, 32), detached: the codes
+    times their scales. No gradient passes through them, so QAT computes them once for each
+    state of the weights (`Int4Grid`)."""
     rows, cols = w.shape
-    b = w.reshape(rows, cols // core.GROUP, core.GROUP)
-    amax = b.detach().abs().amax(dim=-1, keepdim=True).clamp(min=float(core.MIN_SCALE))
-    s = (amax / core.QMAX).to(torch.bfloat16).to(torch.float16).to(torch.float32)
-    safe = torch.where(s > 0, s, torch.ones_like(s))
-    q = torch.where(s > 0, torch.clamp(torch.round(b / safe), core.QMIN, core.QMAX), 0.0)
-    q = recoverable_codes(torch, core, b.detach() / safe, q, s) * s
+    with torch.no_grad():
+        b = w.detach().reshape(rows, cols // core.GROUP, core.GROUP)
+        amax = b.abs().amax(dim=-1, keepdim=True).clamp(min=float(core.MIN_SCALE))
+        s = (amax / core.QMAX).to(torch.bfloat16).to(torch.float16).to(torch.float32)
+        safe = torch.where(s > 0, s, torch.ones_like(s))
+        q = torch.where(s > 0, torch.clamp(torch.round(b / safe), core.QMIN, core.QMAX), 0.0)
+        return recoverable_codes(torch, core, b / safe, q, s) * s
+
+
+def through_grid(w, q):
+    """`w` (rows, cols) with the values `q` (`int4_values`) and the gradient passed to `w`
+    unchanged (straight-through)."""
+    rows, cols = w.shape
+    b = w.reshape(q.shape)
     return (b + (q - b).detach()).reshape(rows, cols)
+
+
+class Int4Grid:
+    """`int4_values` of each weight QAT trains, computed when first asked for and kept until
+    `clear()`, which QAT calls whenever the weights change: after every optimizer step and when
+    it puts the kept step's weights back. Every clip of a step goes through the same grid."""
+
+    def __init__(self, torch, core):
+        self.torch, self.core, self.values = torch, core, {}
+
+    def of(self, name, w):
+        if name not in self.values:
+            self.values[name] = int4_values(self.torch, self.core, w)
+        return self.values[name]
+
+    def clear(self):
+        self.values.clear()
 
 
 def readable_blocks(torch, core, q, s):
@@ -964,10 +993,11 @@ def int8_input(torch, x):
     return x + ((q - zero) * scale - x).detach()
 
 
-def gptq_start(torch, core, enc, int4, mels, clip=False):
+def gptq_start(torch, core, enc, int4, mels):
     """Every int4 weight of the encoder, its fully connected ones, set to GPTQ's values on the
-    block-32 grid (`core.gptq`), each from the Hessian of the inputs it takes in the float
-    encoder on `mels`. Returns how many weights it set."""
+    block-32 grid (`core.gptq`, each block's scale from its largest value over 7), each from the
+    Hessian of the inputs it takes in the float encoder on `mels`. Returns how many weights it
+    set."""
     import numpy as np
 
     names = [n for n in int4 if n.startswith("encoder.")]
@@ -994,7 +1024,7 @@ def gptq_start(torch, core, enc, int4, mels, clip=False):
         for n in names:
             m = int4[n]
             w = m.weight.detach().float().cpu().numpy()
-            q, sc = core.gptq(w, hessians[n].astype(np.float32), clip=clip)
+            q, sc = core.gptq(w, hessians[n].astype(np.float32), clip=False)
             v = core.dequantize(q, sc).astype(np.float32)
             if not np.isfinite(v).all():
                 raise ValueError("GPTQ of %s gave values that are not finite" % n)
@@ -1075,8 +1105,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     if qat.get("init") == "gptq":
         mels = [mel_of(r["clip"]) for r in train[: qat["gptq_rows"]]]
         report["init"] = {"method": "gptq", "rows": len(mels),
-                          "weights": gptq_start(torch, core, enc, int4, mels,
-                                                clip=bool(qat.get("gptq_clip")))}
+                          "weights": gptq_start(torch, core, enc, int4, mels)}
         report["rows_seconds"] = time.time() - started
     else:
         report["init"] = {"method": "nearest"}
@@ -1092,6 +1121,8 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     other_params = [masters[n] for n in masters if not n.startswith("encoder.")] + [
         b for n, b in biased.items() if not n.startswith("encoder.")]
 
+    grid = Int4Grid(torch, core)
+
     def place(quantize):
         for n, w in masters.items():
             if not quantize:
@@ -1099,7 +1130,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
             elif is_head(n):
                 v = fake_int8_head(torch, w)
             else:
-                v = fake_int4(torch, core, w)
+                v = through_grid(w, grid.of(n, w))
             for m in [int4[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
                 del m.weight
                 m.weight = v
@@ -1111,13 +1142,9 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
             act["on"] = False
             t = teacher(r["float"].to(dev).float(), ids, mask)[0, r["start"]:]
         act["on"] = True
-        hidden = enc(mel_of(r["clip"]))
-        s = dec(hidden, ids, mask)[0, r["start"]:]
+        s = dec(enc(mel_of(r["clip"])), ids, mask)[0, r["start"]:]
         total = F.kl_div(F.log_softmax(s, -1), F.log_softmax(t, -1), log_target=True,
                          reduction="sum")
-        if mse and ce:  # a training step's loss; the held-back KL stays the KL alone
-            ref = r["float"].to(dev).float()
-            total = total + mse * count_of(r) * ((hidden - ref) ** 2).sum() / (ref ** 2).sum()
         if ce:
             labels = r["labels"][r["start"]:].to(dev)
             total = total + ce * F.cross_entropy(s, labels, reduction="sum")
@@ -1125,8 +1152,6 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
 
     def count_of(r):
         return r["ids"].shape[1] - r["start"]
-
-    mse = float(qat.get("encoder_mse", 0.0))
 
     def choose_kl():
         with torch.no_grad():
@@ -1147,6 +1172,9 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     ])
     rng, step, since = random.Random(qat["seed"]), 0, 0
     report["stopped"] = "epochs"
+    cap = qat.get("max_steps")
+    if cap is not None:
+        report["max_steps"] = int(cap)
     for epoch in range(qat["epochs"]):
         order = list(range(len(train)))
         rng.shuffle(order)
@@ -1161,6 +1189,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
                 place(True)
                 (loss_of(r, qat["ce"]) / count).backward()
             opt.step()
+            grid.clear()
             if step % qat["check_every"] == 0:
                 k = choose_kl()
                 history.append([step, k])
@@ -1173,7 +1202,10 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
                 if since >= qat["patience"]:
                     report["stopped"] = "patience"
                     break
-        if report["stopped"] == "patience":
+            if cap is not None and step >= cap:
+                report["stopped"] = "max_steps"
+                break
+        if report["stopped"] in ("patience", "max_steps"):
             break
     if step % qat["check_every"]:
         k = choose_kl()
@@ -1186,6 +1218,7 @@ def qat_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, int4, 
     with torch.no_grad():
         for t, v in zip(trainable, best["state"]):
             t.copy_(v)
+    grid.clear()
     for b in biases:
         b.requires_grad_(False)
     # The modules take the kept float weights as their own (the table and the projection one

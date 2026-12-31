@@ -248,6 +248,166 @@ def test_qat_stops_after_patience_checks_without_a_lower_kl(script, core, tmp_pa
         torch.testing.assert_close(int4[n].weight, floats[n], rtol=0, atol=0)
 
 
+def test_qat_stops_at_max_steps_and_says_so(script, core, tmp_path):
+    report = _qat(script, core, tmp_path, 8, 2, lr=1e-4, ce=0.0, epochs=5, max_steps=3)[1]
+    # Five epochs of two batches would be ten steps; the cap ends the training at the third.
+    assert report["stopped"] == "max_steps" and report["max_steps"] == 3
+    assert report["steps"] == 3 and [s for s, _ in report["history"]] == [0, 1, 2, 3]
+    # A check every second step: the last step is still checked after the loop.
+    late = _qat(
+        script, core, tmp_path, 8, 2, lr=1e-4, ce=0.0, epochs=5, max_steps=3, check_every=2
+    )[1]
+    assert late["stopped"] == "max_steps" and late["steps"] == 3
+    assert [s for s, _ in late["history"]] == [0, 2, 3]
+    # Without a cap the epochs end it, and the report names no cap.
+    free = _qat(script, core, tmp_path, 8, 2, lr=1e-4, ce=0.0, epochs=2)[1]
+    assert free["stopped"] == "epochs" and free["steps"] == 4 and "max_steps" not in free
+
+
+class _RecordingTorch:
+    """`torch` whose Adam records every trainable tensor's gradient at each step."""
+
+    def __init__(self, grads: list[list[Any]]):
+        adam: Any = torch.optim.Adam
+
+        class Adam(adam):
+            def step(self, *args: Any, **kwargs: Any) -> Any:
+                grads.append(
+                    [
+                        None if p.grad is None else p.grad.detach().clone()
+                        for g in self.param_groups
+                        for p in g["params"]
+                    ]
+                )
+                return super().step(*args, **kwargs)
+
+        self.optim = type("optim", (), {"Adam": Adam})
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(torch, name)
+
+
+def _recorded_qat(
+    script,
+    core,
+    tmp_path,
+    monkeypatch,
+    model,
+    grid,
+    tokenizer=None,
+    processor=None,
+    **settings: Any,
+):
+    """`qat_int4` with `grid` as its `Int4Grid`, recording every step's gradients and every loss
+    it calls `backward` on."""
+    enc, dec, teacher, teacher_enc, int4 = model
+    clips = _clips(tmp_path, 10)
+    tuning = {"min_choose_rows": 2, "train": clips[:8], "choose": clips[8:]}
+    grads: list[list[Any]] = []
+    losses: list[Any] = []
+    backward = torch.Tensor.backward
+
+    def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        losses.append(self.detach().clone())
+        return backward(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(script, "Int4Grid", grid)
+        patch.setattr(torch.Tensor, "backward", recorded)
+        grids, report = script["qat_int4"](
+            _RecordingTorch(grads), core, enc, dec, teacher_enc, teacher,
+            processor or SimpleProcessor(), tokenizer or _Tokenizer(), int4, tuning,
+            {**QAT, **settings}, "sw", lambda r: None,
+        )  # fmt: skip
+    return grids, report, grads, losses, int4
+
+
+def _no_cache(script):
+    class NoCache(script["Int4Grid"]):
+        # The grid as QAT built it before the cache: computed again for every clip.
+        def of(self, name, w):
+            return script["int4_values"](self.torch, self.core, w)
+
+    return NoCache
+
+
+def _checking(script, log: dict[str, Any]):
+    grid: Any = script["Int4Grid"]
+
+    class Checking(grid):
+        # Every value handed out is the one the weights have now; counts the computations and
+        # the states whose values differ from the previous ones.
+        def of(self, name, w):
+            fresh = name not in self.values
+            got = super().of(name, w)
+            assert torch.equal(got, script["int4_values"](self.torch, self.core, w)), name
+            if fresh:
+                log["computed"][name] = log["computed"].get(name, 0) + 1
+                if name in log["last"] and not torch.equal(log["last"][name], got):
+                    log["moved"] += 1
+                log["last"][name] = got
+            return got
+
+    return Checking
+
+
+def assert_qat_grid_cache_changes_nothing(script, core, tmp_path, monkeypatch, build, **kw: Any):
+    model = build()
+    twin = copy.deepcopy(model)
+    settings = {"lr": 1e-3, "epochs": 2, "check_every": 1, **kw.pop("settings", {})}
+    cached = _recorded_qat(
+        script, core, tmp_path, monkeypatch, model, script["Int4Grid"], **kw, **settings
+    )
+    plain = _recorded_qat(
+        script, core, tmp_path / "plain", monkeypatch, twin, _no_cache(script), **kw, **settings
+    )
+    (g1, r1, d1, l1, m1), (g2, r2, d2, l2, m2) = cached, plain
+    assert r1["steps"] == r2["steps"] >= 3 and len(d1) == len(d2) == r1["steps"]
+    assert r1["history"] == r2["history"] and r1["kl_kept"] == r2["kl_kept"]
+    assert len(l1) == len(l2) > 0
+    for a, b in zip(l1, l2, strict=True):
+        assert torch.equal(a, b)
+    for step_a, step_b in zip(d1, d2, strict=True):
+        assert any(a is not None for a in step_a)
+        for a, b in zip(step_a, step_b, strict=True):
+            assert (a is None and b is None) or torch.equal(a, b)
+    for n in m1:
+        assert torch.equal(m1[n].weight, m2[n].weight), n
+        np.testing.assert_array_equal(g1[n][0], g2[n][0])
+        np.testing.assert_array_equal(g1[n][1], g2[n][1])
+    return r1
+
+
+def test_qat_grid_cache_gives_bit_for_bit_the_training_without_it(
+    script, core, tmp_path, monkeypatch
+):
+    # Same losses, gradients at every step, held-back checks, kept weights, codes and scales.
+    assert_qat_grid_cache_changes_nothing(
+        script, core, tmp_path, monkeypatch, lambda: _whisper(script)
+    )
+    assert_qat_grid_cache_changes_nothing(
+        script, core, tmp_path / "two", monkeypatch, lambda: _whisper(script),
+        settings={"check_every": 2},
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("check_every", [1, 2])
+def test_qat_computes_the_grid_once_for_each_state_of_the_weights(
+    script, core, tmp_path, monkeypatch, check_every
+):
+    log: dict[str, Any] = {"computed": {}, "last": {}, "moved": 0}
+    report = _recorded_qat(
+        script, core, tmp_path, monkeypatch, _whisper(script), _checking(script, log),
+        lr=1e-3, epochs=2, check_every=check_every,
+    )[1]  # fmt: skip
+    steps = report["steps"]
+    # Once before the first step (the step-0 check and the first step's clips share it), then once
+    # after every optimizer step, whether a held-back check or the next step's clips ask first.
+    int4_names = [n for n in log["computed"]]
+    assert int4_names and all(log["computed"][n] == 1 + steps for n in int4_names)
+    assert log["moved"] > 0  # the steps change codes, so a stale grid would show
+
+
 @pytest.mark.parametrize(("train", "choose"), [(3, 2), (8, 1)])
 def test_qat_declines_too_few_clips_and_rounds_the_float_weights(
     script, core, tmp_path, train, choose
@@ -265,8 +425,11 @@ def test_qat_declines_too_few_clips_and_rounds_the_float_weights(
 
 
 def test_tuned_grids_runs_qat_then_the_tuning_and_leaves_the_model_on_the_cpu(
-    script, core, tmp_path
+    script, core, tmp_path, monkeypatch
 ):
+    # On the CPU, as `_qat` below runs: its first KL is compared to this one's, and the same
+    # sums on another device differ in the last digits.
+    monkeypatch.setitem(script, "training_device", lambda torch: "cpu")
     torch.manual_seed(0)
     enc, dec, _, _, _ = _whisper(script)
     clips = _clips(tmp_path, 10)
@@ -406,13 +569,18 @@ def test_a_cache_another_convert_wrote_first_is_kept(script, tmp_path):
     assert [p.name for p in folder.parent.iterdir()] == ["key"]  # no half-written folder left
 
 
-@pytest.mark.parametrize("identity", ["fake_int4", "int8_input", "fake_int8_head"])
+def _no_int4(torch, core, w):
+    # The int4 grid taken away: the values QAT trains through (`int4_values`) are the weights.
+    return w.detach().reshape(w.shape[0], -1, core.GROUP)
+
+
+@pytest.mark.parametrize("identity", ["int4_values", "int8_input", "fake_int8_head"])
 def test_the_held_back_kl_sees_every_rounding_the_file_makes(script, core, tmp_path, identity):
     # QAT's KL is measured through the fully connected weights' int4 grid, the int8 inputs and the
     # output projection's int8 grid: each taken away gives another KL.
     real = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
     keep = {
-        "fake_int4": lambda torch, core, w: w,
+        "int4_values": _no_int4,
         "int8_input": lambda torch, x: x,
         "fake_int8_head": lambda torch, w: w,
     }[identity]
@@ -426,7 +594,7 @@ def test_the_teacher_hears_the_float_encoder_and_the_student_its_own(script, cor
     # teacher's states held at float16, near 0. The student's encoder alone moved, a weight
     # QAT does not train (a convolution's), the KL is that encoder's, which the teacher does not
     # hear.
-    script["fake_int4"] = lambda torch, core, w: w
+    script["int4_values"] = _no_int4
     script["int8_input"] = lambda torch, x: x
     script["fake_int8_head"] = lambda torch, w: w
     none = _qat(script, core, tmp_path, 8, 2, lr=0.0, patience=1)[1]["kl_before"]
@@ -539,27 +707,6 @@ def test_qat_reports_its_start_and_trains_the_encoder_at_its_own_rate(script, co
     assert report["init"] == {"method": "gptq", "rows": 2, "weights": 6}
     _, nearest, _, _, _ = _qat(script, core, tmp_path, 8, 2)
     assert nearest["init"] == {"method": "nearest"}
-
-
-def test_the_encoder_error_trains_but_the_held_back_kl_is_the_kl_alone(script, core, tmp_path):
-    _, plain, _, _, _ = _qat(script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2)
-    _, mixed, _, _, _ = _qat(
-        script, core, tmp_path, 8, 2, init="gptq", gptq_rows=2, encoder_mse=5.0
-    )
-    # The same start measured the same way; the steps after it trained on different losses.
-    assert mixed["history"][0] == plain["history"][0]
-    assert mixed["history"][1:] != plain["history"][1:]
-
-
-def test_gptq_start_with_clip_search_moves_some_scales_below_the_largest_value(script, core):
-    enc, _, _, _, int4 = _whisper(script)
-    torch.manual_seed(1)
-    mels = [torch.randn(1, 80, 3000) for _ in range(2)]
-    script["gptq_start"](torch, core, enc, int4, mels, clip=True)
-    w = int4["encoder.layers.0.fc1"].weight.detach().float().numpy()
-    blocks = w.reshape(w.shape[0], -1, 32)
-    peak = np.abs(blocks).max(axis=2)
-    assert np.isfinite(w).all() and (peak > 0).all()
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
