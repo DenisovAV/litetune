@@ -5177,3 +5177,18 @@ def test_ci_installs_the_versions_the_environments_pin():
         pinned = dict(r.split("==") for r in env.requirements if ";" not in r)
         assert set(installed) == needed
         assert installed == {k: pinned[k] for k in needed}
+    # The int4 job takes each package from the environment its tests stand in for: torch from
+    # training (QAT), litert-lm-builder from the export, onnx and onnxruntime from the ONNX ones.
+    (job,) = [j for j in jobs if j.startswith("int4-tuning-on-small-models:\n")]
+    installed = dict(re.findall(r"([\w-]+)==([\w.]+)", job))
+    sources = {
+        "torch": envs.TRAIN,
+        "transformers": envs.TRAIN,
+        "litert-lm-builder": envs.EXPORT,
+        "onnx": envs.ONNX_EXPORT,
+        "onnxruntime": envs.ONNX_RUNTIME,
+    }
+    assert set(installed) == set(sources)
+    for package, env in sources.items():
+        pinned = dict(r.split("==") for r in env.requirements if ";" not in r)
+        assert installed[package] == pinned[package], package

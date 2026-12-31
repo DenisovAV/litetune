@@ -5,11 +5,11 @@ before conversion, passed as `--reference` — on held-out rows. The rest of the
 calls it the float model; "twin" says that it is the converted model's own source
 and not another checkpoint. The converted model
 is a `.litertlm`, a folder `convert onnx` wrote, or a base with a LoRA file
-(`--lora-file`) — or a Whisper's LiteRT file or ONNX folder, compared on word error rate
+(`--lora-file`) — or a Whisper's `.litertlm`, `.tflite` or ONNX folder, compared on word error rate
 ([Speech to text](tasks.md#speech-to-text-a-whisper)), or a robot policy's LiteRT or ONNX folder,
 compared on its actions and on the tasks it completes in a simulator
 ([Robot actions](tasks.md#robot-actions-a-vla-policy)) — run on the CPU, on the GPU (`--backend gpu`), or on the NPU a file
-was compiled for (`--backend npu`; a Whisper's file runs on the CPU or the GPU). That is what makes
+was compiled for (`--backend npu`; a Whisper's graph runs on the CPU or the GPU). That is what makes
 the difference between the two the conversion cost rather than a mixture of that
 and whatever training did, and the verdict is the exit code
 ([Exit codes](reference.md#exit-codes)). Point it at a different checkpoint — an
@@ -35,7 +35,15 @@ A Whisper's `convert.json` records the sha256 of the checkpoint's weights and `c
 `verify` compares them with the reference's and, when they differ, measures no cost: the run is
 `unmeasured`, or `failed_harness` under `--max-conversion-cost`. Without those digests on both
 sides (a Hub id, or a folder from before the record) the manifest says under `limitations` that
-the reference was not shown to be the file's source.
+the reference was not shown to be the file's source, and under `--max-conversion-cost` the run
+is `failed_harness`.
+
+A Whisper ONNX folder's files are compared with the sha256 its `convert onnx` recorded. A file
+added beside them that loading the folder could read (a graph, external data, a config, a
+tokenizer) fails the harness; hidden files such as Finder's `.DS_Store`, and reports (`.md`,
+`.log`, `.csv`, a `.json` named as no config or tokenizer) are passed over. A folder whose record
+holds no file digests is measured with that said under `limitations`, and is `failed_harness`
+under `--max-conversion-cost`.
 
 A decision model's verify reads the record too, and an embedding file's when one is there
 (embedding converts write none: their convert.json ties the file to its checkpoint). On those

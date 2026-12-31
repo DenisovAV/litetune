@@ -531,6 +531,49 @@ def unseen_video_problem(
     )
 
 
+def decision_rows_problem(model: str, source: CalibrationSource) -> str | None:
+    """Why the rows of `source` cannot calibrate the decision checkpoint at `model`, or None.
+
+    A row whose prompt ends with the recorded decision's question and options is checked as
+    `tune` checks it (`decisions.rendered_state_problem`). The split `tune` recorded
+    (`FROM_TUNE`) is the one it trained the decision on, so there every row is checked; in
+    rows given by `--calibration-data` any other row is taken as it is, as is every row of a
+    checkpoint that records no decision."""
+    from litetune.decisions import DecisionError, decision_from, rendered_state_problem
+
+    if source.path is None or not source.path.is_file():
+        return None
+    try:
+        read = models.read_training_record(model)
+    except (OSError, ValueError):
+        return None
+    if read is None or read[0].get("decision") is None:
+        return None
+    try:
+        decision = decision_from(read[0]["decision"], str(read[1]))
+    except DecisionError as exc:
+        return str(exc)
+    suffix = decision.render("")
+    try:
+        lines = source.path.read_bytes().decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the calibration rows ({source.detail}) could not be read: {exc}"
+    for lineno, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line) if line.strip() else None
+        except ValueError:
+            continue
+        prompt = row.get("prompt") if isinstance(row, dict) else None
+        if not isinstance(prompt, str):
+            continue
+        if source.origin != FROM_TUNE and not prompt.endswith(suffix):
+            continue
+        problem = rendered_state_problem(prompt, decision)
+        if problem is not None:
+            return f"the calibration rows ({source.detail}), line {lineno}: {problem}"
+    return None
+
+
 def picture_evidence(model: str, base_model: str | None = None) -> PictureEvidence:
     """`PictureEvidence` for the checkpoint at `model`; `base_model` is `--base-model`.
 
@@ -1120,6 +1163,9 @@ def run_gptq(
         problem = unseen_video_problem(trained, source, base_model)
         if problem is not None:
             return unfinished(problem, source)
+    problem = decision_rows_problem(trained, source)
+    if problem is not None:
+        return unfinished(problem, source)
     fields: dict[str, Any] = {
         "source": source,
         "rendering": rendering,

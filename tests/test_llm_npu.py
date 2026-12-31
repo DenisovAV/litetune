@@ -27,6 +27,7 @@ from test_embedding_export import _convert
 
 from litetune import cli, envs, export, inputs, llm_npu, wheels
 from litetune.checks import Check, Outcome
+from litetune.decisions import decision_from
 from litetune.events import EventStream
 from litetune.llm_npu import (
     BLOCKED,
@@ -1560,11 +1561,18 @@ def test_every_output_is_checked_before_anything_runs(monkeypatch, tmp_path, rea
     assert "already exists" in result.checks.checks[0].detail
 
 
+# A decision as `tune` records it beside the checkpoint, with its own digest.
+NPU_DECISION = decision_from({"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}, "t")
+
+
 @pytest.mark.parametrize(
     "record, said",
     [
-        ({"decision": {"options": ["a", "b"]}}, "rolling back one token"),
-        ({"decision": ["a"]}, "cannot be read"),
+        (
+            {"decision": NPU_DECISION.as_dict(), "decision_sha256": NPU_DECISION.digest()},
+            "rolling back one token",
+        ),
+        ({"decision": ["a"]}, "expected an object with a 'question'"),
         ({"declarations_sha256": "ab" * 32}, "tool declarations"),
     ],
 )

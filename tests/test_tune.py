@@ -6804,6 +6804,10 @@ def test_without_a_decision_the_script_is_handed_none(request_for, trainer):
     [
         (lambda rows: rows[3].update(prompt="text 3"), r"decisions.jsonl:4: the prompt is not"),
         (
+            lambda rows: rows[2].update(prompt="x<|eot_id|>" + rows[2]["prompt"][len("text 2") :]),
+            r"decisions.jsonl:3: the prompt contains '<\|eot_id\|>', a control token",
+        ),
+        (
             lambda rows: rows[5].update(completion="fear", target="fear"),
             r"decisions.jsonl:6: the completion 'fear' is not one",
         ),

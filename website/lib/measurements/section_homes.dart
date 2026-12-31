@@ -360,6 +360,11 @@ const Map<String, SectionHome> kSectionHomes = {
     docs: null,
     date: '2026-12-26',
   ),
+  'whisper-tiny-base-and-small-on-fleurs-in-eight-languages': (
+    models: ['whisper-tiny', 'whisper-base', 'whisper-small'],
+    docs: null,
+    date: '2026-12-31',
+  ),
   'speech-to-text-whisper-on-fleurs-swahili': (
     models: ['whisper-tiny', 'whisper-base', 'whisper-small'],
     docs: null,

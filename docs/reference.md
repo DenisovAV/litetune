@@ -144,8 +144,8 @@ ai-edge-litert and ONNX Runtime: `tune`, `convert litertlm`, `convert onnx` and 
 (`vla-groot`'s pins with LIBERO and MuJoCo); for π0.5, `vla-pi05` (LeRobot with its `pi`, `peft`
 and `dataset` extras, ai-edge-litert and ONNX Runtime: the same four uses) and `vla-pi05-sim`
 (`vla-pi05`'s pins with LIBERO and MuJoCo). A Whisper builds none of its own: `tune` and `verify`'s
-reference use `tune`'s environment, `convert litertlm` and `verify` of its LiteRT file the
-export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
+reference use `tune`'s environment, `convert litertlm`, `convert tflite` and `verify` of its
+LiteRT file the export environment, and its ONNX folders the ONNX ones above; `prepare` of speech rows pulls
 nothing.
 
 `litetune env` shows what is on disk and `litetune env --clean` removes it; the
@@ -197,6 +197,18 @@ share one.
   script itself, the stage environment's pins, and the host) decodes those ids instead of
   generating again, notes it, and records it as `generations_reused` in the backend's manifest.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
+  `stt-int4/` holds a Whisper checkpoint's trained int4 weights, two folders per key: `<key>`,
+  the weights a convert exports, and `<key>-qat`, those QAT left before the tuning. The key is
+  the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
+  the training clips' contents, transcripts and languages, the clips that choose the step and
+  fit the tuning, the settings, the language, the training script with the clip code and
+  `gptq_core.py` it runs and the constants filled into it, and litetune's version. A
+  `convert litertlm`, `convert tflite` or `convert onnx` at int4 that finds `<key>` reads it and
+  trains nothing; one that finds only `<key>-qat` runs the tuning on its weights; one that finds
+  neither trains both. An entry that cannot be read is trained again and replaced. Its
+  `int4.cache` in `convert.json` says which was read, and names a folder it could not write;
+  the next convert then does again what that folder would have spared it. A Hub id is not cached. Delete both folders of a key
+  (or `stt-int4/`) to train from the start; deleting `<key>` alone keeps QAT's weights.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
 until `reference cached at ...` is printed, copy `vla-reference/` to the machine that runs the
@@ -279,6 +291,12 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
+A Whisper's int4 training is the exception: `convert` resolves its device as
+`tune` does, in the same order and by the same `LITETUNE_DEVICE`, and runs it on
+`mps` under `tune`'s memory policy. Where that policy is refused, a convert that
+finds the trained weights cached exports them; one that would have to train
+stops before the export. Where the device probe gives no answer, the training
+runs on CUDA or the CPU, never on `mps`.
 `convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
 WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
 GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
@@ -520,8 +538,8 @@ An embedding model's runs keep no checkpoint and refuse `--resume`.
 |---|---|
 | `--prompt-mode` | Optional, never defaulted. `prerendered` means the prompt already carries its control tokens — your app renders the tool declarations into it — and the runtime must not template it again; `runtime_rendered` means the prompt is bare text and the runtime applies the model's chat template. Without the flag `tune` reads the mode off the training prompts (a turn opened as the model's chat template writes it — the marker at the start of the prompt or of a line, then a role and the template's separator, such as `<|im_start|>user` and a newline — in every prompt: `prerendered`; in none: `runtime_rendered`) and refuses a split with both, naming a row of each. A declared mode that any prompt contradicts is refused unless you add `--force-prompt-mode`. `verify`, which measures rather than trains, still reads a split by its share: at least 90% `prerendered`, at most 10% `runtime_rendered`. `tune` records the mode beside the checkpoint; `verify` reads it through `--reference` and `bundle` through `--train-metrics`, and each refuses a different value — the wrong mode produces a fluent wrong answer, not an error. |
 | `--adapter` | For a LoRA run, pass `<tune output>/adapter`, from outside `--output-dir`. Without it the bundle carries only the merged weights. |
-| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at, unless the base is held in 4 bits or does not fit in float32 and does in bfloat16, which train in `bfloat16` there too; pass `--dtype bfloat16` to train in it there. A bfloat16 LoRA and a 4-bit one on `mps` are measured in [MEASUREMENTS.md](../MEASUREMENTS.md#on-a-macs-gpu-qwen25-05b). The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. |
-| `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. The default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path. |
+| `--dtype` | Training precision for `tune`. Default `bfloat16`, except on `mps`, where it is `float32`, the dtype the float reference loads at, unless the base is held in 4 bits or does not fit in float32 and does in bfloat16, which train in `bfloat16` there too; pass `--dtype bfloat16` to train in it there. A bfloat16 LoRA and a 4-bit one on `mps` are measured in [MEASUREMENTS.md](../MEASUREMENTS.md#on-a-macs-gpu-qwen25-05b). The report's `request` records what you passed (`dtype_declared`), what the run trained in (`dtype`) and why (`dtype_source`); a run that stopped before its device was known, or was refused on `mps`, records `dtype: null` and an `undecided` source. On the one CPU measured, bfloat16 matmuls ran single-threaded, and `--dtype float32` trains on every core instead of one. It is not a mismatch with the rest of the pipeline — export passes no dtype at all, and the float reference always loads at float32 whatever this flag says. What it changes is comparability with a particular published run: [MEASUREMENTS.md](../MEASUREMENTS.md) records the banking77 runs' dtype — bfloat16, trained on a GPU where this flag's reason does not apply — and says nothing about the headline table's, so the report records yours. On a VLA policy it is taken by GR00T and π0.5 only, as `bfloat16` or `float32`, and passed to LeRobot as `--policy.dtype`; SmolVLA refuses it. A Whisper trains in `float32` and takes only `--dtype float32`. |
+| `--micro-batch-size` | Examples in one training forward. `--batch-size` remains the optimiser batch: losses are weighted by their number of supervised tokens, gradients accumulate across its microbatches, and the optimiser still steps once per effective batch. For a language model the default is 1 on MPS to bound unified-memory use and the full `--batch-size` on CPU and CUDA, preserving their previous path; a VLA policy and a Whisper default to the whole batch on every device. On a VLA policy it must divide `--batch-size`: LeRobot runs `--batch-size` divided by it gradient-accumulation steps of that many examples. On a Whisper it may not exceed `--batch-size`, and each pass's loss is weighted by its share of the batch's labelled tokens. |
 | `--quantized-base` | Whether a LoRA run holds its base in 4 bits. `auto`, the default, does so on CUDA only when the base's bfloat16 weights do not fit the GPU, and on a Mac's GPU applies the same rule against Metal's recommended working set; `nf4` always, on rows with a picture on CUDA only; `none` never ([A base too large for the GPU](#a-base-too-large-for-the-gpu-4-bits-qlora)). |
 | `--base-model-revision` | Takes a commit sha. `main` and other moving refs are refused: they resolve to different weights on different days while the bundle reads identically. |
 | `--scorer` | What counts as correct, on `verify`. Without it, the rows choose: targets that are calls are scored `tool-call`, strings `exact-text`, rows that give a `schema` `json-schema`, a robot policy's export `action` ([Robot actions](tasks.md#robot-actions-a-vla-policy)), and a Whisper's file or folder `wer` ([Speech to text](tasks.md#speech-to-text-a-whisper)). Given, it has to agree with the rows, or `verify` refuses before anything runs; a file that mixes calls and strings is refused either way ([Structured output](tasks.md#structured-output-json-by-a-schema)). The manifest records which one ran and how it was chosen, because two manifests scored differently are not comparable. |

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_decisions import ADDED_MARKERS
 
 from litetune import calibration, devices, envs
 from litetune.decision_section import payload_bytes
@@ -518,6 +519,20 @@ def test_a_decision_record_whose_digest_is_not_its_own_is_refused(split, tmp_pat
 
     assert status == "failed_harness"
     assert "not its own" in check(fields, ROWS_CHECK)["detail"]
+
+
+@pytest.mark.parametrize("marker", ADDED_MARKERS)
+def test_a_decision_record_holding_a_familys_structural_marker_is_refused(split, tmp_path, marker):
+    s = split()
+    decision = json.loads(json.dumps(s["record"]["decision"]))
+    decision["options"][0]["description"] = f"said {marker} here"
+    record = dict(s["record"], decision=decision)
+
+    status, fields = run(job_for(s, tmp_path), record)
+
+    assert status == "failed_harness"
+    assert "control token" in check(fields, ROWS_CHECK)["detail"]
+    assert repr(marker) in check(fields, ROWS_CHECK)["detail"]
 
 
 @pytest.fixture
@@ -1136,6 +1151,21 @@ def test_rows_rendered_with_another_decision_are_refused_by_line(split, tmp_path
 
     assert status == "failed_harness"
     assert f"{bad}:1: the prompt is not a state rendered" in check(fields, ROWS_CHECK)["detail"]
+
+
+@pytest.mark.parametrize("side", ["heldout", "calibration"])
+def test_a_rendered_state_holding_control_text_is_refused_by_line(split, tmp_path, side):
+    s = split()
+    path = Path(s[side])
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows[0]["prompt"] = s["decision"].render("x<|eot_id|>")
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    status, fields = run(job_for(s, tmp_path), s["record"])
+
+    assert status == "failed_harness"
+    detail = check(fields, ROWS_CHECK)["detail"]
+    assert f"{path}:1: the prompt contains '<|eot_id|>', a control token" in detail
 
 
 def test_a_float_twin_within_the_tolerance_passes(split, tmp_path):

@@ -162,25 +162,56 @@ def test_a_split_listing_one_clip_id_twice_is_refused(tmp_path):
         stt_dataset.read_split(path)
 
 
-@pytest.mark.parametrize("fmt", ["litertlm", "onnx"])
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite", "onnx"])
 def test_a_precision_folder_is_known_by_its_file_and_its_runs_record(tmp_path, fmt):
     folder = tmp_path / "c" / "x"
     folder.mkdir(parents=True)
     (folder / stt_dataset.FOLDER_FILES[fmt]).write_text("x")
     record = tmp_path / "c" / stt_dataset.CONVERT_RECORD_NAME
-    other = "onnx" if fmt == "litertlm" else "litertlm"
     is_folder = {
         "litertlm": stt_dataset.is_stt_litert_folder,
+        "tflite": stt_dataset.is_stt_litert_folder,
         "onnx": stt_dataset.is_stt_onnx_folder,
     }
+    assert set(is_folder) == set(stt_dataset.FOLDER_FILES)
     assert not is_folder[fmt](folder)  # no record
     record.write_text(json.dumps({"direction": "vla", "format": fmt}))
     assert not is_folder[fmt](folder)
-    record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": other}))
-    assert not is_folder[fmt](folder)
+    for other in set(stt_dataset.FOLDER_FILES) - {fmt}:
+        # The record names a format whose file the folder does not hold.
+        record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": other}))
+        assert not stt_dataset.is_stt_litert_folder(folder)
+        assert not stt_dataset.is_stt_onnx_folder(folder)
     record.write_text(json.dumps({"direction": stt_dataset.DIRECTION, "format": fmt}))
     assert is_folder[fmt](folder)
-    assert not is_folder[other](folder)
+    other_kind = (
+        stt_dataset.is_stt_litert_folder if fmt == "onnx" else stt_dataset.is_stt_onnx_folder
+    )
+    assert not other_kind(folder)
+
+
+def test_each_litert_format_writes_the_file_stt_dataset_knows_its_folder_by():
+    for fmt, name in stt_litert.FILE_NAMES.items():
+        assert stt_dataset.FOLDER_FILES[fmt] == name
+    assert set(stt_litert.FILE_NAMES) == set(stt_dataset.LITERT_FORMATS)
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite"])
+def test_a_precision_folders_file_names_it_only_as_its_runs_format(tmp_path, fmt):
+    folder = tmp_path / "c" / "int8"
+    folder.mkdir(parents=True)
+    for name in stt_litert.FILE_NAMES.values():
+        (folder / name).write_bytes(b"x")
+    (folder / "tokenizer.json").write_text("{}")
+    (tmp_path / "c" / stt_dataset.CONVERT_RECORD_NAME).write_text(
+        json.dumps({"direction": stt_dataset.DIRECTION, "format": fmt})
+    )
+    other = next(f for f in stt_litert.FILE_NAMES if f != fmt)
+    assert stt_dataset.stt_litert_folder(folder) == folder
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAMES[fmt]) == folder
+    # The other format's file, left beside it, is not what this run wrote.
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAMES[other]) is None
+    assert stt_dataset.stt_litert_folder(folder / "tokenizer.json") is None
 
 
 def test_sha256_file_reads_a_file_longer_than_one_block(tmp_path):
@@ -436,6 +467,8 @@ class FakeSttToolchain:
     # Called with (script name, spec) and returns the result the script writes, or None.
     answer: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None
     specs: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    # The environment each stage script was run with (`env=`), in order.
+    run_envs: list[Any] = field(default_factory=list)
 
     def __call__(self, args, timeout: int = 3600, **kwargs) -> subprocess.CompletedProcess:
         if len(args) >= 2 and args[1] == "-c":
@@ -448,6 +481,7 @@ class FakeSttToolchain:
         script = Path(args[1]).name
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
         self.specs.append((script, spec))
+        self.run_envs.append(kwargs.get("env"))
         result = self.answer(script, spec) if self.answer else None
         if result is not None:
             Path(spec["result_out"]).write_text(json.dumps(result), encoding="utf-8")
@@ -598,34 +632,136 @@ SIGNATURES = {
 }
 
 
-def exported(match: dict[str, Any] | None = None, fp32_diff: float = 1e-5):
+SHARED_TABLE: dict[str, Any] = {"tensor": "embed", "int8_per_row": True, "shared": True}
+# The script's read-back of the int8 output projection and the table against its grid
+# (`match_head`): both exactly its values.
+HEAD_SAME: dict[str, Any] = {"head": True, "table": True}
+TUNED: dict[str, Any] = {"tuned": True, "kl_before": 0.02, "kl_kept": 0.015, "step_kept": 400}
+TRAINED: dict[str, Any] = {"trained": True, "kl_before": 0.05, "kl_kept": 0.0125, "step_kept": 700}
+
+
+def container_report(precision: str, **change: Any) -> dict[str, Any]:
+    """What the script reads back from a precision's `.litertlm` (`read_container`) when it is
+    the container the app reads."""
+    return {
+        "bytes": 100,
+        "magic": "LITERTLM",
+        "major_version": 1,
+        "sections_in_file": True,
+        "graph_metadata": ["min_runtime_version"],
+        "sections": [
+            {"type": "Speech2TextMetadataProto", "items": {"sha256": "m"}, "bytes": 8},
+            {"type": "HF_Tokenizer_Zlib", "items": {"sha256": "t"}, "bytes": 40},
+            {
+                "type": "TFLiteModel",
+                "items": {"model_type": "tf_lite_encoder_decoder", "sha256": "g"},
+                "bytes": 50,
+            },
+        ],
+        "graph_sha256": "graph-" + precision,
+        "graph_same": True,
+        "tokenizer_same": True,
+        "tokenizer_size_matches": True,
+        "metadata": {"asr_model_type": "whisper", "decode_stop_token_id": 50257},
+        "stop_token_id": 50257,
+        **change,
+    }
+
+
+def graph_report(precision: str, **change: Any) -> dict[str, Any]:
+    """What the script reads back from a precision's bare `model.tflite` (`read_graph`) when it
+    is the graph the export wrote."""
+    return {
+        "bytes": 50,
+        "graph_sha256": "graph-" + precision,
+        "graph_metadata": ["min_runtime_version"],
+        "graph_same": True,
+        **change,
+    }
+
+
+def exported(
+    match: dict[str, Any] | None = None,
+    fp32_diff: float = 1e-5,
+    fc_found: int = 64,
+    fp16_table: str = "float32",
+    tables: list[dict[str, Any]] | None = None,
+    tuning: dict[str, Any] | None = None,
+    containers: dict[str, dict[str, Any]] | None = None,
+    graphs: dict[str, dict[str, Any] | None] | None = None,
+):
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_litert.SCRIPT_NAME:
             return None
         files = {}
         for entry in spec["precisions"]:
+            precision = entry["precision"]
             Path(entry["path"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(entry["path"]).write_bytes(b"tflite " + entry["precision"].encode())
-            files[entry["precision"]] = {
+            Path(entry["path"]).write_bytes(b"tflite " + precision.encode())
+            files[precision] = {
                 "signatures": SIGNATURES,
-                "logits_max_abs": fp32_diff if entry["precision"] == "fp32" else 0.3,
+                "logits_max_abs": fp32_diff if precision == "fp32" else 0.3,
                 "prompt_argmax_same": True,
                 "seconds": 1.0,
             }
+            # The script packs a container, or copies the graph as the folder's model.tflite.
+            if "container" in entry:
+                Path(entry["container"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(entry["container"]).write_bytes(b"litertlm " + precision.encode())
+                files[precision]["container"] = (containers or {}).get(
+                    precision
+                ) or container_report(precision)
+            else:
+                Path(entry["tflite"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(entry["tflite"]).write_bytes(b"tflite " + precision.encode())
+                files[precision]["graph"] = (
+                    graphs[precision]
+                    if graphs is not None and precision in graphs
+                    else graph_report(precision)
+                )
         result: dict[str, Any] = {
             "stage": "done",
             "wrapper": {"encoder_max_abs": 5e-5, "decoder_max_abs": 4e-5},
             "files": files,
         }
+        if any(e["precision"] == "fp16" for e in spec["precisions"]):
+            result["fp16_table"] = {
+                "table": fp16_table,
+                "bytes": 1,
+                "fp32_bytes": 2,
+                "fp32_shared": True,
+                "shared": fp16_table == "float32",
+            }
         if any(e["precision"] == "int4" for e in spec["precisions"]):
-            gptq = bool(spec["calibration"])
+            trained = bool(spec["calibration"])
             result["int4"] = {
-                "method": "gptq" if gptq else "round_to_nearest",
+                "method": "qat" if trained else "round_to_nearest",
                 "clips": len(spec["calibration"]),
+                # Whisper tiny: 24 encoder and 40 decoder fully connected weights at int4, the
+                # output projection at int8 in the embedding table's buffer, two convolutions
+                # and every other constant float32.
+                "fc_expected": 64,
+                "fc_int4_found": fc_found,
+                "head_expected": 1,
+                "head_int8_found": 1,
+                "not_int4_block32": [],
+                "convs": 2,
+                "conv_other": [],
+                "quantized_other": [],
                 "match": match
                 if match is not None
-                else {"pairs": 65, "unmatched": [], "absent": [], "not_int4_block32": []},
+                else {"pairs": 64, "unmatched": [], "absent": [], "head": HEAD_SAME}
+                if trained
+                else {},
+                "tables": tables if tables is not None else [SHARED_TABLE],
             }
+            if trained:
+                result["int4"]["qat"] = TRAINED
+                result["int4"]["tuning"] = (
+                    tuning
+                    if tuning is not None
+                    else {"tuned": True, "kl_before": 0.02, "kl_kept": 0.015, "step_kept": 400}
+                )
         return result
 
     return answer
@@ -651,19 +787,20 @@ def test_convert_writes_one_folder_per_precision(toolchain, tmp_path):
     assert result.outcome is Outcome.PASSED, result.as_dict()
     for precision in stt_litert.PRECISIONS:
         folder = tmp_path / "lit" / precision
-        assert (folder / "model.tflite").is_file() and (folder / "tokenizer.json").is_file()
+        assert (folder / stt_litert.FILE_NAME).is_file() and (folder / "tokenizer.json").is_file()
         assert not (folder / "config.json").exists()
         assert stt_dataset.is_stt_litert_folder(folder)
         assert not stt_dataset.is_stt_model(folder)
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
     assert record["language"] == "sw" and record["format"] == "litertlm"
     assert record["files"]["int8"]["recipe"] == stt_litert.INT8_RECIPE
-    assert record["files"]["fp16"]["storage"] == stt_litert.STORAGE["fp16"]
+    assert record["files"]["fp16"]["storage"] == stt_litert.FP16_TABLES["float32"]["storage"]
+    assert record["fp16_table"]["table"] == "float32"
     assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
     assert "model.safetensors" in record["checkpoint_sha256"]
 
 
-def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
+def test_int4_is_trained_on_the_split_tune_recorded(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = exported()
@@ -671,15 +808,18 @@ def test_int4_is_gptq_on_the_split_tune_recorded(toolchain, tmp_path):
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
     spec = toolchain.specs[-1][1]
-    assert len(spec["calibration"]) == 32  # every training clip: fewer than CALIBRATION_CLIPS
+    # Every training clip but the ones QAT and the tuning choose their step by.
+    assert len(spec["calibration"]) + len(spec["tuning"]["choose"]) == 32
     int4 = next(e for e in spec["precisions"] if e["precision"] == "int4")
     assert any(r.get("algorithm_key") == "dequantized_weight_recovery" for r in int4["rules"])
 
 
-def test_int4_weights_that_are_not_gptqs_fail(toolchain, tmp_path):
+def test_int4_weights_that_are_not_the_scripts_fail(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
-    toolchain.answer = exported(match={"pairs": 64, "unmatched": ["proj_out"], "absent": []})
+    toolchain.answer = exported(
+        match={"pairs": 63, "unmatched": ["decoder.layers.0.fc1"], "absent": [], "head": HEAD_SAME}
+    )
     result = stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
@@ -746,11 +886,53 @@ def test_the_app_mask_is_causal_and_masks_padding():
 # --- convert onnx ------------------------------------------------------------------------------
 
 
-def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignore[assignment]
+ONNX_TUNED_WEIGHTS = 21
+# What an int4 folder's saved graphs hold (`int4_inventory`): every linear weight int4, the
+# output projection int8 per row and read by the token lookup, the convolutions float.
+ONNX_INT4_WEIGHTS: dict[str, dict[str, Any]] = {
+    "encoder": {
+        "matmul": 20,
+        "matmul_int4": 20,
+        "attention": 4,
+        "attention_int4": 4,
+        "conv": 2,
+        "conv_float": 2,
+        "float_matmul": 0,
+        "float_table": 0,
+        "head": None,
+        "lookups": [],
+        "other_dequantize": [],
+    },
+    "decoder": {
+        "matmul": 24,
+        "matmul_int4": 24,
+        "attention": 0,
+        "attention_int4": 0,
+        "conv": 0,
+        "conv_float": 0,
+        "float_matmul": 0,
+        "float_table": 0,
+        "head": {"bits": 8, "block_size": 512, "blocks": 1, "K": 384},
+        "lookups": [{"bits": 8, "reads_head": True}],
+        "other_dequantize": [],
+    },
+}
+
+
+def built(
+    fail: set[str] = frozenset(),  # type: ignore[assignment]
+    probe_same: bool = True,
+    graphs: dict[str, Any] | None = None,
+    int4: dict[str, Any] | None = None,
+):
+    """The ONNX build script's answer: every variant built, its table shared and, with
+    calibration clips, its int4 the tuned weights; `graphs` and `int4` replace what it reports."""
+
     def answer(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
         if script != stt_onnx.SCRIPT_NAME:
             return None
-        builds, folders = {}, {}
+        builds, folders, rewrites = {}, {}, {}
+        tuned = bool(spec.get("calibration"))
         for v in spec["variants"]:
             ok = v["name"] not in fail
             if ok:
@@ -764,14 +946,68 @@ def built(fail: set[str] = frozenset(), probe_same: bool = True):  # type: ignor
                 config = {"model": {"type": "whisper", "encoder": sessions, "decoder": sessions}}
                 (Path(v["path"]) / "genai_config.json").write_text(json.dumps(config))
                 (Path(v["path"]) / "tokenizer.json").write_text(json.dumps(TOKENIZER))
+                quantized = v["precision"] in ("int8", "int4")
+                rewrites[v["name"]] = {
+                    "bytes_built": 3_000_000,
+                    "bytes": 2_000_000,
+                    "table": {
+                        "kind": "quantized" if quantized else "float",
+                        "table_bytes": 1_000_000,
+                        **(
+                            {
+                                "bits": 8,
+                                "block_size": 512 if v["precision"] == "int4" else 32,
+                                "moved": 0.006,
+                            }
+                            if quantized
+                            else {}
+                        ),
+                    },
+                }
+                if v["precision"] == "int8":
+                    rewrites[v["name"]]["encoder_attention"] = {
+                        "attention": 4,
+                        "int8": 4,
+                        "written": [f"a{i}" for i in range(4)],
+                        "max_moved": 0.004,
+                    }
+                if v["precision"] == "int4":
+                    rewrites[v["name"]]["int4_weights"] = ONNX_INT4_WEIGHTS
+                if quantized and v["provider"] == "cpu":
+                    rewrites[v["name"]]["float16_storage"] = {
+                        "encoder": {
+                            "tensors": 20,
+                            "bytes_before": 12_000_000,
+                            "bytes_after": 6_000_000,
+                        },
+                        "decoder": {
+                            "tensors": 5,
+                            "bytes_before": 1_000_000,
+                            "bytes_after": 500_000,
+                        },
+                        "float32_left": [],
+                    }
+                if tuned and v["precision"] == "int4":
+                    rewrites[v["name"]]["int4"] = {
+                        "written": [f"w{i}" for i in range(ONNX_TUNED_WEIGHTS - 1)] + ["proj_out"],
+                        "read_back_max_abs": 0.0,
+                    }
             builds[v["name"]] = {"returncode": 0 if ok else 1, "seconds": 1.0, "tail": "boom"}
             if ok and v["provider"] == "cpu":
                 folders[v["name"]] = {"tokens": [1, 2], "same": probe_same}
-        return {
+        out = {
             "stage": "done",
             "builds": builds,
+            "graphs": rewrites if graphs is None else graphs,
             "probe": {"reference": [1, 2], "folders": folders},
         }
+        if tuned:
+            out["int4"] = (
+                {"weights": ONNX_TUNED_WEIGHTS, "qat": TRAINED, "tuning": TUNED}
+                if int4 is None
+                else int4
+            )
+        return out
 
     return answer
 
@@ -788,7 +1024,7 @@ def test_convert_onnx_writes_a_folder_per_provider_and_precision(toolchain, tmp_
     assert stt_dataset.is_stt_onnx_folder(tmp_path / "onnx" / "cpu-int4")
     spec = toolchain.specs[-1][1]
     int4 = next(v for v in spec["variants"] if v["name"] == "cpu-int4")
-    assert int4["options"] == ["--extra_options", "algo_config=k_quant_last"]
+    assert int4["options"] == ["--extra_options", "algo_config=k_quant"]
     assert spec["probe_clip"] is not None
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["checkpoint_sha256"] == stt_dataset.checkpoint_digests(tmp_path / "tune")
@@ -907,19 +1143,22 @@ TOKENIZER = {
 }
 
 
-def converted_folder(tmp_path: Path, tuned: Path) -> Path:
+def converted_folder(tmp_path: Path, tuned: Path, fmt: str = "litertlm") -> Path:
+    """The int8 folder a `convert litertlm` (or, with `fmt` "tflite", `convert tflite`) run
+    wrote, with its convert.json."""
     root = tmp_path / "lit"
+    name = stt_litert.FILE_NAMES[fmt]
     (root / "int8").mkdir(parents=True)
-    (root / "int8" / "model.tflite").write_bytes(b"x")
+    (root / "int8" / name).write_bytes(b"x")
     (root / "int8" / "tokenizer.json").write_text(json.dumps(TOKENIZER))
-    digest = stt_dataset.sha256_file(root / "int8" / "model.tflite")
+    digest = stt_dataset.sha256_file(root / "int8" / name)
     record = {
         "direction": "stt",
-        "format": "litertlm",
+        "format": fmt,
         "outcome": "passed",
         "language": "sw",
         "model": str(tuned),
-        "files": {"int8": {"sha256": digest}},
+        "files": {"int8": {"sha256": digest, "graph_sha256": "graph-int8"}},
     }
     (root / "convert.json").write_text(json.dumps(record))
     return root / "int8"
@@ -933,7 +1172,12 @@ def decoded(candidate_ids: Callable[[int], list[int]], text: Callable[[list[int]
                 for i, r in enumerate(spec["rows"])
             }
             runtime = {"accelerator": spec.get("backend"), "fully_accelerated": True}
-            return {"stage": "done", "rows": rows, "runtime": runtime}
+            out = {"stage": "done", "rows": rows, "runtime": runtime}
+            if "container" in spec:
+                out["container"] = container_report("int8")
+            if "graph" in spec:
+                out["graph"] = graph_report("int8")
+            return out
         if script == "reference.py":
             sides = {}
             for side in spec["sides"]:
@@ -1184,20 +1428,29 @@ def test_verify_takes_wer_as_its_scorer():
     assert args.scorer == "wer"
 
 
-def test_fp16_rules_keep_the_embedding_table_int8() -> None:
-    rules = stt_litert.precision_rules("fp16", gptq=False)
-    ops = [r["operation"] for r in rules]
-    assert ops.count("EMBEDDING_LOOKUP") == 1
-    emb = next(r for r in rules if r["operation"] == "EMBEDDING_LOOKUP")
-    assert emb["op_config"]["weight_tensor_config"]["num_bits"] == 8
-    fc = [r for r in rules if r["operation"] == "FULLY_CONNECTED"]
-    assert fc and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 16 for r in fc)
-    assert stt_litert.precision_rules("int8", gptq=False) == "dynamic_wi8_afp32"
+def test_fp16_rules_leave_the_table_float32_or_make_it_int8() -> None:
+    rules = stt_litert.precision_rules("fp16", tuned=False)
+    assert set(rules) == set(stt_litert.FP16_TABLES)
+    assert not any(r["operation"] == "EMBEDDING_LOOKUP" for r in rules["float32"])
+    emb = [r for r in rules["int8"] if r["operation"] == "EMBEDDING_LOOKUP"]
+    assert len(emb) == 1 and emb[0]["op_config"]["weight_tensor_config"]["num_bits"] == 8
+    for table in rules.values():
+        fc = [r for r in table if r["operation"] == "FULLY_CONNECTED"]
+        cast = [r for r in fc if r["algorithm_key"] != "no_quantize"]
+        assert cast and all(r["op_config"]["weight_tensor_config"]["num_bits"] == 16 for r in cast)
+    # With the float32 table the output projection keeps reading the table's buffer.
+    head = [r for r in rules["float32"] if r["algorithm_key"] == "no_quantize"]
+    assert [(r["operation"], r["regex"]) for r in head] == [
+        ("FULLY_CONNECTED", stt_litert.HEAD_SCOPE)
+    ]
+    assert not any(r["algorithm_key"] == "no_quantize" for r in rules["int8"])
+    assert stt_litert.precision_rules("int8", tuned=False) == "dynamic_wi8_afp32"
 
 
 def test_every_precision_names_what_its_file_stores() -> None:
     assert set(stt_litert.STORAGE) == set(stt_litert.PRECISIONS)
-    assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, int8 embedding table")
+    assert stt_litert.STORAGE["fp16"].startswith("fp16 weights, float32 embedding table")
+    assert stt_litert.FP16_TABLES["int8"]["storage"].startswith("fp16 weights, int8 embedding")
 
 
 class _FakeOg:
@@ -1370,28 +1623,55 @@ def test_a_threshold_against_a_reference_not_shown_to_be_the_source_is_not_a_pas
 @pytest.mark.parametrize(
     ("info", "outcome"),
     [
-        ({"method": "gptq", "clips": 4, "match": {"pairs": 0}}, Outcome.UNCHECKED),
-        ({"method": "gptq", "clips": 4, "match": {}}, Outcome.UNCHECKED),
+        ({"method": "qat", "clips": 4, "match": {"pairs": 0}}, Outcome.UNCHECKED),
+        ({"method": "qat", "clips": 4, "match": {}}, Outcome.UNCHECKED),
         (
             {
-                "method": "gptq",
+                "method": "qat",
                 "clips": 4,
-                "unreached": ["decoder.layers.0.fc1"],
-                "match": {"pairs": 65},
+                "match": {"pairs": 64, "head": HEAD_SAME},
+                "fc_expected": 64,
+                "fc_int4_found": 64,
+                "head_expected": 1,
+                "head_int8_found": 1,
+                "tables": [SHARED_TABLE],
+                "qat": TRAINED,
+                "tuning": TUNED,
             },
-            Outcome.FAILED,
+            Outcome.PASSED,
         ),
-        ({"method": "gptq", "clips": 4, "unreached": [], "match": {"pairs": 65}}, Outcome.PASSED),
     ],
 )
-def test_an_int4_check_passes_only_on_weights_every_clip_reached_and_paired(info, outcome):
+def test_an_int4_check_passes_only_on_weights_paired(info, outcome):
     check = stt_litert._int4_check(info)
     assert check.outcome is outcome, check.detail
-    if info.get("unreached"):
-        assert "decoder.layers.0.fc1" in check.detail
 
 
-def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolchain, tmp_path):
+def test_an_int4_check_says_when_the_cache_was_refused_or_not_written():
+    info = {
+        "method": "qat",
+        "clips": 4,
+        "match": {"pairs": 64, "head": HEAD_SAME},
+        "fc_expected": 64,
+        "fc_int4_found": 64,
+        "head_expected": 1,
+        "head_int8_found": 1,
+        "tables": [SHARED_TABLE],
+        "qat": TRAINED,
+        "tuning": TUNED,
+    }
+    assert not stt_litert._int4_check(info).caveat
+    info["cache"] = {"refused": "k: damaged", "not_written": "k: full", "qat_not_written": "q"}
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.PASSED
+    assert "the int4 cache entry was not read (k: damaged)" in check.caveat
+    assert "the int4 weights were not kept for the next convert (k: full)" in check.caveat
+    # The final entry written: the one kept after QAT missing spares no next convert anything.
+    info["cache"] = {"written": "k", "qat_not_written": "q"}
+    assert not stt_litert._int4_check(info).caveat
+
+
+def test_an_int4_file_is_named_trained_only_when_calibration_clips_were_read(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
     toolchain.answer = exported()
@@ -1399,7 +1679,10 @@ def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolch
         stt_litert.SttConvertRequest(model=str(tmp_path / "tune"), output_dir=tmp_path / "lit")
     )
     record = json.loads((tmp_path / "lit" / "convert.json").read_text())
-    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=True)
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name(
+        "int4", tuned=True, int4=record["int4"]
+    )
+    assert record["files"]["int4"]["recipe"].startswith("readback_")
     toolchain.answer = exported()
     stt_litert.run_stt_convert(
         stt_litert.SttConvertRequest(
@@ -1407,7 +1690,7 @@ def test_an_int4_file_is_named_gptq_only_when_calibration_clips_were_read(toolch
         )
     )
     record = json.loads((tmp_path / "rtn" / "convert.json").read_text())
-    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", gptq=False)
+    assert record["files"]["int4"]["recipe"] == stt_litert.recipe_name("int4", tuned=False)
 
 
 def test_a_cpu_folder_the_probe_says_nothing_about_is_not_installed(toolchain, tmp_path):
@@ -1589,11 +1872,232 @@ def test_wrong_signatures_on_one_precision_fail_the_whole_conversion(toolchain, 
     assert not any((tmp_path / "lit" / p).exists() for p in stt_litert.PRECISIONS)
 
 
-@pytest.mark.parametrize("key", ["unmatched", "absent", "not_int4_block32"])
+def int4_info(method: str = "qat", **kw: Any) -> dict[str, Any]:
+    """What the script records for a whisper-tiny int4 file that is right."""
+    info: dict[str, Any] = {
+        "method": method,
+        "clips": 4,
+        "match": {"pairs": 64, "unmatched": [], "absent": [], "head": HEAD_SAME}
+        if method == "qat"
+        else {},
+        "fc_expected": 64,
+        "fc_int4_found": 64,
+        "head_expected": 1,
+        "head_int8_found": 1,
+        "not_int4_block32": [],
+        "convs": 2,
+        "conv_other": [],
+        "quantized_other": [],
+        "tables": [SHARED_TABLE],
+    }
+    if method == "qat":
+        info["qat"] = TRAINED
+        info["tuning"] = TUNED
+    info.update(kw)
+    return info
+
+
+@pytest.mark.parametrize("key", ["unmatched", "absent"])
 def test_each_int4_mismatch_fails(key):
-    match = {"pairs": 65, key: ["decoder.layers.0.fc1"]}
-    check = stt_litert._int4_check({"method": "gptq", "clips": 4, "match": match})
+    match = {"pairs": 64, "head": HEAD_SAME, key: ["decoder.layers.0.fc1"]}
+    check = stt_litert._int4_check(int4_info(match=match))
     assert check.outcome is Outcome.FAILED and key in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+def test_an_int4_file_with_a_fully_connected_weight_held_otherwise_fails(method):
+    other = [{"tensor": "decoder.fc1", "type": 9}]
+    check = stt_litert._int4_check(int4_info(method, not_int4_block32=other))
+    assert check.outcome is Outcome.FAILED
+    assert "neither int4 block-32 nor the int8 output projection" in check.detail
+    assert "decoder.fc1" in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+@pytest.mark.parametrize("found", [41, 63, 65, None])
+def test_an_int4_file_with_a_fully_connected_weight_not_int4_fails(method, found):
+    info = int4_info(method, fc_int4_found=found)
+    if found is None:
+        del info["fc_int4_found"]
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.FAILED
+    assert f"{found} int4 block-32 fully connected weights in the file where the model has 64" in (
+        check.detail
+    )
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (
+            {"head_int8_found": 0},
+            "0 int8 per-row output projections in the file where the model has 1",
+        ),
+        (
+            {"head_int8_found": 2},
+            "2 int8 per-row output projections in the file where the model has 1",
+        ),
+        ({"head_expected": None}, "where the model has None"),
+    ],
+)
+def test_an_int4_file_without_one_int8_output_projection_fails(method, change, said):
+    check = stt_litert._int4_check(int4_info(method, **change))
+    assert check.outcome is Outcome.FAILED
+    assert said in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"conv_other": [{"tensor": "conv1", "type": 17}]}, "convolutions not float32"),
+        ({"quantized_other": [{"tensor": "positions", "type": 9}]}, "other constants not float32"),
+    ],
+)
+def test_an_int4_file_with_a_convolution_or_other_constant_not_float_fails(method, change, said):
+    check = stt_litert._int4_check(int4_info(method, **change))
+    assert check.outcome is Outcome.FAILED
+    assert said in check.detail
+    assert str(next(iter(change.values()))[0]["tensor"]) in check.detail
+
+
+@pytest.mark.parametrize(
+    ("head", "said"),
+    [
+        ({"head": False, "table": True}, "int8 output projection is not the one the script wrote"),
+        ({"head": None, "table": True}, "int8 output projection is not the one the script wrote"),
+        ({"head": True, "table": False}, "int8 embedding table is not the one the script wrote"),
+        ({"head": True, "table": None}, "int8 embedding table is not the one the script wrote"),
+        (None, "int8 output projection is not the one the script wrote"),
+    ],
+)
+def test_a_trained_int4_file_whose_int8_projection_is_not_the_scripts_fails(head, said):
+    match = {"pairs": 64, "unmatched": [], "absent": []}
+    if head is not None:
+        match["head"] = head
+    check = stt_litert._int4_check(int4_info(match=match))
+    assert check.outcome is Outcome.FAILED and said in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+def test_an_int4_file_with_int8_projection_in_the_tables_buffer_passes(method):
+    check = stt_litert._int4_check(int4_info(method))
+    assert check.outcome is Outcome.PASSED, check.detail
+    if method == "qat":
+        assert "the 64 int4 fully connected weights and the int8 output projection" in check.detail
+        assert "the embedding table is the output projection's int8 tensor" in check.detail
+    else:
+        assert "the output projection int8 per row in the embedding table's buffer" in check.detail
+    assert "the convolutions and every other constant" in check.detail
+
+
+@pytest.mark.parametrize("method", ["qat", "round_to_nearest"])
+@pytest.mark.parametrize(
+    "tables",
+    [
+        None,
+        [],
+        [SHARED_TABLE, SHARED_TABLE],
+        [{**SHARED_TABLE, "int8_per_row": False}],
+        [{**SHARED_TABLE, "shared": False}],
+    ],
+)
+def test_an_int4_file_whose_table_is_not_the_projections_int8_tensor_fails(method, tables):
+    info = int4_info(method, tables=tables)
+    if tables is None:
+        del info["tables"]
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.FAILED
+    assert "embedding table" in check.detail
+
+
+def test_a_tuned_int4_file_passes_without_a_caveat_and_names_the_kl():
+    check = stt_litert._int4_check(int4_info())
+    assert check.outcome is Outcome.PASSED and check.caveat is None
+    assert "0.02 -> 0.015" in check.detail
+
+
+@pytest.mark.parametrize(
+    "tuning",
+    [
+        {"tuned": False, "reason": "the held-back KL came 1.9% nearer, under the 10% it takes"},
+        None,
+    ],
+)
+def test_an_int4_file_the_tuning_did_not_change_passes_with_the_reason(tuning):
+    info = int4_info(tuning=tuning)
+    if tuning is None:
+        del info["tuning"]
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.PASSED
+    assert check.caveat is not None and check.caveat.startswith("int4 not tuned: ")
+    assert (tuning or {}).get("reason", "the tuning did not run") in check.caveat
+
+
+def test_a_trained_int4_file_names_qats_clips_and_kl():
+    check = stt_litert._int4_check(int4_info())
+    assert "QAT trained on 4 clips (held-back KL 0.05 -> 0.0125)" in check.detail
+    assert "the tuning moved (held-back KL 0.02 -> 0.015)" in check.detail
+    assert "earlier convert" not in check.detail
+
+
+def test_an_int4_file_trained_by_an_earlier_convert_says_so():
+    read = stt_litert._int4_check({**int4_info(), "cache": {"read": "/c/k"}})
+    assert read.detail.endswith(
+        "; trained by an earlier convert of this checkpoint and read back here"
+    )
+    assert "QAT trained on 4 clips" in read.detail
+
+
+@pytest.mark.parametrize(
+    "qat",
+    [
+        {
+            "trained": False,
+            "reason": "no check brought the held-back KL below the untrained grid's",
+        },
+        None,
+    ],
+)
+def test_an_int4_file_qat_did_not_change_passes_with_the_reason(qat):
+    info = int4_info(qat=qat, tuning={"tuned": False, "reason": "under the 10% it takes"})
+    if qat is None:
+        del info["qat"]
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.PASSED
+    assert "the float weights rounded to the grid gave" in check.detail
+    assert check.caveat == (
+        "int4 not trained by QAT: "
+        + (qat or {}).get("reason", "QAT did not run")
+        + "; int4 not tuned: under the 10% it takes"
+    )
+
+
+@pytest.mark.parametrize("tuned", [True, False])
+def test_int4_rules_put_the_linears_at_int4_and_the_table_and_projection_at_int8(tuned):
+    rules = stt_litert.precision_rules("int4", tuned=tuned)
+    ops = [(r["operation"], r["regex"]) for r in rules]
+    assert ops == [
+        ("FULLY_CONNECTED", ".*"),
+        ("EMBEDDING_LOOKUP", ".*"),
+        ("FULLY_CONNECTED", stt_litert.HEAD_SCOPE),
+    ]
+    fc = rules[0]["op_config"]["weight_tensor_config"]
+    assert (fc["num_bits"], fc["granularity"], fc["symmetric"]) == (4, "BLOCKWISE_32", True)
+    assert rules[0]["algorithm_key"] == (
+        "dequantized_weight_recovery" if tuned else "min_max_uniform_quantize"
+    )
+    # The table and the projection: one rule's config, so the quantizer gives both one int8
+    # tensor; the projection's rule last, which the quantizer takes over the first one.
+    assert rules[1]["op_config"] == rules[2]["op_config"]
+    assert rules[1]["algorithm_key"] == rules[2]["algorithm_key"] == "min_max_uniform_quantize"
+    table = rules[1]["op_config"]["weight_tensor_config"]
+    assert (table["num_bits"], table["granularity"], table["symmetric"]) == (8, "CHANNELWISE", True)
+    assert not any(r["operation"] in ("CONV_2D", "*") for r in rules)
+    # The projection's config is its own copy: a change to it leaves the table's alone.
+    rules[2]["op_config"]["weight_tensor_config"]["num_bits"] = 4
+    assert rules[1]["op_config"]["weight_tensor_config"]["num_bits"] == 8
 
 
 def test_the_scripts_are_handed_the_revision_and_the_language(toolchain, tmp_path):
@@ -1913,3 +2417,61 @@ def test_tune_on_a_speech_split_refuses_a_recipe_value_it_does_not_have(
     assert main([*argv, "--output-dir", str(tmp_path / "t"), *extra]) != 0
     err = capsys.readouterr().err
     assert extra[0] in err and said in err
+
+
+def test_a_precision_folders_litertlm_names_the_folder(tmp_path):
+    # verify takes every other .litertlm as the file; a Whisper's names its precision folder.
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    assert stt_dataset.stt_litert_folder(folder / stt_litert.FILE_NAME) == folder
+    assert stt_dataset.stt_litert_folder(folder) == folder
+    assert stt_verify.is_stt_run(folder / stt_litert.FILE_NAME, None)
+    other = tmp_path / "elsewhere" / stt_litert.FILE_NAME
+    other.parent.mkdir()
+    other.write_bytes(b"x")
+    assert stt_dataset.stt_litert_folder(other) is None
+
+
+def test_verify_takes_a_precision_folders_litertlm_as_its_folder(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    folder = converted_folder(tmp_path, tmp_path / "tune")
+    toolchain.answer = decoded(lambda i: [9], lambda ids: "habari")
+    by_folder = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(model=folder, reference=str(tmp_path / "tune"))
+    )
+    by_file = stt_verify.run_stt_verify(
+        stt_verify.SttVerifyRequest(
+            model=folder / stt_litert.FILE_NAME, reference=str(tmp_path / "tune")
+        )
+    )
+    assert by_folder.status == "passed", [
+        c for c in by_folder.manifest["checks"] if c["outcome"] != "passed"
+    ]
+    assert by_file.status == by_folder.status
+    assert by_file.manifest["reference_twin"] == by_folder.manifest["reference_twin"]
+
+
+@pytest.mark.parametrize(
+    ("qat", "said"),
+    [
+        ({**TRAINED, "stopped": "max_steps", "max_steps": 700, "steps": 700}, True),
+        ({**TRAINED, "stopped": "max_steps", "max_steps": 900, "steps": 900}, False),
+        ({**TRAINED, "stopped": "patience", "steps": 700}, False),
+    ],
+)
+def test_an_int4_check_says_when_its_step_cap_stopped_qat_still_improving(qat, said):
+    caveat = f"QAT stopped at its {qat['steps']} steps with the held-back KL still falling"
+    lit = stt_litert._int4_check({**int4_info(), "qat": qat, "tuning": TUNED})
+    graph = {"int4": {"written": [f"w{i}" for i in range(3)], "read_back_max_abs": 0.0}}
+    onnx = stt_onnx._int4_check("cpu-int4", graph, {"weights": 3, "qat": qat, "tuning": TUNED})
+    for check in (lit, onnx):
+        assert check.outcome is Outcome.PASSED, check.detail
+        assert (caveat in (check.caveat or "")) is said
+
+
+def test_the_docs_give_the_qat_step_cap_the_code_has():
+    text = (Path(__file__).parents[1] / "docs" / "formats.md").read_text(encoding="utf-8")
+    assert (
+        f"after {stt_litert.QAT['max_steps']} steps, or after {stt_litert.QAT['epochs']} passes"
+        in text
+    )

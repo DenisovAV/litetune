@@ -200,6 +200,78 @@ def test_an_llm_convert_takes_the_timeout_it_is_given(seen, tmp_path):
     assert seen["llm"].timeout_s == 77
 
 
+def _decision_holding(record_path: Path, text: str) -> None:
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["decision"]["options"][0]["description"] = text
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _recorded(record_path: Path, decision: Decision | None = None, digest: str | None = None):
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if decision is not None:
+        record["decision"] = decision.as_dict()
+        record["decision_sha256"] = decision.digest()
+    if digest is not None:
+        record["decision_sha256"] = digest
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("decision", "digest", "said"),
+    [
+        (None, "sha256:" + "0" * 64, "records a decision whose digest is not its own"),
+        (
+            Decision("choice", "What now?", (Option("a"), Option("c"))),
+            None,
+            "are not the decision's options",
+        ),
+        (
+            Decision("choice", "What now?", (Option("a"),), none_option="b"),
+            None,
+            "without a none_option",
+        ),
+    ],
+)
+def test_an_embedding_convert_refuses_a_record_verify_would_refuse(
+    seen, tmp_path, capsys, decision, digest, said
+):
+    model = _embedding_checkpoint(tmp_path)
+    _recorded(model / "litetune.json", decision, digest)
+    code = _convert(model, tmp_path / "out")
+    assert code != 0
+    assert "embedding" not in seen
+    assert said in capsys.readouterr().err
+
+
+def test_an_embedding_convert_refuses_a_recorded_decision_verify_would_refuse(
+    seen, tmp_path, capsys
+):
+    model = _embedding_checkpoint(tmp_path)
+    _decision_holding(model / "litetune.json", "a <img> b")
+    code = _convert(model, tmp_path / "out")
+    assert code != 0
+    assert "embedding" not in seen
+    assert "contains '<img>'" in capsys.readouterr().err
+
+
+def test_an_llm_convert_refuses_a_recorded_decision_verify_would_refuse(seen, tmp_path, capsys):
+    llm = _llm_checkpoint(tmp_path)
+    (llm / "litetune.json").write_text(
+        json.dumps(
+            {
+                "base_model": "google/gemma-3-270m-it",
+                "decision": DECISION.as_dict(),
+                "decision_sha256": DECISION.digest(),
+            }
+        )
+    )
+    _decision_holding(llm / "litetune.json", "a <img> b")
+    code = _convert(llm, tmp_path / "out", "--recipe", "dynamic_wi8_afp32")
+    assert code != 0
+    assert "llm" not in seen
+    assert "contains '<img>'" in capsys.readouterr().err
+
+
 def test_train_metrics_is_an_llm_flag_the_embedding_convert_refuses(seen, tmp_path, capsys):
     metrics = tmp_path / "metrics.json"
     metrics.write_text("{}")
