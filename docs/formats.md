@@ -211,15 +211,22 @@ size do not change. How:
   one with an audio clip with its clip, by the checkpoint's own audio tower, and a SmolVLM2-500M
   row with a video with its frames, read with the recipe `tune` trained with. A checkpoint
   with neither file beside it (a base model, a checkpoint `tune` did not write) calibrates on
-  general text: 2,000 paragraphs of wikitext-2's training split and 2,000 documents of C4's
-  English validation set, shuffled with seed 0 and drawn from as above, at pinned revisions of
-  `Salesforce/wikitext` and `allenai/c4`. The file is built once, in an environment of its own
+  general text: 2,000 paragraphs of wikitext-2's training split and 2,000 documents of the first
+  shard of C4's English validation set (`en/c4-validation.00000-of-00008.json.gz`), at pinned
+  revisions of `Salesforce/wikitext` and `allenai/c4`, shuffled with seed 0 and drawn from as
+  above, each row the first 300 words of a paragraph or document of at least 40. An evaluation on that shard
+  can hold documents the calibration read; the file named below lists them. A checkpoint with a
+  chat template takes each row through it, the first half as the user's turn and the rest as the
+  reply, as the runtime renders what it is given; one without a chat template takes the row as
+  raw text.
+  The file is built once, in an environment of its own
   (`calibration-text`), checked against its sha256 and kept in litetune's cache under
   `calibration/`. The text is downloaded from the Hugging Face Hub on the first such convert and
   is not in the package; to calibrate on text of your own instead, or with no network, pass
-  `--calibration-data FILE` (JSONL, a `prompt` and a `completion` a row). A file that cannot be
-  had exports nothing for the int4 recipes and the other recipes of the run as before, and the
-  reason says to pass `--calibration-data`; no rows the model writes itself are used in its
+  `convert litertlm` `--calibration-data FILE` (JSONL, a `prompt` and a `completion` a row). A
+  file that cannot be had exports nothing for the int4 recipes and the other recipes of the run
+  as before, and the reason says to pass `--calibration-data` (`convert onnx`: to run again with
+  network, or where to copy the file from a machine that built it); no rows the model writes itself are used in its
   place. What the dataset cards at those revisions state: `Salesforce/wikitext` lists
   `cc-by-sa-3.0` and `gfdl` in its metadata, and its Licensing Information section names
   CC BY-SA 4.0; `allenai/c4` lists `odc-by` and adds that use is also bound by the Common Crawl
@@ -358,8 +365,11 @@ toward the float model's answers:
   format the bundle stores. It reads the token table and the output projection as the file
   stores them: int8 per channel in a `.litertlm`, and on ONNX the builder's 8 bits in blocks of
   32 for the projection and for a table that shares it, which the write step then requires the
-  built folder to hold, code for code (`student_table`, `student_head`). An ONNX table of its
-  own is computed in float, and the record names it (`student_in_float`). A norm that takes more than its input (Qwen 3.5's gated norm) is
+  CPU folder to hold, code for code (`student_table`, `student_head`). A decoder's table of its
+  own is computed in float, and the record names it (`student_in_float`). A family whose ONNX
+  token table sits in an embeddings graph of its own (Gemma 4, Nemotron 3.5 Bolt, LFM2.5-VL,
+  SmolVLM2, InternVL3) is not tuned on ONNX, and the report says why; its `int4` is
+  exported. A norm that takes more than its input (Qwen 3.5's gated norm) is
   left as it is, and the record lists it.
 - **Kept only if it helps.** If the held-back KL does not fall by at least 10%, nothing is
   exported for the recipe, and the report says why: `int4` is that file already. The recipe's

@@ -849,9 +849,11 @@ def tune_int4(torch, np, core, model, rows, weights, norms, settings, target="li
             # A row with a picture or a clip: its text positions embedded by the table this
             # model reads -- the float one for the teacher, the file's for the student
             # (`media_row`) -- and the media positions as the tower made them.
-            embeds = inputs["inputs_embeds"].clone()
-            mask = row["text_mask"]
-            text = model.get_input_embeddings()(row["text_ids"])
+            # On the GPU: the row was made on the CPU, and the table, kept on the CPU
+            # (`off_gpu`), hands its output to the GPU.
+            embeds = inputs["inputs_embeds"].to(device).clone()
+            mask = row["text_mask"].to(device)
+            text = model.get_input_embeddings()(row["text_ids"]).to(device)
             embeds[mask] = text[mask].to(embeds.dtype)
             inputs["inputs_embeds"] = embeds
         inputs = {k: v.to(device) for k, v in inputs.items()}
@@ -1074,6 +1076,8 @@ def media_row(torch, model, row, media_id):
     with torch.no_grad():
         text = model.get_input_embeddings()(ids)
     given = out["inputs_embeds"][:, : ids.shape[1]]
+    # The table's output is where the model computes (`off_gpu`); the row stays where it was made.
+    text = text.to(given.device)
     if not torch.allclose(text[mask].to(given.dtype), given[mask], rtol=1e-4, atol=1e-6):
         raise NotTuned("the text embeddings of a row with media are not the token table's own "
                        "(get_input_embeddings), so the student could not read the file's table "

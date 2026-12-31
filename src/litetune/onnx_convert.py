@@ -2296,6 +2296,26 @@ def _build_one(
         _remove_staging(result, staging)
 
 
+def tuned_table_problem(family: str | None) -> str | None:
+    """Why `int4-tuned` is not built for `family` on ONNX, or None. The tuning's student reads the
+    token table as the decoder graph stores it; a family whose table is in a graph of its own --
+    Mobius's embedding graph, which quantizes its tables apart (Gemma 4, Bolt), or the builder's
+    embeddings graph beside a decoder taking `inputs_embeds` (`exclude_embeds=true`) -- would be
+    tuned against a table other than the one its folder computes."""
+    if isinstance(exporter_for(family), MobiusPath):
+        return (
+            f"int4-tuned is not built for {family} on ONNX: its token tables are quantized in an "
+            "embedding graph of their own, which the tuning does not read as stored; int4 is"
+        )
+    if "exclude_embeds=true" in FAMILY_OPTIONS.get(family or "", ()):
+        return (
+            f"int4-tuned is not built for {family} on ONNX: its decoder takes inputs_embeds from "
+            "an embeddings graph of its own, whose table the tuning does not read as stored; "
+            "int4 is"
+        )
+    return None
+
+
 def _tuned_int4(
     request: OnnxExportRequest,
     result: OnnxExportResult,
@@ -2308,6 +2328,11 @@ def _tuned_int4(
     tuning that made no file leaves `result.tuned_reason` and the folders unbuilt."""
     from litetune import devices
 
+    table = tuned_table_problem(result.family)
+    if table is not None:
+        result.tuned_reason = table
+        result.limitations.append(int4_tune.tuned_limitation(table))
+        return None
     env = request.tuning_env
     try:
         setting = devices.device_setting(os.environ)
@@ -2323,6 +2348,7 @@ def _tuned_int4(
     if source.origin == int4_gptq.GENERAL_TEXT:
         built, said = general_text.ensure(events=events, provision=request.auto_provision)
         if built is None:
+            said = general_text.for_onnx(said)
             result.tuned_reason = said
             result.limitations.append(int4_tune.tuned_limitation(said))
             return None

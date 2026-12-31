@@ -335,8 +335,7 @@
   [MEASUREMENTS.md](../MEASUREMENTS.md#int4-with-an-int8-table-and-head)). One whose recorded
   training split is not on the converting machine, or with fewer than 16 usable rows: the model
   writes up to 256 rows, as a LoRA base does. For LoRA bases that cost more than the tasks' own rows
-  on seven of eight pairs (below); a whole checkpoint calibrated on rows it wrote has not
-  been measured. A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
+  on seven of eight pairs (below). A Gemma 4 or Nemotron 3.5 Bolt checkpoint trained on pictures or audio clips
   calibrates on its rows with their pictures or clips
   ([MEASUREMENTS.md](../MEASUREMENTS.md#gemma-4-and-nemotron-35-bolt-tuned-on-pictures-and-audio-clips)), and an
   LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures calibrates on its rows with

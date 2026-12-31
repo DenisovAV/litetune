@@ -372,7 +372,9 @@ def test_a_tuning_that_gains_nothing_keeps_its_record(script):
 # -- GPTQ's script on the ONNX grid ----------------------------------------------------------------
 
 
-def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None, head_int8=False):
+def _gptq_on_a_small_qwen2(
+    tmp_path, monkeypatch, grid, dense=(), model=None, head_int8=False, expect="gptq"
+):
     """GPTQ's own script on `model` (`_model("qwen2")` when not given) and 32 rows: the model,
     the rows, GPTQ's report."""
     import importlib.util
@@ -439,11 +441,29 @@ def _gptq_on_a_small_qwen2(tmp_path, monkeypatch, grid, dense=(), model=None, he
         module.main(str(spec), str(result))
     assert done.value.code in (0, None)
     report = json.loads(result.read_text(encoding="utf-8"))
-    assert report["method"] == "gptq", report
+    assert report["method"] == expect, report
     return model_dir, data, work, result, report
 
 
 RENDERING = {"runtime_rendered": False, "tools": None, "call_probe": None, "source": None}
+
+
+@pytest.mark.parametrize("grid", [int4_gptq.LITERT_GRID, int4_gptq.ONNX_GRID])
+def test_a_decoder_no_activation_reaches_is_refused_not_reported_as_gptq(
+    tmp_path, monkeypatch, grid
+):
+    """With every norm and bias at zero, no decoder weight sees a nonzero input: each has a zero
+    Hessian, and each would be rounded to nearest. Saved, that file would be reported as GPTQ
+    with `layers_gptq` 0; the step ends as GPTQ not applying, so the recipe fails."""
+    model = _model("qwen2")
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() == 1:
+                p.zero_()
+    _, _, _, _, report = _gptq_on_a_small_qwen2(
+        tmp_path, monkeypatch, grid, model=model, expect=int4_gptq.ROUND_TO_NEAREST
+    )
+    assert "no decoder weight" in report["reason"], report
 
 
 def test_gptq_leaves_a_weight_the_builder_keeps_in_float_off_the_onnx_grid(tmp_path, monkeypatch):
@@ -504,11 +524,13 @@ def test_gptq_on_the_onnx_grid_leaves_a_weight_outside_the_decoder_layers_to_the
 # -- the whole tuning step, on GPTQ's checkpoint -----------------------------------------------
 
 
-def _tune(script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result, extra=None):
+def _tune(
+    script, tmp_path, monkeypatch, model_dir, data, gptq_work, gptq_result, extra=None, device="cpu"
+):
     import json
 
     # A GPU is not needed to compute it; the step's device check is what refuses without one.
-    monkeypatch.setitem(script, "tuning_device", lambda torch, setting, need: ("cpu", None))
+    monkeypatch.setitem(script, "tuning_device", lambda torch, setting, need: (device, None))
     settings = int4_tune.tuning_spec(None) | {
         "fit_rows": 24,
         "choose_rows": 8,
@@ -649,12 +671,32 @@ def test_int8_rows_are_the_quantizers_symmetric_per_channel_rounding(script):
     assert torch.equal(got[1], torch.zeros(3)) and torch.equal(got[2], torch.zeros(3))
 
 
+def _accelerator():
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return None
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            _accelerator() or "gpu",
+            marks=pytest.mark.skipif(_accelerator() is None, reason="no CUDA or MPS device"),
+        ),
+    ],
+)
 def test_a_media_rows_text_is_read_by_the_files_table_for_the_student_and_the_float_for_the_teacher(
-    script, tmp_path, monkeypatch
+    script, tmp_path, monkeypatch, device
 ):
     """A row with a picture or a clip reaches the language model as `inputs_embeds`. Its text
     positions must be embedded by the table each side reads -- the float one for the teacher,
-    the file's int8 one for the student -- and its media positions stay as the tower made them."""
+    the file's int8 one for the student -- and its media positions stay as the tower made them.
+    On a GPU too, where the tables stay on the CPU and their output is moved to the GPU, while
+    the row's embeddings were made on the CPU."""
     model_dir, data, work, result, report = _gptq_on_a_small_qwen2(
         tmp_path, monkeypatch, int4_gptq.LITERT_GRID, head_int8=True
     )
@@ -690,7 +732,7 @@ def test_a_media_rows_text_is_read_by_the_files_table_for_the_student_and_the_fl
 
     monkeypatch.setitem(script, "tune_int4", tune_int4)
     with pytest.raises(_Stop):
-        _tune(script, tmp_path, monkeypatch, model_dir, data, work, result)
+        _tune(script, tmp_path, monkeypatch, model_dir, data, work, result, device=device)
     teacher, student = seen["calls"]
     ids = seen["ids"][0]
     text = ids != media_id

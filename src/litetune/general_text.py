@@ -146,6 +146,19 @@ OWN_ROWS: Final = (
 )
 
 
+def for_onnx(reason: str) -> str:
+    """`reason` with `convert onnx`'s way out in place of `OWN_ROWS`: it reads no
+    `--calibration-data`, so it says what to put where for an offline run, or to run again with
+    network."""
+    if not reason.endswith(OWN_ROWS):
+        return reason
+    return reason.removesuffix(OWN_ROWS) + (
+        f"int4-tuned of a base model is calibrated on them; run convert onnx again with network, "
+        f"or copy {ROWS_NAME} (sha256 {ROWS_SHA256}) from litetune's cache on a machine that built "
+        f"it to {rows_path()}"
+    )
+
+
 def _without(reason: str) -> tuple[None, str]:
     return None, f"{reason}; {OWN_ROWS}"
 

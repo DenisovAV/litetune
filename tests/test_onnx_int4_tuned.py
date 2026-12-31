@@ -17,6 +17,7 @@ import pytest
 from test_onnx_convert import (  # noqa: F401
     GEMMA,
     QWEN35_4B_TUNED_CONFIG,
+    VL,
     FakeRun,
     _checkpoint,
     _checks,
@@ -25,6 +26,7 @@ from test_onnx_convert import (  # noqa: F401
     _record,
     _report,
     _request,
+    _vl_checkpoint,
     provisions,
 )
 
@@ -226,6 +228,34 @@ def test_the_cpu_folders_head_is_held_to_the_build_envs_8_bits_and_the_gpu_folde
     by_folder = {Path(w[2]).parent.name.lstrip(".").split("-")[0]: w[6:] for w in run.writes}
     assert by_folder.pop("cpu") == [HEAD8_DIGEST, "tied" if tied else ""]
     assert all(rest == [] for rest in by_folder.values()) and len(by_folder) == 2, by_folder
+
+
+@pytest.mark.parametrize(
+    ("family", "refused"),
+    [
+        ("gemma-4-e2b", "embedding graph of their own"),
+        ("nemotron-3.5-bolt-e4b", "embedding graph of their own"),
+        ("lfm2.5-vl", "embeddings graph of its own"),
+        ("smolvlm2", "embeddings graph of its own"),
+        ("internvl3", "embeddings graph of its own"),
+        ("qwen-3", None),
+        ("gemma-3-text", None),
+        ("lfm2.5", None),
+    ],
+)
+def test_a_family_whose_table_is_not_the_decoders_is_not_tuned_on_onnx(family, refused):
+    """The student reads the token table as the decoder graph stores it. A family whose table is
+    in a graph of its own would be tuned against another table than its folder computes."""
+    said = onnx_convert.tuned_table_problem(family)
+    assert (said is None) is (refused is None)
+    if refused is not None:
+        assert refused in said and family in said
+
+
+def test_an_onnx_int4_tuned_of_a_separate_embeddings_graph_stops_before_gptq(run, tmp_path):
+    result = run_onnx_export(_request(_vl_checkpoint(tmp_path), tmp_path, recipes=("int4-tuned",)))
+    assert run.gpu_probes == [] and run.gptq_specs == [] and run.tune_specs == []
+    assert "embeddings graph of its own" in (result.tuned_reason or ""), result.tuned_reason
 
 
 def test_a_head_the_build_env_could_not_compute_builds_no_tuned_folder(run, tmp_path):
@@ -804,11 +834,6 @@ def test_where_the_rows_are_stays_out_of_a_published_report(run, tmp_path):
         ),
         # A relative one, quoted as it resolves beside the record.
         ({"data": "splits/train.jsonl"}, "splits/train.jsonl"),
-        # The record of another checkpoint, which names that checkpoint's folder.
-        (
-            {"model_dir": "/litetune-no-such-folder/other", "data": "train.jsonl"},
-            "/litetune-no-such-folder/other",
-        ),
         # A record that cannot be read: the reason names only the record's own file.
         (None, int4_gptq.TRAIN_CONFIG),
     ],
@@ -827,6 +852,25 @@ def test_a_reason_the_records_give_stays_out_of_a_published_report(run, tmp_path
     assert not any(q in text or json.dumps(q)[1:-1] in text for q in spellings)
     assert str(tmp_path) not in text
     assert onnx_convert.PATH_LEFT_OUT in json.loads(text)["limitations"]
+
+
+@pytest.mark.usefixtures("_home_elsewhere")
+def test_the_record_of_another_checkpoint_is_not_read_and_its_folder_quoted_nowhere(run, tmp_path):
+    """A record beside the checkpoint that names another checkpoint's folder is not this one's
+    (`int4_gptq._has_own_record`): GPTQ calibrates on general text, and that folder is in no
+    limitation and no report."""
+    model = _checkpoint(tmp_path, _record())
+    other = "/litetune-no-such-folder/other"
+    (tmp_path / int4_gptq.TRAIN_CONFIG).write_text(
+        json.dumps({"model_dir": other, "data": "train.jsonl"}), encoding="utf-8"
+    )
+    result = run_onnx_export(_request(model, tmp_path, recipes=("int4", "int4-tuned")))
+    from litetune import general_text
+
+    assert run.gptq_specs and run.gptq_specs[0]["data"] == str(general_text.rows_path())
+    assert not any(other in t or str(Path(other)) in t for t in result.limitations)
+    _, text = _report(tmp_path, "cpu-int4")
+    assert other not in text and json.dumps(str(Path(other)))[1:-1] not in text
 
 
 def test_what_the_builder_keeps_in_float_is_left_off_gptqs_grid(run, tmp_path):
@@ -1138,5 +1182,10 @@ def test_a_base_models_general_text_is_built_as_provision_says(
         "cuda-int4",
         "webgpu-int4",
     ]
-    assert "--calibration-data FILE" in (result.tuned_reason or "")
+    # convert onnx has no --calibration-data: its way out is its own -- what file to put where
+    # for an offline run, or to run again with network.
+    said = result.tuned_reason or ""
+    assert "--calibration-data" not in said, said
+    assert str(general_text.rows_path()) in said and general_text.ROWS_SHA256 in said, said
+    assert "again with network" in said, said
     assert run.gptq_specs == [] and run.tune_specs == []

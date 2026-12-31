@@ -2820,6 +2820,13 @@ def main(spec_path, result_path):
             continue
         quantise_group([name], None)
     mark = timed("layers", mark)
+    if report["layers_gptq"] == 0:
+        # Not one decoder weight got a solve (no calibration activation reached any): what would
+        # be saved is rounding to nearest throughout, reported as GPTQ. GPTQ did not apply; a
+        # single layer rounded beside solved ones stays as `layers_rounded` lists it.
+        rounded(f"no decoder weight received a GPTQ solve: all {len(report['layers_rounded'])} "
+                "had no calibration activation (a zero Hessian), and every one would be rounded "
+                "to nearest")
     if onnx_grid:
         # The output projection and the table stay the builder's (int8 for k_quant_last); only
         # the decoder layers' codes are written, beside the report.
