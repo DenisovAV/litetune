@@ -673,3 +673,36 @@ def test_a_text_checkpoint_is_not_tuned_on_rows_with_a_video(tmp_path):
     assert isinstance(weights, int4_gptq.Int4Weights)
     assert "20 of the rows carry a video" in str(weights.reason)
     assert "would fit its int4 to answers to videos" in str(weights.reason)
+
+
+def test_an_onnx_head_is_read_in_float_where_onnxruntime_is_not_installed(
+    script, tmp_path, monkeypatch
+):
+    # A checkpoint trained on pictures tunes in the vision export environment, which holds no
+    # onnxruntime: the builder's 8 bits cannot be computed there, so the student reads the head
+    # in float, as before, and the record says so (and gives the write step no codes to hold).
+    class Weight:
+        def detach(self):
+            return self
+
+        def to(self, device):
+            return self
+
+    head = types.SimpleNamespace(weight=Weight(), bias=None)
+
+    def no_ort(torch, np, weight):
+        raise ModuleNotFoundError("No module named 'onnxruntime'", name="onnxruntime")
+
+    monkeypatch.setattr(script, "builder_head8", no_ort)
+    monkeypatch.setattr(_FakeModel, "get_output_embeddings", lambda self: head)
+    RECORDS.clear()
+    _tune_main_order(
+        script,
+        tmp_path,
+        monkeypatch,
+        {"target": "onnx"},
+        '{"prompt": "p", "completion": "c"}\n',
+        gptq_extra={"head": {"name": "lm_head"}},
+    )
+    assert RECORDS[-1]["student_head"] == {"stored": "in float: onnxruntime is not here"}
+    assert "lm_head" in RECORDS[-1]["student_in_float"]

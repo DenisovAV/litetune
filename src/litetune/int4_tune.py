@@ -1231,19 +1231,29 @@ def tune_main(spec, result_path):
         # (`builder_head8`), and the write step holds the built folder to the same codes.
         tied_table = bool((gptq_report.get("head") or {}).get("tied")) and table is not None
         head8 = None
+        head_in_float = False
         if target == "onnx" and head is not None and head_name not in weights:
-            head8, codes_sha256 = builder_head8(torch, np, head.weight)
-            record["student_head"] = {"stored": "the builder's 8 bits (k_quant, blocks of 32)",
-                                      "codes_sha256": codes_sha256}
-            if tied_table:
-                table.weight = torch.nn.Parameter(head8.clone(), requires_grad=False)
-                record["student_table"] = "the output projection's 8 bits, which it reads"
+            try:
+                head8, codes_sha256 = builder_head8(torch, np, head.weight)
+            except ModuleNotFoundError as exc:
+                # A checkpoint trained on pictures or audio clips tunes in `envs.EXPORT_VISION`,
+                # which holds no onnxruntime: its head is read in float, as before, and said so.
+                head_in_float = True
+                record["student_head"] = {"stored": f"in float: {exc.name} is not here"}
+            else:
+                record["student_head"] = {
+                    "stored": "the builder's 8 bits (k_quant, blocks of 32)",
+                    "codes_sha256": codes_sha256}
+                if tied_table:
+                    table.weight = torch.nn.Parameter(head8.clone(), requires_grad=False)
+                    record["student_table"] = "the output projection's 8 bits, which it reads"
         # What the student computes in float that the file stores otherwise: on ONNX a table of
         # its own, and what GPTQ left off the grid as the exporter keeps it (`dense`). The KL
         # leaves their rounding out.
         record["student_in_float"] = sorted(
             {n for n, m in model.named_modules()
-             if n and target == "onnx" and m is table and not tied_table}
+             if n and target == "onnx" and m is table and (head_in_float or not tied_table)}
+            | ({head_name} if head_in_float and head_name else set())
             | set(gptq_report.get("dense") or ())
         )
         if head is not None and head_name not in weights:
