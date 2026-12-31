@@ -1526,6 +1526,8 @@ def _onnx_backends(
         decode=request.decode,
         provider=provider,
         env=onnx_verify.RUNTIME_ENVS[provider],
+        # Pillow is in the reference's environment for rows with a picture, not in `TRAIN`.
+        picture_env=reference_env if pictures is not None else envs.TRAIN_VISION,
         images=images,
         image_token=_folder_image_token(request) if pictures is not None else None,
         vision_tokens=pictures.vision_tokens if pictures is not None else None,

@@ -63,6 +63,7 @@ from litetune.llm_images import (
     split_media,
 )
 from litetune.metrics import ToolCall, read_row_target
+from litetune.picture_orientation import UPRIGHT_SOURCE
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
 from litetune.structured import StructuredTarget
 
@@ -3656,6 +3657,8 @@ MPS_SAMPLE_POINTS = ("after each generate call",)
 '''
     + RENDERING_SOURCE
     + devices.MPS_SCRIPT_SOURCE
+    # `upright`, which turns every picture by its EXIF Orientation as `tune` and LiteRT-LM do.
+    + UPRIGHT_SOURCE
     # `check_audio_padding`, which a reference for rows with an audio clip
     # calls, and the clip reader `tune` trained with;
     # defined, and not called, for any other.
@@ -3798,8 +3801,9 @@ def picture_inputs(tok, processor, prompt, picture, template, size=None, script=
 
     The same rendering `tune` trains rows with a picture on: the bundle's
     template, and the processor's expansion of its image placeholder. The
-    picture is decoded from its file's bytes, checked against its digest, and
-    resized straight to `size` (`[width, height]`), bilinear, where the spec
+    picture is decoded from its file's bytes, checked against its digest, turned
+    upright by its EXIF Orientation (`upright`), and resized straight to `size`
+    (`[width, height]`), bilinear, where the spec
     names one, as `tune`'s `picture_image` does. Where `script` names the text the
     template writes for an image part (`template_image`), the processor is given the
     placeholder in its place, as `tune`'s `processor_text` gives it.
@@ -3817,7 +3821,7 @@ def picture_inputs(tok, processor, prompt, picture, template, size=None, script=
         )
     image = Image.open(io.BytesIO(data))
     image.load()
-    image = image.convert("RGB")
+    image = upright(image, data).convert("RGB")
     if size:
         image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
     messages = [{"role": "user", "content": [
@@ -3856,9 +3860,10 @@ def video_inputs(
     content, frames = video_entry_turn(prompt, video)
     pictures = []
     for frame in frames:
-        image = Image.open(io.BytesIO(video_frame_bytes(frame)))
+        data = video_frame_bytes(frame)
+        image = Image.open(io.BytesIO(data))
         image.load()
-        image = image.convert("RGB")
+        image = upright(image, data).convert("RGB")
         if size:
             image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
         pictures.append(image)

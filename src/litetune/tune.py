@@ -111,6 +111,7 @@ from litetune.models import (
 )
 from litetune.owned import OWNED as _OWNED
 from litetune.owned import OWNED_PATHS_SOURCE, output_root
+from litetune.picture_orientation import UPRIGHT_SOURCE
 from litetune.prepare import (
     VIDEO_NOT_BUILT_FOR,
     VIDEO_NOT_READ,
@@ -1813,6 +1814,8 @@ def build_audio_examples(tok, processor, rows, data_dir, max_seq_length, templat
 # wrote it.
 PICTURE_EXAMPLES_SOURCE = (
     VIDEO_TURN_SOURCE
+    # `upright`, which `picture_image` turns every picture with.
+    + UPRIGHT_SOURCE
     + r'''
 
 # The processor's outputs that run along the token sequence, padded with zeros
@@ -2053,16 +2056,17 @@ def picture_answer_prefix(tok, template, prefix):
 
 
 def picture_image(data, size=None):
-    """A picture's bytes decoded to RGB; resized straight to `size` (`[width, height]`),
-    bilinear, where one is given -- what LiteRT-LM's image preprocessor does to a picture
-    for a bundle whose metadata fixes its size (`llm_images.LFM25_VL_450M`)."""
+    """A picture's bytes decoded, turned upright by its EXIF Orientation (`upright`) and
+    converted to RGB; resized straight to `size` (`[width, height]`), bilinear, where one is
+    given -- what LiteRT-LM's image preprocessor does to a picture for a bundle whose metadata
+    fixes its size (`llm_images.LFM25_VL_450M`), which also turns it before it resizes."""
     import io
 
     from PIL import Image
 
     picture = Image.open(io.BytesIO(data))
     picture.load()
-    picture = picture.convert("RGB")
+    picture = upright(picture, data).convert("RGB")
     if size:
         picture = picture.resize((int(size[0]), int(size[1])), Image.BILINEAR)
     return picture
