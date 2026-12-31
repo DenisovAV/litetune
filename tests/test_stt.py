@@ -1647,6 +1647,30 @@ def test_an_int4_check_passes_only_on_weights_paired(info, outcome):
     assert check.outcome is outcome, check.detail
 
 
+def test_an_int4_check_says_when_the_cache_was_refused_or_not_written():
+    info = {
+        "method": "qat",
+        "clips": 4,
+        "match": {"pairs": 64, "head": HEAD_SAME},
+        "fc_expected": 64,
+        "fc_int4_found": 64,
+        "head_expected": 1,
+        "head_int8_found": 1,
+        "tables": [SHARED_TABLE],
+        "qat": TRAINED,
+        "tuning": TUNED,
+    }
+    assert not stt_litert._int4_check(info).caveat
+    info["cache"] = {"refused": "k: damaged", "not_written": "k: full", "qat_not_written": "q"}
+    check = stt_litert._int4_check(info)
+    assert check.outcome is Outcome.PASSED
+    assert "the int4 cache entry was not read (k: damaged)" in check.caveat
+    assert "the int4 weights were not kept for the next convert (k: full)" in check.caveat
+    # The final entry written: the one kept after QAT missing spares no next convert anything.
+    info["cache"] = {"written": "k", "qat_not_written": "q"}
+    assert not stt_litert._int4_check(info).caveat
+
+
 def test_an_int4_file_is_named_trained_only_when_calibration_clips_were_read(toolchain, tmp_path):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED

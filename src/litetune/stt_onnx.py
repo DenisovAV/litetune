@@ -520,7 +520,10 @@ def _run(
         try:
             split = stt_dataset.recorded_split(record)
         except SttError as exc:
-            raise SttError(f"calibration clips: {exc}") from exc
+            raise SttError(
+                f"calibration clips: {exc}; put back the split tune trained on, or leave int4 "
+                "out of --recipe"
+            ) from exc
         if split is not None:
             try:
                 calibration, fit, choose = tuning_clips(split)

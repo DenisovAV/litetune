@@ -257,8 +257,10 @@ def test_a_split_prepared_again_since_tune_is_not_calibrated_on(toolchain, tmp_p
     split = Path(record["split"]["path"])
     split.write_text(split.read_text() + "\n")
     toolchain.answer = built()
-    with pytest.raises(stt_onnx.SttError, match="is not the split tune trained on"):
+    with pytest.raises(stt_onnx.SttError, match="is not the split tune trained on") as raised:
         _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+    # The way out: the split back, or no int4.
+    assert "put back the split tune trained on, or leave int4 out of --recipe" in str(raised.value)
 
 
 def test_calibration_clips_with_no_language_take_the_one_tune_detected(toolchain, tmp_path):

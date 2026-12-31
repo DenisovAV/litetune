@@ -967,6 +967,26 @@ def test_a_training_refused_is_refused_only_where_nothing_cached_spares_it(scrip
     assert found["cache"] == {"read": cache} and sorted(again) == sorted(grids)
 
 
+def test_the_training_runs_on_the_device_the_convert_gives(script, core, tmp_path):
+    clips, tuning = _small_tuning(tmp_path)
+    chooser = script["training_device"]
+
+    def unasked(torch: Any) -> str:
+        raise AssertionError("the script chose a device itself")
+
+    script["training_device"] = unasked
+    try:
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        _, _, _, found = script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, None, "cpu",
+        )  # fmt: skip
+    finally:
+        script["training_device"] = chooser
+    assert found["device"] == "cpu"
+
+
 def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, tmp_path):
     clips = _clips(tmp_path, 10)
     tuning = {
