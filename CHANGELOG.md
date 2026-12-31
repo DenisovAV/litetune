@@ -12,14 +12,14 @@ Newest first. Full notes for each release are on
 - A Whisper's ONNX folders hold the token table once, read by the lookup and the output projection; their int8 encoders hold the attention weight at int8, and CPU int8 folders their other large float tensors at float16 (#264).
 - Convert a Whisper's ONNX folders again to gate them with `--max-conversion-cost`: `verify` checks every file of one against the sha256 `convert onnx` now records, and measures a Whisper folder litetune 0.13.3 wrote from its `model.tflite` (#264).
 - `verify` of an untuned Whisper such as `openai/whisper-small` decodes each row in its own language, where it decoded every row in English (#264).
-- Container steps and their image builds go to the Docker endpoint litetune checked as a local socket and its own builder, whatever DOCKER_CONTEXT, DOCKER_HOST or BUILDX_BUILDER say later (#TBD).
-- On a Mac, `verify` ends `unmeasured` with its offline result when Docker cannot run the closed loop's containers before the first episode (#TBD).
-- litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#TBD).
-- A policy in the Hugging Face cache is mounted into a container as its own repository folder (#TBD).
-- A container step writes nothing into a folder it only reads (#TBD).
-- Where the docker command has no buildx plugin or DOCKER_BUILDKIT turns it off, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming the fix (#TBD).
-- `--no-provision` uses a container environment already built and builds no image (#TBD).
-- Credentials are masked in what a failed install and Docker print (#TBD).
+- Container steps and their image builds go to the Docker endpoint litetune checked as a local socket and its own builder, whatever DOCKER_CONTEXT, DOCKER_HOST or BUILDX_BUILDER say later (#266).
+- On a Mac, `verify` ends `unmeasured` with its offline result when Docker cannot run the closed loop's containers before the first episode (#266).
+- litetune installed from Homebrew runs its container steps from a copy of its package in the work folder Docker shares (#266).
+- A policy in the Hugging Face cache is mounted into a container as its own repository folder (#266).
+- A container step writes nothing into a folder it only reads (#266).
+- Where the docker command has no buildx plugin or DOCKER_BUILDKIT turns it off, a container image for another machine than Docker's (the NPU compile's linux/amd64 on an arm64 Mac) is refused before its build, naming the fix (#266).
+- `--no-provision` uses a container environment already built and builds no image (#266).
+- Credentials are masked in what a failed install and Docker print (#266).
 - Rewrite a decision state, question or option that holds a model family's control text (listed in `tests/fixtures/decision-control-text-v1.json`), then `prepare` and `tune` again: for every family, `prepare`, `tune`, `verify`, `convert` and `bundle` now refuse a decision that holds it, and each refuses a state that holds it among the rows that stage reads (#262).
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).
