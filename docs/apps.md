@@ -255,14 +255,14 @@ or, with `--backend gpu`, the GPU.
 ## Decision models and prompt modes
 
 A decision model is made for flutter_edge_ai's `InferenceModel.createDecider`, experimental in
-2.9.6 (its README), which reads the question's calibration out of the `.litertlm`
+2.9.6 (its README), which reads the calibration out of the `.litertlm`
 ([Decisions](tasks.md#decisions-a-model-that-chooses-among-options)); an
 embedding model's file, EmbeddingGemma 2's or bge-small-en-v1.5's, for its `EmbeddingModel.createDecider`
 ([Decisions on an embedding model](tasks.md#decisions-on-an-embedding-model-embeddinggemma-2-and-bge-small-en-v15)).
 The section's `method` says how its options were scored: `rewind`, one session
 rewound to the prompt after each option, or `fresh_engine`, each option on an Engine
 and session of its own, never rewound. A decider has to score them that way;
-Qwen 3.5's, LFM2's and LFM2.5's sections say `fresh_engine`, because a rewound session
+flutter_edge_ai 2.9.6's scores by `rewind`. Qwen 3.5's, LFM2's and LFM2.5's sections say `fresh_engine`, because a rewound session
 keeps their recurrent and short-convolution state
 ([LiquidAI LFM2 and LFM2.5](limitations.md#liquidai-lfm2-and-lfm25)).
 

@@ -75,8 +75,8 @@ well have a field called `name`. Every row gives the same schema: a split is one
 contract, and `prepare` refuses rows that give two. The prompt is yours, as
 for any text task: litetune does not put the schema into it.
 
-- **`prepare`** takes the keywords of a design flutter_edge_ai proposes for
-  structured output (not implemented): `type`, `properties`, `required`,
+- **`prepare`** takes the keywords of flutter_edge_ai's `ResponseFormat.jsonSchema`:
+  `type`, `properties`, `required`,
   `additionalProperties: false`, `items`, `enum`, `const`,
   `minItems`/`maxItems`, `minLength`/`maxLength`, `minimum`/`maximum` and the
   annotations `title`, `description` and `examples`, and, litetune's own
@@ -404,10 +404,10 @@ passes the declarations to onnxruntime-genai and reads the calls out of the repl
 
 A decision model answers a question about a text with one of a fixed list of
 options: which emotion, which support issue, yes or no. It is an ordinary
-`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`, which
-is to score every option's log-probability through the runtime instead of
-letting the model generate (a proposal; see below). litetune trains it,
-measures it the way `createDecider` is to use it, and writes the question, the
+`.litertlm`, made for flutter_edge_ai's `InferenceModel.createDecider`
+(experimental in 2.9.6), which scores every option's log-probability through the
+runtime instead of letting the model generate. litetune trains it,
+measures it the way `createDecider` uses it, and writes the question, the
 options and the calibration into the `.litertlm` itself. Nothing ships beside
 it.
 
@@ -462,7 +462,6 @@ What each stage does differently for a decision:
   calibration rows, too few in scope to certify a threshold (the message names
   the `--calibration-size` that can, or says to add rows where none can).
   The prompt is pinned by golden strings that litetune's renderer tests against
-  and that flutter_edge_ai's proposed renderer is to test against too
   (`tests/fixtures/decision-contract-v1.json`). The control text a state, the
   question or an option may not hold is listed, in order, in
   `tests/fixtures/decision-control-text-v1.json`. `prepare`, `tune`, `verify`,
@@ -535,19 +534,34 @@ What each stage does differently for a decision:
   section, and one whose error-budget threshold was not certified, or was
   verified before thresholds were certified, has none it may ship: bundle
   refuses both whatever their status, bundling nothing (exit 4). With the
-  section, it prints the call:
+  section, the app makes its decider from the file:
 
   ```dart
+  // ignore_for_file: experimental_member_use
   final decider = await model.createDecider(
-    options: [DeciderOption('sadness'), DeciderOption('joy'), DeciderOption('anger')],
+    question: 'Which emotion does the text express?',
+    options: [
+      DeciderOption('sadness'),
+      DeciderOption('joy'),
+      DeciderOption('anger', description: 'cross or annoyed'),
+    ],
+    calibration: const InferenceDeciderCalibration.fromModel(),
   );
+  final answer = await decider.choose(
+    DeciderInput(EmbeddingInput.text('i finally got the job and cannot stop smiling')),
+  );
+  print(answer.choice);
   ```
 
-The app passes every trained option, in any order, and never the
-`none_option`: the prompt lists them in the trained order, and the question,
-the `none_option` and the calibration come from the section.
-flutter_edge_ai's `createDecider` for a `.litertlm` is a proposal at the time
-of writing; until it ships, that call throws `DeciderUnsupportedException`.
+The app passes the trained question and every trained option with its
+description, in any order; the prompt lists them in the trained order. The
+temperature, the threshold and the `none_option` come from the section, through
+`InferenceDeciderCalibration.fromModel()`, so the `none_option` may be left out.
+`createDecider` for a `.litertlm` is experimental in flutter_edge_ai 2.9.6: with
+`flutter_edge_ai_litertlm` it scores natively, on the CPU and the GPU, a file whose
+section's `method` is `rewind`
+([Decision models and prompt modes](apps.md#decision-models-and-prompt-modes)). Load the
+model with `PreferredBackend.cpu` for the calibration as it was fitted.
 
 What has and has not been measured:
 

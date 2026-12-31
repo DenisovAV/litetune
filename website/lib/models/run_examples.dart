@@ -78,9 +78,11 @@ const Map<(ModelFormat, RunInput), List<RunLanguage>> kRunLanguages = {
     RunLanguage.kotlin,
     RunLanguage.cpp,
   ],
+  // No Dart: flutter_edge_ai_onnx 0.11.2 hands the chat template no tools
+  // (`_render` in gen_ai_client.dart), and the declaration reaches
+  // FunctionGemma inside the user's turn.
   (ModelFormat.onnx, RunInput.toolCall): [
     RunLanguage.python,
-    RunLanguage.dart,
     RunLanguage.swift,
     RunLanguage.kotlin,
     RunLanguage.cpp,
@@ -392,7 +394,7 @@ RunExample exampleOf(
       run.hubId,
     ),
     (ModelFormat.onnx, RunLanguage.python) => _genaiPython(input, path),
-    (ModelFormat.onnx, RunLanguage.dart) => _genaiDart(input, path),
+    (ModelFormat.onnx, RunLanguage.dart) => _genaiDart(path),
     (ModelFormat.onnx, RunLanguage.swift) => _genaiSwift(input, path),
     (ModelFormat.onnx, RunLanguage.cpp) => _genaiCpp(input, path),
     (ModelFormat.onnx, _) => _genaiKotlin(input, path),
@@ -957,11 +959,21 @@ const _pictureMessages =
     '[{"role": "user", "content": [{"type": "image"}, '
     '{"type": "text", "text": "$kRunPicturePrompt"}]}]';
 const _textMessages = '[{"role": "user", "content": "$kRunPrompt"}]';
+const _toolMessages = '[{"role": "user", "content": "$kRunToolPrompt"}]';
 
-/// The tool-call prompt as FunctionGemma's own chat template renders it. The
-/// template reads `tool['function']`, which ONNX Runtime GenAI 0.20.0 has
-/// taken apart before it renders (microsoft/onnxruntime-extensions#1128), so
-/// the examples send the text.
+/// The function an ONNX example declares, as the JSON a chat template takes.
+/// The template in a folder `convert onnx` wrote reads it as it is
+/// (src/litetune/onnx_templates.py, `RAW_TOOLS`).
+const _toolJson = r'''
+[{"type": "function", "function": {"name": "set_alarm", "description": "Sets an alarm.",
+  "parameters": {"type": "object", "required": ["time"], "properties": {
+    "time": {"type": "string", "description": "The alarm time, for example \"07:30\"."},
+    "label": {"type": "string", "description": "An optional name for the alarm."}}}}}]''';
+
+/// The same function and question as FunctionGemma's own chat template renders
+/// them, for Kotlin: `tokenizerApplyChatTemplate` in ONNX Runtime GenAI
+/// 0.20.0's Java binding releases the `tools` string before it reads it
+/// (src/java/src/main/native/ai_onnxruntime_genai_Tokenizer.cpp).
 const _toolPrompt =
     '<bos><start_of_turn>developer\n'
     '<start_function_declaration>declaration:set_alarm{'
@@ -975,6 +987,7 @@ const _toolPrompt =
 /// The messages as the JSON a chat template takes.
 String _messages(RunInput input) => switch (input) {
   RunInput.picture => _pictureMessages,
+  RunInput.toolCall => _toolMessages,
   _ => _textMessages,
 };
 
@@ -989,8 +1002,9 @@ int _maxLength(RunInput input) => switch (input) {
   final prompt = switch (input) {
     RunInput.clip => 'prompt = "$_whisperPrompt"',
     RunInput.toolCall =>
-      '# The function and the question, as the model\'s chat template writes them.\n'
-          'prompt = """$_toolPrompt"""',
+      "messages = '${_messages(input)}'\n"
+          "tools = r'''$_toolJson'''\n"
+          'prompt = tokenizer.apply_chat_template(messages, tools=tools, add_generation_prompt=True)',
     _ =>
       "messages = '${_messages(input)}'\n"
           'prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True)',
@@ -1027,21 +1041,7 @@ print()
   );
 }
 
-(RunBlock, RunBlock) _genaiDart(RunInput input, String path) {
-  final tool = input == RunInput.toolCall;
-  final chat = tool
-      ? '''
-model.openChat(supportsFunctionCalls: true, tools: const [
-    Tool(
-      name: 'set_alarm',
-      description: 'Sets an alarm.',
-      parameters: ${_toolLiteral('      ', key: "'")},
-    ),
-  ])'''
-      : 'model.openChat()';
-  final print = tool
-      ? r"if (reply is FunctionCallResponse) print('${reply.name} ${reply.args}');"
-      : 'if (reply is TextResponse) print(reply.token);';
+(RunBlock, RunBlock) _genaiDart(String path) {
   return (
     _pub(['flutter_edge_ai', 'flutter_edge_ai_onnx']),
     _code('dart', '''
@@ -1053,15 +1053,15 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await FlutterEdgeAi.initialize(inferenceEngines: const [OnnxEngine()]);
   await FlutterEdgeAi.installModel(
-    modelType: ModelType.${tool ? 'functionGemma' : 'general'},
+    modelType: ModelType.general,
     fileType: ModelFileType.onnx,
   ).fromFile('$path/genai_config.json').install();
 
   final model = await FlutterEdgeAi.getActiveModel(preferredBackend: PreferredBackend.cpu);
-  final chat = await $chat;
-  await chat.addQueryChunk(Message.text(text: '${tool ? kRunToolPrompt : kRunPrompt}', isUser: true));
+  final chat = await model.openChat();
+  await chat.addQueryChunk(Message.text(text: '$kRunPrompt', isUser: true));
   final reply = await chat.generateChatResponse();
-  $print
+  if (reply is TextResponse) print(reply.token);
   await model.close();
 }
 '''),
@@ -1124,15 +1124,14 @@ fun main() {
 
 (RunBlock, RunBlock) _genaiSwift(RunInput input, String path) {
   final media = input == RunInput.picture || input == RunInput.clip;
+  final tool = input == RunInput.toolCall;
   final prompt = switch (input) {
     RunInput.clip => 'let prompt = "$_whisperPrompt"',
-    RunInput.toolCall =>
-      '// The function and the question, as the model\'s chat template writes them.\n'
-          'let prompt = """\n$_toolPrompt\n"""',
     _ =>
       'let messages = #"${_messages(input)}"#\n'
+          '${tool ? 'let tools = #"""\n$_toolJson\n"""#\n' : ''}'
           'let prompt = String(cString: try make {\n'
-          '  OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, nil, true, &\$0)\n'
+          '  OgaTokenizerApplyChatTemplate(tokenizer, nil, messages, ${tool ? 'tools' : 'nil'}, true, &\$0)\n'
           '})',
   };
   final feed = switch (input) {
@@ -1212,14 +1211,13 @@ String _genaiMac(String source, String build) {
 }
 
 (RunBlock, RunBlock) _genaiCpp(RunInput input, String path) {
+  final tool = input == RunInput.toolCall;
   final prompt = switch (input) {
     RunInput.clip => 'const char* prompt = "$_whisperPrompt";',
-    RunInput.toolCall =>
-      '// The function and the question, as the model\'s chat template writes them.\n'
-          '  const char* prompt = R"($_toolPrompt)";',
     _ =>
       'const char* messages = R"(${_messages(input)})";\n'
-          '  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, nullptr, true);',
+          '${tool ? '  const char* tools = R"($_toolJson)";\n' : ''}'
+          '  auto prompt = tokenizer->ApplyChatTemplate(nullptr, messages, ${tool ? 'tools' : 'nullptr'}, true);',
   };
   final feed = switch (input) {
     RunInput.picture =>
