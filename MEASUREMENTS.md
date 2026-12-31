@@ -2899,7 +2899,7 @@ On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
 
 ## int4 with an int8 table and head
 
-`int4` is `dynamic_wi4b32_emb8_afp32` again from the release after 0.13.2: every fully connected
+`int4` is `dynamic_wi4b32_emb8_afp32` again from the release after 0.13.3: every fully connected
 weight int4 in blocks of 32 by GPTQ, the embedding table and the output projection int8 per
 channel, a base model calibrated on general text ([int4 by GPTQ](docs/formats.md#int4-by-gptq)).
 LiquidAI/LFM2.5-350M as released, 1,000 emotion rows (`dair-ai/emotion`), `verify --scorer

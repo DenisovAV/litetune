@@ -28,15 +28,16 @@ gemma-3-270m-it 0.0333 exact match more than an int8 table beside a GPTQ'd proje
 lookup is read back by the rule the projection is, so the table is stored once, and the bundle
 check requires that.
 
-Without calibration rows, or with fewer than `MIN_ROWS` usable ones, the model writes its own
-where the caller allows it (`SELF_GENERATED`; `convert` and LoRA bases do). Where GPTQ cannot
-apply to the checkpoint the recipe is exported by rounding to nearest, and the report says why
-(`Int4Weights.reason`), with a caveat on the export's check (`checks.Check.caveat`): a
-checkpoint that does not load as a causal language model; a fully connected weight whose input
-width is not a multiple of 32; a readback export the exporter refuses; rows the model could
-not write. Single layers GPTQ has no input statistics for (never reached by the calibration
-rows, or outside the decoder layers but inside the module that holds them) are rounded to
-nearest on the same grid and named in the report. Fully connected weights outside that module
+A checkpoint `tune` left no record of its own beside (a base model) calibrates on general text
+(`GENERAL_TEXT`, `general_text`) where the caller asks for it (`convert` does; LoRA bases do
+not). Otherwise, without calibration rows, or with fewer than `MIN_ROWS` usable ones, the model
+writes its own where the caller allows it (`SELF_GENERATED`). Where GPTQ cannot apply to the
+checkpoint -- one that does not load as a causal language model, a fully connected weight whose
+input width is not a multiple of 32, a readback export the exporter refuses, rows the model
+could not write -- the recipe fails and nothing is exported for it; the report says why
+(`Int4Weights.reason`). Single layers GPTQ has no input statistics for (never reached by the
+calibration rows, or outside the decoder layers but inside the module that holds them) are rounded
+to nearest on the same grid and named in the report. Fully connected weights outside that module
 (encoders beside the language model) are left out of GPTQ and counted in the report: a text
 bundle does not hold them, and one that does -- a checkpoint trained on pictures or audio --
 holds them as the exporter quantizes them itself.
@@ -224,6 +225,31 @@ def _tune_records(model: Path) -> tuple[list[tuple[Path, dict[str, Any]]], str]:
             continue
         found.append((path, record))
     return found, "; ".join(said)
+
+
+def _has_own_record(model: Path) -> bool:
+    """Whether a record `tune` wrote may be this checkpoint's: one beside it that names it, or
+    one that cannot be read to tell. A file beside a checkpoint `tune` did not write (no
+    `litetune.json`), or one naming another checkpoint, is no record of this one
+    (`_tune_records`)."""
+    if not (model / models.PROVENANCE_NAME).is_file():
+        return False
+    for name in (TRAIN_CONFIG, TUNE_REPORT):
+        path = model.parent / name
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return True
+        record = data.get("request") if isinstance(data, dict) and name == TUNE_REPORT else data
+        if not isinstance(record, dict):
+            return True
+        model_dir = record.get("model_dir")
+        if isinstance(model_dir, str) and Path(model_dir).name != model.name:
+            continue
+        return True
+    return False
 
 
 def _recorded_split(model: Path) -> tuple[Path | None, str]:
@@ -702,9 +728,7 @@ def calibration_source(
     # General text only for a checkpoint `tune` left no record beside (a base model): one whose
     # record names a split not on this machine, or cannot be read, is told so rather than
     # calibrated on other rows than it was trained on.
-    if general and not any(
-        (Path(model).parent / name).exists() for name in (TRAIN_CONFIG, TUNE_REPORT)
-    ):
+    if general and not _has_own_record(Path(model)):
         return CalibrationSource(
             general_text.rows_path(),
             GENERAL_TEXT,
@@ -1052,7 +1076,7 @@ def run_gptq(
     (`recipes.head_int8`): GPTQ leaves its own copy in float, for the readback rules to round.
 
     `may_generate`: a file of fewer than `MIN_ROWS` usable rows is replaced by rows the model
-    writes itself (`SELF_GENERATED`), rather than rounding to nearest. Encoders beside the
+    writes itself (`SELF_GENERATED`), rather than failing the recipe. Encoders beside the
     language model are left out of GPTQ whatever the bundle carries
     (`gptq_core.language_model_weights`): the exporter quantizes an encoder it keeps itself.
 
@@ -1707,6 +1731,21 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
                 ),
                 summary,
             )
+    tables8 = report.get("tables_int8")
+    if tables8 is not None:
+        found = tables8.get("found") or []
+        wrong = [t for t in found if not head_is_int8(t)]
+        if not found or wrong:
+            return BundleCheck(
+                False,
+                "the embedding table is to be int8 per channel, and "
+                + (
+                    "the bundle has no embedding lookup in its decoder or its embedder"
+                    if not found
+                    else f"{len(wrong)} of its {len(found)} lookups read it otherwise ({wrong[0]})"
+                ),
+                summary,
+            )
     tied = report.get("tied")
     if tied is not None and not tied.get("equal"):
         return BundleCheck(
@@ -1735,6 +1774,8 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
         )
     if head is not None:
         said += f"; the output projection {head['expected'].get('name')} is int8 per channel"
+    if tables8 is not None:
+        said += f"; its {len(tables8.get('found') or [])} embedding lookups read int8 per channel"
     if not report.get("shared_table_expected") and tied is None:
         return BundleCheck(True, held + said, summary)
     # One table for the lookup and the projection: put on the grid by the GPTQ step (a
@@ -1809,6 +1850,9 @@ def check_bundle(
                     "shared_table": shared_table,
                     "encoders": encoders,
                     "head_int8": head_int8_expected(weights),
+                    # The recipes that keep the head at int8 keep the token table so too
+                    # (`recipes.HEAD_INT8_RECIPES`, all `..._emb8_...`).
+                    "tables_int8": head_int8_expected(weights) is not None,
                 }
             ),
             encoding="utf-8",
@@ -2907,6 +2951,17 @@ def data_of(model, litertlm, section, tensor):
     raise ValueError(f"no data for tensor {tensor.name!r}")
 
 
+def is_head(head, name, shape):
+    """Whether a fully connected weight is the output projection GPTQ left for the int8 rule:
+    the module it was named by, as the exporter writes a module into a weight's name
+    (`Linear_<module>;`), and the vocabulary's rows."""
+    return (
+        head is not None
+        and f"Linear_{head['module']};" in name
+        and int(shape[0]) == int(head["rows"])
+    )
+
+
 def head_reading(graph, tensor, q, name):
     "How the bundle stores the output projection: its type, and its scales' layout."
     scales = getattr(q, "scale", None) if q is not None else None
@@ -2953,14 +3008,31 @@ def main(spec_path, result_path):
     # this check's, but one that is must be GPTQ's like any other -- else the readback rules
     # reached it and read back a grid GPTQ never wrote.
     kinds = ("prefill_decode", "vision", "audio") if spec.get("encoders") else ("prefill_decode",)
+    # The token tables the recipe stores at int8 per channel (`tables_int8`): every embedding
+    # lookup of the language model, in the decoder's sections and in the embedder the exporter
+    # writes apart (`tf_lite_embedder`, `tf_lite_per_layer_embedder`), read as it is stored.
+    tables_int8 = bool(spec.get("tables_int8"))
+    table_readings = []
+    if tables_int8:
+        kinds = kinds + ("embedder",)
     for section in range(len(bundle.sections)):
         kind = (bundle.get_model_type(section) or "").lower()
         if not any(k in kind for k in kinds):
             continue
-        encoder = "prefill_decode" not in kind
         model = bundle.read_model(section)
         if model is None:
             continue
+        if "embedder" in kind and "prefill_decode" not in kind:
+            for graph in model.subgraphs:
+                for op in graph.operators:
+                    if tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(
+                        model.operatorCodes[op.opcodeIndex].builtinCode
+                    ) == "EMBEDDING_LOOKUP":
+                        t = graph.tensors[op.inputs[1]]
+                        table_readings.append(head_reading(
+                            graph, t, t.quantization, t.name.decode("utf-8", "replace")))
+            continue
+        encoder = "prefill_decode" not in kind
         # The tables an embedding lookup reads: a fully connected weight among them is an output
         # projection the exporter kept tied to the embedding.
         tables = {
@@ -2977,6 +3049,10 @@ def main(spec_path, result_path):
                 op_name = tfl_flatbuffer_utils.TFL_OP_CODE_TO_NAME.get(code)
                 if op_name == "EMBEDDING_LOOKUP" and encoder:
                     continue  # an encoder's own table: not the language model's lookups
+                if op_name == "EMBEDDING_LOOKUP" and tables_int8:
+                    t = graph.tensors[op.inputs[1]]
+                    table_readings.append(head_reading(
+                        graph, t, t.quantization, t.name.decode("utf-8", "replace")))
                 if op_name == "EMBEDDING_LOOKUP":
                     # The table each lookup reads: its integers' buffer and how its scales are
                     # read (buffer, type, shape). It shares the projection's table when an int4
@@ -3018,11 +3094,7 @@ def main(spec_path, result_path):
                     ):
                         encoder_int4.append({"tensor": name})
                     continue
-                if (
-                    head is not None
-                    and f"Linear_{head['module']};" in name
-                    and int(tensor.shape[0]) == int(head["rows"])
-                ):
+                if is_head(head, name, tensor.shape):
                     heads.append(head_reading(graph, tensor, q, name))
                     continue
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
@@ -3108,6 +3180,7 @@ def main(spec_path, result_path):
     report["readings_differ"] = differ
     report["encoder_int4"] = encoder_int4
     report["head_int8"] = {"expected": head, "found": heads} if head is not None else None
+    report["tables_int8"] = {"found": table_readings} if tables_int8 else None
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [

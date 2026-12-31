@@ -95,6 +95,29 @@ jobs:
           pytest -q -rs tests/test_int4_tune_torch.py | tee /tmp/out.txt
           ! grep -q "SKIPPED" /tmp/out.txt
 
+  # `convert onnx --recipe int4-tuned`'s two scripts that run in the ONNX build environment
+  # (`envs.ONNX_EXPORT`): the writer, which puts the tuned weights into the builder's graph and
+  # holds its 8-bit head to what the tuning read (`int4_onnx.WRITER_SOURCE`), and the head step,
+  # which computes that head with onnxruntime's own quantizer (`int4_onnx.HEAD8_SOURCE`). The
+  # fakes above cannot run them: those tests skip without onnx, onnxruntime, safetensors, torch
+  # and transformers. This job installs the environment's own pins; every test in the file
+  # runs, and a skip fails the job.
+  onnx-int4-writer-on-its-libraries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: python -c "from litetune import envs; print('\n'.join(envs.ONNX_EXPORT.requirements))" > /tmp/onnx.txt
+      - run: pip install --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/onnx.txt
+      # `shell: bash` sets pipefail, so a failing pytest is not hidden by tee.
+      - shell: bash
+        run: |
+          pytest -q -rs tests/test_onnx_int4_tuned.py | tee /tmp/out.txt
+          ! grep -q "SKIPPED" /tmp/out.txt
+
   # The Intel convert's cut and pack (`npu_intel`), run for real in the environment they run in
   # (`envs.EMBED_EXPORT`): the fakes above do not see a litert-lm-builder whose API changed.
   # Every test in the file runs, and a skip fails the job.

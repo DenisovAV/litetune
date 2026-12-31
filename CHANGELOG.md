@@ -7,6 +7,7 @@ Newest first. Full notes for each release are on
 - `int4` and `int4-tuned` keep the embedding table and the output projection at int8 per channel, with every fully connected weight int4 by GPTQ; convert again for that layout.
 - `convert` calibrates GPTQ for a base model on general text (wikitext-2 and C4, built once and kept in the cache) where it had the model write its own rows.
 - A block-32 int4 recipe GPTQ cannot compute fails, where it was exported rounded to nearest.
+- `convert litertlm` refuses `int4` or `int4-tuned` together with `dynamic_wi4b32_afp32` in one run, before GPTQ; convert them separately.
 - `int4-tuned` trains against the int8 table and output projection the file stores, on ONNX against the builder's 8-bit lm_head, which the folder is then checked to hold.
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).

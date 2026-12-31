@@ -394,7 +394,7 @@
   It needs a GPU: it refuses a machine without CUDA or a Mac's GPU, before GPTQ runs. The
   tuning models the CPU's arithmetic (LiteRT-LM's XNNPACK, onnxruntime's CPU provider), and the
   files were verified there; the ONNX CUDA and WebGPU folders compute their inputs otherwise.
-- **`int4` keeps its embedding table and output projection at int8.** From 0.12 to 0.13.2 the
+- **`int4` keeps its embedding table and output projection at int8.** From 0.12 to 0.13.3 the
   table was int4 too; on some pairs that table's cost against the float twin resolved where the
   int8 table's did not (Qwen2.5-0.5B-Instruct on banking77, +0.0233; gemma-3-1b-it on emotion,
   +0.0150) ([int4 embeddings](../MEASUREMENTS.md#int4-embeddings)). Files built then keep their
@@ -557,7 +557,7 @@ after a call alone; LFM2.5-230M, -1.2B-JP, -1.2B-JP-202606 and -2.6B record no c
 ([Tool calling through the runtime](tasks.md#tool-calling-through-the-runtime)).
 
 **LFM2.5-2.6B at four bits does not load.** Its `dynamic_wi4b32_afp32` bundle, what
-`--recipe int4` built from 0.12 to 0.13.2, and its `dynamic_wi4b32_emb8_afp32` bundle, rounded
+`--recipe int4` built from 0.12 to 0.13.3, and its `dynamic_wi4b32_emb8_afp32` bundle, rounded
 to nearest and with GPTQ, were each
 refused by litert-lm 0.20.0's CPU backend at Engine creation ("Failed to allocate
 tensors"); its fp32, fp16 and int8 bundles load and were measured. The current int4 of

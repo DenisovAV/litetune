@@ -460,3 +460,18 @@ def test_a_hub_id_not_in_the_cache_is_sized_from_the_hubs_headers(
     needed = script["bytes_needed"]("org/model", {"headroom_bytes": 0})
 
     assert needed == 4 * 8 * 5 and asked == ["org/model"]
+
+
+@pytest.mark.parametrize("int8_head", ["int4", "int4-tuned", "dynamic_wi4b32_emb8_afp32"])
+def test_a_sweep_mixing_an_int8_head_with_int4_everywhere_is_refused_before_gptq(
+    request_for,  # noqa: F811
+    split,  # noqa: F811
+    int8_head,
+):
+    # One GPTQ run serves every int4 recipe of a convert: it cannot both leave the projection in
+    # float for an int8 rule and put it on its grid.
+    with pytest.raises(ValueError, match="run them separately"):
+        gptq_request(request_for, split, (int8_head, "dynamic_wi4b32_afp32"))
+    # Either kind alone, or with recipes GPTQ does not serve, is a convert as before.
+    gptq_request(request_for, split, (int8_head, "dynamic_wi8_afp32"))
+    gptq_request(request_for, split, ("dynamic_wi4b32_afp32", "dynamic_wi8_afp32"))

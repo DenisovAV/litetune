@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from test_export import FakeToolchain, RecipeRun, request_for, toolchain  # noqa: F401
 
-from litetune import envs, gptq_core, int4_gptq
+from litetune import envs, gptq_core, int4_gptq, models
 from litetune.checks import Outcome
 from litetune.events import Event, EventStream
 from litetune.export import HUB_EXPORT_TIMEOUT_S, ExportRequest, run_export
@@ -762,22 +762,20 @@ def test_int4_exports_gptq_weights_with_the_readback_rules(gptq_fake, request_fo
     assert export.as_dict()["int4"]["calibration"]["origin"] == int4_gptq.FROM_FLAG
 
 
-def test_gptq_runs_once_for_two_int4_recipes_and_its_checkpoint_is_removed(
+@pytest.mark.parametrize("int4", ["dynamic_wi4b32_afp32", "int4"])
+def test_gptq_runs_for_the_int4_recipe_alone_and_its_checkpoint_is_removed(
     gptq_fake,
     request_for,  # noqa: F811
     split,
+    int4,
 ):
-    result = run_export(
-        gptq_request(
-            request_for,
-            split,
-            ("dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32", "dynamic_wi8_afp32"),
-        )
-    )
+    # Two int4 recipes of one head policy are one (`int4` is `dynamic_wi4b32_emb8_afp32`), and
+    # of two policies are refused: GPTQ serves one int4 recipe a convert.
+    result = run_export(gptq_request(request_for, split, (int4, "dynamic_wi8_afp32")))
     assert all(e.ok for e in result.exports)
     assert len(gptq_fake.gptq_runs) == 1
-    assert len(gptq_fake.compares) == 2
-    assert result.exports[2].int4 is None and "int4" not in result.exports[2].as_dict()
+    assert len(gptq_fake.compares) == 1
+    assert result.exports[1].int4 is None and "int4" not in result.exports[1].as_dict()
     assert not Path(gptq_fake.gptq_runs[0]["out"]).exists()
 
 
@@ -1449,6 +1447,44 @@ def test_general_text_that_cannot_be_had_exports_no_int4(gptq_fake, request_for,
     assert export.check.outcome is Outcome.UNCHECKED
     assert "the general-text rows were not built" in export.check.detail
     assert not gptq_fake.gptq_runs and not gptq_fake.toolchain.exports
+
+
+def test_without_general_text_int4_is_not_written_and_the_sweeps_other_recipes_are(
+    gptq_fake,
+    request_for,  # noqa: F811
+    monkeypatch,
+):
+    # No network on a cold cache: int4 of a base model is not exported, on rows the model would
+    # write itself or otherwise; int8 of the same convert is, and the reason names the way out.
+    from litetune import general_text
+
+    reason = general_text._without("the general-text calibration rows were not built")[1]
+    asked = []
+    monkeypatch.setattr(
+        general_text, "ensure", lambda **kw: asked.append(kw["provision"]) or (None, reason)
+    )
+    result = run_export(request_for(("int4", "dynamic_wi8_afp32"), gptq=True))
+    by = {e.recipe: e for e in result.exports}
+    assert by["dynamic_wi8_afp32"].ok, by["dynamic_wi8_afp32"].check.detail
+    assert by["int4"].artifact is None and not by["int4"].attempted
+    assert "--calibration-data FILE" in by["int4"].check.detail
+    assert not gptq_fake.gptq_runs and len(gptq_fake.toolchain.exports) == 1
+    assert asked == [True]
+
+
+def test_no_provision_reaches_the_general_text_build(gptq_fake, request_for, monkeypatch):  # noqa: F811
+    from litetune import general_text
+
+    asked = []
+    monkeypatch.setattr(
+        general_text, "ensure", lambda **kw: asked.append(kw["provision"]) or (None, "no")
+    )
+    from conftest import mark_provisioned
+
+    request = request_for(("int4",), gptq=True, auto_provision=False)
+    mark_provisioned(request.env)
+    result = run_export(request)
+    assert asked == [False], result.as_dict()
 
 
 def refused_for_want_of_gptq(result, gptq_fake) -> dict:
@@ -3035,3 +3071,92 @@ def test_gptq_leaves_the_head_to_the_quantizer_in_the_script():
     assert "method = HEAD_INT8_METHOD" in branch and "hessians" not in branch
     assert 'HEAD_INT8_METHOD = "quantizer int8 channelwise"' in script
     assert int4_gptq.HEAD_INT8_METHOD == "quantizer int8 channelwise"
+
+
+def _table(kind: int = 9, blockwise: bool = False, scales: int = 96) -> dict:
+    return {
+        "tensor": "embedder/table",
+        "type": kind,
+        "blockwise": blockwise,
+        "scales": scales,
+        "rows": 96,
+        "quantized_dimension": 0,
+        "zero_points": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    "found, passed",
+    [
+        ([_table(), _table()], True),
+        ([], False),  # no lookup read at all: the embedder section was not reached
+        ([_table(), _table(kind=17, blockwise=True, scales=96 * 2)], False),  # an int4 table
+        ([_table(scales=1)], False),  # one scale for the whole table
+    ],
+)
+def test_an_int8_table_recipe_holds_every_embedding_lookup_to_int8_per_channel(found, passed):
+    report = {"shipped": 4, "equal": 4, "tables_int8": {"found": found}}
+    held = int4_gptq.judge(report)
+    assert held.passed is passed, held.detail
+    if not passed:
+        assert held.detail.startswith("the embedding table is to be int8 per channel, and ")
+
+
+def _beside(tmp_path: Path, provenance: bool, record: Any) -> Path:
+    model = tmp_path / "models" / "base"
+    model.mkdir(parents=True)
+    if provenance:
+        (model / models.PROVENANCE_NAME).write_text("{}", encoding="utf-8")
+    if record is not None:
+        text = record if isinstance(record, str) else json.dumps(record)
+        (model.parent / int4_gptq.TRAIN_CONFIG).write_text(text, encoding="utf-8")
+    return model
+
+
+@pytest.mark.parametrize(
+    "provenance, record, origin",
+    [
+        # A base model beside another checkpoint's record: general text, as with none.
+        (False, {"model_dir": "/models/other", "data": "/data/x.jsonl"}, int4_gptq.GENERAL_TEXT),
+        (True, {"model_dir": "/models/other", "data": "/data/x.jsonl"}, int4_gptq.GENERAL_TEXT),
+        (False, None, int4_gptq.GENERAL_TEXT),
+        # Its own record, whose split is not here, or one that cannot be read: not general text.
+        (
+            True,
+            {"model_dir": "/elsewhere/base", "data": "/nowhere.jsonl"},
+            int4_gptq.SELF_GENERATED,
+        ),
+        (True, "{not json", int4_gptq.SELF_GENERATED),
+    ],
+)
+def test_general_text_follows_whose_record_is_beside_the_checkpoint(
+    tmp_path, provenance, record, origin
+):
+    model = _beside(tmp_path, provenance, record)
+    source = int4_gptq.calibration_source(model, None, self_generated=True, general=True)
+    assert source.origin == origin, source.detail
+
+
+def _compare_namespace() -> dict:
+    "`COMPARE_SCRIPT`'s functions, without running its main (it needs litert-quantizer)."
+    source = int4_gptq.COMPARE_SCRIPT
+    space: dict = {"__name__": "_compare_under_test", "__file__": str(int4_gptq.CORE_FILE)}
+    exec(source[: source.index("\ndef main(")], space)  # noqa: S102
+    return space
+
+
+@pytest.mark.parametrize(
+    "name, rows, expected",
+    [
+        ("model/Linear_lm_head;decode/w", 262144, True),
+        # A weight named by the module but not of the vocabulary's rows (a fused copy, another
+        # graph's) is not the projection; nor is one of its rows named otherwise.
+        ("model/Linear_lm_head;decode/w", 640, False),
+        ("model/Linear_o_proj;decode/w", 262144, False),
+    ],
+)
+def test_the_compare_script_finds_the_head_by_its_module_and_its_rows(name, rows, expected):
+    is_head = _compare_namespace()["is_head"]
+    head = {"name": "lm_head", "module": "lm_head", "rows": 262144}
+    assert is_head(head, name, (rows, 640)) is expected
+    assert is_head(None, name, (rows, 640)) is False

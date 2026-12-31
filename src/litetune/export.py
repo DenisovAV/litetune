@@ -669,6 +669,18 @@ class ExportRequest:
                 f"--recipe {int4_tune.RECIPE} tunes GPTQ's int4 weights, and this request runs "
                 "no GPTQ (gptq=False); pass gptq=True, as `convert litertlm` does"
             )
+        served = [r for r in cleaned if self.gptq and readback_recipe(r) is not None]
+        int8_head = [r for r in served if recipe_head_int8(r)]
+        if int8_head and len(int8_head) != len(served):
+            # One GPTQ run serves every int4 recipe of the sweep, and it either leaves the output
+            # projection in float for an int8 rule or puts it on its int4 grid: refused here,
+            # before GPTQ, rather than failing one of the recipes after it.
+            others = [r for r in served if r not in int8_head]
+            raise ValueError(
+                f"--recipe {' and '.join(int8_head)} keeps the output projection at int8 and "
+                f"--recipe {' and '.join(others)} makes it int4, and one GPTQ run serves every "
+                "int4 recipe of a convert: run them separately"
+            )
         object.__setattr__(self, "recipes", tuple(cleaned))
         object.__setattr__(self, "_merged_recipes", tuple(merged))
         object.__setattr__(self, "output_dir", output_root(self.output_dir))
@@ -1113,7 +1125,7 @@ class ExportRequest:
             general=self.general_calibration,
         )
         if source.origin == int4_gptq.GENERAL_TEXT:
-            built, said = general_text.ensure(events=events)
+            built, said = general_text.ensure(events=events, provision=self.auto_provision)
             if built is None:
                 weights = int4_gptq.unfinished(said, source)
                 object.__setattr__(self, "_int4", weights)

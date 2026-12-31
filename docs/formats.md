@@ -169,13 +169,13 @@ differ in runtime, transport and possibly CPU; see
 | `weight_only_wi8_afp32` | dequantizes before compute, so slower by an unmeasured amount |
 | `dynamic_wi4_afp32` | 4-bit channelwise. On 0.16.1 refused on three of the four models measured — a leaked `<bos>` on gemma-3-270m, degenerate repetition on Qwen3 and, past the gate, on 65 of 600 rows on gemma-3-1b — and on Qwen2.5-0.5B it ran all 600 and cost +0.2567, a third of the model's accuracy. On 0.17.1 the same three refused, all for repetition, and Qwen2.5-0.5B cost +0.2683 |
 | `weight_only_wi4_afp32` | 4-bit channelwise, dequantised before compute. On 0.16.1 refused on all four, and always the same way: prompts that never finished; on Qwen2.5-0.5B the gate opened and one generation of 600 still hit litetune's 300 s per-prompt limit. On 0.17.1 the other three refused again, and Qwen2.5-0.5B cost +0.2500 against its float 0.7700, the transport no longer cutting a single prompt at 300 s but giving the split 300 s per prompt as one budget |
-| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32, the embedding table too; `int4` up to 0.13.2. Under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
+| `dynamic_wi4b32_afp32` | 4-bit in blocks of 32, the embedding table too; `int4` up to 0.13.3. Under `convert litertlm` its integers now come from GPTQ ([below](#int4-by-gptq)), and the costs in this row are round-to-nearest. Reached a score on all four; cost +0.0350 on a tuned Qwen3-0.6B, +0.0767 on a tuned Qwen2.5-0.5B, +0.0883 on a tuned gemma-3-1b and +0.3483 on a tuned gemma-3-270m on 0.16.1, and +0.0283, +0.0767, +0.0833 and +0.3650 on 0.17.1 |
 | `dynamic_wi4b32_emb8_afp32` | litetune's own: those weights with an int8 embedding table and, under `convert litertlm`, an int8 output projection; `int4` and `int4-tuned`. GPTQ under `convert litertlm`, round-to-nearest in this row. +0.0550, +0.0917, +0.0883 and +0.3200 on the same four on 0.16.1, and +0.0500, +0.0833, +0.0783 and +0.4067 on 0.17.1 |
 
 Four precision names stand for a recipe: `fp32` for `none`, `fp16` for
 `weight_only_wf16_afp32`, `int8` for `dynamic_wi8_afp32` and `int4` for
 `dynamic_wi4b32_emb8_afp32`: every fully connected weight int4 in blocks of 32, the embedding
-table and the output projection int8 per channel (from 0.12 to 0.13.2 `int4` was
+table and the output projection int8 per channel (from 0.12 to 0.13.3 `int4` was
 `dynamic_wi4b32_afp32`, the table and the projection int4 too;
 [int4 embeddings](../MEASUREMENTS.md#int4-embeddings) measures the two tables). `int4-tuned` is
 `dynamic_wi4b32_emb8_afp32` too, its weights tuned on a GPU after GPTQ
@@ -214,8 +214,15 @@ size do not change. How:
   English validation set, shuffled with seed 0 and drawn from as above, at pinned revisions of
   `Salesforce/wikitext` and `allenai/c4`. The file is built once, in an environment of its own
   (`calibration-text`), checked against its sha256 and kept in litetune's cache under
-  `calibration/`; a file that cannot be had exports nothing for the int4 recipes (GPTQ did not
-  finish). With a record whose split is not on this machine, or with fewer than 16 usable
+  `calibration/`. The text is downloaded from the Hugging Face Hub on the first such convert and
+  is not in the package; to calibrate on text of your own instead, or with no network, pass
+  `--calibration-data FILE` (JSONL, a `prompt` and a `completion` a row). A file that cannot be
+  had exports nothing for the int4 recipes and the other recipes of the run as before, and the
+  reason says to pass `--calibration-data`; no rows the model writes itself are used in its
+  place. What the dataset cards at those revisions state: `Salesforce/wikitext` lists
+  `cc-by-sa-3.0` and `gfdl` in its metadata, and its Licensing Information section names
+  CC BY-SA 4.0; `allenai/c4` lists `odc-by` and adds that use is also bound by the Common Crawl
+  terms of use. With a record whose split is not on this machine, or with fewer than 16 usable
   rows, the model writes up to 256 rows itself, as a LoRA base does (below), and
   `exports[].int4.generated` says so (`instead_of` names a file it had too few rows in).
   Not for a Gemma 4, Bolt, LFM2.5-VL-450M, SmolVLM2-500M or InternVL3-1B checkpoint trained on
@@ -308,7 +315,8 @@ A base with LoRA slots (`--lora-slots`, recipe `dynamic_wi4b32_afp32`) and its m
 (`--lora-slots 0`) get GPTQ's integers the same way. A base is shared by adapters of tasks it
 may not know, so without `--calibration-data` it calibrates on up to 256 rows the model writes
 itself (a user turn sampled where its chat template opens one, then its reply; empty ones are
-dropped, and fewer than 16 round to nearest). Given `--calibration-data`, the union of the
+dropped). With fewer than 16, or where GPTQ cannot compute its weights or the exporter refuses
+them, no base is exported: none is rounded to nearest in GPTQ's place, as `convert` exports none. Given `--calibration-data`, the union of the
 training splits of the tasks its adapters are for had the lowest cost of the sources measured or
 was within noise of it; the merged twin of a tuned checkpoint calibrates by default on the split
 `tune` recorded. On Gemma 3 and FunctionGemma, exported through litert-torch's

@@ -58,7 +58,147 @@ class Written:
 
 def writer_script() -> str:
     """The script, with the margins it decides by."""
-    return f"NEAREST = {NEAREST!r}\nMARGIN = {MARGIN!r}\n" + WRITER_SOURCE
+    return f"NEAREST = {NEAREST!r}\nMARGIN = {MARGIN!r}\n" + HEAD_DIGEST_SOURCE + WRITER_SOURCE
+
+
+HEAD8_SCRIPT_NAME: Final = "litetune_int4_onnx_head8.py"
+HEAD8_VALUES: Final = "head8.npy"
+# The one place the head's digest is computed, in the build environment that quantizes it
+# (`HEAD8_SOURCE`) and in the writer that finds it in a built folder: its codes, its scales as
+# float32 and its zero points (or none), each with its shape. Two heads that dequantize alike
+# but are stored otherwise -- other scales, other zero points -- do not share it.
+HEAD_DIGEST_SOURCE: Final = r"""
+def head_digest(np, codes, scale, zero):
+    import hashlib
+    parts = {"codes": [codes, "uint8"], "scale": [scale, "float32"]}
+    if zero is not None:
+        parts["zero"] = [zero, "uint8"]
+    h = hashlib.sha256()
+    for name in sorted(parts):
+        value, dtype = parts[name]
+        # One row per output column, whatever shape the writer of the graph gave it.
+        rows = np.asarray(codes).shape[0]
+        value = np.ascontiguousarray(np.asarray(value).astype(dtype).reshape(rows, -1))
+        h.update(("%s %s %s;" % (name, dtype, list(value.shape))).encode())
+        h.update(value.tobytes())
+    return h.hexdigest()
+"""
+
+
+def head8(
+    env: envs.StageEnv,
+    model: str,
+    work: Path,
+    *,
+    symmetric: bool,
+    table_reads_head: bool,
+    auto_model: str | None,
+    timeout: int | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """The exporter's 8-bit output projection, computed where the exporter computes it: in
+    `env`, the ONNX build environment, by onnxruntime's MatMulNBitsQuantizer called as that
+    exporter calls it (k_quant at 8 bits in blocks of 32; the builder's with zero points,
+    `onnx_convert`'s `k_quant_last`, mobius' symmetric, `onnx_mobius.quantize_decoder`), on the
+    checkpoint's float projection (`get_output_embeddings`). Returns what `int4_tune.run_tune`
+    hands the student -- the dequantised values (`values`, a .npy), the digest of what is stored
+    (`head_digest`), and whether the token table reads the same 8 bits -- or None and why."""
+    result = work / "head8.json"
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        script = work / HEAD8_SCRIPT_NAME
+        script.write_text(HEAD_DIGEST_SOURCE + HEAD8_SOURCE, encoding="utf-8")
+        spec = work / "head8_spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "model": model,
+                    "auto_model": auto_model,
+                    "symmetric": symmetric,
+                    "values": str(work / HEAD8_VALUES),
+                }
+            ),
+            encoding="utf-8",
+        )
+        result.unlink(missing_ok=True)
+    except OSError as exc:
+        return None, f"the 8-bit output projection could not be set up: {exc}"
+    try:
+        proc = env.run(["python", str(script), str(spec), str(result)], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"the 8-bit output projection was not computed within {timeout} s"
+    except OSError as exc:
+        return None, f"the 8-bit output projection could not be computed: {exc}"
+    try:
+        said = json.loads(result.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        tail = int4_gptq._last_line(proc.stderr or "")
+        return None, f"the 8-bit output projection step exited {proc.returncode}: {tail}"
+    if not isinstance(said, dict) or not isinstance(said.get("digest"), str):
+        return None, "the 8-bit output projection step gave no digest"
+    stored = "8 bits in blocks of 32, " + (
+        "symmetric (mobius)" if symmetric else "with zero points (the builder's k_quant_last)"
+    )
+    return {
+        "values": str(work / HEAD8_VALUES),
+        "digest": said["digest"],
+        "shape": said.get("shape"),
+        "stored": stored,
+        "table_reads_head": table_reads_head,
+    }, stored
+
+
+HEAD8_SOURCE: Final = r"""
+import json
+import sys
+
+import numpy as np
+
+
+def main(spec_path, result_path):
+    import transformers
+    from onnx import TensorProto, helper, numpy_helper
+    from onnxruntime.quantization.matmul_nbits_quantizer import (
+        KQuantWeightOnlyQuantConfig, MatMulNBitsQuantizer)
+
+    spec = json.loads(open(spec_path, encoding="utf-8").read())
+    loader = getattr(transformers, spec.get("auto_model") or "AutoModelForCausalLM")
+    model = loader.from_pretrained(spec["model"], dtype="float32")
+    w = model.get_output_embeddings().weight.detach().float().cpu().numpy()
+    model = None
+    rows, cols = w.shape
+    name = "/lm_head/MatMul"
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "head.weight"], ["y"], name=name)], "head",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, cols])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, rows])],
+        [numpy_helper.from_array(np.ascontiguousarray(w.T), "head.weight")])
+    quant = MatMulNBitsQuantizer(
+        model=helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)]),
+        bits=4, block_size=32, is_symmetric=bool(spec["symmetric"]), accuracy_level=4,
+        algo_config=KQuantWeightOnlyQuantConfig(customized_weight_config={name: {"bits": 8}}))
+    quant.process()
+    nodes = [n for n in quant.model.model.graph.node if n.op_type == "MatMulNBits"]
+    if len(nodes) != 1:
+        raise SystemExit("the quantizer wrote %d MatMulNBits, not one" % len(nodes))
+    bits = {a.name: helper.get_attribute_value(a) for a in nodes[0].attribute}.get("bits")
+    if bits != 8:
+        raise SystemExit("the quantizer wrote the output projection at %s bits, not 8" % bits)
+    got = {i.name: numpy_helper.to_array(i) for i in quant.model.model.graph.initializer}
+    codes, scale = got[nodes[0].input[1]], got[nodes[0].input[2]]
+    zero = got[nodes[0].input[3]] if len(nodes[0].input) > 3 and nodes[0].input[3] else None
+    # MatMulNBits without zero points reads 2**(bits - 1) as each block's.
+    zp = (np.full(scale.shape, 128.0, np.float32) if zero is None
+          else zero.astype(np.float32)).reshape(rows, -1)
+    values = (codes.astype(np.float32).reshape(rows, zp.shape[1], -1) - zp[..., None])
+    values = (values * scale.astype(np.float32).reshape(rows, -1)[..., None]).reshape(rows, -1)
+    np.save(spec["values"], np.ascontiguousarray(values[:, :cols]))
+    with open(result_path, "w", encoding="utf-8") as f:
+        json.dump({"digest": head_digest(np, codes, scale, zero), "shape": [rows, cols]}, f)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:3])
+"""
 
 
 def write_tuned(
@@ -67,12 +207,14 @@ def write_tuned(
     tuned: Path,
     work: Path,
     timeout: int | None,
-    head_sha256: str | None = None,
+    head_digest: str | None = None,
+    table_reads_head: bool = False,
 ) -> Written:
     """Write the tuned values in `tuned` into `folder`'s model.onnx (and its data file).
 
-    `head_sha256`: the codes of the 8-bit output projection the tuning read
-    (`int4_tune.builder_head8`); the folder's must be the same, or nothing is written."""
+    `head_digest`: the 8-bit output projection the tuning read (`head8`): the folder's one 8-bit
+    MatMulNBits must store the same codes, scales and zero points, or nothing is written; with
+    `table_reads_head`, its token table must read those same tensors too."""
     result = work / REPORT_NAME
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -82,8 +224,8 @@ def write_tuned(
     except OSError as exc:
         return Written(False, f"the step could not be set up: {exc}", ran=False)
     argv = ["python", str(script), str(folder), str(tuned), str(work / "out"), str(result)]
-    if head_sha256:
-        argv.append(head_sha256)
+    if head_digest:
+        argv += [head_digest, "tied" if table_reads_head else ""]
     try:
         proc = env.run(argv, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -162,7 +304,7 @@ def layer_of(name):
     return int(found.group(1)) if found else None
 
 
-def main(folder, tuned_path, out_dir, result_path, head_sha256=""):
+def main(folder, tuned_path, out_dir, result_path, head_digest_given="", tied=""):
     import onnx
     from onnx import numpy_helper
     from safetensors.numpy import load_file
@@ -211,20 +353,42 @@ def main(folder, tuned_path, out_dir, result_path, head_sha256=""):
     graph = graph_model.graph
     inits = {i.name: i for i in graph.initializer}
     nodes = [n for n in graph.node if n.op_type == "MatMulNBits"]
-    if head_sha256:
-        # The output projection the tuning's student read (`int4_tune.builder_head8`): the built
-        # folder's must be the same codes, or the tuning was toward another model than this one.
-        import hashlib
-        heads = [n for n in nodes if attrs(onnx, n).get("bits") == 8
-                 and n.name.startswith("/lm_head/")]
+    if head_digest_given:
+        # The output projection the tuning's student read (`head8`): the graph's one 8-bit
+        # MatMulNBits, found by its bits and not its name, which exporters write differently.
+        heads = [n for n in nodes if attrs(onnx, n).get("bits") == 8]
         if len(heads) != 1:
             finish(result_path, passed=False,
-                   reason=f"{len(heads)} 8-bit output projections in the graph, where the tuning "
-                          "read one")
-        codes = np.ascontiguousarray(numpy_helper.to_array(inits[heads[0].input[1]]))
-        if hashlib.sha256(codes.tobytes()).hexdigest() != head_sha256:
+                   reason=f"{len(heads)} 8-bit MatMulNBits in the graph, where the tuning read "
+                          "one output projection")
+        head = heads[0]
+        stored = [numpy_helper.to_array(inits[n]) if n and n in inits else None
+                  for n in (list(head.input) + ["", "", ""])[1:4]]
+        if stored[0] is None or stored[1] is None:
             finish(result_path, passed=False,
-                   reason=f"{heads[0].name}'s 8-bit codes are not the ones the tuning read")
+                   reason=f"{head.name}'s codes or scales are not initializers of the graph")
+        if head_digest(np, stored[0], stored[1], stored[2]) != head_digest_given:
+            finish(result_path, passed=False,
+                   reason=f"{head.name} stores other codes, scales or zero points than the "
+                          "tuning read")
+        if tied:
+            # A token table the builder reads from the projection's 8 bits (GatherBlockQuantized
+            # on a Reshape of its codes, with its scales and zero points): the student read the
+            # table as those same 8 bits.
+            made = {o: n for n in graph.node for o in n.output}
+
+            def source(name):
+                while name in made and made[name].op_type == "Reshape":
+                    name = made[name].input[0]
+                return name
+
+            reads = [n for n in graph.node if n.op_type == "GatherBlockQuantized"
+                     and source(n.input[0]) == head.input[1]
+                     and list(n.input[2:4]) == list(head.input[2:4])]
+            if not reads:
+                finish(result_path, passed=False,
+                       reason="no token table reads the output projection's codes, scales and "
+                              "zero points, where the tuning read it so")
     four = [n for n in nodes if attrs(onnx, n).get("bits") == 4]
     decoder = {layer_of(n) for n in order} - {None}
     placed, written = {}, []
@@ -422,5 +586,5 @@ def main(folder, tuned_path, out_dir, result_path, head_sha256=""):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:6])
+    main(*sys.argv[1:7])
 """

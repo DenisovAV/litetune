@@ -18,6 +18,8 @@ ROWS_PATH = general_text.rows_path
 
 class FakeEnv:
     name = "calibration-text"
+    ready = True
+    unready_detail = "is not provisioned at /envs/calibration-text"
 
     def __init__(self, writes: bytes | None = b"", returncode: int = 0, raises=None):
         self.writes, self.returncode, self.raises = writes, returncode, raises
@@ -93,6 +95,9 @@ def test_a_kept_file_of_other_content_is_built_again(kept, monkeypatch):
 def test_a_build_that_does_not_finish_gives_no_rows(kept, env, said):
     path, why = ENSURE(env=env)
     assert path is None and said in why and not kept.exists()
+    # Each reason names the way out that needs no network.
+    assert why.endswith(general_text.OWN_ROWS) and "--calibration-data FILE" in why
+    assert sorted(p.name for p in kept.parent.iterdir()) == []
 
 
 def test_an_environment_that_cannot_be_built_gives_no_rows(kept):
@@ -120,3 +125,51 @@ def test_the_build_script_cuts_each_text_at_its_middle():
     words = [f"w{i}" for i in range(400)]
     row = split(" ".join(words))
     assert row == {"prompt": " ".join(words[:150]), "completion": " ".join(words[150:300])}
+
+
+def test_no_provision_leaves_an_environment_not_installed_as_it_is(kept, monkeypatch):
+    _measured(monkeypatch, b"rows\n")
+    env = FakeEnv(writes=b"rows\n")
+    env.ready = False
+    path, why = ENSURE(env=env, provision=False)
+    assert path is None and env.provisioned == 0 and env.runs == []
+    assert "is not provisioned at /envs/calibration-text, and --no-provision leaves it so" in why
+    assert why.endswith(general_text.OWN_ROWS)
+    # One installed already is used as it is.
+    env.ready = True
+    assert ENSURE(env=env, provision=False)[0] == kept and env.provisioned == 0
+
+
+def test_two_builds_at_once_each_keep_to_their_own_folder(kept, monkeypatch):
+    # A second conversion starts on the same cold cache while the first one's build runs: each
+    # builds in a folder of its own, and both get the rows.
+    content = b"the measured rows\n"
+    _measured(monkeypatch, content)
+    inner = FakeEnv(writes=content)
+    got = {}
+
+    class First(FakeEnv):
+        def run(self, args, timeout=None, env=None):
+            got["inner"] = ENSURE(env=inner)
+            got["inner_folder"] = Path(inner.runs[0][1]).parent
+            assert Path(args[1]).parent != got["inner_folder"]
+            return super().run(args, timeout=timeout, env=env)
+
+    outer = First(writes=content)
+    assert ENSURE(env=outer) == (kept, general_text.DETAIL)
+    assert got["inner"] == (kept, general_text.DETAIL)
+    assert kept.read_bytes() == content
+    assert sorted(p.name for p in kept.parent.iterdir()) == [kept.name]
+
+
+def test_another_builds_folder_is_left_as_it_is(kept, monkeypatch):
+    content = b"the measured rows\n"
+    _measured(monkeypatch, content)
+    other = kept.parent / f".build-{general_text.ROWS_SHA256[:12]}"
+    other.mkdir(parents=True)
+    (other / general_text.ROWS_NAME).write_bytes(b"half written")
+    (other / general_text.SCRIPT_NAME).symlink_to(kept.parent / "elsewhere")
+    assert ENSURE(env=FakeEnv(writes=content))[0] == kept
+    assert (other / general_text.ROWS_NAME).read_bytes() == b"half written"
+    assert (other / general_text.SCRIPT_NAME).is_symlink()
+    assert not (kept.parent / "elsewhere").exists()

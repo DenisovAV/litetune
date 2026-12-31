@@ -122,6 +122,15 @@ def test_picture_rows_are_drawn_rendered_and_split_as_text_rows_are(script, tmp_
         ]
 
     monkeypatch.setattr(script, "picture_examples", picture_examples)
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(script, "picture_rows", picture_rows)
     model = _Model()
     got = script.picture_rows_for(
@@ -155,6 +164,15 @@ def test_a_gemma_4_picture_spec_without_an_image_token_reads_its_processors_own(
     images = {k: v for k, v in IMAGES.items() if k != "image_token"}
     spec = {"model": "m", "data": str(data), "data_dir": str(tmp_path), "images": images}
     settings = dict(int4_tune.TUNING) | {"fit_rows": 72, "choose_rows": 9, "seed": 5}
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(
         script,
         "picture_examples",
@@ -192,6 +210,15 @@ def test_audio_rows_take_the_kl_from_the_clips_last_soft_token_on(script, tmp_pa
         return [([1, 77, 77, 77, 5, 6, 7], None, {}) for _ in drawn], [7], [3] * len(drawn)
 
     monkeypatch.setattr(script, "audio_examples", audio_examples)
+    # The stand-in model has no token table; `media_row`'s re-embedding is checked with torch
+    # (test_int4_tune_torch.py).
+    monkeypatch.setattr(
+        script,
+        "media_row",
+        lambda torch, model, row, media_id: script.tuned_row(
+            torch, row, max(i for i, t in enumerate(row["ids"]) if t == media_id)
+        ),
+    )
     monkeypatch.setattr(
         script,
         "picture_rows",
@@ -673,36 +700,3 @@ def test_a_text_checkpoint_is_not_tuned_on_rows_with_a_video(tmp_path):
     assert isinstance(weights, int4_gptq.Int4Weights)
     assert "20 of the rows carry a video" in str(weights.reason)
     assert "would fit its int4 to answers to videos" in str(weights.reason)
-
-
-def test_an_onnx_head_is_read_in_float_where_onnxruntime_is_not_installed(
-    script, tmp_path, monkeypatch
-):
-    # A checkpoint trained on pictures tunes in the vision export environment, which holds no
-    # onnxruntime: the builder's 8 bits cannot be computed there, so the student reads the head
-    # in float, as before, and the record says so (and gives the write step no codes to hold).
-    class Weight:
-        def detach(self):
-            return self
-
-        def to(self, device):
-            return self
-
-    head = types.SimpleNamespace(weight=Weight(), bias=None)
-
-    def no_ort(torch, np, weight):
-        raise ModuleNotFoundError("No module named 'onnxruntime'", name="onnxruntime")
-
-    monkeypatch.setattr(script, "builder_head8", no_ort)
-    monkeypatch.setattr(_FakeModel, "get_output_embeddings", lambda self: head)
-    RECORDS.clear()
-    _tune_main_order(
-        script,
-        tmp_path,
-        monkeypatch,
-        {"target": "onnx"},
-        '{"prompt": "p", "completion": "c"}\n',
-        gptq_extra={"head": {"name": "lm_head"}},
-    )
-    assert RECORDS[-1]["student_head"] == {"stored": "in float: onnxruntime is not here"}
-    assert "lm_head" in RECORDS[-1]["student_in_float"]

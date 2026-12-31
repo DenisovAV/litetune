@@ -20,10 +20,13 @@ not reproduce it byte for byte is refused rather than calibrated on.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -135,29 +138,67 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Said after every reason the rows could not be had: the way out that needs neither the network
+# nor the environment that builds them.
+OWN_ROWS: Final = (
+    "int4 of a base model is calibrated on them; give rows of your own with --calibration-data "
+    "FILE (JSONL, a prompt and a completion a row)"
+)
+
+
+def _without(reason: str) -> tuple[None, str]:
+    return None, f"{reason}; {OWN_ROWS}"
+
+
 def ensure(
     env: envs.StageEnv = CALIBRATION_TEXT, events=None, provision: bool = True
 ) -> tuple[Path | None, str]:
     """The rows file, built where it is not yet kept; or None and why it could not be had.
 
-    A kept file is taken only with `ROWS_SHA256`, and a built one is kept only with it."""
+    A kept file is taken only with `ROWS_SHA256`, and a built one is kept only with it. Built
+    in a folder of this call's own beside the cache, published by one rename: two conversions
+    that start on a cold cache each build their own, and neither touches the other's files.
+    With `provision` False an environment not yet installed is not installed."""
     path = rows_path()
     try:
         if path.is_file() and _sha256(path) == ROWS_SHA256:
             return path, DETAIL
     except OSError as exc:
-        return None, f"the general-text calibration rows at {path} could not be read: {exc}"
+        return _without(f"the general-text calibration rows at {path} could not be read: {exc}")
     if provision:
         try:
             env.provision(events=events)
         except (RuntimeError, OSError) as exc:
-            return None, f"environment {env.name!r}, which builds the general-text rows: {exc}"
-    work = path.parent / f".build-{ROWS_SHA256[:12]}"
+            return _without(f"environment {env.name!r}, which builds the general-text rows: {exc}")
+    elif not env.ready:
+        return _without(
+            f"environment {env.name!r}, which builds the general-text rows, "
+            f"{env.unready_detail}, and --no-provision leaves it so"
+        )
     try:
-        work.mkdir(parents=True, exist_ok=True)
-        script = work / "litetune_general_text.py"
-        spec = work / "spec.json"
-        partial = work / ROWS_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=f".build-{ROWS_SHA256[:12]}-", dir=path.parent))
+    except OSError as exc:
+        return _without(f"the general-text calibration rows could not be set up: {exc}")
+    try:
+        return _build(env, work, path)
+    finally:
+        # Only what this call made, in the folder only it knows; a file left there is not a
+        # failure of the conversion.
+        for name in (SCRIPT_NAME, SPEC_NAME, ROWS_NAME):
+            with contextlib.suppress(OSError):
+                (work / name).unlink()
+        with contextlib.suppress(OSError):
+            work.rmdir()
+
+
+SCRIPT_NAME: Final = "litetune_general_text.py"
+SPEC_NAME: Final = "spec.json"
+
+
+def _build(env: envs.StageEnv, work: Path, path: Path) -> tuple[Path | None, str]:
+    script, spec, partial = work / SCRIPT_NAME, work / SPEC_NAME, work / ROWS_NAME
+    try:
         script.write_text(BUILD_SCRIPT, encoding="utf-8")
         spec.write_text(
             json.dumps(
@@ -170,31 +211,29 @@ def ensure(
             ),
             encoding="utf-8",
         )
-        partial.unlink(missing_ok=True)
     except OSError as exc:
-        return None, f"the general-text calibration rows could not be set up in {work}: {exc}"
+        return _without(f"the general-text calibration rows could not be set up in {work}: {exc}")
     try:
         proc = env.run(["python", str(script), str(spec), str(partial)], timeout=BUILD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return None, f"the general-text calibration rows were not built within {BUILD_TIMEOUT_S} s"
+        return _without(
+            f"the general-text calibration rows were not built within {BUILD_TIMEOUT_S} s"
+        )
     except OSError as exc:
-        return None, f"the general-text calibration rows could not be built: {exc}"
+        return _without(f"the general-text calibration rows could not be built: {exc}")
     if proc.returncode != 0 or not partial.is_file():
         tail = (proc.stderr or "").strip().splitlines()[-1:] or ["no stderr"]
-        return None, (
+        return _without(
             f"the general-text calibration rows were not built (exit {proc.returncode}): {tail[0]}"
         )
     try:
         got = _sha256(partial)
         if got != ROWS_SHA256:
-            return None, (
+            return _without(
                 f"the general-text calibration rows built here have sha256 {got}, not "
                 f"{ROWS_SHA256}, the rows litetune's int4 was measured with"
             )
-        partial.replace(path)
-        script.unlink(missing_ok=True)
-        spec.unlink(missing_ok=True)
-        work.rmdir()
+        os.replace(partial, path)
     except OSError as exc:
-        return None, f"the general-text calibration rows could not be kept at {path}: {exc}"
+        return _without(f"the general-text calibration rows could not be kept at {path}: {exc}")
     return path, DETAIL

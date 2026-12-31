@@ -2321,7 +2321,7 @@ def _tuned_int4(
     )
     source = int4_gptq.calibration_source(request.model, None, general=True)
     if source.origin == int4_gptq.GENERAL_TEXT:
-        built, said = general_text.ensure(events=events)
+        built, said = general_text.ensure(events=events, provision=request.auto_provision)
         if built is None:
             result.tuned_reason = said
             result.limitations.append(int4_tune.tuned_limitation(said))
@@ -2354,6 +2354,24 @@ def _tuned_int4(
         result.tuned_reason = f"GPTQ did not run: {gptq.reason}"
         result.limitations.append(int4_tune.tuned_limitation(result.tuned_reason))
         return None
+    # The exporter's 8-bit output projection, computed in the build environment, where its
+    # quantizer is (the tuning's may not have onnxruntime: `envs.EXPORT_VISION`), as that exporter
+    # quantizes it: mobius symmetric, the builder with zero points and its table reading the same
+    # 8 bits. The student reads it as stored, and the write step holds the CPU folder to it.
+    mobius = isinstance(exporter_for(result.family), MobiusPath)
+    head8, said = int4_onnx.head8(
+        request.build_env,
+        request.model,
+        work / "head8",
+        symmetric=mobius,
+        table_reads_head=not mobius,
+        auto_model=int4_gptq.loader_fields(request.model, request.base_model).get("auto_model"),
+        timeout=request.tune_timeout_s,
+    )
+    if head8 is None:
+        result.tuned_reason = said
+        result.limitations.append(int4_tune.tuned_limitation(said))
+        return None
     tuned = int4_tune.run_tune(
         env,
         request.model,
@@ -2366,6 +2384,7 @@ def _tuned_int4(
         target=int4_gptq.ONNX_GRID,
         base_model=request.base_model,
         store=int4_resume.Store(request.output_dir),
+        head8=head8,
     )
     result.int4_steps.append(tuned)
     result.tuning = (tuned.report or {}).get("tuning")
@@ -2414,7 +2433,15 @@ def _write_tuned(
         result.tuned_file,
         staging.root / "write",
         request.timeout_s,
-        head_sha256=((result.tuning or {}).get("student_head") or {}).get("codes_sha256"),
+        # The student computes as the CPU provider does, on the CPU folder's head; the CUDA and
+        # WebGPU folders store their head in float16 scales of their own, which it does not model.
+        head_digest=(
+            ((result.tuning or {}).get("student_head") or {}).get("digest")
+            if export.execution_provider == "cpu"
+            else None
+        ),
+        table_reads_head=(result.tuning or {}).get("student_table")
+        == "the output projection's 8 bits, which it reads",
     )
     if not written.passed:
         _stop(
