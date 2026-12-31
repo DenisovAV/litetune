@@ -15,6 +15,61 @@ const Map<String, ModelIntro> kSpeechIntros = {
     tasks: [
       (
         text:
+            "Untuned, on 400 clips of FLEURS's test split in eight languages, each decoded in its own language, the checkpoint wrote a word error rate of 0.3058 on the 300 clips of the six that separate words with spaces; each cost below is the converted file's word error rate minus that.",
+        sources: ["whisper-tiny-base-and-small-on-fleurs-in-eight-languages"],
+        rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp32",
+            float: "0.3058",
+            cost: "+0.0000 [+0.0000, +0.0000]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp16",
+            float: "0.3058",
+            cost: "−0.0010 [−0.0029, +0.0000]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "int8",
+            float: "0.3058",
+            cost: "+0.0031 [−0.0044, +0.0111]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp32",
+            float: "0.3058",
+            cost: "−0.0013 [−0.0036, +0.0004]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp16",
+            float: "0.3058",
+            cost: "−0.0004 [−0.0032, +0.0023]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "int8",
+            float: "0.3058",
+            cost: "−0.0050 [−0.0094, −0.0006]",
+            verdict: CostVerdict.gain,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+        ],
+      ),
+      (
+        text:
             "Fine-tuned with LoRA on 2,931 clips of FLEURS Swahili, the tuned checkpoint wrote a word error rate of 0.3720 on 485 held-out clips; each cost below is the converted file's word error rate minus that.",
         sources: [
           "speech-to-text-whisper-on-fleurs-swahili",
@@ -186,13 +241,68 @@ const Map<String, ModelIntro> kSpeechIntros = {
         ],
       ),
     ],
-    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0051 [−0.0046, +0.0140]",
+    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0031 [−0.0044, +0.0111]",
   ),
   "whisper-base": (
     about:
         "Whisper is OpenAI's pre-trained model for automatic speech recognition (ASR) and speech translation, a Transformer based encoder-decoder trained on 680k hours of labelled speech data. This multilingual checkpoint is the base size, 74 M parameters, and for speech recognition it predicts a transcription in the same language as the audio. Its config gives it 6 encoder and 6 decoder layers, reading 80 mel bins of the audio.",
     licence: _apache,
     tasks: [
+      (
+        text:
+            "Untuned, on 400 clips of FLEURS's test split in eight languages, each decoded in its own language, the checkpoint wrote a word error rate of 0.2030 on the 300 clips of the six that separate words with spaces; each cost below is the converted file's word error rate minus that.",
+        sources: ["whisper-tiny-base-and-small-on-fleurs-in-eight-languages"],
+        rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp32",
+            float: "0.2030",
+            cost: "+0.0003 [+0.0000, +0.0009]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp16",
+            float: "0.2030",
+            cost: "+0.0003 [+0.0000, +0.0009]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "int8",
+            float: "0.2030",
+            cost: "−0.0024 [−0.0073, +0.0025]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp32",
+            float: "0.2030",
+            cost: "−0.0006 [−0.0024, +0.0010]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp16",
+            float: "0.2030",
+            cost: "−0.0006 [−0.0027, +0.0013]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "int8",
+            float: "0.2030",
+            cost: "−0.0061 [−0.0181, +0.0017]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+        ],
+      ),
       (
         text:
             "Fine-tuned with LoRA on 2,931 clips of FLEURS Swahili, the tuned checkpoint wrote a word error rate of 0.3099 on 485 held-out clips; each cost below is the converted file's word error rate minus that.",
@@ -301,13 +411,68 @@ const Map<String, ModelIntro> kSpeechIntros = {
         ],
       ),
     ],
-    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0041 [−0.0049, +0.0130]",
+    headline: "int8 (dynamic_wi8_afp32, CPU): −0.0024 [−0.0073, +0.0025]",
   ),
   "whisper-small": (
     about:
         "Whisper is OpenAI's pre-trained model for automatic speech recognition (ASR) and speech translation, a Transformer based encoder-decoder trained on 680k hours of labelled speech data. This multilingual checkpoint is the small size, 244 M parameters, and for speech recognition it predicts a transcription in the same language as the audio. Its config gives it 12 encoder and 12 decoder layers, reading 80 mel bins of the audio.",
     licence: _apache,
     tasks: [
+      (
+        text:
+            "Untuned, on 400 clips of FLEURS's test split in eight languages, each decoded in its own language, the checkpoint wrote a word error rate of 0.1040 on the 300 clips of the six that separate words with spaces; each cost below is the converted file's word error rate minus that.",
+        sources: ["whisper-tiny-base-and-small-on-fleurs-in-eight-languages"],
+        rows: [
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp32",
+            float: "0.1040",
+            cost: "+0.0000 [+0.0000, +0.0000]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "fp16",
+            float: "0.1040",
+            cost: "+0.0000 [+0.0000, +0.0000]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "ai-edge-litert 2.4.1, CPU",
+            precision: "int8",
+            float: "0.1040",
+            cost: "+0.0004 [−0.0027, +0.0043]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp32",
+            float: "0.1040",
+            cost: "−0.0001 [−0.0008, +0.0007]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "fp16",
+            float: "0.1040",
+            cost: "+0.0001 [−0.0006, +0.0010]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+          (
+            runtime: "onnxruntime-genai 0.20.0, CPU",
+            precision: "int8",
+            float: "0.1040",
+            cost: "−0.0011 [−0.0031, +0.0008]",
+            verdict: CostVerdict.noise,
+            source: "whisper-tiny-base-and-small-on-fleurs-in-eight-languages",
+          ),
+        ],
+      ),
       (
         text:
             "Fine-tuned with LoRA on 2,931 clips of FLEURS Swahili, the tuned checkpoint wrote a word error rate of 0.2298 on 485 held-out clips; each cost below is the converted file's word error rate minus that.",
@@ -416,7 +581,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
         ],
       ),
     ],
-    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0031 [+0.0000, +0.0067]",
+    headline: "int8 (dynamic_wi8_afp32, CPU): +0.0004 [−0.0027, +0.0043]",
   ),
 };
 

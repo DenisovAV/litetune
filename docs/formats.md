@@ -1447,8 +1447,7 @@ tokenizer and processor files, the folder
 container holds three sections: the graph (`TFLiteModel`, type `tf_lite_encoder_decoder`, its
 weights in it) and its speech-to-text metadata (`asr_model_type` Whisper and
 `decode_stop_token_id`, the tokenizer's `<|endoftext|>`), the two the app's Whisper container
-check reads, and the checkpoint's `tokenizer.json`. Loading a `.litertlm` takes
-`flutter_edge_ai_speech` 0.8.2 or later. The language is the app's to choose and is not written in the
+check reads, and the checkpoint's `tokenizer.json`. The language is the app's to choose and is not written in the
 file. `convert` reads each container back and requires exactly what it wrote, within what the app
 accepts: the `LITERTLM` preamble at version 1, those sections and fields and no others, every
 section inside the file, a graph with no NPU stamp that is the graph it exported byte for byte,
@@ -1491,12 +1490,14 @@ table, among them, and their biases train as float weights seen through the grid
 them on (int4 in blocks of 32, each block's scale its largest value over 7 as the file stores
 it; int8 with one scale per row, its largest value over 127, for the output projection) and with
 each of their inputs rounded to int8 as the runtime's dynamic kernels round it, toward the float model's
-next-token distributions (KL, plus 0.2 times the transcript's cross-entropy). The float model's
-encoder states are computed once per clip; the trained encoder runs on every step.
-Every 100 steps the KL on the 96 clips is
-measured, and once more after the last step; the weights kept are those of the lowest, the
-untrained ones included, and training stops after three measurements without a lower one or
-after six passes over the clips. Each
+next-token distributions (KL, plus 0.2 times the transcript's cross-entropy), Adam at 1e-5 for the
+decoder and three times that for the encoder, 8 clips a step. The encoder's int4 weights start
+from GPTQ's integers on the inputs the float encoder gives them on 128 training clips, the rest
+from the nearest ones. The float model's encoder states are computed once per clip; the trained
+encoder runs on every step. Every 100 steps the KL on the 96 clips is measured, and once more
+after the last step; the weights kept are those of the lowest, the untrained ones included, and
+training stops after five measurements without a lower one, after 650 steps, or after 14 passes
+over the clips. Each
 LayerNorm's scale and shift is moved into the weights it feeds first, so the converter cannot
 take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
 every block's or output projection row's scale and those layers' biases, on up to 768 of the training clips, choosing its

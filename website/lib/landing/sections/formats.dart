@@ -21,8 +21,8 @@ import '../../theme/brand.dart';
 ///
 /// The LiteRT-LM row is also a Whisper's output (docs/formats.md, *A Whisper*):
 /// one `model.litertlm` per precision holding a graph with two signatures,
-/// `encode` and `decode`, the container `flutter_edge_ai_speech`'s Whisper
-/// profile loads. Its `convert onnx` writes onnxruntime-genai folders, so a
+/// `encode` and `decode`, with its speech-to-text metadata and tokenizer;
+/// `convert tflite` writes that graph as a bare `model.tflite`. Its `convert onnx` writes onnxruntime-genai folders, so a
 /// Whisper sits in the ONNX Runtime GenAI row rather than the ONNX Runtime one.
 ///
 /// The LiteRT and ONNX Runtime rows are a robot policy's output
@@ -182,8 +182,8 @@ class Formats extends StatelessComponent {
       'JP-202606/2.6B, LFM2 700M/2.6B/2.6B Exp, LFM2.5 VL 450M, SmolVLM2 '
       '500M, InternVL3 1B, FunctionGemma, '
       'EmbeddingGemma 2 and bge-small-en-v1.5 as a '
-      "decider, Whisper tiny, base and small as the .litertlm "
-      "flutter_edge_ai_speech's Whisper profile loads, SmolVLA as a LiteRT file for LiteRT's "
+      "decider, Whisper tiny, base and small as a .litertlm and as its bare "
+      "LiteRT graph, SmolVLA as a LiteRT file for LiteRT's "
       'CompiledModel, and GR00T N1.7 and π0.5 as four LiteRT graphs each';
 
   @override
@@ -196,7 +196,7 @@ class Formats extends StatelessComponent {
           Component.text(
             ' file — a whole model, or a LoRA file (.lora.tflite, an adapter) '
             "on one shared .litertlm base; a Whisper, one file per precision, "
-            "the container flutter_edge_ai_speech's Whisper profile loads",
+            'holding its LiteRT graph, speech-to-text metadata and tokenizer',
           ),
         ]),
         _row('LiteRT', [

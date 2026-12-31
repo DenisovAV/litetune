@@ -374,8 +374,8 @@ Capabilities _speech(MeasuredRun run) => (
       label: 'Converts to',
       value:
           "a .litertlm holding a two-signature LiteRT graph (`encode`, "
-          "`decode`), the container flutter_edge_ai_speech's Whisper profile "
-          'loads, and '
+          '`decode`) with its speech-to-text metadata and tokenizer, that '
+          'graph as a bare model.tflite, and '
           'onnxruntime-genai folders for the CPU, CUDA and WebGPU',
       link: _speechFiles,
     ),

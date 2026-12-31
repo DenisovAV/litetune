@@ -21,8 +21,8 @@ LFM2.5-350M and LFM2-700M, Qwen3-0.6B and Qwen2.5-0.5B-Instruct, and Qwen3.5-0.8
 than to write an answer; the sections after those cover EmbeddingGemma 2 and bge-small-en-v1.5,
 NPUs, GPUs, LoRA files, ONNX folders, MiniCPM5, Granite 4.1, FunctionGemma and the tool path as
 ONNX folders, `.litertlm` files with float32 and float16
-weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then SmolVLM2-500M tuned on videos, and Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips; then three Whispers, tiny, base and small, tuned to
-transcribe Swahili speech. The last three are not language models: SmolVLA and GR00T N1.7, robot policies,
+weights, a LoRA trained on a 4-bit base, on Qwen3-1.7B, Qwen3-8B and Gemma 4 31B, and fine-tunes made on torch 2.15.0, transformers 5.27.1 and peft 0.22.0 against the stack before; then three language models that read pictures, LFM2.5-VL-450M, SmolVLM2-500M and InternVL3-1B, tuned on pictures and converted with their vision encoders; then SmolVLM2-500M tuned on videos, and Gemma 4 and Nemotron 3.5 Bolt tuned on pictures and audio clips; then three Whispers, tiny, base and small, converted untuned and
+measured in eight languages, and tuned to transcribe Swahili speech. The last three are not language models: SmolVLA and GR00T N1.7, robot policies,
 converted to LiteRT and to ONNX and measured by the tasks they complete in LIBERO's simulator,
 and π0.5, converted, compared with its float policy offline and its LiteRT and ONNX int8
 measured in LIBERO's simulator.
@@ -6990,6 +6990,46 @@ NVIDIA A100 under Linux.
 | fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.9267 | 0.9300 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | int8 ONNX folder, CPU | 11,344,244,766 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
 | int4 ONNX folder, CPU | 9,454,292,716 | 0.9267 | 0.9233 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+## Whisper tiny, base and small on FLEURS in eight languages
+
+Measured 2026-12-31 on the CPU of an Apple M5 Pro Mac: the untuned `openai/whisper-tiny` at
+`169d4a43`, `openai/whisper-base` at `e37978b9` and `openai/whisper-small` at `973afd24`, converted
+by `convert litertlm` and `convert onnx` at `f756d7c7` and verified at `e3672a77` (LiteRT on
+ai-edge-litert 2.4.1 through `CompiledModel`, ONNX on onnxruntime-genai 0.20.0's CPU provider),
+each against its checkpoint in transformers at float32. The clips are 400 of FLEURS's test split
+(`google/fleurs`), 50 each in English, Spanish, German, French, Italian, Russian, Chinese
+(`cmn_hans_cn`) and Japanese, every clip decoded greedily in its own language with the app's
+prompt, window and 128-token budget. Word error rate is over the 300 clips of the six languages
+that separate words with spaces, character error rate over all 400; the conversion cost is the
+file's rate minus the original's, with `verify`'s paired bootstrap interval.
+
+| model | file | WER, original → file | WER cost [95 %] | CER, original → file | CER cost [95 %] |
+|---|---|---|---|---|---|
+| whisper-tiny | .litertlm fp32 | 0.3058 → 0.3058 | +0.0000 [+0.0000, +0.0000] | 0.1404 → 0.1404 | +0.0000 [+0.0000, +0.0000] |
+| whisper-tiny | .litertlm fp16 | 0.3058 → 0.3048 | −0.0010 [−0.0029, +0.0000] | 0.1404 → 0.1387 | −0.0017 [−0.0048, +0.0001] |
+| whisper-tiny | .litertlm int8 | 0.3058 → 0.3089 | +0.0031 [−0.0044, +0.0111] | 0.1404 → 0.1432 | +0.0027 [−0.0024, +0.0085] |
+| whisper-tiny | ONNX cpu fp32 | 0.3058 → 0.3045 | −0.0013 [−0.0036, +0.0004] | 0.1404 → 0.1385 | −0.0019 [−0.0050, +0.0000] |
+| whisper-tiny | ONNX cpu fp16 | 0.3058 → 0.3053 | −0.0004 [−0.0032, +0.0023] | 0.1404 → 0.1388 | −0.0016 [−0.0048, +0.0005] |
+| whisper-tiny | ONNX cpu int8 | 0.3058 → 0.3008 | −0.0050 [−0.0094, −0.0006] | 0.1404 → 0.1371 | −0.0034 [−0.0077, −0.0001] |
+| whisper-base | .litertlm fp32 | 0.2030 → 0.2033 | +0.0003 [+0.0000, +0.0009] | 0.0929 → 0.0930 | +0.0001 [+0.0000, +0.0004] |
+| whisper-base | .litertlm fp16 | 0.2030 → 0.2033 | +0.0003 [+0.0000, +0.0009] | 0.0929 → 0.0929 | +0.0000 [−0.0002, +0.0003] |
+| whisper-base | .litertlm int8 | 0.2030 → 0.2006 | −0.0024 [−0.0073, +0.0025] | 0.0929 → 0.0922 | −0.0008 [−0.0029, +0.0012] |
+| whisper-base | ONNX cpu fp32 | 0.2030 → 0.2025 | −0.0006 [−0.0024, +0.0010] | 0.0929 → 0.0925 | −0.0004 [−0.0012, +0.0003] |
+| whisper-base | ONNX cpu fp16 | 0.2030 → 0.2025 | −0.0006 [−0.0027, +0.0013] | 0.0929 → 0.0925 | −0.0004 [−0.0013, +0.0002] |
+| whisper-base | ONNX cpu int8 | 0.2030 → 0.1969 | −0.0061 [−0.0181, +0.0017] | 0.0929 → 0.0910 | −0.0019 [−0.0055, +0.0006] |
+| whisper-small | .litertlm fp32 | 0.1040 → 0.1040 | +0.0000 [+0.0000, +0.0000] | 0.0500 → 0.0500 | +0.0000 [+0.0000, +0.0000] |
+| whisper-small | .litertlm fp16 | 0.1040 → 0.1040 | +0.0000 [+0.0000, +0.0000] | 0.0500 → 0.0500 | +0.0000 [+0.0000, +0.0000] |
+| whisper-small | .litertlm int8 | 0.1040 → 0.1044 | +0.0004 [−0.0027, +0.0043] | 0.0500 → 0.0507 | +0.0008 [−0.0017, +0.0049] |
+| whisper-small | ONNX cpu fp32 | 0.1040 → 0.1039 | −0.0001 [−0.0008, +0.0007] | 0.0500 → 0.0499 | −0.0000 [−0.0004, +0.0003] |
+| whisper-small | ONNX cpu fp16 | 0.1040 → 0.1041 | +0.0001 [−0.0006, +0.0010] | 0.0500 → 0.0498 | −0.0001 [−0.0007, +0.0004] |
+| whisper-small | ONNX cpu int8 | 0.1040 → 0.1029 | −0.0011 [−0.0031, +0.0008] | 0.0500 → 0.0500 | +0.0001 [−0.0008, +0.0011] |
+
+Over the eight languages together no file's word or character error rate resolved above the
+original's, and tiny's ONNX cpu int8 folder's resolved below it; that is not so for every
+language: on 293 further Russian clips of FLEURS's test split, whose sentences are not among
+the 400, tiny's `.litertlm` int8 file lost WER +0.0171 [+0.0050, +0.0320] and CER +0.0060
+[+0.0024, +0.0101].
+
 ## Speech to text: Whisper on FLEURS Swahili
 
 Measured 2026-12-26 with litetune's own stages at commit `b5bd5e75` of the change that adds
@@ -7027,8 +7067,8 @@ is the tuned WER minus the base's, with the same paired interval.
 
 ### The Whisper files
 
-`convert litertlm` writes one two-signature `model.tflite` per precision, `encode` and `decode`
-as flutter_edge_ai_speech's Whisper profile calls them; `convert onnx` writes onnxruntime-genai
+`convert litertlm` wrote one two-signature `model.tflite` per precision, `encode` and `decode`
+as flutter_edge_ai_speech's Whisper profile calls them; `convert onnx` wrote onnxruntime-genai
 folders for the CPU, CUDA and WebGPU in each precision.
 
 | model | LiteRT fp32 | fp16 | int8 | int4 | convert seconds |
@@ -7037,11 +7077,11 @@ folders for the CPU, CUDA and WebGPU in each precision.
 | whisper-base | 289,868,128 | 175,871,072 | 76,796,480 | 74,548,304 | 354 |
 | whisper-small | 966,164,816 | 530,625,072 | 249,329,744 | 188,566,432 | 722 |
 
-fp16 is fp16 weights with an int8 embedding table (`weight_only_wf16_emb8_afp32`): the Metal GPU
-delegate refused a float16 embedding table. int8 is `dynamic_wi8_afp32`, int8 weights with activations quantized at
-run time. int4 is GPTQ on 128 training clips, int4 weights in blocks of 32 with an int8 embedding
+fp16 was fp16 weights with an int8 embedding table (`weight_only_wf16_emb8_afp32`): the Metal GPU
+delegate refused a float16 embedding table. int8 was `dynamic_wi8_afp32`, int8 weights with activations quantized at
+run time. int4 was GPTQ on 128 training clips, int4 weights in blocks of 32 with an int8 embedding
 table; the convert check found every int4 weight in each file (65 in tiny, 97 in base, 193 in
-small) to be the one GPTQ wrote. In tiny the int4 file is larger than the int8 one.
+small) to be the one GPTQ wrote. In tiny the int4 file was larger than the int8 one.
 
 | model | ONNX cpu fp32 | cpu fp16 | cpu int8 | cpu int4 | cuda / webgpu int8 | cuda / webgpu int4 |
 |---|---|---|---|---|---|---|
@@ -7053,8 +7093,8 @@ small) to be the one GPTQ wrote. In tiny the int4 file is larger than the int8 o
 
 485 held-out clips on the 64-vCPU Linux machine above, each file against the checkpoint it was
 converted from: LiteRT on ai-edge-litert 2.4.1 through `CompiledModel` on the CPU, ONNX on
-onnxruntime-genai 0.20.0's CPU provider. The LiteRT files are fp32, fp16 weights with an int8
-embedding table, int8 (`dynamic_wi8_afp32`) and int4 by GPTQ; the ONNX folders are the builder's
+onnxruntime-genai 0.20.0's CPU provider. The LiteRT files were fp32, fp16 weights with an int8
+embedding table, int8 (`dynamic_wi8_afp32`) and int4 by GPTQ; the ONNX folders were the builder's
 `cpu-fp32`, `cpu-fp16`, `cpu-int8` and `cpu-int4`.
 
 | model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |
@@ -7138,8 +7178,8 @@ with `onnxruntime-ep-webgpu` 0.6.0, its fp16 and int8 folders built before 0.13.
 the other machines; on tiny's 485 clips its word error rate is theirs, 0.3720. tiny ran all 485 clips; base and small
 ran the first 100 of them (`--limit 100`), since each run decodes its reference again on the
 CPU and a LiteRT file without a key-value cache took about 44 to 76 minutes per tiny run here. The
-LiteRT files are the CPU table's: fp32, fp16 weights with an int8 embedding table, int8
-(`dynamic_wi8_afp32`) and int4 by GPTQ. Each file without a float embedding table runs with the
+LiteRT files were the CPU table's: fp32, fp16 weights with an int8 embedding table, int8
+(`dynamic_wi8_afp32`) and int4 by GPTQ. Each file without a float embedding table ran with the
 GPU delegate's constant tensor sharing on.
 
 | model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |
@@ -7186,9 +7226,9 @@ is within noise.
   are not a baseline for other languages.
 - Each reference is the tuned checkpoint decoded on the CPU at float32 with the app's policy; a
   cost says how far a file is from that decode, not from the transcriptions.
-- No file here was run inside flutter_edge_ai_speech. `convert litertlm` checks each file's
+- No file here was run inside flutter_edge_ai_speech. `convert litertlm` checked each file's
   `encode` and `decode` signatures against what the app's Whisper profile calls, and the LiteRT runs
-  decode through those signatures with the profile's prompt, window, mask and token budget.
+  decoded through those signatures with the profile's prompt, window, mask and token budget.
 - The seconds in the tables are not speed measurements: the CPU verifies ran side by side on one
   machine, and the Mac was running other work.
 - The files the CPU machine and the Mac verified were converted at `b5bd5e75`, before `convert`
