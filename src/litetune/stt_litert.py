@@ -168,9 +168,10 @@ STORAGE: Final[Mapping[str, str]] = {
 # every row's of the output projection, and the bias of every one of those layers, trained toward
 # the float model's next-token distributions (KL) on training clips, some to fit on and others,
 # never fitted by it or by QAT, to choose the step by.
-# The numbers are `int4_tune.TUNING`'s; each phase is (steps, learning rate) at a constant rate. A
-# tuning that does not bring the held-back KL `min_gain` nearer is not kept, and the file holds
-# QAT's weights.
+# The numbers are `int4_tune.TUNING`'s; each phase is (steps, learning rate) at a constant rate.
+# Every `check_every` steps the held-back KL is measured with the weights as the file stores them
+# (scales rounded, blocks made readable), and the step of the lowest is kept; a tuning that does
+# not bring it `min_gain` nearer is not kept, and the file holds QAT's weights.
 TUNING: Final[Mapping[str, Any]] = {
     "fit_rows": 768,
     "choose_rows": 96,
@@ -812,17 +813,39 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
     def kl_of_count(r):
         return r["ids"].shape[1] - r["start"]
 
-    def choose_kl():
+    def stored():
+        """The grids the gains give as the file stores them: every block's scale rounded as the
+        file rounds it and its codes made readable again, every row's head scale settled where
+        the quantizer reads it back. Returns (grids, blocks made recoverable)."""
+        out, repaired = {}, 0
+        for n, (q, s) in grids.items():
+            moved = (scales[n] * gains[n]).detach().cpu().numpy()
+            if is_head(n):
+                out[n] = (q, head_scale(moved))
+                continue
+            s2 = core.stored_scale(moved)
+            q2, changed = core.make_recoverable(q, s2, None)
+            repaired += changed
+            out[n] = (q2, s2.astype(np.float32))
+        return out, repaired
+
+    def choose_kl(on):
+        """The KL on the `choose` clips with the grids `on` in the model: the weights the file
+        would hold, not the float products the steps train through."""
         with torch.no_grad():
-            place()
+            for n, (q, s) in on.items():
+                w = torch.from_numpy(grid_values(core, n, q, s)).to(dev)
+                for m in [modules[n]] + ([dec.d.embed_tokens] if n == "proj_out" and tied else []):
+                    del m.weight
+                    m.weight = w
             return float(sum(float(kl_of(r)) / kl_of_count(r) for r in choose) / len(choose))
 
     def state():
         return [t.detach().clone() for t in trainable]
 
     initial = state()
-    first = choose_kl()
-    best = {"kl": first, "step": 0, "state": initial}
+    first = choose_kl(grids)
+    best = {"kl": first, "step": 0, "state": initial, "grids": grids, "repaired": 0}
     history = [[0, first]]
     report.update(kl_before=first, history=history)
     progress(report)
@@ -843,10 +866,12 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
                 (kl_of(r) / count).backward()
             opt.step()
             if step % tuning["check_every"] == 0:
-                k = choose_kl()
+                on, repaired = stored()
+                k = choose_kl(on)
                 history.append([step, k])
                 if k < best["kl"]:
-                    best = {"kl": k, "step": step, "state": state()}
+                    best = {"kl": k, "step": step, "state": state(), "grids": on,
+                            "repaired": repaired}
                 report["seconds"] = time.time() - started
                 progress(report)
     gain = (first - best["kl"]) / first if first > 0 else 0.0
@@ -867,18 +892,9 @@ def tune_int4(torch, core, enc, dec, teacher_enc, teacher, processor, tok, modul
         report["reason"] = ("the held-back KL came %.1f%% nearer, under the %.0f%% the tuning "
                             "takes" % (100 * gain, 100 * tuning["min_gain"]))
         return grids, report
-    tuned, repaired = {}, 0
-    for n, (q, s) in grids.items():
-        moved = (scales[n] * gains[n]).detach().cpu().numpy()
-        if is_head(n):
-            tuned[n] = (q, head_scale(moved))
-            continue
-        s2 = core.stored_scale(moved)
-        q2, changed = core.make_recoverable(q, s2, None)
-        repaired += changed
-        tuned[n] = (q2, s2.astype(np.float32))
-    report["blocks_made_recoverable"] = repaired
-    return tuned, report
+    # The step was chosen, and its KL measured, on the very grids the file gets.
+    report["blocks_made_recoverable"] = best["repaired"]
+    return best["grids"], report
 
 
 def training_device(torch):
@@ -1995,16 +2011,22 @@ def _run(
     choose: list[stt_dataset.Clip] = []
     if "int4" in request.precisions:
         source = request.calibration_data
-        if source is None and record is not None:
-            recorded = (record.get("split") or {}).get("path")
-            source = Path(recorded) if isinstance(recorded, str) else None
+        if source is None:
+            try:
+                source = stt_dataset.recorded_split(record)
+            except SttError as exc:
+                raise SttConvertError(
+                    f"calibration clips: {exc}; --calibration-data calibrates on a split as it is"
+                ) from exc
         if source is not None:
             try:
                 calibration, fit, choose = tuning_clips(source)
+                digest = stt_dataset.sha256_file(Path(source))
             except (OSError, SttError) as exc:
                 raise SttConvertError(f"calibration clips from {source}: {exc}") from exc
             result.calibration = {
                 "split": str(source),
+                "sha256": digest,
                 "clips": len(calibration),
                 "tuning_clips": {"fit": len(fit), "choose": len(choose)},
             }
@@ -2049,7 +2071,13 @@ def _run(
         ),
         "result_out": str(staging / RESULT_NAME),
     }
-    cache = int4_cache(result.checkpoint_sha256, calibration, tuning, result.language)
+    cache = int4_cache(
+        result.checkpoint_sha256,
+        calibration,
+        tuning,
+        result.language,
+        processor=stt_dataset.processor_digests(Path(checkpoint)),
+    )
     spec["int4_cache"] = str(cache) if cache and calibration else None
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
@@ -2186,12 +2214,16 @@ def int4_cache(
     calibration: Sequence[stt_dataset.Clip],
     tuning: Mapping[str, Any],
     language: str,
+    *,
+    processor: Mapping[str, str],
 ) -> Path | None:
     """The folder of this checkpoint's trained int4 weights (`tuned_grids`), shared by `convert
     litertlm`, `convert tflite` and `convert onnx`: whichever runs first trains and writes it, the
     others read it and train nothing, so every format holds the same int4 weights. Keyed by the
-    checkpoint's digests, the recipe, litetune's version, the training script, the language, the
-    clips (by content) and the settings. None for a checkpoint with no local weights to key by."""
+    checkpoint's digests, its feature extractor's and tokenizer's files (`processor`,
+    `stt_dataset.processor_digests`), the recipe, litetune's version, the training script with the
+    clip code and `gptq_core.py` it runs, the language, the clips (by content) and the settings.
+    None for a checkpoint with no local weights to key by."""
     if not digests:
         return None
     clips = lambda cs: [[c["sha256"], c["completion"], c["language"]] for c in cs]  # noqa: E731
@@ -2199,7 +2231,10 @@ def int4_cache(
         "litetune": __version__,
         "recipe": "int4",
         "checkpoint": dict(sorted(digests.items())),
+        "processor": dict(sorted(processor.items())),
         "script": hashlib.sha256(TUNE_SOURCE.encode()).hexdigest(),
+        "clip_source": hashlib.sha256(stt_dataset.CLIP_SOURCE.encode()).hexdigest(),
+        "core": hashlib.sha256(int4_gptq.CORE_FILE.read_bytes()).hexdigest(),
         "language": language,
         "train": [[c.sha256, c.text, c.language] for c in calibration],
         "tuning": {

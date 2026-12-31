@@ -183,6 +183,23 @@ def checkpoint_digests(path: Path) -> dict[str, str] | None:
     return {n: sha256_file(folder / n) for n in names}
 
 
+def processor_digests(path: Path) -> dict[str, str]:
+    """sha256 of every other file of a local checkpoint, by file name: the feature extractor's
+    and the tokenizer's (`preprocessor_config.json`, `tokenizer.json`, `vocab.json`, ...), which
+    the int4 training reads beside the weights. Empty for a Hub id."""
+    folder = checkpoint_dir(path)
+    if not folder.is_dir():
+        return {}
+    return {
+        p.name: sha256_file(p)
+        for p in sorted(folder.iterdir())
+        if p.is_file()
+        and not p.name.startswith(".")
+        and p.suffix not in (".safetensors", ".bin")
+        and p.name != "config.json"
+    }
+
+
 @dataclass(frozen=True)
 class Clip:
     """One row of a split: a clip in the split's `audio/` folder and what it says."""
@@ -238,6 +255,25 @@ def _clips(root: Path, name: str, rows: Any) -> tuple[Clip, ...]:
         except (KeyError, TypeError, ValueError) as exc:
             raise SttError(f"{root / 'split.json'}: {name}[{i}] lacks {exc}") from exc
     return tuple(out)
+
+
+def recorded_split(record: Mapping[str, Any] | None) -> Path | None:
+    """The split tune trained on, as its litetune.json names it; None where it names none.
+    Refuses a file there that is no longer that split (a `prepare` run again into its folder):
+    its clips would not be the ones tune trained on and held out."""
+    split = (record or {}).get("split") or {}
+    path = split.get("path")
+    if not isinstance(path, str):
+        return None
+    recorded = split.get("sha256")
+    if isinstance(recorded, str) and Path(path).is_file():
+        found = sha256_file(Path(path))
+        if found != recorded:
+            raise SttError(
+                f"{path} is not the split tune trained on: its sha256 is {found}, tune recorded "
+                f"{recorded}"
+            )
+    return Path(path)
 
 
 def read_split(path: str | Path) -> SttSplit:

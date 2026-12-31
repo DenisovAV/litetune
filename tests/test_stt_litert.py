@@ -401,6 +401,27 @@ def test_a_tuned_checkpoint_carries_no_note_about_its_language(toolchain, tmp_pa
     assert not any("litetune.json" in t for t in result.limitations)
 
 
+def test_a_split_prepared_again_since_tune_is_not_calibrated_on(toolchain, tmp_path):
+    model = _tuned(tmp_path, toolchain)
+    split = Path(json.loads((model / stt_dataset.RECORD_NAME).read_text())["split"]["path"])
+    split.write_text(split.read_text() + "\n")
+    with pytest.raises(stt_litert.SttConvertError, match="is not the split tune trained on"):
+        stt_litert.run_stt_convert(
+            stt_litert.SttConvertRequest(
+                model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
+            )
+        )
+    # Given as the calibration split, it is calibrated on as it is now.
+    toolchain.answer = exported()
+    result = stt_litert.run_stt_convert(
+        stt_litert.SttConvertRequest(
+            model=str(model), output_dir=tmp_path / "lit", recipes=("int4",), calibration_data=split
+        )
+    )
+    assert result.calibration is not None
+    assert result.calibration["sha256"] == stt_dataset.sha256_file(split)
+
+
 def test_calibration_data_that_is_not_a_split_is_refused(toolchain, tmp_path):
     broken = tmp_path / "rows.json"
     broken.write_text("{}")
@@ -425,6 +446,7 @@ def test_calibration_data_given_is_what_qat_reads(toolchain, tmp_path):
     assert result.outcome is Outcome.PASSED, result.as_dict()
     assert result.calibration == {
         "split": str(split),
+        "sha256": stt_dataset.sha256_file(split),
         "clips": 1,
         "tuning_clips": {"fit": 1, "choose": 0},
     }
@@ -437,6 +459,9 @@ def test_calibration_data_given_is_what_qat_reads(toolchain, tmp_path):
     assert result.checkpoint_sha256 is None and spec["int4_cache"] is None
 
 
+PROC = {"preprocessor_config.json": "c" * 64, "tokenizer.json": "e" * 64}
+
+
 def _key_parts(tmp_path: Path) -> tuple[dict[str, str], list[Any], dict[str, Any]]:
     train, fit, choose = stt_litert.tuning_clips(_split(tmp_path, 12))
     return {"model.safetensors": "a" * 64}, train, stt_litert.tuning_spec(fit, choose)
@@ -445,29 +470,64 @@ def _key_parts(tmp_path: Path) -> tuple[dict[str, str], list[Any], dict[str, Any
 def test_the_int4_cache_is_keyed_by_checkpoint_clips_settings_and_version(tmp_path, monkeypatch):
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
     digests, train, tuning = _key_parts(tmp_path)
-    key = stt_litert.int4_cache(digests, train, tuning, "sw")
+    key = stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC)
     assert key is not None and key.parent == stt_litert.envs.litetune_cache_root() / "stt-int4"
     # The same inputs, the same folder: the clips' paths are not part of it.
     moved = [dataclasses.replace(c, audio=Path("elsewhere") / c.audio.name) for c in train]
-    assert stt_litert.int4_cache(digests, moved, tuning, "sw") == key
+    assert stt_litert.int4_cache(digests, moved, tuning, "sw", processor=PROC) == key
     others = [
-        stt_litert.int4_cache({"model.safetensors": "b" * 64}, train, tuning, "sw"),
-        stt_litert.int4_cache(digests, train[1:], tuning, "sw"),
-        stt_litert.int4_cache(digests, train, {**tuning, "qat": {**tuning["qat"], "lr": 1}}, "sw"),
-        stt_litert.int4_cache(digests, train, {**tuning, "choose": tuning["choose"][1:]}, "sw"),
-        stt_litert.int4_cache(digests, train, tuning, "en"),
+        stt_litert.int4_cache({"model.safetensors": "b" * 64}, train, tuning, "sw", processor=PROC),
+        stt_litert.int4_cache(digests, train[1:], tuning, "sw", processor=PROC),
+        stt_litert.int4_cache(
+            digests, train, {**tuning, "qat": {**tuning["qat"], "lr": 1}}, "sw", processor=PROC
+        ),
+        stt_litert.int4_cache(
+            digests, train, {**tuning, "choose": tuning["choose"][1:]}, "sw", processor=PROC
+        ),
+        stt_litert.int4_cache(digests, train, tuning, "en", processor=PROC),
     ]
     monkeypatch.setattr(stt_litert, "__version__", "0.0.0")
-    others.append(stt_litert.int4_cache(digests, train, tuning, "sw"))
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
     monkeypatch.setattr(stt_litert, "__version__", stt_litert.__version__)
     monkeypatch.setattr(stt_litert, "TUNE_SOURCE", stt_litert.TUNE_SOURCE + "\n")
-    others.append(stt_litert.int4_cache(digests, train, tuning, "sw"))
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
+    monkeypatch.setattr(stt_litert, "TUNE_SOURCE", stt_litert.TUNE_SOURCE[:-1])
+    # The feature extractor and the tokenizer the training reads beside the weights.
+    others.append(
+        stt_litert.int4_cache(
+            digests, train, tuning, "sw", processor={**PROC, "tokenizer.json": "d" * 64}
+        )
+    )
+    # The clip code and the GPTQ core the training script runs.
+    monkeypatch.setattr(
+        stt_litert.stt_dataset, "CLIP_SOURCE", stt_litert.stt_dataset.CLIP_SOURCE + "\n"
+    )
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
+    monkeypatch.undo()
+    monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
+    core = tmp_path / "gptq_core.py"
+    core.write_bytes(stt_litert.int4_gptq.CORE_FILE.read_bytes() + b"\n")
+    monkeypatch.setattr(stt_litert.int4_gptq, "CORE_FILE", core)
+    others.append(stt_litert.int4_cache(digests, train, tuning, "sw", processor=PROC))
     assert key not in others and len(set(others)) == len(others)
+
+
+def test_the_processor_digests_cover_the_files_beside_the_weights(tmp_path):
+    for name in ("model.safetensors", "config.json", "tokenizer.json", "preprocessor_config.json"):
+        (tmp_path / name).write_text(name)
+    assert sorted(stt_dataset.processor_digests(tmp_path)) == [
+        "preprocessor_config.json",
+        "tokenizer.json",
+    ]
+    before = stt_dataset.processor_digests(tmp_path)
+    (tmp_path / "preprocessor_config.json").write_text("{}")
+    assert stt_dataset.processor_digests(tmp_path) != before
+    assert stt_dataset.processor_digests(tmp_path / "missing") == {}
 
 
 def test_a_checkpoint_with_no_local_weights_has_no_int4_cache(tmp_path):
     _, train, tuning = _key_parts(tmp_path)
-    assert stt_litert.int4_cache(None, train, tuning, "sw") is None
+    assert stt_litert.int4_cache(None, train, tuning, "sw", processor={}) is None
 
 
 # --- the environment ----------------------------------------------------------------------------

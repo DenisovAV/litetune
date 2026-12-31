@@ -492,13 +492,19 @@ def _run(
     fit: list[stt_dataset.Clip] = []
     choose: list[stt_dataset.Clip] = []
     if any(r == "int4" for _, r in request.variants):
-        if isinstance(recorded, str):
+        try:
+            split = stt_dataset.recorded_split(record)
+        except SttError as exc:
+            raise SttError(f"calibration clips: {exc}") from exc
+        if split is not None:
             try:
-                calibration, fit, choose = tuning_clips(Path(recorded))
+                calibration, fit, choose = tuning_clips(split)
+                digest = stt_dataset.sha256_file(split)
             except (OSError, SttError) as exc:
                 raise SttError(f"calibration clips from {recorded}: {exc}") from exc
             result.calibration = {
                 "split": recorded,
+                "sha256": digest,
                 "clips": len(calibration),
                 "tuning_clips": {"fit": len(fit), "choose": len(choose)},
             }
@@ -548,7 +554,13 @@ def _run(
         "calibration": [_clip_spec(c) for c in calibration],
         "tuning": tuning,
     }
-    cache = int4_cache(result.checkpoint_sha256, calibration, tuning, result.language)
+    cache = int4_cache(
+        result.checkpoint_sha256,
+        calibration,
+        tuning,
+        result.language,
+        processor=stt_dataset.processor_digests(Path(checkpoint)),
+    )
     spec["int4_cache"] = str(cache) if cache and calibration else None
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)
     (staging / SCRIPT_NAME).write_text(_ONNX_SCRIPT, encoding="utf-8")

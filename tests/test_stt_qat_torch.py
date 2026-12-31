@@ -492,8 +492,8 @@ def test_the_tuning_moves_the_output_projections_row_scales_to_ones_the_file_rea
     script["head_scale"] = head_scale
     assert report["tuned"] is True and report["step_kept"] > 0
     q, s = tuned["proj_out"]
-    # The moved scales are the ones `head_scale` settles them on.
-    assert len(settled) == 1 and settled[0] is s
+    # The moved scales are the ones `head_scale` settles them on at the step kept.
+    assert any(x is s for x in settled)
     # The integers kept, every row's scale moved by its gain, and settled where the quantizer's
     # min-max of the values on it gives the same integers and scales back.
     np.testing.assert_array_equal(q, grids["proj_out"][0])
@@ -503,6 +503,38 @@ def test_the_tuning_moves_the_output_projections_row_scales_to_ones_the_file_rea
     back_q, back_s = script["head_grid"](values)
     np.testing.assert_array_equal(back_q, q)
     np.testing.assert_array_equal(back_s, s)
+
+
+def test_the_tuning_chooses_its_step_on_the_grids_the_file_stores(
+    script, core, tmp_path, monkeypatch
+):
+    enc, dec, teacher, teacher_enc, int4 = _whisper(script)
+    grids = {}
+    for n, m in int4.items():
+        q, s, _ = script["grid_of"](core, n, m.weight.detach().float().numpy())
+        grids[n] = (q, s)
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[3, 1e-3]],
+        "check_every": 1,
+        "min_gain": 1e-9,
+        "fit": clips[:8],
+        "choose": clips[8:],
+    }
+    # A storage that flips every block's codes: the steps train through the float products and
+    # bring their KL down, while the weights the file would hold are far from the model.
+    monkeypatch.setattr(core, "make_recoverable", lambda q, s, w=None: (-q.astype(np.int8), 0))
+    tuned, report = script["tune_int4"](
+        torch, core, enc, dec, teacher_enc, teacher, SimpleProcessor(), _Tokenizer(), int4, grids,
+        tuning, "sw", lambda r: None,
+    )  # fmt: skip
+    assert all(k > report["kl_before"] for _, k in report["history"][1:])
+    assert report["tuned"] is False and report["kl_kept"] == report["kl_before"]
+    assert tuned is grids
 
 
 def test_a_second_convert_reads_the_first_ones_int4_weights_and_trains_nothing(

@@ -250,6 +250,17 @@ def _tuned_cpu(toolchain: Any, tmp_path: Path, **kw: Any) -> stt_onnx.SttOnnxRes
     return _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
 
 
+def test_a_split_prepared_again_since_tune_is_not_calibrated_on(toolchain, tmp_path):
+    toolchain.answer = trained
+    assert tune(tmp_path).outcome is Outcome.PASSED
+    record = json.loads((tmp_path / "tune" / stt_dataset.RECORD_NAME).read_text())
+    split = Path(record["split"]["path"])
+    split.write_text(split.read_text() + "\n")
+    toolchain.answer = built()
+    with pytest.raises(stt_onnx.SttError, match="is not the split tune trained on"):
+        _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+
+
 def test_every_folder_reports_its_table_shared(toolchain, tmp_path):
     toolchain.answer = built()
     result = _cpu(tmp_path)
@@ -330,7 +341,13 @@ def test_a_tuned_checkpoints_int4_is_its_tuned_weights(toolchain, tmp_path):
     # The folder convert litertlm keys the same checkpoint and clips by: one training for both.
     assert result.checkpoint_sha256
     assert spec["int4_cache"] == str(
-        stt_litert.int4_cache(result.checkpoint_sha256, train, spec["tuning"], result.language)
+        stt_litert.int4_cache(
+            result.checkpoint_sha256,
+            train,
+            spec["tuning"],
+            result.language,
+            processor=stt_dataset.processor_digests(Path(result.checkpoint)),
+        )
     )
     record = json.loads((tmp_path / "onnx" / "convert.json").read_text())
     assert record["calibration"]["clips"] == len(spec["calibration"])
