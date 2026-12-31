@@ -30,6 +30,7 @@ from test_embedding_verify import GPU_WORKED, _checks, _setup, _verify
 from litetune import cli, embedding_encoder, embedding_tokenizer, embedding_verify, envs, recipes
 from litetune.checks import Outcome
 from litetune.cli import main
+from litetune.decisions import decision_from
 from litetune.embedding_export import EMBEDDING_CONVERT_SCHEMA, EXPORT_KIND, REPORT_NAME
 from litetune.embedding_models import (
     BGE_SMALL_EN_V15,
@@ -387,6 +388,12 @@ def test_prepare_counts_bges_split_with_its_own_tokenizer_and_specials():
 # ---------------------------------------------------------------------------
 
 
+# A decision as `tune` records it beside the checkpoint, with its own digest.
+RECORDED_DECISION = decision_from(
+    {"question": "Which one?", "options": [{"id": "a"}, {"id": "b"}]}, "test"
+)
+
+
 def _record(**changes: Any) -> EmbeddingRecord:
     fields: dict[str, Any] = {
         "base_model": BGE,
@@ -401,7 +408,8 @@ def _record(**changes: Any) -> EmbeddingRecord:
         "recipe": {},
         "labels": ("a", "b"),
         "rows": {"train": 4, "heldout": 2},
-        "decision_sha256": "sha256:" + "d" * 64,
+        "decision": RECORDED_DECISION.as_dict(),
+        "decision_sha256": RECORDED_DECISION.digest(),
     }
     fields.update(changes)
     return EmbeddingRecord(**fields)
