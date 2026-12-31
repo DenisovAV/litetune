@@ -419,7 +419,6 @@ def test_a_failed_pip_install_masks_what_its_build_said(monkeypatch, tmp_path):
         "  ERROR: Failed to download SDK: HTTP Error 503: Service Unavailable",
         "  ERROR: authorization failed: 401",
         "  ERROR: bad token type in foo.c",
-        "  ERROR: invalid token 0x1f at line 12",
         "  ERROR: No secret found in the config",
     ],
 )
@@ -427,6 +426,23 @@ def test_masking_leaves_an_ordinary_error_as_it_was(monkeypatch, said):
     for name in envs._TOKEN_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     assert envs._masked(said) == said
+
+
+@pytest.mark.parametrize(
+    "line, value",
+    [
+        ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("password hunter2", "hunter2"),
+        ("password hunter", "hunter"),
+        ("--token abcdefgh", "abcdefgh"),
+        ("secret letmein", "letmein"),
+    ],
+)
+def test_a_value_that_does_not_look_like_a_secret_is_masked_all_the_same(monkeypatch, line, value):
+    for name in envs._TOKEN_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    masked = envs._masked(f"  ERROR: {line}")
+    assert value not in masked and masked.endswith("***")
 
 
 def test_a_password_flag_is_masked_whatever_its_value():

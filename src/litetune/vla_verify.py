@@ -5099,7 +5099,7 @@ def _closed_loop(
             # The container before its first episode: the closed loop did not run, and the
             # offline result stands, as on a Mac without Docker.
             return _not_closed(state, manifest, finish, "not_run", str(exc))
-        in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
+        in_container = sim_env = SimInContainer(plan, reads, [], request.auto_provision)
         if request.threads is not None and request.threads > plan.runtime.cpus:
             # Every CPU of this machine is not what the container has: its VM's are.
             request = replace(request, threads=plan.runtime.cpus)

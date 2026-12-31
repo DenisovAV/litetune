@@ -1140,3 +1140,22 @@ def test_the_probe_calls_a_folder_only_read_unshared_when_its_entry_is_not_there
     gone = subprocess.run([*probe, str(seen), "ro", "other.onnx"], capture_output=True, text=True)
     assert ok.returncode == 0
     assert gone.returncode == 3 and gone.stdout.strip() == f"unshared {seen}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_step_that_would_write_where_the_package_copy_is_is_refused(fake, tmp_path):
+    plan, reads, _ = _step(fake, tmp_path)
+    with pytest.raises(container.ContainerError, match="package copy"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [plan.work_root()])
+    assert not [c for c in fake.containers.values() if c["command"][0] == "python"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+def test_a_package_copy_that_leads_out_of_the_work_folder_is_refused(fake, tmp_path):
+    plan = _plan(fake)
+    first = plan.package_copy()
+    elsewhere = tmp_path / "elsewhere"
+    first.rename(elsewhere)
+    first.symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(container.ContainerError, match="leads out"):
+        _plan(fake).package_copy()

@@ -566,8 +566,11 @@ class Plan:
             finally:
                 if staging.exists():
                     shutil.rmtree(staging, ignore_errors=True)
-        self.package = place / "litetune"
-        return self.package
+        copy = place / "litetune"
+        if not Path(os.path.realpath(copy)).is_relative_to(os.path.realpath(self.work_root())):
+            raise ContainerError(f"litetune's package copy {copy} leads out of the work folder")
+        self.package = copy
+        return copy
 
     @property
     def volume(self) -> str:
@@ -656,6 +659,14 @@ class Plan:
         ]
         if with_package:
             source = os.path.realpath(self.package_copy())
+            for folder, read_only in mounts:
+                # A container that may write where the copy is could change the code the
+                # next container runs.
+                if not read_only and Path(source).is_relative_to(os.path.realpath(folder)):
+                    raise ContainerError(
+                        f"{folder} is written by the step and holds litetune's package copy; "
+                        "a step writes only folders of its own"
+                    )
             argv += ["--mount", f"type=bind,src={source},dst={PACKAGE_ROOT}/litetune,readonly"]
         if self.user:
             argv += ["--user", self.user]
