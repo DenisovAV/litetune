@@ -635,14 +635,21 @@ flags, and that bundle runs.
   Offline |Δ| has no threshold, so on your own LeRobot dataset that is always the outcome. On a
   Mac where Docker runs, a SmolVLA policy's closed loop runs as a smoke run in a Linux container:
   task 0 of each suite the run covers, one episode per side, which shows the policy runs in the
-  simulator; it also ends `unmeasured`, and with `--max-conversion-cost` `failed_harness`.
+  simulator; it also ends `unmeasured`, and with `--max-conversion-cost` `failed_harness`. When
+  Docker cannot run the closed loop's containers before its first episode, the closed loop is
+  `not_run` and `verify` ends `unmeasured` with the offline result, with or without
+  `--max-conversion-cost`.
 - **A container sees the folders Docker shares.** On a Mac, litetune mounts what a step reads
-  (the model and the reference policy for the closed loop) read-only and what it writes (a
+  (the model and the reference policy for the closed loop; a policy in the Hugging Face cache as
+  its whole repository folder there, `models--<org>--<name>`) read-only and what it writes (a
   folder of its own under litetune's cache, or under `~/Library/Caches/litetune` where Docker
   sees that one and not the cache; the output folder for `--npu`) at its own path, from where a
   link points, and checks that a container sees them before the long half of the run. Colima
   shares the home folder by default; litetune names any other folder a step needs, which is
-  then shared in Docker's settings (Colima: `mounts` in its `colima.yaml`).
+  then shared in Docker's settings (Colima: `mounts` in its `colima.yaml`). litetune's own
+  package reaches a container as a read-only copy in that work folder, `package/<key>/litetune`,
+  one per package content; a copy stays for the next run, and litetune does not remove an older
+  one.
 - **One policy measured, converted rather than tuned here.** The numbers are
   `lerobot/smolvla_libero`'s, which LeRobot trained on all of `lerobot/libero`, the held-out
   episodes included. `tune` has run once, LoRA and merged, as a check of the pipeline, from

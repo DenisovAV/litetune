@@ -46,23 +46,45 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.unshared: set[str] = set()
         self.create_fails: str | None = None
+        self.context_wins = False
+        self.context_fails = False
         # Folders Docker Desktop refuses at create: "Mounts denied".
         self.denied: set[str] = set()
         self.probe_hangs = False
         self.entry: Callable[[list[str], dict[str, Any]], Any] = lambda rest, c: _done(rest)
         self.attached_raises: BaseException | None = None
         self.ps: str = ""
+        # The endpoint each command was pinned to (`docker -H`), None for an unpinned one.
+        self.hosts: list[str | None] = []
+        # `start` fails as docker does when its runtime cannot start a container.
+        self.start_fails: str | None = None
+        self.started: set[str] = set()
+        self.no_buildx = False
 
     @property
     def docker(self) -> Docker:
         return Docker(short=self.short, attached=self.attached)
 
-    def short(self, argv, timeout, stdin=None):
+    def _unpinned(self, argv):
         argv = list(argv)
+        if argv[1:2] == ["-H"]:
+            self.hosts.append(argv[2])
+            return [argv[0], *argv[3:]]
+        self.hosts.append(None)
+        return argv
+
+    def short(self, argv, timeout, stdin=None):
+        argv = self._unpinned(argv)
         self.calls.append(argv)
         verb = argv[1]
         if verb == "context":
-            return _done(argv, 0, self.endpoint + "\n")
+            # As docker 29.9.1 answers: DOCKER_HOST, where set, is the `default` context's
+            # endpoint and the one in use; `context_wins` stands for a client that goes by
+            # DOCKER_CONTEXT first.
+            if self.context_fails:
+                return _done(argv, 1, err="context not found")
+            host = os.environ.get("DOCKER_HOST")
+            return _done(argv, 0, (self.endpoint if self.context_wins or not host else host) + "\n")
         if verb == "info":
             machine = "aarch64" if self.arch == "arm64" else "x86_64"
             return _done(argv, 0, f"29.5.2|{machine}|6|{16 << 30}|linux\n")
@@ -70,14 +92,19 @@ class FakeDocker:
             tag = argv[-1]
             return _done(argv, 0, self.images[tag] + "\n") if tag in self.images else _done(argv, 1)
         if verb == "build":
-            self.images[argv[argv.index("-t") + 1]] = "sha256:built"
+            asked = argv[argv.index("--platform") + 1].split("/")[1]
+            # Without buildx, docker's legacy builder builds for its own machine (29.9.1).
+            arch = self.arch if self.no_buildx else asked
+            self.images[argv[argv.index("-t") + 1]] = f"sha256:built {arch}"
             self.built_text = stdin
             return _done(argv)
         if verb == "create":
             if self.create_fails:
                 return _done(argv, 125, err=self.create_fails)
             made = _parse_create(argv)
-            for folder, _ in made["mounts"]:
+            sources = [f for f, _ in made["mounts"]] + [made.get("package") or "/"]
+            for given in sources:
+                folder = next((d for d in self.denied if given.startswith(d)), given)
                 assert folder.startswith("/"), f"a relative mount: {folder}"
                 if folder in self.denied:
                     return _done(
@@ -89,8 +116,13 @@ class FakeDocker:
             ident = f"c{len(self.containers)}"
             self.containers[ident] = made
             return _done(argv, 0, ident + "\n")
+        if verb == "buildx":
+            return _done(argv, 1, err="unknown command") if self.no_buildx else _done(argv)
         if verb == "start":
             return self._start(argv)
+        if verb == "container" and argv[2] == "inspect":
+            when = "2026-12-31T12:00:00Z" if argv[-1] in self.started else "0001-01-01T00:00:00Z"
+            return _done(argv, 0, when + "\n")
         if verb == "rm":
             self.removed.append(argv[-1])
             return _done(argv)
@@ -100,6 +132,9 @@ class FakeDocker:
 
     def _start(self, argv):
         made = self.containers[argv[-1]]
+        if self.start_fails and made["command"][:2] != ["sh", "-c"]:
+            return _done(argv, 125, err=self.start_fails)
+        self.started.add(argv[-1])
         command = made["command"]
         if command[:2] == ["sh", "-c"]:
             if self.probe_hangs:
@@ -111,7 +146,8 @@ class FakeDocker:
         return self.entry(command[3:], made)
 
     def attached(self, argv, timeout, stdin=None):
-        self.calls.append(list(argv))
+        argv = self._unpinned(argv)
+        self.calls.append(argv)
         if self.attached_raises is not None:
             raise self.attached_raises
         return self._start(argv)
@@ -159,6 +195,7 @@ def _parse_create(argv: list[str]) -> dict[str, Any]:
 def fake(monkeypatch, tmp_path) -> FakeDocker:
     monkeypatch.setenv("LITETUNE_ENV_DIR", str(tmp_path / "home" / ".cache" / "litetune" / "envs"))
     monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
     container.forget_runtimes()
     return FakeDocker()
 
@@ -193,6 +230,33 @@ def test_docker_host_outranks_the_context(fake, monkeypatch):
     assert "not a local socket" in str(container.probe_runtime(fake.docker))
 
 
+def test_the_endpoint_is_the_one_docker_resolved_not_docker_host(fake, monkeypatch):
+    """A client that goes by DOCKER_CONTEXT first talks to the context's daemon whatever
+    DOCKER_HOST says: the endpoint checked is the one `docker context inspect` resolved."""
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/local.sock")
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    fake.context_wins, fake.endpoint = True, "ssh://builder"
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "ssh://builder" in said and "not a local socket" in said
+
+
+def test_a_context_docker_cannot_inspect_is_no_runtime_even_with_docker_host(fake, monkeypatch):
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/local.sock")
+    fake.context_fails = True
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "context inspect failed" in said
+
+
+def test_a_plan_that_may_not_build_never_builds_not_even_for_a_folder_probe(fake, tmp_path):
+    plan = _plan(fake)
+    plan.build = False
+    folder = tmp_path / "out"
+    folder.mkdir()
+    with pytest.raises(ContainerError, match="is not built"):
+        plan.mounts([], [folder])
+    assert not [c for c in fake.calls if c[1] == "build"]
+
+
 def test_the_record_names_the_socket_kind_not_its_path(fake):
     fake.endpoint = "unix:///Users/someone/.colima/default/docker.sock"
     record = _plan(fake).record()
@@ -207,7 +271,7 @@ def test_the_runtime_is_read_from_docker_info(fake):
 
 def test_a_windows_containers_docker_is_refused(fake):
     def info(argv, timeout, stdin=None):
-        if argv[1] == "info":
+        if "info" in argv[:4]:
             return _done(argv, 0, "29|x86_64|8|1|windows")
         return fake.short(argv, timeout, stdin)
 
@@ -362,8 +426,13 @@ def test_a_step_mounts_only_its_folders_and_passes_tokens_by_name(fake, tmp_path
     made = [c for c in fake.containers.values() if c["command"][0] == "python"][-1]
     folders = {m for m in made["mounts"] if m[0].startswith("/")}
     assert folders == {(str(reads), True), (str(writes), False)}
-    # litetune's own package alone, read-only: never the host's site-packages beside it.
-    assert made["package"] == str(Path(container.__file__).resolve().parent)
+    # litetune's own package alone, read-only, copied into the work folder docker shares:
+    # never the host's site-packages beside it.
+    copy = Path(made["package"])
+    assert copy.name == "litetune" and copy.parent.parent == plan.work_root() / "package"
+    own = Path(container.__file__).resolve().parent
+    assert (copy / "container.py").read_bytes() == (own / "container.py").read_bytes()
+    assert not list(copy.rglob("__pycache__"))
     assert made["env"]["PYTHONPATH"] == container.PACKAGE_ROOT
     assert made["env"]["HF_TOKEN"] is None, "the name only; docker reads the value"
     assert "hf_secret" not in json.dumps(fake.calls)
@@ -417,11 +486,13 @@ def test_a_folder_docker_does_not_share_stops_the_step_before_it_runs(fake, tmp_
 
 def test_the_shared_check_reads_the_nonce_back_for_real(fake, tmp_path):
     plan, reads, writes = _step(fake, tmp_path)
+    (reads / "model.onnx").write_bytes(b"w")
     fake.entry = lambda rest, c: _done(rest, 0, "ran")
     assert plan.entry(["run", "vla-sim", "--"], 5, [reads], [writes]).stdout == "ran"
-    probe = next(c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"])
+    probes = [c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"]]
+    probe = next(c for c in probes if str(reads) in c["command"])
     assert probe["command"][2] == container.SHARED_PROBE
-    assert str(writes) in probe["command"] and str(reads) in probe["command"]
+    assert str(writes) in probe["command"]
 
 
 def test_a_folder_name_is_never_shell_text(fake, tmp_path, monkeypatch):
@@ -503,7 +574,7 @@ def test_provisioning_reads_identity_and_versions_inside(fake):
 def test_no_provision_only_asks(fake):
     seen = _answers(fake, ready=False)
     plan = _plan(fake, envs.NPU_VLA, "amd64", nopi=True)
-    fake.images[container.image_tag(plan.text, "amd64")] = "sha256:there"
+    fake.images[container.image_tag(plan.text, "amd64")] = "sha256:there amd64"
     with pytest.raises(ContainerError, match="--no-provision"):
         plan.provision(build=False)
     assert seen[0][:2] == ["provision", "npu-vla"] and seen[0][-1] == "--check"
@@ -1029,3 +1100,549 @@ def test_only_a_regular_file_of_its_own_is_plain(tmp_path):
     os.link(own, second)
     assert not container.is_plain_file(own) and not container.is_plain_file(second)
     assert not container.is_plain_file(tmp_path) and not container.is_plain_file(tmp_path / "none")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_package_docker_does_not_share_runs_from_its_copy_in_the_work_folder(fake, tmp_path):
+    # As a Homebrew install: the package in a Cellar docker's machine does not have.
+    own = str(Path(container.__file__).resolve().parent)
+    fake.denied.add(own)
+    plan, reads, writes = _step(fake, tmp_path)
+    proc = plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert proc.returncode == 0
+    made = [c for c in fake.containers.values() if c["command"][0] == "python"]
+    assert made and all(Path(c["package"]).is_relative_to(plan.work_root()) for c in made)
+    probes = [c for c in fake.containers.values() if c["command"][:2] == ["sh", "-c"]]
+    assert probes and not [c for c in probes if "package" in c], "a probe needs no package"
+    # One copy for the same content, however many plans.
+    again = _plan(fake)
+    assert again.package_copy() == plan.package_copy()
+    assert len([p for p in (plan.work_root() / "package").iterdir() if p.is_dir()]) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_folder_only_read_is_probed_without_a_file_written_into_it(fake, tmp_path):
+    reads = tmp_path / "in"
+    seen: list[list[str]] = []
+    short = fake.short
+
+    def watching(argv, timeout, stdin=None):
+        if "start" in argv[:4]:
+            seen.append(sorted(os.listdir(reads)))
+        return short(argv, timeout, stdin)
+
+    fake.short = watching
+    plan, reads, writes = _step(fake, tmp_path)
+    (reads / "model.onnx").write_bytes(b"weights")
+    writes.mkdir()
+    plan.mounts([reads], [writes])
+    assert seen and all(listing == ["model.onnx"] for listing in seen)
+    assert sorted(os.listdir(reads)) == ["model.onnx"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in sh")
+def test_the_probe_calls_a_folder_only_read_unshared_when_its_entry_is_not_there(tmp_path):
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    (seen / "model.onnx").write_bytes(b"w")
+    probe = ["sh", "-c", container.SHARED_PROBE, "sh", "tok", "n"]
+    ok = subprocess.run(
+        [*probe, str(seen), "ro", "model.onnx", "-"], capture_output=True, text=True
+    )
+    gone = subprocess.run(
+        [*probe, str(seen), "ro", "other.onnx", "-"], capture_output=True, text=True
+    )
+    assert ok.returncode == 0
+    assert gone.returncode == 3 and gone.stdout.strip() == f"unshared {seen}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in sh")
+def test_the_probe_calls_a_same_named_file_of_another_tree_unshared(tmp_path):
+    host, other = tmp_path / "host", tmp_path / "other"
+    for folder, body in ((host, b'{"model": "mine"}'), (other, b'{"model": "else"}')):
+        folder.mkdir()
+        (folder / "config.json").write_bytes(body)
+    name, sha = container._an_entry(str(host)) or ("", "")
+    probe = ["sh", "-c", container.SHARED_PROBE, "sh", "tok", "n"]
+    same = subprocess.run([*probe, str(host), "ro", name, sha], capture_output=True, text=True)
+    swapped = subprocess.run([*probe, str(other), "ro", name, sha], capture_output=True, text=True)
+    assert name == "config.json" and same.returncode == 0
+    assert swapped.returncode == 3, "same name, another tree's bytes"
+
+
+def test_an_entry_prefers_a_file_and_hashes_only_its_start(tmp_path):
+    (tmp_path / "a-folder").mkdir()
+    (tmp_path / "b.bin").write_bytes(b"x" * container.PROBE_BYTES + b"tail")
+    import hashlib
+
+    want = hashlib.sha256(b"x" * container.PROBE_BYTES).hexdigest()
+    assert container._an_entry(str(tmp_path)) == ("b.bin", want)
+    only = tmp_path / "only-folders"
+    (only / "sub").mkdir(parents=True)
+    assert container._an_entry(str(only)) == ("sub", "-")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in docker runs its probe in sh")
+def test_a_step_that_would_write_where_the_package_copy_is_is_refused(fake, tmp_path):
+    plan, reads, _ = _step(fake, tmp_path)
+    with pytest.raises(container.ContainerError, match="package copies"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [plan.work_root()])
+    assert not [c for c in fake.containers.values() if c["command"][0] == "python"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+def test_a_package_copy_replaced_by_a_link_is_made_again_in_place(fake, tmp_path):
+    plan = _plan(fake)
+    first = plan.package_copy()
+    elsewhere = tmp_path / "elsewhere"
+    first.rename(elsewhere)
+    first.symlink_to(elsewhere, target_is_directory=True)
+    again = _plan(fake).package_copy()
+    assert again == first and not again.is_symlink() and not again.parent.is_symlink()
+    assert (again / "container.py").is_file() and elsewhere.is_dir(), "the link's target stays"
+
+
+def test_every_command_after_the_check_goes_to_the_endpoint_it_passed(fake, tmp_path, monkeypatch):
+    plan, reads, writes = _step(fake, tmp_path)
+    # The context changes between the check and the step: the step stays where it was checked.
+    monkeypatch.setenv("DOCKER_HOST", "tcp://elsewhere.example:2376")
+    plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    (first,) = [i for i, c in enumerate(fake.calls) if c[1] == "context"]
+    assert first == 0 and fake.hosts[0] is None, "the endpoint is asked first, unpinned"
+    assert [c[1] for c in fake.calls[1:2]] == ["info"], "then the daemon, at it"
+    assert len(fake.hosts) > 3 and set(fake.hosts[1:]) == {"unix:///x.sock"}
+
+
+def test_a_remote_endpoint_is_refused_before_any_daemon_is_asked(fake, monkeypatch):
+    monkeypatch.setenv("DOCKER_HOST", "tcp://user:abcdefgh12345678@remote.example:2376")
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "not a local socket" in said
+    assert [c[1] for c in fake.calls] == ["context"], "no docker info at a remote daemon"
+    assert "abcdefgh12345678" not in said
+
+
+def test_what_docker_said_is_masked_before_it_is_cut():
+    said = "Authorization: Bearer abcdefgh12345678" + " " * 10 + "\nend"
+    proc = subprocess.CompletedProcess(["docker"], 1, "", said)
+    assert "abcdefgh" not in container._tail(proc, 30)
+    assert "12345678" not in container._tail(proc, 30)
+
+
+def test_a_container_docker_never_started_is_a_container_error(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.start_fails = "Error response from daemon: failed to create task: runc: exec failed"
+    with pytest.raises(container.ContainerError, match="did not start the step's container"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    made = [k for k, c in fake.containers.items() if c["command"][0] == "python"]
+    assert made and set(made) <= set(fake.removed), "removed all the same"
+
+
+def test_a_step_that_ran_and_exited_non_zero_is_its_own_exit(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.entry = lambda rest, c: _done(rest, 2, err="boom")
+    proc = plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert proc.returncode == 2
+
+
+def test_a_package_copy_is_keyed_by_its_bytes_not_its_size_and_time(fake, tmp_path, monkeypatch):
+    own = Path(container.__file__).resolve().parent
+    fake_package = tmp_path / "pkg" / "litetune"
+    fake_package.mkdir(parents=True)
+    (fake_package / "container.py").write_text("A = 1\n")
+    monkeypatch.setattr(container, "__file__", str(fake_package / "container.py"))
+    first = _plan(fake).package_copy()
+    info = (fake_package / "container.py").stat()
+    (fake_package / "container.py").write_text("A = 2\n")  # same size
+    os.utime(fake_package / "container.py", ns=(info.st_atime_ns, info.st_mtime_ns))
+    second = _plan(fake).package_copy()
+    assert second != first and (second / "container.py").read_text() == "A = 2\n"
+    assert own.is_dir()
+
+
+@pytest.mark.parametrize("how", ["changed", "cut short", "added"])
+def test_a_damaged_package_copy_is_made_again(fake, how):
+    first = _plan(fake).package_copy()
+    module = first / "container.py"
+    if how == "changed":
+        module.write_bytes(module.read_bytes().replace(b"def ", b"deff", 1))
+    elif how == "cut short":
+        module.unlink()
+    else:
+        (first / "planted.py").write_text("import os\n")
+    again = _plan(fake).package_copy()
+    own = Path(container.__file__).resolve().parent / "container.py"
+    assert again == first and (again / "container.py").read_bytes() == own.read_bytes()
+    assert not (again / "planted.py").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+@pytest.mark.parametrize("where", ["inside", "a link inside", "the copies"])
+def test_no_step_writes_inside_or_above_the_package_copies(fake, tmp_path, where):
+    plan, reads, _ = _step(fake, tmp_path)
+    copy = plan.package_copy()
+    if where == "inside":
+        written = copy / "sub"
+        written.mkdir()
+    elif where == "a link inside":
+        written = tmp_path / "innocent"
+        written.symlink_to(copy, target_is_directory=True)
+    else:
+        written = copy.parent.parent
+    with pytest.raises(container.ContainerError, match="package copies"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [written])
+
+
+def test_a_staging_folder_whose_process_is_gone_is_removed_and_a_live_ones_kept(fake, monkeypatch):
+    plan = _plan(fake)
+    root = plan.work_root() / container.PACKAGE_COPIES
+    root.mkdir(parents=True)
+    prefix = container.STAGING_PREFIX
+    gone, live = (root / f"{prefix}{n}-0123abcd" for n in (999999, 4242))
+    other = root / f"{prefix}x-0123abcd"
+    for folder in (gone, live, other):
+        (folder / "litetune").mkdir(parents=True)
+    neighbour = root / "not-ours"
+    neighbour.mkdir()
+    monkeypatch.setattr(container, "_pid_alive", lambda pid: pid == 4242)
+    plan.package_copy()
+    assert not gone.exists() and live.is_dir() and other.is_dir() and neighbour.is_dir()
+
+
+# -- the closing reviews: builder, structured errors, the copy's lock, the attached start ------
+
+
+def test_a_pinned_docker_command_runs_without_a_builder_or_context_override(monkeypatch):
+    monkeypatch.setenv("BUILDX_BUILDER", "remote-builder")
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    seen: dict[str, Any] = {}
+
+    def run(argv, **kwargs):
+        seen["argv"], seen["env"] = argv, kwargs.get("env")
+        return _done(argv)
+
+    monkeypatch.setattr(container.subprocess, "run", run)
+    container.run_docker(["docker", "-H", "unix:///x.sock", "build", "-"], 5)
+    assert seen["env"] is not None and seen["env"]["BUILDX_BUILDER"] == "default"
+    assert "DOCKER_CONTEXT" not in seen["env"]
+    container.run_docker(["docker", "context", "inspect"], 5)
+    assert seen["env"] is None, "the endpoint is asked as the user's docker resolves it"
+
+
+def test_an_image_build_names_no_builder_flag_the_legacy_builder_refuses(fake):
+    _plan(fake).ensure_image()
+    (build,) = [c for c in fake.calls if c[1] == "build"]
+    assert not [a for a in build if a.startswith("--builder")]
+
+
+def test_an_entry_gone_between_listing_and_reading_is_skipped(tmp_path, monkeypatch):
+    (tmp_path / "a.bin").write_bytes(b"first")
+    (tmp_path / "b.bin").write_bytes(b"second")
+    real = os.path.getsize
+
+    def gone(path):
+        if str(path).endswith("a.bin"):
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(container.os.path, "getsize", gone)
+    assert container._an_entry(str(tmp_path))[0] == "b.bin"
+
+
+def test_a_provisioning_error_docker_answered_is_masked(fake):
+    error = "download https://user:abcdefgh12345678@example.org/x failed, token=zq9xw7vt3k"
+    said = json.dumps({"error": error, "ready": False}) + "\n"
+    fake.entry = lambda rest, made: _done(rest, 1, said, "")
+    with pytest.raises(ContainerError) as raised:
+        _plan(fake).provision()
+    assert "abcdefgh12345678" not in str(raised.value) and "zq9xw7vt3k" not in str(raised.value)
+    assert "failed" in str(raised.value)
+
+
+def test_inside_a_failed_provision_logs_and_answers_it_masked(monkeypatch, capsys, caplog):
+    class Env:
+        name, ready, identity, path, system_requirements = "x", False, "i", Path("/e"), ()
+
+        def provision(self):
+            raise RuntimeError("pip said: Authorization: Bearer abcdefgh12345678")
+
+    monkeypatch.setattr(container, "_named", lambda name: Env())
+    monkeypatch.setattr(container, "_packages", lambda names: {})
+    with caplog.at_level("INFO"):
+        assert container.main(["provision", "x"]) == 1
+    out = capsys.readouterr()
+    assert "abcdefgh12345678" not in out.out + out.err + caplog.text
+    assert "Traceback" not in caplog.text and "Authorization: ***" in out.out
+
+
+def test_a_docker_that_cannot_be_run_to_start_the_step_is_a_container_error(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    fake.attached_raises = OSError("docker: No such file or directory")
+    with pytest.raises(ContainerError, match="could not be run to start"):
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+
+
+@pytest.mark.parametrize("answer", ["fails", "nonsense"])
+def test_a_start_time_docker_cannot_tell_is_not_taken_as_a_start(fake, tmp_path, answer):
+    fake.entry = lambda rest, c: _done(rest, 125, err="Error response from daemon")
+    short = fake.short
+
+    def inspect_fails(argv, timeout, stdin=None):
+        if "inspect" in argv[:6] and "container" in argv[:6]:
+            return (
+                _done(argv, 1, err="no such container")
+                if answer == "fails"
+                else _done(argv, 0, "<no value>\n")
+            )
+        return short(argv, timeout, stdin)
+
+    fake.short = inspect_fails
+    plan, reads, writes = _step(fake, tmp_path)
+    with pytest.raises(ContainerError, match="did not say whether the container started") as got:
+        plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    assert got.value.proc is not None and got.value.proc.returncode == 125
+    with pytest.raises(ContainerError):
+        container.ran_if_reported(got.value, tmp_path / "no-report.json")
+    (tmp_path / "report.json").write_text("{}")
+    assert container.ran_if_reported(got.value, tmp_path / "report.json") is got.value.proc
+
+
+def test_a_report_is_no_evidence_where_docker_said_it_never_started(tmp_path):
+    never = ContainerError("docker did not start the step's container: runc failed")
+    (tmp_path / "report.json").write_text("{}")
+    with pytest.raises(ContainerError, match="did not start"):
+        container.ran_if_reported(never, tmp_path / "report.json")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".copy-999999999999999999999-0123abcd",
+        ".copy-4294967296-0123abcd",
+        ".copy-123",
+        ".copy-0-0123abcd",
+        ".copy-7-xyz",
+    ],
+)
+def test_a_staging_name_out_of_format_is_kept_and_breaks_nothing(fake, name):
+    plan = _plan(fake)
+    root = plan.work_root() / container.PACKAGE_COPIES
+    (root / name).mkdir(parents=True)
+    plan.package_copy()
+    assert (root / name).is_dir()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+def test_a_link_inside_a_package_copy_makes_it_again(fake, tmp_path):
+    copy = _plan(fake).package_copy()
+    (tmp_path / "planted").mkdir()
+    (copy / "extra").symlink_to(tmp_path / "planted", target_is_directory=True)
+    again = _plan(fake).package_copy()
+    assert not (again / "extra").exists() and not os.path.islink(again / "extra")
+
+
+def test_a_copy_that_comes_out_wrong_is_refused(fake, monkeypatch):
+    real = container.shutil.copy2
+
+    def wrong(src, dst, *args, **kwargs):
+        real(src, dst, *args, **kwargs)
+        if str(dst).endswith("container.py"):
+            Path(dst).write_text("tampered\n")
+
+    monkeypatch.setattr(container.shutil, "copy2", wrong)
+    with pytest.raises(ContainerError, match="changed while it was made"):
+        _plan(fake).package_copy()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links")
+def test_a_package_copies_folder_that_is_a_link_is_refused(fake, tmp_path):
+    plan = _plan(fake)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (plan.work_root()).mkdir(parents=True, exist_ok=True)
+    (plan.work_root() / container.PACKAGE_COPIES).symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(ContainerError, match="is a link"):
+        plan.package_copy()
+
+
+def test_the_same_plan_checks_its_copy_again_before_each_mount(fake, tmp_path):
+    plan, reads, writes = _step(fake, tmp_path)
+    plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    copy = plan.package
+    assert copy is not None
+    (copy / "container.py").write_text("tampered\n")
+    plan.entry(["run", "vla-sim", "--", "python", "x.py"], 60, [reads], [writes])
+    own = Path(container.__file__).resolve().parent / "container.py"
+    last = [c for c in fake.containers.values() if c["command"][0] == "python"][-1]
+    assert (Path(last["package"]) / "container.py").read_bytes() == own.read_bytes()
+
+
+def test_a_repair_never_removes_a_copy_another_run_has_just_made(fake, monkeypatch):
+    import threading
+
+    first = _plan(fake).package_copy()
+    (first / "container.py").write_text("damaged\n")
+    a, b = _plan(fake), _plan(fake)
+    real = container._same_copy
+    b_saw_damage, a_done = threading.Event(), threading.Event()
+
+    def same(place, wanted):
+        verdict = real(place, wanted)
+        if threading.current_thread().name == "b" and not verdict and not b_saw_damage.is_set():
+            b_saw_damage.set()
+            a_done.wait(2)  # with the lock, A waits for B and this times out
+        return verdict
+
+    monkeypatch.setattr(container, "_same_copy", same)
+    errors: list[BaseException] = []
+
+    def run_b():
+        try:
+            b.package_copy()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    tb = threading.Thread(target=run_b, name="b")
+    tb.start()
+    assert b_saw_damage.wait(5)
+    got = a.package_copy()
+    made = os.stat(got).st_ino
+    a_done.set()
+    tb.join(10)
+    assert not errors, errors
+    assert os.stat(got).st_ino == made, "the copy A returned is still the one there"
+
+
+def test_docker_said_is_cut_at_a_line_start_before_it_is_masked():
+    noise = ("x" * 99 + "\n") * 60_000  # about 6 MB
+    line = "Authorization: Bearer abcdefgh12345678"
+    # The credential's name falls just outside the window, its value just inside: never split.
+    said = noise + line + "\n" + "y" * (container._TAIL_WINDOW - 20)
+    proc = subprocess.CompletedProcess(["docker"], 1, "", said)
+    import time
+
+    started = time.monotonic()
+    tail = container._tail(proc, container._TAIL_WINDOW)
+    assert time.monotonic() - started < 2
+    assert "12345678" not in tail and "abcdefgh" not in tail
+    whole = subprocess.CompletedProcess(["docker"], 1, "", "ok\n" + line)
+    assert container._tail(whole, 600).endswith("Authorization: ***")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in sh")
+def test_a_file_the_probe_cannot_read_there_is_unshared_even_if_empty_here(tmp_path):
+    import hashlib
+
+    there = tmp_path / "there"
+    there.mkdir()
+    empty = hashlib.sha256(b"").hexdigest()
+    probe = ["sh", "-c", container.SHARED_PROBE, "sh", "tok", "n"]
+    said = subprocess.run(
+        [*probe, str(there), "ro", "config.json", empty], capture_output=True, text=True
+    )
+    assert said.returncode == 3, "a missing file is not the empty one"
+
+
+def test_an_entry_skips_an_empty_file(tmp_path):
+    import hashlib
+
+    (tmp_path / "a.json").write_bytes(b"")
+    (tmp_path / "b.bin").write_bytes(b"weights")
+    assert container._an_entry(str(tmp_path)) == ("b.bin", hashlib.sha256(b"weights").hexdigest())
+    only = tmp_path / "only-empty"
+    only.mkdir()
+    (only / "x").write_bytes(b"")
+    assert container._an_entry(str(only)) == ("x", "-")
+
+
+def test_a_build_for_another_machine_without_buildx_is_refused_before_it(fake):
+    fake.no_buildx = True
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match="docker-buildx"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+def test_a_build_for_dockers_own_machine_needs_no_buildx(fake):
+    fake.no_buildx = True
+    plan = _plan(fake)
+    assert plan.ensure_image().startswith("litetune-stage:")
+    assert [c for c in fake.calls if c[1] == "build"]
+
+
+def test_an_image_of_the_wrong_machine_is_refused_and_named(fake):
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    tag = container.image_tag(plan.text, "amd64")
+    fake.images[tag] = "sha256:wrong arm64"
+    with pytest.raises(ContainerError, match=f"is arm64, not amd64.*docker rmi {tag}"):
+        plan.ensure_image()
+
+
+@pytest.mark.parametrize("value", ["0", "false", "F"])
+def test_a_build_for_another_machine_with_buildkit_off_is_refused_before_it(
+    fake, monkeypatch, value
+):
+    monkeypatch.setenv("DOCKER_BUILDKIT", value)
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match=f"DOCKER_BUILDKIT={value} turns buildx off"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+@pytest.mark.parametrize("silence", [OSError("docker: Bad CPU type"), "timeout"])
+def test_a_build_for_another_machine_buildx_did_not_answer_for_is_refused(fake, silence):
+    short = fake.short
+
+    def buildx_silent(argv, timeout, stdin=None):
+        if "buildx" in argv[:4]:
+            if silence == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            raise silence
+        return short(argv, timeout, stdin)
+
+    fake.short = buildx_silent
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match="did not say whether its command has the buildx"):
+        plan.ensure_image()
+    assert not [c for c in fake.calls if c[1] == "build"], "refused before the build"
+
+
+def test_a_stale_image_of_the_wrong_machine_with_buildx_names_only_its_removal(fake, monkeypatch):
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    tag = container.image_tag(plan.text, "amd64")
+    fake.images[tag] = "sha256:wrong arm64"
+    with pytest.raises(ContainerError) as refused:
+        plan.ensure_image()
+    assert f"Remove it (docker rmi {tag})" in str(refused.value)
+    assert "docker-buildx" not in str(refused.value)
+    fake.no_buildx = True
+    plan = _plan(fake, env=envs.NPU_VLA, arch="amd64")
+    with pytest.raises(ContainerError, match=f"docker-buildx.*Then remove it \\(docker rmi {tag}"):
+        plan.ensure_image()
+
+
+def test_docker_said_one_line_longer_than_the_window_is_named_not_shown():
+    said = "Authorization: Bearer " + "abcdefgh12345678" * (container._TAIL_WINDOW // 8)
+    tail = container._tail(subprocess.CompletedProcess(["docker"], 1, "", said))
+    assert "abcdefgh" not in tail and tail.startswith("exit 1; docker said one line")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links and FIFOs as a Mac has them")
+@pytest.mark.parametrize("planted", ["link", "fifo", "folder"])
+def test_a_package_copy_lock_is_never_a_link_or_a_special_file(tmp_path, planted):
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"host's own")
+    lock = tmp_path / "abc.lock"
+    if planted == "link":
+        lock.symlink_to(victim)
+    elif planted == "fifo":
+        os.mkfifo(lock)
+    else:
+        lock.mkdir()
+    with pytest.raises(ContainerError, match="lock"):
+        with container._locked(lock):
+            pass
+    assert victim.read_bytes() == b"host's own"
+    fresh = tmp_path / "fresh.lock"
+    with container._locked(fresh):
+        assert fresh.is_file() and not fresh.is_symlink()
