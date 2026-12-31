@@ -1686,9 +1686,16 @@ def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
             # with (or MAX_TOKENIZER_BYTES): a stream that would be larger, or does not end
             # there, is not the tokenizer.
             declared = int.from_bytes(body[:8], "little")
-            limit = MAX_TOKENIZER_BYTES
+            limit, compared = MAX_TOKENIZER_BYTES, tokenizer_json
             if tokenizer_json is not None:
-                limit = os.path.getsize(tokenizer_json)
+                out["tokenizer_same"] = False
+                sidecar = os.path.getsize(tokenizer_json)
+                if sidecar > MAX_TOKENIZER_BYTES:
+                    # A tokenizer.json over the bound is neither read nor matched.
+                    out["tokenizer_json_bytes"] = sidecar
+                    limit, compared = -1, None
+                else:
+                    limit = sidecar
             raw, whole = b"", False
             if declared <= limit:
                 z = zlib.decompressobj()
@@ -1698,8 +1705,8 @@ def read_container(dest, graph=None, tokenizer_json=None, graph_out=None):
                 except zlib.error:
                     raw = b""
             out["tokenizer_size_matches"] = whole and declared == len(raw)
-            if tokenizer_json is not None:
-                with open(tokenizer_json, "rb") as f:
+            if compared is not None:
+                with open(compared, "rb") as f:
                     out["tokenizer_same"] = out["tokenizer_size_matches"] and raw == f.read()
         elif x["type"] == "Speech2TextMetadataProto":
             m = pb.Speech2TextMetadata.FromString(body)

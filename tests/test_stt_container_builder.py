@@ -236,6 +236,25 @@ def test_a_tokenizer_section_that_declares_another_size_is_not_inflated(
     assert inflated == []  # a terabyte declared: nothing inflated at all
 
 
+def test_a_tokenizer_json_over_the_bound_is_not_read_and_not_matched(
+    source, inputs, tmp_path, monkeypatch
+):
+    graph, _ = inputs
+    big = tmp_path / "big.json"
+    big.write_bytes(b" " * 4096)
+    dest = _packed(source, graph, big, tmp_path)
+    # The bound made smaller than this tokenizer: the file and its section agree, and are still
+    # not inflated or read past it.
+    monkeypatch.setitem(source, "MAX_TOKENIZER_BYTES", 1024)
+    inflated: list[Any] = []
+    real = zlib.decompressobj
+    monkeypatch.setattr(zlib, "decompressobj", lambda *a: inflated.append(1) or real(*a))
+    found = source["read_container"](str(dest), str(graph), str(big))
+    assert found["tokenizer_same"] is False and found["tokenizer_size_matches"] is False
+    assert found["tokenizer_json_bytes"] == 4096
+    assert inflated == []
+
+
 def test_a_tokenizer_stream_longer_than_it_declares_is_inflated_no_further(
     source, inputs, tmp_path, monkeypatch
 ):
