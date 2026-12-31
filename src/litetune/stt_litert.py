@@ -1265,12 +1265,9 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
 
     fold_norms(torch, enc, dec)
     int4 = int4_modules(torch, enc, dec)
-    hit = read_int4_cache(cache) if cache else None
+    hit, refused = read_int4_cache(cache, int4) if cache else (None, None)
     if hit is not None:
-        grids, biases, found = hit
-        with torch.no_grad():
-            for n, b in biases.items():
-                int4[n].bias.copy_(torch.from_numpy(b))
+        grids, found = use_int4_cache(torch, int4, hit)
         found["cache"] = {"read": cache}
         progress("qat", found["qat"])
         progress("tuning", found["tuning"])
@@ -1296,42 +1293,132 @@ def tuned_grids(torch, core, enc, dec, processor, tok, calibration, tuning, lang
     if cache:
         biases = {n: m.bias.detach().float().numpy() for n, m in int4.items()
                   if m.bias is not None}
-        write_int4_cache(cache, grids, biases, found)
-        found["cache"] = {"written": cache}
+        winner = write_int4_cache(cache, grids, biases, found, int4)
+        if winner is not None:
+            # Another convert wrote it first: this one's file holds the same weights as theirs.
+            grids, found = use_int4_cache(torch, int4, winner)
+            found["cache"] = {"read": cache}
+        else:
+            found["cache"] = {"written": cache}
+        if refused:
+            found["cache"]["refused"] = refused
     return int4, dict(int4), grids, found
 
 
-def read_int4_cache(folder):
-    """(grids, biases, report) an earlier convert wrote (`write_int4_cache`), or None."""
-    import json, os
+# The int4 cache entry's layout; an entry of another is not read (and trained again).
+INT4_CACHE_SCHEMA = "litetune.stt-int4-cache/2"
+
+
+def use_int4_cache(torch, int4, hit):
+    """An entry's biases put in their layers; returns (grids, report)."""
+    grids, biases, found = hit
+    with torch.no_grad():
+        for n, b in biases.items():
+            int4[n].bias.copy_(torch.from_numpy(b))
+    return grids, found
+
+
+def check_int4_entry(folder, int4, grids, biases, meta):
+    """Why the entry in `folder` cannot be the int4 weights of the modules `int4`, or None: its
+    layout and key, every module's grid and bias there with its shape, its integers in range,
+    its scales positive and finite, its biases finite."""
+    import os
+    import numpy as np
+    if meta.get("schema") != INT4_CACHE_SCHEMA:
+        return "its layout is %r, not %r" % (meta.get("schema"), INT4_CACHE_SCHEMA)
+    if meta.get("key") != os.path.basename(os.path.normpath(folder)):
+        return "it was written under the key %r" % meta.get("key")
+    if sorted(grids) != sorted(int4):
+        return "its weights are not this model's"
+    if sorted(biases) != sorted(n for n, m in int4.items() if m.bias is not None):
+        return "its biases are not this model's"
+    for n, m in int4.items():
+        q, s = grids[n]
+        rows, cols = m.weight.shape
+        head = is_head(n)
+        if q.dtype != np.int8 or q.shape != (rows, cols):
+            return "%s's integers are %s %s, not int8 %s" % (n, q.dtype, q.shape, (rows, cols))
+        want = (rows,) if head else (rows, cols // 32)
+        if s.shape != want:
+            return "%s's scales are %s, not %s" % (n, s.shape, want)
+        lo, hi = (-HEAD_QMAX, HEAD_QMAX) if head else (-8, 7)
+        if q.size and (int(q.min()) < lo or int(q.max()) > hi):
+            return "%s's integers leave %d..%d" % (n, lo, hi)
+        if not (np.isfinite(s).all() and (s > 0).all()):
+            return "%s has a scale that is not positive and finite" % n
+        if n in biases and (biases[n].shape != tuple(m.bias.shape)
+                            or not np.isfinite(biases[n]).all()):
+            return "%s's bias is not its layer's" % n
+    return None
+
+
+def read_int4_cache(folder, int4):
+    """(entry, why it was refused): the (grids, biases, report) an earlier convert wrote
+    (`write_int4_cache`) when it is whole and fits the modules `int4` (`check_int4_entry`),
+    else None with the reason, or (None, None) where there is no entry."""
+    import hashlib, json, os, zipfile
     import numpy as np
     arrays, report = os.path.join(folder, "int4.npz"), os.path.join(folder, "int4.json")
-    if not (os.path.isfile(arrays) and os.path.isfile(report)):
-        return None
-    with open(report) as f:
-        found = json.load(f)
-    with np.load(arrays) as z:
-        grids = {n: (z["q:" + n], z["s:" + n]) for n in found["names"]}
-        biases = {n: z["b:" + n] for n in found["biased"]}
-    return grids, biases, found["report"]
+    if not os.path.exists(folder):
+        return None, None
+    try:
+        with open(report) as f:
+            meta = json.load(f)
+        with open(arrays, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != meta.get("npz_sha256"):
+                return None, "%s: its arrays are not the ones it recorded" % folder
+        with np.load(arrays) as z:
+            grids = {n: (z["q:" + n], z["s:" + n]) for n in meta["names"]}
+            biases = {n: z["b:" + n] for n in meta["biased"]}
+        found = meta["report"]
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+        return None, "%s: %s: %s" % (folder, type(exc).__name__, exc)
+    why = check_int4_entry(folder, int4, grids, biases, meta)
+    if why is not None:
+        return None, "%s: %s" % (folder, why)
+    return (grids, biases, found), None
 
 
-def write_int4_cache(folder, grids, biases, found):
-    """The grids, their layers' biases and the report, into `folder`, whole or not at all."""
-    import json, os, shutil, tempfile
+def write_int4_cache(folder, grids, biases, found, int4):
+    """The grids, their layers' biases and the report, into `folder`, whole or not at all. An
+    entry there that cannot be read (`read_int4_cache`) is replaced. Returns None when this
+    one is written, or the entry another convert wrote first, which stays."""
+    import errno, hashlib, json, os, shutil, tempfile
     import numpy as np
     parent = os.path.dirname(folder)
     os.makedirs(parent, exist_ok=True)
     tmp = tempfile.mkdtemp(dir=parent, prefix=".writing-")
-    arrays = {**{"q:" + n: q for n, (q, _) in grids.items()},
-              **{"s:" + n: np.asarray(s, np.float32) for n, (_, s) in grids.items()},
-              **{"b:" + n: np.asarray(b, np.float32) for n, b in biases.items()}}
-    np.savez(os.path.join(tmp, "int4.npz"), **arrays)
-    with open(os.path.join(tmp, "int4.json"), "w") as f:
-        json.dump({"names": sorted(grids), "biased": sorted(biases), "report": found}, f)
     try:
-        os.rename(tmp, folder)
-    except OSError:  # another convert wrote it first: theirs stays
+        arrays = {**{"q:" + n: q for n, (q, _) in grids.items()},
+                  **{"s:" + n: np.asarray(s, np.float32) for n, (_, s) in grids.items()},
+                  **{"b:" + n: np.asarray(b, np.float32) for n, b in biases.items()}}
+        np.savez(os.path.join(tmp, "int4.npz"), **arrays)
+        with open(os.path.join(tmp, "int4.npz"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with open(os.path.join(tmp, "int4.json"), "w") as f:
+            json.dump({"schema": INT4_CACHE_SCHEMA,
+                       "key": os.path.basename(os.path.normpath(folder)),
+                       "npz_sha256": digest, "names": sorted(grids), "biased": sorted(biases),
+                       "report": found}, f)
+        for _ in range(2):
+            try:
+                os.rename(tmp, folder)
+                return None
+            except OSError as exc:
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.isdir(folder):
+                    raise
+            hit, why = read_int4_cache(folder, int4)
+            if hit is not None:
+                return hit
+            # An entry that cannot be read: set aside, and this one written in its place.
+            aside = tempfile.mkdtemp(dir=parent, prefix=".refused-")
+            try:
+                os.rename(folder, os.path.join(aside, "entry"))
+            except FileNotFoundError:
+                pass
+            shutil.rmtree(aside, ignore_errors=True)
+        raise OSError("%s: another convert keeps writing an entry that cannot be read" % folder)
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 '''
@@ -2508,6 +2595,9 @@ def _int4_check(info: Mapping[str, Any]) -> Check:
         caveats.append(f"int4 not trained by QAT: {qat.get('reason') or 'QAT did not run'}")
     if not tuning.get("tuned"):
         caveats.append(f"int4 not tuned: {tuning.get('reason') or 'the tuning did not run'}")
+    refused = (info.get("cache") or {}).get("refused")
+    if refused:
+        caveats.append(f"the int4 cache entry was not read ({refused}); trained again in its place")
     if caveats:
         check = dataclasses.replace(check, caveat="; ".join(caveats))
     return check

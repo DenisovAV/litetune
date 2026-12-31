@@ -11,11 +11,15 @@ transformers; the CI job `int4-tuning-on-small-models` runs them, and a skip the
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import importlib.util
+import json
+import os
 import sys
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -589,16 +593,181 @@ def test_a_second_convert_reads_the_first_ones_int4_weights_and_trains_nothing(
         torch.testing.assert_close(int4_again[n].bias, b, rtol=0, atol=0)
 
 
-def test_a_cache_another_convert_wrote_first_is_kept(script, tmp_path):
-    folder = tmp_path / "cache" / "key"
-    grid = {"w": (np.zeros((2, 32), np.int8), np.ones((2, 1), np.float32))}
-    script["write_int4_cache"](str(folder), grid, {}, {"qat": {"first": True}})
-    other = {"w": (np.ones((2, 32), np.int8), np.ones((2, 1), np.float32))}
-    script["write_int4_cache"](str(folder), other, {}, {"qat": {"first": False}})
-    grids, biases, found = script["read_int4_cache"](str(folder))
+def _layer(rows: int = 2, cols: int = 32, bias: bool = False) -> Any:
+    return SimpleNamespace(
+        weight=np.zeros((rows, cols), np.float32), bias=np.zeros(rows, np.float32) if bias else None
+    )
+
+
+def _entry(codes: int) -> dict[str, Any]:
+    return {"w": (np.full((2, 32), codes, np.int8), np.ones((2, 1), np.float32))}
+
+
+def test_a_cache_another_convert_wrote_first_is_kept_and_given_back(script, tmp_path):
+    folder = str(tmp_path / "cache" / "key")
+    int4 = {"w": _layer()}
+    assert script["write_int4_cache"](folder, _entry(0), {}, {"qat": {"first": True}}, int4) is None
+    grids, biases, found = script["write_int4_cache"](
+        folder, _entry(1), {}, {"qat": {"first": False}}, int4
+    )
+    # The one written second is given the first one's entry, the one that stays.
     assert found == {"qat": {"first": True}} and biases == {}
-    np.testing.assert_array_equal(grids["w"][0], grid["w"][0])
-    assert [p.name for p in folder.parent.iterdir()] == ["key"]  # no half-written folder left
+    np.testing.assert_array_equal(grids["w"][0], _entry(0)["w"][0])
+    hit, refused = script["read_int4_cache"](folder, int4)
+    assert refused is None and hit[2] == {"qat": {"first": True}}
+    assert [p.name for p in (tmp_path / "cache").iterdir()] == ["key"]  # nothing half-written
+
+
+def test_a_cache_write_that_fails_for_another_reason_says_so(script, tmp_path, monkeypatch):
+    def denied(src: Any, dst: Any) -> None:
+        raise PermissionError(errno.EACCES, "denied", dst)
+
+    monkeypatch.setattr(os, "rename", denied)
+    with pytest.raises(PermissionError):
+        script["write_int4_cache"](
+            str(tmp_path / "cache" / "key"), _entry(0), {}, {}, {"w": _layer()}
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (lambda grids, biases: grids.pop("w"), "its weights are not this model's"),
+        (lambda grids, biases: biases.clear(), "its biases are not this model's"),
+        (
+            lambda grids, biases: grids.update(w=(np.zeros((2, 64), np.int8), grids["w"][1])),
+            "w's integers are int8 (2, 64), not int8 (2, 32)",
+        ),
+        (
+            lambda grids, biases: grids.update(w=(grids["w"][0], np.ones((2, 2), np.float32))),
+            "w's scales are (2, 2), not (2, 1)",
+        ),
+        (
+            lambda grids, biases: grids.update(w=(np.full((2, 32), 8, np.int8), grids["w"][1])),
+            "w's integers leave -8..7",
+        ),
+        (
+            lambda grids, biases: grids.update(
+                w=(grids["w"][0], np.full((2, 1), np.nan, np.float32))
+            ),
+            "w has a scale that is not positive and finite",
+        ),
+        (lambda grids, biases: biases.update(w=np.full(2, np.inf, np.float32)), "w's bias is not"),
+        (lambda grids, biases: biases.update(w=np.zeros(3, np.float32)), "w's bias is not"),
+    ],
+)
+def test_a_cache_entry_that_is_not_this_models_weights_is_not_used(script, tmp_path, change, said):
+    grids, biases = _entry(0), {"w": np.zeros(2, np.float32)}
+    meta = {"schema": script["INT4_CACHE_SCHEMA"], "key": "key"}
+    folder, int4 = str(tmp_path / "key"), {"w": _layer(bias=True)}
+    assert script["check_int4_entry"](folder, int4, grids, biases, meta) is None
+    change(grids, biases)
+    assert said in script["check_int4_entry"](folder, int4, grids, biases, meta)
+
+
+def _edit_json(path: Path, **kw: Any) -> None:
+    path.write_text(json.dumps({**json.loads(path.read_text()), **kw}))
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (lambda f: _edit_json(f / "int4.json", key="other"), "written under the key 'other'"),
+        (lambda f: _edit_json(f / "int4.json", schema=None), "its layout is None"),
+        (
+            lambda f: (f / "int4.npz").write_bytes((f / "int4.npz").read_bytes()[:100]),
+            "its arrays are not the ones it recorded",
+        ),
+        (lambda f: (f / "int4.json").write_text("{"), "JSONDecodeError"),
+        (lambda f: (f / "int4.npz").unlink(), "FileNotFoundError"),
+    ],
+)
+def test_a_cache_entry_that_cannot_be_read_is_trained_again_and_replaced(
+    script, core, tmp_path, spoil, said
+):
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[2, 1e-3]],
+        "check_every": 1,
+        "min_gain": 0.0,
+        "fit": clips[:8],
+        "choose": clips[8:],
+        "qat": QAT,
+    }
+    cache = tmp_path / "cache" / "key"
+
+    def run():
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        return script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, str(cache),
+        )  # fmt: skip
+
+    _, int4, grids, _ = run()
+    spoil(cache)
+    _, int4, again, found = run()
+    assert found["cache"]["written"] == str(cache) and said in found["cache"]["refused"]
+    hit, refused = script["read_int4_cache"](str(cache), int4)
+    assert refused is None and sorted(hit[0]) == sorted(grids)
+    assert sorted(p.name for p in cache.parent.iterdir()) == ["key"]
+
+
+def test_a_convert_that_lost_the_race_exports_the_entry_that_won(script, core, tmp_path):
+    clips = _clips(tmp_path, 10)
+    tuning = {
+        **stt_litert.TUNING,
+        "min_fit_rows": 4,
+        "min_choose_rows": 2,
+        "batch": 4,
+        "phases": [[2, 1e-3]],
+        "check_every": 1,
+        "min_gain": 0.0,
+        "fit": clips[:8],
+        "choose": clips[8:],
+        "qat": QAT,
+    }
+    cache = str(tmp_path / "cache" / "key")
+
+    def run():
+        torch.manual_seed(0)
+        enc, dec, _, _, _ = _whisper(script)
+        return script["tuned_grids"](
+            torch, core, enc, dec, SimpleProcessor(), _Tokenizer(), clips[:8], tuning, "sw",
+            lambda key, report: None, cache,
+        )  # fmt: skip
+
+    _, first_int4, first, _ = run()
+    biases = {n: m.bias.detach().clone() for n, m in first_int4.items() if m.bias is not None}
+    # The second convert looked before the first one wrote, and trains other weights.
+    read, tune = script["read_int4_cache"], script["tune_int4"]
+    calls: list[int] = []
+
+    def first_misses(*args: Any) -> Any:
+        calls.append(1)
+        return (None, None) if len(calls) == 1 else read(*args)
+
+    script["read_int4_cache"] = first_misses
+
+    def other(*args: Any, **kwargs: Any) -> Any:
+        grids, report = tune(*args, **kwargs)
+        return {n: (-q, s) for n, (q, s) in grids.items()}, report
+
+    script["tune_int4"] = other
+    try:
+        _, int4, grids, found = run()
+    finally:
+        script["read_int4_cache"], script["tune_int4"] = read, tune
+    assert found["cache"] == {"read": cache}
+    for n, (q, s) in first.items():
+        np.testing.assert_array_equal(grids[n][0], q)
+        np.testing.assert_array_equal(grids[n][1], s)
+    for n, b in biases.items():
+        torch.testing.assert_close(int4[n].bias, b, rtol=0, atol=0)
 
 
 def _no_int4(torch, core, w):
