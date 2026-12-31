@@ -9,6 +9,7 @@ Newest first. Full notes for each release are on
 - A block-32 int4 recipe GPTQ cannot compute fails, where it was exported rounded to nearest.
 - `convert litertlm` refuses `int4` or `int4-tuned` together with `dynamic_wi4b32_afp32` in one run, before GPTQ; convert them separately.
 - `int4-tuned` trains against the int8 table and output projection the file stores, on ONNX against the builder's 8-bit lm_head, which the CPU folder is then checked to hold.
+- Run `tune`, an int4 `convert` whose calibration rows carry pictures, and `verify` again on a split whose pictures carry an EXIF Orientation other than 1: all three now turn such a picture upright as LiteRT-LM does, where they read it as stored, and `verify` hands an ONNX folder an upright copy, as an onnxruntime-genai app should before `og.Images.open` (#265).
 - Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite` (#264).
 - `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file (#264).
 - Convert a Whisper's int4 again: every linear layer is int4 in blocks of 32, the embedding table and output projection one int8 per-channel tensor, the convolutions, position tables, norms and biases float, in `.litertlm`, `.tflite` and ONNX alike (#264).

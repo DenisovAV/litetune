@@ -102,6 +102,7 @@ from litetune.embedding_tokenizer import TokenizerFileError, write_uncut
 from litetune.events import EventStream
 from litetune.exits import read_returncode
 from litetune.owned import OWNED, output_root
+from litetune.picture_orientation import UPRIGHT_SOURCE
 from litetune.prepare import (
     PrepareError,
     Row,
@@ -755,7 +756,9 @@ _ENCODER_TRAIN_SCRIPT = derive_script(
 # script and `embedding_verify.IMAGE_REFERENCE_SCRIPT`, so the reference embeds
 # what tune trained on. Each function is given the modules it uses: the tests run
 # them here with numpy and Pillow, and none of them needs torch to be imported.
-IMAGE_INPUT_SOURCE = r'''
+IMAGE_INPUT_SOURCE = (
+    UPRIGHT_SOURCE
+    + r'''
 
 def strict_pillow(Image):
     """Past Pillow's pixel limit a picture is refused, not decoded with a warning."""
@@ -765,11 +768,12 @@ def strict_pillow(Image):
 
 
 def picture_of(Image, ImageOps, data, flipped):
-    """The RGB picture the bytes `data` hold, mirrored left to right when `flipped`."""
+    """The RGB picture the bytes `data` hold, turned upright by its EXIF Orientation as
+    LiteRT-LM's embedding engine turns it (`upright`), mirrored left to right when `flipped`."""
     import io
 
     with Image.open(io.BytesIO(data)) as image:
-        picture = image.convert("RGB")
+        picture = upright(image, data).convert("RGB")
     return ImageOps.mirror(picture) if flipped else picture
 
 
@@ -812,6 +816,7 @@ def masked_mean(hidden, mask):
     weights = (mask != 0)[..., None] * 1.0
     return (hidden * weights).sum(1) / weights.sum(1)
 '''
+)
 
 
 # The image recipe's script, kept beside the checkpoint as the text one is. Its
