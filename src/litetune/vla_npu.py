@@ -268,6 +268,7 @@ def run_vla_npu(
                 )
             )
         result.plan = planned
+        planned.build = request.auto_provision
     # Before the environment, whose first use downloads the SDK; the export asks again.
     _, refused = resolve_policy(Path(request.model), vla_litert.COMMAND, vla_litert.RESERVED)
     if refused:

@@ -271,8 +271,11 @@ def probe_runtime(docker: Docker) -> Runtime | str:
         return f"docker did not answer within {PROBE_TIMEOUT_S}s"
     except OSError as exc:
         return f"docker could not be started: {exc}"
-    endpoint = (os.environ.get("DOCKER_HOST") or context.stdout or "").strip()
-    if context.returncode != 0 and not os.environ.get("DOCKER_HOST"):
+    # The endpoint the docker command itself resolved, whichever of DOCKER_HOST, DOCKER_CONTEXT
+    # and the current context it went by (docker 29.9.1: DOCKER_HOST first, as the `default`
+    # context), never one read here: litetune runs that same command for every step.
+    endpoint = (context.stdout or "").strip()
+    if context.returncode != 0 or not endpoint:
         return f"docker context inspect failed: {_tail(context, 300)}"
     if not _local(endpoint):
         return (
@@ -402,6 +405,9 @@ class Plan:
     inside: dict[str, Any] = field(default_factory=dict)
     workarounds: list[str] = field(default_factory=list)
     preload: str | None = None
+    # Whether a step may build the image (`ensure_image`): a stage without auto-provisioning
+    # sets it off before its first docker call, the folder probes included.
+    build: bool = True
     # The folder of `work_roots` docker shares, once a step asked (`work_root`), and which it is.
     work: Path | None = None
     work_folder: str | None = None
@@ -508,11 +514,12 @@ class Plan:
 
     # -- docker calls -------------------------------------------------------------------------
 
-    def ensure_image(self, events: Any = None, build: bool = True) -> str:
-        """The image, built if this Docker does not have it (`build`; without it, a
-        `ContainerError` that it is not there)."""
+    def ensure_image(self, events: Any = None, build: bool | None = None) -> str:
+        """The image, built if this Docker does not have it (`build`, else the plan's; without
+        it, a `ContainerError` that it is not there)."""
         if self.image is not None:
             return self.image
+        build = self.build if build is None else build and self.build
         tag = image_tag(self.text, self.arch)
         inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag]
         found = self.docker.short(inspect, PROBE_TIMEOUT_S)

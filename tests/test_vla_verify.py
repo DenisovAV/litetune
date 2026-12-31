@@ -3676,7 +3676,9 @@ def _smoke(reference_finishes: bool = True, candidate_finishes: bool = True):
     )
 
 
-def _in_container(tmp_path: Path, monkeypatch, handler, **overrides: Any):
+def _in_container(
+    tmp_path: Path, monkeypatch, handler, tree_root: Path | None = None, **overrides: Any
+):
     from test_container import FakeDocker
 
     monkeypatch.setenv("LITETUNE_CACHE_DIR", str(tmp_path / "cache"))
@@ -3696,7 +3698,7 @@ def _in_container(tmp_path: Path, monkeypatch, handler, **overrides: Any):
 
     fake.entry = entry
     fields = {"sim_env": None, "platform": "darwin", "docker": fake.docker, **overrides}
-    tree = make_tree(tmp_path)
+    tree = make_tree(tree_root or tmp_path)
     return request(tree, ok_offline(), **fields), inside, mounts, fake
 
 
@@ -3876,6 +3878,63 @@ def test_no_shared_work_folder_is_a_harness_failure_before_provisioning(tmp_path
     closed = result.manifest["closed_loop"]
     assert result.status is Status.FAILED_HARNESS and "LITETUNE_CACHE_DIR" in closed["reason"]
     assert not [c for c in fake.containers.values() if "provision" in c["command"]]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_a_policy_in_the_hub_cache_mounts_its_repository_and_nothing_else_of_it(
+    tmp_path, monkeypatch
+):
+    repo = tmp_path / "hub" / "models--lerobot--smolvla_libero"
+    other = tmp_path / "hub" / "models--someone--private"
+    (other / "blobs").mkdir(parents=True)
+    (other / "blobs" / "secret").write_text("private weights")
+    req, _, mounts, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), tree_root=repo / "snapshots" / "rev"
+    )
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke"
+    every = {f for c in fake.containers.values() for f, _ in c["mounts"]}
+    assert str(repo) in every
+    assert not any(f.startswith(str(other)) or f == str(tmp_path / "hub") for f in every)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_without_auto_provisioning_an_environment_already_built_is_used(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), auto_provision=False
+    )
+    from litetune import container as containers_module
+
+    tag = containers_module.image_tag(
+        containers_module.dockerfile(containers_module.envs.VLA_SIM.system_requirements, False),
+        "arm64",
+    )
+    fake.images[tag] = "sha256:there"
+    result = run_vla_verify(req)
+    assert result.manifest["closed_loop"]["status"] == "smoke", result.manifest["closed_loop"]
+    asked = [c["command"] for c in fake.containers.values() if "provision" in c["command"]]
+    assert asked and all("--check" in c for c in asked), "only asked, never built"
+    assert not [c for c in fake.calls if c[1] == "build"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stand-in docker runs its probe in sh",
+)
+def test_without_auto_provisioning_a_missing_image_is_named_and_never_built(tmp_path, monkeypatch):
+    req, _, _, fake = _in_container(
+        tmp_path, monkeypatch, sim_handler(*_smoke()), auto_provision=False
+    )
+    result = run_vla_verify(req)
+    assert result.status is Status.FAILED_HARNESS
+    assert "is not built" in result.manifest["closed_loop"]["reason"]
+    assert not [c for c in fake.calls if c[1] == "build"]
 
 
 def test_the_smoke_protocol_counts_its_own_episodes():

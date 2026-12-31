@@ -339,6 +339,7 @@ class SimInContainer:
     ) -> None:
         self.plan, self.reads, self.writes, self.auto = plan, list(reads), list(writes), auto
         self._ready = False
+        self._detail: str | None = None
 
     @property
     def name(self) -> str:
@@ -354,10 +355,20 @@ class SimInContainer:
 
     @property
     def unready_detail(self) -> str:
-        return f"is not provisioned in its {self.plan.platform} container"
+        return self._detail or f"is not provisioned in its {self.plan.platform} container"
 
     def refusal(self) -> str | None:
         return None
+
+    def check(self, events: Any = None) -> None:
+        """Without auto-provisioning: whether the environment is already in its volume, asked
+        inside (`provision --check`), and nothing built."""
+        try:
+            self.plan.provision(events=events, build=False)
+        except containers.ContainerError as exc:
+            self._detail = str(exc)
+            return
+        self._ready = True
 
     def provision(self, events: Any = None, force: bool = False) -> Path:
         self.plan.provision(events=events, build=self.auto)
@@ -4361,6 +4372,9 @@ def _ensure(env: StageEnvLike, request: VlaVerifyRequest, events: EventStream) -
         except (RuntimeError, OSError, ValueError) as exc:
             logger.exception("could not provision environment %r", env.name)
             return f"environment {env.name!r} unavailable: {type(exc).__name__}: {exc}"
+    elif isinstance(env, SimInContainer):
+        # Its readiness is inside the container, asked without building anything.
+        env.check(events)
     if not env.ready:
         return f"environment {env.name!r} {env.unready_detail}"
     return None
@@ -5061,11 +5075,19 @@ def _closed_loop(
         # system's temporary folder on macOS is not), beside and not holding litetune's
         # environments. Each run mounts its own (below). The reference cache stays the host's;
         # the hub cache is only read, where a policy is a snapshot in it.
-        reads = sorted({policy, model}, key=str)
+        # A snapshot's files are links into its repository's blobs (`../../blobs/...`): a
+        # policy in the hub cache is read as its repository's folder, and nothing else of the
+        # cache is.
         hub = Path(_os.path.abspath(hub_cache()))
-        if any(p.is_relative_to(hub) for p in reads):
-            # A snapshot's files are links into the cache's blobs: the cache is read too.
-            reads = [hub, *(p for p in reads if not p.is_relative_to(hub))]
+        reads = sorted(
+            {
+                hub / p.relative_to(hub).parts[0] if p.is_relative_to(hub) and p != hub else p
+                for p in (policy, model)
+            },
+            key=str,
+        )
+        # Before any docker call: without auto-provisioning nothing builds the image.
+        plan.build = request.auto_provision
         try:
             # Before the environment, the long half: a folder docker cannot see is named now.
             work_root = plan.work_root(events)

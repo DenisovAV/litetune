@@ -3478,7 +3478,8 @@ class StageEnv:
         # pip names the index it consulted, and a credential in that URL would
         # otherwise reach the report verbatim. Redacted whole, then cut: a cut
         # first could leave half a URL the pattern no longer recognises.
-        stderr = redact_text(stderr or "")
+        # Masked as a missing file's message is (`_masked`): pip -v puts a build's output here.
+        stderr = _masked(stderr or "")
         missing = _NO_DISTRIBUTION.search(stderr)
         package = missing.group(1) if missing else None
         detail = (

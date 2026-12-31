@@ -46,6 +46,8 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.unshared: set[str] = set()
         self.create_fails: str | None = None
+        self.context_wins = False
+        self.context_fails = False
         # Folders Docker Desktop refuses at create: "Mounts denied".
         self.denied: set[str] = set()
         self.probe_hangs = False
@@ -62,7 +64,13 @@ class FakeDocker:
         self.calls.append(argv)
         verb = argv[1]
         if verb == "context":
-            return _done(argv, 0, self.endpoint + "\n")
+            # As docker 29.9.1 answers: DOCKER_HOST, where set, is the `default` context's
+            # endpoint and the one in use; `context_wins` stands for a client that goes by
+            # DOCKER_CONTEXT first.
+            if self.context_fails:
+                return _done(argv, 1, err="context not found")
+            host = os.environ.get("DOCKER_HOST")
+            return _done(argv, 0, (self.endpoint if self.context_wins or not host else host) + "\n")
         if verb == "info":
             machine = "aarch64" if self.arch == "arm64" else "x86_64"
             return _done(argv, 0, f"29.5.2|{machine}|6|{16 << 30}|linux\n")
@@ -191,6 +199,33 @@ def test_a_remote_docker_is_refused(fake, endpoint):
 def test_docker_host_outranks_the_context(fake, monkeypatch):
     monkeypatch.setenv("DOCKER_HOST", "tcp://far:2375")
     assert "not a local socket" in str(container.probe_runtime(fake.docker))
+
+
+def test_the_endpoint_is_the_one_docker_resolved_not_docker_host(fake, monkeypatch):
+    """A client that goes by DOCKER_CONTEXT first talks to the context's daemon whatever
+    DOCKER_HOST says: the endpoint checked is the one `docker context inspect` resolved."""
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/local.sock")
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    fake.context_wins, fake.endpoint = True, "ssh://builder"
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "ssh://builder" in said and "not a local socket" in said
+
+
+def test_a_context_docker_cannot_inspect_is_no_runtime_even_with_docker_host(fake, monkeypatch):
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/local.sock")
+    fake.context_fails = True
+    said = container.probe_runtime(fake.docker)
+    assert isinstance(said, str) and "context inspect failed" in said
+
+
+def test_a_plan_that_may_not_build_never_builds_not_even_for_a_folder_probe(fake, tmp_path):
+    plan = _plan(fake)
+    plan.build = False
+    folder = tmp_path / "out"
+    folder.mkdir()
+    with pytest.raises(ContainerError, match="is not built"):
+        plan.mounts([], [folder])
+    assert not [c for c in fake.calls if c[1] == "build"]
 
 
 def test_the_record_names_the_socket_kind_not_its_path(fake):
