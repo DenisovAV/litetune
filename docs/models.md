@@ -365,6 +365,11 @@ and its LiteRT and ONNX int8 run in LIBERO's four suites on a Linux CPU ([MEASUR
 
 ## Pictures
 
+A photo that carries an EXIF Orientation is read upright. LiteRT-LM turns it before it
+resizes it, and `tune`, an int4 `convert` and `verify` turn it the same way. onnxruntime-genai
+opens a picture as it is stored, so an app that runs a `convert onnx` folder turns such a
+photo upright before `og.Images.open`, as `verify` does.
+
 ### Gemma 4 and Nemotron 3.5 Bolt tuned on pictures
 
 `google/gemma-4-E2B-it`, `google/gemma-4-E4B-it` and `google/gemma-4-31B-it`, and
@@ -468,7 +473,8 @@ id as `--base-model` and `--model`. What differs is the model's:
   vision graphs, and refused when either differs.
 - **convert onnx** builds the folder with onnxruntime-genai's builder, which writes a
   vision model, an embeddings model and the decoder, and sets its processor to resize
-  every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)).
+  every picture straight to 512 x 512 ([the note](notes/vlm-pictures.md#onnx)). Turn a photo
+  upright by its EXIF Orientation before `og.Images.open` ([Pictures](#pictures)).
 - **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
   `--recipe int4-tuned` tunes on the same rows ([the note](notes/vlm-pictures.md#int4-tuned));
   the vision graphs are quantized by the exporter ([the note](notes/vlm-pictures.md#int4-on-litert)).
@@ -502,6 +508,7 @@ commands, with its id as `--base-model` and `--model`. What differs is the model
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`: a
   vision model, an embeddings model and the builder's decoder, with a processor
   that resizes every picture to 512 x 512 ([the note](notes/vlm-pictures.md#onnx-litetunes-own-layout)).
+  Turn a photo upright by its EXIF Orientation before `og.Images.open` ([Pictures](#pictures)).
   The vision model's attention is onnxruntime's MultiHeadAttention; a folder whose attention
   came out as Softmax is refused, and a folder converted before 0.13.3 has to be converted again
   for it.
@@ -537,7 +544,8 @@ id as `--base-model` and `--model`. What differs is the model's:
 - **convert onnx** builds a folder in litetune's own layout, typed `lfm2_vl`, with a
   processor that resizes every picture to 448 x 448
   ([the note](notes/vlm-pictures.md#onnx-the-same-layout-at-448-x-448)). Its vision
-  model's attention is onnxruntime's MultiHeadAttention, as for SmolVLM2-500M.
+  model's attention is onnxruntime's MultiHeadAttention, as for SmolVLM2-500M. Turn a photo
+  upright by its EXIF Orientation before `og.Images.open` ([Pictures](#pictures)).
 - **`--recipe int4`** runs GPTQ on the training rows with their pictures, and
   `--recipe int4-tuned` tunes on the same rows, as for LFM2.5-VL-450M; the vision graphs
   are quantized by the exporter.

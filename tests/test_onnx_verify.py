@@ -303,6 +303,11 @@ def runs(monkeypatch, tmp_path, shim) -> list[list[str]]:
     buildable_here(monkeypatch)
     calls: list[list[str]] = []
     log = tmp_path / "og.log"
+    no_pillow = tmp_path / "no-pillow"
+    (no_pillow / "PIL").mkdir(parents=True)
+    (no_pillow / "PIL" / "__init__.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'PIL'\")\n", encoding="utf-8"
+    )
 
     def provision(self, events=None, force: bool = False) -> Path:
         mark_provisioned(self)
@@ -311,12 +316,15 @@ def runs(monkeypatch, tmp_path, shim) -> list[list[str]]:
     def run(self, args, timeout: int = 3600, env=None) -> subprocess.CompletedProcess:
         calls.append([self.name, *args])
         assert args[0] == "python", args
+        # This interpreter has Pillow; an environment that pins none must not seem to.
+        pillow = any(r.startswith("pillow==") for r in self.requirements)
+        path = str(shim) if pillow else os.pathsep.join([str(no_pillow), str(shim)])
         return subprocess.run(
             [sys.executable, *args[1:]],
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "PYTHONPATH": str(shim), "FAKE_OG_LOG": str(log)},
+            env={**os.environ, "PYTHONPATH": path, "FAKE_OG_LOG": str(log)},
             check=False,
         )
 
@@ -2278,6 +2286,10 @@ def _exif_pictures(tmp_path: Path, orientations: list[int | None]) -> list[dict[
     return out
 
 
+def _scripts(runs) -> list[tuple[str, str]]:
+    return [(c[0], Path(c[2]).name) for c in runs]
+
+
 def test_a_picture_its_exif_turns_is_opened_as_an_upright_copy(runs, tmp_path):
     """onnxruntime-genai does not turn a picture by its EXIF Orientation, and the reference
     does: the candidate opens an upright copy of a turned picture, and the split's own file
@@ -2289,32 +2301,137 @@ def test_a_picture_its_exif_turns_is_opened_as_an_upright_copy(runs, tmp_path):
     opened = [c["paths"] for c in _calls(tmp_path) if c["call"] == "Images.open"]
     assert [len(paths) for paths in opened] == [1] * 4
     assert [opened[1], opened[2]] == [[pictures[1]["path"]], [pictures[2]["path"]]]
+    # The copies: under litetune's cache folder, in a folder of this run's that went with it.
+    root = envs.litetune_cache_root() / onnx_verify.UPRIGHT_COPIES
     for index in (0, 3):
         copy = Path(opened[index][0])
-        assert copy.name == f"{index}.png" and copy.parent.name == "upright"
-        assert str(copy) != pictures[index]["path"]
-    # Read in the reference's environment, where Pillow is, before the candidate generates.
-    scripts = [(c[0], Path(c[2]).name) for c in runs]
-    assert scripts.index(("train", onnx_verify.UPRIGHT_SCRIPT_NAME)) < scripts.index(
+        assert copy.name == f"{index}.png" and copy.parent.parent == root
+        assert not copy.parent.exists()
+    assert not root.exists()
+    # Written in the environment that has Pillow, the reference's for rows with a picture,
+    # not the one that decodes the ids, and before the candidate generates.
+    scripts = _scripts(runs)
+    assert ("train", onnx_verify.UPRIGHT_SCRIPT_NAME) not in scripts
+    assert scripts.index(("train-vision", onnx_verify.UPRIGHT_SCRIPT_NAME)) < scripts.index(
         ("onnx-runtime", onnx_verify.SCRIPT_NAME)
     )
+    assert ("train", onnx_verify.DECODE_SCRIPT_NAME) in scripts
+    described = backend.describe()
+    assert described["pictures_given_upright"] == [0, 3]
+    assert described["upright_copies_environment"] == "train-vision"
+
+
+def test_the_fake_environments_have_pillow_only_where_the_real_ones_pin_it(runs, tmp_path):
+    """What hid a run of the upright script in `envs.TRAIN`: every script ran under this
+    interpreter, which has Pillow. `runs` now takes it away where the environment pins none."""
+    script = tmp_path / "pil.py"
+    script.write_text("import PIL.Image", encoding="utf-8")
+    without = envs.TRAIN.run(["python", str(script)])
+    assert without.returncode != 0 and "ModuleNotFoundError" in without.stderr
+    assert envs.TRAIN_VISION.run(["python", str(script)]).returncode == 0
+    assert envs.ONNX_RUNTIME.run(["python", str(script)]).returncode != 0
+
+
+def test_the_upright_copies_are_written_in_the_backends_picture_environment(runs, tmp_path):
+    here = replace(envs.TRAIN_VISION, name="pictures-here")
+    backend = replace(
+        _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6])), picture_env=here
+    )
+    out = backend.generate(["a"])
+    assert out[0].harness_error is None, out
+    assert [
+        name for name, script in _scripts(runs) if script == onnx_verify.UPRIGHT_SCRIPT_NAME
+    ] == ["pictures-here"]
+
+
+def test_verify_gives_the_candidate_the_references_environment_for_its_copies(
+    tmp_path, monkeypatch
+):
+    other = replace(envs.TRAIN_VISION, name="the-picture-reference")
+    monkeypatch.setattr(envs, "TRAIN_VISION", other)
+    request = _request(tmp_path, model=_vl_folder(tmp_path), reference=_vl_reference(tmp_path))
+    pictures = verify_module.PictureInputs(
+        images=tuple(_pictures(tmp_path)),
+        template="the template",
+        vision_tokens=256,
+        template_sha256="a" * 64,
+    )
+    pair = verify_module.build_backends(request, None, pictures)
+    assert isinstance(pair.candidate, onnx_verify.OnnxTextBackend)
+    assert pair.reference.env is other and pair.candidate.picture_env is other
+    assert pair.candidate.decode_env is envs.TRAIN
+
+
+def test_the_picture_environment_is_made_ready_before_rows_with_a_picture_run(
+    runs, monkeypatch, tmp_path
+):
+    real = envs.StageEnv.provision
+    asked: list[str] = []
+
+    def provision(self, events=None, force: bool = False) -> Path:
+        asked.append(self.name)
+        if self.name == "train-vision":
+            raise RuntimeError("no network")
+        return real(self, events=events, force=force)
+
+    monkeypatch.setattr(envs.StageEnv, "provision", provision)
+    backend = _picture_backend(_vl_folder(tmp_path), _exif_pictures(tmp_path, [6]))
+    out = backend.generate(["a"])
+    assert out[0].harness_error is not None and "'train-vision' unavailable" in out[0].harness_error
+    assert runs == []
+    # Rows without a picture ask for no such environment.
+    asked.clear()
+    gens, _ = _generate(_folder(tmp_path / "text"), ["hi"])
+    assert gens[0].harness_error is None and "train-vision" not in asked
 
 
 def test_rows_without_a_picture_do_not_run_the_upright_step(runs, tmp_path):
     _generate(_folder(tmp_path), ["hi"])
-    assert onnx_verify.UPRIGHT_SCRIPT_NAME not in [Path(c[2]).name for c in runs]
+    assert onnx_verify.UPRIGHT_SCRIPT_NAME not in [script for _, script in _scripts(runs)]
+    assert "train-vision" not in _which(runs)
 
 
-@pytest.mark.parametrize("failure", ["timeout", "no report", "a wrong report"])
+def test_the_upright_step_gets_a_prompts_budget_for_each_still_picture(runs, monkeypatch, tmp_path):
+    timeouts = _timed_runs(runs, monkeypatch, [False])
+    pictures = _exif_pictures(tmp_path, [6, None, 3])
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    backend.generate(["a", "b", "c"])
+    assert [t for s, t in timeouts if s == onnx_verify.UPRIGHT_SCRIPT_NAME] == [
+        3 * backend.timeout_s
+    ]
+    # A video's entry is not a still picture and adds nothing; there is always one budget.
+    counted: list[int] = []
+
+    def run(self, args, timeout: int = 3600, env=None):
+        counted.append(timeout)
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    monkeypatch.setattr(envs.StageEnv, "run", run)
+    video = {"path": "v", "sha256": "0" * 64, "kind": "video"}
+    with onnx_verify.upright_folder() as folder:
+        backend._upright(tmp_path, folder, [video, pictures[0], video])
+        backend._upright(tmp_path, folder, [video])
+    assert counted == [backend.timeout_s, backend.timeout_s]
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "no report", "a wrong index", "twice", "a wrong entry", "one mapping"]
+)
 def test_pictures_whose_orientation_was_not_read_are_not_generated(
     runs, monkeypatch, tmp_path, failure
 ):
     real = envs.StageEnv.run
+    reports = {
+        "a wrong index": {"turned": {"7": {"path": "x", "sha256": "y"}}, "failed": {}},
+        "twice": {"turned": {"0": {"path": "x", "sha256": "y"}}, "failed": {"0": "why"}},
+        "a wrong entry": {"turned": {"0": {"path": "x"}}, "failed": {}},
+        "one mapping": {"0": {"path": "x", "sha256": "y"}},
+    }
     if failure == "no report":
         monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", "raise SystemExit('no pillow here')")
-    elif failure == "a wrong report":
+    elif failure in reports:
         wrong = "import json, sys\nspec = json.load(open(sys.argv[1]))\n"
-        wrong += "open(spec['out'], 'w').write(json.dumps({'7': {'path': 'x', 'sha256': 'y'}}))"
+        wrong += f"open(spec['out'], 'w').write(json.dumps({reports[failure]!r}))"
         monkeypatch.setattr(onnx_verify, "UPRIGHT_SCRIPT", wrong)
 
     def run(self, args, timeout: int = 3600, env=None):
@@ -2328,10 +2445,34 @@ def test_pictures_whose_orientation_was_not_read_are_not_generated(
     said = {
         "timeout": "EXIF orientations were not read: TimeoutExpired",
         "no report": "upright-pictures script exited 1: no pillow here",
-        "a wrong report": "report names '7' wrongly",
+        "a wrong index": "report names '7' wrongly",
+        "twice": "report names '0' wrongly",
+        "a wrong entry": "report names '0' wrongly",
+        "one mapping": "report is not its two mappings",
     }[failure]
     assert all(g.harness_error is not None and said in g.harness_error for g in out), out
     assert "onnx-runtime" not in _which(runs)
+    assert not (envs.litetune_cache_root() / onnx_verify.UPRIGHT_COPIES).exists()
+
+
+def test_a_turned_picture_whose_copy_was_not_written_is_that_rows_error(runs, tmp_path):
+    """Never the stored pixels in the copy's place: the reference read the picture upright."""
+    pictures = _exif_pictures(tmp_path, [6, None, 3])
+    # A PNG that carries Orientation 6 and whose pixels Pillow cannot decode.
+    broken = Path(pictures[0]["path"])
+    data = broken.read_bytes()
+    cut = data[: data.index(b"IDAT") + 8] + b"\x00" * 8
+    broken.write_bytes(cut)
+    pictures[0]["sha256"] = hashlib.sha256(cut).hexdigest()
+    backend = _picture_backend(_vl_folder(tmp_path), pictures)
+    out = backend.generate(["a", "b", "c"])
+    assert out[0].harness_error is not None
+    assert "no upright copy could be written of this picture" in out[0].harness_error
+    assert [g.harness_error for g in out[1:]] == [None, None]
+    opened = [c["paths"][0] for c in _calls(tmp_path) if c["call"] == "Images.open"]
+    assert len(opened) == 2 and opened[0] == pictures[1]["path"]
+    assert backend.describe()["pictures_given_upright"] == [2]
+    assert pictures[0]["path"] not in opened and Path(opened[1]).name == "2.png"
 
 
 @pytest.mark.parametrize("change", [None, "the upright script", "its environment"])
@@ -2352,12 +2493,16 @@ def test_kept_ids_of_picture_rows_are_named_by_what_turns_the_pictures(
             onnx_verify, "UPRIGHT_SCRIPT", onnx_verify.UPRIGHT_SCRIPT + "\n# changed\n"
         )
     elif change == "its environment":
-        other = replace(envs.TRAIN, requirements=(*envs.TRAIN.requirements, "extra==1"))
-        backend = replace(backend, decode_env=other)
+        other = replace(envs.TRAIN_VISION, requirements=(*envs.TRAIN_VISION.requirements, "x==1"))
+        backend = replace(backend, picture_env=other)
     backend.generate(["a", "b"])
-    # The copies' paths are each run's own and are not in the name: an unchanged run decodes
-    # the kept ids, and a changed one generates.
-    assert ("onnx-runtime" in _which(runs)) is (change is not None)
+    if change is None:
+        # The copies' paths are each run's own and are not in the name, so the kept ids are
+        # this split's; and they are looked for before any copy is made: only the decode ran.
+        assert _scripts(runs) == [("train", onnx_verify.DECODE_SCRIPT_NAME)]
+        assert backend.describe()["pictures_given_upright"] is None
+    else:
+        assert "onnx-runtime" in _which(runs)
 
 
 def test_kept_ids_of_text_rows_are_not_named_by_the_upright_script(runs, monkeypatch, tmp_path):

@@ -2066,7 +2066,7 @@ def picture_image(data, size=None):
 
     picture = Image.open(io.BytesIO(data))
     picture.load()
-    picture = upright(picture).convert("RGB")
+    picture = upright(picture, data).convert("RGB")
     if size:
         picture = picture.resize((int(size[0]), int(size[1])), Image.BILINEAR)
     return picture

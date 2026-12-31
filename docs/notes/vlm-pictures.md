@@ -179,9 +179,11 @@ check renders the turn with its image part on both sides.
 
 LiteRT-LM turns a picture upright by its EXIF Orientation before it resizes
 it. `tune`, the int4 calibration and `verify`'s reference turn it the same way
-when they decode it. onnxruntime-genai 0.20.0 opens a picture's pixels as
-stored, so `verify` hands it an upright copy of a picture that carries an
-Orientation other than 1.
+when they decode it, reading the tag where LiteRT-LM reads it: a JPEG's EXIF
+segment or a PNG's `eXIf` chunk. onnxruntime-genai 0.20.0 opens a picture's
+pixels as stored, so `verify` hands it an upright copy of a picture that
+carries an Orientation other than 1, and an app does the same before
+`og.Images.open`.
 
 onnxruntime-genai's `clear_providers` clears the decoder's providers alone,
 and the builder gives the vision and embedding models the decoder's. So a

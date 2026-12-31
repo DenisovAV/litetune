@@ -3821,7 +3821,7 @@ def picture_inputs(tok, processor, prompt, picture, template, size=None, script=
         )
     image = Image.open(io.BytesIO(data))
     image.load()
-    image = upright(image).convert("RGB")
+    image = upright(image, data).convert("RGB")
     if size:
         image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
     messages = [{"role": "user", "content": [
@@ -3860,9 +3860,10 @@ def video_inputs(
     content, frames = video_entry_turn(prompt, video)
     pictures = []
     for frame in frames:
-        image = Image.open(io.BytesIO(video_frame_bytes(frame)))
+        data = video_frame_bytes(frame)
+        image = Image.open(io.BytesIO(data))
         image.load()
-        image = upright(image).convert("RGB")
+        image = upright(image, data).convert("RGB")
         if size:
             image = image.resize((int(size[0]), int(size[1])), Image.BILINEAR)
         pictures.append(image)

@@ -773,7 +773,7 @@ def picture_of(Image, ImageOps, data, flipped):
     import io
 
     with Image.open(io.BytesIO(data)) as image:
-        picture = upright(image).convert("RGB")
+        picture = upright(image, data).convert("RGB")
     return ImageOps.mirror(picture) if flipped else picture
 
 
