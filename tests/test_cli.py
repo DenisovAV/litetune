@@ -971,7 +971,8 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
     --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
     policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
-    x86-64 container where Docker runs."""
+    x86-64 container where Docker runs, and --timeout-s' default for a Whisper's whole
+    conversion."""
     fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
@@ -3848,3 +3849,16 @@ def test_tune_method_help_names_quantized_base() -> None:
     method = next(a for a in tune._actions if "--method" in a.option_strings)
     assert method.help is not None
     assert "--quantized-base" in method.help
+
+
+@pytest.mark.parametrize("fmt", ["litertlm", "tflite", "onnx"])
+def test_the_convert_timeout_help_gives_a_whispers_default(fmt, capsys):
+    from litetune import cli as cli_module
+    from litetune import stt_litert, stt_onnx
+
+    assert stt_litert.DEFAULT_TIMEOUT_S == stt_onnx.DEFAULT_TIMEOUT_S
+    assert stt_litert.DEFAULT_TIMEOUT_S == cli_module.WHISPER_TIMEOUT_S
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["convert", fmt, "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Whisper's whole" in text and str(stt_litert.DEFAULT_TIMEOUT_S) in text

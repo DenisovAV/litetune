@@ -1193,6 +1193,11 @@ def _onnx_recipe(value: str) -> str:
     return value
 
 
+# A Whisper's whole convert, `stt_litert.DEFAULT_TIMEOUT_S` and `stt_onnx.DEFAULT_TIMEOUT_S`,
+# written out so the help does not import either (`tests/test_cli.py` ties them).
+WHISPER_TIMEOUT_S = 28800
+
+
 def _add_convert_onnx(formats) -> None:
     convert = formats.add_parser(
         "onnx",
@@ -1201,7 +1206,8 @@ def _add_convert_onnx(formats) -> None:
                 "path of a local checkpoint directory (a Hub id is not downloaded here)",
                 f"seconds each recipe's build may run (default {ONNX_TIMEOUT_S}; a SmolVLA "
                 f"policy's export {VLA_ONNX_TIMEOUT_S}, a GR00T N1.7 policy's "
-                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}). When given, it "
+                f"{GROOT_ONNX_TIMEOUT_S}, a π0.5 policy's {PI05_ONNX_TIMEOUT_S}; a Whisper's "
+                f"whole build, its int4 training included, {WHISPER_TIMEOUT_S}). When given, it "
                 "also bounds int4-tuned's GPTQ step and its tuning, each; without it they have no "
                 "time limit. Provisioning an "
                 f"environment has its own budget, {PROVISION_TIMEOUT_S} s",
@@ -1298,7 +1304,8 @@ def _add_convert(sub) -> None:
         f"run, the export and every SoC's compile (default {NPU_LLM_TIMEOUT_S}). A SmolVLA "
         f"policy's export and its NPU compile: default {VLA_NPU_TIMEOUT_S} each; a GR00T N1.7 "
         f"policy's export: default {GROOT_TIMEOUT_S}; a π0.5 policy's: default "
-        f"{PI05_TIMEOUT_S}. Provisioning an "
+        f"{PI05_TIMEOUT_S}; a Whisper's whole conversion, its int4 training included: default "
+        f"{WHISPER_TIMEOUT_S}. Provisioning an "
         f"environment has its own budget, {PROVISION_TIMEOUT_S} s"
     )
     train_metrics = (
@@ -1569,7 +1576,8 @@ def _add_convert_tflite(formats) -> None:
             _convert_shared(
                 "HF id or path of the checkpoint",
                 "seconds the conversion may run (default: the family's own, as for "
-                "`convert litertlm`)",
+                f"`convert litertlm`; a Whisper's whole conversion, its int4 training included, "
+                f"{WHISPER_TIMEOUT_S})",
                 "do not build the pinned export environment; use it as it is. Without it the "
                 "first run installs the toolchain, which takes minutes and needs the network",
                 "the `metrics.json` a `tune` run wrote. Pass `--base-model` instead if you did "
