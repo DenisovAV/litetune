@@ -60,8 +60,9 @@ class SpeechModels extends StatelessComponent {
   );
 
   static const _how =
-      'word error rate on 400 FLEURS clips in eight languages, and on 485 '
-      'held-out clips after LoRA tuning on FLEURS Swahili';
+      'word error rate on 300 FLEURS clips in six languages and character '
+      'error rate on 400 in eight, and word error rate on 485 held-out clips '
+      'after LoRA tuning on FLEURS Swahili';
 
   /// The paragraph every card shares after the checkpoint's size.
   static const _what =

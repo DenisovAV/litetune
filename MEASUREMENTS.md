@@ -6990,11 +6990,13 @@ NVIDIA A100 under Linux.
 | fp16 ONNX folder, CUDA on an A100 | 17,381,914,077 | 0.9267 | 0.9300 | −0.0033 ±0.0113, 3 of 300 discordant, unresolved |
 | int8 ONNX folder, CPU | 11,344,244,766 | 0.9267 | 0.9333 | −0.0067 ±0.0100, 2 of 300 discordant, unresolved |
 | int4 ONNX folder, CPU | 9,454,292,716 | 0.9267 | 0.9233 | +0.0033 ±0.0113, 3 of 300 discordant, unresolved |
+
 ## Whisper tiny, base and small on FLEURS in eight languages
 
 Measured 2026-12-31 on the CPU of an Apple M5 Pro Mac: the untuned `openai/whisper-tiny` at
 `169d4a43`, `openai/whisper-base` at `e37978b9` and `openai/whisper-small` at `973afd24`, converted
-by `convert litertlm` and `convert onnx` at `f756d7c7` and verified at `e3672a77` (LiteRT on
+by `convert litertlm` and `convert onnx` and verified by `verify` of the change that adds this
+section (LiteRT on
 ai-edge-litert 2.4.1 through `CompiledModel`, ONNX on onnxruntime-genai 0.20.0's CPU provider),
 each against its checkpoint in transformers at float32. The clips are 400 of FLEURS's test split
 (`google/fleurs`), 50 each in English, Spanish, German, French, Italian, Russian, Chinese
@@ -7067,8 +7069,9 @@ is the tuned WER minus the base's, with the same paired interval.
 
 ### The Whisper files
 
-`convert litertlm` wrote one two-signature `model.tflite` per precision, `encode` and `decode`
-as flutter_edge_ai_speech's Whisper profile calls them; `convert onnx` wrote onnxruntime-genai
+At `b5bd5e75` (litetune 0.13.3) `convert litertlm` wrote one bare two-signature `model.tflite`
+per precision, `encode` and `decode` as flutter_edge_ai_speech's Whisper profile calls them, the
+graph `convert tflite` writes now and the `.litertlm` holds; `convert onnx` wrote onnxruntime-genai
 folders for the CPU, CUDA and WebGPU in each precision.
 
 | model | LiteRT fp32 | fp16 | int8 | int4 | convert seconds |
@@ -7081,7 +7084,9 @@ fp16 was fp16 weights with an int8 embedding table (`weight_only_wf16_emb8_afp32
 delegate refused a float16 embedding table. int8 was `dynamic_wi8_afp32`, int8 weights with activations quantized at
 run time. int4 was GPTQ on 128 training clips, int4 weights in blocks of 32 with an int8 embedding
 table; the convert check found every int4 weight in each file (65 in tiny, 97 in base, 193 in
-small) to be the one GPTQ wrote. In tiny the int4 file was larger than the int8 one.
+small) to be the one GPTQ wrote. In tiny the int4 file was larger than the int8 one. These are
+0.13.3's recipes: litetune now keeps the fp16 file's embedding table float32 and trains int4 on
+its grid ([A Whisper](docs/formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)).
 
 | model | ONNX cpu fp32 | cpu fp16 | cpu int8 | cpu int4 | cuda / webgpu int8 | cuda / webgpu int4 |
 |---|---|---|---|---|---|---|
@@ -7093,8 +7098,8 @@ small) to be the one GPTQ wrote. In tiny the int4 file was larger than the int8 
 
 485 held-out clips on the 64-vCPU Linux machine above, each file against the checkpoint it was
 converted from: LiteRT on ai-edge-litert 2.4.1 through `CompiledModel` on the CPU, ONNX on
-onnxruntime-genai 0.20.0's CPU provider. The LiteRT files were fp32, fp16 weights with an int8
-embedding table, int8 (`dynamic_wi8_afp32`) and int4 by GPTQ; the ONNX folders were the builder's
+onnxruntime-genai 0.20.0's CPU provider. The LiteRT files were litetune 0.13.3's: fp32, fp16
+weights with an int8 embedding table, int8 (`dynamic_wi8_afp32`) and int4 by GPTQ; the ONNX folders were the builder's
 `cpu-fp32`, `cpu-fp16`, `cpu-int8` and `cpu-int4`.
 
 | model | file | clips | reference WER | file WER | conversion cost [95 %] | clips transcribed differently | CER cost [95 %] | verdict |

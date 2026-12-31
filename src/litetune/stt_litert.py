@@ -1,5 +1,6 @@
 """`convert litertlm` and `convert tflite` for a Whisper checkpoint: the `.litertlm`
-flutter_edge_ai_speech runs, or the bare `.tflite` inside it.
+flutter_edge_ai_speech is given, whose graph it copies out and runs, or that graph as a bare
+`.tflite`.
 
 `litetune convert litertlm --model T --output-dir C` and `litetune convert tflite --model T
 --output-dir C` land here when `--model` is a Whisper (`stt_dataset.is_stt_model`: a `tune`

@@ -88,7 +88,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "fp16 weights, int8 embedding table",
+            precision: "fp16 weights, int8 embedding table (litetune 0.13.3)",
             float: "0.3720",
             cost: "−0.0019 [−0.0088, +0.0026]",
             verdict: CostVerdict.noise,
@@ -104,7 +104,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "int4, GPTQ",
+            precision: "int4 by GPTQ (litetune 0.13.3)",
             float: "0.3720",
             cost: "+0.0757 [+0.0607, +0.0908]",
             verdict: CostVerdict.loss,
@@ -120,7 +120,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, Mac GPU (Metal)",
-            precision: "fp16 weights, int8 embedding table",
+            precision: "fp16 weights, int8 embedding table (litetune 0.13.3)",
             float: "0.3720",
             cost: "−0.0019 [−0.0088, +0.0026]",
             verdict: CostVerdict.noise,
@@ -136,7 +136,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, Mac GPU (Metal)",
-            precision: "int4, GPTQ",
+            precision: "int4 by GPTQ (litetune 0.13.3)",
             float: "0.3720",
             cost: "+0.0745 [+0.0612, +0.0877]",
             verdict: CostVerdict.loss,
@@ -322,7 +322,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "fp16 weights, int8 embedding table",
+            precision: "fp16 weights, int8 embedding table (litetune 0.13.3)",
             float: "0.3099",
             cost: "+0.0021 [+0.0001, +0.0042]",
             verdict: CostVerdict.loss,
@@ -338,7 +338,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "int4, GPTQ",
+            precision: "int4 by GPTQ (litetune 0.13.3)",
             float: "0.3099",
             cost: "+0.0376 [+0.0215, +0.0562]",
             verdict: CostVerdict.loss,
@@ -492,7 +492,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "fp16 weights, int8 embedding table",
+            precision: "fp16 weights, int8 embedding table (litetune 0.13.3)",
             float: "0.2298",
             cost: "+0.0003 [+0.0000, +0.0007]",
             verdict: CostVerdict.noise,
@@ -508,7 +508,7 @@ const Map<String, ModelIntro> kSpeechIntros = {
           ),
           (
             runtime: "ai-edge-litert 2.4.1, CPU",
-            precision: "int4, GPTQ",
+            precision: "int4 by GPTQ (litetune 0.13.3)",
             float: "0.2298",
             cost: "+0.0073 [+0.0022, +0.0125]",
             verdict: CostVerdict.loss,

@@ -261,7 +261,7 @@ and writes what it says. Its data is speech rows, a WAV clip and its transcript
 - **tune** trains LoRA on the encoder and the decoder, merged into a plain Whisper checkpoint in
   `<output-dir>/model/`, beside `litetune.json` and `tune.json`; `convert` and `verify` take
   `<output-dir>` itself.
-- **convert litertlm** writes the `.litertlm` the app loads, a two-signature LiteRT graph with
+- **convert litertlm** writes the `.litertlm` the app is given, a two-signature LiteRT graph with
   its tokenizer, per precision, fp32, fp16, int8 and int4; **convert tflite** that graph as a
   bare `model.tflite` per precision, the same four; **convert onnx** an onnxruntime-genai folder per provider (CPU, CUDA, WebGPU)
   and precision, the same four ([A Whisper](formats.md#a-whisper-convert-litertlm-convert-tflite-and-convert-onnx)).

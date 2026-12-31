@@ -598,9 +598,10 @@ flags, and that bundle runs.
   the 485 held-out clips was 1.0973 (tiny), 1.1454 (base) and 0.8066 (small), tuned 0.3720,
   0.3099 and 0.2298 ([MEASUREMENTS.md](../MEASUREMENTS.md#speech-to-text-whisper-on-fleurs-swahili)).
   `verify --with-base` reports what tuning gains on your own held-out clips.
-- **int4.** It lost more than noise in every file measured, LiteRT and ONNX, all three sizes:
-  +0.0073 to +0.0757 word error rate on the CPU, the most on tiny. `verify` prints a resolved cost under the status and, without
-  `--max-conversion-cost`, still says `passed`.
+- **int4.** The int4 files litetune 0.13.3 wrote, by GPTQ, lost more than noise in every file
+  measured, LiteRT and ONNX, all three sizes
+  ([MEASUREMENTS.md](../MEASUREMENTS.md#whisper-conversion-cost-on-the-cpu)). `verify` prints a
+  resolved cost under the status and, without `--max-conversion-cost`, still says `passed`.
 - **The LiteRT file decodes without a key-value cache.** It is the app's layout: each step runs
   the decoder over all 128 positions with the app's mask, where the ONNX folders keep a
   key-value cache.
