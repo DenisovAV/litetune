@@ -339,6 +339,7 @@ class SimInContainer:
     ) -> None:
         self.plan, self.reads, self.writes, self.auto = plan, list(reads), list(writes), auto
         self._ready = False
+        self._detail: str | None = None
 
     @property
     def name(self) -> str:
@@ -354,10 +355,20 @@ class SimInContainer:
 
     @property
     def unready_detail(self) -> str:
-        return f"is not provisioned in its {self.plan.platform} container"
+        return self._detail or f"is not provisioned in its {self.plan.platform} container"
 
     def refusal(self) -> str | None:
         return None
+
+    def check(self, events: Any = None) -> None:
+        """Without auto-provisioning: whether the environment is already in its volume, asked
+        inside (`provision --check`), and nothing built."""
+        try:
+            self.plan.provision(events=events, build=False)
+        except containers.ContainerError as exc:
+            self._detail = str(exc)
+            return
+        self._ready = True
 
     def provision(self, events: Any = None, force: bool = False) -> Path:
         self.plan.provision(events=events, build=self.auto)
@@ -2737,6 +2748,8 @@ class ScriptRun:
     refused: bool = False
     # The host's own timeout on the stage run fired: the outer cap, not the script's deadline.
     timed_out: bool = False
+    # Docker did not start the script's container (`ContainerError`): the script never ran.
+    container_failed: bool = False
     # The GPU adapters the runtime said on stderr it selected (`evaluate.adapters_of`).
     adapters: list[dict[str, str]] = field(default_factory=list)
 
@@ -2819,14 +2832,20 @@ def run_script(
     # never followed.
     containers.replace_text(script, source)
     containers.replace_text(spec_path, json.dumps({**spec, "report": str(report)}))
+    # Gone before the run, so a report there afterwards is this run's (`ran_if_reported`).
+    report.unlink(missing_ok=True)
     try:
-        proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        try:
+            proc = env.run(["python", str(script), str(spec_path)], timeout=timeout)
+        except containers.ContainerError as exc:
+            proc = containers.ran_if_reported(exc, report)
     except subprocess.TimeoutExpired:
         run.failure = f"no result after {timeout} s (timeout)"
         run.timed_out = True
         return run
     except containers.ContainerError as exc:
         run.failure = f"the container did not start the script: {exc}"
+        run.container_failed = True
         return run
     except OSError as exc:
         run.failure = f"the script could not be started: {type(exc).__name__}: {exc}"
@@ -4359,8 +4378,13 @@ def _ensure(env: StageEnvLike, request: VlaVerifyRequest, events: EventStream) -
         try:
             env.provision(events=events)
         except (RuntimeError, OSError, ValueError) as exc:
-            logger.exception("could not provision environment %r", env.name)
-            return f"environment {env.name!r} unavailable: {type(exc).__name__}: {exc}"
+            # Masked (`envs._masked`): what a build or docker said may carry a credential.
+            said = envs._masked(f"{type(exc).__name__}: {exc}")
+            logger.warning("could not provision environment %r: %s", env.name, said)
+            return f"environment {env.name!r} unavailable: {said}"
+    elif isinstance(env, SimInContainer):
+        # Its readiness is inside the container, asked without building anything.
+        env.check(events)
     if not env.ready:
         return f"environment {env.name!r} {env.unready_detail}"
     return None
@@ -5061,20 +5085,28 @@ def _closed_loop(
         # system's temporary folder on macOS is not), beside and not holding litetune's
         # environments. Each run mounts its own (below). The reference cache stays the host's;
         # the hub cache is only read, where a policy is a snapshot in it.
-        reads = sorted({policy, model}, key=str)
+        # A snapshot's files are links into its repository's blobs (`../../blobs/...`): a
+        # policy in the hub cache is read as its repository's folder, and nothing else of the
+        # cache is.
         hub = Path(_os.path.abspath(hub_cache()))
-        if any(p.is_relative_to(hub) for p in reads):
-            # A snapshot's files are links into the cache's blobs: the cache is read too.
-            reads = [hub, *(p for p in reads if not p.is_relative_to(hub))]
+        reads = sorted(
+            {
+                hub / p.relative_to(hub).parts[0] if p.is_relative_to(hub) and p != hub else p
+                for p in (policy, model)
+            },
+            key=str,
+        )
+        # Before any docker call: without auto-provisioning nothing builds the image.
+        plan.build = request.auto_provision
         try:
             # Before the environment, the long half: a folder docker cannot see is named now.
             work_root = plan.work_root(events)
             plan.mounts(reads, [])
         except containers.ContainerError as exc:
-            manifest["closed_loop"] = {"status": "failed", "reason": str(exc)}
-            state.add(Check.unchecked(ENV_CHECK, str(exc)))
-            return finish(Status.FAILED_HARNESS)
-        in_container = sim_env = SimInContainer(plan, reads, [work_root], request.auto_provision)
+            # The container before its first episode: the closed loop did not run, and the
+            # offline result stands, as on a Mac without Docker.
+            return _not_closed(state, manifest, finish, "not_run", str(exc))
+        in_container = sim_env = SimInContainer(plan, reads, [], request.auto_provision)
         if request.threads is not None and request.threads > plan.runtime.cpus:
             # Every CPU of this machine is not what the container has: its VM's are.
             request = replace(request, threads=plan.runtime.cpus)
@@ -5090,6 +5122,9 @@ def _closed_loop(
             state, manifest, finish, "not_run", f"environment {sim_env.name!r} {host_refusal}"
         )
     blocked = _ensure(sim_env, request, events)
+    if blocked is not None and in_container is not None:
+        # The container's environment before the first episode: the loop did not run.
+        return _not_closed(state, manifest, finish, "not_run", blocked)
     if blocked is not None:
         manifest["closed_loop"] = {"status": "failed", "reason": blocked}
         state.add(Check.unchecked(ENV_CHECK, blocked))
@@ -5227,6 +5262,10 @@ def _closed_loop(
             "vla_libero_tasks",
             request.timeout_s or LISTING_TIMEOUT_S,
         )
+        if listing.failure is not None and listing.container_failed:
+            return _not_closed(
+                state, manifest, finish, "not_run", f"listing LIBERO's tasks: {listing.failure}"
+            )
         if listing.failure is not None:
             manifest["closed_loop"] = {"status": "failed", "protocol": protocol}
             manifest["closed_loop"]["reason"] = f"listing LIBERO's tasks: {listing.failure}"
@@ -5404,6 +5443,10 @@ def _closed_loop(
             # Said before the side starts, so whoever split the run across machines can stop a
             # host that was meant to reuse a reference and is about to run it.
             events.note("no cached reference for this key: the reference side runs here")
+        # Whether a side ran its episodes in this run: until one did, docker failing to run a
+        # side's container is the closed loop not run (`_not_closed`), as any failure before
+        # the first episode is.
+        began = False
         for side in ("reference", "candidate"):
             if side == "reference" and cached is not None:
                 sides[side] = ScriptRun(report=dict(cached["report"]))
@@ -5476,6 +5519,9 @@ def _closed_loop(
                 state.add(Check.failed(DEVICE_CHECK, f"{side}: {wrong_device}"))
                 return finish(Status.FAILED_HARNESS)
             failure = run.failure
+            if failure is not None and run.container_failed and not began:
+                return _not_closed(state, manifest, finish, "not_run", f"{side}: {failure}")
+            began = began or not run.container_failed
             if failure is not None:
                 manifest["closed_loop"] = closed_failed(side=side)
                 if run.refused:

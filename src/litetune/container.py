@@ -26,10 +26,14 @@ itself; where none answers, the stage refuses as it always did. There is no flag
   A file is mounted as itself, a folder whole. `checked_mounts` refuses `/`, the home folder
   itself, the environment cache and anything holding it, and a path with a comma (`--mount` splits
   on them); a path reached through a link is mounted from where it is, at the path the step was
-  given (`/tmp` on macOS is `/private/tmp`). Before each step a probe container reads a nonce
-  litetune wrote in every folder it can write and writes one back into every folder the step
-  writes: Docker on macOS sees only the folders its VM shares, and a step whose output stayed in
-  the VM would otherwise "pass".
+  given (`/tmp` on macOS is `/private/tmp`). Before each step a probe container reads, in every
+  folder the step writes, a nonce litetune wrote there and writes one back, and in every folder
+  it only reads finds a name the host found there, writing nothing into it: Docker on macOS sees
+  only the folders its VM shares, and a step whose output stayed in the VM would otherwise
+  "pass". litetune's own package is mounted read-only from a copy in the work folder
+  (`Plan.package_copy`), and no step may write into or above the copies.
+- **Docker**: the endpoint `docker context inspect` resolves is checked to be a local socket
+  before any daemon is asked anything, and every later command is sent to it (`pinned`).
 - **Lifetime**: `docker create` (the id comes back at once; a random name; labels with litetune's
   pid and start time), then `docker start -a`, then `docker rm -f` by id whatever happened. Ending
   the client does not end a container, so litetune also keeps a heartbeat file, its name the
@@ -55,7 +59,9 @@ import json
 import logging
 import os
 import platform as _platform
+import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -63,7 +69,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Final, Protocol
@@ -136,14 +142,28 @@ EMULATED_SLOWDOWN: Final = 4
 _MACHINES: Final = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 
 
-# `sh -c SHARED_PROBE sh TOKEN NAME FOLDER MODE [FOLDER MODE ...]`: each folder holds NAME with
-# TOKEN in it, and a written one ("rw") gets NAME.back written back.
+# `sh -c SHARED_PROBE sh TOKEN NAME FOLDER MODE ENTRY SHA [FOLDER MODE ENTRY SHA ...]`: a written
+# folder ("rw") holds NAME with TOKEN in it and gets NAME.back written back; a folder only read
+# ("ro") holds ENTRY, a name the host found in it, and where SHA is not "-" the SHA-256 of
+# ENTRY's first `PROBE_BYTES` bytes is SHA: the same file, not one of the same name in another
+# tree. Nothing is written into a folder only read: a run killed mid-probe leaves no file in a
+# model's folder.
 SHARED_PROBE = """token=$1; name=$2; shift 2
-while [ $# -gt 1 ]; do
-  [ "$(cat "$1/$name" 2>/dev/null)" = "$token" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
-  if [ "$2" = rw ]; then printf '%s\\n' "$token" > "$1/$name.back" || exit 3; fi
-  shift 2
+while [ $# -gt 3 ]; do
+  if [ "$2" = rw ]; then
+    [ "$(cat "$1/$name" 2>/dev/null)" = "$token" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
+    printf '%s\\n' "$token" > "$1/$name.back" || exit 3
+  elif [ "$4" = - ]; then
+    { [ -e "$1/$3" ] || [ -L "$1/$3" ]; } || { printf 'unshared %s\\n' "$1"; exit 3; }
+  else
+    { [ -f "$1/$3" ] && [ -r "$1/$3" ]; } || { printf 'unshared %s\\n' "$1"; exit 3; }
+    said=$(head -c 4096 "$1/$3" 2>/dev/null | sha256sum | cut -d' ' -f1)
+    [ "$said" = "$4" ] || { printf 'unshared %s\\n' "$1"; exit 3; }
+  fi
+  shift 4
 done"""
+# How much of a file the probe of a folder only read compares (`SHARED_PROBE`).
+PROBE_BYTES: Final = 4096
 
 
 # What docker says at `create` of a folder it does not share: Colima (its machine has no such
@@ -157,7 +177,21 @@ NOT_SHARED = (
 
 
 class ContainerError(RuntimeError):
-    """Docker did not do what was asked, before the step began; the message carries its words."""
+    """Docker did not do what was asked, before the step began; the message carries its words.
+    `proc` is the step's `start -a` where docker could not say whether it started the container."""
+
+    def __init__(self, message: str, proc: subprocess.CompletedProcess[str] | None = None):
+        super().__init__(message)
+        self.proc = proc
+
+
+def ran_if_reported(exc: ContainerError, report: Path) -> subprocess.CompletedProcess[str]:
+    """The step's own exit where docker could not say whether it started the step's container
+    and `report`, which the caller removed before the run, is there again: the step ran and
+    wrote it. Otherwise `exc` as it was."""
+    if exc.proc is not None and os.path.lexists(report):
+        return exc.proc
+    raise exc
 
 
 class Runner(Protocol):
@@ -168,12 +202,41 @@ class Runner(Protocol):
     ) -> subprocess.CompletedProcess[str]: ...
 
 
+# What a build for another machine than docker's own needs (`Plan._buildx_missing`).
+BUILDX_NEEDED: Final = (
+    "Install docker's buildx plugin (Homebrew: `brew install docker-buildx`, then list "
+    "/opt/homebrew/lib/docker/cli-plugins under cliPluginsExtraDirs in ~/.docker/config.json)."
+)
+
+
+# DOCKER_BUILDKIT values docker reads as false (Go's strconv.ParseBool): its legacy builder.
+_BUILDKIT_OFF: Final = ("0", "f", "F", "false", "FALSE", "False")
+
+
+# What would send a docker command to another daemon than the endpoint a plan checked and
+# pinned (`pinned`): never passed on to docker.
+_UNPINNED_VARIABLES: Final = ("DOCKER_CONTEXT", "DOCKER_HOST")
+
+
+def docker_environment() -> dict[str, str]:
+    """This process's environment for a pinned docker command: less `_UNPINNED_VARIABLES`, and
+    BUILDX_BUILDER=default, the pinned engine's own builder, where a builder chosen in the
+    environment or with `docker buildx use` would send a build elsewhere (buildx goes by
+    BUILDX_BUILDER under -H). The legacy builder, where the docker command has no buildx,
+    does not read it. A variable, not `--builder`: the legacy builder refuses that flag."""
+    kept = {k: v for k, v in os.environ.items() if k not in _UNPINNED_VARIABLES}
+    return {**kept, "BUILDX_BUILDER": "default"}
+
+
 def run_docker(
     argv: Sequence[str], timeout: float | None, stdin: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """A short docker command, its output captured."""
+    """A short docker command, its output captured. A pinned one (`docker -H`) without
+    `_UNPINNED_VARIABLES`; the first, `context inspect`, reads them."""
+    argv = list(argv)
     return subprocess.run(
-        list(argv),
+        argv,
+        env=docker_environment() if argv[1:2] == ["-H"] else None,
         input=stdin,
         capture_output=True,
         text=True,
@@ -195,6 +258,23 @@ def run_attached(
 class Docker:
     short: Runner = run_docker
     attached: Runner = run_attached
+
+
+def pinned(docker: Docker, endpoint: str) -> Docker:
+    """`docker` with every command sent to `endpoint` (`docker -H`), whatever DOCKER_HOST,
+    DOCKER_CONTEXT or the current context say by then: the daemon the local-only check passed
+    is the one every later step talks to."""
+
+    def at(runner: Runner) -> Runner:
+        def run(
+            argv: Sequence[str], timeout: float | None, stdin: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            argv = list(argv)
+            return runner([argv[0], "-H", endpoint, *argv[1:]], timeout, stdin)
+
+        return run
+
+    return Docker(short=at(docker.short), attached=at(docker.attached))
 
 
 @dataclass(frozen=True)
@@ -219,9 +299,26 @@ class Runtime:
         }
 
 
+# How much of the end of what docker said `_tail` masks: a build's output runs to megabytes.
+_TAIL_WINDOW: Final = 64 * 1024
+
+
 def _tail(proc: subprocess.CompletedProcess[str], limit: int = 600) -> str:
+    """The end of what docker said, credentials masked (`envs._masked`) before it is cut to
+    `limit`: a cut could split a value from its name. First only its last `_TAIL_WINDOW`
+    characters, from a line's start: masking goes by lines, so a name and its value are never
+    parted there."""
     said = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-    return said[-limit:] or f"exit {proc.returncode}"
+    if len(said) > _TAIL_WINDOW:
+        said = said[-_TAIL_WINDOW:]
+        if "\n" not in said:
+            # One line longer than the window: where its credential's name was is cut away.
+            return (
+                f"exit {proc.returncode}; docker said one line of {_TAIL_WINDOW} characters "
+                "or more, not shown"
+            )
+        said = said.split("\n", 1)[1]
+    return envs._masked(said)[-limit:] or f"exit {proc.returncode}"
 
 
 def _local(endpoint: str) -> bool:
@@ -230,6 +327,113 @@ def _local(endpoint: str) -> bool:
 
 def _host_system() -> str:
     return sys.platform
+
+
+# Under the work folder: litetune's package, one copy per content (`Plan.package_copy`).
+PACKAGE_COPIES: Final = "package"
+
+
+# A package copy being made, or put aside to be removed: `STAGING_PREFIX<pid>-<random>`.
+STAGING_PREFIX: Final = ".copy-"
+_STAGING_NAME: Final = re.compile(re.escape(STAGING_PREFIX) + r"([1-9][0-9]{0,9})-[0-9a-f]{8}")
+# The largest pid a staging name may carry: a 32-bit pid_t's.
+_PID_MAX: Final = 2**31 - 1
+
+
+def _same_copy(place: Path, wanted: Mapping[str, str]) -> bool:
+    """Whether `place` holds `litetune/` with exactly `wanted`'s files (path to SHA-256) and no
+    link anywhere, `place` itself included."""
+    copy = place / "litetune"
+    if os.path.islink(place) or os.path.islink(copy) or not copy.is_dir():
+        return False
+    found: dict[str, str] = {}
+    for top, folders, names in os.walk(copy, followlinks=False):
+        for name in folders + names:
+            if os.path.islink(os.path.join(top, name)):
+                return False
+        for name in names:
+            path = Path(top, name)
+            if not path.is_file():
+                return False
+            found[path.relative_to(copy).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found == dict(wanted)
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """`path` locked for this process (`flock`) while the block runs: the other runs that ask
+    wait. Container steps start on a Mac only (`HOST_SYSTEMS`); elsewhere nothing is locked.
+    Opened never through a link (O_NOFOLLOW) and only as a regular file: `ContainerError` for
+    anything else at that name."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise ContainerError(f"the package copy's lock {path} could not be opened: {exc}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ContainerError(f"the package copy's lock {path} is not a regular file")
+        if sys.platform != "win32":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _reclaim(root: Path) -> None:
+    """Remove the staging folders under `root` (`STAGING_PREFIX`) whose process is gone: what a
+    run killed while it copied left. Only litetune's own names, and never this process's."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        named = _STAGING_NAME.fullmatch(name)
+        if named is None:
+            continue  # not a name litetune gives: kept
+        pid = int(named.group(1))
+        if not 0 < pid <= _PID_MAX or pid == os.getpid() or _pid_alive(pid):
+            continue
+        path = root / name
+        if os.path.islink(path):
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _package_files(source: Path) -> list[Path]:
+    """Every file of the package at `source` but compiled bytecode, sorted."""
+    return sorted(
+        p
+        for p in source.rglob("*")
+        if p.is_file() and "__pycache__" not in p.relative_to(source).parts
+    )
+
+
+def _an_entry(folder: str) -> tuple[str, str] | None:
+    """A name in `folder` and the SHA-256 of its first `PROBE_BYTES` bytes: the first regular
+    file in order that is not empty (an empty file's hash says nothing of which tree it is
+    in), else the first name with "-" (its name only). None for an empty folder or one not
+    listed."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if not n.startswith(NONCE_PREFIX))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            if os.path.getsize(path) == 0:
+                continue
+            with open(path, "rb") as handle:
+                return name, hashlib.sha256(handle.read(PROBE_BYTES)).hexdigest()
+        except OSError:
+            continue  # gone, or not readable here: the next one
+    return (names[0], "-") if names else None
 
 
 def work_root() -> Path:
@@ -263,6 +467,19 @@ def probe_runtime(docker: Docker) -> Runtime | str:
             [DOCKER, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
             PROBE_TIMEOUT_S,
         )
+        # The endpoint the docker command itself resolved, whichever of DOCKER_HOST,
+        # DOCKER_CONTEXT and the current context it went by (docker 29.9.1: DOCKER_HOST first,
+        # as the `default` context), never one read here. Checked before any daemon is asked
+        # anything, and then pinned (`pinned`): every later command goes to it alone.
+        endpoint = (context.stdout or "").strip()
+        if context.returncode != 0 or not endpoint:
+            return f"docker context inspect failed: {_tail(context, 300)}"
+        if not _local(endpoint):
+            return (
+                f"docker's endpoint is {envs._masked(endpoint)!r}, not a local socket: the "
+                "folders litetune mounts are this machine's"
+            )
+        docker = pinned(docker, endpoint)
         fmt = "{{.ServerVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}|{{.OSType}}"
         info = docker.short([DOCKER, "info", "--format", fmt], PROBE_TIMEOUT_S)
     except FileNotFoundError:
@@ -271,14 +488,6 @@ def probe_runtime(docker: Docker) -> Runtime | str:
         return f"docker did not answer within {PROBE_TIMEOUT_S}s"
     except OSError as exc:
         return f"docker could not be started: {exc}"
-    endpoint = (os.environ.get("DOCKER_HOST") or context.stdout or "").strip()
-    if context.returncode != 0 and not os.environ.get("DOCKER_HOST"):
-        return f"docker context inspect failed: {_tail(context, 300)}"
-    if not _local(endpoint):
-        return (
-            f"docker's endpoint is {endpoint!r}, not a local socket: the folders litetune mounts "
-            "are this machine's"
-        )
     parts = (info.stdout or "").strip().split("|")
     if info.returncode != 0 or len(parts) != 5:
         return f"docker info failed: {_tail(info, 300)}"
@@ -402,9 +611,15 @@ class Plan:
     inside: dict[str, Any] = field(default_factory=dict)
     workarounds: list[str] = field(default_factory=list)
     preload: str | None = None
+    # Whether a step may build the image (`ensure_image`): a stage without auto-provisioning
+    # sets it off before its first docker call, the folder probes included.
+    build: bool = True
     # The folder of `work_roots` docker shares, once a step asked (`work_root`), and which it is.
     work: Path | None = None
     work_folder: str | None = None
+    package: Path | None = None
+    _wanted: dict[str, str] | None = field(default=None, repr=False)
+    _source: Path | None = field(default=None, repr=False)
 
     @property
     def platform(self) -> str:
@@ -498,6 +713,62 @@ class Plan:
             "folder under one that is shared"
         )
 
+    def package_copy(self) -> Path:
+        """litetune's own package, copied into the work folder (`work_root`), which docker
+        shares: where it is installed (a Homebrew Cellar, a virtual environment) docker may
+        not see. One copy per content, keyed by each file's path and bytes, kept for the next
+        run. Asked before every mount: the copy is checked each time to hold exactly those
+        files and no link, and one that does not is made again. Checking, putting aside and
+        publishing happen under one lock per content (`_locked`, beside the copy), so a run
+        never removes a copy another run has just made whole. A staging folder an interrupted
+        run left (`_reclaim`) goes when its process is gone."""
+        source = Path(__file__).resolve().parent
+        if self._wanted is None or self._source != source:
+            self._source = source
+            self._wanted = {
+                path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in _package_files(source)
+            }
+        wanted = self._wanted
+        digest = hashlib.sha256()
+        for name, sha in sorted(wanted.items()):
+            digest.update(f"{name}\0{sha}\n".encode())
+        key = digest.hexdigest()[:16]
+        root = self.work_root() / PACKAGE_COPIES
+        _made(root)
+        if os.path.islink(root):
+            raise ContainerError(f"litetune's package copies folder {root} is a link")
+        _reclaim(root)
+        place = root / key
+        copy = place / "litetune"
+        with _locked(root / f"{key}.lock"):
+            if os.path.lexists(place) and not _same_copy(place, wanted):
+                # Changed, cut short or a link: put aside by rename, then removed.
+                aside = root / f"{STAGING_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
+                os.rename(place, aside)
+                if os.path.islink(aside):
+                    aside.unlink()
+                else:
+                    shutil.rmtree(aside, ignore_errors=True)
+            if not os.path.lexists(place):
+                staging = root / f"{STAGING_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
+                staging.mkdir()
+                try:
+                    for name in wanted:
+                        target = staging / "litetune" / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source / name, target)
+                    os.rename(staging, place)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
+            if not _same_copy(place, wanted):
+                raise ContainerError(f"litetune's package copy {copy} changed while it was made")
+            if not Path(os.path.realpath(copy)).is_relative_to(os.path.realpath(root)):
+                raise ContainerError(f"litetune's package copy {copy} leads out of the work folder")
+        self.package = copy
+        return copy
+
     @property
     def volume(self) -> str:
         return f"litetune-envs-{self.arch}"
@@ -508,13 +779,14 @@ class Plan:
 
     # -- docker calls -------------------------------------------------------------------------
 
-    def ensure_image(self, events: Any = None, build: bool = True) -> str:
-        """The image, built if this Docker does not have it (`build`; without it, a
-        `ContainerError` that it is not there)."""
+    def ensure_image(self, events: Any = None, build: bool | None = None) -> str:
+        """The image, built if this Docker does not have it (`build`, else the plan's; without
+        it, a `ContainerError` that it is not there)."""
         if self.image is not None:
             return self.image
+        build = self.build if build is None else build and self.build
         tag = image_tag(self.text, self.arch)
-        inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag]
+        inspect = [DOCKER, "image", "inspect", "--format", "{{.Id}} {{.Architecture}}", tag]
         found = self.docker.short(inspect, PROBE_TIMEOUT_S)
         if (found.returncode != 0 or not found.stdout.strip()) and not build:
             raise ContainerError(
@@ -529,6 +801,10 @@ class Plan:
                     f"{', '.join(sorted(self.env.system_requirements)) or 'no Debian packages'}"
                     + (", under emulation" if self.emulated else "")
                 )
+            if self.emulated:
+                missing = self._buildx_missing()
+                if missing is not None:
+                    raise ContainerError(missing)
             built = self.docker.short(
                 [
                     DOCKER,
@@ -551,8 +827,47 @@ class Plan:
             found = self.docker.short(inspect, PROBE_TIMEOUT_S)
             if found.returncode != 0 or not found.stdout.strip():
                 raise ContainerError(f"docker built {tag} and then did not find it: {_tail(found)}")
-        self.image, self.image_id = tag, found.stdout.strip()
+        image_id, _, arch = found.stdout.strip().partition(" ")
+        if arch.strip() != self.arch:
+            # Docker's legacy builder (a docker command without buildx) builds for its own
+            # machine whatever --platform says (docker 29.9.1, seen on an arm64 Mac).
+            missing = self._buildx_missing()
+            raise ContainerError(
+                f"the container image {tag} is {arch.strip() or 'of no architecture docker '
+                'names'}, not {self.arch}: built by a builder that ignored --platform "
+                f"{self.platform}. "
+                + (f"{missing} Then remove" if missing else "Remove")
+                + f" it (docker rmi {tag}) and run again"
+            )
+        self.image, self.image_id = tag, image_id
         return tag
+
+    def _buildx_missing(self) -> str | None:
+        """Why docker build here would build for docker's own machine whatever --platform says,
+        or None where its buildx builds the platform asked for: DOCKER_BUILDKIT off (docker's
+        legacy builder then, buildx installed or not), a docker command without the buildx
+        plugin, or one that did not say whether it has it."""
+        cannot = (
+            f"docker build does not build {self.platform} images on this "
+            f"{self.runtime.arch} machine"
+        )
+        switched = os.environ.get("DOCKER_BUILDKIT", "")
+        if switched in _BUILDKIT_OFF:
+            return (
+                f"DOCKER_BUILDKIT={switched} turns buildx off, and without it {cannot}. Unset it."
+            )
+        try:
+            said = self.docker.short([DOCKER, "buildx", "version"], PROBE_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return (
+                f"docker did not say whether its command has the buildx plugin ({exc}), and "
+                f"without it {cannot}. " + BUILDX_NEEDED
+            )
+        if said.returncode != 0:
+            return (
+                f"docker's command has no buildx plugin, and without it {cannot}. " + BUILDX_NEEDED
+            )
+        return None
 
     def _create(
         self,
@@ -560,9 +875,9 @@ class Plan:
         mounts: Sequence[tuple[str, bool]],
         variables: Mapping[str, str],
         pass_tokens: bool = True,
+        with_package: bool = True,
     ) -> str:
         name = f"litetune-{self.env.name}-{secrets.token_hex(4)}"
-        package = str(Path(__file__).resolve().parent)
         argv = [
             DOCKER,
             "create",
@@ -581,9 +896,23 @@ class Plan:
             f"{self.volume}:{ENV_ROOT}",
             "-v",
             f"{self.home_volume}:{HOME}",
-            "--mount",
-            f"type=bind,src={package},dst={PACKAGE_ROOT}/litetune,readonly",
         ]
+        if with_package:
+            source = os.path.realpath(self.package_copy())
+            copies = Path(os.path.realpath(self.work_root() / PACKAGE_COPIES))
+            for folder, read_only in mounts:
+                # A container that may write where the copies are, above them or inside one,
+                # could change the code the next container runs. By resolved paths: a link
+                # leads where it leads.
+                written = Path(os.path.realpath(folder))
+                if not read_only and (
+                    copies.is_relative_to(written) or written.is_relative_to(copies)
+                ):
+                    raise ContainerError(
+                        f"{folder} is written by the step and holds, or is inside, litetune's "
+                        "package copies; a step writes only folders of its own"
+                    )
+            argv += ["--mount", f"type=bind,src={source},dst={PACKAGE_ROOT}/litetune,readonly"]
         if self.user:
             argv += ["--user", self.user]
         for folder, read_only in mounts:
@@ -615,6 +944,22 @@ class Plan:
         if made.returncode != 0 or not made.stdout.strip():
             raise ContainerError(f"docker create on {self.platform} failed: {_tail(made)}")
         return made.stdout.strip().splitlines()[-1]
+
+    def _started(self, container: str) -> bool | None:
+        """Whether docker started `container`: False while its start time is still Go's zero
+        time, None where docker could not be asked or answered something else. Then a non-zero
+        `start -a` is docker's failure, not the step's exit."""
+        try:
+            said = self.docker.short(
+                [DOCKER, "container", "inspect", "--format", "{{.State.StartedAt}}", container],
+                PROBE_TIMEOUT_S,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        when = said.stdout.strip() if said.returncode == 0 else ""
+        if when.startswith("0001-01-01"):
+            return False
+        return True if re.fullmatch(r"\d{4}-\d\d-\d\dT\S+", when) else None
 
     def _remove(self, container: str) -> None:
         try:
@@ -673,8 +1018,23 @@ class Plan:
         pulse = _Heartbeat(beat, stop)
         try:
             pulse.start()
-            proc = self.docker.attached([DOCKER, "start", "-a", container], timeout)
+            try:
+                proc = self.docker.attached([DOCKER, "start", "-a", container], timeout)
+            except OSError as exc:
+                raise ContainerError(
+                    f"docker could not be run to start the step's container: {exc}"
+                ) from None
+            # Only docker saying it started the container is evidence the step began: a start
+            # time it could not be asked for is not, though the step's own report may be
+            # (`ran_if_reported`).
+            started = self._started(container) if proc.returncode != 0 else True
             proc.returncode = _signalled(proc.returncode)
+            if started is False:
+                raise ContainerError(f"docker did not start the step's container: {_tail(proc)}")
+            if started is None:
+                raise ContainerError(
+                    f"docker did not say whether the container started: {_tail(proc)}", proc
+                )
             return proc
         finally:
             stop.set()
@@ -709,16 +1069,20 @@ class Plan:
             for folder, read_only in mounts:
                 if not Path(folder).is_dir():
                     continue  # a file: `--mount` refuses one docker's machine does not have
-                try:
-                    Path(folder, name).write_text(token, encoding="utf-8")
-                except OSError:
-                    if not read_only:
-                        raise
-                    continue  # a folder only read, and not writable here: --mount checks it
-                args += [folder, "ro" if read_only else "rw"]
+                if read_only:
+                    found = _an_entry(folder)
+                    if found is not None:  # an empty folder: `--mount` checks it is there
+                        args += [folder, "ro", *found]
+                    continue
+                Path(folder, name).write_text(token, encoding="utf-8")
+                args += [folder, "rw", name, "-"]
             try:
                 container = self._create(
-                    ["sh", "-c", SHARED_PROBE, "sh", *args], mounts, {}, pass_tokens=False
+                    ["sh", "-c", SHARED_PROBE, "sh", *args],
+                    mounts,
+                    {},
+                    pass_tokens=False,
+                    with_package=False,
                 )
             except ContainerError as exc:
                 # Colima: a source its machine does not have; Docker Desktop: one it does not share.
@@ -741,8 +1105,8 @@ class Plan:
                 "were probed"
             ) from None
         finally:
-            for folder, _ in mounts:
-                if not Path(folder).is_dir():
+            for folder, read_only in mounts:
+                if read_only or not Path(folder).is_dir():
                     continue
                 for leftover in (name, name + ".back"):
                     with contextlib.suppress(OSError):
@@ -765,10 +1129,11 @@ class Plan:
     def provision_timeout(self) -> int:
         return envs.PROVISION_TIMEOUT_S * (EMULATED_SLOWDOWN if self.emulated else 1)
 
-    def provision(self, events: Any = None, build: bool = True) -> None:
-        """The image and the environment, built where they are not (`build`; without it only
-        asked whether they are there); `inside` read back. Docker or the build running out of
-        time is a `ContainerError` too."""
+    def provision(self, events: Any = None, build: bool | None = None) -> None:
+        """The image and the environment, built where they are not (`build`, else the plan's;
+        without it only asked whether they are there); `inside` read back. Docker or the build
+        running out of time is a `ContainerError` too."""
+        build = self.build if build is None else build and self.build
         try:
             self._provision(events, build)
         except subprocess.TimeoutExpired as exc:
@@ -815,7 +1180,8 @@ class Plan:
         ):
             raise ContainerError(
                 f"environment {self.env.name!r} could not be provisioned in its {self.platform} "
-                f"container: {error if isinstance(error, str) and error else _tail(proc, 900)}"
+                f"container: "
+                f"{envs._masked(error) if isinstance(error, str) and error else _tail(proc, 900)}"
             )
         self.inside = answer
 
@@ -847,8 +1213,9 @@ class Plan:
 def open_plain(path: str | Path) -> IO[str]:
     """`path` open for reading as text where it is a regular file, else `OSError`: a folder a
     container writes may hold a link or a pipe in its place, which this neither follows nor
-    waits on."""
+    waits on. Binary on Windows (`O_BINARY`), so the text layer alone reads line ends."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -942,7 +1309,7 @@ def plan(
     why = builds_on(env, target)
     if why is not None:
         return f"{why}, in a linux/{target} container too"
-    return Plan(env, target, found, nopi, docker)
+    return Plan(env, target, found, nopi, pinned(docker, found.endpoint))
 
 
 def forget_runtimes() -> None:
@@ -1078,8 +1445,10 @@ def main(argv: Sequence[str]) -> int:
                 else:
                     env.provision()
             except Exception as exc:  # noqa: BLE001 -- answered, and the exit says it
-                logger.exception("provisioning %s failed", env.name)
-                error = str(exc)
+                # Masked here, in the log as in the answer: no traceback, whose frames and
+                # message would carry what a build said unmasked.
+                error = envs._masked(str(exc))
+                logger.error("provisioning %s failed: %s", env.name, error)
         print(
             json.dumps(
                 {

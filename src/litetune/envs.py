@@ -99,15 +99,52 @@ def _cache_root() -> Path:
 # pip reads it (`wheels.pin`), so a marker is neither part of the version nor a
 # pin of its own: `torch>=2.0; python_version == "3.12"` holds an `==` and
 # floats, where `sentencepiece==0.2.0; python_version < "3.13"` is a pin.
-# The rest of a line after a credential's name (`HF_TOKEN=`, `"token": "`, `password VALUE`,
-# `Authorization: Bearer `) or after an auth scheme: quoted, unquoted, cut short or escaped, the
-# value is in it, and an error line loses nothing it needs. Linear: the name's prefix is bounded
-# and nothing after it backtracks. Then a Hugging Face token wherever it is, and the token
-# variables' own values.
+# The rest of a line after a credential's command-line flag (`--password VALUE`, `--token=`), a
+# credential's name and `:` or `=` (`HF_TOKEN=`, `"token": "`, `Authorization: Bearer `), an
+# auth scheme (`Bearer VALUE`) or a credential's name and a word (`password VALUE`): quoted,
+# unquoted, cut short or escaped, the value is in it. Failing closed, every one of them is masked
+# to the end of its line, whatever follows. Linear: every prefix is bounded and nothing after it
+# backtracks. Then a Hugging Face token wherever it is, and the token variables' own values.
+_CREDENTIAL_WORD = r"(?:token|password|secret|api[_-]?key|authorization)"
+_CREDENTIAL_NAME = rf"[\w-]{{0,40}}{_CREDENTIAL_WORD}[\"']?"
 _CREDENTIAL_IN_TEXT = re.compile(
-    r"(?im)([\w-]{0,40}(?:token|password|secret|api[_-]?key|authorization)[\"']?"
-    r"(?:[ \t]*[:=][ \t]*|[ \t]+)|\b(?:bearer|basic)[ \t]+).*$"
+    rf"(?im)((?<![\w-])--?[\w-]{{0,40}}{_CREDENTIAL_WORD}(?:[ \t]*=[ \t]*|[ \t]+)"
+    rf"|{_CREDENTIAL_NAME}[ \t]*[:=][ \t]*"
+    rf"|(?:\b(?:bearer|basic)|{_CREDENTIAL_NAME})[ \t]+).*$"
 )
+# The one exception: a registry's own failure to fetch a pull token, as containerd words it,
+# kept only when the whole rest of its line is one of its two shapes, `unexpected status[ from
+# GET request to URL]: 401 Unauthorized` or `Get "URL": dial tcp: ...`. Its URLs are already
+# `redact_text`-ed, and a word in it that looks like a value is masked all the same.
+_REGISTRY_PHRASE = re.compile(r"(?i)\bfailed to fetch (?:anonymous|oauth) token: \Z")
+_REGISTRY_TAIL = re.compile(
+    r"(?:unexpected status(?: from (?:GET|POST|HEAD) request to [^\s\"]{1,2000})?:? \d{3}"
+    r"(?: [A-Za-z]{1,40}){0,5}"
+    r"|(?:Get|Post|Head) \"[^\s\"]{1,2000}\": [\w .:/\[\]()<>,-]{0,2000})"
+)
+_VALUE_LIKE = re.compile(r"[A-Za-z0-9+=_~-]+")
+
+
+def _value_like(word: str) -> bool:
+    """A word a secret could be: 20 characters or more, or 8 and more with a letter and a digit."""
+    return len(word) >= 20 or (
+        len(word) >= 8 and any(c.isalpha() for c in word) and any(c.isdigit() for c in word)
+    )
+
+
+def _mask_credential(match: re.Match[str]) -> str:
+    """The rest of the line masked, unless it is a registry's whole pull-token failure."""
+    named = match.end(1)
+    if _REGISTRY_PHRASE.search(
+        match.string[max(0, named - 60) : named]
+    ) and _REGISTRY_TAIL.fullmatch(match.string, match.end(1), match.end()):
+        tail = match.group(0)[len(match.group(1)) :]
+        return match.group(1) + _VALUE_LIKE.sub(
+            lambda w: "***" if _value_like(w.group(0)) else w.group(0), tail
+        )
+    return match.group(1) + "***"
+
+
 _HF_TOKEN_IN_TEXT = re.compile(r"\bhf_[A-Za-z0-9]{8,}")
 _TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
@@ -119,7 +156,7 @@ def _masked(text: str) -> str:
         if len(value) >= 8:
             text = text.replace(value, "***")
     text = _HF_TOKEN_IN_TEXT.sub("hf_***", redact_text(text))
-    return _CREDENTIAL_IN_TEXT.sub(r"\1***", text)
+    return _CREDENTIAL_IN_TEXT.sub(_mask_credential, text)
 
 
 def _build_errors(said: str, limit: int = 10, width: int = 300) -> list[str]:
@@ -3479,7 +3516,8 @@ class StageEnv:
         # pip names the index it consulted, and a credential in that URL would
         # otherwise reach the report verbatim. Redacted whole, then cut: a cut
         # first could leave half a URL the pattern no longer recognises.
-        stderr = redact_text(stderr or "")
+        # Masked as a missing file's message is (`_masked`): pip -v puts a build's output here.
+        stderr = _masked(stderr or "")
         missing = _NO_DISTRIBUTION.search(stderr)
         package = missing.group(1) if missing else None
         detail = (
