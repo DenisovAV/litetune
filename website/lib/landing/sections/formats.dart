@@ -99,7 +99,9 @@ class Formats extends StatelessComponent {
 
   static const accelerationQualifier =
       ' — litetune can use CUDA or Apple GPU (MPS) for training and the float '
-      'reference. Conversion currently uses the CPU export path; verify '
+      'reference, and for a Whisper\'s int4 training inside convert. '
+      'Conversion currently '
+      'uses the CPU export path; verify '
       'measures the converted model on CPU or GPU, and an NPU file on a '
       'Qualcomm phone or an Intel NPU';
 
@@ -118,7 +120,8 @@ class Formats extends StatelessComponent {
   /// biases tuned on a GPU, refused without one (`convert --recipe`'s help;
   /// docs/formats.md, *int4-tuned*). `/llms.txt` says the same.
   static const precisions =
-      'fp32 · fp16 · int8 · int4 (by GPTQ, for a .litertlm) · int4-tuned '
+      'fp32 · fp16 · int8 · int4 (by GPTQ, for a .litertlm; trained on its '
+      'grid, for a Whisper) · int4-tuned '
       "(GPTQ's int4 with its scales, norms and biases tuned on a GPU)";
 
   /// The families `convert onnx` takes, for its own row: the families part

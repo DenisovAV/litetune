@@ -1641,3 +1641,16 @@ def test_the_script_reads_whether_the_table_is_the_output_projections_buffer():
 
     assert scope["table_shares_head"](*model(5, 5)) is True
     assert scope["table_shares_head"](*model(5, 6)) is False
+
+
+def test_int4_training_mps_memory_refused_stops_the_convert(toolchain, tmp_path, monkeypatch):
+    def refused(probe: Any, environ: Any) -> Any:
+        raise stt_litert.devices.MpsMemoryRefused("no room")
+
+    def on_mps() -> None:
+        toolchain.probe_device = "mps"
+        monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
+
+    with pytest.raises(stt_litert.SttConvertError, match="not attempted on mps: no room"):
+        _int4_convert(toolchain, tmp_path, on_mps)
+    assert not any(s == stt_litert.SCRIPT_NAME for s, _ in toolchain.specs)

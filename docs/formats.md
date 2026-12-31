@@ -1502,7 +1502,9 @@ LayerNorm's scale and shift is moved into the weights it feeds first, so the con
 take the trained weights off the grid. Then the tuning keeps those integers and trains one gain on
 every block's or output projection row's scale and those layers' biases, on up to 768 of the training clips, choosing its
 step by the same 96, and is kept only where it brings that KL at least 10% nearer. Both run on a
-CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise. `convert.json` records them
+CUDA GPU or the Mac's GPU when there is one, on the CPU otherwise, as `tune` chooses:
+`LITETUNE_DEVICE=cpu` puts them on the CPU, and on a Mac they run with `tune`'s MPS memory
+limits ([Which device each stage uses](reference.md#which-device-each-stage-uses)). `convert.json` records them
 under `int4.qat` and `int4.tuning`, and the int4 check names each one's KL and carries a caveat
 with the reason for one that left the weights as they were (too few clips, no lower KL, too
 small a gain). Without calibration clips the weights are rounded to nearest on the same grid, and

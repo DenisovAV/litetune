@@ -7,9 +7,10 @@ Newest first. Full notes for each release are on
 - Convert a Whisper again for its `.litertlm`: `convert litertlm` now writes `<precision>/model.litertlm`, the two-signature LiteRT graph with its speech-to-text metadata and tokenizer, where it wrote a bare `model.tflite`.
 - `convert tflite` writes a Whisper's graph as a bare `<precision>/model.tflite`, and `verify` measures that folder or file.
 - Convert a Whisper's int4 again: every linear layer is int4 in blocks of 32, the embedding table and output projection one int8 per-channel tensor, the convolutions, position tables, norms and biases float, in `.litertlm`, `.tflite` and ONNX alike.
-- A Whisper's int4 is trained on the grid the file stores, the encoder starting from GPTQ, then tuned, on a CUDA GPU or a Mac's GPU when there is one; a checkpoint is trained once and every later convert of it reads the result from `LITETUNE_CACHE_DIR`.
+- A Whisper's int4 is trained on the grid the file stores, the encoder starting from GPTQ, then tuned, on the device `tune` would take, `LITETUNE_DEVICE` included; a local checkpoint is trained once and every later convert of it reads the result from `LITETUNE_CACHE_DIR`.
 - A Whisper's fp16 file keeps its embedding table float32, one buffer with the output projection, unless that makes it larger than the fp32 file.
 - A Whisper's ONNX folders hold the token table once, read by the lookup and the output projection; their int8 encoders hold the attention weight at int8, and CPU int8 folders their other large float tensors at float16.
+- `verify` measures a Whisper folder litetune 0.13.3 wrote from its `model.tflite`, and checks every file of a Whisper ONNX folder against the sha256 `convert onnx` now records.
 - `verify` of an untuned Whisper such as `openai/whisper-small` decodes each row in its own language, where it decoded every row in English.
 - An environment whose install leaves out a file it needs, as QAIRT when its download fails, names what the build printed, also from a container (#256).
 - On a Mac, container steps keep their work under `~/Library/Caches/litetune` where Docker sees that folder and not litetune's cache, as a cache moved to another disk (#256).

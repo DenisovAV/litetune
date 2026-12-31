@@ -199,9 +199,10 @@ share one.
   Delete the folder to generate again. The decode gets 1800 s plus 2 s a row.
   `stt-int4/` holds a Whisper checkpoint's trained int4 weights, one folder per key: the first
   `convert litertlm`, `convert tflite` or `convert onnx` at int4 writes them, and a later one with the same key
-  (the checkpoint's weights and `config.json`, the training clips' contents and transcripts,
-  the clips that choose the step and fit the tuning, the settings, the language, the training
-  script, litetune's version) reads them and trains nothing; its `int4.cache` in `convert.json`
+  (the checkpoint's weights and `config.json`, its feature extractor's and tokenizer's files,
+  the training clips' contents, transcripts and languages, the clips that choose the step and
+  fit the tuning, the settings, the language, the training script with the clip code and
+  `gptq_core.py` it runs, litetune's version) reads them and trains nothing; its `int4.cache` in `convert.json`
   says which. A Hub id is not cached. Delete the folder to train again.
 
 The reference cache is how a closed loop is split across machines: run `verify` on one machine
@@ -285,6 +286,10 @@ records the operating system, its version — macOS's product version on a Mac,
 and, on macOS only, the chip. `convert litertlm` currently uses litert-torch's CPU
 export path; the upstream command exposes no host-device flag, and litetune
 hides CUDA and HIP devices so that path also works on a runner with no GPU.
+A Whisper's int4 training is the exception: `convert` resolves its device as
+`tune` does, in the same order and by the same `LITETUNE_DEVICE`, runs it on
+`mps` under `tune`'s memory policy, and stops before the export where that
+policy is refused.
 `convert onnx` builds a language model's folders, one per execution provider, CPU, CUDA and
 WebGPU, and bge-small-en-v1.5's graph, one per precision for both its providers, and needs no
 GPU to build any of them. The exception on both is `--recipe int4-tuned`, whose
