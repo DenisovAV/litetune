@@ -725,7 +725,13 @@ def exported(
             "files": files,
         }
         if any(e["precision"] == "fp16" for e in spec["precisions"]):
-            result["fp16_table"] = {"table": fp16_table, "bytes": 1, "fp32_bytes": 2}
+            result["fp16_table"] = {
+                "table": fp16_table,
+                "bytes": 1,
+                "fp32_bytes": 2,
+                "fp32_shared": True,
+                "shared": fp16_table == "float32",
+            }
         if any(e["precision"] == "int4" for e in spec["precisions"]):
             trained = bool(spec["calibration"])
             result["int4"] = {

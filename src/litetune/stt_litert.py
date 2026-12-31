@@ -134,12 +134,12 @@ INT8_RECIPE: Final = "dynamic_wi8_afp32"
 HEAD_SCOPE: Final = r"^decode_output_0_output;"
 # The fp16 file's embedding table. LiteRT 2.4.1's Metal delegate refuses a float16 one
 # ("EMBEDDING_LOOKUP: Empty quantization params"), so the table stays float32, the fully
-# connected rules of litetune's weight_only_wf16_afp32 alone. In the fp32 export the table and the
-# output projection share one buffer, which the quantizer splits once the projection is float16;
-# where that makes the file larger than the fp32 export, the table is int8 channelwise, the
-# embedding rule of `dynamic_wi4b32_emb8_afp32`. On FLEURS Swahili the int8 table cost word error
-# rate above noise on whisper-base and the float32 one did not (MEASUREMENTS.md, *Where Whisper's
-# int4 loss comes from*).
+# connected rules of litetune's weight_only_wf16_afp32 alone, and the output projection, which in
+# the fp32 export reads the table's buffer, kept float32 to go on reading it (`fp16_rules`; the
+# script reads both files back, `FP16_CHECK`). Where the float32 table makes the file larger than
+# the fp32 export, the table is int8 channelwise, the embedding rule of `dynamic_wi4b32_emb8_afp32`.
+# On FLEURS Swahili the int8 table cost word error rate above noise on whisper-base and the float32
+# one did not (MEASUREMENTS.md, *Where Whisper's int4 loss comes from*).
 _FP16_BASE: Final = "weight_only_wf16_afp32"
 _EMB8_RECIPE: Final = "dynamic_wi4b32_emb8_afp32"
 FP16_TABLES: Final[Mapping[str, Mapping[str, str]]] = {
@@ -239,6 +239,7 @@ EXPORT_CHECK: Final = "stt litert export"
 SIGNATURE_CHECK: Final = "stt litert signatures {precision}"
 PARITY_CHECK: Final = "stt litert fp32 parity"
 INT4_CHECK: Final = "stt litert int4 weights"
+FP16_CHECK: Final = "stt litert fp16 table"
 FOLDER_CHECK: Final = "stt litert folders"
 CONTAINER_CHECK: Final = "stt litertlm container {precision}"
 GRAPH_CHECK: Final = "stt tflite graph {precision}"
@@ -1769,6 +1770,27 @@ def is_constant(model, tensor):
                 or (getattr(buffer, "offset", 0) and buffer.offset > 1))
 
 
+def table_shares_head(model, op_name):
+    """Whether an embedding table of `model` (a parsed `.tflite`) is in the buffer of a fully
+    connected weight: the output projection, in Whisper, whose weight is the table. `op_name`
+    names an operator code."""
+    tables, weights = set(), set()
+    for graph in model.subgraphs:
+        for op in graph.operators:
+            kind = op_name(model.operatorCodes[op.opcodeIndex].builtinCode)
+            if kind in ("EMBEDDING_LOOKUP", "FULLY_CONNECTED"):
+                buffer = graph.tensors[op.inputs[1]].buffer
+                (tables if kind == "EMBEDDING_LOOKUP" else weights).add(buffer)
+    return bool(tables & weights)
+
+
+def shares_head(path):
+    """`table_shares_head` of the `.tflite` at `path`."""
+    from litert_quantizer.utils import tfl_flatbuffer_utils as tfl
+
+    return table_shares_head(tfl.read_model(path), tfl.TFL_OP_CODE_TO_NAME.get)
+
+
 def int4_weights(path, core):
     """What the file holds its weights as: every int4 block-32 fully connected weight,
     dequantised (`int4`); every int8 per-row one, dequantised, with its buffer (`int8`); every
@@ -2036,6 +2058,9 @@ def main():
             if table["table"] == "int8":
                 quantize(float_file, dest, rules["int8"])
             table["bytes"] = os.path.getsize(dest)
+            # Whether the table and the output projection are one buffer, read from each file.
+            table["fp32_shared"] = shares_head(float_file)
+            table["shared"] = shares_head(dest)
             out["fp16_table"] = table
         else:
             quantize(float_file, dest, rules)
@@ -2408,6 +2433,8 @@ def _run(
                 observed={"logits_max_abs": diff},
             ),
         )
+    if "fp16" in request.precisions:
+        _add(result, events, _fp16_check(result.script.get("fp16_table") or {}))
     if "int4" in request.precisions:
         _add(result, events, _int4_check(result.script.get("int4") or {}))
     if result.checks.outcome != Outcome.PASSED:
@@ -2650,6 +2677,24 @@ def _table_problem(info: Mapping[str, Any]) -> str | None:
             "projection's buffer"
         )
     return None
+
+
+def _fp16_check(table: Mapping[str, Any]) -> Check:
+    """The fp16 file's embedding table as the script read it back: a float32 one is the output
+    projection's buffer too (`fp16_rules`), which the size guard alone does not show, since a
+    second float32 copy of whisper-base's table still leaves the file below the fp32 export."""
+    if table.get("table") == "int8":
+        return Check.passed(FP16_CHECK, "the embedding table int8 per row, its own buffer")
+    if table.get("table") == "float32" and table.get("shared") is True:
+        return Check.passed(
+            FP16_CHECK, "the embedding table float32, one buffer with the output projection"
+        )
+    return Check.failed(
+        FP16_CHECK,
+        "the fp16 file's float32 embedding table is not the output projection's buffer, "
+        "so the file holds it twice",
+        observed=dict(table),
+    )
 
 
 def _int4_check(info: Mapping[str, Any]) -> Check:

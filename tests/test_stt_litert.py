@@ -1602,3 +1602,42 @@ def test_a_convert_with_nothing_to_train_asks_no_device(toolchain, tmp_path):
     toolchain.answer = exported()
     assert _base_convert(tmp_path).outcome is Outcome.PASSED
     assert "training_device" not in toolchain.specs[-1][1]
+
+
+def test_an_fp16_file_holding_its_float32_table_twice_is_not_installed(toolchain, tmp_path):
+    answer = exported()
+
+    def unshared(script: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        out = answer(script, spec)
+        if out is not None and "fp16_table" in out:
+            out["fp16_table"]["shared"] = False
+        return out
+
+    toolchain.answer = unshared
+    result = _base_convert(tmp_path, recipes=("fp16",))
+    check = next(c for c in result.checks.checks if c.name == stt_litert.FP16_CHECK)
+    assert check.outcome is Outcome.FAILED and "holds it twice" in check.detail
+    assert result.outcome is not Outcome.PASSED
+    assert not (tmp_path / "lit" / "fp16" / "model.litertlm").exists()
+
+
+def test_the_script_reads_whether_the_table_is_the_output_projections_buffer():
+    scope: dict[str, Any] = {"__file__": "stt_export_script.py"}
+    exec(stt_litert._EXPORT_SCRIPT.split("\nmain()\n")[0], scope)  # noqa: S102
+
+    def model(table: int, head: int) -> tuple[SimpleNamespace, Callable[[str], str | None]]:
+        tensors = [SimpleNamespace(buffer=b) for b in (0, table, head)]
+        ops = [
+            # An op with one input comes first: the reader looks at no operand it does not read.
+            SimpleNamespace(opcodeIndex=2, inputs=[0]),
+            SimpleNamespace(opcodeIndex=0, inputs=[0, 1]),
+            SimpleNamespace(opcodeIndex=1, inputs=[0, 2]),
+        ]
+        codes = [SimpleNamespace(builtinCode=c) for c in ("lookup", "fc", "tanh")]
+        names = {"lookup": "EMBEDDING_LOOKUP", "fc": "FULLY_CONNECTED", "tanh": "TANH"}
+        return SimpleNamespace(
+            subgraphs=[SimpleNamespace(operators=ops, tensors=tensors)], operatorCodes=codes
+        ), names.get
+
+    assert scope["table_shares_head"](*model(5, 5)) is True
+    assert scope["table_shares_head"](*model(5, 6)) is False
