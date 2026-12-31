@@ -787,8 +787,9 @@ def test_the_onnx_int4_training_goes_where_litetune_device_puts_it(
     assert toolchain.specs[-1][1]["training_device"] == "cpu"
 
 
+@pytest.mark.parametrize("cached", [False, True])
 def test_the_onnx_int4_training_refused_on_mps_stops_the_convert_that_must_train(
-    toolchain, tmp_path, monkeypatch
+    toolchain, tmp_path, monkeypatch, cached
 ):
     toolchain.answer = trained
     assert tune(tmp_path).outcome is Outcome.PASSED
@@ -798,13 +799,21 @@ def test_the_onnx_int4_training_refused_on_mps_stops_the_convert_that_must_train
 
     toolchain.probe_device = "mps"
     monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
+    entry = tmp_path / "cache" / "stt-int4" / "key"
+    if cached:
+        entry.mkdir(parents=True)
+    monkeypatch.setattr(stt_onnx, "int4_cache", lambda *a, **k: entry)
 
     def child(script: str, spec: dict[str, Any]) -> dict[str, Any]:
         toolchain.returncode = stt_litert.REFUSED_EXIT
         return {"stage": "int4", "training_refused": spec["training_refused"]}
 
     toolchain.answer = child
+    before = len(toolchain.specs)
     with pytest.raises(stt_onnx.SttOnnxError, match="not attempted on mps: no room"):
         _cpu(tmp_path, model=str(tmp_path / "tune"), recipes=("int8", "int4"))
+    if not cached:
+        assert len(toolchain.specs) == before  # refused before any build
+        return
     spec = toolchain.specs[-1][1]
     assert spec["training_device"] is None and toolchain.run_envs[-1] is None

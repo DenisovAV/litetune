@@ -61,6 +61,7 @@ from litetune.stt_litert import (
     _filled,
     environment_check,
     int4_cache,
+    refuse_untrained,
     training_placement,
     tune_record,
     tuning_clips,
@@ -599,6 +600,7 @@ def _run(
             spec["training_device"], child_env, spec["training_refused"] = training_placement(
                 request.env, events, result.limitations
             )
+            refuse_untrained(spec["training_refused"], cache)
         except SttError as exc:
             raise SttOnnxError(str(exc)) from exc
     shutil.copyfile(int4_gptq.CORE_FILE, staging / int4_gptq.CORE_FILE.name)

@@ -373,6 +373,14 @@ def training_placement(
     return probe.device, child, None
 
 
+def refuse_untrained(refusal: str | None, cache: Path | None) -> None:
+    """Stop the convert before it builds anything where the int4 training may not run
+    (`training_placement`'s reason) and no trained entry (`<key>`) is cached to spare it. An
+    entry that is there but cannot be read is the script's to refuse, after its read."""
+    if refusal and not (cache is not None and cache.is_dir()):
+        raise SttConvertError(refusal)
+
+
 def recipe_name(
     precision: str,
     tuned: bool,
@@ -2382,6 +2390,7 @@ def _run(
         spec["training_device"], child_env, spec["training_refused"] = training_placement(
             request.env, events, result.limitations
         )
+        refuse_untrained(spec["training_refused"], cache)
     (staging / SCRIPT_NAME).write_text(_EXPORT_SCRIPT, encoding="utf-8")
     (staging / SPEC_NAME).write_text(json.dumps(spec, indent=1), encoding="utf-8")
     events.note(f"exporting {checkpoint} at {', '.join(request.precisions)}")

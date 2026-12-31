@@ -1676,21 +1676,23 @@ def test_the_script_reads_whether_the_table_is_the_output_projections_buffer():
     assert scope["table_shares_head"](*model(5, 6)) is False
 
 
+@pytest.mark.parametrize("cached", [False, True])
 def test_int4_training_mps_memory_refused_stops_the_convert_that_must_train(
-    toolchain, tmp_path, monkeypatch
+    toolchain, tmp_path, monkeypatch, cached
 ):
     def refused(probe: Any, environ: Any) -> Any:
         raise stt_litert.devices.MpsMemoryRefused("no room")
 
-    def on_mps() -> None:
-        toolchain.probe_device = "mps"
-        monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
-
     model = _tuned(tmp_path, toolchain)
-    on_mps()
+    toolchain.probe_device = "mps"
+    monkeypatch.setattr(stt_litert.devices, "prepare_mps", refused)
+    entry = tmp_path / "cache" / "stt-int4" / "key"
+    if cached:
+        entry.mkdir(parents=True)
+    monkeypatch.setattr(stt_litert, "int4_cache", lambda *a, **k: entry)
 
     def child(script: str, spec: dict[str, Any]) -> dict[str, Any]:
-        # The script finds no cached entry and refuses with the reason it was given.
+        # The script finds the entry unreadable and refuses with the reason it was given.
         toolchain.returncode = stt_litert.REFUSED_EXIT
         return {"stage": "tune int4", "training_refused": spec["training_refused"]}
 
@@ -1701,7 +1703,11 @@ def test_int4_training_mps_memory_refused_stops_the_convert_that_must_train(
                 model=str(model), output_dir=tmp_path / "lit", recipes=("int4",)
             )
         )
-    # The script ran, to look for the cached weights, on no device given and without mps limits.
-    spec = toolchain.specs[-1][1]
-    assert spec["training_device"] is None and toolchain.run_envs[-1] is None
-    assert spec["int4_cache"]
+    ran = [spec for name, spec in toolchain.specs if name == stt_litert.SCRIPT_NAME]
+    if not cached:
+        # Nothing cached to spare the training: refused before anything is built.
+        assert ran == []
+        return
+    # An entry there: the script runs, to read it, on no device given and without mps limits.
+    assert ran[-1]["training_device"] is None and toolchain.run_envs[-1] is None
+    assert ran[-1]["int4_cache"] == str(entry)
