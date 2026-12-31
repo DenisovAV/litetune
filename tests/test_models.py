@@ -1660,7 +1660,11 @@ def test_verify_reports_the_family_and_its_recorded_ceiling(write_split):
     )
     record = result.manifest["model_rules"]
     assert record["family"] == "gemma-4-e2b"
-    assert record["recommended_recipes"] == ["dynamic_wi4c_hr_afp32", "dynamic_wi4b32_afp32"]
+    assert record["recommended_recipes"] == [
+        "dynamic_wi4c_hr_afp32",
+        "dynamic_wi4b32_afp32",
+        "dynamic_wi4b32_emb8_afp32",
+    ]
     assert any(_GOOGLES_ARTIFACT in text for text in result.manifest["limitations"])
 
 

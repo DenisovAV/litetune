@@ -2897,6 +2897,26 @@ On the same banking77 bundles, the gemma-3-270m-it pair elsewhere:
   median of three fresh processes, every model: load, prefill and decode within 4% of each other
   for the two, peak RSS 4 to 12 MiB lower with the int4 table.
 
+## int4 with an int8 table and head
+
+`int4` is `dynamic_wi4b32_emb8_afp32` again from the release after 0.13.2: every fully connected
+weight int4 in blocks of 32 by GPTQ, the embedding table and the output projection int8 per
+channel, a base model calibrated on general text ([int4 by GPTQ](docs/formats.md#int4-by-gptq)).
+LiquidAI/LFM2.5-350M as released, 1,000 emotion rows (`dair-ai/emotion`), `verify --scorer
+exact-text`, LiteRT-LM 0.21.0, a Mac with an M5 Pro, 2026-12-30/31, each against the float model in
+Transformers; cost with its 95% interval.
+
+| int4 file | CPU: cost | GPU: cost |
+|---|---|---|
+| int4 everywhere, the table too, calibrated on rows the model wrote (`dynamic_wi4b32_afp32`) | **+0.0280** [+0.0183, +0.0407] | |
+| int8 table and head, calibrated on general text (`int4`) | **+0.0190** [+0.0075, +0.0321] | |
+| the same, tuned (`int4-tuned`) | +0.0080 [-0.0043, +0.0209] | +0.0080 [-0.0036, +0.0203] |
+
+On 1,876 ARC-Easy test questions (`allenai/ai2_arc`), the answer of highest log-likelihood per
+byte, on the CPU: fp32 57.9%, int8 56.5% (-1.4 points, 95% [-2.5, -0.4]), `int4-tuned` 56.8%
+(-1.2 points, 95% [-2.8, +0.4]; +0.3 against int8, [-1.3, +1.9]). Tuned, the int8-table layout
+cost nothing that resolves on either task.
+
 ## One table for the embedding and the head
 
 All five models tie their output projection to the embedding table. With

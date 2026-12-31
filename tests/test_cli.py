@@ -970,7 +970,9 @@ def test_convert_litertlm_is_the_convert_it_replaced():
     bge-small-en-v1.5 fine-tune builds all four precisions when none is given,
     --timeout-s' default for a π0.5 policy's export, --calibration-data's that a SmolVLA
     policy's int4 reads it, and --npu's that a SmolVLA policy also compiles on a Mac in a Linux
-    x86-64 container where Docker runs."""
+    x86-64 container where Docker runs, and --recipe's int4 and int4-tuned standing for
+    dynamic_wi4b32_emb8_afp32, and --calibration-data's general text for a checkpoint with no
+    tune record and its int4 recipes failing where they were rounded to nearest."""
     fixture = Path(__file__).parent / "fixtures" / "convert-litertlm-actions.json"
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     parser = _convert_format(build_parser(), "litertlm")
@@ -1132,7 +1134,8 @@ def test_convert_auto_corrects_a_gemma4_export_and_prints_the_reason(toolchain, 
             "--output-dir",
             str(tmp_path / "out"),
             "--recipe",
-            "dynamic_wi4b32_afp32",
+            # Not a block-32 int4 recipe: the fake toolchain runs no GPTQ, and such a recipe fails.
+            "dynamic_wi8_afp32",
         ]
     )
     captured = capsys.readouterr()
@@ -3255,7 +3258,7 @@ def test_convert_help_names_the_recipe_litetune_defines(capsys):
     assert "dynamic_wi4b32_emb8_afp32" in out
     # The catalogue's own one-line description reaches the user, the way the
     # scorer help is held to `SCORERS`' `describes`.
-    assert "int4 weights in blocks of 32 with int8 embeddings" in out
+    assert "int4 weights in blocks of 32 with int8 embeddings, and under convert" in out
 
 
 def test_bundle_takes_the_declarations_digest_from_the_training_record(tmp_path, deliverable):

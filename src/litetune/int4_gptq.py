@@ -3,7 +3,7 @@
 Round-to-nearest block-32 int4 cost a tuned gemma-3-270m-it 0.430 exact match on banking77 and
 a tuned Qwen3-0.6B 0.043 (MEASUREMENTS.md, "int4 by GPTQ"). The same files with GPTQ's
 integers in place of rounded ones measured within noise of the float twin. So for the block-32
-int4 recipes (`int4`, which stands for `dynamic_wi4b32_afp32`, and `dynamic_wi4b32_emb8_afp32`)
+int4 recipes (`dynamic_wi4b32_afp32`, and `dynamic_wi4b32_emb8_afp32`, which `int4` stands for)
 `convert` now:
 
 1. picks calibration rows (`calibration_source`): `--calibration-data` when given, else the
@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from litetune import envs, int4_resume, models, owned
+from litetune import envs, general_text, int4_resume, models, owned
 from litetune.events import EventStream
 from litetune.progress import POLL_S, PROGRESS_FILE_NAME, ProgressWatcher, fresh_progress_file
 from litetune.prompt_mode import RENDERING_SOURCE, PromptMode
@@ -82,6 +82,9 @@ ROUND_TO_NEAREST = "round_to_nearest"
 # started, out of memory or disk, its report unreadable, a saved checkpoint missing the weights
 # it wrote): no weights, GPTQ's or rounded, come of it.
 GPTQ_UNFINISHED = "gptq_unfinished"
+# The output projection's `method` in the step's report where it is left in float for the
+# readback rules to round to int8 per channel (`recipes.head_int8`).
+HEAD_INT8_METHOD = "quantizer int8 channelwise"
 
 # Beside the recipes' directories in the output directory; the leading underscore is one a
 # recipe's directory name cannot start with (`export._RECIPE_NAME_RE`).
@@ -116,6 +119,7 @@ FROM_TUNE = "tune record"
 # Rows the model writes itself (`GPTQ_SCRIPT`'s `generated_rows`): for a checkpoint no rows were
 # named for and `tune` recorded none -- a LoRA base, shared by adapters of tasks it has not seen.
 SELF_GENERATED = "self-generated"
+GENERAL_TEXT = "general text"
 GENERATED_NAME = "generated.jsonl"
 GENERATE = {
     "temperature": 1.0,
@@ -679,19 +683,33 @@ def checkpoint_pictures(model: str, base_model: str | None = None) -> dict[str, 
 
 
 def calibration_source(
-    model: str, given: Path | None, *, self_generated: bool = False
+    model: str, given: Path | None, *, self_generated: bool = False, general: bool = False
 ) -> CalibrationSource:
-    """`--calibration-data` when given, else the split `tune` recorded, else -- with
-    `self_generated` -- rows the model writes itself, else none.
+    """`--calibration-data` when given, else the split `tune` recorded, else -- with `general`,
+    for a checkpoint with no `tune` record beside it -- general text (`general_text`), else --
+    with `self_generated` -- rows the model writes itself, else none.
 
     The flag wins because a caller who names a file has a reason; the record is the default
-    for the common case, a checkpoint `tune` wrote on the machine that converts it.
+    for the common case, a checkpoint `tune` wrote on the machine that converts it. A
+    `general` source names where the rows are kept; the caller has them built
+    (`general_text.ensure`) before GPTQ reads them.
     """
     if given is not None:
         return CalibrationSource(given.absolute(), FROM_FLAG, f"{FROM_FLAG} {given}")
     path, detail = _recorded_split(Path(model))
     if path is not None:
         return CalibrationSource(path, FROM_TUNE, detail)
+    # General text only for a checkpoint `tune` left no record beside (a base model): one whose
+    # record names a split not on this machine, or cannot be read, is told so rather than
+    # calibrated on other rows than it was trained on.
+    if general and not any(
+        (Path(model).parent / name).exists() for name in (TRAIN_CONFIG, TUNE_REPORT)
+    ):
+        return CalibrationSource(
+            general_text.rows_path(),
+            GENERAL_TEXT,
+            f"no {FROM_FLAG}, and {detail}: " + general_text.DETAIL,
+        )
     if self_generated:
         return CalibrationSource(
             None,
@@ -868,6 +886,15 @@ def unfinished_detail(reason: str) -> str:
     )
 
 
+def not_gptq_detail(reason: str) -> str:
+    """What a report says for a block-32 int4 recipe whose weights GPTQ could not give."""
+    return (
+        f"int4 weights could not be computed by GPTQ: {reason}. Nothing was exported for this "
+        "recipe: rounded to nearest in GPTQ's place, block-32 int4 cost a tuned gemma-3-270m-it "
+        "0.430 exact match on banking77 (MEASUREMENTS.md, int4 by GPTQ)"
+    )
+
+
 def timed_out(timeout: int) -> str:
     return (
         f"the GPTQ step did not finish within --timeout-s ({timeout} s); without --timeout-s "
@@ -993,6 +1020,7 @@ def run_gptq(
     timeout: int | None,
     environ: dict[str, str] | None = None,
     keep_tied_head: bool = False,
+    head_int8: bool = False,
     events: EventStream | None = None,
     may_generate: bool = False,
     grid: str = LITERT_GRID,
@@ -1019,6 +1047,9 @@ def run_gptq(
     `timeout` None: no time limit, the step runs to its answer. A step that gives none is
     `GPTQ_UNFINISHED`, never rounded to nearest in its place. With `events`, each decoder layer
     it finishes is a `progress` event.
+
+    `head_int8`: every recipe the step serves keeps the output projection at int8 per channel
+    (`recipes.head_int8`): GPTQ leaves its own copy in float, for the readback rules to round.
 
     `may_generate`: a file of fewer than `MIN_ROWS` usable rows is replaced by rows the model
     writes itself (`SELF_GENERATED`), rather than rounding to nearest. Encoders beside the
@@ -1070,6 +1101,7 @@ def run_gptq(
         "rendering": rendering,
         "untie_head": untie_head,
         "keep_tied_head": keep_tied_head,
+        "head_int8": head_int8,
         "may_generate": may_generate,
         "grid": grid,
         "block": block,
@@ -1344,6 +1376,7 @@ def _write_spec(
     untie_head: bool,
     keep_tied_head: bool,
     progress_out: Path | None,
+    head_int8: bool = False,
     may_generate: bool = False,
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
@@ -1362,6 +1395,7 @@ def _write_spec(
                 rendering=rendering,
                 untie_head=untie_head,
                 keep_tied_head=keep_tied_head,
+                head_int8=head_int8,
                 progress_out=progress_out,
                 may_generate=may_generate,
                 grid=grid,
@@ -1386,6 +1420,7 @@ def _spec_dict(
     untie_head: bool,
     keep_tied_head: bool,
     progress_out: Path | None,
+    head_int8: bool = False,
     may_generate: bool = False,
     grid: str = LITERT_GRID,
     block: int = ONNX_BLOCK,
@@ -1417,6 +1452,7 @@ def _spec_dict(
         **audio_fields(audio, source.path),
         "untie_head": untie_head,
         "keep_tied_head": keep_tied_head,
+        "head_int8": head_int8,
         "progress_out": str(progress_out) if progress_out is not None else None,
         "grid": grid,
         "block": block,
@@ -1570,13 +1606,40 @@ class BundleCheck:
     observed: dict[str, Any] = field(default_factory=dict)
 
 
+def head_int8_expected(weights: Int4Weights) -> dict[str, Any] | None:
+    """The output projection the bundle is to store at int8 per channel, from the GPTQ step's
+    report (`HEAD_INT8_METHOD`): its name, the module the exporter names its weight by, and its
+    rows. None where GPTQ put it on the int4 grid, or kept it the embedding table."""
+    head = (weights.report or {}).get("head")
+    if not isinstance(head, dict) or head.get("method") != HEAD_INT8_METHOD:
+        return None
+    name = str(head.get("name") or "")
+    return {"name": name, "module": name.rsplit(".", 1)[-1], "rows": head.get("rows")}
+
+
+INT8 = 9  # TensorType.INT8 in the flatbuffer schema
+
+
+def head_is_int8(found: dict[str, Any]) -> bool:
+    """A projection stored int8 per channel: one scale per row, along the rows, no zero points."""
+    return (
+        found.get("type") == INT8
+        and not found.get("blockwise")
+        and found.get("scales") == found.get("rows")
+        and found.get("quantized_dimension") == 0
+        and not found.get("zero_points")
+    )
+
+
 def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
     """The verdict on `COMPARE_SCRIPT`'s report.
 
     Passes only when the bundle's fully connected weights and the GPTQ step's are the same
     set: every fully connected weight int4 in blocks of 32, each equal to a different weight
-    GPTQ wrote, and every weight GPTQ wrote among them. `writer` names who wrote the checkpoint
-    in what the verdict says: the tuning, for `int4-tuned`.
+    GPTQ wrote, and every weight GPTQ wrote among them; and, where GPTQ left the output
+    projection to the quantizer (`HEAD_INT8_METHOD`), that projection int8 per channel.
+    `writer` names who wrote the checkpoint in what the verdict says: the tuning, for
+    `int4-tuned`.
     """
     shipped = int(report.get("shipped") or 0)
     equal = int(report.get("equal") or 0)
@@ -1628,6 +1691,22 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
             f"{stray[0].get('tensor')})",
             summary,
         )
+    head = report.get("head_int8")
+    if head is not None:
+        found = head.get("found") or []
+        wrong = [h for h in found if not head_is_int8(h)]
+        if not found or wrong:
+            return BundleCheck(
+                False,
+                f"the output projection {(head.get('expected') or {}).get('name')} is to be int8 "
+                "per channel, and "
+                + (
+                    "no fully connected weight of the bundle is it"
+                    if not found
+                    else f"the bundle stores it otherwise ({wrong[0]})"
+                ),
+                summary,
+            )
     tied = report.get("tied")
     if tied is not None and not tied.get("equal"):
         return BundleCheck(
@@ -1654,6 +1733,8 @@ def judge(report: dict[str, Any], writer: str = "the GPTQ step") -> BundleCheck:
             f"; {len(scaled)} of them with GPTQ's integers at scales the converter multiplied by "
             f"a constant ({shown})"
         )
+    if head is not None:
+        said += f"; the output projection {head['expected'].get('name')} is int8 per channel"
     if not report.get("shared_table_expected") and tied is None:
         return BundleCheck(True, held + said, summary)
     # One table for the lookup and the projection: put on the grid by the GPTQ step (a
@@ -1727,6 +1808,7 @@ def check_bundle(
                     "tied_table": (weights.report or {}).get("tied_table"),
                     "shared_table": shared_table,
                     "encoders": encoders,
+                    "head_int8": head_int8_expected(weights),
                 }
             ),
             encoding="utf-8",
@@ -1791,6 +1873,7 @@ import numpy as np  # noqa: E402
 import gptq_core as core  # noqa: E402
 
 STARTED = time.time()
+HEAD_INT8_METHOD = "quantizer int8 channelwise"  # `int4_gptq.HEAD_INT8_METHOD`
 '''
 
 GPTQ_SCRIPT = r"""
@@ -2699,6 +2782,11 @@ def main(spec_path, result_path):
             put(head_name, head, q, s, w)
             report["layers_rounded"].append(head_name)
             method = "round_to_nearest"
+        elif spec.get("head_int8"):
+            # Every recipe served keeps the projection at int8 per channel (`recipes.head_int8`):
+            # left in float, its own copy, for the readback rules to round (min-max), as they
+            # round the int8 embedding lookup. The bundle check holds it to int8.
+            method = HEAD_INT8_METHOD
         else:
             h = hessians({head_name: head}, forward_until(None))[head_name]
             quantise_group([head_name], h)
@@ -2819,6 +2907,21 @@ def data_of(model, litertlm, section, tensor):
     raise ValueError(f"no data for tensor {tensor.name!r}")
 
 
+def head_reading(graph, tensor, q, name):
+    "How the bundle stores the output projection: its type, and its scales' layout."
+    scales = getattr(q, "scale", None) if q is not None else None
+    zeros = getattr(q, "zeroPoint", None) if q is not None else None
+    return {
+        "tensor": name,
+        "type": int(tensor.type),
+        "blockwise": q is not None and q.detailsType == BLOCKWISE,
+        "scales": None if scales is None else int(len(scales)),
+        "rows": int(tensor.shape[0]),
+        "quantized_dimension": None if q is None else int(q.quantizedDimension),
+        "zero_points": None if zeros is None else int(np.count_nonzero(np.asarray(zeros))),
+    }
+
+
 def main(spec_path, result_path):
     from litert_quantizer.utils import litertlm_utils, tfl_flatbuffer_utils
     from safetensors.numpy import load_file
@@ -2838,6 +2941,11 @@ def main(spec_path, result_path):
     missing = sorted(wanted - set(checkpoint))
     bundle = litertlm_utils.LiteRTLMFile(spec["bundle"])
     shipped, other, seen, tied, lookups, fc_tables = [], [], set(), [], {}, set()
+    # The output projection GPTQ left in float for the readback rules to round to int8 per
+    # channel (`head_int8`): found by the module GPTQ named it by, as the exporter writes a
+    # module into a weight's name (`Linear_<name>;`), and by its rows, the vocabulary's.
+    head = spec.get("head_int8") or None
+    heads = []
     first_reading, differ, encoder_int4 = {}, [], []
     # The decoder's sections; with `encoders`, the vision and audio encoders' and adapters' too.
     # The exporter quantizes those itself (int8, measured on a Gemma 4 E2B picture bundle) and
@@ -2909,6 +3017,13 @@ def main(spec_path, result_path):
                         and {"tensor": name} not in encoder_int4
                     ):
                         encoder_int4.append({"tensor": name})
+                    continue
+                if (
+                    head is not None
+                    and f"Linear_{head['module']};" in name
+                    and int(tensor.shape[0]) == int(head["rows"])
+                ):
+                    heads.append(head_reading(graph, tensor, q, name))
                     continue
                 if tensor.type != INT4 or q is None or q.detailsType != BLOCKWISE:
                     bad = {"tensor": name, "type": int(tensor.type)}
@@ -2992,6 +3107,7 @@ def main(spec_path, result_path):
     report["not_int4_block32"] = other
     report["readings_differ"] = differ
     report["encoder_int4"] = encoder_int4
+    report["head_int8"] = {"expected": head, "found": heads} if head is not None else None
     report["checkpoint_weights"] = len(checkpoint)
     report["shared_table_expected"] = bool(spec.get("shared_table"))
     report["lookup_tables"] = [

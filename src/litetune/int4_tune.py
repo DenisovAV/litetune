@@ -657,6 +657,56 @@ def dual_linear(torch, linear, q, s, target, device, grid, z=None):
     return Dual()
 
 
+def int8_rows(torch, weight):
+    """`weight` as the quantizer stores an int8 per-channel tensor and reads it back: symmetric,
+    one scale per row of max |w| / 127, integers rounded to nearest and clamped to -128..127
+    (litert-quantizer 0.12.0 `min_max_uniform_quantize`, as `HEAD_INT8_METHOD`'s rule asks)."""
+    w = weight.detach().float().cpu()
+    scale = (w.abs().amax(dim=1, keepdim=True) / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+    return (torch.clamp(torch.round(w / scale), -128, 127) * scale).to(weight.dtype)
+
+
+def builder_head8(torch, np, weight):
+    """The output projection as the ONNX builder stores it, read back: onnxruntime's own
+    MatMulNBits quantizer, k_quant with the projection at 8 bits in blocks of 32 (the builder's
+    `k_quant_last`, `onnxruntime_genai` 0.20.0 `builders/base.py` `to_nbits`), run on a graph of
+    that one MatMul under the builder's name for it, `/lm_head/MatMul`. Its codes, scales and
+    zero points equal the built LFM2.5-350M `cpu-int4` folder's (2026-12-31). Returns the
+    dequantised weight, and the sha256 of the codes the write step compares the built folder's
+    with."""
+    import hashlib
+
+    from onnx import TensorProto, helper, numpy_helper
+    from onnxruntime.quantization.matmul_nbits_quantizer import (
+        KQuantWeightOnlyQuantConfig,
+        MatMulNBitsQuantizer,
+    )
+
+    w = weight.detach().float().cpu().numpy()
+    rows, cols = w.shape
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "lm_head.MatMul.weight"], ["y"], name="/lm_head/MatMul")],
+        "head",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, cols])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, rows])],
+        [numpy_helper.from_array(np.ascontiguousarray(w.T), "lm_head.MatMul.weight")],
+    )
+    quantizer = MatMulNBitsQuantizer(
+        model=helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)]),
+        bits=4, block_size=32, is_symmetric=False, accuracy_level=4,
+        algo_config=KQuantWeightOnlyQuantConfig(
+            customized_weight_config={"/lm_head/MatMul": {"bits": 8}}),
+    )
+    quantizer.process()
+    got = {i.name: numpy_helper.to_array(i) for i in quantizer.model.model.graph.initializer}
+    codes = got["lm_head.MatMul.weight_Q8G32"]
+    zero = got["lm_head.MatMul.weight_zp"].astype(np.float32).reshape(rows, -1)
+    scale = got["lm_head.MatMul.weight_scale"].astype(np.float32).reshape(rows, -1)
+    values = ((codes.astype(np.float32) - zero[..., None]) * scale[..., None]).reshape(rows, -1)
+    return (torch.from_numpy(np.ascontiguousarray(values[:, :cols])).to(weight.dtype),
+            hashlib.sha256(np.ascontiguousarray(codes).tobytes()).hexdigest())
+
+
 def norm_form(torch, norm, device):
     """How `norm`'s weight scales its output: "plain" (x * w), "offset" (x * (1 + w)), or None
     for a norm this step does not know how to write back."""
@@ -1164,20 +1214,50 @@ def tune_main(spec, result_path):
             record["rows"] = "with their audio clips, the KL from the clip's last soft token on"
         place(torch, model, owner, head_name, device)
         head = model.get_output_embeddings()
-        # What the student computes in float that the file stores as the exporter quantizes it:
-        # the token table, and an output projection GPTQ left off the grid (ONNX's, the
-        # builder's 8 bits). The KL leaves their rounding out.
         table = model.get_input_embeddings()
-        # And what GPTQ left off the grid as the exporter keeps it (`dense`).
+        # LiteRT: the file's embedding lookup is int8 per channel (`int4-tuned` is
+        # `dynamic_wi4b32_emb8_afp32`), and so is an output projection GPTQ left in float for
+        # the quantizer (`int4_gptq.HEAD_INT8_METHOD`): the student reads both as the file
+        # stores them, rounded as the quantizer rounds them (`int8_rows`), each its own
+        # Parameter so that neither changes the other.
+        head_int8 = (gptq_report.get("head") or {}).get("method") == HEAD_INT8_METHOD
+        if target != "onnx" and table is not None:
+            table.weight = torch.nn.Parameter(int8_rows(torch, table.weight),
+                                              requires_grad=False)
+            record["student_table"] = "int8 per channel, as the file stores it"
+        # ONNX: the builder's output projection is 8 bits by k_quant (`onnx_convert`'s
+        # `k_quant_last`), and a table tied to it is read from the same 8 bits
+        # (GatherBlockQuantized): the student reads both as the builder stores them
+        # (`builder_head8`), and the write step holds the built folder to the same codes.
+        tied_table = bool((gptq_report.get("head") or {}).get("tied")) and table is not None
+        head8 = None
+        if target == "onnx" and head is not None and head_name not in weights:
+            head8, codes_sha256 = builder_head8(torch, np, head.weight)
+            record["student_head"] = {"stored": "the builder's 8 bits (k_quant, blocks of 32)",
+                                      "codes_sha256": codes_sha256}
+            if tied_table:
+                table.weight = torch.nn.Parameter(head8.clone(), requires_grad=False)
+                record["student_table"] = "the output projection's 8 bits, which it reads"
+        # What the student computes in float that the file stores otherwise: on ONNX a table of
+        # its own, and what GPTQ left off the grid as the exporter keeps it (`dense`). The KL
+        # leaves their rounding out.
         record["student_in_float"] = sorted(
             {n for n, m in model.named_modules()
-             if n and (m is table or (m is head and head_name not in weights))}
+             if n and target == "onnx" and m is table and not tied_table}
             | set(gptq_report.get("dense") or ())
         )
         if head is not None and head_name not in weights:
-            # The output projection is not tuned (ONNX: the builder's 8 bits): its own copy on
-            # the GPU, apart from the table it may share, which stays on the CPU.
-            head.weight = torch.nn.Parameter(head.weight.detach().to(device), requires_grad=False)
+            # The output projection is not tuned: its own copy on the GPU, apart from the table
+            # it may share, which stays on the CPU.
+            if head8 is not None:
+                stored = head8
+            elif head_int8:
+                stored = int8_rows(torch, head.weight)
+            else:
+                stored = head.weight.detach()
+            head.weight = torch.nn.Parameter(stored.to(device), requires_grad=False)
+            if target != "onnx" and head_int8:
+                record["student_head"] = "int8 per channel, as the file stores it"
             if head.bias is not None:
                 head.bias = torch.nn.Parameter(head.bias.detach().to(device), requires_grad=False)
         if target != "onnx":

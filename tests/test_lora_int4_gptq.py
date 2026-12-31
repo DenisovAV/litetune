@@ -41,7 +41,7 @@ from test_lora_export_hf import (
 from test_lora_export_hf import MODEL as QWEN
 from test_lora_orchestration import MODEL, BaseEnv, tune_output
 
-from litetune import export, gptq_core, int4_gptq, owned
+from litetune import export, general_text, gptq_core, int4_gptq, owned
 from litetune.checks import Outcome
 from litetune.lora_export import EXPORT_CHECK, LoraBaseRequest, export_lora_base
 from litetune.recipes import readback_recipe
@@ -898,6 +898,8 @@ def test_the_export_hf_plan_asks_for_gptq_with_the_model_s_own_rows_by_default(
     assert result.checks.outcome is Outcome.PASSED, result.checks.as_dict()
     (plan,) = fake.plans
     assert plan.gptq is True and plan.self_calibration is True and plan.calibration_data is None
+    # A base calibrates on rows it writes, not on `convert`'s general text.
+    assert plan.general_calibration is False
     assert record_of(result)["int4"] == made
 
 
@@ -1216,22 +1218,25 @@ def test_the_plan_s_gptq_step_writes_its_own_rows_for_an_untuned_snapshot(tmp_pa
         recipes=(I4,),
         gptq=True,
         self_calibration=True,
+        general_calibration=False,
         env=env,
     )
     plan.int4_weights()
     assert env.spec["data"] is None and env.spec["generate"] is not None
 
 
-def test_convert_s_plan_rounds_an_untuned_snapshot_without_writing_rows(tmp_path):
+def test_convert_s_plan_calibrates_an_untuned_snapshot_on_general_text(tmp_path):
     env = SpecEnv()
     plan = export.ExportRequest(
         model=str(snapshot_dir(tmp_path)),
         output_dir=tmp_path / "out",
         recipes=(I4,),
         gptq=True,
+        self_calibration=True,
         env=env,
     )
-    assert not plan.int4_weights().gptq and env.spec == {}
+    plan.int4_weights()
+    assert env.spec["data"] == str(general_text.rows_path())
 
 
 def test_the_gptq_reports_outlive_the_export_s_working_directory(tmp_path):

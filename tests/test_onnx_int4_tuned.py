@@ -503,14 +503,21 @@ def _tuned_file(np, model: dict[str, Any], path: Path, rng, shuffle: bool = Fals
     return want
 
 
-def _run_writer(tmp_path: Path, folder: Path, tuned: Path, source: str | None = None) -> dict:
+def _run_writer(
+    tmp_path: Path,
+    folder: Path,
+    tuned: Path,
+    source: str | None = None,
+    head_sha256: str | None = None,
+) -> dict:
     import sys
 
     script = tmp_path / int4_onnx.SCRIPT_NAME
     script.write_text(source or int4_onnx.writer_script(), encoding="utf-8")
     result = tmp_path / "write.json"
+    argv = [sys.executable, str(script), str(folder), str(tuned), str(tmp_path / "w"), str(result)]
     proc = subprocess.run(
-        [sys.executable, str(script), str(folder), str(tuned), str(tmp_path / "w"), str(result)],
+        argv + ([head_sha256] if head_sha256 else []),
         capture_output=True,
         text=True,
     )
@@ -555,6 +562,92 @@ def test_the_writer_puts_each_tuned_weight_and_norm_where_it_belongs(tmp_path, s
     assert np.allclose(
         inits["model.layers.2.final_norm_layernorm.weight"], want["norm:model.norm"] + 1
     )
+
+
+def _with_head8(np, onnx, folder: Path, rng) -> str:
+    """Add the builder's 8-bit `/lm_head/MatMul` to `folder`'s graph; the sha256 of its codes."""
+    import hashlib
+
+    from onnx import helper, numpy_helper
+
+    g = onnx.load(str(folder / "model.onnx"), load_external_data=True)
+    codes = rng.integers(0, 256, (96, 2, 32), dtype=np.uint8)
+    base = "lm_head.MatMul.weight"
+    g.graph.initializer.extend(
+        [
+            numpy_helper.from_array(codes, base + "_Q8G32"),
+            numpy_helper.from_array(np.ones(192, np.float32), base + "_scale"),
+        ]
+    )
+    g.graph.node.append(
+        helper.make_node(
+            "MatMulNBits",
+            ["x", base + "_Q8G32", base + "_scale"],
+            ["/lm_head/output"],
+            name="/lm_head/MatMul_Q8",
+            domain="com.microsoft",
+            K=64,
+            N=96,
+            bits=8,
+            block_size=32,
+            accuracy_level=4,
+        )
+    )
+    (folder / "model.onnx.data").unlink()
+    onnx.save_model(
+        g,
+        str(folder / "model.onnx"),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="model.onnx.data",
+        size_threshold=0,
+    )
+    return hashlib.sha256(codes.tobytes()).hexdigest()
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_the_writer_holds_the_folders_lm_head_to_the_codes_the_tuning_read(tmp_path, same):
+    np = pytest.importorskip("numpy")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("safetensors")
+
+    rng = np.random.default_rng(2)
+    folder = tmp_path / "folder"
+    model = _tiny_graph(np, onnx, folder, rng)
+    sha = _with_head8(np, onnx, folder, rng)
+    _tuned_file(np, model, tmp_path / "tuned.safetensors", rng)
+    before = (folder / "model.onnx.data").read_bytes()
+
+    said = _run_writer(
+        tmp_path, folder, tmp_path / "tuned.safetensors", head_sha256=sha if same else "0" * 64
+    )
+
+    if same:
+        assert said["passed"] is True, said
+    else:
+        assert said == {
+            "passed": False,
+            "reason": "/lm_head/MatMul_Q8's 8-bit codes are not the ones the tuning read",
+        }
+        assert (folder / "model.onnx.data").read_bytes() == before
+
+
+def test_the_writer_refuses_a_folder_without_the_lm_head_the_tuning_read(tmp_path):
+    np = pytest.importorskip("numpy")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("safetensors")
+
+    rng = np.random.default_rng(3)
+    folder = tmp_path / "folder"
+    model = _tiny_graph(np, onnx, folder, rng)
+    _tuned_file(np, model, tmp_path / "tuned.safetensors", rng)
+
+    said = _run_writer(tmp_path, folder, tmp_path / "tuned.safetensors", head_sha256="0" * 64)
+
+    assert said == {
+        "passed": False,
+        "reason": "0 8-bit output projections in the graph, where the tuning read one",
+    }
 
 
 def test_the_writer_stops_when_a_tuned_weight_is_in_no_node(tmp_path):

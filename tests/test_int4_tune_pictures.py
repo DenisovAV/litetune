@@ -315,7 +315,8 @@ class _FakeModel:
     def parameters(self):
         return []
 
-    table = object()
+    # A table with a weight: the student reads it at int8 (`int8_rows`, a stand-in here).
+    table = types.SimpleNamespace(weight=None)
 
     def get_output_embeddings(self):
         return None
@@ -355,6 +356,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), g
     torch = types.ModuleType("torch")
     torch.manual_seed = lambda seed: None
     torch.float32 = "float32"
+    torch.nn = types.SimpleNamespace(Parameter=lambda w, requires_grad=True: w)
     transformers = types.ModuleType("transformers")
     transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *a, **k: "tok")
     transformers.AutoModelForCausalLM = Loader
@@ -376,6 +378,7 @@ def _tune_main_order(script, tmp_path, monkeypatch, spec_extra, row, norms=(), g
     )
     monkeypatch.setattr(script, "norms_in", lambda torch, model, owner: list(norms))
     monkeypatch.setattr(script, "norm_form", lambda torch, norm, device: "plain")
+    monkeypatch.setattr(script, "int8_rows", lambda torch, weight: weight)
     monkeypatch.setattr(
         script, "picture_rows_for", lambda *a: order.append("picture rows") or "picture"
     )
@@ -432,11 +435,12 @@ def test_text_rows_are_made_after_the_model_is_placed_as_they_were(script, tmp_p
 
 
 def test_the_record_names_what_the_student_computes_in_float(script, tmp_path, monkeypatch):
-    # The token table is not GPTQ's to put on the grid: the student reads it in float, where the
-    # file holds the exporter's rounding of it, and the record says so.
+    # The token table is not GPTQ's to put on the grid: on LiteRT the student reads it at int8
+    # per channel, as the file stores it, so nothing is left in float, and the record says so.
     RECORDS.clear()
     _tune_main_order(script, tmp_path, monkeypatch, {}, '{"prompt": "p", "completion": "c"}\n')
-    assert RECORDS[-1]["student_in_float"] == ["model.embed_tokens"]
+    assert RECORDS[-1]["student_in_float"] == []
+    assert RECORDS[-1]["student_table"] == "int8 per channel, as the file stores it"
 
 
 def test_what_the_exporter_keeps_as_the_float_models_is_neither_tuned_nor_said_to_be_on_the_grid(

@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, NotRequired, TypedDict
 
 from litetune import (
     envs,
+    general_text,
     int4_gptq,
     int4_onnx,
     int4_resume,
@@ -2318,7 +2319,13 @@ def _tuned_int4(
     _add(
         result.checks, events, Check.passed(int4_tune.CHECK_NAME, "the export environment has one")
     )
-    source = int4_gptq.calibration_source(request.model, None)
+    source = int4_gptq.calibration_source(request.model, None, general=True)
+    if source.origin == int4_gptq.GENERAL_TEXT:
+        built, said = general_text.ensure(events=events)
+        if built is None:
+            result.tuned_reason = said
+            result.limitations.append(int4_tune.tuned_limitation(said))
+            return None
     # Where the rows are is this machine's, and so is every path the records beside the
     # checkpoint name (a reason quotes them): a report that names one leaves it out (`_needles`).
     result.calibration_paths = [
@@ -2407,6 +2414,7 @@ def _write_tuned(
         result.tuned_file,
         staging.root / "write",
         request.timeout_s,
+        head_sha256=((result.tuning or {}).get("student_head") or {}).get("codes_sha256"),
     )
     if not written.passed:
         _stop(

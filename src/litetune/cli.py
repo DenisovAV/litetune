@@ -1452,12 +1452,13 @@ def _add_convert(sub) -> None:
             "Without --npu, for the int4 block-32 recipes (int4, dynamic_wi4b32_emb8_afp32, "
             "dynamic_wi4b32_afp32): the rows GPTQ calibrates the int4 weights on, 256 of them "
             "drawn at random; by default the training split `tune` recorded beside the "
-            "checkpoint, an LFM2.5-VL, SmolVLM2 or InternVL3 row with its picture; with neither, "
-            "or fewer than 16 usable rows, rows the model writes itself -- except for an "
-            "LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained on pictures, which is never "
-            "calibrated on text: with no rows with their pictures its int4 recipes export "
-            "nothing, and with fewer than 16 its int4 is rounded to nearest and int4-tuned is "
-            "not made. With --lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
+            "checkpoint, an LFM2.5-VL, SmolVLM2 or InternVL3 row with its picture; for a "
+            "checkpoint with no tune record beside it, general text (wikitext-2 and C4); with a "
+            "record whose split is not here, or fewer than 16 usable rows, rows the model "
+            "writes itself -- except for an LFM2.5-VL, SmolVLM2 or InternVL3 checkpoint trained "
+            "on pictures, which is never calibrated on text: with no rows with their pictures "
+            "its int4 recipes export nothing, and with fewer than 16 they fail. With "
+            "--lora-slots (recipe dynamic_wi4b32_afp32): the rows the shared "
             "base is calibrated on, best the union of the training splits of the tasks its "
             "adapters are for; without it, rows the model writes itself. A SmolVLA policy, for "
             "int4: the split.json `prepare` wrote, whose training episodes give the 256 frames "
@@ -3416,8 +3417,9 @@ def _convert(args: argparse.Namespace) -> int:
         ),
         auto_provision=not args.no_provision,
         # The block-32 int4 recipes get GPTQ's weights (`int4_gptq`), calibrated on
-        # --calibration-data or on the training split `tune` recorded; without either, or
-        # with fewer than 16 usable rows, on rows the model writes itself, as a LoRA base is.
+        # --calibration-data or on the training split `tune` recorded; a checkpoint with no
+        # `tune` record beside it on general text (`general_text`); a recorded split not on
+        # this machine, or fewer than 16 usable rows, on rows the model writes itself.
         gptq=True,
         calibration_data=args.calibration_data,
         self_calibration=True,

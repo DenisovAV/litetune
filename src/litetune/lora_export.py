@@ -1741,6 +1741,7 @@ def _through_export_hf(
             "gptq": True,
             "calibration_data": request.calibration_data,
             "self_calibration": True,
+            "general_calibration": False,
             "gptq_timeout_s": request.gptq_timeout_s,
         }
         if local is None or models.hub_snapshot(local) is not None:

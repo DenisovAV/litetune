@@ -71,7 +71,10 @@ DEFINED_RECIPES: dict[str, DefinedRecipe] = {
         ),
         DefinedRecipe(
             name="dynamic_wi4b32_emb8_afp32",
-            describes="int4 weights in blocks of 32 with int8 embeddings",
+            describes=(
+                "int4 weights in blocks of 32 with int8 embeddings, and under convert litertlm "
+                "an int8 output projection"
+            ),
             path=_HERE / "dynamic_wi4b32_emb8_afp32.json",
         ),
     )
@@ -86,11 +89,16 @@ NO_QUANTIZATION = "none"
 # and `fp16` were measured 2026-12-08 on a gemma-3-270m-it tuned on banking77,
 # 600 held-out rows, litetune 0.11.0, a Mac M5 Pro: `none` cost 0.0000 ±0.0000
 # on the CPU and the GPU (agreement 1.000); `weight_only_wf16_afp32` above.
-# `int4` is block-32 int4 everywhere, the embedding table too (the toolchain preset; under
-# `convert litertlm` its fully connected weights by GPTQ, `int4_gptq`): measured 2026-12-13
-# against `dynamic_wi4b32_emb8_afp32`, the int4 before it, on five tuned models and two tasks,
-# 600 held-out rows each, no paired difference resolved on the CPU, files 11 to 24% smaller
-# (MEASUREMENTS.md, "int4 embeddings").
+# `int4` is block-32 int4 for every fully connected weight, its embedding lookup and output
+# projection int8 per channel (`dynamic_wi4b32_emb8_afp32`; under `convert litertlm` the fully
+# connected weights by GPTQ, `int4_gptq`, the projection rounded by the quantizer). The layout
+# int4 files are shipped in elsewhere (owner, 2026-12-30): every linear layer int4, the table
+# and the head int8, convolutions, position tables and norms as they are. On LiquidAI/LFM2.5-350M
+# (2026-12-30/31, 1000 emotion rows, LiteRT-LM 0.21.0 on an M5 Pro, GPTQ calibrated on general
+# text, `int4_gptq.GENERAL_TEXT`), this layout cost +0.0190 [+0.0075, +0.0321] on the CPU, and
+# tuned (`int4-tuned`) +0.0080 [-0.0043, +0.0209] on the CPU and +0.0080 [-0.0036, +0.0203] on
+# the GPU. Block-32 int4 everywhere, the table too, calibrated on rows the model wrote itself,
+# had cost +0.0280 [+0.0183, +0.0407] on the CPU.
 #
 # `int4-tuned` is the same layout as `int4`, its weights GPTQ's integers at scales tuned on a GPU
 # toward the float model's answers (`int4_tune`). It stands for the same toolchain
@@ -99,8 +107,8 @@ ALIASES: dict[str, str] = {
     "fp32": NO_QUANTIZATION,
     "fp16": "weight_only_wf16_afp32",
     "int8": "dynamic_wi8_afp32",
-    "int4": "dynamic_wi4b32_afp32",
-    "int4-tuned": "dynamic_wi4b32_afp32",
+    "int4": "dynamic_wi4b32_emb8_afp32",
+    "int4-tuned": "dynamic_wi4b32_emb8_afp32",
 }
 
 # The names whose int4 weights are tuned after GPTQ (`int4_tune`).
@@ -146,7 +154,15 @@ def resolve(recipe: str) -> str:
 # can name: on a checkpoint off the grid the readback refuses every weight.
 #
 # `readback_dynamic_wi4b32_emb8_afp32.json`: the fully connected rule replaced, embedding
-# lookup int8 channelwise as in `dynamic_wi4b32_emb8_afp32`.
+# lookup int8 channelwise as in `dynamic_wi4b32_emb8_afp32`, and the output projection int8
+# channelwise (min-max), which GPTQ leaves in float for it (`HEAD_INT8_RECIPES`). The
+# quantizer scopes a rule by the op's output tensor (`get_op_scope`, the last rule that matches
+# winning, litert-quantizer 0.12.0 `recipe_manager.py:165-200`): the projection's output is
+# `decode_logits_output` in the LFM2.5-350M, Qwen2.5-1.5B and Gemma 3 270M bundles read
+# 2026-12-31; the rule also takes an output named by the module (`Linear_lm_head`), as the
+# other fully connected ops' are. Which weight it reached is not taken on trust: the bundle
+# check requires the projection GPTQ named at int8 and every other fully connected weight at
+# GPTQ's int4, and fails the bundle otherwise.
 # `readback_dynamic_wi4b32_afp32.json`: the toolchain preset's own rule (every supported op
 # min-max int4 block 32, litert-quantizer `recipe.py`), then the fully
 # connected rule, which wins for those ops (`recipe_manager.py:166-183`).
@@ -161,6 +177,16 @@ READBACK_RECIPES: dict[str, Path] = {
 # rounded to nearest instead would get its own scales, and the table would be stored twice.
 # Only where the recipe has the lookup at int4 too: `dynamic_wi4b32_emb8_afp32` keeps its int8
 # lookup, which cannot share the projection's int4 table, and keeps its rules above.
+# The block-32 int4 recipes whose output projection is int8 per channel: GPTQ leaves it in float
+# for the readback rules to round (`int4_gptq`), and the bundle check holds it to int8.
+HEAD_INT8_RECIPES: frozenset[str] = frozenset({"dynamic_wi4b32_emb8_afp32"})
+
+
+def head_int8(recipe: str) -> bool:
+    """Whether `recipe` (or its alias) keeps the output projection at int8 per channel."""
+    return resolve(recipe) in HEAD_INT8_RECIPES
+
+
 SHARED_READBACK_RECIPES: dict[str, Path] = {
     "dynamic_wi4b32_afp32": _HERE / "readback_shared_dynamic_wi4b32_afp32.json",
 }

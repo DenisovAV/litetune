@@ -62,9 +62,17 @@ def writer_script() -> str:
 
 
 def write_tuned(
-    env: envs.StageEnv, folder: Path, tuned: Path, work: Path, timeout: int | None
+    env: envs.StageEnv,
+    folder: Path,
+    tuned: Path,
+    work: Path,
+    timeout: int | None,
+    head_sha256: str | None = None,
 ) -> Written:
-    """Write the tuned values in `tuned` into `folder`'s model.onnx (and its data file)."""
+    """Write the tuned values in `tuned` into `folder`'s model.onnx (and its data file).
+
+    `head_sha256`: the codes of the 8-bit output projection the tuning read
+    (`int4_tune.builder_head8`); the folder's must be the same, or nothing is written."""
     result = work / REPORT_NAME
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -74,6 +82,8 @@ def write_tuned(
     except OSError as exc:
         return Written(False, f"the step could not be set up: {exc}", ran=False)
     argv = ["python", str(script), str(folder), str(tuned), str(work / "out"), str(result)]
+    if head_sha256:
+        argv.append(head_sha256)
     try:
         proc = env.run(argv, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -152,7 +162,7 @@ def layer_of(name):
     return int(found.group(1)) if found else None
 
 
-def main(folder, tuned_path, out_dir, result_path):
+def main(folder, tuned_path, out_dir, result_path, head_sha256=""):
     import onnx
     from onnx import numpy_helper
     from safetensors.numpy import load_file
@@ -201,6 +211,20 @@ def main(folder, tuned_path, out_dir, result_path):
     graph = graph_model.graph
     inits = {i.name: i for i in graph.initializer}
     nodes = [n for n in graph.node if n.op_type == "MatMulNBits"]
+    if head_sha256:
+        # The output projection the tuning's student read (`int4_tune.builder_head8`): the built
+        # folder's must be the same codes, or the tuning was toward another model than this one.
+        import hashlib
+        heads = [n for n in nodes if attrs(onnx, n).get("bits") == 8
+                 and n.name.startswith("/lm_head/")]
+        if len(heads) != 1:
+            finish(result_path, passed=False,
+                   reason=f"{len(heads)} 8-bit output projections in the graph, where the tuning "
+                          "read one")
+        codes = np.ascontiguousarray(numpy_helper.to_array(inits[heads[0].input[1]]))
+        if hashlib.sha256(codes.tobytes()).hexdigest() != head_sha256:
+            finish(result_path, passed=False,
+                   reason=f"{heads[0].name}'s 8-bit codes are not the ones the tuning read")
     four = [n for n in nodes if attrs(onnx, n).get("bits") == 4]
     decoder = {layer_of(n) for n in order} - {None}
     placed, written = {}, []
@@ -398,5 +422,5 @@ def main(folder, tuned_path, out_dir, result_path):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:6])
 """

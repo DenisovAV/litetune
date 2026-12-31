@@ -440,6 +440,7 @@ def test_signatures_reach_the_familys_position_table_and_stop_there():
 def test_litert_precisions_are_the_llm_paths_recipes():
     assert embedding_encoder.litert_recipe_argument("fp32") is None
     assert embedding_encoder.litert_recipe_argument("int8") == "dynamic_wi8_afp32"
+    # An encoder's int4 keeps the layout it was built and measured with (`INT4_RECIPE`).
     assert embedding_encoder.litert_recipe_argument("int4") == "dynamic_wi4b32_afp32"
     assert embedding_encoder.litert_recipe_argument("fp16") == recipes.toolchain_argument("fp16")
 
@@ -1260,7 +1261,7 @@ def test_litert_int4_is_calibrated_on_drawn_training_rows_with_the_readback_rule
     result = _export(tmp_path, "litertlm", recipes=("int8", "int4"))
     assert result.outcome is Outcome.PASSED, result.checks.as_dict()
     gptq = export.specs[0]["gptq"]
-    assert gptq["readback"] == str(recipes.readback_recipe("int4"))
+    assert gptq["readback"] == str(recipes.readback_recipe(embedding_encoder.INT4_RECIPE))
     assert gptq["batch"] == embedding_encoder.GPTQ_BATCH
     assert export.core_beside == [True]
     drawn = export.calibration[0]

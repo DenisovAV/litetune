@@ -752,7 +752,9 @@ def test_int4_exports_gptq_weights_with_the_readback_rules(gptq_fake, request_fo
     flags = dict(a.removeprefix("--").split("=", 1) for a in call.argv[2:] if "=" in a)
     assert flags["model"] == gptq_fake.gptq_runs[0]["out"]
     assert flags["quantization_recipe"] == str(readback_recipe("int4"))
-    assert export.toolchain_recipe == "readback_dynamic_wi4b32_afp32.json"
+    assert export.toolchain_recipe == "readback_dynamic_wi4b32_emb8_afp32.json"
+    # The head is left to the readback rules' int8, and the bundle check holds it to that.
+    assert gptq_fake.gptq_runs[0]["head_int8"] is True
     assert export.int4 is not None and export.int4["method"] == "gptq"
     assert export.int4["bundle_check"]["passed"] is True
     assert "by GPTQ on 256 calibration rows" in export.check.detail
@@ -766,7 +768,11 @@ def test_gptq_runs_once_for_two_int4_recipes_and_its_checkpoint_is_removed(
     split,
 ):
     result = run_export(
-        gptq_request(request_for, split, ("int4", "dynamic_wi4b32_emb8_afp32", "dynamic_wi8_afp32"))
+        gptq_request(
+            request_for,
+            split,
+            ("dynamic_wi4b32_afp32", "dynamic_wi4b32_emb8_afp32", "dynamic_wi8_afp32"),
+        )
     )
     assert all(e.ok for e in result.exports)
     assert len(gptq_fake.gptq_runs) == 1
@@ -789,42 +795,22 @@ def test_a_bundle_without_the_gptq_weights_fails_loudly(gptq_fake, request_for, 
     assert len(gptq_fake.toolchain.exports) == 1  # no rounded export in its place
 
 
-def test_a_refused_readback_is_exported_again_rounded_and_said(gptq_fake, request_for, split):  # noqa: F811
+def test_a_refused_readback_fails_the_recipe_and_is_not_exported_again_rounded(
+    gptq_fake,
+    request_for,  # noqa: F811
+    split,
+):
     gptq_fake.toolchain.runs = {
         str(readback_recipe("int4")): RecipeRun(returncode=1, stderr="RuntimeError: recover")
     }
     result = run_export(gptq_request(request_for, split))
     (export,) = result.exports
-    assert export.ok
-    assert len(gptq_fake.toolchain.exports) == 2
-    assert export.int4 is not None and export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert "exited 1" in export.int4["reason"]
-    assert export.int4["gptq_attempt"]["method"] == "gptq"
-    assert "rounded to nearest" in export.check.detail
-    assert any("rounded to nearest" in line for line in result.limitations)
-    assert export.check.caveat is not None
-    assert export.check.caveat.startswith(int4_gptq.rounded_caveat("the export of GPTQ's"))
-
-
-ZERO_SCALES = {
-    "tensors": [{"tensor": "layer0/in_proj_qkv", "blocks": 448, "rows": 14, "set_to": 0.00116}],
-    "unmendable": [],
-    "unread": [],
-    "written": True,
-}
-
-
-def test_a_rounded_export_keeps_its_zero_scales_record(gptq_fake, request_for, split):  # noqa: F811
-    gptq_fake.toolchain.scales_report = ZERO_SCALES
-    gptq_fake.toolchain.runs = {
-        str(readback_recipe("int4")): RecipeRun(returncode=1, stderr="RuntimeError: recover")
-    }
-    (refused,) = run_export(gptq_request(request_for, split)).exports
-    (unrun,) = run_export(request_for(("int4",), gptq=True)).exports
-    for export in (refused, unrun):
-        assert export.ok and export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
-        assert export.int4["zero_scales"]["blocks"] == 448, export.int4
-        assert export.int4["zero_scales"]["passed"] is True
+    assert export.check.outcome is Outcome.FAILED and result.outcome is Outcome.FAILED
+    assert len(gptq_fake.toolchain.exports) == 1  # nothing exported again in GPTQ's place
+    assert export.check.detail.startswith("int4 weights could not be computed by GPTQ: ")
+    assert "exited 1: RuntimeError: recover" in export.check.detail
+    assert export.artifact is None
+    assert not any("rounded to nearest" in line for line in result.limitations)
 
 
 def test_an_export_of_gptq_weights_out_of_memory_is_not_repeated_rounded(
@@ -1398,6 +1384,32 @@ def test_a_comparison_that_cannot_be_set_up_fails_the_check(tmp_path):
     assert not held.passed and held.detail.startswith("the comparison could not be set up: ")
 
 
+@pytest.mark.parametrize("method", [int4_gptq.HEAD_INT8_METHOD, "gptq"])
+def test_the_comparison_is_told_which_projection_is_to_be_int8(tmp_path, method):
+    """The compare script reads the projection to hold at int8 from its spec; a head GPTQ put
+    on the grid is held as any other int4 weight, and none is named."""
+    import types
+
+    class Env:
+        def run(self, argv, timeout=None, env=None):
+            return types.SimpleNamespace(returncode=1, stderr="stopped here")
+
+    weights = int4_gptq.Int4Weights(
+        method=int4_gptq.GPTQ,
+        checkpoint=tmp_path / "ck",
+        report={"head": {"method": method, "name": "model.lm_head", "rows": 96}},
+    )
+    work = tmp_path / "w"
+    int4_gptq.check_bundle(Env(), tmp_path / "b.litertlm", weights, work, timeout=5)
+    spec = json.loads((work / "compare_spec.json").read_text(encoding="utf-8"))
+    expected = (
+        {"name": "model.lm_head", "module": "lm_head", "rows": 96}
+        if method == int4_gptq.HEAD_INT8_METHOD
+        else None
+    )
+    assert spec["head_int8"] == expected
+
+
 def test_a_killed_export_of_gptq_weights_is_not_repeated_rounded(gptq_fake, request_for, split):  # noqa: F811
     """A kill says something about the machine, not that the exporter refuses the readback."""
     gptq_fake.toolchain.runs = {
@@ -1411,15 +1423,32 @@ def test_a_killed_export_of_gptq_weights_is_not_repeated_rounded(gptq_fake, requ
     assert not any("rounded to nearest" in line for line in result.limitations)
 
 
-def test_without_calibration_rows_int4_is_rounded_and_says_why(gptq_fake, request_for):  # noqa: F811
+def test_without_calibration_rows_int4_is_calibrated_on_general_text(gptq_fake, request_for):  # noqa: F811
+    from litetune import general_text
+
     result = run_export(request_for(("int4",), gptq=True))
     (export,) = result.exports
-    assert export.ok and not gptq_fake.gptq_runs
-    assert export.int4 is not None and export.int4["method"] == int4_gptq.ROUND_TO_NEAREST
-    assert "no calibration rows" in export.int4["reason"]
-    assert "GPTQ skipped" in export.check.detail
+    assert export.ok, export.check.detail
+    (run,) = gptq_fake.gptq_runs
+    assert run["data"] == str(general_text.rows_path())
+    assert export.int4 is not None and export.int4["method"] == "gptq"
+    assert export.int4["calibration"]["origin"] == int4_gptq.GENERAL_TEXT
+    assert "(general text)" in export.check.detail
     (call,) = gptq_fake.toolchain.exports
-    assert "--quantization_recipe=" + str(readback_recipe("int4")) not in call.argv
+    assert "--quantization_recipe=" + str(readback_recipe("int4")) in call.argv
+
+
+def test_general_text_that_cannot_be_had_exports_no_int4(gptq_fake, request_for, monkeypatch):  # noqa: F811
+    from litetune import general_text
+
+    monkeypatch.setattr(
+        general_text, "ensure", lambda **_: (None, "the general-text rows were not built")
+    )
+    result = run_export(request_for(("int4",), gptq=True))
+    (export,) = result.exports
+    assert export.check.outcome is Outcome.UNCHECKED
+    assert "the general-text rows were not built" in export.check.detail
+    assert not gptq_fake.gptq_runs and not gptq_fake.toolchain.exports
 
 
 def refused_for_want_of_gptq(result, gptq_fake) -> dict:
@@ -1655,10 +1684,9 @@ def test_other_callers_and_other_recipes_get_no_gptq(gptq_fake, request_for, spl
 
 
 def test_the_untie_follows_the_externalized_embedder(gptq_fake, request_for, split):  # noqa: F811
-    run_export(request_for(("int4",), gptq=True, calibration_data=split))
-    run_export(
-        request_for(("int4",), gptq=True, calibration_data=split, externalize_embedder=False)
-    )
+    recipes = ("dynamic_wi4b32_afp32",)  # int4 everywhere: the one layout that can keep one table
+    run_export(request_for(recipes, gptq=True, calibration_data=split))
+    run_export(request_for(recipes, gptq=True, calibration_data=split, externalize_embedder=False))
     assert [r["untie_head"] for r in gptq_fake.gptq_runs] == [True, False]
 
 
@@ -1666,7 +1694,8 @@ def test_the_untie_follows_the_externalized_embedder(gptq_fake, request_for, spl
     ("recipes", "externalize", "untie"),
     [
         (("dynamic_wi4b32_afp32",), False, False),
-        (("int4",), False, False),
+        # `int4` keeps its lookup at int8 (`dynamic_wi4b32_emb8_afp32`), a table of its own.
+        (("int4",), False, True),
         (("dynamic_wi4b32_emb8_afp32",), False, True),
         (("int4", "dynamic_wi4b32_emb8_afp32"), False, True),
         (("int4",), None, True),
@@ -1753,7 +1782,7 @@ def test_the_check_expects_one_table_only_where_the_recipe_read_the_lookup_back(
     assert gptq_fake.compares[0]["shared_table"] is False
 
 
-def test_rounded_weights_export_the_recipe_itself_whatever_the_head(gptq_fake, request_for, split):  # noqa: F811
+def test_rounded_weights_fail_the_recipe_whatever_the_head(gptq_fake, request_for, split):  # noqa: F811
     gptq_fake.gptq_report = {
         "method": "round_to_nearest",
         "reason": "few rows",
@@ -1762,10 +1791,10 @@ def test_rounded_weights_export_the_recipe_itself_whatever_the_head(gptq_fake, r
     request = request_for(
         ("dynamic_wi4b32_afp32",), gptq=True, calibration_data=split, externalize_embedder=False
     )
-    run_export(request)
-    (call,) = gptq_fake.toolchain.exports
-    assert "--quantization_recipe=dynamic_wi4b32_afp32" in call.argv
-    assert not gptq_fake.compares
+    (export,) = run_export(request).exports
+    assert export.check.outcome is Outcome.FAILED
+    assert "could not be computed by GPTQ: few rows" in export.check.detail
+    assert not gptq_fake.toolchain.exports and not gptq_fake.compares
 
 
 # ---------------------------------------------------------------------------
@@ -1797,11 +1826,13 @@ def test_convert_runs_gptq_for_int4_on_the_rows_it_is_given(gptq_fake, tmp_path,
 
 
 def test_convert_runs_gptq_for_int4_by_default(gptq_fake, tmp_path, capsys):
-    """No rows named and none recorded: the model writes its own, as a LoRA base's do."""
+    """No rows named and none recorded: GPTQ calibrates on general text (`general_text`)."""
+    from litetune import general_text
+
     assert convert(tmp_path, "--recipe", "int4") == 0
     (run,) = gptq_fake.gptq_runs
-    assert run["data"] is None and run["generate"]["out"].endswith("generated.jsonl")
-    assert "(self-generated)" in capsys.readouterr().err
+    assert run["data"] == str(general_text.rows_path())
+    assert "(general text)" in capsys.readouterr().err
 
 
 def test_convert_with_a_rows_file_lets_the_model_write_rows_where_it_has_too_few(
@@ -1812,31 +1843,20 @@ def test_convert_with_a_rows_file_lets_the_model_write_rows_where_it_has_too_few
     assert run["data"] == str(split.absolute()) and run["generate"] is not None
 
 
-def test_a_rounded_int4_recipe_passes_with_a_caveat_not_a_plain_tick(
+def test_an_int4_recipe_gptq_cannot_give_fails_and_is_not_rounded(
     gptq_fake,
     request_for,  # noqa: F811
     split,
 ):
-    from litetune.events import TerminalRenderer
-
     gptq_fake.gptq_report = {"method": "round_to_nearest", "reason": "no stack of decoder layers"}
-    stream = EventStream(io.StringIO(), echo_json=False)
-    shown = io.StringIO()
-    stream.subscribe(TerminalRenderer(out=shown, tty=False))
-    result = run_export(gptq_request(request_for, split), events=stream)
+    result = run_export(gptq_request(request_for, split))
     (export,) = result.exports
-    assert export.check.outcome is Outcome.PASSED and result.outcome is Outcome.PASSED
-    assert export.check.caveat == (
-        "int4 weights rounded to nearest, not computed by GPTQ: no stack of decoder layers"
+    assert export.check.outcome is Outcome.FAILED and result.outcome is Outcome.FAILED
+    assert export.check.detail.startswith(
+        "int4 weights could not be computed by GPTQ: no stack of decoder layers. Nothing was "
+        "exported for this recipe"
     )
-    assert export.check.as_dict()["caveat"] == export.check.caveat
-    line = next(ln for ln in shown.getvalue().splitlines() if "export int4" in ln)
-    assert line.startswith("  ! export int4") and "✓" not in line
-    assert line.endswith(f"[! {export.check.caveat}]")
-    from litetune.cli import summarise_convert
-
-    summary = "\n".join(summarise_convert(result))
-    assert "  ! int4:" in summary and "    ! int4 weights rounded to nearest" in summary
+    assert export.artifact is None and not gptq_fake.toolchain.exports
 
 
 def test_a_gptq_int4_recipe_passes_with_a_plain_tick(gptq_fake, request_for, split):  # noqa: F811
@@ -1845,16 +1865,18 @@ def test_a_gptq_int4_recipe_passes_with_a_plain_tick(gptq_fake, request_for, spl
     assert export.check.caveat is None and "caveat" not in export.check.as_dict()
 
 
-def test_convert_int4_is_int4_everywhere_with_the_embedder_as_its_own_section(
+def test_convert_int4_keeps_the_table_and_the_head_at_int8_with_the_embedder_apart(
     gptq_fake, tmp_path, split
 ):
-    """`int4` names the block-32 preset, the embedding table at int4 too, and keeps the
-    embedder a section of its own: GPTQ unties the head and the readback rounds the table."""
+    """`int4` is every fully connected weight int4, the table and the head int8 per channel
+    (`dynamic_wi4b32_emb8_afp32`), the embedder a section of its own: GPTQ unties the head and
+    leaves it in float, and the readback rules round the table and the head."""
     convert(tmp_path, "--recipe", "int4", "--calibration-data", str(split))
     (call,) = gptq_fake.toolchain.exports
     assert "--externalize_embedder" in call.argv
-    assert f"--quantization_recipe={readback_recipe('dynamic_wi4b32_afp32')}" in call.argv
+    assert f"--quantization_recipe={readback_recipe('dynamic_wi4b32_emb8_afp32')}" in call.argv
     assert gptq_fake.gptq_runs[0]["untie_head"] is True
+    assert gptq_fake.gptq_runs[0]["head_int8"] is True
 
 
 def test_calibration_data_without_an_int4_recipe_is_refused(gptq_fake, tmp_path, split, capsys):
@@ -2936,3 +2958,80 @@ def test_gptq_takes_the_longest_stack_without_a_decoder_to_ask(gptq_script_modul
     first, second = _stack(24), _stack(24)
     assert gptq_script_module.decoder_layers(_Module(first, second), _FAKE_TORCH) is first
     assert gptq_script_module.decoder_layers(_Module(_Linear()), _FAKE_TORCH) is None
+
+
+# ---------------------------------------------------------------------------
+# The output projection at int8 per channel (`recipes.head_int8`)
+# ---------------------------------------------------------------------------
+
+
+def _head_report(found) -> dict:
+    a = np.arange(64, dtype=np.float32).reshape(2, 32)
+    report = gptq_core.match_exact([("t0", a.copy())], {"x.weight": a})
+    expected = {"name": "lm_head", "module": "lm_head", "rows": 8}
+    return report | {"not_int4_block32": [], "head_int8": {"expected": expected, "found": found}}
+
+
+INT8_HEAD = {
+    "tensor": "m/torch.nn.modules.linear.Linear_lm_head;",
+    "type": int4_gptq.INT8,
+    "blockwise": False,
+    "scales": 8,
+    "rows": 8,
+    "quantized_dimension": 0,
+    "zero_points": 0,
+}
+
+
+def test_a_head_stored_int8_per_channel_passes_and_is_said():
+    verdict = int4_gptq.judge(_head_report([INT8_HEAD, dict(INT8_HEAD)]))
+    assert verdict.passed, verdict.detail
+    assert "the output projection lm_head is int8 per channel" in verdict.detail
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"type": 17},  # int4: GPTQ's grid or the toolchain's, not the int8 the layout keeps
+        {"type": 0},  # float: the rule reached nothing
+        {"blockwise": True},
+        {"scales": 1},  # one scale for the tensor, not one a row
+        {"quantized_dimension": 1},
+        {"zero_points": 3},
+    ],
+)
+def test_a_head_stored_otherwise_fails(wrong):
+    verdict = int4_gptq.judge(_head_report([INT8_HEAD, INT8_HEAD | wrong]))
+    assert not verdict.passed
+    assert "is to be int8 per channel, and the bundle stores it otherwise" in verdict.detail
+
+
+def test_a_bundle_without_the_head_fails():
+    verdict = int4_gptq.judge(_head_report([]))
+    assert not verdict.passed and "no fully connected weight of the bundle is it" in verdict.detail
+
+
+def test_the_head_is_expected_at_int8_only_where_gptq_left_it_to_the_quantizer():
+    left = int4_gptq.Int4Weights(
+        method="gptq",
+        report={"head": {"name": "model.lm_head", "method": int4_gptq.HEAD_INT8_METHOD, "rows": 9}},
+    )
+    assert int4_gptq.head_int8_expected(left) == {
+        "name": "model.lm_head",
+        "module": "lm_head",
+        "rows": 9,
+    }
+    gptqd = int4_gptq.Int4Weights(
+        method="gptq", report={"head": {"name": "lm_head", "method": "gptq", "rows": 9}}
+    )
+    assert int4_gptq.head_int8_expected(gptqd) is None
+
+
+def test_gptq_leaves_the_head_to_the_quantizer_in_the_script():
+    """The step's own branch: with `head_int8` it computes no Hessian for the projection."""
+    script = int4_gptq.gptq_script()
+    branch = script[script.index('elif spec.get("head_int8"):') :]
+    branch = branch[: branch.index("else:")]
+    assert "method = HEAD_INT8_METHOD" in branch and "hessians" not in branch
+    assert 'HEAD_INT8_METHOD = "quantizer int8 channelwise"' in script
+    assert int4_gptq.HEAD_INT8_METHOD == "quantizer int8 channelwise"
