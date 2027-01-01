@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from test_script_names import _undefined_globals
 from test_vla_groot_onnx import graph_audit, stats
+from test_vla_int4_gptq import _split
 from test_vla_pi05 import (
     CONFIG,
     PREFIX,
@@ -42,7 +43,8 @@ from test_vla_verify import (
     sim_handler,
 )
 
-from litetune import cli, envs, vla_pi05, vla_pi05_onnx, vla_verify
+from litetune import cli, envs, int4_gptq, vla_pi05, vla_pi05_onnx, vla_verify
+from litetune import vla_litert as vl
 from litetune.checks import Outcome
 from litetune.vla_dataset import CONVERT_RECORD_NAME, is_vla_litert_folder, is_vla_onnx_folder
 from litetune.vla_pi05_onnx import (
@@ -94,6 +96,23 @@ SIGNATURES: dict[str, Any] = {
 }
 
 
+def int4_account(spec: dict[str, Any], weights: int = 40, **over: Any) -> dict[str, Any]:
+    """The int4 recipe's `int4_weights` as the script writes it: rounded to nearest with the
+    reason the spec gives when it names no split, every weight read back as written."""
+    record: dict[str, Any] = {
+        "method": "round_to_nearest",
+        "reason": spec["calibration_reason"],
+        "weights": weights,
+        "weights_without_layer": [],
+        "weights_rounded": [],
+        "file_check": {"weights": weights, "equal": weights, "differ": []},
+    }
+    if spec.get("calibration"):
+        # With frames to calibrate on, GPTQ's: what int4 needs to be written at all.
+        record.update(method="gptq", reason=None, episodes=4, frames=40, tasks=1)
+    return {**record, **over}
+
+
 @dataclass
 class FakePi05OnnxRun:
     """Stands in for `StageEnv.run` with the π0.5 ONNX export script: writes each recipe's four
@@ -109,9 +128,13 @@ class FakePi05OnnxRun:
     # The embed graph's DequantizeLinear in int8 and int4, as the script reads it back.
     table: Any = field(default_factory=lambda: [{"scale_shape": [RAW["hidden"]], "axis": -1}])
     signatures: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(SIGNATURES)))
+    # The int4 recipe's `int4_weights`; None is `int4_of(spec)`, by default `int4_account`.
+    int4: Any = None
+    int4_of: Any = None
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
         self.calls.append({"argv": list(args), "timeout": timeout})
+        self.calls[-1]["core"] = (Path(args[1]).parent / int4_gptq.CORE_FILE.name).is_file()
         assert args[0] == "python" and Path(args[1]).name == SCRIPT_NAME, args
         assert Path(args[1]).read_text(encoding="utf-8") == PI05_ONNX_EXPORT_SCRIPT
         spec = json.loads(Path(args[2]).read_text(encoding="utf-8"))
@@ -164,6 +187,10 @@ class FakePi05OnnxRun:
                 "threads": 4,
                 "seconds": 50.0,
             }
+            if name == "int4":
+                recipes[name]["int4_weights"] = (
+                    self.int4 if self.int4 is not None else (self.int4_of or int4_account)(spec)
+                )
         return {
             "ok": True,
             "versions": {"lerobot": "0.7.1", "torch": "2.11.0", "onnxruntime": "1.32.0"},
@@ -189,10 +216,16 @@ def onnx_run(run, monkeypatch) -> FakePi05OnnxRun:  # noqa: F811 -- builds on te
     return fake
 
 
-def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), **config: Any):
+def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), split: bool = True, **config: Any):
+    """The export of `recipes`; int4 among them calibrates on prepare's default split of the
+    training dataset (`trained_split`) unless `split` is False: without one, int4 is not
+    written."""
     model = policy_dir(tmp_path / "policy", **config)
     req = Pi05OnnxExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=recipes)
-    return run_pi05_onnx_export(req)
+    with pytest.MonkeyPatch.context() as mp:
+        if split and "int4" in recipes:
+            trained_split(mp, tmp_path)
+        return run_pi05_onnx_export(req)
 
 
 def checks(result) -> dict[str, str]:
@@ -369,7 +402,8 @@ def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path)
     env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(PATH="", PYTHONPATH="")
     proc = subprocess.run(
-        [sys.executable, str(script), str(tmp_path / "spec.json")],
+        # -S: no site-packages, so the toolchain is absent in any environment.
+        [sys.executable, "-S", str(script), str(tmp_path / "spec.json")],
         capture_output=True,
         text=True,
         timeout=120,
@@ -1079,3 +1113,220 @@ def test_an_onnx_candidate_made_unopened_opens_its_graphs_in_run_all(tmp_path, m
     out = cand.run_all([observation(cand.width)] * 3, tmp_path)
     assert len(out) == 3 and ran == [cand.width] * 3
     assert cand.opened and len(_Session.opened) == len(GRAPHS)
+
+
+# ---------------------------------------------------------------------------
+# int4 by GPTQ
+# ---------------------------------------------------------------------------
+
+
+def gptq_account(spec: dict[str, Any], **over: Any) -> dict[str, Any]:
+    return int4_account(
+        spec,
+        method="gptq",
+        reason=None,
+        episodes=4,
+        frames=40,
+        tasks=1,
+        layers=["llm.0", "llm.1"],
+        **over,
+    )
+
+
+def trained_split(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Any]:
+    """prepare's default split of the training dataset, as `vl.training_calibration` gives it for
+    a policy that is not a tune output; returns what each call was given."""
+    split = _split(tmp_path)
+    made: list[Any] = []
+
+    def training(calibration, policy_dir, output_dir, events, auto_provision=True):
+        made.append((calibration.untuned, output_dir))
+        return vl.Calibration(
+            vl.read_split(split),
+            vl.FROM_TRAINING,
+            "the training episodes of the split prepare writes by default",
+            vl._sha256(split),
+            split,
+        )
+
+    monkeypatch.setattr(vl, "training_calibration", training)
+    return made
+
+
+def int4_export(tmp_path: Path, onnx_run, recipes=("int4",), **kw: Any):
+    model = policy_dir(tmp_path / "policy")
+    req = Pi05OnnxExportRequest(
+        model=str(model), output_dir=tmp_path / "out", recipes=recipes, **kw
+    )
+    return run_pi05_onnx_export(req)
+
+
+def int4_record(tmp_path: Path) -> dict[str, Any]:
+    text = (tmp_path / "out" / "int4" / CONVERT_RECORD_NAME).read_text(encoding="utf-8")
+    assert str(tmp_path) not in text
+    return json.loads(text)
+
+
+def int4_check(result):
+    every = [*result.checks.checks, *(c for e in result.exports for c in e.checks.checks)]
+    return next(c for c in every if c.name == "vla onnx int4 weights int4")
+
+
+def test_int4_by_gptq_on_the_split_given_publishes_its_account(tmp_path, onnx_run, monkeypatch):
+    made = trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = gptq_account
+    result = int4_export(tmp_path, onnx_run)
+    assert result.outcome is Outcome.PASSED, checks(result)
+    spec = onnx_run.spec
+    assert spec["calibration"]["episodes"] == [0, 1, 3, 5] and spec["calibration"]["frames"] == 256
+    assert Path(spec["gptq_dir"]).parent == Path(spec["float_dir"]).parent
+    assert onnx_run.calls[-1]["core"]
+    check = int4_check(result)
+    assert "by GPTQ on 40 frames of 4 training episodes" in check.detail
+    assert check.caveat is None
+    record = int4_record(tmp_path)
+    assert record["int4_weights"]["method"] == "gptq"
+    assert record["calibration"]["origin"] == vl.FROM_TRAINING
+    assert made == [(True, tmp_path / "out")]
+    assert record["calibration"]["split"]["name"] == "split.json"
+    assert record["exporter"]["quantizer"] == {
+        "package": "litetune",
+        "recipe": vla_pi05_onnx.RECIPE_RULES["int4"]["name"],
+    }
+    assert not any("rounded to nearest" in t for t in record["limitations"])
+
+
+@pytest.mark.parametrize("recipes", [("int4",), ("fp16", "int4")])
+def test_a_device_setting_that_is_not_one_refuses_int4_before_anything_runs(
+    tmp_path, onnx_run, monkeypatch, recipes
+):
+    monkeypatch.setenv("LITETUNE_DEVICE", "gpu")
+    result = int4_export(tmp_path, onnx_run, recipes=recipes)
+    details = [c.detail for c in result.checks.checks]
+    assert any("LITETUNE_DEVICE='gpu' is not a setting" in d for d in details), details
+    assert result.outcome is not Outcome.PASSED and not result.exports
+    assert not (tmp_path / "out").exists()
+
+
+def test_without_a_split_int4_is_not_written_and_the_other_recipes_are(tmp_path, onnx_run):
+    result = int4_export(tmp_path, onnx_run, recipes=("fp16", "int4"))
+    assert result.outcome is Outcome.UNCHECKED
+    assert [e["name"] for e in onnx_run.spec["recipes"]] == ["fp16"]
+    said = detail(result, vl.CALIBRATION_CHECK)
+    assert said.startswith("int4 was not written") and "litetune prepare" in said
+    # convert onnx takes no --calibration-data: the text does not offer it.
+    assert "--calibration-data" not in said
+    assert (tmp_path / "out" / "fp16").is_dir() and not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_reason_naming_a_local_path_is_left_out_of_the_report(tmp_path, onnx_run, monkeypatch):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = lambda spec: {
+        **gptq_account(spec),
+        "reason": f"gone: {tmp_path}/policy/x.json",
+    }
+    result = int4_export(tmp_path, onnx_run)
+    assert result.outcome is Outcome.PASSED, checks(result)
+    record = int4_record(tmp_path)
+    assert "gone: <local path>/x.json" in record["int4_weights"]["reason"]
+
+
+def test_a_layer_no_frame_reached_is_no_int4(tmp_path, onnx_run, monkeypatch):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = lambda spec: gptq_account(spec, weights_rounded=["head_step:w"])
+    result = int4_export(tmp_path, onnx_run)
+    check = int4_check(result)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "no calibration frame reached the layer(s) of 1 weight(s) (head_step:w)" in check.detail
+    assert not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_weight_no_single_layer_equals_is_not_published(tmp_path, onnx_run, monkeypatch):
+    # Such a weight is rounded to nearest; the file was published with a caveat.
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = lambda spec: gptq_account(spec, weights_without_layer=["vision:pos"])
+    result = int4_export(tmp_path, onnx_run)
+    check = int4_check(result)
+    assert check.outcome is Outcome.UNCHECKED
+    assert "1 weight(s) of the graphs no single torch layer equals (vision:pos)" in check.detail
+    assert not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_file_that_does_not_hold_the_written_weights_is_not_published(
+    tmp_path, onnx_run, monkeypatch
+):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = lambda spec: gptq_account(
+        spec, file_check={"weights": 40, "equal": 39, "differ": ["llm:w"]}
+    )
+    result = int4_export(tmp_path, onnx_run)
+    assert int4_check(result).outcome is Outcome.FAILED
+    assert "holds 39 of the 40 packed weights" in int4_check(result).detail
+    assert not (tmp_path / "out" / "int4").exists()
+
+
+def test_an_int4_account_without_its_comparison_is_not_published(tmp_path, onnx_run, monkeypatch):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4 = {"method": "gptq"}
+    result = int4_export(tmp_path, onnx_run)
+    assert int4_check(result).outcome is Outcome.UNCHECKED
+    assert not (tmp_path / "out" / "int4").exists()
+
+
+def test_only_int4s_report_carries_the_split_and_the_int4_account(tmp_path, onnx_run, monkeypatch):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = gptq_account
+    recipes = ("fp32", "int8", "int4")
+    result = int4_export(tmp_path, onnx_run, recipes=recipes)
+    assert result.outcome is Outcome.PASSED, checks(result)
+    quantizers = {}
+    for recipe in recipes:
+        text = (tmp_path / "out" / recipe / CONVERT_RECORD_NAME).read_text(encoding="utf-8")
+        record = json.loads(text)
+        quantizers[recipe] = record["exporter"]["quantizer"]
+        if recipe != "int4":
+            assert record["calibration"] is None and record["int4_weights"] is None
+    assert quantizers["fp32"] is None
+    assert quantizers["int8"] == {
+        "package": "onnxruntime",
+        "recipe": vla_pi05_onnx.RECIPE_RULES["int8"]["name"],
+    }
+    assert quantizers["int4"]["package"] == "litetune"
+
+
+@pytest.mark.parametrize(("made", "outcome"), [("none", "could_not_check"), ("failed", "failed")])
+def test_an_untuned_pi05_whose_training_dataset_prepare_cannot_split_converts_no_onnx(
+    tmp_path, onnx_run, monkeypatch, made, outcome
+):
+    from test_vla_graphs_gptq import _prepare, _train_config
+
+    model = policy_dir(tmp_path / "policy")
+    _train_config(model, {"repo_id": "HuggingFaceVLA/libero"})
+    monkeypatch.setenv("HF_LEROBOT_HOME", str(tmp_path / "nowhere"))
+    _prepare(monkeypatch, tmp_path, made)
+    result = run_pi05_onnx_export(
+        Pi05OnnxExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=("int4",))
+    )
+    said = {c.name: c for c in result.checks.checks}
+    assert result.outcome.value == outcome
+    assert said[vl.CALIBRATION_CHECK].outcome.value == outcome
+    assert "prepare could not split HuggingFaceVLA/libero" in said[vl.CALIBRATION_CHECK].detail
+    assert onnx_run.calls == [] and result.not_attempted == ("int4",)
+    assert not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_gptq_step_that_did_not_finish_publishes_no_pi05_onnx_int4(
+    tmp_path, onnx_run, monkeypatch
+):
+    trained_split(monkeypatch, tmp_path)
+    onnx_run.int4_of = lambda spec: {
+        **gptq_account(spec),
+        "method": "gptq_unfinished",
+        "reason": "the GPTQ step failed: boom",
+    }
+    result = int4_export(tmp_path, onnx_run)
+    check = int4_check(result)
+    assert result.outcome is Outcome.UNCHECKED
+    assert check.outcome is Outcome.UNCHECKED
+    assert "GPTQ did not finish: the GPTQ step failed: boom" in check.detail
+    assert not (tmp_path / "out" / "int4").exists()

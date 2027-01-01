@@ -10,32 +10,10 @@ with one code.
 
 from __future__ import annotations
 
-import ast
-from collections.abc import Sequence
 from typing import Final
 
 from litetune import vla_groot as vg
-
-
-def script_functions(source: str, names: Sequence[str]) -> str:
-    """The top-level functions and classes `names` of a script's `source`, in that order, as
-    their source text. Raises ValueError for a name the source does not define: a script built
-    without one of its helpers must not be written."""
-    tree = ast.parse(source)
-    found = {
-        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef | ast.ClassDef)
-    }
-    missing = [n for n in names if n not in found]
-    if missing:
-        raise ValueError(f"the script source defines no {', '.join(missing)}")
-    parts = []
-    for name in names:
-        segment = ast.get_source_segment(source, found[name])
-        if segment is None:
-            raise ValueError(f"the source of {name} could not be read back")
-        parts.append(segment)
-    return "\n\n\n".join(parts) + "\n\n\n"
-
+from litetune.vla_litert import script_functions
 
 # From GR00T's export script: phases and versions, the policy's processors, LiteRT's CompiledModel
 # on one accelerator, the flatbuffer signature reader, the statistics, and int4's vanishing-block
@@ -571,10 +549,43 @@ def prefix_graph(torch, lm, length):
     nn = torch.nn
     rot = lm.rotary_emb
 
+    class Layer(nn.Module):
+        """One layer of the prefix: (h, cos, sin, bias) to (the next h, its keys, its values);
+        the last layer stops at its keys and values, h unchanged. A module of its own, so that
+        GPTQ replays the layers one by one (`sequential_gptq`)."""
+
+        def __init__(self, layer, last):
+            super().__init__()
+            self.layer = layer
+            self.last = last
+
+        def forward(self, h, cos, sin, bias):
+            n = length
+            layer = self.layer
+            x, _ = layer.input_layernorm(h)
+            a = layer.self_attn
+            hd = a.head_dim
+            q = a.q_proj(x).reshape(n, -1, hd).transpose(0, 1)
+            k = a.k_proj(x).reshape(n, -1, hd).transpose(0, 1)
+            v = a.v_proj(x).reshape(n, -1, hd).transpose(0, 1)
+            if k.shape[0] != 1:
+                raise ValueError("the prefix graph is written for one key/value head")
+            q, k = rope(torch, q, cos, sin), rope(torch, k, cos, sin)
+            if self.last:
+                return h, k.reshape(n, hd), v.reshape(n, hd)
+            sc = torch.matmul(q, k.transpose(1, 2)) * a.scaling + bias
+            p = torch.softmax(sc, dim=-1)
+            o = torch.matmul(p, v).transpose(0, 1).reshape(1, n, -1)
+            h = h + a.o_proj(o)
+            x, _ = layer.post_attention_layernorm(h)
+            return h + layer.mlp(x), k.reshape(n, hd), v.reshape(n, hd)
+
     class Prefix(nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = lm.layers
+            last = len(lm.layers) - 1
+            self.blocks = nn.ModuleList(
+                Layer(layer, i == last) for i, layer in enumerate(lm.layers))
             self.register_buffer("inv", rot.inv_freq.detach().float().clone())
             self.scale = float(rot.attention_scaling)
 
@@ -585,27 +596,10 @@ def prefix_graph(torch, lm, length):
             cos, sin = rope_tables(torch, positions, self.inv, self.scale)
             h = embs
             ks, vs = [], []
-            last = len(self.layers) - 1
-            for i, layer in enumerate(self.layers):
-                x, _ = layer.input_layernorm(h)
-                a = layer.self_attn
-                hd = a.head_dim
-                q = a.q_proj(x).reshape(n, -1, hd).transpose(0, 1)
-                k = a.k_proj(x).reshape(n, -1, hd).transpose(0, 1)
-                v = a.v_proj(x).reshape(n, -1, hd).transpose(0, 1)
-                if k.shape[0] != 1:
-                    raise ValueError("the prefix graph is written for one key/value head")
-                q, k = rope(torch, q, cos, sin), rope(torch, k, cos, sin)
-                ks.append(k.reshape(n, hd))
-                vs.append(v.reshape(n, hd))
-                if i == last:
-                    break
-                sc = torch.matmul(q, k.transpose(1, 2)) * a.scaling + bias
-                p = torch.softmax(sc, dim=-1)
-                o = torch.matmul(p, v).transpose(0, 1).reshape(1, n, -1)
-                h = h + a.o_proj(o)
-                x, _ = layer.post_attention_layernorm(h)
-                h = h + layer.mlp(x)
+            for block in self.blocks:
+                h, k, v = block(h, cos, sin, bias)
+                ks.append(k)
+                vs.append(v)
             return torch.stack(ks), torch.stack(vs)
 
     return Prefix().eval()

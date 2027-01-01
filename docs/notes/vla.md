@@ -284,6 +284,11 @@ action expert's attention projections and MLP, action_out_proj and action_time_m
 by the ten Euler steps (660 ops). Channelwise 4-bit everywhere (`dynamic_wi4_afp32`) builds too,
 and is further off.
 
+Since 2026-12-30 the VLA path's `int4` is dynamic_wi4b32_fc4_emb8_afp32: the same lists, read off
+the same shapes, are int4 with one scale per output channel instead of int8, so every linear
+weight of the file is int4 and only the embedding table is int8; the dtype audit fails a file
+holding an int8 or float linear weight. The rows above are the files of the earlier recipe.
+
 `verify --scorer action` takes a `convert litertlm` folder and serves `sample_actions` through
 CompiledModel on the accelerator `--backend` names, with no CPU in the accelerator set. Offline on
 this Mac, `lerobot/smolvla_libero` converted the same way (2 cameras, 7 action columns; fp32
@@ -443,6 +448,12 @@ The converter's scaled weights (1/√8 on the vision q and k, √960 on the conn
 back as GPTQ's integers with the block scales multiplied (`rescale_off_grid`). The int8 layers are
 found in the float file by value: equal, a constant times the torch weight, or each input column
 scaled, which is how the vision layers come out when their norms were not folded in torch first.
+Since 2026-12-30 neither `int4` keeps any of these layers at 8 bits: in LiteRT
+(dynamic_wi4b32_fc4_emb8_afp32, above) GPTQ also computes the channelwise weights, on one bf16
+scale a row with integers in [-7, 7], the grid litert-quantizer's min-max channelwise int4 reads
+back unchanged (`gptq_core.gptq_rows`); in ONNX every MatMul is a 4-bit `MatMulNBits`, the 720-wide
+weights padded with zero columns to whole blocks of 32, and the token table int8 by rows. The
+rows above are the files of the earlier layout.
 
 ### int4 tuned on a GPU (2026-12-21)
 
@@ -546,6 +557,8 @@ weight (4096x1024) has 32 blocks whose largest |w| is down to 1.9e-12, and ai-ed
 block scales in float16, where they become 0. GR00T's int4 therefore also writes int8 channelwise
 every fully connected weight with a block whose scale would round to 0 in float16 (read off the
 float graph's weights): one weight in the vision tower, none elsewhere. SmolVLA's int4 is unchanged.
+Since 2026-12-30 that weight is int4 with one scale per output channel, stored as float32, and
+so is every weight whose input a block of 32 does not divide (dynamic_wi4b32_fc4_emb8_afp32).
 
 `convert onnx` of a GR00T policy (`vla_groot_onnx`, 2026-12-17) follows NVIDIA's own N1.7 export
 (Isaac-GR00T `scripts/deployment/trt/export_onnx_n1d7.py`) in where it cuts, taking LeRobot's policy
@@ -716,7 +729,8 @@ the four probes). The prompt is LeRobot's: the task, then the state's 256 bins, 
 `Action: `. LeRobot's tokenizer step cuts a prompt at `tokenizer_max_length` without saying so;
 every litetune script that preprocesses takes prompts up to that length whole.
 
-LiteRT's int4 is GR00T's selection (`vla_groot.generated`): int4 is rounded to nearest, with int8
+LiteRT's int4 is GR00T's selection (`vla_groot.generated`), its weights computed by GPTQ over the
+graphs (2026-12-30, below), with int8
 channelwise for a fully connected weight whose input a block of 32 does not divide (SigLIP's MLP
 down projections, 4,304 wide) and for one with a block whose int4 scale would be 0 in float16, and
 int4 with one scale per channel for a weight one block wide. ONNX's int8 and int4 are GR00T's
@@ -789,3 +803,48 @@ bfloat16 and PEFT adds the update in the weight's dtype (peft 0.22.0 `tuners/lor
 `merge`); in float32 the 401-step adapter's 40 updates are kept within float32's rounding
 (`merge_change`). For v044 that file is 7.56 GB. The written config.json asks for float32: LeRobot's `from_pretrained` builds the policy in its
 config's dtype, and in v044's bfloat16 it would round the update away again on load.
+
+### GPTQ over π0.5's and GR00T's graphs (2026-12-30)
+
+`convert litertlm --recipe int4` of π0.5 and GR00T N1.7 computes the linear weights by GPTQ
+stage by stage over the graph modules the export writes (`vla_litert.GRAPHS_GPTQ_SOURCE`):
+the calibration frames are recorded once through `predict_action_chunk`, then each graph's
+layers are measured on the inputs the chain feeds that graph, computed by the graphs before it
+with their weights already on the grid. π0.5's prefix layers and GR00T's vision and language
+blocks are modules of their own (`prefix_graph`'s `Layer`, `vision_graph`'s and `llm_graph`'s
+`Block`), so `sequential_gptq` replays them one by one; the action heads run whole for each
+group, every Euler step reading the group. A weight whose block of 32 would get a float16 scale
+of zero after GPTQ is computed again on one scale a row, the grid GR00T's generated rule writes
+for it. The policy's weights are not copied for a restore: the float graphs are written first,
+and a GPTQ step that fails is `gptq_unfinished`, with its reason: int4 is not published.
+
+A policy that is not a `tune` output calibrates on the training episodes of the split `prepare`
+writes by default for the Hub dataset its `train_config.json` names (`with_training_split`; its
+`dataset.root` is not followed); the
+split's file is removed once read, and the report records it by name and digest. When the
+dataset is named and no split comes of it, int4 is not written (`int4_refusal`, with prepare's
+outcome) and the run's other recipes are; a policy that names none gets no int4 either.
+
+### GPTQ over π0.5's and GR00T's ONNX graphs (2026-12-31)
+
+`convert onnx --recipe int4` of π0.5 and GR00T runs the same stage-by-stage GPTQ
+(`graphs_gptq`) with the ONNX grid as its quantise step (`vla_groot_onnx.ONNX_INT4_SOURCE`,
+`onnx_group`): symmetric blocks of 32, the Hessian padded to whole blocks with the real
+columns' mean on the padded diagonal (SmolVLA's `padded_hessian`), one inverse a group. The
+stages are the ONNX graphs: π0.5's vision, prefix and step (`pi05_onnx_stages`), GR00T's
+vision, llm, head_prefix and head_step (`groot_onnx_stages`). The prefix and the language model
+read the rows of the recipe's own 8-bit embed graph through ONNX Runtime (`quantized_embed`),
+as the chain feeds them. The step graph's items are every Euler step of every frame (10 a frame
+for π0.5, 4 for GR00T, over up to 256 frames), each step's x computed by the float step graph on the quantized
+keys and values, which are kept on disk (`ArrayStore`) and read back once a frame. GR00T's
+head_split and vision patch embedding hold their weights as `matmul_layer`s (x @ kn + b, the
+ops the graphs had), so the embodiment's slice of `W` and the patch weights are GPTQ targets
+(`kn_linear`, `graph_linears`). The keys of the float weights are taken before GPTQ; each folded
+graph's weight finds its layer by value (`each_layer`) and is packed from GPTQ's integers
+(`int4_graph`), then the file is read back (`int4_held`).
+
+ONNX Runtime 1.32's own `matmul_nbits_quantizer` GPTQ (`GPTQWeightOnlyQuantConfig`, through
+neural_compressor's `gptq_quantize`) was read first: it takes every MatMul's input of one graph
+from the float graph's activations, so a graph is not calibrated on the quantized graphs before
+it and every input is held at once; the torch path shared with `convert litertlm` was kept.
+

@@ -166,6 +166,138 @@ def gptq(
     return q, scales
 
 
+# int4 with one scale a row (channelwise): the grid litert-quantizer's min-max channelwise int4
+# writes (litert-quantizer 0.12.0, `uniform_quantize_tensor.py`, `tensor_zp_scale_from_min_max`
+# and `uniform_quantize`): symmetric, the scale max |row| / 7 kept as float32 (floored at 1e-9,
+# not rounded as a block's is), the integers the row over it, rounded and clipped to [-8, 7].
+# Over its own scale no value of a row passes 7, so the grid is [-7, 7]. GPTQ's row scale is
+# rounded to a bf16 mantissa: then 7 * s, and that over 7, are exact in float32, and a row whose
+# largest |integer| is 7 is read by the quantizer back to the same scale and the same integers
+# (`minmax_rows`, `readable_rows`).
+ROW_QMAX = 7
+
+
+def _round_rows(w: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Integers of `w` (rows, k) at per-row scale `s` (rows,), in [-ROW_QMAX, ROW_QMAX]."""
+    return np.clip(_round(w, s), -ROW_QMAX, ROW_QMAX).astype(np.int8)
+
+
+def row_scale(w: np.ndarray, clip: bool = True) -> np.ndarray:
+    """One scale per row of `w` (rows, k): bf16 of (ratio * max |row|) / 7 for the clip ratio of
+    least squared error (`CLIP_RATIOS`). A row whose 7 * scale would fall under the quantizer's
+    1e-9 floor gets 0: its integers are all 0, the values the quantizer reads it to."""
+    w = np.asarray(w, dtype=np.float32)
+    amax = np.abs(w).max(axis=1) if w.size else np.zeros(w.shape[0], np.float32)
+    ratios = CLIP_RATIOS if clip else (1.0,)
+    best = best_err = None
+    for r in ratios:
+        s = bf16_round(amax * np.float32(r) / np.float32(ROW_QMAX))
+        s = np.where(s * np.float32(ROW_QMAX) >= MIN_SCALE, s, np.float32(0)).astype(np.float32)
+        err = ((_round_rows(w, s).astype(np.float32) * s[:, None] - w) ** 2).sum(axis=1)
+        if best is None or best_err is None:
+            best, best_err = s, err
+        else:
+            better = err < best_err
+            best = np.where(better, s, best)
+            best_err = np.where(better, err, best_err)
+    assert best is not None
+    return best.astype(np.float32)
+
+
+def rtn_rows(w: np.ndarray, clip: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Round to nearest on the channelwise grid: (integers (rows, cols) int8, scales (rows,))."""
+    w = np.asarray(w, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"a weight of shape {w.shape} is not 2-D")
+    s = row_scale(w, clip)
+    return _round_rows(w, s), s
+
+
+def gptq_rows(
+    w: np.ndarray,
+    h: np.ndarray,
+    damp: float = DAMP,
+    blocksize: int = BLOCKSIZE,
+    clip: bool = True,
+    hinv: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """GPTQ of `w` (rows, cols) onto the channelwise grid, as `gptq` does onto blocks: each
+    row's scale is taken once, from the weight before any column is quantised (`row_scale`),
+    and each column's rounding error is spread over the columns after it. Any input width.
+    Returns (integers, scales (rows,)) as `rtn_rows` does."""
+    w = np.array(w, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"a weight of shape {w.shape} is not 2-D")
+    rows, cols = w.shape
+    if h.shape != (cols, cols):
+        raise ValueError(f"a Hessian of shape {h.shape} for a weight of shape {w.shape}")
+    w[:, np.diag(h) == 0] = 0
+    if hinv is None:
+        hinv = _inverse_cholesky_upper(h, damp)
+    s = row_scale(w, clip)
+    q = np.zeros((rows, cols), dtype=np.int8)
+    for i1 in range(0, cols, blocksize):
+        i2 = min(i1 + blocksize, cols)
+        w1 = w[:, i1:i2].copy()
+        e1 = np.zeros_like(w1)
+        hinv1 = hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            column = w1[:, i]
+            qi = _round_rows(column[:, None], s)[:, 0]
+            q[:, i1 + i] = qi
+            err = (column - qi.astype(np.float32) * s) / hinv1[i, i]
+            w1[:, i:] -= np.outer(err, hinv1[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return q, s
+
+
+def dequantize_rows(q: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """The float weights the channelwise grid stands for: q * s, in float32."""
+    return q.astype(np.float32) * np.asarray(s, np.float32)[:, None]
+
+
+def minmax_rows(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """What the quantizer's min-max channelwise int4 stores for float `values` (rows, cols):
+    per row the scale max |row| / 7 (at least 1e-9 / 7) in float32, and the row over it,
+    rounded and clipped to [-8, 7]. Returns (integers, scales (rows,))."""
+    v = np.asarray(values, dtype=np.float32)
+    bound = np.maximum(np.abs(v).max(axis=1), MIN_SCALE)
+    s = (bound / np.float32(ROW_QMAX)).astype(np.float32)
+    return np.clip(np.rint(v / s[:, None]), QMIN, QMAX).astype(np.int8), s
+
+
+def readable_rows(q: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Per row: True where the quantizer's min-max reading of q * s gives back exactly q * s."""
+    values = dequantize_rows(q, s)
+    q2, s2 = minmax_rows(values)
+    return np.asarray((dequantize_rows(q2, s2) == values).all(axis=1))
+
+
+def make_recoverable_rows(
+    q: np.ndarray, s: np.ndarray, w: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Change the rows the min-max reading would not give back exactly; return (q, s, rows
+    changed). Such a row has no integer of magnitude 7, so the quantizer would read it with a
+    smaller scale: its element nearest to 7 -- by its float value in `w` over the scale, else by
+    its integer -- is set to +-7, with its sign. A row whose integers are all 0 is given scale 0."""
+    q = np.array(q, dtype=np.int8)
+    s = np.array(s, dtype=np.float32)
+    changed = 0
+    for r in np.flatnonzero(~readable_rows(q, s)):
+        row = q[r]
+        if not row.any() or s[r] == 0:
+            q[r], s[r] = 0, 0
+        else:
+            pull = np.asarray(w[r], np.float32) / s[r] if w is not None else row.astype(np.float32)
+            j = int(np.argmax(np.abs(pull)))
+            row[j] = -ROW_QMAX if pull[j] < 0 else ROW_QMAX
+        changed += 1
+    if not readable_rows(q, s).all():
+        raise ValueError("rows remain that the quantizer's min-max reading would not give back")
+    return q, s, changed
+
+
 # The clip ratios `affine_scale` tries: 1, 0.975, ... 0.6.
 AFFINE_RATIOS = tuple(1.0 - i / 40 for i in range(17))
 

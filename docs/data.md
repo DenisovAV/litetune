@@ -136,8 +136,12 @@ speaker — stay on one side; without one, each clip is its own group
 ([Speech to text](tasks.md#speech-to-text-a-whisper)).
 
 A robot policy's data is not JSONL: `prepare --data` takes a LeRobot dataset, a directory
-holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. The
-split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
+holding `meta/info.json` or a Hub id such as `lerobot/libero`, and writes `split.json`. An
+`org/name` that is no path here is read as the Hub id, a folder `org` beside it included (a
+LeRobot home under the working directory is one). Beside such a folder, `prepare` says before
+the download that it reads the Hub's dataset, and `prepare.json`'s `limitations` names the id,
+its revision and the folder, as `convert`'s calibration detail does; when the Hub does not give
+that dataset, the reason names the folder, for a local path with a typo in it. The split is by episode, per task, seeded: the same fifth by default, an episode on one side only,
 the dataset's commit and the digests of its metadata recorded so that `tune` and `verify` can
 refuse a dataset that changed. The dataset must be LeRobot format v3.0, the one LeRobot 0.7.1
 reads; convert an older one with LeRobot's `convert_dataset_v21_to_v30` first. A dataset with no
