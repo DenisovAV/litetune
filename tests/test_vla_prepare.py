@@ -495,6 +495,75 @@ def test_a_metadata_read_that_gives_no_answer_is_could_not_check(run, tmp_path, 
     assert (tmp_path / "o" / "prepare.json").exists(), "the failed run's reasons are written"
 
 
+@pytest.mark.parametrize("answer", ["exit", "resolve"])
+def test_a_hub_id_beside_a_folder_named_like_its_owner_is_read_from_the_hub(
+    run, provisions, tmp_path, monkeypatch, answer
+):
+    """A LeRobot home at ./lerobot does not turn lerobot/libero into a path; when the Hub does
+    not give it, the reason names the folder, so a misspelt local path is still explained."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "lerobot").mkdir()
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "o"))
+    assert result.outcome is Outcome.PASSED, _last(result)
+    assert run.calls[0]["spec"]["repo_id"] == "lerobot/libero"
+    assert "Hub dataset lerobot/libero" in result.checks.checks[0].detail
+    if answer == "exit":
+        run.returncode = 1
+    else:
+        run.answer = {"ok": False, "phase": "resolve", "reason": "RepositoryNotFoundError: 404"}
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "p"))
+    assert _checks(result)["vla dataset metadata"] == "could_not_check"
+    assert "there is a folder lerobot here, but no libero in it" in _last(result)
+
+
+def test_a_hub_read_beside_a_folder_named_like_its_owner_says_which_dataset_was_read(
+    run, tmp_path, monkeypatch
+):
+    from litetune.events import EventStream
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "lerobot").mkdir()
+    notes: list[tuple[str, int]] = []
+
+    class Seen(EventStream):
+        def note(self, message: str, **data: Any) -> None:
+            notes.append((message, len(run.calls)))
+
+    out = tmp_path / "o"
+    result = run_vla_prepare(
+        VlaPrepareRequest(data="lerobot/libero", output_dir=out), Seen(echo_json=False)
+    )
+    assert result.outcome is Outcome.PASSED
+    said = "lerobot/libero was read from the Hub"
+    # Said before the metadata read downloads anything, without a revision yet.
+    assert [n for n in notes if said in n[0]] == [
+        (
+            f"{said}, not from the folder lerobot here, which holds no libero; a local dataset "
+            "meant by that path is misspelt",
+            0,
+        )
+    ]
+    read = f"{said} at {SHA}, not from the folder lerobot here"
+    assert any(read in t for t in result.limitations)
+    report = json.loads((out / "prepare.json").read_text(encoding="utf-8"))
+    (line,) = [t for t in report["limitations"] if read in t]
+    assert str(tmp_path) not in line
+
+
+def test_a_hub_read_with_no_folder_named_like_its_owner_adds_no_note(run, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "o"))
+    assert result.outcome is Outcome.PASSED
+    assert not any("read from the Hub" in t for t in result.limitations)
+
+
+def test_a_hub_read_that_fails_with_no_such_folder_says_nothing_of_one(run, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    run.answer = {"ok": False, "phase": "resolve", "reason": "RepositoryNotFoundError: 404"}
+    result = run_vla_prepare(VlaPrepareRequest(data="lerobot/libero", output_dir=tmp_path / "o"))
+    assert "RepositoryNotFoundError: 404" in _last(result) and "folder" not in _last(result)
+
+
 @pytest.mark.parametrize(
     ("info", "said"),
     [

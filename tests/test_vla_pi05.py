@@ -21,6 +21,8 @@ import pytest
 from conftest import buildable_here, mark_provisioned
 from test_script_names import _undefined_globals
 from test_vla_groot import graph_audit, parity_block
+from test_vla_int4_gptq import BUNDLE_OK as _BUNDLE_OK
+from test_vla_int4_gptq import SPLIT as _SPLIT
 from test_vla_verify import (
     FakeEnv,
     _closed_loop,
@@ -200,6 +202,9 @@ class FakePi05Run:
     answer: Any = None
     e2e_over: dict[str, dict[str, Any]] = field(default_factory=dict)
     recipe_answer: dict[str, Any] = field(default_factory=dict)
+    # How the script ends during GPTQ, if it does: "timeout", "crashed", or "before" it wrote an
+    # answer (`_ended`).
+    ends: str | None = None
     interface: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(RAW)))
 
     def __call__(self, args, timeout: int = 3600, env=None, **kwargs):
@@ -214,8 +219,34 @@ class FakePi05Run:
             for g in GRAPHS:
                 (out / GRAPH_FILES[g]).write_bytes(f"TFL3 {g} {entry['name']}".encode())
         answer = self.answer if self.answer is not None else self._answer(spec)
+        if self.ends is not None:
+            return self._ended(args, timeout, spec, answer)
         Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0, "", "")
+
+    def _ended(self, args, timeout, spec: dict[str, Any], answer: dict[str, Any]):
+        """The script ending during GPTQ (`ends`): the answer it wrote before GPTQ, with int4
+        pending and no int4 file, unless it ends "before" writing one. "killed_after" and
+        "timeout_after" end it after its final answer was renamed into place;
+        "partial_after" likewise, but that answer lacks a recipe."""
+        if self.ends is not None and self.ends.endswith("_after"):
+            if self.ends == "partial_after":
+                del answer["recipes"][spec["recipes"][0]["name"]]
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+            if self.ends == "timeout_after":
+                raise subprocess.TimeoutExpired(args, timeout)
+            return subprocess.CompletedProcess(args, -9, "", "")
+        if self.ends != "before":
+            for entry in spec["recipes"]:
+                if entry.get("gptq"):
+                    del answer["recipes"][entry["name"]]
+                    for g in GRAPHS:
+                        (Path(entry["out_dir"]) / GRAPH_FILES[g]).unlink()
+            answer[vla_litert.PENDING_INT4] = [e["name"] for e in spec["recipes"] if e.get("gptq")]
+            Path(spec["answer"]).write_text(json.dumps(answer), encoding="utf-8")
+        if self.ends == "crashed":
+            return subprocess.CompletedProcess(args, 1, "", "MemoryError")
+        raise subprocess.TimeoutExpired(args, timeout)
 
     def _answer(self, spec: dict[str, Any]) -> dict[str, Any]:
         recipes: dict[str, Any] = {}
@@ -239,6 +270,7 @@ class FakePi05Run:
             recipes[name] = {
                 "ok": True,
                 "graphs": graphs,
+                **({"int4_weights": int4_account()} if entry.get("gptq") else {}),
                 "e2e": {
                     **parity_block(),
                     "prediction": parity_block(),
@@ -313,10 +345,35 @@ def policy_dir(folder: Path, **config: Any) -> Path:
     return folder
 
 
-def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), **config: Any):
+def export(tmp_path: Path, recipes: tuple[str, ...] = ("fp32",), split: bool = True, **config: Any):
+    """The export of `recipes`; int4 among them with a split (`--calibration-data`) unless
+    `split` is False, which GPTQ needs for int4 to be written at all."""
     model = policy_dir(tmp_path / "policy", **config)
-    req = VlaLitertExportRequest(model=str(model), output_dir=tmp_path / "out", recipes=recipes)
+    given = None
+    if split and any(vla_litert.gptq_applies(r) for r in recipes):
+        given = tmp_path / "data" / "split.json"
+        given.parent.mkdir(parents=True, exist_ok=True)
+        given.write_text(json.dumps(_SPLIT), encoding="utf-8")
+    req = VlaLitertExportRequest(
+        model=str(model), output_dir=tmp_path / "out", recipes=recipes, calibration_data=given
+    )
     return run_pi05_litert_export(req)
+
+
+def int4_account() -> dict[str, Any]:
+    """What the script answers for int4 GPTQ computed, every weight held by the graphs."""
+    return {
+        "method": "gptq",
+        "episodes": 4,
+        "tasks": 1,
+        "frames": 40,
+        "layers_gptq": 12,
+        "layers_rounded": [],
+        "off_grid": {
+            "prefix": {"ops": [], "in_graph": [], "regex": None, "weights": 0, "not_multiple": 0}
+        },
+        "bundle_check": dict(_BUNDLE_OK),
+    }
 
 
 def checks(result) -> dict[str, str]:
@@ -397,6 +454,8 @@ def test_four_recipes_publish_four_graphs_each_with_the_interface(tmp_path, run)
     ]
     spec = run.spec
     assert spec["probe_inputs"] == 4 and spec["seed"] == 0
+    # GPTQ and its calibration on every core, whatever the parity runs take.
+    assert spec["gptq_threads"] == (os.cpu_count() or 1)
     assert [e["name"] for e in spec["recipes"]] == ["fp32", "fp16", "int8", "int4"]
     # SigLIP's MLP (4304 columns) is not divisible by int4's block of 32: GR00T's rule writes such
     # weights int8, per channel.
@@ -405,11 +464,9 @@ def test_four_recipes_publish_four_graphs_each_with_the_interface(tmp_path, run)
         "single_block",
     ]
     caveats = {e.recipe: [c.caveat for c in e.checks.checks if c.caveat] for e in result.exports}
-    assert caveats["int4"] == [
-        "int4 weights rounded to nearest, not computed by GPTQ: GPTQ is not implemented for "
-        "π0.5's graphs"
-    ]
-    assert caveats["fp32"] == caveats["fp16"] == caveats["int8"] == []
+    # int4 by GPTQ on the split given: a plain pass, like the others.
+    assert caveats == {"fp32": [], "fp16": [], "int8": [], "int4": []}
+    assert spec["calibration"] is not None and spec["recipes"][3]["gptq"] is not None
     for recipe in ("fp32", "fp16", "int8", "int4"):
         folder = tmp_path / "out" / recipe
         assert is_vla_litert_folder(folder)
@@ -921,16 +978,32 @@ def test_a_memory_policy_is_refused_before_anything_runs(tmp_path, run):
     assert run.calls == []
 
 
-def test_calibration_data_is_refused_rather_than_ignored(tmp_path, run):
+@pytest.mark.parametrize("recipes", [("int4",), ("fp16", "int4")])
+def test_calibration_data_that_is_not_a_split_stops_before_anything_runs(tmp_path, run, recipes):
+    """A split the user gave that cannot be read is their error: the run stops before any
+    recipe, fp16 included (the owner's decision; `--help` says so)."""
     model = policy_dir(tmp_path / "policy")
     req = VlaLitertExportRequest(
         model=str(model),
         output_dir=tmp_path / "out",
-        recipes=("int4",),
+        recipes=recipes,
         calibration_data=tmp_path / "split.json",
     )
     result = run_pi05_litert_export(req)
-    assert "rounding" in detail(result, "vla litert request") and run.calls == []
+    assert "is not a VLA split" in detail(result, "vla litert request") and run.calls == []
+    assert result.exports == [] and not (tmp_path / "out" / "fp16").exists()
+
+
+def test_calibration_data_without_int4_is_refused_rather_than_ignored(tmp_path, run):
+    model = policy_dir(tmp_path / "policy")
+    req = VlaLitertExportRequest(
+        model=str(model),
+        output_dir=tmp_path / "out",
+        recipes=("fp16",),
+        calibration_data=tmp_path / "split.json",
+    )
+    result = run_pi05_litert_export(req)
+    assert "none of fp16 is int4" in detail(result, "vla litert request") and run.calls == []
 
 
 def test_the_cli_routes_a_pi05_policy_to_its_own_export(tmp_path, run, capsys):
@@ -945,8 +1018,9 @@ def test_the_cli_routes_a_pi05_policy_to_its_own_export(tmp_path, run, capsys):
     code = cli.main(
         [*argv[:-1], str(tmp_path / "o2"), "--recipe", "int4", "--calibration-data", str(split)]
     )
+    # The split reaches π0.5's own export, which reads it for GPTQ and refuses this one.
     assert code != 0 and len(run.calls) == 1
-    assert "π0.5 policy" in capsys.readouterr().err
+    assert "is not a VLA split" in capsys.readouterr().err
 
 
 def test_npu_is_refused_for_a_pi05_policy():
@@ -1006,7 +1080,8 @@ def test_the_export_script_answers_when_it_cannot_import_the_toolchain(tmp_path)
     env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(PATH="", PYTHONPATH="")
     proc = subprocess.run(
-        [sys.executable, str(script), str(tmp_path / "spec.json")],
+        # -S: no site-packages, so the toolchain is absent in any environment.
+        [sys.executable, "-S", str(script), str(tmp_path / "spec.json")],
         capture_output=True,
         text=True,
         timeout=120,
@@ -3723,3 +3798,47 @@ def test_policy_parameters_counts_the_lm_head_copy_under_openpis_names(tmp_path)
         weights.write_bytes(safetensors_bytes({prefix + head: [5, 2], prefix + "x": [12]}))
         # 10 + 12 elements, and the lm_head's 10 again: LeRobot copies it under either name.
         assert vla_pi05_verify.policy_parameters(weights) == 32
+
+
+@pytest.mark.parametrize("ends", ["timeout", "crashed"])
+def test_a_script_that_ends_during_gptq_publishes_the_recipes_built_before_it(tmp_path, run, ends):
+    run.ends = ends
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    said = checks(result)
+    assert said["vla litert publish fp16"] == "passed"
+    assert (tmp_path / "out" / "fp16").is_dir() and not (tmp_path / "out" / "int4").exists()
+    assert said["vla litert int4 weights int4"] == "could_not_check"
+    why = detail(result, "vla litert int4 weights int4")
+    assert "GPTQ did not end" in why
+    assert ("no result within" if ends == "timeout" else "MemoryError") in why
+    assert "vla litert export" not in said or said["vla litert export"] == "passed"
+    (int4,) = [e for e in result.exports if e.recipe == "int4"]
+    assert int4.int4 is not None and int4.int4["method"] == "gptq_unfinished"
+
+
+@pytest.mark.parametrize("ends", ["killed_after", "timeout_after"])
+def test_a_script_killed_after_its_final_answer_is_published_with_every_check(tmp_path, run, ends):
+    # The final answer replaced the pending one, then the script was killed (or
+    # timed out) before it exited. That answer is whole, so it is checked and published as usual.
+    run.ends = ends
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    said = checks(result)
+    assert said["vla litert export"] == "passed"
+    assert said["vla litert publish fp16"] == said["vla litert publish int4"] == "passed"
+    assert said["vla litert int4 weights int4"] == "passed"
+    assert (tmp_path / "out" / "fp16").is_dir() and (tmp_path / "out" / "int4").is_dir()
+    assert "GPTQ did not end" not in detail(result, "vla litert int4 weights int4")
+
+
+def test_a_final_answer_missing_a_recipe_after_a_kill_publishes_nothing(tmp_path, run):
+    run.ends = "partial_after"
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    assert checks(result)["vla litert export"] == "could_not_check"
+    assert not (tmp_path / "out" / "fp16").exists() and not (tmp_path / "out" / "int4").exists()
+
+
+def test_a_script_that_ends_before_any_answer_publishes_nothing(tmp_path, run):
+    run.ends = "before"
+    result = export(tmp_path, recipes=("fp16", "int4"))
+    assert checks(result)["vla litert export"] == "could_not_check"
+    assert not (tmp_path / "out" / "fp16").exists()
